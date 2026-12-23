@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
@@ -415,13 +416,34 @@ fn spec(name: &str, defs: &str, init: &str, inv: &str) -> (String, String) {
 /// Each `(name, defs, init, inv, first state)` stops with TLC's exit 75 at that state, on
 /// both CPU backends in exact, compact and spilled storage
 fn stops_everywhere(dir: &Path, cases: &[(&str, &str, &str, &str, &str)]) {
+    stops_or_declines(dir, cases, None);
+}
+
+/// Each case stops as [`stops_everywhere`] says. Where `why` is given, only the default cold
+/// check and the interpreter stop so, counting and showing the one initial state they stop at,
+/// and each compiled backend asked for by name declines the case for that reason instead
+fn stops_or_declines(dir: &Path, cases: &[(&str, &str, &str, &str, &str)], why: Option<Decline>) {
     for &(name, defs, init, inv, state) in cases {
         let (tla, cfg) = spec(name, defs, init, inv);
-        check_all_modes(dir, name, &tla, &cfg, |at, code, v| {
+        let stops = |at: &str, code, v: &Value| {
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
             assert_eq!(first(v), json!(state), "{at}: {v}");
+        };
+        let Some(why) = why else {
+            check_all_modes(dir, name, &tla, &cfg, stops);
+            continue;
+        };
+        let shown = format!("v = {state}");
+        check_every_mode(dir, name, &tla, &cfg, |at, code, v| {
+            if forced_run(at) {
+                why.assert(at, code, v);
+                return;
+            }
+            stops(at, code, v);
+            let answer = Answer::new(75, (1, 1, 1));
+            answer.trace(&[&shown]).assert(at, code, v);
         });
     }
 }
@@ -551,11 +573,11 @@ fn record_set_membership_follows_tlc_field_order() {
 
 /// TLC sorts the left side of `\subseteq` before it tests any element, which stops on an
 /// integer and a string (exit 75) whatever the right side holds. The generator once tested
-/// the elements first and returned FALSE at `0`
+/// the elements first and returned FALSE at `0`, and the compiled search now declines the set
 #[test]
 fn subset_sorts_its_left_side_first() {
     let dir = tempfile::tempdir().expect("temp dir");
-    stops_everywhere(
+    stops_or_declines(
         dir.path(),
         &[
             (
@@ -580,6 +602,7 @@ fn subset_sorts_its_left_side_first() {
                 "0",
             ),
         ],
+        Some(Decline::MixedSet),
     );
 }
 

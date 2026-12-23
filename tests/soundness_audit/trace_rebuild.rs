@@ -7,6 +7,7 @@
 //! Every step TLC recovers by fingerprint is now checked, and a recovery whose outcome is
 //! not known is refused
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, tlc, write_spec};
 
@@ -1444,14 +1445,17 @@ Keep == x < 2
 "#,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in ["jit", "rustc"] {
+    for backend in CONTINUE {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
-        assert_eq!(code, Some(12), "{backend}: {v}");
-        let pass = [r#""init""#, r#"<<"next", 0>>"#, r#"<<"next", 1>>"#];
-        assert_eq!(v["prints"], serde_json::json!(pass.repeat(3)), "{v}");
-        assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
-        assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
-        assert_eq!(v["trace"][2]["vars"]["x"], 2, "{v}");
+        if forced(backend) {
+            Decline::JavaText.assert(backend, code, &v);
+            continue;
+        }
+        let pass = [r#""init""#, r#"<<"next", 0>>"#, r#"<<"next", 1>>"#].repeat(3);
+        let answer = Answer::new(12, (2, 3, 2))
+            .prints(&pass)
+            .trace(&["x = 0", "x = 1", "x = 2"]);
+        answer.assert(backend, code, &v);
     }
 }
 

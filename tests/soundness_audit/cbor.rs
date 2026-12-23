@@ -1,9 +1,11 @@
 //! CommunityModules CBOR decoding across CPU engines and storage modes
+use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
 use crate::support::{
     BACKENDS, Verdict, assert_verdict, check_all_modes_printing, tlc, write_spec,
 };
 
-/// TLC rejects the first incomparable pair while checking the initial invariant
+/// TLC rejects the first incomparable pair while checking the initial invariant. The compiled
+/// search has no proven operand order for the Java decoder, so asked for by name it declines
 #[test]
 fn incomparable_elements_at_the_timsort_boundary() {
     let tla = "---- MODULE M ----
@@ -14,12 +16,14 @@ Next == UNCHANGED x
 Inv == FromCBOR(<<217,1,2,152,32,0,1,245,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,32,33,34,35,36,37,38,39>>) = {}
 ====
 ";
-    assert_verdict(
+    assert_verdict_declined(
         "FromCBOR on a mixed set",
         tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         &[],
+        Decline::JavaMethod("CBOR!FromCBOR"),
         Verdict::Error(75),
+        &Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
     );
 
     // the decoder fills a complete array even past TLC's ValueVec growth limit

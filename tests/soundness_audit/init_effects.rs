@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -143,18 +144,21 @@ Inv == PrintT(110 + x) /\ x # 1
 ";
 
 /// TLC prints 110 and 111 and stops on Inv at x = 1 (exit 12): with no effect in Init the
-/// search runs the invariant's prints in TLC's order
+/// search runs the invariant's prints in TLC's order. A compiled search asked for by name is
+/// granted no effects, so it declines
 #[test]
 fn an_invariant_that_prints_runs_when_init_prints_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         let (code, v) = check(dir.path(), "InvPrintOnly", INV_PRINTS, cfg, b, &[]);
-        let at = format!("{b}: {v}");
-        assert_eq!(code, Some(12), "{at}");
-        assert_eq!(v["violation"]["property"], "Inv", "{at}");
-        assert_eq!(prints(&v), ["110", "111"], "{at}");
-        assert_eq!(trace(&v), [json!({"x": 1})], "{at}");
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        }
+        let answer = Answer::initial(12, &["x = 1"]).prints(&["110", "111"]);
+        answer.assert(b, code, &v);
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
     }
 }
 
@@ -687,8 +691,8 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
         }
     }
 
-    // TLC prints 5 in each case. A backend without the final registers
-    // must refuse the read before it can print the startup value of 3
+    // TLC prints 5 in each case. A compiled search is granted no register writes, so it
+    // declines before the POSTCONDITION could print the startup value of 3
     for (name, init, next, extra, cfg) in [
         ("RegInit", r"x = 0 /\ Write", "UNCHANGED x", "", ""),
         ("RegNext", "x = 0", r"Write /\ UNCHANGED x", "", ""),
@@ -723,18 +727,12 @@ Post == PrintT(TLCGet(1)) /\ TLCGet(1) = 5
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let (code, v) = check(dir.path(), name, &tla, &cfg, b, &["--threads", "1"]);
             let at = format!("{name} {b}: {v}");
-            if matches!(b, "jit" | "rustc") && code == Some(1) {
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                assert_eq!(
-                    v["postcondition"]["checked"][0]["outcome"], "refused",
-                    "{at}"
-                );
-                assert_eq!(v["postcondition"]["printed"], json!([]), "{at}");
-                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+            if forced(b) {
+                Decline::Effects.assert(&at, code, &v);
+                assert!(v["postcondition"].is_null(), "{at}");
             } else {
-                assert_eq!(code, Some(0), "{at}");
-                assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
+                let answer = Answer::new(0, (1, 2, 1)).prints(&["5"]);
+                answer.assert(&at, code, &v);
                 assert_eq!(v["postcondition"]["printed"], json!(["5"]), "{at}");
             }
         }
@@ -1043,7 +1041,8 @@ Prop == []<>(x = 5)
 
 /// TLC (2026.11.28, `-workers 1`): 3 states generated, 2 distinct states, depth 2, and
 /// `"init_probe"` printed once. Legacy TypeOK non-tuple sequence probing runs `Init`
-/// speculatively and must not leak or duplicate `Init` effects into the checked run
+/// speculatively and must not leak or duplicate `Init` effects into the checked run. A compiled
+/// search asked for by name is granted no effects, so it declines and prints nothing
 #[test]
 fn typeok_non_tuple_sequence_probe_keeps_init_prints_once() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1064,10 +1063,12 @@ Next == y' = 1 - y /\\ UNCHANGED x\n\
             b,
             &["--threads", "1"],
         );
-        let at = format!("{b}: {v}");
-        assert_eq!(code, Some(0), "{at}");
-        assert_eq!(v["result"], "ok", "{at}");
-        assert_eq!(crate::harness::counts(&v), (2, 3, 2), "{at}");
-        assert_eq!(prints(&v), ["\"init_probe\""], "{at}");
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        }
+        let answer = Answer::new(0, (2, 3, 2)).prints(&["\"init_probe\""]);
+        answer.assert(b, code, &v);
+        assert_eq!(v["result"], "ok", "{b}: {v}");
     }
 }

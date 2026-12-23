@@ -14,6 +14,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, SelectCpu, cache_dir, counts, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -81,7 +82,8 @@ fn init_prints(xs: &[u32]) -> Vec<String> {
 /// TLC (2026.11.28, `-workers 1`) prints `<<"init", 0>>` and `<<"init", 1>>`, then stops on the
 /// division by zero in Bad at x = 1 with exit 75: Init never generates x = 2, so it never
 /// prints it. TLC prints the two lines again as it reevaluates Init to locate the error,
-/// which warpspec leaves out
+/// which warpspec leaves out. TLC builds the printed tuples' text from their Java class, so the
+/// compiled searches decline
 #[test]
 fn an_initial_invariant_error_stops_init_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -91,28 +93,38 @@ fn an_initial_invariant_error_stops_init_prints() {
         "Bad == IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE\n",
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Bad\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitPrint", &tla, cfg, b, &[]);
-        assert_eq!(code, Some(75), "{b}: {v}");
+        if forced(b) {
+            Decline::JavaText.assert(b, code, &v);
+            continue;
+        }
+        Answer::new(75, (2, 2, 1))
+            .prints(&[r#"<<"init", 0>>"#, r#"<<"init", 1>>"#])
+            .trace(&["x = 1"])
+            .assert(b, code, &v);
         assert_eq!(v["error"]["invariant"], "Bad", "{b}: {v}");
-        assert_eq!(xs(&v), vec![1], "{b}: {v}");
-        assert_eq!(prints(&v), init_prints(&[0, 1]), "{b}: {v}");
     }
 }
 
 /// TLC prints Init's line for x = 0, 1 and 2, where Inv fails (exit 12), and never generates
-/// x = 3; x = 1, which the CONSTRAINT prunes, passes
+/// x = 3; x = 1, which the CONSTRAINT prunes, passes. The compiled searches decline the
+/// printed tuples
 #[test]
 fn an_initial_violation_stops_init_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = printing("InitStopPrint", 3, "Small == x # 1\nInv == x # 2\n");
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitStopPrint", &tla, cfg, b, &[]);
-        assert_eq!(code, Some(12), "{b}: {v}");
+        if forced(b) {
+            Decline::JavaText.assert(b, code, &v);
+            continue;
+        }
+        Answer::initial(12, &["x = 2"])
+            .prints(&[r#"<<"init", 0>>"#, r#"<<"init", 1>>"#, r#"<<"init", 2>>"#])
+            .assert(b, code, &v);
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-        assert_eq!(xs(&v), vec![2], "{b}: {v}");
-        assert_eq!(prints(&v), init_prints(&[0, 1, 2]), "{b}: {v}");
     }
 }
 
@@ -177,7 +189,8 @@ Next == UNCHANGED x
 }
 
 /// TLC checks each initial state's invariants before Init generates the next, so Init's
-/// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1
+/// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1. The compiled
+/// searches decline the printed tuples
 #[test]
 fn init_prints_interleave_with_initial_invariant_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -189,11 +202,14 @@ fn init_prints_interleave_with_initial_invariant_prints() {
         "<<\"init\", 1>>",
         "<<\"inv\", 1>>",
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitInvPrint", &tla, cfg, b, &[]);
-        assert_eq!(code, Some(0), "{b}: {v}");
-        assert_eq!(counts(&v), (2, 4, 1), "{b}: {v}");
-        assert_eq!(prints(&v), want, "{b}: {v}");
+        if forced(b) {
+            Decline::JavaText.assert(b, code, &v);
+            continue;
+        }
+        let answer = Answer::new(0, (2, 4, 1)).prints(&want);
+        answer.assert(b, code, &v);
     }
 }
 
@@ -880,8 +896,8 @@ B == x # 3
 }
 
 /// When Init has multiple states and a later state's CONSTRAINT reads a register written by an
-/// earlier initial state's invariant, generation refuses the dependency rather than evaluating
-/// CONSTRAINT before the invariant write and keeping a state TLC prunes
+/// earlier initial state's invariant, the compiled searches, which fix no order for the reads,
+/// decline rather than evaluate CONSTRAINT before the invariant write and keep a state TLC prunes
 #[test]
 fn initial_constraint_reading_register_written_by_invariant_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -898,27 +914,17 @@ Safe == x # 2
 ";
     let cfg =
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANTS Write Safe\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "ConstraintWrongVerdict", tla, cfg, b, &[]);
-        if b == AUTO_COLD {
-            // tier 0 evaluates the CONSTRAINT on x = 1 after the invariants of x = 0 wrote the
-            // register, as TLC does: TLC 2026.11.28 (-workers 1) prunes x = 1 and passes, 1
-            // distinct of 3 generated, 2 of them initial
-            assert_eq!(code, Some(0), "{b}: {v}");
-            assert_eq!(counts(&v), (1, 3, 1), "{b}: {v}");
+        if !forced(b) {
+            // the interpreter evaluates the CONSTRAINT on x = 1 after the invariants of x = 0
+            // wrote the register, as TLC does: TLC 2026.11.28 (-workers 1) prunes x = 1 and
+            // passes, 1 distinct of 3 generated, 2 of them initial
+            Answer::new(0, (1, 3, 1)).assert(b, code, &v);
             assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
             continue;
         }
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("CONSTRAINT reads a register on an initial state"),
-            "{b}: {v}"
-        );
+        Decline::RegisterOrder.assert(b, code, &v);
     }
 }
 
@@ -1662,8 +1668,9 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
 /// `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and Init's second branch
 /// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
 /// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
-/// first, prints `"late-init"` and reports the Assert (exit 75). A `--compact` run checks Init in
-/// TLC's order too, so it stops at the division, printing nothing
+/// first, prints `"late-init"` and reports the Assert (exit 75). Init's print is an effect no
+/// compiled search is granted, so one asked for by name declines. The default check stops as
+/// TLC does under `--compact` too
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1680,9 +1687,20 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let stopped =
         serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--dfid", "3"]);
-        assert_eq!(code, Some(75), "dfid {b}: {v}");
+        if forced(b) {
+            Decline::Effects.assert(&format!("dfid {b}"), code, &v);
+            for extra in [&[][..], &["--slots", "16"], &["--compact", "64"]] {
+                let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
+                Decline::Effects.assert(&format!("bfs {b} {extra:?}"), code, &v);
+            }
+            continue;
+        }
+        let answer = Answer::new(75, (0, 0, 0))
+            .prints(&["\"late-init\""])
+            .depth_first();
+        answer.assert(&format!("dfid {b}"), code, &v);
         assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
         assert!(
             v["error"]["message"]
@@ -1690,26 +1708,27 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
                 .is_some_and(|m| m.contains("Assert")),
             "dfid {b}: {v}"
         );
-        assert_eq!(prints(&v), vec!["\"late-init\""], "dfid {b}: {v}");
         assert!(v["trace"].is_null(), "dfid {b}: {v}");
 
         for extra in [&[][..], &["--slots", "16"][..]] {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
-            assert_eq!(code, Some(75), "bfs {b} {extra:?}: {v}");
+            let answer = Answer::new(75, (0, 1, 1)).trace(&["x = 0"]);
+            answer.assert(&format!("bfs {b} {extra:?}"), code, &v);
             assert_eq!(v["error"]["kind"], "evaluation", "bfs {b} {extra:?}: {v}");
-            assert_eq!(prints(&v), Vec::<String>::new(), "bfs {b} {extra:?}: {v}");
             assert_eq!(
                 v["runner"]["stopped_bfs"], stopped,
                 "bfs {b} {extra:?}: {v}"
             );
         }
 
-        let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
-        assert_eq!(code, Some(75), "compact {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "compact {b}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "compact {b}: {v}");
-        assert_eq!(prints(&v), Vec::<String>::new(), "compact {b}: {v}");
-        assert_eq!(v["runner"]["stopped_bfs"], stopped, "compact {b}: {v}");
+        if b == AUTO_COLD {
+            let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
+            let answer = Answer::new(75, (0, 1, 1)).trace(&["x = 0"]);
+            answer.assert(&format!("compact {b}"), code, &v);
+            assert_eq!(v["error"]["kind"], "evaluation", "compact {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "compact {b}: {v}");
+            assert_eq!(v["runner"]["stopped_bfs"], stopped, "compact {b}: {v}");
+        }
     }
 }
 

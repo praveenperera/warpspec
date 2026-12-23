@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -1265,7 +1266,8 @@ Next == UNCHANGED x
     }
 }
 
-/// JSON keys and values are interned as the ASSUME reads them, before later expressions
+/// JSON keys and values are interned as the ASSUME reads them, before later expressions. Init
+/// reads another file, whose Java reader the compiled searches decline once startup has printed
 #[test]
 fn assumptions_intern_json_names_in_input_order() {
     let dir = tempdir().unwrap();
@@ -1310,14 +1312,19 @@ Next == UNCHANGED x
             .output()
             .unwrap();
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(0), "{op} {b}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
-            assert_eq!(
-                v["prints"],
-                json!([r#"<<"z_key", "a_val">>"#, "[z1 |-> 2, a1 |-> 1]"]),
-                "{b}: {v}"
-            );
-            assert!(v["trace"].is_null(), "{b}: {v}");
+            let ranked = r#"<<"z_key", "a_val">>"#;
+            if forced(b) {
+                Decline::JavaMethod("Json!JsonDeserialize").assert_after(
+                    &format!("{op} {b}"),
+                    out.status.code(),
+                    &v,
+                    &[ranked],
+                );
+                continue;
+            }
+            Answer::new(0, (1, 2, 1))
+                .prints(&[ranked, "[z1 |-> 2, a1 |-> 1]"])
+                .assert(&format!("{op} {b}"), out.status.code(), &v);
         }
     }
 }

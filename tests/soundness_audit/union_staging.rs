@@ -5,6 +5,7 @@
 //! the spec defines, such as its own `Nat` or `Seq`, is never taken for TLC's lazy set.
 //! Every verdict, count, trace and print here was confirmed with TLC 2026.11.28
 
+use crate::gen_error_class::{Answer, Decline, assert_answers, assert_verdict_declined};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, assert_verdicts, write_spec,
@@ -126,53 +127,59 @@ fn a_union_runs_its_left_operand_before_the_right_condition() {
 /// What a union's operands print comes in TLC's order, left operand first, once per
 /// evaluation: an ASSUME prints `left` then `right`, and an invariant prints each operand
 /// for each state, also the named left operand in the arm of the right one's condition
-/// taken second
+/// taken second. A compiled search asked for by name declines to print a tuple, whose text
+/// comes from its Java class
 #[test]
 fn a_union_prints_its_operands_once_in_order() {
-    assert_prints(
-        "right_cond_eval_print",
-        &spec(
-            "x' = 1",
-            "ASSUME TRUE \\in ({Print(\"left\", TRUE)} \\cup (IF Print(\"right\", TRUE) THEN {TRUE} ELSE Nat))",
-        ),
-        NO_INV_CFG,
-        Verdict::Ok(2, 3),
-        &["\"left\"  TRUE", "\"right\"  TRUE"],
+    let what = "right_cond_eval_print";
+    let tla = spec(
+        "x' = 1",
+        "ASSUME TRUE \\in ({Print(\"left\", TRUE)} \\cup (IF Print(\"right\", TRUE) THEN {TRUE} ELSE Nat))",
     );
-    assert_prints(
+    let printed = ["\"left\"  TRUE", "\"right\"  TRUE"];
+    assert_prints(what, &tla, NO_INV_CFG, Verdict::Ok(2, 3), &printed);
+    let answer = Answer::new(0, (2, 3, 2)).prints(&printed);
+    assert_answers(what, &tla, NO_INV_CFG, &[], &answer);
+    assert_verdict_declined(
         "cup_order",
         &spec(
             "x' = 1 - x",
             "Left == IF PrintT(<<\"left-\", x>>) THEN {0} ELSE {1}\nRight == IF PrintT(<<\"right-\", x>>) /\\ x = 0 THEN Nat ELSE {0}\nInv == 0 \\in (Left \\cup Right)",
         ),
         INV_CFG,
+        &[],
+        Decline::JavaText,
         Verdict::Ok(2, 3),
-        &[
+        &Answer::new(0, (2, 3, 2)).prints(&[
             "<<\"left-\", 0>>",
             "<<\"right-\", 0>>",
             "<<\"left-\", 1>>",
             "<<\"right-\", 1>>",
-        ],
+        ]),
     );
-    assert_prints(
+    assert_verdict_declined(
         "a_arm_print",
         &spec(
             "x' = 1 - x",
             "Left == IF PrintT(<<\"left\", x>>) THEN {0} ELSE {1}\nRight == IF x = 0 THEN Nat ELSE {0}\nInv == 0 \\in (Left \\cup Right)",
         ),
         INV_CFG,
+        &[],
+        Decline::JavaText,
         Verdict::Ok(2, 3),
-        &["<<\"left\", 0>>", "<<\"left\", 1>>"],
+        &Answer::new(0, (2, 3, 2)).prints(&["<<\"left\", 0>>", "<<\"left\", 1>>"]),
     );
-    assert_prints(
+    assert_verdict_declined(
         "split_left_print_right",
         &spec(
             "x' = 1 - x",
             "R == {PrintT(<<\"r\", x>>)}\nInv == TRUE \\in ((IF x = 0 THEN SUBSET {1} ELSE {TRUE}) \\cup R)",
         ),
         INV_CFG,
+        &[],
+        Decline::JavaText,
         Verdict::Ok(2, 3),
-        &["<<\"r\", 0>>", "<<\"r\", 1>>"],
+        &Answer::new(0, (2, 3, 2)).prints(&["<<\"r\", 0>>", "<<\"r\", 1>>"]),
     );
 }
 

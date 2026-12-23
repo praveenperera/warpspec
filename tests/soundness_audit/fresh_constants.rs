@@ -8,6 +8,7 @@
 //! that is the filter itself it tests unlisted, as TLC does, member against the set and then
 //! the predicate
 
+use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
 use crate::harness::run;
 use crate::support::{Verdict, arg, assert_verdict, write_spec};
 
@@ -44,7 +45,8 @@ fn interp(tla: &str, cfg: &str, others: &[(&str, &str)]) -> Option<i32> {
 /// TLC 2026.11.28 (`-workers 1`): `x` holds a use of `C` (or of `G` from `MG`), listed as the
 /// initial state is fingerprinted, and `Inv` tests the member against a use of its own, which
 /// TLC holds unlisted and stops on: exit 76 on the second state, 2 distinct of 2 generated.
-/// `--cpu-backend interp` stops as TLC does on both, whose uses are the filter itself
+/// `--cpu-backend interp` stops as TLC does on both, whose uses are the filter itself. The
+/// compiled searches test listed members alone, so asked for by name they decline
 #[test]
 fn a_use_tlc_computes_anew_is_tested_unlisted() {
     let subst = format!(
@@ -53,7 +55,12 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT C <- G\nCHECK_DEADLOCK FALSE\n";
     let want = Verdict::ErrorTrace(76, "y", &["0", "1"]);
-    assert_verdict("SubstFreshInv2", &subst, cfg, &[], want);
+    let why = Decline::LazyMembership;
+    let answer = Answer::new(76, (2, 2, 2)).trace(&[
+        "x = {<<2, 1>>, <<2, 2>>}, y = 0",
+        "x = {<<2, 1>>, <<2, 2>>}, y = 1",
+    ]);
+    assert_verdict_declined("SubstFreshInv2", &subst, cfg, &[], why, want, &answer);
     assert_eq!(
         interp(&subst, cfg, &[]),
         Some(76),
@@ -66,7 +73,8 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
         steps("G")
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT K = 2\nCHECK_DEADLOCK FALSE\n";
-    assert_verdict("ExtInstInv2", &ext_inst, cfg, &[("MG", &mg)], want);
+    let others = [("MG", mg.as_str())];
+    assert_verdict_declined("ExtInstInv2", &ext_inst, cfg, &others, why, want, &answer);
     assert_eq!(
         interp(&ext_inst, cfg, &[("MG", &mg)]),
         Some(76),

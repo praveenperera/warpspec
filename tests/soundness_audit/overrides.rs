@@ -1,5 +1,6 @@
 //! TLC applies Java overrides only to matching declarations
 
+use crate::gen_error_class::{Answer as Whole, assert_answers};
 use crate::startup_checks::{
     Answer, JAVA, NO_EFFECTS, NO_VALUES, Shown, assert_refused_everywhere, assert_tlc_or_stop,
     assert_tlc_or_stop_showing,
@@ -68,9 +69,21 @@ Inv == x = <<1>>
         spec,
         &format!("{CFG}CONSTANT SubSeqs <- Empty\n"),
         &[],
-        Answer::ForcedDecline(JAVA, &Answer::Ok(1, 2)),
+        Answer::ForcedDecline(
+            "SequencesExt!ReplaceFirstSubSeq, a Java method without a proven operand plan",
+            &Answer::Ok(1, 2),
+        ),
+    );
+    assert_answers(
+        "sequence fallback",
+        spec,
+        &format!("{CFG}CONSTANT SubSeqs <- Empty\n"),
+        &[],
+        &Whole::new(0, (1, 2, 1)),
     );
 
+    let is_prefix = "SequencesExt!IsPrefix, a Java method without a proven operand plan";
+    let contains = "SequencesExt!Contains, a Java method without a proven operand plan";
     // the sequence length changes at runtime. Java compares only present
     // elements, stopping at the first mismatch or the first hit
     let spec = r#"---- MODULE M ----
@@ -96,10 +109,16 @@ Inv == /\ IsPrefix(x,x)
         spec,
         CFG,
         &[],
-        Answer::ForcedDecline(JAVA, &Answer::Ok(4, 5)),
+        Answer::ForcedDecline(is_prefix, &Answer::Ok(4, 5)),
     );
+    let whole = Whole::new(0, (4, 5, 4));
+    assert_answers("sequence predicates", spec, CFG, &[], &whole);
 
-    for call in ["IsPrefix(x, <<>>)", "IsPrefix(<<>>, x)", "Contains(x, 1)"] {
+    for (call, why) in [
+        ("IsPrefix(x, <<>>)", is_prefix),
+        ("IsPrefix(<<>>, x)", is_prefix),
+        ("Contains(x, 1)", contains),
+    ] {
         let spec = format!(
             "---- MODULE M ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = [a |-> 1]\nNext == x' = x\nInv == {call}\n====\n"
         );
@@ -109,13 +128,15 @@ Inv == /\ IsPrefix(x,x)
             CFG,
             &[],
             Answer::ForcedDecline(
-                JAVA,
+                why,
                 &Answer::Error {
                     exit: 75,
                     trace: &["[a |-> 1]"],
                 },
             ),
         );
+        let whole = Whole::new(75, (1, 1, 1)).trace(&["x = [a |-> 1]"]);
+        assert_answers(call, &spec, CFG, &[], &whole);
     }
 }
 
@@ -157,7 +178,17 @@ Inv == /\ x = <<1, 1, 1, 1, 1>>
         spec,
         &format!("{CFG}CONSTANT RandomSetOfSubsets <- Draw\n"),
         &[],
-        Answer::ForcedDecline(JAVA, &Answer::Ok(1, 2)),
+        Answer::ForcedDecline(
+            "Bitwise!And, a Java method without a proven operand plan",
+            &Answer::Ok(1, 2),
+        ),
+    );
+    assert_answers(
+        "source wrapper",
+        spec,
+        &format!("{CFG}CONSTANT RandomSetOfSubsets <- Draw\n"),
+        &[],
+        &Whole::new(0, (1, 2, 1)),
     );
 }
 
@@ -985,8 +1016,13 @@ fn a_scoped_replacement_of_a_java_method_keeps_the_method_for_another_name() {
         tla,
         cfg,
         &[],
-        Answer::ForcedDecline(JAVA, &Answer::Ok(1, 2)),
+        Answer::ForcedDecline(
+            "TLCExt!TLCFP, a Java method without a proven operand plan",
+            &Answer::Ok(1, 2),
+        ),
     );
+    let whole = Whole::new(0, (1, 2, 1));
+    assert_answers("Other <- TLCFP", tla, cfg, &[], &whole);
 }
 
 /// TLC's cfg reader adds a row `F(1) = 99` to the value an earlier `F = 7` gave and stops on

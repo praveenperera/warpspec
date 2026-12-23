@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::AUTO_COLD;
 use crate::support::{
     BACKENDS, Ends, Expect, Tlc, assert_every_run, assert_promoted, between, check, ends_as, tlc,
@@ -84,15 +85,31 @@ const ORD: &str = "Ord == [a |-> 0, b |-> 0, c |-> 0, d |-> 0, p |-> 0, q |-> 0]
 /// The cold default check answers as tier 0 does, which must be TLC's answer; a compiled
 /// backend gives TLC's answer too or stops, unsupported, with no totals
 fn follows_tlc(case: &Case<'_>) {
+    follows_tlc_or_declines(case, None);
+}
+
+/// Runs `case` as [`follows_tlc`] does. Where `why` is given, each compiled backend asked for
+/// by name declines it for that reason instead, and the default check and the interpreter
+/// report the depth beside it
+fn follows_tlc_or_declines(case: &Case<'_>, why: Option<(Decline, u32)>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.tla);
     write_spec(d, case.name, &tla, case.cfg);
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(why.map(|_| "interp")) {
         let mut args = case.args.to_vec();
         args.push(case.name);
         let (code, text) = tlc(d, b, &args);
         let at = format!("{} on {b}", case.name);
+        if let Some((why, depth)) = why {
+            if forced(b) {
+                why.assert_tlc(&at, code, &text);
+                continue;
+            }
+            let depth = format!("The depth of the complete state graph search is {depth}.");
+            assert!(text.lines().any(|l| l == depth), "{at}: {text}");
+            assert!(!text.contains("State 1:"), "{at}: {text}");
+        }
         if b != AUTO_COLD
             && code == Some(1)
             && text.contains("warpspec stopped while generating its model")
@@ -263,7 +280,7 @@ fn a_kept_state_holds_its_records_normalized() {
 /// States that cross the parallel workers' wire keep their records normalized
 #[test]
 fn records_crossing_the_parallel_wire_stay_normalized() {
-    follows_tlc(&Case {
+    let case = Case {
         name: "ParRecStr",
         tla: "EXTENDS TLC, Naturals\nOrd == [a |-> 0, b |-> 0]\nVARIABLES i, j, r\n\
               Init == i \\in 1..64 /\\ j = 0 /\\ r = [b |-> 1, a |-> 2]\n\
@@ -276,7 +293,20 @@ fn records_crossing_the_parallel_wire_stay_normalized() {
         prints: &[],
         totals: Some("320 states generated, 256 distinct states found, 0 states left on queue."),
         trace: None,
-    });
+    };
+    let why = Decline::JavaText;
+    follows_tlc_or_declines(&case, Some((why, 4)));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.tla);
+    let (spec, cfg) = write_spec(dir.path(), case.name, &tla, case.cfg);
+    for b in EVERY_BACKEND {
+        let (code, v) = check(&spec, &cfg, b, &["--threads".into(), "4".into()]);
+        if forced(b) {
+            why.assert(b, code, &v);
+        } else {
+            Answer::new(0, (256, 320, 4)).assert(b, code, &v);
+        }
+    }
 }
 
 /// An ALIAS that chooses from a record set shows the set's normalized member, alone and

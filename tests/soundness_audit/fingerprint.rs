@@ -2,6 +2,7 @@
 //! `{1, TRUE}`, stops TLC with an error where a successor the search keeps holds it, and
 //! stops it computing the initial states where an initial state does
 
+use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
 use crate::support::{Verdict, assert_verdict, assert_verdict_past};
 
 /// The module `M` with `vars`, `init` and `next`
@@ -14,17 +15,20 @@ fn spec(vars: &str, init: &str, next: &str) -> String {
 const CFG: &str = "INIT Init\nNEXT Next\n";
 
 /// TLC: a successor holding `{1, TRUE}` fails to fingerprint (exit 75), whether the set is
-/// written out or chosen as the state reads
+/// written out or chosen as the state reads. No order sorts the set's members, so the compiled
+/// searches decline it
 #[test]
 fn a_successor_holding_an_unordered_set_is_an_error() {
-    assert_verdict(
+    assert_verdict_declined(
         "literal",
         &spec("x", "x = {}", "x' = {1, TRUE}"),
         CFG,
         &[],
+        Decline::MixedSet,
         Verdict::Error(75),
+        &Answer::new(75, (1, 2, 1)).trace(&["x = {}"]),
     );
-    assert_verdict(
+    assert_verdict_declined(
         "chosen",
         &spec(
             "x, s",
@@ -33,7 +37,9 @@ fn a_successor_holding_an_unordered_set_is_an_error() {
         ),
         CFG,
         &[],
+        Decline::MixedSet,
         Verdict::Error(75),
+        &Answer::new(75, (1, 2, 1)).trace(&["s = {}, x = 0"]),
     );
 }
 
@@ -88,7 +94,7 @@ crate::support::case_tests! {
 }
 
 fn check_view((expr, want): (&str, ViewResult)) {
-    use crate::harness::{counts, json, run};
+    use crate::harness::{AUTO_COLD, json, run};
     use crate::support::{arg, write_spec};
 
     let view_spec = |expr: &str| {
@@ -113,33 +119,41 @@ fn check_view((expr, want): (&str, ViewResult)) {
         let out = run(&args);
         (out.status.code(), json(&out))
     };
-    // VIEW models run on the rustc CPU runner (exact and --no-trace) and on the JIT
+    // the compiled search orders the view's members before the search, so asked for by name it
+    // declines whether TLC's fingerprint meets the incomparable pair or not
+    let tla = view_spec(expr);
+    let declined = || {
+        for backend in ["jit", "rustc"] {
+            for extra in [&[][..], &["--no-trace"][..]] {
+                let (code, v) = run_view(&tla, backend, extra);
+                Decline::MixedSet.assert(&format!("{expr} on {backend} {extra:?}"), code, &v);
+            }
+        }
+    };
+    let answers = [AUTO_COLD, "interp"]
+        .into_iter()
+        .flat_map(|b| [(b, &[][..]), (b, &["--no-trace"][..])]);
     match want {
         ViewResult::Empty => {
-            let tla = view_spec(expr);
-            for (mode, extra) in [("exact", &[][..]), ("no-trace", &["--no-trace"][..])] {
-                let (code, v) = run_view(&tla, "rustc", extra);
-                assert_eq!(code, Some(0), "{expr} on rustc {mode}: {v}");
-                assert_eq!(v["result"], "ok", "{expr} on rustc {mode}: {v}");
-                let (d, g, _) = counts(&v);
-                assert_eq!((d, g), (1, 2), "{expr} on rustc {mode}: {v}");
+            declined();
+            for (backend, extra) in answers {
+                let (code, v) = run_view(&tla, backend, extra);
+                let at = format!("{expr} on {backend} {extra:?}");
+                Answer::new(0, (1, 2, 1)).assert(&at, code, &v);
+                assert_eq!(v["result"], "ok", "{at}: {v}");
             }
-            let (code, v) = run_view(&tla, "jit", &[]);
-            assert_eq!(code, Some(0), "{expr} on jit: {v}");
-            let (d, g, _) = counts(&v);
-            assert_eq!((d, g), (1, 2), "{expr} on jit: {v}");
         }
         ViewResult::FingerprintError => {
-            let tla = view_spec(expr);
-            for (mode, extra) in [("exact", &[][..]), ("no-trace", &["--no-trace"][..])] {
-                let (code, v) = run_view(&tla, "rustc", extra);
-                assert_eq!(code, Some(75), "{expr} on rustc {mode}: {v}");
+            declined();
+            for (backend, extra) in answers {
+                let (code, v) = run_view(&tla, backend, extra);
+                let at = format!("{expr} on {backend} {extra:?}");
+                Answer::new(75, (0, 1, 1)).assert(&at, code, &v);
+                assert!(v["violation"].is_null(), "{at}: {v}");
             }
-            let (code, v) = run_view(&tla, "jit", &[]);
-            assert_eq!(code, Some(75), "{expr} on jit: {v}");
         }
         ViewResult::Constant => {
-            assert_verdict(expr, &view_spec(expr), cfg, &[], Verdict::Error(151));
+            assert_verdict(expr, &tla, cfg, &[], Verdict::Error(151));
         }
     }
 }

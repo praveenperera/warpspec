@@ -9,6 +9,7 @@
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline};
 use crate::harness::{AUTO_COLD, json as parse, run};
 use crate::support::{Run, arg, check_every_run, tlc, write_spec};
 
@@ -111,8 +112,8 @@ fn substituted_write_spec(key: &str) -> String {
 
 /// TLC computes `D` at each use of `C` under `C <- D`, numeric and named key alike, so
 /// the second use writes again (exit 0, 5 distinct, 10 generated), where a named write in
-/// a plain definition folds at startup. Compiled runs refuse a named register or a register
-/// write under `--compact`; every run that answers gives TLC's counts
+/// a plain definition folds at startup. Every compiled run declines the registers, whose order
+/// it does not fix; every run that answers gives TLC's counts
 #[test]
 fn a_substituted_definition_writes_its_register_at_each_use() {
     for key in ["1", "\"s:d\""] {
@@ -132,9 +133,11 @@ fn a_substituted_definition_writes_its_register_at_each_use() {
                 assert_stop(&at, code, &v, kind, "", false);
                 continue;
             }
-            assert_eq!(code, Some(0), "{at}");
-            let [d, g, _] = totals(&at, &v);
-            assert_eq!((d, g), (5, 10), "{at}");
+            if matches!(run, Run::Jit | Run::Rustc) {
+                Decline::RegisterOrder.assert(&at, code, &v);
+                continue;
+            }
+            Answer::new(0, (5, 10, 5)).assert(&at, code, &v);
         }
     }
 }
@@ -371,12 +374,13 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
 /// Without `-continue` TLC stops at the deadlock (exit 11; 3, 3, 1) and replays the
 /// `_POSSIBLE` witnesses it counted: `Seen`, generated beside the deadlocked state, holds and
 /// the POSTCONDITION runs (`<<"POST", 0>>`), while an unwitnessed `Never` prints
-/// `[Never |-> 0]` and fails before the POSTCONDITION
+/// `[Never |-> 0]` and fails before the POSTCONDITION. The witnesses are counted with a Java
+/// method no compiled search has a proven operand order for, so the exact ones decline
 #[test]
 fn a_deadlock_replays_possible_witnesses_before_finalizers() {
     for (possible, outcome, printed) in [
-        ("Seen", "true", json!(["<<\"POST\", 0>>"])),
-        ("Never", "false", json!(["[Never |-> 0]"])),
+        ("Seen", "true", ["<<\"POST\", 0>>"]),
+        ("Never", "false", ["[Never |-> 0]"]),
     ] {
         let cfg = format!(
             "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\n_POSSIBLE {possible}\n"
@@ -389,9 +393,15 @@ fn a_deadlock_replays_possible_witnesses_before_finalizers() {
                 assert_stop(&at, code, &v, "usage", only, false);
                 continue;
             }
-            assert_eq!(code, Some(11), "{at}");
+            if matches!(run, Run::Jit | Run::Rustc) {
+                Decline::JavaMethod("TLCExt!TLCGetOrDefault").assert(&at, code, &v);
+                continue;
+            }
+            Answer::new(11, (3, 3, 2))
+                .prints(&printed)
+                .trace(&["double = 0, x = 0", "double = 2, x = 1"])
+                .assert(&at, code, &v);
             assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
-            assert_eq!(trace(&v), alias_trace(), "{at}");
             let checked = &v["postcondition"]["checked"];
             assert_eq!(checked[0]["kind"], "possible", "{at}");
             assert_eq!(checked[0]["outcome"], outcome, "{at}");
@@ -401,7 +411,7 @@ fn a_deadlock_replays_possible_witnesses_before_finalizers() {
                 Some(if outcome == "true" { 2 } else { 1 }),
                 "{at}"
             );
-            assert_eq!(v["postcondition"]["printed"], printed, "{at}");
+            assert_eq!(v["postcondition"]["printed"], json!(printed), "{at}");
         }
     }
 }
@@ -681,7 +691,13 @@ fn the_alias_replays_the_startup_draw() {
                 assert_eq!(v["error"]["kind"], "runner", "{at}");
                 assert!(v["trace"].is_null() && v["compiled_bfs"].is_null(), "{at}");
             }
-            Run::Interp | Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
+            // the steps print tuples, whose text TLC builds from their Java class
+            Run::Jit | Run::Rustc => {
+                let drawn = v["prints"][0].as_str().unwrap_or_default().to_string();
+                assert!(drawn.starts_with("<<\"POST\", "), "{at}");
+                Decline::JavaText.assert_after(&at, code, &v, &[&drawn]);
+            }
+            Run::Interp | Run::AutoCold | Run::AutoWarm => {
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
                 let states = trace(&v).expect(&at);
@@ -701,6 +717,9 @@ fn the_alias_replays_the_startup_draw() {
                     ]),
                     "{at}"
                 );
+                let stopped = &v["stopped_bfs"];
+                let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
+                assert_eq!(given, [Some(3); 3], "{at}");
             }
         }
     }
@@ -1349,7 +1368,8 @@ Next == x < 5 /\ PrintT(<<"next", x>>) /\ x' = x + 1
 
 /// TLC prints `"start"` and then each step (exit 0; 6 distinct). A table of three slots
 /// stops each run that searches once it is full, with the startup print and the steps
-/// before it, as the interpreter does too
+/// before it, as the interpreter does too. The steps print tuples, whose text TLC builds from
+/// their Java class, so the compiled searches decline after the startup print
 #[test]
 fn a_full_table_keeps_the_startup_prints() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
@@ -1357,11 +1377,11 @@ fn a_full_table_keeps_the_startup_prints() {
         check_every_run(STARTUP_PRINT, cfg, &[], &["--threads", "1", "--slots", "3"])
     {
         let at = format!("{run:?}: {v}");
-        assert_eq!(code, Some(1), "{at}");
-        assert_eq!(v["prints"][0], "\"start\"", "{at}");
-        if matches!(run, Run::JitCompact | Run::JitSpill) {
+        if compiled(run) {
+            Decline::JavaText.assert_after(&at, code, &v, &["\"start\""]);
             continue;
         }
+        assert_eq!(code, Some(1), "{at}");
         assert_eq!(v["error"]["kind"], "capacity", "{at}");
         let steps = json!([
             "\"start\"",
@@ -1370,6 +1390,7 @@ fn a_full_table_keeps_the_startup_prints() {
             "<<\"next\", 2>>"
         ]);
         assert_eq!(v["prints"], steps, "{at}");
+        assert!(v["violation"].is_null() && v["trace"].is_null(), "{at}");
     }
 }
 

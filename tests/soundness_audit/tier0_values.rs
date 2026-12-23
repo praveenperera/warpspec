@@ -14,6 +14,7 @@
 
 use serde_json::json;
 
+use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
 use crate::harness::AUTO_COLD;
 use crate::support::{Expect, Tlc, assert_every_run, assert_tlc};
 
@@ -40,29 +41,28 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
 
 #[test]
 fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
-    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv on every run
+    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv. A compiled search asked
+    // for by name declines, as the set's text comes from its Java class
     let init = [json!({ "x": 0 })];
-    assert_every_run(
+    assert_every_run_declined(
         "ForceInterval",
         &[],
-        &Expect::everywhere(Tlc::Violated("Inv", &init)),
+        Decline::JavaText,
+        Tlc::Violated("Inv", &init),
+        &Answer::initial(12, &["x = 0"]),
     );
     // TLC shows x = 1..2 as written, and IntervalTrace's two states as intervals
-    let cases: &[(&str, &[&str])] = &[
-        ("KeepInterval", &["1..2"]),
-        ("IntervalTrace", &["1..2", "1..3"]),
+    let cases = [
+        ("KeepInterval", Answer::initial(12, &["x = 1..2"])),
+        (
+            "IntervalTrace",
+            Answer::new(12, (2, 2, 2)).trace(&["x = 1..2", "x = 1..3"]),
+        ),
     ];
-    for &(module, shown) in cases {
-        for backend in ["interp", "auto"] {
+    for (module, answer) in cases {
+        for backend in ["interp", AUTO_COLD, "auto"] {
             let (code, v) = crate::support::check_fixture(module, backend);
-            assert_eq!(code, Some(12), "{module} under {backend}: {v}");
-            let got: Vec<&str> = v["trace"]
-                .as_array()
-                .expect("a trace")
-                .iter()
-                .map(|s| s["tla"]["x"].as_str().expect("x's TLA+ text"))
-                .collect();
-            assert_eq!(got, shown, "{module} under {backend}: {v}");
+            answer.assert(&format!("{module} under {backend}"), code, &v);
         }
     }
 }

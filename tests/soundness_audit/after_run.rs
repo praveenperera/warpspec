@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, tlc, write_spec};
 
@@ -271,7 +272,9 @@ Inv == x = 0
 }
 
 /// TLC picks its fingerprint polynomial at random unless -fp gives one, so `warpspec check`,
-/// which takes no -fp, refuses to read it, and still reads the config record's other fields
+/// which takes no -fp, refuses to read it, and still reads the config record's other fields. A
+/// compiled search asked for by name declines the random one as it does TLC's registers, but
+/// no search changes the mode, so each must read it
 #[test]
 fn a_random_fingerprint_is_refused_and_the_other_fields_read() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -288,16 +291,22 @@ Inv == x = {value}
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for b in BACKENDS {
-        let (code, v) = check(dir.path(), "Fp", &spec("mode", "\"bfs\""), cfg, b);
-        assert_eq!(code, Some(0), "{b}: {v}");
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "Fp", &spec("fingerprint", "\"0\""), cfg, b);
+        if forced(b) {
+            Decline::RegisterOrder.assert(b, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert!(
             v.to_string()
                 .contains("TLC picks its fingerprint polynomial at random"),
             "{b}: {v}"
         );
+    }
+    for b in EVERY_BACKEND {
+        let (code, v) = check(dir.path(), "Fp", &spec("mode", "\"bfs\""), cfg, b);
+        Answer::new(0, (1, 2, 1)).assert(b, code, &v);
     }
 }
 

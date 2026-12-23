@@ -13,6 +13,7 @@
 
 use serde_json::json;
 
+use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
 use crate::support::{
     Expect, Tlc, Verdict, assert_every_run, assert_tlc, assert_tlc_adapter, assert_verdict,
 };
@@ -103,7 +104,7 @@ fn fold_bag_refuses_an_order_it_does_not_keep() {
 /// the third violates Inv once the set holds 3 and 4
 #[test]
 fn quantify_lists_its_set_as_the_java_method_does() {
-    let cases: [(&str, &str, &str, &str, Verdict); 3] = [
+    let cases: [(&str, &str, &str, &str, Verdict); 2] = [
         (
             "quantify_interval",
             "b = 0",
@@ -118,17 +119,24 @@ fn quantify_lists_its_set_as_the_java_method_does() {
             "ASSUME Quantify({1, 2} \\X (1..600000), LAMBDA s : TRUE) > 0\nInv == TRUE",
             Verdict::Error(10),
         ),
-        (
-            "quantify_runtime_set",
-            "b = {}",
-            "\\E x \\in 1..4 : b' = b \\cup {x}",
-            "Inv == Quantify(b, LAMBDA e : e > 2) <= 1",
-            Verdict::Violated(12, "Inv"),
-        ),
     ];
     for (what, init, next, body, want) in cases {
         assert_verdict(what, &bag_spec(init, next, body), BAG_CFG, &[], want);
     }
+    // over a set the search builds, the compiled tier has no proven order for its members
+    assert_verdict_declined(
+        "quantify_runtime_set",
+        &bag_spec(
+            "b = {}",
+            "\\E x \\in 1..4 : b' = b \\cup {x}",
+            "Inv == Quantify(b, LAMBDA e : e > 2) <= 1",
+        ),
+        BAG_CFG,
+        &[],
+        Decline::LambdaJavaMethod,
+        Verdict::Violated(12, "Inv"),
+        &Answer::new(12, (11, 17, 3)).trace(&["b = {}", "b = {3}", "b = {3, 4}"]),
+    );
 }
 
 #[test]

@@ -8,10 +8,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, assert_verdict_declined, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Verdict, arg, assert_spill_refuses_prints, assert_verdict, assert_verdicts,
-    check_modes, write_spec,
+    BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
 };
 
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside `helper`
@@ -458,7 +458,7 @@ fn startup_names_are_checked_as_tlc_does() {
 
 /// TLC sorts the left side of `\subseteq` before it tests any element, and fails on two it
 /// cannot compare, a Boolean beside an integer or two differently typed model values, so
-/// each NEXT fails on the first state (exit 75)
+/// each NEXT fails on the first state (exit 75). The compiled searches decline such a set
 #[test]
 fn subseteq_sorts_its_left_side_first() {
     for (set, of) in [
@@ -471,9 +471,15 @@ fn subseteq_sorts_its_left_side_first() {
             "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nCONSTANTS A, B, C\nInit == x = 0\nNext == ~({set} \\subseteq {of}) /\\ x' = x\n====\n"
         );
         let cfg = "INIT Init\nNEXT Next\nCONSTANT A = a_1\nCONSTANT B = b_1\nCONSTANT C = b_2\n";
-        for b in BACKENDS {
+        for b in EVERY_BACKEND {
             for (at, (code, v)) in check_modes(&tla, cfg, &[], b) {
-                assert_eq!(code, Some(75), "{set} on {at}: {v}");
+                let at = format!("{set} on {at}");
+                if forced(b) {
+                    Decline::MixedSet.assert(&at, code, &v);
+                    continue;
+                }
+                let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
+                answer.assert(&at, code, &v);
             }
         }
     }
@@ -483,7 +489,8 @@ fn subseteq_sorts_its_left_side_first() {
 /// it never normalizes `{TRUE, 1}` there: against `{}` or an untyped model value no member
 /// compares it, and the subset is FALSE (exit 0, 2 distinct, 3 generated), while against
 /// `{0}`'s set TLC compares the two sets and stops, on the first state checked (exit 75)
-/// or on the step to `x = 1` (exit 76)
+/// or on the step to `x = 1` (exit 76). No order sorts `{TRUE, 1}`, so the compiled searches
+/// decline each
 #[test]
 fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
     let spec = |guard: &str, of: &str| {
@@ -492,20 +499,27 @@ fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nINVARIANT Inv\n";
-    for (guard, of, want) in [
-        ("x = 0", "{}", Verdict::Ok(2, 3)),
-        ("x = 1", "{}", Verdict::Ok(2, 3)),
-        ("x = 0", "{m}", Verdict::Ok(2, 3)),
-        ("x = 1", "{m}", Verdict::Ok(2, 3)),
-        ("x = 0", "{{0}}", Verdict::ErrorTrace(76, "x", &["0", "1"])),
-        ("x = 1", "{{0}}", Verdict::Error(75)),
-        (
-            "x = 0",
-            "{{0, 2, 3}}",
-            Verdict::ErrorTrace(76, "x", &["0", "1"]),
-        ),
+    let passes = (Verdict::Ok(2, 3), Answer::new(0, (2, 3, 2)));
+    let at_first = (
+        Verdict::Error(75),
+        Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
+    );
+    let at_step = (
+        Verdict::ErrorTrace(76, "x", &["0", "1"]),
+        Answer::new(76, (2, 2, 2)).trace(&["x = 0", "x = 1"]),
+    );
+    for (guard, of, (want, answer)) in [
+        ("x = 0", "{}", passes),
+        ("x = 1", "{}", passes),
+        ("x = 0", "{m}", passes),
+        ("x = 1", "{m}", passes),
+        ("x = 0", "{{0}}", at_step),
+        ("x = 1", "{{0}}", at_first),
+        ("x = 0", "{{0, 2, 3}}", at_step),
     ] {
-        assert_verdict(&format!("{guard} / {of}"), &spec(guard, of), cfg, &[], want);
+        let what = format!("{guard} / {of}");
+        let why = Decline::MixedSet;
+        assert_verdict_declined(&what, &spec(guard, of), cfg, &[], why, want, &answer);
     }
 }
 
@@ -1127,8 +1141,8 @@ fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
 /// state, as `TLCGet` does: then at each use. A declared constant named `Trace`, without
 /// TLCExt, is the cfg's value and no such operator. TLC 2026.11.28 prints once for the
 /// constant and once per distinct state for `TLCGet`. The constant prints once at startup, so
-/// `--spill` checks it too, while `--spill` refuses the `TLCGet` model, whose invariant prints
-/// as the search runs
+/// every storage mode checks it, while the compiled searches fix no order for the level's reads
+/// and decline the `TLCGet` model
 #[test]
 fn a_constant_named_like_a_state_reading_operator_stays_constant() {
     let head = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES x\n";
@@ -1136,7 +1150,7 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
     let constant = format!("{head}CONSTANT Trace\nD == PrintT(<<\"D\", Trace>>)\n{tail}");
     let level = format!("{head}D == PrintT(<<\"D\", TLCGet(\"level\")>>)\n{tail}");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (at, (code, v)) in check_modes(&constant, &format!("CONSTANT Trace = 5\n{cfg}"), &[], b)
         {
             assert_eq!(code, Some(0), "constant {at}: {v}");
@@ -1148,17 +1162,14 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
             );
         }
         for (at, (code, v)) in check_modes(&level, cfg, &[], b) {
-            if at.ends_with(" spill") {
-                assert_spill_refuses_prints(&format!("level {at}"), code, &v);
+            let at = format!("level {at}");
+            if forced(b) {
+                Decline::RegisterOrder.assert(&at, code, &v);
                 continue;
             }
-            assert_eq!(code, Some(0), "level {at}: {v}");
-            assert_eq!(counts(&v), (3, 6, 1), "level {at}: {v}");
-            assert_eq!(
-                v["prints"],
-                serde_json::json!(["<<\"D\", 1>>", "<<\"D\", 1>>", "<<\"D\", 1>>"]),
-                "level {at}: {v}"
-            );
+            Answer::new(0, (3, 6, 1))
+                .prints(&["<<\"D\", 1>>", "<<\"D\", 1>>", "<<\"D\", 1>>"])
+                .assert(&at, code, &v);
         }
     }
 }

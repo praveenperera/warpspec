@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
 use crate::harness::{AUTO_COLD, counts, json, warpspec};
 use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
 
@@ -193,44 +194,50 @@ Next == UNCHANGED x
 Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
 ",
     );
-    check_all_modes(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
-        assert_eq!(code, Some(12), "{at}: {v}");
+    check_every_mode(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
+        if forced_run(at) {
+            Decline::JavaMethod("Json!ToJson").assert(at, code, v);
+            return;
+        }
+        Answer::initial(12, &["x = \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\""]).assert(at, code, v);
         assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-        assert_eq!(
-            trace_of(v, "x"),
-            ["\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\""],
-            "{at}: {v}"
-        );
     });
     // each holds in TLC: 2 states generated, 1 distinct, depth 1
-    for (name, init, expect) in [
+    let json = Decline::JavaMethod("Json!ToJson");
+    for (name, why, init, expect) in [
         (
             "FreshJson",
+            json,
             "ToJson([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
         (
             "FreshString",
+            Decline::JavaText,
             "ToString([alpha |-> 1, zeta |-> 2])",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshObject",
+            Decline::JavaMethod("Json!ToJsonObject"),
             "ToJsonObject([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
         (
             "NormalizedJson",
+            json,
             "ToJson(R)",
             "\"{\\\"zeta\\\":2,\\\"alpha\\\":1}\"",
         ),
         (
             "FreshOperator",
+            Decline::JavaText,
             "ToString(Mk(1))",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshNested",
+            json,
             "ToJson(<<[alpha |-> 1, zeta |-> 2], R, [n |-> [alpha |-> 1, zeta |-> 2]]>>)",
             "\"[{\\\"alpha\\\":1,\\\"zeta\\\":2},{\\\"zeta\\\":2,\\\"alpha\\\":1},{\\\"n\\\":{\\\"alpha\\\":1,\\\"zeta\\\":2}}]\"",
         ),
@@ -239,9 +246,12 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
             name,
             &format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {expect}\n"),
         );
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if forced_run(at) {
+                why.assert(at, code, v);
+                return;
+            }
+            Answer::new(0, (1, 2, 1)).assert(at, code, v);
         });
     }
     // `PrintT` deep-normalizes a copy before it prints, as TLC prints
@@ -262,8 +272,8 @@ Inv == TRUE
 }
 
 /// A LET name TLC holds lazily may be normalized before `ToString` reads it, so where a
-/// record with its fields is built out of TLC's order the generator stops rather than guess.
-/// TLC prints `[alpha |-> 1, zeta |-> 2]` here, its LET value never compared
+/// record with its fields is built out of TLC's order the compiled search declines rather than
+/// guess. TLC prints `[alpha |-> 1, zeta |-> 2]` here, its LET value never compared
 #[test]
 fn a_record_held_either_way_stops_the_check() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -276,20 +286,12 @@ Next == UNCHANGED x
 Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
 ",
     );
-    check_all_modes(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
-        if at.contains(AUTO_COLD) {
+    check_every_mode(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
+        if !forced_run(at) {
             // tier-0 interpreter preserves TLC's written record order and matches TLC directly
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                msg.contains("[\"alpha\", \"zeta\"]")
-                    && msg.contains("cannot tell which TLC prints"),
-                "{at}: {v}"
-            );
+            Decline::JavaText.assert(at, code, v);
         }
     });
 }
@@ -640,32 +642,23 @@ fn svg_records_held_either_way_stop_the_check() {
     ];
     for (name, body) in &cases {
         let tla = format!("---- MODULE {name} ----\n{SVG_HEAD}{body}====\n");
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            if at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if !forced_run(at) {
                 // tier-0 interpreter preserves TLC's record order and matches TLC directly
                 if *name == "SvgFalsePass" {
-                    assert_eq!(code, Some(12), "{name} {at}: {v}");
+                    Answer::initial(12, &["x = \"<g alpha='1' zeta='2'></g>\""])
+                        .assert(at, code, v);
                     assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
-                    assert_eq!(
-                        trace_of(v, "x"),
-                        ["\"<g alpha='1' zeta='2'></g>\""],
-                        "{name} {at}: {v}"
-                    );
                 } else {
-                    assert_eq!(code, Some(0), "{name} {at}: {v}");
-                    assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+                    Answer::new(0, (1, 2, 1)).assert(at, code, v);
                 }
             } else {
-                assert_eq!(code, Some(1), "{name} {at}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+                let method = match *name {
+                    "CsvSvgLetNested" => "CSV!CSVRead",
+                    _ => "SVG!SVGElemToString",
+                };
+                Decline::JavaMethod(method).assert(&format!("{name} {at}"), code, v);
                 assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
-                let msg = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    msg.contains("SVGElemToString")
-                        && msg.contains("[\"alpha\", \"zeta\"]")
-                        && msg.contains("cannot tell which TLC prints"),
-                    "{name} {at}: {v}"
-                );
             }
         });
     }
@@ -699,9 +692,13 @@ fn svg_records_held_either_way_stop_the_check() {
             "---- MODULE {name} ----\n{SVG_HEAD}{}====\n",
             state(&init, normalized)
         );
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(0), "{name} {at}: {v}");
-            assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if forced_run(at) {
+                let draws = Decline::JavaMethod("SVG!SVGElemToString");
+                draws.assert(&format!("{name} {at}"), code, v);
+                return;
+            }
+            Answer::new(0, (1, 2, 1)).assert(at, code, v);
         });
     }
 }
@@ -769,27 +766,16 @@ Inv == x = \"<g zeta='2' alpha='1'></g>\"
     ];
     for (name, before, init) in &refused {
         let tla = spec(name, before, init);
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            if at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            // startup computes the constant Draw as TLC does, so every search has its text
+            if !forced_run(at) || *name == "SvgLetShadow" {
                 // tier-0 interpreter preserves TLC's record order and matches TLC directly
-                assert_eq!(code, Some(12), "{name} {at}: {v}");
+                Answer::initial(12, &["x = \"<g alpha='1' zeta='2'></g>\""]).assert(at, code, v);
                 assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
-                assert_eq!(
-                    trace_of(v, "x"),
-                    ["\"<g alpha='1' zeta='2'></g>\""],
-                    "{name} {at}: {v}"
-                );
             } else {
-                assert_eq!(code, Some(1), "{name} {at}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+                let draws = Decline::JavaMethod("SVG!SVGElemToString");
+                draws.assert(&format!("{name} {at}"), code, v);
                 assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
-                let msg = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    msg.contains("SVGElemToString")
-                        && msg.contains("[\"alpha\", \"zeta\"]")
-                        && msg.contains("cannot tell which TLC prints"),
-                    "{name} {at}: {v}"
-                );
             }
         });
     }
@@ -799,9 +785,12 @@ Inv == x = \"<g zeta='2' alpha='1'></g>\"
         &build,
         &format!("SVGElemToString(Build(IF TRUE THEN {combined} ELSE {attrs}))"),
     );
-    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        assert_eq!(code, Some(0), "{name} {at}: {v}");
-        assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+    check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+        if !forced_run(at) {
+            Answer::new(0, (1, 2, 1)).assert(at, code, v);
+        } else {
+            Decline::JavaMethod("SVG!SVGElemToString").assert(at, code, v);
+        }
     });
 }
 
@@ -995,7 +984,7 @@ Inv == x # BB
 /// it computes at startup on G alone, so each use of F computes G's body again, whatever
 /// F's own level: TLC 2026.11.28 prints `G H G` for one use and `G H G G G` for three, and
 /// evaluates `INVARIANT F` on each of two states (`G H G G`). Tier 0 computes G at each use;
-/// the compiled pipeline, which keeps one value for both, refuses
+/// the compiled search, which may print nothing, refuses once startup has printed
 #[test]
 fn a_replaced_definition_computes_its_replacement_at_each_use() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1006,40 +995,35 @@ fn a_replaced_definition_computes_its_replacement_at_each_use() {
             "StateUsePrint",
             "F == x\nInit == x = 0 /\\ F\nNext == UNCHANGED x\n",
             "",
-            &["G", "H", "G"][..],
+            &["\"G\"", "\"H\"", "\"G\""][..],
             (1, 2),
         ),
         (
             "ConstUsePrint",
             "F == 0\nInit == x = 0 /\\ F /\\ F\nNext == UNCHANGED x /\\ F\n",
             "",
-            &["G", "H", "G", "G", "G"][..],
+            &["\"G\"", "\"H\"", "\"G\"", "\"G\"", "\"G\""][..],
             (1, 2),
         ),
         (
             "InvUsePrint",
             "F == TRUE\nInit == x \\in {0, 1}\nNext == UNCHANGED x\n",
             "INVARIANT F\n",
-            &["G", "H", "G", "G"][..],
+            &["\"G\"", "\"H\"", "\"G\"", "\"G\""][..],
             (2, 4),
         ),
     ] {
         let (f, rest) = defs.split_once('\n').expect("F's line");
         let tla = format!("---- MODULE {name} ----\n{head}{f}\n{prints_of}{rest}====\n");
         let cfg = format!("CONSTANT F <- G\nINIT Init\nNEXT Next\n{cfg}CHECK_DEADLOCK FALSE\n");
-        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
-            if at.contains(AUTO_COLD) {
-                assert_eq!(code, Some(0), "{at}: {v}");
-                let want: Vec<String> = printed.iter().map(|p| format!("\"{p}\"")).collect();
-                assert_eq!(prints(v), want, "{at}: {v}");
-                assert_eq!(counts(v), (distinct, generated, 1), "{at}: {v}");
+        check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
+            if !forced_run(at) {
+                Answer::new(0, (distinct, generated, 1))
+                    .prints(printed)
+                    .assert(at, code, v);
             } else {
-                assert_eq!(code, Some(1), "{at}: {v}");
-                let why = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    why.contains("TLC computes G anew at each use of F"),
-                    "{at}: {v}"
-                );
+                // startup prints as it computes the definitions, before the search is compiled
+                Decline::Effects.assert_after(at, code, v, &["\"G\"", "\"H\""]);
             }
         });
     }

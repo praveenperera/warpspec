@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
@@ -104,31 +105,34 @@ fn a_pruned_initial_state_is_checked_in_inits_order() {
 /// Init and its CONSTRAINT both print each initial state, and x = 0 fails Inv. TLC 2.19's
 /// search prints x = 0's Init line, then its CONSTRAINT line, and stops; its `-dfid` computes
 /// all of Init first, so prints every Init line, then x = 0's CONSTRAINT line, and stops on
-/// Inv with trace x = 0 (exit 12) in both
+/// Inv with trace x = 0 (exit 12) in both. The lines show tuples, whose text TLC builds from
+/// their Java class, so the compiled searches decline
 #[test]
 fn dfid_prints_all_of_init_before_the_constraint() {
     let tla = "---- MODULE InitPrintDfid ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2 /\\ PrintT(<<\"init\", x>>)\nNext == UNCHANGED x\nKeep == PrintT(<<\"keep\", x>>)\nInv == x # 0\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n";
-    let line = |what: &str, x: u8| format!("<<\"{what}\", {x}>>");
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (mode, prints) in [
-            (&[][..], vec![line("init", 0), line("keep", 0)]),
+            (&[][..], &[r#"<<"init", 0>>"#, r#"<<"keep", 0>>"#][..]),
             (
                 MODES[3],
-                vec![
-                    line("init", 0),
-                    line("init", 1),
-                    line("init", 2),
-                    line("keep", 0),
+                &[
+                    r#"<<"init", 0>>"#,
+                    r#"<<"init", 1>>"#,
+                    r#"<<"init", 2>>"#,
+                    r#"<<"keep", 0>>"#,
                 ],
             ),
         ] {
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitPrintDfid", tla, cfg, b, mode);
-            assert_eq!(code, Some(12), "{at}: {v}");
+            if forced(b) {
+                Decline::JavaText.assert(&at, code, &v);
+                continue;
+            }
+            let answer = Answer::initial(12, &["x = 0"]).prints(prints);
+            answer.assert(&at, code, &v);
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
-            assert_eq!(xs(&v), [0], "{at}: {v}");
         }
     }
 }
