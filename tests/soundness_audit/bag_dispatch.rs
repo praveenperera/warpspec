@@ -1,9 +1,16 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::AUTO_COLD;
 use crate::support::{Tlc, assert_report, check, modes, write_module, write_spec};
 
-fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc) {
+/// The report of each run of module `M`, which checks `x = 0 /\ invariant`, with the run's
+/// name and backend
+fn runs(
+    imports: &str,
+    invariant: &str,
+    files: &[(&str, &str)],
+) -> Vec<(String, &'static str, Option<i32>, Value)> {
     let spec = format!(
         "---- MODULE M ----\n{imports}\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ {invariant}\n====\n"
     );
@@ -13,13 +20,39 @@ fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc)
         write_module(dir.path(), name, text);
     }
     let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
+    let mut runs = Vec::new();
     for backend in ["interp", AUTO_COLD, "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
-        assert_report(&format!("{spec} on {backend}"), code, report, &expected);
+        runs.push((format!("{spec} on {backend}"), backend, code, report));
     }
     for flags in modes(dir.path(), "M") {
         let (code, report) = check(&tla, &conf, "jit", &flags);
-        assert_report(&format!("{spec} on jit {flags:?}"), code, report, &expected);
+        runs.push((format!("{spec} on jit {flags:?}"), "jit", code, report));
+    }
+    runs
+}
+
+fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc) {
+    for (at, _, code, report) in runs(imports, invariant, files) {
+        assert_report(&at, code, report, &expected);
+    }
+}
+
+/// Asserts the default backend and the interpreter give TLC's `want`, while the forced
+/// compiled backends decline for `why`
+fn verify_declined(
+    imports: &str,
+    invariant: &str,
+    files: &[(&str, &str)],
+    why: Decline,
+    want: Answer,
+) {
+    for (at, backend, code, report) in runs(imports, invariant, files) {
+        if forces_compiled(backend) {
+            assert_declined(&at, code, &report, why);
+        } else {
+            assert_answer(&at, code, &report, &want);
+        }
     }
 }
 
@@ -212,17 +245,19 @@ fn nested_modules_keep_their_definitions() {
 
 #[test]
 fn bare_instances_keep_their_java_owner() {
-    verify(
+    verify_declined(
         "EXTENDS Integers\nINSTANCE Bags",
         "~IsABag([a |-> 1])",
         &[("Bags", "IsABag(B) == FALSE")],
-        Tlc::Violated("Inv", &[json!({"x": 0})]),
+        Decline::JavaMethod("Bags!IsABag"),
+        Answer::violated_initially("Inv", &[json!({"x": "0"})]),
     );
-    verify(
+    verify_declined(
         "EXTENDS Integers\nINSTANCE Bitwise",
         r"shiftR(8, 1) = 4 /\ Not(-1) = 0",
         &[],
-        Tlc::Passed((1, 2, 1)),
+        Decline::JavaMethod("Bitwise!shiftR"),
+        Answer::passed((1, 2, 1)),
     );
 }
 
@@ -258,6 +293,14 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
+        if forces_compiled(backend) {
+            let why = Decline::JavaMethod("Bags!BagCardinality");
+            assert_declined(backend, code, &report, why);
+            continue;
+        }
+        let trace = [json!({"x": "0"}), json!({"x": "1"})];
+        let want = Answer::invariant_error(255, "Inv", (2, 2, 2), &trace);
+        assert_answer(backend, code, &report, &want);
         let trace = [json!({"x": 0}), json!({"x": 1})];
         assert_report(backend, code, report, &Tlc::InvReplay(255, &trace, (2, 0)));
     }

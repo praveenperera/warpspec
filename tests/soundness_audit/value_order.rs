@@ -1,9 +1,12 @@
 //! TLC orders sets by size and members, and functions by their current domain order
 
+use crate::evaluation_order::{
+    Answer, Decline, assert_answer, assert_declined, assert_verdict_declined,
+};
 use crate::support::{
     Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check_every_run,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn verify(body: &str, config: &str, want: Tlc<'_>, compiled: Tlc<'_>) {
     let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC, {body}\n====\n");
@@ -27,6 +30,34 @@ fn verify(body: &str, config: &str, want: Tlc<'_>, compiled: Tlc<'_>) {
     }
 }
 
+/// Asserts `run` gives `want` on the interpreter and the default backend, while a forced
+/// compiled backend declines for `why`
+fn answer_or_declined(
+    at: &str,
+    run: Run,
+    code: Option<i32>,
+    v: &Value,
+    why: Decline,
+    want: &Answer,
+) {
+    match run {
+        Run::Interp | Run::AutoCold | Run::AutoWarm => assert_answer(at, code, v, want),
+        Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+            assert_declined(at, code, v, why);
+        }
+    }
+}
+
+/// Asserts as [`verify`] does, where the forced compiled backends decline for `why`
+fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
+    let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC, {body}\n====\n");
+    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{config}\n");
+    for (run, code, report) in check_every_run(&tla, &cfg, &[], &[]) {
+        let at = format!("{run:?} {body}");
+        answer_or_declined(&at, run, code, &report, why, &want);
+    }
+}
+
 #[test]
 fn one_set_in_two_forms_cannot_get_two_slots() {
     for inv in ["", "INVARIANT Inv"] {
@@ -47,10 +78,12 @@ Inv == Cardinality(s) = 1",
 
 #[test]
 fn a_smaller_described_set_precedes_a_larger_interval() {
-    let records = json!([{"a":1,"b":1},{"a":1,"b":2}]);
-    let trace = [json!({"s":[records]}), json!({"s":[records,[1,2,3]]})];
-    let want = Tlc::Violated("Inv", &trace);
-    verify(
+    let trace = [
+        json!({"s": "{{[a |-> 1, b |-> 1], [a |-> 1, b |-> 2]}}"}),
+        json!({"s": "{{[a |-> 1, b |-> 1], [a |-> 1, b |-> 2]}, 1..3}"}),
+    ];
+    let want = Answer::violated("Inv", (2, 2, 2), &trace);
+    verify_declined(
         r"FiniteSets
 VARIABLE s
 S1 == [a : {1}, b : {1, 2}]
@@ -60,7 +93,7 @@ Next == s' = s \cup {S2}
 Inv == Cardinality(s) = 1",
         "INVARIANT Inv",
         want,
-        want,
+        Decline::Identity("a comparison with a record product"),
     );
 }
 
@@ -103,7 +136,7 @@ Next == LET k1 == ToString(10 + 10) k2 == ToString(50 + 50)
 
 #[test]
 fn failed_constant_normalization_preserves_construction_order() {
-    let want = Tlc::Passed((1, 2, 1));
+    let want = Answer::passed((1, 2, 1));
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let tla = r#"---- MODULE M ----
 EXTENDS TLC
@@ -118,19 +151,16 @@ Init == x = 0 /\ LET p == "a1" :> 1 @@ "z1" :> 2
 Next == x' = x
 Inv == TRUE
 ===="#;
+    let printing = want.printing(&[
+        "[z1 |-> 1, a1 |-> 1]",
+        "<<[z1 |-> 2, a1 |-> 1], ([a1 |-> 1, z1 |-> 2] :> 9)>>",
+        r#""[a1 |-> 1, z1 |-> 2]""#,
+        "(<<1>> :> 2 @@ <<2>> :> 1)",
+        r#""([a |-> 1] :> 2 @@ <<1, 2>> :> 1)""#,
+    ]);
     for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
-        let report = assert_report(&format!("{run:?}"), code, v, &want);
-        assert_eq!(
-            report["prints"],
-            json!([
-                "[z1 |-> 1, a1 |-> 1]",
-                "<<[z1 |-> 2, a1 |-> 1], ([a1 |-> 1, z1 |-> 2] :> 9)>>",
-                r#""[a1 |-> 1, z1 |-> 2]""#,
-                "(<<1>> :> 2 @@ <<2>> :> 1)",
-                r#""([a |-> 1] :> 2 @@ <<1, 2>> :> 1)""#,
-            ]),
-            "{run:?}"
-        );
+        let at = format!("{run:?}");
+        answer_or_declined(&at, run, code, &v, Decline::PrintedText, &printing);
     }
     for init in [
         r"PrintT(f) /\ x = 0",
@@ -143,11 +173,12 @@ Inv == TRUE
         );
         for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
             let at = format!("{init} {run:?}");
-            let report = assert_report(&at, code, v, &Tlc::InitEvaluation);
-            assert_eq!(report["prints"], json!([]), "{at}");
+            let why = Decline::Receiver("merge the domains of");
+            let want = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
+            answer_or_declined(&at, run, code, &v, why, &want);
         }
     }
-    verify(
+    verify_declined(
         r#"FiniteSets
 VARIABLE x
 C == << (<<2>> :> 1) @@ (<<1>> :> 2), {1, "a"} >>
@@ -156,7 +187,7 @@ Next == x' = x
 Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)""#,
         "INVARIANT Inv",
         want,
-        want,
+        Decline::Incomparable,
     );
 }
 
@@ -230,7 +261,14 @@ Inv == x # 0 \/ {inv}
         "H[<<x + 5, 0, 0>>] = 0",
         "H[(5 :> 3 @@ 6 :> 0)] = 1",
     ] {
-        assert_verdict(inv, &module(inv), cfg, &[], Verdict::Violated(12, "Inv"));
+        // building `S` joins sets of tuples and functions
+        assert_verdict_declined(
+            inv,
+            &module(inv),
+            cfg,
+            Decline::Receiver(r"\cup"),
+            Answer::violated_initially("Inv", &[json!({"x": "0"})]),
+        );
     }
 }
 
@@ -415,17 +453,33 @@ Inv == {inv}
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for inv in [
-        r#"Cardinality({1..1, {1, "a"}}) = 2"#,
-        r#"{[a |-> {1, "a"}], [a |-> {1}]} # {}"#,
-        r#"{[a |-> {1, "a"}], [a |-> {1, "a"}]} # {}"#,
-        r#"{<<{1, "a"}>>, <<{1}>>} # {}"#,
-        r#"Cardinality({{1, "a"}, {1}}) = 2"#,
-        r#"IsInjective(<<{1, "a"}, {1}>>)"#,
-        r#"{{1, "a"}} = {{1, "a"}}"#,
+    let trace = [json!({"x": "0"})];
+    // TLC counts two states generated where the invariant compares the sets, and one where
+    // Cardinality does
+    for (inv, generated) in [
+        (r#"Cardinality({1..1, {1, "a"}}) = 2"#, 1),
+        (r#"{[a |-> {1, "a"}], [a |-> {1}]} # {}"#, 2),
+        (r#"{[a |-> {1, "a"}], [a |-> {1, "a"}]} # {}"#, 2),
+        (r#"{<<{1, "a"}>>, <<{1}>>} # {}"#, 2),
+        (r#"Cardinality({{1, "a"}, {1}}) = 2"#, 1),
+        (r#"{{1, "a"}} = {{1, "a"}}"#, 2),
     ] {
-        assert_verdict(inv, &module(inv), cfg, &[], Verdict::Error(75));
+        assert_verdict_declined(
+            inv,
+            &module(inv),
+            cfg,
+            Decline::Incomparable,
+            Answer::invariant_error(75, "Inv", (1, generated, 1), &trace),
+        );
     }
+    let injective = r#"IsInjective(<<{1, "a"}, {1}>>)"#;
+    assert_verdict_declined(
+        injective,
+        &module(injective),
+        cfg,
+        Decline::JavaMethod("Functions!IsInjective"),
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+    );
     // the interned arena would sort `{x, "a"}` as it builds it, which TLC does only where it
     // compares it, so the generator refuses
     for (inv, tier0) in [
@@ -565,17 +619,25 @@ R == [a |-> x + 1]
 T == <<x, 2>>";
     let violated = [json!({"x": 0})];
     let pass = Tlc::Passed((1, 2, 1));
-    for (inv, tlc, compiled) in [
+    let trace = [json!({"x": "0"})];
+    for (inv, tlc) in [
         (
             r"(T :> 1) \in [{[a |-> 1]} -> {1}]",
-            Tlc::Evaluation,
-            Tlc::Evaluation,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
         ),
         (
             r"(R :> 1) \in [{<<0, 2>>} -> {1}]",
-            Tlc::Violated("Inv", &violated),
-            Tlc::Violated("Inv", &violated),
+            Answer::violated_initially("Inv", &trace),
         ),
+    ] {
+        verify_declined(
+            &format!("{defs}\nInv == {inv}"),
+            "INVARIANT Inv",
+            tlc,
+            Decline::Receiver("test membership of"),
+        );
+    }
+    for (inv, tlc, compiled) in [
         (r"(T :> 1) \in [{<<0, 2>>} -> {1}]", pass, pass),
         (r"(R :> 1) \in [{[a |-> 1]} -> {1}]", pass, pass),
         (r"(T :> 1) \in [{R} -> {1}]", Tlc::Evaluation, Tlc::Refused),

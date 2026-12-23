@@ -7,6 +7,9 @@
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{
+    Answer, Decline, assert_answer, assert_declined, check_all_modes_declined,
+};
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
     BACKENDS, between, check, check_all_modes, modes, stopped_counts, tier0_on, tlc, write_module,
@@ -40,6 +43,10 @@ const STOP: (i32, &str, &str) = (1, "stopped", "encoding_overflow");
 
 /// TLC's error evaluating `Inv` on a successor
 const INV_ERROR: (i32, &str, &str) = (76, "error", "evaluation");
+
+/// A subset test whose operand holds a set TLC sorts as it converts it
+const POWERSET_TEST: Decline =
+    Decline::Identity("a powerset test of a value holding a set TLC lists in an order of its own");
 
 /// Asserts `v` reports no error with TLC's `(distinct, generated, depth)`
 fn holds(at: &str, code: Option<i32>, v: &Value, want: (u64, u64, u64)) {
@@ -114,9 +121,14 @@ Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
         ),
     ];
     for (name, body) in cases {
-        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-            holds(at, code, v, (2, 2, 2));
-        });
+        check_all_modes_declined(
+            dir.path(),
+            name,
+            &module(name, body),
+            CFG,
+            Decline::LazyMembership,
+            Answer::passed((2, 2, 2)),
+        );
     }
 }
 
@@ -185,13 +197,12 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
         ),
     ] {
         let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
-        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
-            holds(at, code, v, want);
-            assert!(
-                !v["notes"].to_string().contains("held as handles"),
-                "{at}: {v}"
-            );
-        });
+        let want = Answer::passed(want);
+        let v = check_all_modes_declined(dir.path(), name, &tla, &cfg, POWERSET_TEST, want);
+        assert!(
+            !v["notes"].to_string().contains("held as handles"),
+            "{name}: {v}"
+        );
     }
 }
 
@@ -432,23 +443,11 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
         // tier 0 holds the lazy union as TLC does and gives TLC's answer: the error, the
         // trace to v = 1, and 3 states generated, 2 distinct, depth 2
         if tier0_on(at) {
-            assert_eq!(code, Some(75), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("trace");
-            let shown: Vec<(&Value, &Value)> = trace
-                .iter()
-                .map(|s| (&s["tla"]["v"], &s["tla"]["s"]))
-                .collect();
-            let s = json!("{{}, {1}, {2}}");
-            assert_eq!(shown, [(&json!("0"), &s), (&json!("1"), &s)], "{at}: {v}");
-            assert_eq!(stopped_counts(v), (3, 2, 2), "{at}: {v}");
-            return;
+            let trace = ["0", "1"].map(|v| json!({"v": v, "s": "{{}, {1}, {2}}"}));
+            let want = Answer::invariant_error(75, "Inv", (3, 2, 2), &trace);
+            return assert_answer(at, code, v, &want);
         }
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+        assert_declined(at, code, v, Decline::LazyMembership);
     });
 
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
@@ -909,87 +908,93 @@ Inv == TRUE";
 /// the untyped model value `m` against it in a record field, a tuple slot or a function's
 /// image stops: exit 76 at `v = 1`. The same test against a listed image, or a set-valued
 /// test against the `SubsetValue`, passes (2 distinct, 2 generated, depth 2). A state read
-/// once tagged only the variable's own set and passed the nested cases (exit 0). Where the
-/// image is chosen at a runtime key warpspec cannot tell TLC's error from its encoding's
-/// and stops as an overflow
+/// once tagged only the variable's own set and passed the nested cases (exit 0). The
+/// compiled search declines each test against the lazy set, whose Java `member` decides it
 #[test]
 fn sets_inside_stored_values_keep_their_form() {
     let dir = tempfile::tempdir().expect("temp dir");
+    // each case with `f` in its two states
     let errs = [
         (
             "NestedSubsetRecord",
             r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+            ["[a |-> {{}, {1}}]"; 2],
         ),
         (
             "NestedSubsetTuple",
             r"Init == v = 0 /\ f = <<SUBSET {1}>>
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+            ["<<{{}, {1}}>>"; 2],
         ),
         (
             "NestedSubsetImage",
             r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+            ["<<{{}, {1}}, {{}, {2}}>>"; 2],
         ),
         (
             "NestedSubsetMixedImage",
             r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+            ["<<{{}, {1}}, {{}}>>"; 2],
         ),
         (
             "NestedSubsetExcept",
             r"Init == v = 0 /\ f = [a |-> SUBSET {1}, b |-> {1}]
 Next == v = 0 /\ v' = 1 /\ f' = [f EXCEPT !.b = {2}]
 Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+            [
+                "[a |-> {{}, {1}}, b |-> {1}]",
+                "[a |-> {{}, {1}}, b |-> {2}]",
+            ],
         ),
     ];
-    for (name, body) in errs {
-        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("a trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-        });
+    for (name, body, [first, last]) in errs {
+        let trace = [json!({"v": "0", "f": first}), json!({"v": "1", "f": last})];
+        check_all_modes_declined(
+            dir.path(),
+            name,
+            &module(name, body),
+            CFG,
+            Decline::LazyMembership,
+            Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
+        );
     }
-    let passes = [
-        (
-            "NestedListedImage",
-            r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
+    let name = "NestedListedImage";
+    let body = r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
-Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]",
-        ),
-        (
-            "NestedSubsetSetQuery",
-            r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]";
+    check_all_modes_declined(
+        dir.path(),
+        name,
+        &module(name, body),
+        CFG,
+        Decline::LazyMembership,
+        Answer::passed((2, 2, 2)),
+    );
+    let name = "NestedSubsetSetQuery";
+    let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
-Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a",
-        ),
-    ];
-    for (name, body) in passes {
-        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-            holds(at, code, v, (2, 2, 2));
-        });
-    }
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        holds(at, code, v, (2, 2, 2));
+    });
     let name = "NestedSubsetRuntimeKey";
     let body = r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
 Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        let (exit, result, kind) = unsure(at);
-        assert_eq!(code, Some(exit), "{at}: {v}");
-        assert_eq!(v["result"], result, "{at}: {v}");
-        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        if !tier0_on(at) {
+            return assert_declined(at, code, v, Decline::LazyMembership);
+        }
+        let trace = ["0", "1"].map(|v| json!({"v": v, "f": "<<{{}, {1}}, {{}, {2}}>>"}));
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+        assert_answer(at, code, v, &want);
     });
 }
 
@@ -999,12 +1004,11 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
 /// distinct, 2 generated, depth 2). A join that took the listed write for no write kept the
 /// initial constant at `f.a`: the read replaced `{{2}}` with it and passed the `\notin` case,
 /// failed the `\in` case, and tested `m` against `SUBSET {1}` in the successor (exit 76).
-/// TLC passes that last case, as `v = 1` holds the listed set, but a read cannot tell which
-/// form a state holds there, and testing `m` against the two differs, so warpspec stops as an
-/// overflow. Init's `f \in S` stores each member: TLC finds `<<3>>` in the listed member's
+/// TLC passes that last case, as `v = 1` holds the listed set. Testing `m` against the two
+/// forms differs, so the compiled search, which cannot tell which form a state holds,
+/// declines it. Init's `f \in S` stores each member: TLC finds `<<3>>` in the listed member's
 /// `f.a` at `v = 1` (exit 12), where a join that left the listed member out read the lazy
-/// function set instead and passed; warpspec cannot test a function against that set as
-/// TLC does, so it stops there as an overflow
+/// function set instead and passed. The compiled search declines its powerset test
 #[test]
 fn a_listed_write_joins_the_lazy_set_it_replaces() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1043,17 +1047,11 @@ fn a_listed_write_joins_the_lazy_set_it_replaces() {
 Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
 Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        // TLC 2026.11.28 (-workers 1) passes, which tier 0 reaches past the overflow
+        // TLC 2026.11.28 (-workers 1) passes
         if tier0_on(at) {
-            return holds(at, code, v, (2, 2, 2));
+            return assert_answer(at, code, v, &Answer::passed((2, 2, 2)));
         }
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["f"], "[a |-> {{2}}]", "{at}: {v}");
+        assert_declined(at, code, v, Decline::LazyMembership);
     });
     let name = "NestedListedMember";
     let body = r"Init == v = 0 /\ f \in {[a |-> [{1} -> {1, 2}]], [a |-> {[x \in {1} |-> 3]}]}
@@ -1061,19 +1059,12 @@ Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
        /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["f"], "[a |-> {<<3>>}]", "{at}: {v}");
-        // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
-        // 3 generated, which tier 0 reaches past the overflow
-        if tier0_on(at) {
-            assert_eq!(code, Some(12), "{at}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            return;
+        if !tier0_on(at) {
+            return assert_declined(at, code, v, POWERSET_TEST);
         }
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
+        // 3 generated
+        let trace = ["0", "1"].map(|v| json!({"v": v, "f": "[a |-> {<<3>>}]"}));
+        assert_answer(at, code, v, &Answer::violated("Inv", (3, 3, 2), &trace));
     });
 }

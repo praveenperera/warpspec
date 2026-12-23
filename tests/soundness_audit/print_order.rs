@@ -4,8 +4,9 @@
 
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json as value};
 
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -78,8 +79,15 @@ fn prints_keep_tlc_order_while_the_table_grows() {
     for b in BACKENDS {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevel", &tla, b, extra);
+            if forces_compiled(b) {
+                let at = format!("{b} {extra:?}");
+                assert_declined(&at, code, &v, Decline::PrintedText);
+                assert!(prints(&v).is_empty(), "{at}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(0), "{b} {extra:?}: {v}");
             assert_eq!(counts(&v), (10000, 18000, 2), "{b} {extra:?}: {v}");
+            assert!(v["trace"].is_null(), "{b} {extra:?}: {v}");
             let got = prints(&v);
             let first = got.iter().zip(&want).position(|(g, w)| g != w);
             assert_eq!(
@@ -91,7 +99,8 @@ fn prints_keep_tlc_order_while_the_table_grows() {
     }
 }
 
-/// TLC stops at the state x = 499, y = 3 with exit 12, having printed everything up to that
+/// TLC stops at the state x = 499, y = 3 with exit 12, 3995 distinct and generated states and
+/// depth 2, having printed everything up to that
 /// state's invariant and nothing of a later state: the Assert on x = 600 never runs. TLC
 /// prints Fan of x = 499 twice more for the trace and counterexample walks
 #[test]
@@ -112,17 +121,26 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
     for b in BACKENDS {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevelStop", &tla, b, extra);
+            if forces_compiled(b) {
+                let at = format!("{b} {extra:?}");
+                assert_declined(&at, code, &v, Decline::PrintedText);
+                assert!(prints(&v).is_empty(), "{at}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(12), "{b} {extra:?}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{b} {extra:?}: {v}");
+            assert_eq!(counts(&v), (3995, 3995, 2), "{b} {extra:?}: {v}");
             let trace: Vec<&Value> = v["trace"]
                 .as_array()
                 .unwrap_or_else(|| panic!("a trace: {v}"))
                 .iter()
-                .map(|s| &s["vars"])
+                .map(|s| &s["tla"])
                 .collect();
-            assert_eq!(trace.len(), 2, "{b} {extra:?}: {v}");
-            assert_eq!(trace[1]["x"], 499, "{b} {extra:?}: {v}");
-            assert_eq!(trace[1]["y"], 3, "{b} {extra:?}: {v}");
+            let last = [
+                value!({"x": "499", "y": "0"}),
+                value!({"x": "499", "y": "3"}),
+            ];
+            assert_eq!(trace, [&last[0], &last[1]], "{b} {extra:?}: {v}");
             let got = prints(&v);
             let first = got.iter().zip(&want).position(|(g, w)| g != w);
             assert_eq!(
@@ -481,24 +499,15 @@ Inv == x = 0
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-        let xs: Vec<i64> = v["trace"]
-            .as_array()
-            .unwrap_or_else(|| panic!("a trace: {v}"))
-            .iter()
-            .map(|s| s["vars"]["x"].as_i64().expect("x"))
-            .collect();
-        assert_eq!(xs, vec![0, 1], "{b}: {v}");
-        assert_eq!(prints(&v), ["\"A\""; 3], "{b}: {v}");
-        let counts = if v["compiled_bfs"].is_null() {
-            &v["stopped_bfs"]
-        } else {
-            &v["compiled_bfs"]
-        };
-        assert_eq!(counts["generated"], 2, "{b}: {v}");
-        assert_eq!(counts["distinct"], 1, "{b}: {v}");
-        assert_eq!(counts["queue"], 0, "{b}: {v}");
+        if forces_compiled(b) {
+            assert_declined(b, out.status.code(), &v, Decline::Effects);
+            assert!(prints(&v).is_empty(), "{b}: {v}");
+            continue;
+        }
+        let trace = [value!({"x": "0"}), value!({"x": "1"})];
+        let want = Answer::violated("Inv", (1, 2, 1), &trace).printing(&["\"A\""; 3]);
+        assert_answer(b, out.status.code(), &v, &want);
+        assert_eq!(v["stats"]["queue"], 0, "{b}: {v}");
     }
 }
 

@@ -7,6 +7,9 @@
 //! continuation, while membership/intersection/difference test only the candidate at hand.
 //! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
+use serde_json::json;
+
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, run};
 use crate::support::{
     BACKENDS, Ends, arg, assert_spill_refuses_prints, check, ends_as, modes, stopped_counts,
@@ -520,12 +523,17 @@ fn a_union_operand_is_evaluated_once() {
             .enumerate()
         {
             let (code, v) = check(&tla, &cfg, backend, mode);
+            if forces_compiled(backend) {
+                assert_declined(&format!("mode {i} {backend}"), code, &v, Decline::Registers);
+                continue;
+            }
             if i > 0 {
                 assert_eq!(code, Some(1), "mode {i} {backend}: {v}");
                 continue;
             }
-            assert_eq!(code, Some(12), "{backend}: {v}");
-            assert_eq!(v["trace"][0]["tla"]["x"], "<<0, 0>>", "{backend}: {v}");
+            let trace = [json!({"x": "<<0, 0>>"})];
+            let want = Answer::violated_initially("Inv", &trace);
+            assert_answer(backend, code, &v, &want);
         }
     }
     let (tla, cfg) = write_spec(
@@ -536,8 +544,11 @@ fn a_union_operand_is_evaluated_once() {
     );
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        if forces_compiled(backend) {
+            assert_declined(backend, code, &v, Decline::Registers);
+            continue;
+        }
+        assert_answer(backend, code, &v, &Answer::passed((1, 2, 1)));
     }
 }
 
@@ -1658,7 +1669,8 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
 /// whose every `Init` and `Next` branch holds a flat set may still be enumerated (covered by
 /// `SparseMemberOrder` / `SparseViewHold`), whereas one that can hold an unbuilt union — in
 /// `Init`, in a `Next` branch, or transitively through `s' = t` — must still be refused so
-/// warpspec never drops TLC's duplicate emissions (TLC prints `<<1, 1>>` twice on `ViewInitCup`)
+/// warpspec never drops TLC's duplicate emissions (TLC prints `<<1, 1>>` twice on `ViewInitCup`).
+/// The default backend walks the union as TLC does and gives its counts, repeats included
 #[test]
 fn view_refuses_enumerating_unflat_state_variable() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1669,6 +1681,7 @@ fn view_refuses_enumerating_unflat_state_variable() {
              Init == phase = 0 /\\ x = <<0, 0>> /\\ s = {<<1, 1>>} \\cup ((1..1) \\X (1..1))\n\
              Next == phase = 0 /\\ phase' = 1 /\\ x' \\in s /\\ UNCHANGED s\n\
              V == phase\n",
+            (2, 3, 2),
         ),
         (
             "ViewNextCup",
@@ -1677,6 +1690,7 @@ fn view_refuses_enumerating_unflat_state_variable() {
              Next == \\/ (phase = 0 /\\ phase' = 1 /\\ s' = {<<1, 1>>} \\cup ((1..1) \\X (1..1)) /\\ UNCHANGED x)\n\
                      \\/ (phase = 1 /\\ phase' = 2 /\\ x' \\in s /\\ UNCHANGED s)\n\
              V == phase\n",
+            (3, 4, 3),
         ),
         (
             "ViewFlowCup",
@@ -1686,9 +1700,10 @@ fn view_refuses_enumerating_unflat_state_variable() {
                      \\/ (phase = 1 /\\ phase' = 2 /\\ s' = t /\\ UNCHANGED <<x, t>>)\n\
                      \\/ (phase = 2 /\\ phase' = 3 /\\ x' \\in s /\\ UNCHANGED <<s, t>>)\n\
              V == phase\n",
+            (4, 5, 4),
         ),
     ];
-    for (name, body) in cases {
+    for (name, body, want) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -1696,15 +1711,14 @@ fn view_refuses_enumerating_unflat_state_variable() {
             "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
         );
         let (code, v) = check(&tla, &cfg, "rustc", &[]);
-        let what = format!("{name} rustc: {v}");
-        assert_eq!(code, Some(1), "{what}");
-        assert_eq!(v["error"]["kind"], "generation", "{what}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("normalization")),
-            "{what}"
+        assert_declined(
+            &format!("{name} rustc"),
+            code,
+            &v,
+            Decline::Identity("an assignment from a set TLC may hold unbuilt"),
         );
+        let (code, v) = check(&tla, &cfg, AUTO_COLD, &[]);
+        assert_answer(name, code, &v, &Answer::passed(want));
     }
 }
 

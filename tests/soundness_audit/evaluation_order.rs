@@ -1,8 +1,286 @@
 //! TLC counts the states it builds before a check and those it visits again on replay
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
-use crate::support::{BACKENDS, check, check_modes, modes, write_spec};
+use crate::support::{BACKENDS, check, check_all_modes, check_modes, modes, tier0_on, write_spec};
+
+/// Why the compiled search declines a check whose answer rests on TLC's Java state. A forced
+/// compiled backend stops with one of these reasons and gives no part of an answer, while the
+/// default backend gives TLC's. No other refusal can be recorded, so a check the compiler
+/// should answer still fails its test
+#[derive(Clone, Copy, Debug)]
+pub enum Decline {
+    /// Text TLC builds from the Java class of the value it shows
+    PrintedText,
+    /// A collection holding a set TLC has not converted to a listed one
+    UnconvertedMember,
+    /// A lazy set whose own `member` may answer unlike a search of its members
+    LazyMembership,
+    /// This operation on two values whose comparison depends on which one is asked
+    Receiver(&'static str),
+    /// Another dependence on how TLC's heap holds a value, by the start of its message
+    Identity(&'static str),
+    /// A set or domain whose sort fails or not by the pairs TLC happens to compare
+    Incomparable,
+    /// `Module!Operator`, whose Java method evaluates its operands in no proven order
+    JavaMethod(&'static str),
+    /// A Java method the message does not name
+    UnnamedJavaMethod,
+    /// An operator of the TLC module computed in Java
+    ModuleOperator,
+    /// A read of TLC's registers or statistics
+    Registers,
+    /// A print, a register write or IO during the search
+    Effects,
+}
+
+impl Decline {
+    /// The parts of the message that name this reason
+    fn phrases(self) -> [String; 2] {
+        let one = |s: &str| [s.to_owned(), String::new()];
+        match self {
+            Decline::PrintedText => one(
+                "identity-sensitive: shows a set, sequence, record or function, whose text TLC builds from its Java class",
+            ),
+            Decline::UnconvertedMember => {
+                one("identity-sensitive: a set holding a set TLC holds unconverted")
+            }
+            Decline::LazyMembership => {
+                one("identity-sensitive: membership in a lazy set whose member test may differ")
+            }
+            Decline::Receiver(op) => [
+                format!("identity-sensitive: cannot {op} "),
+                " as TLC does whichever is the receiver".into(),
+            ],
+            Decline::Identity(why) => one(&format!("identity-sensitive: {why}")),
+            Decline::Incomparable => one("TLC's order cannot compare every pair of its members"),
+            Decline::JavaMethod(name) => {
+                assert!(
+                    !matches!(name, r"Bags!\oplus" | r"Bags!\ominus"),
+                    "the compiled search must compute bag sums and differences"
+                );
+                one(&format!(
+                    "{name}, a Java method without a proven operand plan"
+                ))
+            }
+            Decline::UnnamedJavaMethod => one(": a Java method without a proven operand plan"),
+            Decline::ModuleOperator => one("a TLC module operator the analysis does not follow"),
+            Decline::Registers => one(
+                "TLCGet reads TLC's registers or statistics, whose order no compiled search fixes",
+            ),
+            Decline::Effects => one("the compilation is granted no effects"),
+        }
+    }
+}
+
+/// TLC's whole answer to a check: how it ends, its totals, its prints and its trace. Where the
+/// forced compiled backends decline, the default backend must give every part of it
+#[derive(Clone, Copy, Debug)]
+pub struct Answer<'a> {
+    end: End<'a>,
+    /// Distinct states, generated states and depth. TLC gives none where an initial state
+    /// violates an invariant
+    totals: Option<(u64, u64, u64)>,
+    prints: &'a [&'a str],
+    /// Each state by the value TLC prints for each variable
+    trace: &'a [Value],
+}
+
+/// How a check ends
+#[derive(Clone, Copy, Debug)]
+enum End<'a> {
+    /// Exit 0
+    Passed,
+    /// Exit 12 for the invariant of this name
+    Violated(&'a str),
+    /// An evaluation error: its exit code, the report's error kind, and the invariant whose
+    /// evaluation raised it
+    Error(i32, &'a str, Option<&'a str>),
+}
+
+impl<'a> Answer<'a> {
+    fn new(end: End<'a>, totals: Option<(u64, u64, u64)>, trace: &'a [Value]) -> Self {
+        Answer {
+            end,
+            totals,
+            prints: &[],
+            trace,
+        }
+    }
+
+    /// No error
+    pub fn passed(totals: (u64, u64, u64)) -> Self {
+        Self::new(End::Passed, Some(totals), &[])
+    }
+
+    /// `invariant` violated on a successor
+    pub fn violated(invariant: &'a str, totals: (u64, u64, u64), trace: &'a [Value]) -> Self {
+        Self::new(End::Violated(invariant), Some(totals), trace)
+    }
+
+    /// `invariant` violated on an initial state, the one state of `trace`
+    pub fn violated_initially(invariant: &'a str, trace: &'a [Value]) -> Self {
+        Self::new(End::Violated(invariant), None, trace)
+    }
+
+    /// An error of `kind` computing the initial states or a successor
+    pub fn error(exit: i32, kind: &'a str, totals: (u64, u64, u64), trace: &'a [Value]) -> Self {
+        Self::new(End::Error(exit, kind, None), Some(totals), trace)
+    }
+
+    /// An error evaluating `invariant`
+    pub fn invariant_error(
+        exit: i32,
+        invariant: &'a str,
+        totals: (u64, u64, u64),
+        trace: &'a [Value],
+    ) -> Self {
+        let end = End::Error(exit, "evaluation", Some(invariant));
+        Self::new(end, Some(totals), trace)
+    }
+
+    /// The same answer with `prints` in TLC's order, where it otherwise prints nothing
+    pub fn printing(self, prints: &'a [&'a str]) -> Self {
+        Answer { prints, ..self }
+    }
+}
+
+/// The report's prints in order
+fn printed(v: &Value) -> Vec<&str> {
+    let prints = v["prints"].as_array().expect("prints");
+    prints
+        .iter()
+        .map(|p| p.as_str().expect("a print"))
+        .collect()
+}
+
+/// Asserts the run `at` gives every part of TLC's `want`
+pub fn assert_answer(at: &str, code: Option<i32>, v: &Value, want: &Answer) {
+    let totals = match want.end {
+        End::Passed => {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            &v["stats"]
+        }
+        End::Violated(invariant) => {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], invariant, "{at}: {v}");
+            &v["stats"]
+        }
+        End::Error(exit, kind, invariant) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+            assert_eq!(v["error"]["invariant"].as_str(), invariant, "{at}: {v}");
+            assert!(v["violation"].is_null(), "{at}: {v}");
+            // an interrupted search has no final statistics
+            &v["stopped_bfs"]
+        }
+    };
+    let states = v["trace"].as_array().into_iter().flatten();
+    let trace: Vec<&Value> = states.map(|s| &s["tla"]).collect();
+    assert_eq!(trace, want.trace.iter().collect::<Vec<_>>(), "{at}: {v}");
+    assert_eq!(printed(v), want.prints, "{at}: {v}");
+    // last, so a report that fails here has every other part right
+    let totals = totals
+        .as_object()
+        .map(|t| ["distinct", "generated", "depth"].map(|k| t[k].as_u64()));
+    let want = want.totals.map(|(d, g, depth)| [d, g, depth].map(Some));
+    assert_eq!(totals, want, "distinct, generated, depth: {at}: {v}");
+}
+
+/// Whether `backend` forces the compiled search, which may decline a check
+pub fn forces_compiled(backend: &str) -> bool {
+    matches!(backend, "jit" | "rustc")
+}
+
+/// Asserts the run `at` of a forced compiled backend declined for `why`, with no part of an
+/// answer
+pub fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    for phrase in why.phrases() {
+        assert!(message.contains(&phrase), "{at}: {why:?}: {v}");
+    }
+    for answer in ["stats", "violation", "trace"] {
+        assert!(
+            v[answer].is_null(),
+            "{answer} is part of an answer: {at}: {v}"
+        );
+    }
+}
+
+/// Asserts checking module `M` with `tla` and `cfg` gives TLC's `want` on the default backend
+/// and the interpreter, while the forced compiled backends decline for `why` in every storage
+/// mode
+pub fn assert_verdict_declined(what: &str, tla: &str, cfg: &str, why: Decline, want: Answer) {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            let at = format!("{what} on {mode}");
+            if forces_compiled(backend) {
+                assert_declined(&at, code, &v, why);
+            } else {
+                assert_answer(&at, code, &v, &want);
+            }
+        }
+    }
+}
+
+/// Checks `tla` with `cfg` as [`check_all_modes`] does, asserting TLC's `want` on the default
+/// backend, while the forced compiled backends decline for `why` in every storage mode.
+/// Returns the default backend's report
+pub fn check_all_modes_declined(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    why: Decline,
+    want: Answer,
+) -> Value {
+    let mut answered = None;
+    check_all_modes(dir, name, tla, cfg, |at, code, v| {
+        if tier0_on(at) {
+            assert_answer(at, code, v, &want);
+            answered = Some(v.clone());
+        } else {
+            assert_declined(at, code, v, why);
+        }
+    });
+    answered.expect("the default backend ran")
+}
+
+/// An expression with the exit code TLC gives it, and why the compiled search declines it
+/// where it does
+struct Case {
+    expr: &'static str,
+    exit: i32,
+    declined: Option<Decline>,
+}
+
+impl From<(&'static str, i32)> for Case {
+    fn from((expr, exit): (&'static str, i32)) -> Self {
+        Case {
+            expr,
+            exit,
+            declined: None,
+        }
+    }
+}
+
+impl From<(&'static str, i32, Decline)> for Case {
+    fn from((expr, exit, why): (&'static str, i32, Decline)) -> Self {
+        Case {
+            expr,
+            exit,
+            declined: Some(why),
+        }
+    }
+}
 
 fn trace(report: &Value) -> Value {
     let steps = report["trace"].as_array().expect("error trace");
@@ -10,12 +288,31 @@ fn trace(report: &Value) -> Value {
 }
 
 fn breadth_first(tla: &str, cfg: &str, extra: &[&str], assert_run: impl Fn(&Value, Option<i32>)) {
+    breadth_first_past(tla, cfg, extra, None, assert_run);
+}
+
+/// Runs [`breadth_first`], where the forced compiled backends decline for `declined` and the
+/// others print nothing, as TLC does
+fn breadth_first_past(
+    tla: &str,
+    cfg: &str,
+    extra: &[&str],
+    declined: Option<Decline>,
+    assert_run: impl Fn(&Value, Option<i32>),
+) {
     let dir = tempfile::tempdir().unwrap();
     let (p, f) = write_spec(dir.path(), "M", tla, cfg);
     let flags: Vec<_> = extra.iter().map(|s| s.to_string()).collect();
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) = check(&p, &f, backend, &flags);
-        assert_run(&v, code);
+        match declined {
+            Some(why) if forces_compiled(backend) => assert_declined(backend, code, &v, why),
+            Some(_) => {
+                assert!(printed(&v).is_empty(), "{backend}: {v}");
+                assert_run(&v, code);
+            }
+            None => assert_run(&v, code),
+        }
     }
 }
 
@@ -168,7 +465,30 @@ fn interrupted(v: &Value) -> [u64; 4] {
     } else {
         &v["stopped_bfs"]
     };
-    ["generated", "distinct", "depth", "queue"].map(|key| totals[key].as_u64().unwrap())
+    bfs_totals(v, totals)
+}
+
+/// TLC's closing totals of a check an error stopped. `compiled_bfs` holds only what the
+/// compiled search counted, so it never stands in for them
+fn stopped_totals(v: &Value) -> [u64; 4] {
+    bfs_totals(v, &v["stopped_bfs"])
+}
+
+/// The generated and distinct states, depth and queue in `totals`, a part of the report `v`
+fn bfs_totals(v: &Value, totals: &Value) -> [u64; 4] {
+    ["generated", "distinct", "depth", "queue"].map(|key| {
+        let n = totals[key].as_u64();
+        n.unwrap_or_else(|| panic!("no {key} where the check stopped: {v}"))
+    })
+}
+
+/// How to read the totals of a run that answers a case, by why the forced compiled backends
+/// decline it. The runs left then search nothing compiled, so they must give TLC's totals
+fn answered_totals(declined: Option<Decline>) -> fn(&Value) -> [u64; 4] {
+    match declined {
+        Some(_) => stopped_totals,
+        None => interrupted,
+    }
 }
 
 #[test]
@@ -286,15 +606,22 @@ Inv == {needle} \in (IF x = 0 THEN {members} ELSE {{{{1}}}})
     }
 }
 
-fn later_successor(case: (&str, i32)) {
-    module_failure(case, case.0 == "Cardinality(Nat)");
+fn later_successor(case: impl Into<Case>) {
+    let case = case.into();
+    let direct = case.expr == "Cardinality(Nat)";
+    module_failure(case, direct);
 }
 
-fn union_failure(case: (&str, i32)) {
-    module_failure(case, true);
+fn union_failure(case: impl Into<Case>) {
+    module_failure(case.into(), true);
 }
 
-fn module_failure((expr, exit): (&str, i32), direct: bool) {
+fn module_failure(case: Case, direct: bool) {
+    let Case {
+        expr,
+        exit,
+        declined,
+    } = case;
     let tla = format!(
         r"---- MODULE M ----
 EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
@@ -307,26 +634,28 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
 "
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let totals = answered_totals(declined);
     let verify = |v: &Value, code| {
         assert_eq!(code, Some(exit), "{expr}: {v}");
         assert_eq!(v["result"], "error");
         assert_eq!(v["error"]["kind"], "evaluation");
         assert_eq!(v["error"]["invariant"], "Inv");
-        assert_eq!(interrupted(v), [2, 2, 2, 0]);
+        assert_eq!(totals(v), [2, 2, 2, 0]);
         assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
     };
-    breadth_first(&tla, cfg, &["--tlc-ints"], verify);
+    breadth_first_past(&tla, cfg, &["--tlc-ints"], declined, verify);
     if direct {
         // without the invariant error the second action fails during the original search
-        breadth_first(
+        breadth_first_past(
             &tla,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
             &[],
+            declined,
             |v, code| {
                 assert_eq!(code, Some(exit), "{expr}: {v}");
                 assert_eq!(v["result"], "error");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(v), [2, 2, 2, 1]);
+                assert_eq!(totals(v), [2, 2, 2, 1]);
                 assert_eq!(trace(v), json!([{"x":"0"}]));
             },
         );
@@ -337,21 +666,29 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
         for backend in ["jit", "rustc"] {
             for flags in modes(dir.path(), backend).into_iter().skip(1) {
                 let (code, v) = check(&p, &f, backend, &flags);
-                verify(&v, code);
+                match declined {
+                    Some(why) => assert_declined(expr, code, &v, why),
+                    None => verify(&v, code),
+                }
             }
         }
     }
 }
 
-fn normalized_members((expr, exit): (&str, i32)) {
-    bag_case(expr, "", exit, "next_evaluation", &[]);
+fn normalized_members(case: impl Into<Case>) {
+    bag_case(case, "", "next_evaluation", &[]);
 }
 
-fn bag_order_case((expr, exit): (&str, i32)) {
-    bag_case(expr, "", exit, "next_evaluation", &["--tlc-ints"]);
+fn bag_order_case(case: impl Into<Case>) {
+    bag_case(case, "", "next_evaluation", &["--tlc-ints"]);
 }
 
-fn bag_case(expr: &str, replacement: &str, exit: i32, error_kind: &str, extra: &[&str]) {
+fn bag_case(case: impl Into<Case>, replacement: &str, error_kind: &str, extra: &[&str]) {
+    let Case {
+        expr,
+        exit,
+        declined,
+    } = case.into();
     let tla = format!(
         r"---- MODULE M ----
 EXTENDS TLC, Integers, FiniteSets, Bags, Sequences
@@ -370,6 +707,7 @@ Next == x' = {expr}
     );
     let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{replacement}\n");
     let cfg = cfg.as_str();
+    let totals = answered_totals(declined);
     let verify = |v: &Value, code| {
         assert_eq!(code, Some(exit), "{expr}: {v}");
         if exit == 0 {
@@ -388,18 +726,21 @@ Next == x' = {expr}
         } else {
             assert_eq!(v["result"], "error");
             assert_eq!(v["error"]["kind"], error_kind);
-            assert_eq!(interrupted(v), [1, 1, 1, 0]);
+            assert_eq!(totals(v), [1, 1, 1, 0]);
             assert_eq!(trace(v), json!([{"x":"0"}]));
         }
     };
-    breadth_first(&tla, cfg, extra, verify);
+    breadth_first_past(&tla, cfg, extra, declined, verify);
     let dir = tempfile::tempdir().unwrap();
     let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
     for backend in ["jit", "rustc"] {
         for mut flags in modes(dir.path(), backend).into_iter().skip(1) {
             flags.extend(extra.iter().map(|s| s.to_string()));
             let (code, v) = check(&p, &f, backend, &flags);
-            verify(&v, code);
+            match declined {
+                Some(why) => assert_declined(expr, code, &v, why),
+                None => verify(&v, code),
+            }
         }
     }
 }
@@ -407,38 +748,89 @@ Next == x' = {expr}
 #[test]
 fn cfg_replacement_preserves_the_operator_argument() {
     for cfg in ["CONSTANT K <- Konst", "CONSTANT K <- Zero"] {
-        bag_case("BagOfAll(K, <<FALSE, 1>>)", cfg, 75, "next_evaluation", &[]);
+        let case = (
+            "BagOfAll(K, <<FALSE, 1>>)",
+            75,
+            Decline::JavaMethod("Bags!BagOfAll"),
+        );
+        bag_case(case, cfg, "next_evaluation", &[]);
     }
 }
 
 #[test]
 fn bag_tuple_overflow_precedes_the_invalid_count() {
-    for expr in [
-        "BagOfAll(Zero, <<2147483647, 1, FALSE>>)",
-        "BagCardinality(<<2147483647, 1, UNION {Nat}>>)",
-        "BagCardinality(<<2147483647, 1, {1, TRUE}>>)",
-        "BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
-        "BagCardinality(IF x = 0 THEN <<2147483647, x + 1, UNION {Nat}>> ELSE <<1>>)",
+    let total = Decline::JavaMethod("Bags!BagCardinality");
+    for (expr, why) in [
+        (
+            "BagOfAll(Zero, <<2147483647, 1, FALSE>>)",
+            Decline::JavaMethod("Bags!BagOfAll"),
+        ),
+        ("BagCardinality(<<2147483647, 1, UNION {Nat}>>)", total),
+        ("BagCardinality(<<2147483647, 1, {1, TRUE}>>)", total),
+        (
+            "BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
+            total,
+        ),
+        (
+            "BagCardinality(IF x = 0 THEN <<2147483647, x + 1, UNION {Nat}>> ELSE <<1>>)",
+            total,
+        ),
     ] {
-        bag_case(expr, "", 255, "int_overflow", &["--tlc-ints"]);
+        bag_case((expr, 255, why), "", "int_overflow", &["--tlc-ints"]);
     }
 }
 
 // A backend that cannot keep a lazy set until the diagnostic must stop
 // before it reports a different exit or a partial successor count
-fn deferred_argument((expr, unsupported): (&str, &[&str])) {
-    checked_argument((expr, 75, unsupported));
+fn deferred_argument(case: impl Into<Deferred>) {
+    let Deferred {
+        expr,
+        unsupported,
+        declined,
+    } = case.into();
+    checked_argument_with((expr, 75, unsupported), declined, &[]);
+}
+
+/// An argument TLC fails to print with exit 75, and the backends that refuse it or decline it
+struct Deferred {
+    expr: &'static str,
+    unsupported: &'static [&'static str],
+    declined: Option<Decline>,
+}
+
+impl<const N: usize> From<(&'static str, &'static [&'static str; N])> for Deferred {
+    fn from((expr, unsupported): (&'static str, &'static [&'static str; N])) -> Self {
+        Deferred {
+            expr,
+            unsupported,
+            declined: None,
+        }
+    }
+}
+
+impl From<(&'static str, Decline)> for Deferred {
+    fn from((expr, why): (&'static str, Decline)) -> Self {
+        Deferred {
+            expr,
+            unsupported: &[],
+            declined: Some(why),
+        }
+    }
 }
 
 fn checked_argument(case: (&str, i32, &[&str])) {
-    checked_argument_with(case, &[]);
+    checked_argument_with(case, None, &[]);
 }
 
 fn bag_diagnostic(case: (&str, i32, &[&str])) {
-    checked_argument_with(case, &["--tlc-ints"]);
+    checked_argument_with(case, None, &["--tlc-ints"]);
 }
 
-fn checked_argument_with((expr, exit, unsupported): (&str, i32, &[&str]), flags: &[&str]) {
+fn checked_argument_with(
+    (expr, exit, unsupported): (&str, i32, &[&str]),
+    declined: Option<Decline>,
+    flags: &[&str],
+) {
     let tla = format!(
         "---- MODULE M ----
 EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
@@ -453,7 +845,9 @@ Next == x' = {expr}
         for (mode, (code, v)) in
             crate::support::check_modes_with_args(&tla, cfg, &[], backend, flags)
         {
-            if unsupported.contains(&backend) {
+            if let Some(why) = declined.filter(|_| forces_compiled(backend)) {
+                assert_declined(&mode, code, &v, why);
+            } else if unsupported.contains(&backend) {
                 assert_eq!(code, Some(1), "{mode}: {v}");
                 assert_eq!(v["result"], "stopped");
                 assert_eq!(v["error"]["kind"], "generation");
@@ -462,7 +856,18 @@ Next == x' = {expr}
             } else {
                 assert_eq!(code, Some(exit), "{mode}: {v}");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                if declined.is_some() {
+                    assert!(printed(&v).is_empty(), "{mode}: {v}");
+                }
+                // where a backend refuses the case, a run that answers without forcing the
+                // compiled search must give TLC's own totals
+                let refused = declined.is_some() || !unsupported.is_empty();
+                let totals = if refused && !forces_compiled(backend) {
+                    stopped_totals(&v)
+                } else {
+                    interrupted(&v)
+                };
+                assert_eq!(totals, [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
@@ -471,19 +876,19 @@ Next == x' = {expr}
 
 crate::support::case_tests! {
     lazy_diagnostics, union_failure;
-    power_set => (r"Len((SUBSET {1}) \cup {TRUE})", 255),
+    power_set => (r"Len((SUBSET {1}) \cup {TRUE})", 255, Decline::Receiver(r"\cup")),
     product => (r"Len(({1} \X {1}) \cup {TRUE})", 255),
     records => (r"Len(([a : {1}]) \cup {TRUE})", 255),
     functions => (r"Len(([1..1 -> {1}]) \cup {TRUE})", 255),
-    bag => (r"BagToSet((SUBSET {1}) \cup {TRUE})", 255),
-    union => (r"Len(UNION ((SUBSET {1}) \cup {{TRUE}}))", 75),
-    selected_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 0})", 75),
+    bag => (r"BagToSet((SUBSET {1}) \cup {TRUE})", 255, Decline::Receiver(r"\cup")),
+    union => (r"Len(UNION ((SUBSET {1}) \cup {{TRUE}}))", 75, Decline::Receiver(r"\cup")),
+    selected_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 0})", 75, Decline::Receiver(r"\cup")),
     clean_union => (r"Len(UNION ((SUBSET {1}) \cup {{2}}))", 255),
-    bad_operand => (r"Len((SUBSET {1, TRUE}) \cup {TRUE})", 75),
-    merge_left => ("(UNION {Nat}) @@ (1 :> 1)", 75),
-    merge_unsorted => ("({1, TRUE}) @@ (1 :> 1)", 75),
-    merge_right => ("(1 :> 1) @@ (UNION {Nat})", 75),
-    merge_first_only => ("2 @@ (UNION {Nat})", 255),
+    bad_operand => (r"Len((SUBSET {1, TRUE}) \cup {TRUE})", 75, Decline::Incomparable),
+    merge_left => ("(UNION {Nat}) @@ (1 :> 1)", 75, Decline::UnconvertedMember),
+    merge_unsorted => ("({1, TRUE}) @@ (1 :> 1)", 75, Decline::Incomparable),
+    merge_right => ("(1 :> 1) @@ (UNION {Nat})", 75, Decline::UnconvertedMember),
+    merge_first_only => ("2 @@ (UNION {Nat})", 255, Decline::UnconvertedMember),
 }
 
 crate::support::case_tests! {
@@ -497,12 +902,12 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     opaque_diagnostics, normalized_members;
-    nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 75),
+    nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 75, Decline::Incomparable),
     filter => (r"Len({y \in UNION {Nat} : y = 1})", 1),
-    nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 75),
+    nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 75, Decline::Incomparable),
 }
 
-fn community_argument((module, expr, exit): (&str, &str, i32)) {
+fn community_argument((module, expr, exit, declined): (&str, &str, i32, Decline)) {
     let tla = format!(
         "---- MODULE M ----
 EXTENDS Integers, TLC, {module}
@@ -515,15 +920,21 @@ Next == x' = {expr}
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+            if forces_compiled(backend) {
+                assert_declined(&mode, code, &v, declined);
+                continue;
+            }
             assert_eq!(code, Some(exit), "{mode}: {v}");
+            assert!(printed(&v).is_empty(), "{mode}: {v}");
             if exit == 0 {
                 assert_eq!(v["result"], "ok");
                 assert_eq!(v["stats"]["generated"], 3);
                 assert_eq!(v["stats"]["distinct"], 2);
+                assert_eq!(v["stats"]["depth"], 2);
                 assert!(v["trace"].is_null());
             } else {
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(stopped_totals(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
@@ -532,14 +943,14 @@ Next == x' = {expr}
 
 crate::support::case_tests! {
     community_diagnostics, community_argument;
-    select => ("SequencesExt", "SelectInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75),
-    select_last => ("SequencesExt", "SelectLastInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75),
-    range => ("SequencesExt", "SelectInSubSeq(<<1>>, 2, 2, LAMBDA a: TRUE)", 255),
-    first => ("SequencesExt", "IF SelectInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 1 THEN 1 ELSE 0", 0),
-    last => ("SequencesExt", "IF SelectLastInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 3 THEN 1 ELSE 0", 0),
-    empty => ("SequencesExt", "IF SelectInSubSeq(<<>>,2,1,LAMBDA k: k=2) = 0 THEN 1 ELSE 0", 0),
-    count => ("BagsExt", "FoldBag(+, 0, 1 :> UNION {Nat})", 75),
-    key => ("BagsExt", "FoldBag(+, 0, (UNION {Nat}) :> FALSE)", 75),
+    select => ("SequencesExt", "SelectInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75, Decline::UnnamedJavaMethod),
+    select_last => ("SequencesExt", "SelectLastInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75, Decline::UnnamedJavaMethod),
+    range => ("SequencesExt", "SelectInSubSeq(<<1>>, 2, 2, LAMBDA a: TRUE)", 255, Decline::UnnamedJavaMethod),
+    first => ("SequencesExt", "IF SelectInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 1 THEN 1 ELSE 0", 0, Decline::UnnamedJavaMethod),
+    last => ("SequencesExt", "IF SelectLastInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 3 THEN 1 ELSE 0", 0, Decline::UnnamedJavaMethod),
+    empty => ("SequencesExt", "IF SelectInSubSeq(<<>>,2,1,LAMBDA k: k=2) = 0 THEN 1 ELSE 0", 0, Decline::UnnamedJavaMethod),
+    count => ("BagsExt", "FoldBag(+, 0, 1 :> UNION {Nat})", 75, Decline::UnconvertedMember),
+    key => ("BagsExt", "FoldBag(+, 0, (UNION {Nat}) :> FALSE)", 75, Decline::UnconvertedMember),
 }
 
 crate::support::case_tests! {
@@ -547,7 +958,7 @@ crate::support::case_tests! {
     function => (r"Len([y \in UNION {Nat} |-> y])", &["jit", "rustc"]),
     subset => ("SubSeq(<<SUBSET {1, TRUE}>>, 2, 2)", &["interp"]),
     product => (r"SubSeq(<<{1, TRUE} \X {1}>>, 2, 2)", &["interp"]),
-    cup => (r"SubSeq(<<Nat \cup {1, TRUE}>>, 2, 2)", &[]),
+    cup => (r"SubSeq(<<Nat \cup {1, TRUE}>>, 2, 2)", Decline::Incomparable),
     functions => ("SubSeq(<<[{1, TRUE} -> {1}]>>, 2, 2)", &["interp"]),
     records => ("SubSeq(<<[a : {1, TRUE}]>>, 2, 2)", &["interp"]),
     permutations => ("IF x = 0 THEN IsFiniteSet(Permutations(SUBSET {1, TRUE})) ELSE FALSE", &["interp"]),
@@ -559,32 +970,32 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     printed_sets, normalized_members;
-    runtime => ("Len({x, TRUE})", 75),
-    nested => ("Len({{x}, {TRUE}})", 75),
-    guarded => ("Len(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75),
-    inactive => ("Len(IF x = 0 THEN {1, 2} ELSE {x, TRUE})", 255),
+    runtime => ("Len({x, TRUE})", 75, Decline::Incomparable),
+    nested => ("Len({{x}, {TRUE}})", 75, Decline::Incomparable),
+    guarded => ("Len(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75, Decline::Incomparable),
+    inactive => ("Len(IF x = 0 THEN {1, 2} ELSE {x, TRUE})", 255, Decline::Identity("a set of members TLC may compare by receiver")),
     separate => ("Len(IF x = 0 THEN {x} ELSE {TRUE})", 255),
-    bag => ("BagToSet({x, TRUE})", 75),
-    slice => ("SubSeq({1, TRUE}, 1, 1)", 75),
-    bound => ("SubSeq(<<1>>, {1, TRUE}, 1)", 75),
-    range => ("SubSeq(<<{1, TRUE}>>, 2, 2)", 75),
-    record => ("SubSeq(<<[a |-> {1, TRUE}]>>, 2, 2)", 75),
-    sequences => ("SubSeq(<<Seq({1, TRUE})>>, 2, 2)", 75),
-    string_concat => (r#""a" \o {1, TRUE}"#, 75),
-    concat => (r"<<1>> \o {1, TRUE}", 75),
-    copies => ("CopiesIn(1, <<FALSE, {1, TRUE}>>)", 75),
+    bag => ("BagToSet({x, TRUE})", 75, Decline::Incomparable),
+    slice => ("SubSeq({1, TRUE}, 1, 1)", 75, Decline::Incomparable),
+    bound => ("SubSeq(<<1>>, {1, TRUE}, 1)", 75, Decline::Incomparable),
+    range => ("SubSeq(<<{1, TRUE}>>, 2, 2)", 75, Decline::Incomparable),
+    record => ("SubSeq(<<[a |-> {1, TRUE}]>>, 2, 2)", 75, Decline::Incomparable),
+    sequences => ("SubSeq(<<Seq({1, TRUE})>>, 2, 2)", 75, Decline::Incomparable),
+    string_concat => (r#""a" \o {1, TRUE}"#, 75, Decline::Incomparable),
+    concat => (r"<<1>> \o {1, TRUE}", 75, Decline::Incomparable),
+    copies => ("CopiesIn(1, <<FALSE, {1, TRUE}>>)", 75, Decline::JavaMethod("Bags!CopiesIn")),
     sum => ("(1 :> FALSE @@ 2 :> {1, TRUE}) (+) EmptyBag", 75),
     difference => (r"{1, TRUE} \ominus EmptyBag", 75),
-    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75),
-    cardinality => ("Cardinality(<<{1, TRUE}>>)", 75),
-    permutations => ("Permutations(<<{1, TRUE}>>)", 75),
-    first_count => ("BagCardinality(<<{1, TRUE}, 2147483647, 1>>)", 75),
+    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    cardinality => ("Cardinality(<<{1, TRUE}>>)", 75, Decline::Incomparable),
+    permutations => ("Permutations(<<{1, TRUE}>>)", 75, Decline::ModuleOperator),
+    first_count => ("BagCardinality(<<{1, TRUE}, 2147483647, 1>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
     copied_function => ("BagOfAll(LAMBDA k : k, (1 :> {1, TRUE}))", 1),
     copied_tuple => ("BagOfAll(LAMBDA k : k, <<{1, TRUE}>>)", 1),
-    subset_size => ("Cardinality(SUBSET {1, TRUE})", 75),
-    product_size => (r"Cardinality({1, TRUE} \X {1})", 75),
-    singleton_range => ("Cardinality([{1, TRUE} -> {1}])", 0),
-    filtered_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 1})", 255),
+    subset_size => ("Cardinality(SUBSET {1, TRUE})", 75, Decline::Incomparable),
+    product_size => (r"Cardinality({1, TRUE} \X {1})", 75, Decline::Incomparable),
+    singleton_range => ("Cardinality([{1, TRUE} -> {1}])", 0, Decline::Incomparable),
+    filtered_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 1})", 255, Decline::Receiver(r"\cup")),
 }
 
 #[test]
@@ -622,7 +1033,7 @@ Next == x' = BagCardinality(IF x = 0 THEN
             } else {
                 assert_eq!(code, Some(255), "{v}");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(stopped_totals(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
@@ -687,22 +1098,22 @@ ASSUME IsFiniteSet(Permutations({1, TRUE}))
 
 crate::support::case_tests! {
     sequence_arguments, normalized_members;
-    length => ("Len(0 :> UNION {Nat})", 75),
-    head => ("Head(0 :> UNION {Nat})", 75),
-    tail => ("Tail(0 :> UNION {Nat})", 75),
-    append => ("Append(0 :> UNION {Nat}, 1)", 75),
-    slice => ("SubSeq(0 :> UNION {Nat}, 1, 1)", 75),
-    slice_range => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75),
-    start => ("SubSeq(<<1>>, UNION {Nat}, 1)", 75),
-    end => ("SubSeq(<<1>>, 1, UNION {Nat})", 75),
-    sequence_first => ("SubSeq(UNION {Nat}, TRUE, 1)", 75),
-    unlisted => ("Len(UNION {Nat})", 75),
-    sort => ("SortSeq(UNION {Nat}, <)", 75),
-    select => ("SelectSeq(0 :> UNION {Nat}, LAMBDA a: TRUE)", 75),
-    concat_left => (r"(0 :> UNION {Nat}) \o <<1>>", 75),
-    concat_right => (r"<<1>> \o (0 :> UNION {Nat})", 75),
-    only_bad_argument => (r"Len(<<UNION {Nat}>> \o FALSE)", 255),
-    valid_element => ("Len(Append(<<>>, UNION {Nat}))", 0),
+    length => ("Len(0 :> UNION {Nat})", 75, Decline::UnconvertedMember),
+    head => ("Head(0 :> UNION {Nat})", 75, Decline::UnconvertedMember),
+    tail => ("Tail(0 :> UNION {Nat})", 75, Decline::UnconvertedMember),
+    append => ("Append(0 :> UNION {Nat}, 1)", 75, Decline::UnconvertedMember),
+    slice => ("SubSeq(0 :> UNION {Nat}, 1, 1)", 75, Decline::UnconvertedMember),
+    slice_range => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75, Decline::UnconvertedMember),
+    start => ("SubSeq(<<1>>, UNION {Nat}, 1)", 75, Decline::UnconvertedMember),
+    end => ("SubSeq(<<1>>, 1, UNION {Nat})", 75, Decline::UnconvertedMember),
+    sequence_first => ("SubSeq(UNION {Nat}, TRUE, 1)", 75, Decline::UnconvertedMember),
+    unlisted => ("Len(UNION {Nat})", 75, Decline::UnconvertedMember),
+    sort => ("SortSeq(UNION {Nat}, <)", 75, Decline::UnnamedJavaMethod),
+    select => ("SelectSeq(0 :> UNION {Nat}, LAMBDA a: TRUE)", 75, Decline::UnconvertedMember),
+    concat_left => (r"(0 :> UNION {Nat}) \o <<1>>", 75, Decline::UnconvertedMember),
+    concat_right => (r"<<1>> \o (0 :> UNION {Nat})", 75, Decline::UnconvertedMember),
+    only_bad_argument => (r"Len(<<UNION {Nat}>> \o FALSE)", 255, Decline::UnconvertedMember),
+    valid_element => ("Len(Append(<<>>, UNION {Nat}))", 0, Decline::UnconvertedMember),
 }
 
 // TLC visits the combined function in creation order. The interpreter keeps
@@ -717,7 +1128,7 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     bag_order, bag_order_case;
-    selected_invalid_first => ("BagCardinality(IF x = 0 THEN <<UNION {Nat}, 1, 2147483647>> ELSE <<1>>)", 75),
+    selected_invalid_first => ("BagCardinality(IF x = 0 THEN <<UNION {Nat}, 1, 2147483647>> ELSE <<1>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
     // TLC calls F(2) first (255). Sorting would call F(1) first (75)
     combined => ("BagOfAll(F, (2 :> 1) @@ (1 :> 1))", 1),
     sum => ("BagOfAll(F, (2 :> 1) (+) (1 :> 1))", 1),
@@ -726,120 +1137,120 @@ crate::support::case_tests! {
     // Neg reverses the sorted order, but TLC still visits keys -1, -2, -3
     overflow_before_cast => ("BagOfAll(Zero, BagOfAll(Neg, <<2147483647, 1, FALSE>>))", 1),
     cast_before_overflow => ("BagOfAll(Zero, BagOfAll(Neg, <<FALSE, 1, 2147483647>>))", 1),
-    tuple_cast => ("BagOfAll(Zero, <<FALSE, 1, 2147483647>>)", 75),
-    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
-    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
-    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
-    runtime_wrap => (r"IF ((1 :> (-2147483647 - 1 + x)) \sqsubseteq (1 :> 1)) THEN x ELSE 1", 0),
-    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0),
-    subset_wrap => (r"IF ((1 :> (-2147483647 - 1)) \sqsubseteq (1 :> 1)) THEN 0 ELSE 1", 0),
-    subset_wrap_negative => (r"IF ((1 :> 2147483647) \sqsubseteq (1 :> -1)) THEN 1 ELSE 0", 0),
+    tuple_cast => ("BagOfAll(Zero, <<FALSE, 1, 2147483647>>)", 75, Decline::JavaMethod("Bags!BagOfAll")),
+    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    runtime_wrap => (r"IF ((1 :> (-2147483647 - 1 + x)) \sqsubseteq (1 :> 1)) THEN x ELSE 1", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    subset_wrap => (r"IF ((1 :> (-2147483647 - 1)) \sqsubseteq (1 :> 1)) THEN 0 ELSE 1", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    subset_wrap_negative => (r"IF ((1 :> 2147483647) \sqsubseteq (1 :> -1)) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
     difference_wrap => (r"IF ((1 :> (-2147483647 - 1)) \ominus (1 :> 1)) = (1 :> 2147483647) THEN 1 ELSE 0", 0),
     difference_wrap_negative => (r"IF ((1 :> 2147483647) \ominus (1 :> -1)) = EmptyBag THEN 1 ELSE 0", 0),
-    invalid_count_diagnostic => ("BagCardinality(<<x, UNION {Nat}>>)", 75),
-    diagnostic_before_overflow => ("BagCardinality(<<UNION {Nat}, 2147483647, 1>>)", 75),
+    invalid_count_diagnostic => ("BagCardinality(<<x, UNION {Nat}>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
+    diagnostic_before_overflow => ("BagCardinality(<<UNION {Nat}, 2147483647, 1>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
     symbolic_result => ("BagOfAll(Id, <<UNION {Nat}>>)", 1),
 }
 
 crate::support::case_tests! {
     normalized_sets, normalized_members;
-    permutations => ("IsFiniteSet(Permutations({1, TRUE}))", 75),
-    permutations_nested => ("IsFiniteSet(Permutations({{1, TRUE}, {2}}))", 75),
-    permutations_runtime => ("IsFiniteSet(Permutations({x, TRUE}))", 75),
-    nested_same_size => ("Cardinality(IF x = 0 THEN {{x}, {TRUE}} ELSE {{1}})", 75),
-    nested_bad_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}} ELSE {{1}})", 75),
-    nested_three => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}, {1}} ELSE {{1}})", 75),
-    nested_different_sizes => ("IF Cardinality(IF x = 0 THEN {{x}, {TRUE, FALSE}} ELSE {{1}}) >= 1 THEN 1 ELSE 0", 0),
-    nested_lone_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}} ELSE {{1}})", 0),
+    permutations => ("IsFiniteSet(Permutations({1, TRUE}))", 75, Decline::ModuleOperator),
+    permutations_nested => ("IsFiniteSet(Permutations({{1, TRUE}, {2}}))", 75, Decline::ModuleOperator),
+    permutations_runtime => ("IsFiniteSet(Permutations({x, TRUE}))", 75, Decline::ModuleOperator),
+    nested_same_size => ("Cardinality(IF x = 0 THEN {{x}, {TRUE}} ELSE {{1}})", 75, Decline::Incomparable),
+    nested_bad_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}} ELSE {{1}})", 75, Decline::Incomparable),
+    nested_three => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}, {1}} ELSE {{1}})", 75, Decline::Incomparable),
+    nested_different_sizes => ("IF Cardinality(IF x = 0 THEN {{x}, {TRUE, FALSE}} ELSE {{1}}) >= 1 THEN 1 ELSE 0", 0, Decline::Incomparable),
+    nested_lone_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}} ELSE {{1}})", 0, Decline::Incomparable),
     nested_separate => ("Cardinality(IF x = 0 THEN {{x}} ELSE {{TRUE}})", 0),
-    union_empty => ("IF BagUnion({EmptyBag, (1 :> FALSE)}) = <<FALSE>> THEN 1 ELSE 0", 0),
-    union_disjoint => ("IF BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>> THEN 1 ELSE 0", 0),
-    image_copy => ("IF BagOfAll(Id, (1 :> FALSE)) = <<FALSE>> THEN 1 ELSE 0", 0),
-    image_sum => ("IF BagOfAll(Zero, <<1, 2>>) = (0 :> 3) THEN 1 ELSE 0", 0),
-    image_signed => ("IF BagOfAll(Zero, <<-1, 0>>) = (0 :> -1) THEN 1 ELSE 0", 0),
-    union_sort => ("BagUnion({(1 :> FALSE), (1 :> 1)})", 75),
-    union_cast => ("BagUnion({(1 :> FALSE), (1 :> TRUE)})", 75),
-    image_cast => ("BagOfAll(Zero, <<FALSE, 1>>)", 75),
-    literal_image => ("BagOfAll(LAMBDA k: 0, <<FALSE, 1>>)", 255),
-    cardinality_tagged => ("Cardinality(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})", 75),
-    cardinality_range => ("Cardinality(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75),
+    union_empty => ("IF BagUnion({EmptyBag, (1 :> FALSE)}) = <<FALSE>> THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagUnion")),
+    union_disjoint => ("IF BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>> THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagUnion")),
+    image_copy => ("IF BagOfAll(Id, (1 :> FALSE)) = <<FALSE>> THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagOfAll")),
+    image_sum => ("IF BagOfAll(Zero, <<1, 2>>) = (0 :> 3) THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagOfAll")),
+    image_signed => ("IF BagOfAll(Zero, <<-1, 0>>) = (0 :> -1) THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagOfAll")),
+    union_sort => ("BagUnion({(1 :> FALSE), (1 :> 1)})", 75, Decline::JavaMethod("Bags!BagUnion")),
+    union_cast => ("BagUnion({(1 :> FALSE), (1 :> TRUE)})", 75, Decline::JavaMethod("Bags!BagUnion")),
+    image_cast => ("BagOfAll(Zero, <<FALSE, 1>>)", 75, Decline::JavaMethod("Bags!BagOfAll")),
+    literal_image => ("BagOfAll(LAMBDA k: 0, <<FALSE, 1>>)", 255, Decline::JavaMethod("Bags!BagOfAll")),
+    cardinality_tagged => ("Cardinality(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})", 75, Decline::Incomparable),
+    cardinality_range => ("Cardinality(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75, Decline::Incomparable),
     cardinality_separate => ("Cardinality(IF x = 0 THEN {x} ELSE {TRUE})", 0),
-    set_to_bag_tagged => ("IF IsABag(SetToBag(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})) THEN 1 ELSE 0", 75),
-    set_to_bag_range => ("IF IsABag(SetToBag(IF x = 0 THEN {x, TRUE} ELSE 1..x)) THEN 1 ELSE 0", 75),
+    set_to_bag_tagged => ("IF IsABag(SetToBag(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})) THEN 1 ELSE 0", 75, Decline::JavaMethod("Bags!IsABag")),
+    set_to_bag_range => ("IF IsABag(SetToBag(IF x = 0 THEN {x, TRUE} ELSE 1..x)) THEN 1 ELSE 0", 75, Decline::JavaMethod("Bags!IsABag")),
 }
 
 crate::support::case_tests! {
     union_module_errors, union_failure;
-    conditional_argument => ("BagCardinality(IF x = 0 THEN UNION {Nat} ELSE (1 :> 1))", 75),
-    conditional_count => ("BagIn(1, <<IF x = 0 THEN UNION {Nat} ELSE 1>>)", 75),
-    bad_selected_count => ("CopiesIn(1, 1 :> UNION {Nat})", 75),
-    bad_sibling_count => ("BagIn(1, <<FALSE, UNION {Nat}>>)", 75),
+    conditional_argument => ("BagCardinality(IF x = 0 THEN UNION {Nat} ELSE (1 :> 1))", 75, Decline::JavaMethod("Bags!BagCardinality")),
+    conditional_count => ("BagIn(1, <<IF x = 0 THEN UNION {Nat} ELSE 1>>)", 75, Decline::JavaMethod("Bags!BagIn")),
+    bad_selected_count => ("CopiesIn(1, 1 :> UNION {Nat})", 75, Decline::JavaMethod("Bags!CopiesIn")),
+    bad_sibling_count => ("BagIn(1, <<FALSE, UNION {Nat}>>)", 75, Decline::JavaMethod("Bags!BagIn")),
     bad_left_count => ("(1 :> UNION {Nat}) (+) EmptyBag", 75),
     bad_right_count => ("EmptyBag (+) (1 :> UNION {Nat})", 75),
     bad_left_first => ("(1 :> FALSE) (+) (2 :> UNION {Nat})", 255),
-    cardinality_tuple => ("Cardinality(<<x, UNION {Nat}>>)", 75),
-    permutations_tuple => ("Permutations(<<x, UNION {Nat}>>)", 75),
-    set_to_bag_tuple => ("SetToBag(<<x, UNION {Nat}>>)", 75),
-    bag_union_tuple => ("BagUnion(<<x, UNION {Nat}>>)", 75),
-    sample_size => ("RandomSubset(UNION {Nat}, {1})", 75),
-    sample_count => ("RandomSetOfSubsets(UNION {Nat}, 1, {1})", 75),
-    sample_mean => ("RandomSetOfSubsets(1, UNION {Nat}, {1})", 75),
-    sample_negative_count => ("RandomSetOfSubsets(-1, UNION {Nat}, {1})", 255),
-    bag_to_set => ("BagToSet(UNION {Nat})", 75),
-    total => ("BagCardinality(UNION {Nat})", 75),
-    total_count => ("BagCardinality(1 :> UNION {Nat})", 75),
+    cardinality_tuple => ("Cardinality(<<x, UNION {Nat}>>)", 75, Decline::UnconvertedMember),
+    permutations_tuple => ("Permutations(<<x, UNION {Nat}>>)", 75, Decline::ModuleOperator),
+    set_to_bag_tuple => ("SetToBag(<<x, UNION {Nat}>>)", 75, Decline::UnconvertedMember),
+    bag_union_tuple => ("BagUnion(<<x, UNION {Nat}>>)", 75, Decline::JavaMethod("Bags!BagUnion")),
+    sample_size => ("RandomSubset(UNION {Nat}, {1})", 75, Decline::JavaMethod("Randomization!RandomSubset")),
+    sample_count => ("RandomSetOfSubsets(UNION {Nat}, 1, {1})", 75, Decline::JavaMethod("Randomization!RandomSetOfSubsets")),
+    sample_mean => ("RandomSetOfSubsets(1, UNION {Nat}, {1})", 75, Decline::JavaMethod("Randomization!RandomSetOfSubsets")),
+    sample_negative_count => ("RandomSetOfSubsets(-1, UNION {Nat}, {1})", 255, Decline::JavaMethod("Randomization!RandomSetOfSubsets")),
+    bag_to_set => ("BagToSet(UNION {Nat})", 75, Decline::UnconvertedMember),
+    total => ("BagCardinality(UNION {Nat})", 75, Decline::JavaMethod("Bags!BagCardinality")),
+    total_count => ("BagCardinality(1 :> UNION {Nat})", 75, Decline::JavaMethod("Bags!BagCardinality")),
     difference => (r"(UNION {Nat}) \ominus EmptyBag", 75),
     difference_right => (r"EmptyBag \ominus (UNION {Nat})", 75),
-    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75),
-    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75),
-    image => ("BagOfAll(Identity, UNION {Nat})", 75),
-    register => ("TLCSet(UNION {Nat}, TRUE)", 75),
-    model_value => ("TLCModelValue(UNION {Nat})", 75),
-    to_trace => ("ToTrace(UNION {Nat})", 75),
+    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    image => ("BagOfAll(Identity, UNION {Nat})", 75, Decline::JavaMethod("Bags!BagOfAll")),
+    register => ("TLCSet(UNION {Nat}, TRUE)", 75, Decline::UnconvertedMember),
+    model_value => ("TLCModelValue(UNION {Nat})", 75, Decline::JavaMethod("TLCExt!TLCModelValue")),
+    to_trace => ("ToTrace(UNION {Nat})", 75, Decline::JavaMethod("TLCExt!ToTrace")),
     sum_without_formatting => ("(UNION {Nat}) (+) EmptyBag", 255),
-    bag_in_without_formatting => ("BagIn(1, UNION {Nat})", 255),
-    copies_without_formatting => ("CopiesIn(1, UNION {Nat})", 255),
-    naturals => ("Cardinality(UNION {Nat})", 75),
-    integers => ("Cardinality(UNION {Int})", 75),
-    sequences => ("Cardinality(UNION {Seq({1})})", 75),
-    named => ("Cardinality(LET S == UNION {Nat} IN S)", 75),
-    permutations => ("Permutations(UNION {Nat})", 75),
-    set_to_bag => ("SetToBag(UNION {Nat})", 75),
-    bag_union => ("BagUnion(UNION {Nat})", 75),
-    sample => ("RandomSubset(1, UNION {Nat})", 75),
-    sample_subsets => ("RandomSetOfSubsets(1, 1, UNION {Nat})", 75),
-    finite_non_enumerable => ("Cardinality(UNION {Seq({})})", 75),
+    bag_in_without_formatting => ("BagIn(1, UNION {Nat})", 255, Decline::JavaMethod("Bags!BagIn")),
+    copies_without_formatting => ("CopiesIn(1, UNION {Nat})", 255, Decline::JavaMethod("Bags!CopiesIn")),
+    naturals => ("Cardinality(UNION {Nat})", 75, Decline::UnconvertedMember),
+    integers => ("Cardinality(UNION {Int})", 75, Decline::UnconvertedMember),
+    sequences => ("Cardinality(UNION {Seq({1})})", 75, Decline::UnconvertedMember),
+    named => ("Cardinality(LET S == UNION {Nat} IN S)", 75, Decline::UnconvertedMember),
+    permutations => ("Permutations(UNION {Nat})", 75, Decline::ModuleOperator),
+    set_to_bag => ("SetToBag(UNION {Nat})", 75, Decline::UnconvertedMember),
+    bag_union => ("BagUnion(UNION {Nat})", 75, Decline::JavaMethod("Bags!BagUnion")),
+    sample => ("RandomSubset(1, UNION {Nat})", 75, Decline::JavaMethod("Randomization!RandomSubset")),
+    sample_subsets => ("RandomSetOfSubsets(1, 1, UNION {Nat})", 75, Decline::JavaMethod("Randomization!RandomSetOfSubsets")),
+    finite_non_enumerable => ("Cardinality(UNION {Seq({})})", 75, Decline::UnconvertedMember),
     repeated_operand => (r"Cardinality(Nat \cup Nat)", 75),
     empty_operand => (r"Cardinality({} \cup Nat)", 255),
     empty_interval => (r"Cardinality((2..1) \cup Nat)", 255),
-    sample_binary => (r"RandomSubset(1, Nat \cup Nat)", 255),
-    sample_nested => (r"RandomSubset(1, (UNION {Nat}) \cup {1})", 75),
+    sample_binary => (r"RandomSubset(1, Nat \cup Nat)", 255, Decline::JavaMethod("Randomization!RandomSubset")),
+    sample_nested => (r"RandomSubset(1, (UNION {Nat}) \cup {1})", 75, Decline::JavaMethod("Randomization!RandomSubset")),
 }
 
 crate::support::case_tests! {
     replay_module_errors, later_successor;
-    unsorted_argument => ("Len({x, TRUE})", 75),
-    filtered_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 1})", 255),
-    selected_overflow => ("BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)", 255),
-    subseq_argument => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75),
+    unsorted_argument => ("Len({x, TRUE})", 75, Decline::Incomparable),
+    filtered_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 1})", 255, Decline::Receiver(r"\cup")),
+    selected_overflow => ("BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)", 255, Decline::JavaMethod("Bags!BagCardinality")),
+    subseq_argument => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75, Decline::UnconvertedMember),
     cardinality_nat => ("Cardinality(Nat)", 255),
     cardinality_sequence_set => ("Cardinality(Seq({}))", 255),
     cardinality_nested => ("Cardinality(SUBSET Nat)", 75),
-    cardinality_sort => ("Cardinality({x, TRUE})", 75),
-    permutations => ("Permutations(Nat)", 255),
-    bag_union => ("BagUnion({1, 2})", 255),
+    cardinality_sort => ("Cardinality({x, TRUE})", 75, Decline::Incomparable),
+    permutations => ("Permutations(Nat)", 255, Decline::ModuleOperator),
+    bag_union => ("BagUnion({1, 2})", 255, Decline::JavaMethod("Bags!BagUnion")),
     bag_to_set => ("BagToSet(1)", 255),
     set_to_bag => ("SetToBag(Nat)", 255),
     bag_difference => (r"EmptyBag \ominus 1", 255),
-    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255),
-    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75),
-    bag_of_all => ("BagOfAll(Identity, 1)", 255),
-    model_value => ("TLCModelValue(1)", 255),
-    to_trace => ("ToTrace(1)", 255),
+    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    bag_of_all => ("BagOfAll(Identity, 1)", 255, Decline::JavaMethod("Bags!BagOfAll")),
+    model_value => ("TLCModelValue(1)", 255, Decline::JavaMethod("TLCExt!TLCModelValue")),
+    to_trace => ("ToTrace(1)", 255, Decline::JavaMethod("TLCExt!ToTrace")),
     register_key => ("TLCSet(TRUE, 0)", 255),
-    sample_set => ("RandomSubset(1, Nat)", 255),
-    sample_size => ("RandomSubset(-1, {})", 75),
-    sample_subsets => ("RandomSetOfSubsets(1, 0, 0)", 255),
+    sample_set => ("RandomSubset(1, Nat)", 255, Decline::JavaMethod("Randomization!RandomSubset")),
+    sample_size => ("RandomSubset(-1, {})", 75, Decline::JavaMethod("Randomization!RandomSubset")),
+    sample_subsets => ("RandomSetOfSubsets(1, 0, 0)", 255, Decline::JavaMethod("Randomization!RandomSetOfSubsets")),
 }
 
 #[test]
@@ -848,16 +1259,17 @@ fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            if forces_compiled(backend) {
+                let why = Decline::JavaMethod("SequencesExt!AllSubSeqs");
+                assert_declined(&mode, code, &v, why);
+                continue;
+            }
             assert_eq!(code, Some(75), "{mode}: {v}");
             assert_eq!(v["result"], "error", "{mode}: {v}");
-            if v["cpu_backend"] == "interp" {
-                assert_eq!(v["error"]["invariant"], "Inv");
-                assert_eq!(interrupted(&v), [1, 1, 1, 1]);
-                assert_eq!(trace(&v), json!([{"x":"0"}]));
-            } else {
-                assert_eq!(v["error"]["kind"], "init_evaluation", "{mode}: {v}");
-                assert!(v["trace"].is_null() && v["stats"].is_null());
-            }
+            assert_eq!(v["error"]["invariant"], "Inv");
+            assert!(printed(&v).is_empty(), "{mode}: {v}");
+            assert_eq!(stopped_totals(&v), [1, 1, 1, 1]);
+            assert_eq!(trace(&v), json!([{"x":"0"}]));
         }
     }
 }

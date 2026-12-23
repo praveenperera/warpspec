@@ -13,6 +13,7 @@
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -206,6 +207,9 @@ Post == PrintT(_Counts)
 ====
 ";
 
+/// The Java method that counts a `_POSSIBLE` predicate's witnesses
+const WITNESS_COUNTER: Decline = Decline::JavaMethod("TLCExt!TLCGetOrDefault");
+
 /// The exit code and report of checking `tla` with `cfg` on `backend`, one thread
 fn check(
     dir: &std::path::Path,
@@ -267,21 +271,29 @@ fn a_witness_search_reports_the_failure_tlc_meets_first() {
     for b in BACKENDS {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen Never\n";
         let (code, v) = check(dir.path(), "InvBeforeDeadlock", INV_BEFORE_DEADLOCK, cfg, b);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(v["result"], "violation", "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
-        assert_eq!(
-            v["postcondition"]["printed"],
-            json!(["[Seen |-> 1, Never |-> 0]"]),
-            "{b}: {v}"
-        );
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            let trace = [json!({"x": "0"}), json!({"x": "2"})];
+            let want =
+                Answer::violated("Inv", (3, 3, 2), &trace).printing(&["[Seen |-> 1, Never |-> 0]"]);
+            assert_answer(b, code, &v, &want);
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["[Seen |-> 1, Never |-> 0]"]),
+                "{b}: {v}"
+            );
+        }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Seen Late\n";
         let (code, v) = check(dir.path(), "InvOrder", INV_ORDER, cfg, b);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "B", "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+            continue;
+        }
+        let trace = [json!({"x": "0"}), json!({"x": "1"})];
+        let want = Answer::violated("B", (2, 2, 2), &trace).printing(&["[Seen |-> 1, Late |-> 0]"]);
+        assert_answer(b, code, &v, &want);
         assert_eq!(
             v["postcondition"]["printed"],
             json!(["[Seen |-> 1, Late |-> 0]"]),
@@ -366,62 +378,46 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
 #[test]
 fn a_stop_only_tlc_can_place_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let (zero, one) = ([json!({"x": "0"})], [json!({"x": "1"})]);
     for b in BACKENDS {
         let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Never\n";
         let (code, v) = check(dir.path(), "InitFirst", INIT_FIRST, cfg, b);
         if b == AUTO_COLD {
             // tier 0 enumerates initial states in TLC's order (`x = 0` first), matching TLC's
             // exit 12 on invariant B with `[Never |-> 0]`
-            assert_eq!(code, Some(12), "{b}: {v}");
-            assert_eq!(v["violation"]["property"], "B", "{b}: {v}");
-            assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
+            let want = Answer::violated_initially("B", &zero).printing(&["[Never |-> 0]"]);
+            assert_answer(b, code, &v, &want);
             assert_eq!(
                 v["postcondition"]["printed"],
                 json!(["[Never |-> 0]"]),
                 "{b}: {v}"
             );
         } else {
-            assert_eq!(code, Some(1), "{b}: {v}");
-            assert_eq!(v["violation"], Value::Null, "{b}: {v}");
-            assert_eq!(
-                v["postcondition"]["checked"][0]["outcome"], "unknown",
-                "{b}: {v}"
-            );
-            assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+            assert_declined(b, code, &v, WITNESS_COUNTER);
         }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
         let (code, v) = check(dir.path(), "UnknownInitStop", UNKNOWN_INIT_STOP, cfg, b);
         if b == AUTO_COLD {
             // tier 0 evaluates P on `x = 0`, stops on Inv (exit 12) and never reaches `x = 2`
-            assert_eq!(code, Some(12), "{b} UnknownInitStop: {v}");
-            assert_eq!(
-                v["violation"]["property"], "Inv",
-                "{b} UnknownInitStop: {v}"
-            );
-            assert_eq!(xs(&v), [json!(0)], "{b} UnknownInitStop: {v}");
+            let want = Answer::violated_initially("Inv", &zero).printing(&["[P |-> 0]"]);
+            assert_answer(&format!("{b} UnknownInitStop"), code, &v, &want);
             assert_eq!(
                 v["postcondition"]["printed"],
                 json!(["[P |-> 0]"]),
                 "{b} UnknownInitStop: {v}"
             );
         } else {
-            assert_eq!(code, Some(1), "{b} UnknownInitStop: {v}");
-            assert_eq!(v["violation"], Value::Null, "{b} UnknownInitStop: {v}");
-            assert_eq!(
-                v["postcondition"]["checked"][0]["outcome"], "unknown",
-                "{b} UnknownInitStop: {v}"
-            );
-            assert_eq!(
-                v["postcondition"]["printed"],
-                json!([]),
-                "{b} UnknownInitStop: {v}"
-            );
+            assert_declined(&format!("{b} UnknownInitStop"), code, &v, WITNESS_COUNTER);
         }
 
         let (code, v) = check(dir.path(), "OrderInitStop", ORDER_INIT_STOP, cfg, b);
-        assert_eq!(code, Some(12), "{b} OrderInitStop: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{b} OrderInitStop: {v}");
+        if forces_compiled(b) {
+            assert_declined(&format!("{b} OrderInitStop"), code, &v, WITNESS_COUNTER);
+            continue;
+        }
+        let want = Answer::violated_initially("Inv", &one).printing(&["[P |-> 0]"]);
+        assert_answer(&format!("{b} OrderInitStop"), code, &v, &want);
         assert_eq!(
             v["postcondition"]["printed"],
             json!(["[P |-> 0]"]),
@@ -438,19 +434,25 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
         // TLC 2.19 exits 255 for this division by zero, which the Integers module raises
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
         let (code, v) = check(d, "WitnessHeadFault", HEAD_FAULT, cfg, b);
-        assert_eq!(code, Some(255), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "next_evaluation", "{b}: {v}");
-        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
-        assert_eq!(stopped(&v), json!([2, 2, 1, 1]), "{b}: {v}");
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            let trace = [json!({"x": "0"})];
+            let want = Answer::error(255, "next_evaluation", (2, 2, 1), &trace);
+            assert_answer(b, code, &v, &want);
+            assert_eq!(stopped(&v), json!([2, 2, 1, 1]), "{b}: {v}");
+        }
 
         let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE Seen\nPOSTCONDITION Post\n";
         let (code, v) = check(d, "WitnessCursorGap", CURSOR_GAP, cfg, b);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
-        assert_eq!(xs(&v), [json!(2), json!(0)], "{b}: {v}");
-        assert_eq!(v["trace"][1]["vars"]["n"], 3, "{b}: {v}");
-        assert_eq!(stopped(&v), json!([4, 3, 2, 2]), "{b}: {v}");
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+            continue;
+        }
+        let trace = [json!({"x": "2", "n": "3"}), json!({"x": "0", "n": "3"})];
+        let want = Answer::violated("I", (3, 4, 2), &trace).printing(&["[Seen |-> 1]"]);
+        assert_answer(b, code, &v, &want);
+        assert_eq!(v["stats"]["queue"], 2, "{b}: {v}");
         assert_eq!(
             v["postcondition"]["printed"],
             json!(["[Seen |-> 1]"]),

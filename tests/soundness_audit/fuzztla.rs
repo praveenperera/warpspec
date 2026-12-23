@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
@@ -114,7 +115,9 @@ struct PickedCase {
     name: &'static str,
     body: &'static str,
     want: (u64, u64, u64),
-    prints: Option<&'static [&'static str]>,
+    prints: &'static [&'static str],
+    /// Why the forced compiled backends decline it
+    declined: Decline,
 }
 
 const TUPLE_REGISTER: PickedCase = PickedCase {
@@ -126,7 +129,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = <<x, [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]>>[2][TRUE]
 Inv == x <= 1",
     want: (2, 2, 2),
-    prints: None,
+    prints: &[],
+    declined: Decline::Registers,
 };
 
 crate::support::case_tests! {
@@ -143,7 +147,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = [a |-> x, b |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]]["b"][TRUE]
 Inv == x <= 1"#,
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     multi_var_register_domain => PickedCase {
         name: "MultiVarRegisterDomain",
@@ -154,7 +159,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}), b \in (IF TLCSet(0, TLCGet(0) + 10) THEN {2} ELSE {}) |-> TLCGet(0)]>>[2][1, 2]
 Inv == x \in {0, 11}",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     nested_picked_register_domain => PickedCase {
         name: "NestedPickedRegisterDomain",
@@ -165,7 +171,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = <<x, [r |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]]["r"]>>[2][TRUE]
 Inv == x <= 1"#,
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     trailing_element_before_body => PickedCase {
         name: "TrailingElementBeforeBody",
@@ -176,7 +183,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = <<[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)], TLCSet(0, TLCGet(0) * 10)>>[1][TRUE]
 Inv == x \in {0, 10}",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     multi_var_picked_domain => PickedCase {
         name: "MultiVarPickedDomain",
@@ -187,7 +195,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ DOMAIN <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}), b \in (IF TLCSet(0, TLCGet(0) + 10) THEN {2} ELSE {}) |-> (1 :> 1)[2]]>>[2] = {1} \X {2} /\ x' = TLCGet(0)
 Inv == x \in {0, 11}",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     if_picked_register_domain => PickedCase {
         name: "IfPickedRegisterDomain",
@@ -198,7 +207,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = <<x, IF TLCSet(0, TLCGet(0) + 1) THEN [t \in (IF TLCSet(0, TLCGet(0) + 10) THEN BOOLEAN ELSE {}) |-> TLCGet(0)] ELSE [t \in {} |-> 0]>>[2][TRUE]
 Inv == x \in {0, 11}",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     except_picked_register_domain => PickedCase {
         name: "ExceptPickedRegisterDomain",
@@ -209,7 +219,8 @@ ASSUME TLCSet(0, 0)
 Next == x < 1 /\ x' = <<x, [[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)] EXCEPT ![FALSE] = 99]>>[2][TRUE]
 Inv == x <= 1",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     confirm_except_at_rewrap => PickedCase {
         name: "ConfirmExceptAtRewrap",
@@ -223,7 +234,8 @@ Next == x = 0 /\ x' =
       EXCEPT ![1] = IF x = 0 THEN @ ELSE @], 0>>[1][1][1]
 Inv == x <= 1",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     except_at_case_rewrap => PickedCase {
         name: "ExceptAtCaseRewrap",
@@ -237,7 +249,8 @@ Next == x = 0 /\ x' =
       EXCEPT ![1] = CASE x = 0 -> @ [] OTHER -> @], 0>>[1][1][1]
 Inv == x <= 1",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     except_at_materialized => PickedCase {
         name: "ExceptAtMaterialized",
@@ -251,7 +264,8 @@ Next == x = 0 /\ x' =
       EXCEPT ![1] = IF x = 0 THEN @ ELSE @][1])[1]
 Inv == x <= 1",
         want: (2, 2, 2),
-        prints: None,
+        prints: &[],
+        declined: Decline::Registers,
     },
     tuple_print_domain => PickedCase {
         name: "TuplePrintDomain",
@@ -261,7 +275,8 @@ Init == x = 0
 Next == x < 1 /\ x' = <<x, [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]>>[2][TRUE]
 Inv == x <= 1"#,
         want: (2, 2, 2),
-        prints: Some(&[r#"<<"domain", 0>>  {FALSE, TRUE}"#]),
+        prints: &[r#"<<"domain", 0>>  {FALSE, TRUE}"#],
+        declined: Decline::PrintedText,
     },
     record_print_domain => PickedCase {
         name: "RecordPrintDomain",
@@ -271,7 +286,8 @@ Init == x = 0
 Next == x < 1 /\ x' = [a |-> x, b |-> [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]]["b"][TRUE]
 Inv == x <= 1"#,
         want: (2, 2, 2),
-        prints: Some(&[r#"<<"domain", 0>>  {FALSE, TRUE}"#]),
+        prints: &[r#"<<"domain", 0>>  {FALSE, TRUE}"#],
+        declined: Decline::PrintedText,
     },
 }
 
@@ -299,18 +315,12 @@ fn check_picked(case: PickedCase) {
         ]);
         let v = json(&out);
         let at = format!("{} {backend}", case.name);
-        assert_eq!(out.status.code(), Some(0), "{at}: {v}");
-        assert_eq!(v["result"], "ok", "{at}: {v}");
-        assert_eq!(counts(&v), case.want, "{at}: {v}");
-        if let Some(expected) = case.prints {
-            let prints: Vec<&str> = v["prints"]
-                .as_array()
-                .expect("prints array")
-                .iter()
-                .map(|s| s.as_str().expect("string print"))
-                .collect();
-            assert_eq!(prints, expected, "{at}: {v}");
+        if forces_compiled(backend) {
+            assert_declined(&at, out.status.code(), &v, case.declined);
+            continue;
         }
+        let want = Answer::passed(case.want).printing(case.prints);
+        assert_answer(&at, out.status.code(), &v, &want);
     }
 }
 
