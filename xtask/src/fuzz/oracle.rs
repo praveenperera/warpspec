@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use color_eyre::eyre::Result;
@@ -169,6 +169,10 @@ pub struct Run {
     pub backend: Option<String>,
     /// The interpreter supplied a result after another engine declined the search
     pub fallback: bool,
+    /// The properties TLC lists when it cannot tell which of them failed; the outcome then
+    /// names none
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub one_of: Vec<String>,
     /// warpspec's cached model directory when this run created it, for the session to remove
     /// ([`Warpspec::check`] clears it for one that was there before)
     #[serde(skip)]
@@ -195,6 +199,7 @@ impl Run {
             detail: detail.into(),
             backend: None,
             fallback: false,
+            one_of: Vec::new(),
             model_dir: None,
             cache: super::diff::CacheState::Unreported,
             generated: None,
@@ -439,7 +444,7 @@ static PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex")
 });
 static PROPS_VIOLATED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Error: Temporal properties .*were violated").expect("regex"));
+    LazyLock::new(|| Regex::new(r"^Error: Temporal properties (.*)were violated").expect("regex"));
 static ACTION_PROP_EVAL_ERR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Error: Evaluating action property (.+?) failed").expect("regex")
 });
@@ -526,6 +531,22 @@ pub fn parse_tlc(out: &str, code: Option<i32>, mode: TlcMode) -> Run {
     parse_tlc_streams(out, "", code, mode)
 }
 
+/// The names in TLC's `P, Q, and R`, or none when it names one by its place in the module, whose
+/// text holds commas of its own
+fn property_names(list: &str) -> Vec<String> {
+    let names: Vec<String> = list
+        .replace(" and ", ",")
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.iter().any(|name| name.contains(' ')) {
+        return Vec::new();
+    }
+    names
+}
+
 /// Parses TLC's stdout and stderr separately, given its exit status
 pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
     let combined: Cow<'_, str> = if stderr.is_empty() {
@@ -547,6 +568,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     // each error with (name, trace length, whether it is a finite prefix violation)
     let mut errors: Vec<(String, u64, bool)> = Vec::new();
     let mut plural_temporal = false;
+    let mut one_of = Vec::new();
     let mut action_prop_eval_err = false;
     let mut starts = Vec::new();
     let mut stop = None;
@@ -564,8 +586,13 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
             // Temporal property violations at exit 13 produce lassos whose cycle lengths vary
             let finite = &c[1] != "Temporal property";
             errors.push((c[2].to_string(), initial, finite));
-        } else if PROPS_VIOLATED.is_match(line) {
+        } else if let Some(c) = PROPS_VIOLATED.captures(line) {
             plural_temporal = true;
+            one_of = property_names(&c[1]);
+            // one that folds to FALSE fails on a finite path, which exits 12
+            if code == Some(12) {
+                errors.push((String::new(), 0, true));
+            }
         } else if ACTION_PROP_EVAL_ERR.is_match(line) {
             action_prop_eval_err = true;
         } else if line.starts_with("Error: Deadlock reached") {
@@ -680,6 +707,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     }
     run.evidence = evidence;
     run.stats = stats;
+    run.one_of = one_of;
     if let Some((_, n, finite)) = errors.first() {
         run.trace = Some(*n);
         run.finite_trace =
@@ -758,6 +786,63 @@ pub struct Warpspec {
     /// One cache for the campaign: every mode of a spec reuses the runner built for it
     pub cache_dir: PathBuf,
     pub timeout: Duration,
+    /// The models the campaign's runs created in that cache
+    pub created: Arc<CreatedModels>,
+}
+
+/// Model directories a campaign created in a warpspec cache and no longer needs. Two cases that
+/// compile to the same code share a runner, so one is removed only under the lock warpspec holds
+/// shared while it builds or runs one: another case may be about to start it
+#[derive(Debug)]
+pub struct CreatedModels {
+    /// The cache's layout directory, which holds the lock and the models
+    layout: PathBuf,
+    done: Mutex<Vec<PathBuf>>,
+}
+
+impl CreatedModels {
+    pub fn new(cache_dir: &Path) -> Self {
+        Self {
+            layout: cache_dir.join("v1"),
+            done: Mutex::default(),
+        }
+    }
+
+    /// Removes `dirs` and every model still waiting, or leaves them all for a later call while a
+    /// check is using the cache
+    pub fn release(&self, dirs: impl IntoIterator<Item = PathBuf>) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        done.extend(dirs);
+        if !done.is_empty()
+            && let Ok(lock) = self.lock_file()
+            && lock.try_lock().is_ok()
+        {
+            Self::remove(&mut done);
+        }
+    }
+
+    fn lock_file(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.layout.join("cache.lock"))
+    }
+
+    fn remove(done: &mut Vec<PathBuf>) {
+        for dir in done.drain(..) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Drop for CreatedModels {
+    fn drop(&mut self) {
+        // the campaign's own checks are over; what another user of the cache still holds up is
+        // left to warpspec, which keeps the cache under its limit
+        self.release([]);
+    }
 }
 
 impl Warpspec {
@@ -1242,6 +1327,7 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         Warpspec {
             bin: WarpspecBin::resolve(&bin).unwrap(),
+            created: Arc::new(CreatedModels::new(&cache)),
             cache_dir: cache,
             timeout: Duration::from_secs(10),
         }
@@ -1265,6 +1351,33 @@ mod tests {
         assert_eq!(read(&stop, 1), Outcome::Unanswered(Unanswered::Refused));
         stop["error"]["reason"] = "runner_error".into();
         assert_eq!(read(&stop, 1), Outcome::Fault);
+    }
+
+    #[test]
+    fn a_created_model_stays_while_another_check_holds_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = |k: &str| {
+            let model = dir.path().join("v1/models").join(k);
+            std::fs::create_dir_all(&model).unwrap();
+            model
+        };
+        let (a, b, c, kept) = (model("a"), model("b"), model("c"), model("kept"));
+        let created = CreatedModels::new(dir.path());
+        // warpspec holds the lock shared from finding a runner until the runner ends
+        let running = created.lock_file().unwrap();
+        running.lock_shared().unwrap();
+        created.release([a.clone()]);
+        assert!(a.is_dir(), "a check may be starting this runner");
+        running.unlock().unwrap();
+        created.release([b.clone()]);
+        assert!(!a.exists() && !b.exists());
+        running.lock_shared().unwrap();
+        created.release([c.clone()]);
+        assert!(c.is_dir());
+        running.unlock().unwrap();
+        drop(created);
+        assert!(!c.exists(), "the campaign removes what it put off");
+        assert!(kept.is_dir(), "the campaign did not create this one");
     }
 
     #[test]
@@ -1497,6 +1610,19 @@ mod tests {
         assert_eq!(
             parse_tlc(plural, Some(13), TlcMode::Bfs).outcome,
             Outcome::Temporal(String::new())
+        );
+        // a property that folds to FALSE beside others exits 12, on the path TLC prints
+        let folded = "Error: Temporal properties P, Q, and R were violated.\n\n\
+            Error: The following behavior constitutes a counter-example:\n\n\
+            State 1: <Initial predicate>\nx = 0\n\n\
+            2 states generated, 2 distinct states found, 1 states left on queue.\n";
+        let run = parse_tlc(folded, Some(12), TlcMode::Bfs);
+        assert_eq!(run.outcome, Outcome::Invariant(String::new()));
+        assert_eq!(run.one_of, ["P", "Q", "R"]);
+        assert_eq!((run.trace, run.finite_trace), (Some(1), true));
+        assert_eq!(
+            property_names("P and line 8, col 9 to line 8, col 23 of module Fuzz "),
+            Vec::<String>::new()
         );
         let action_eval = "Error: Evaluating action property P failed.\n";
         assert_eq!(
