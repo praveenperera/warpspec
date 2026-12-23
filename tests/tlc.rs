@@ -3904,23 +3904,18 @@ fn continue_refuses_a_postcondition_that_does_not_hold() {
     }
 }
 
-/// TLC counts `_POSSIBLE` in a register it sums only while it holds a function, so the record
-/// an ASSUME leaves there drops every count: TLC prints `<<>>` and exits 10 though P holds
-/// initially (TLC 2026.11.28)
+/// TLC counts `_POSSIBLE` from what an ASSUME left in its register, summing a worker's
+/// value only while it is a function, which warpspec's values cannot tell from a record;
+/// TLC exits 10 here, and warpspec refuses rather than guess
 #[test]
-fn possible_counts_from_a_register_an_assume_set() {
+fn possible_refuses_a_register_an_assume_set() {
     for backend in BACKENDS {
         let args = ["-workers", "1", "tests/specs/tlc/ReservedCounts"];
         let out = tlc_on(backend, &repo(), &args);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
         assert!(
-            text.contains("\n<<>>\nError: ")
-                && text.contains(" P at line 7, col 6 to line 7, col 10 of module ReservedCounts "),
-            "{backend}: {text}"
-        );
-        assert!(
-            text.contains("2 states generated, 1 distinct states found, 0 states left on queue.\n"),
+            text.contains("_POSSIBLE P: an ASSUME sets _POSSIBLE's register \"s:_possible\""),
             "{backend}: {text}"
         );
     }

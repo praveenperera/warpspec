@@ -13299,15 +13299,6 @@ mod runtime_builtins {
                 &[],
             ),
             case("RuntimeInitKeptInvSet", 0, None, Some((2, 4, 1)), &[]),
-            // a later branch of Next reads what an invariant wrote, so TLC cannot rebuild the
-            // last step and its trace ends at the initial state
-            case(
-                "RuntimeBoundInvariantSet",
-                12,
-                Some(("Safe", &["0"])),
-                Some((2, 3, 2)),
-                &[],
-            ),
             case("RuntimeActionConstraintSet", 0, None, Some((1, 2, 1)), &[]),
         ] {
             let Case { spec, .. } = case;
@@ -13347,11 +13338,42 @@ mod runtime_builtins {
             "RuntimeInitConRegister",
             "RuntimeInitPruned",
             "RuntimeInitKeptInvSet",
-            "RuntimeBoundInvariantSet",
             "RuntimeActionConstraintSet",
         ] {
             let path = format!("tests/specs/{spec}.tla");
             assert_compiled_declines(&[&path], Decline::RegisterOrder, &[]);
+        }
+    }
+
+    /// Next reaches `x = 1`, which breaks Safe, only through the register an invariant wrote on
+    /// a pruned successor. TLC fails to rebuild that step and prints a trace of `x = 0` alone,
+    /// where Safe holds, so it is no counterexample. The check must give both states, or stop
+    /// without any part of an answer
+    #[test]
+    fn a_register_written_in_an_invariant_does_not_publish_a_partial_trace() {
+        let spec = "tests/specs/RuntimeBoundInvariantSet.tla";
+        assert_compiled_declines(&[spec], Decline::RegisterOrder, &[]);
+
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"]);
+        let v = json(&out);
+        match out.status.code() {
+            Some(12) => {
+                assert_eq!(v["violation"]["property"], "Safe", "{v}");
+                let xs: Vec<&str> = v["trace"]
+                    .as_array()
+                    .expect("a trace")
+                    .iter()
+                    .map(|s| s["tla"]["x"].as_str().expect("x"))
+                    .collect();
+                assert_eq!(xs, ["0", "1"], "{v}");
+            }
+            Some(1) => {
+                assert_eq!(v["result"], "stopped", "{v}");
+                for part in ["stats", "violation", "trace"] {
+                    assert!(v[part].is_null(), "{part}: {v}");
+                }
+            }
+            code => panic!("exit {code:?}: {v}"),
         }
     }
 
