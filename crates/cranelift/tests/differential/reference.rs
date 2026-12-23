@@ -4,7 +4,7 @@ mod model;
 mod walk;
 
 use model::{Params, State, live, trace};
-use walk::{At, Reach, Row};
+use walk::{At, Reach, Row, Start};
 
 impl model::Sink for Row {
     const PRUNED: bool = true;
@@ -53,6 +53,11 @@ fn probe(s: &[u64], at: At) -> Option<Row> {
 
 fn main() {
     let reach = Reach::of_arg(&std::env::args().nth(1).expect("a reach"));
-    let init = model::INIT.iter().map(|s| s.to_vec()).collect();
-    print!("{}", walk::walk(init, model::INIT_GENERATED, reach, probe).log);
+    let start = Start {
+        states: model::INIT.iter().map(|s| s.to_vec()).collect(),
+        generated: model::INIT_GENERATED,
+        pruned: model::INIT_PRUNED.to_vec(),
+        places: model::INIT_AT.to_vec(),
+    };
+    print!("{}", walk::walk(start, reach, probe).log);
 }

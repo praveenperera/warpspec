@@ -12,8 +12,10 @@ mod walk;
 
 use std::{fs, path::Path, process::Command};
 
-use walk::{At, FLIPPED, LEFT_OUT, Reach, Walked};
-use warpspec_cranelift::{CompiledModel, FirstFailure, Hosts, LiveModel, StateBuf, TracedModel};
+use walk::{At, FLIPPED, LEFT_OUT, Reach, Start, Walked};
+use warpspec_cranelift::{
+    CompiledModel, FirstFailure, Hosts, LiveModel, StateBuf, TracedModel, bfs,
+};
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
 use warpspec_lir::rust_emit::{RunnerSource, RustOptions, emit_runner, emit_rust_with};
 use warpspec_lir::{VerifiedModule, verify_probe};
@@ -25,17 +27,22 @@ fn jit_graph(module: &VerifiedModule, reach: Reach, want: &str) -> Walked {
     let jit = CompiledModel::compile_in(module, &hosts).unwrap();
     let trace = TracedModel::compile_with(module, &hosts).unwrap();
     let live = LiveModel::compile_with(module, &hosts).unwrap();
-    let init = jit
-        .meta()
-        .init
-        .chunks_exact(jit.words())
-        .map(<[u64]>::to_vec)
-        .collect();
+    let meta = jit.meta();
+    let start = Start {
+        states: meta
+            .init
+            .chunks_exact(jit.words())
+            .map(<[u64]>::to_vec)
+            .collect(),
+        generated: meta.init_generated,
+        pruned: meta.init_pruned.clone(),
+        places: meta.init_at.clone(),
+    };
     let mut flipped = want
         .split_once(FLIPPED)
         .map_or("", |(_, rows)| rows)
         .lines();
-    walk::walk(init, jit.meta().init_generated, reach, |s, at| {
+    walk::walk(start, reach, |s, at| {
         if at == At::Flipped {
             let row = flipped.next().expect("both builds walk the same graph");
             if row == LEFT_OUT {
@@ -105,6 +112,12 @@ fn flipped(name: &str) {
     let walked = agree(name, &package, Reach::Flipped(1000));
     assert!(walked.broken > 0, "{name}: no state broke an invariant");
     assert!(walked.flipped > 1000, "{name}: too few states compared");
+}
+
+/// Compares the two builds of the catalog model `name` on its first states, flipped or not
+fn first_states(name: &str) {
+    let package = source::package(name, source::VERDICT).unwrap_or_else(|e| panic!("{name}: {e}"));
+    agree(name, &package, Reach::Flipped(1000));
 }
 
 fn agree(name: &str, package: &CompiledPackage, reach: Reach) -> Walked {
@@ -221,14 +234,16 @@ fn voting_agrees_with_rustc() {
     flipped("voting");
 }
 
-/// Slots without a family cursor and slots with one
+/// Trace slots without a family cursor
 #[test]
-fn traced_slots_agree_with_rustc() {
-    for name in ["trace_hanoi", "trace_missionaries"] {
-        let package =
-            source::package(name, source::VERDICT).unwrap_or_else(|e| panic!("{name}: {e}"));
-        agree(name, &package, Reach::Flipped(1000));
-    }
+fn trace_hanoi_agrees_with_rustc() {
+    first_states("trace_hanoi");
+}
+
+/// Trace slots with a family cursor
+#[test]
+fn trace_missionaries_agrees_with_rustc() {
+    first_states("trace_missionaries");
 }
 
 #[test]
@@ -303,9 +318,33 @@ fn pruned_invariant() {
     for (stem, cfg) in [
         ("specs/regress/TracePruned", None),
         ("specs/regress/PrunedStart", Some("PrunedStartInv")),
+    ] {
+        feature(stem, cfg, CompileOptions::default());
+    }
+}
+
+/// CONSTRAINT prunes Init's only state, x = 1, and TLC still finds Inv violated on it, so
+/// neither build has a state to walk and both must record the failure
+#[test]
+fn pruned_invariant_with_no_state_kept() {
+    let stem = "specs/regress/SpillAllPruned";
+    let package = source::compile(stem, None, source::VERDICT, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{stem}: {e}"));
+    let walked = agree(stem, &package, Reach::Whole);
+    assert_eq!(walked.log, "generated=1 pruned=[1] places=[0]\n0 1 0\n");
+
+    let module = package.lir().expect("verdict");
+    let jit = CompiledModel::compile_in(module, &Hosts::new(module, None)).unwrap();
+    assert_eq!(jit.meta().invariant_names, ["Inv"]);
+    assert_eq!(bfs::search(&jit).stop, Some(bfs::Stop::Pruned(1)));
+}
+
+/// The checks TLC makes on pruned states whose sequence outgrows its encoding
+#[test]
+fn pruned_invariant_on_a_sequence() {
+    for (stem, cfg) in [
         ("specs/regress/PrunedSeqProp", None),
         ("specs/regress/PrunedSeqGuard", Some("PrunedSeqGuardElem")),
-        ("specs/regress/SpillAllPruned", None),
     ] {
         feature(stem, cfg, CompileOptions::default());
     }

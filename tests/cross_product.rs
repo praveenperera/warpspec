@@ -310,15 +310,12 @@ enum Want<'a> {
 }
 
 /// Why warpspec refuses a cell, if it does
-fn refusal(model: Model, storage: Storage, extra: Extra) -> Option<&'static str> {
+fn refusal(model: Model, storage: Storage) -> Option<&'static str> {
     if model == Model::View && matches!(storage, Storage::Compact | Storage::Spill) {
         return Some("--compact under the cfg's VIEW is not supported");
     }
     if model.liveness() && storage == Storage::Compact {
         return Some("--compact needs --skip-liveness");
-    }
-    if extra == Extra::Continue && !matches!(storage, Storage::Exact | Storage::Fp128) {
-        return Some("--continue keeps the visited set in the fingerprint table");
     }
     None
 }
@@ -345,7 +342,7 @@ fn cells(model: Model) -> Vec<(Storage, Extra)> {
         out.extend(STORAGES.iter().map(|&s| (s, Extra::TlcInts)));
     }
     if model == Model::SymViol {
-        // --continue under --compact and --spill is refused, not answered
+        // --continue keeps its own visited set, so --compact and --spill must not change its answer
         out.push((Storage::Compact, Extra::Continue));
         out.push((Storage::Spill, Extra::Continue));
     }
@@ -601,7 +598,7 @@ fn matrix(rep: &Rep, backend: &str) {
                 rep.name,
                 model.name()
             );
-            let want = match refusal(model, storage, extra) {
+            let want = match refusal(model, storage) {
                 Some(r) => Want::Refused(r),
                 None => Want::Tlc(
                     answers

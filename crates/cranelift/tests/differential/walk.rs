@@ -20,6 +20,18 @@ pub struct Row {
     pub atoms: Vec<(u32, Vec<u64>)>,
 }
 
+/// What Init gives a build
+pub struct Start {
+    /// The states the CONSTRAINT keeps
+    pub states: Vec<Vec<u64>>,
+    /// The states Init generated, kept or not
+    pub generated: u64,
+    /// The code of each state the CONSTRAINT prunes that fails a check
+    pub pruned: Vec<u32>,
+    /// The place in Init's order of each kept state, then of each pruned one
+    pub places: Vec<u32>,
+}
+
 /// How much of a graph to walk
 #[derive(Clone, Copy)]
 pub enum Reach {
@@ -77,18 +89,25 @@ impl Reach {
     }
 }
 
-/// Walks the graph `probe` spans from `init`; a probe may give no row for a flipped state only
+/// Walks the graph `probe` spans from `start`; a probe may give no row for a flipped state only
 pub fn walk(
-    init: Vec<Vec<u64>>,
-    mut generated: u64,
+    start: Start,
     reach: Reach,
     mut probe: impl FnMut(&[u64], At) -> Option<Row>,
 ) -> Walked {
-    let mut queue: VecDeque<_> = init.into_iter().map(|s| (s, 1)).collect();
+    let Start {
+        states,
+        mut generated,
+        pruned,
+        places,
+    } = start;
+    // a graph with no state compares nothing, unless Init's only failures are pruned states
+    assert!(!states.is_empty() || !pruned.is_empty());
+    let mut log = format!("generated={generated} pruned={pruned:?} places={places:?}\n");
+    let mut queue: VecDeque<_> = states.into_iter().map(|s| (s, 1)).collect();
     let mut seen = HashSet::new();
     let mut met = Vec::new();
     let mut depth = 0;
-    let mut log = String::new();
     let limit = match reach {
         Reach::Whole => usize::MAX,
         Reach::Flipped(limit) => limit,
@@ -107,7 +126,6 @@ pub fn walk(
         met.push(s);
         queue.extend(row.states.into_iter().map(|t| (t, level + 1)));
     }
-    assert!(!seen.is_empty());
     writeln!(log, "{} {generated} {depth}", seen.len()).unwrap();
     let (mut flipped, mut broken) = (0, 0);
     match reach {
