@@ -1310,10 +1310,7 @@ mod tests {
         let before = position();
         let snap = StartupSnapshot::freeze(&m, &started, output.clone()).unwrap();
         let request = CompileRequest::probe(ProbePlatform::Cpu);
-        assert_eq!(
-            snap.compiler_input(request).err(),
-            Some(CompileDecline::StartupDraws)
-        );
+        assert!(snap.compiler_input(request).is_ok());
         assert_eq!(position(), before);
 
         m.cache

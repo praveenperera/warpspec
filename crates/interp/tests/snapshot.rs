@@ -258,22 +258,54 @@ Inv == x < 2
     );
 }
 
-/// A startup that drew at random froze, but a compiler cannot draw the same values again
+/// A compiler reads the value startup drew: under seed 42 TLC draws 3 for `C`, and the
+/// compiled search checks the same constant the interpreter's finalizers read
 #[test]
-fn a_startup_draw_declines_the_compiler_input() {
-    let text = "---- MODULE Drawn ----\nEXTENDS Naturals, TLC, Randomization\nVARIABLE x\n\
-                C == RandomElement(1..3)\nASSUME C \\in 1..3\nInit == x = 0\n\
-                Next == x' = x\n====\n";
-    match run("draw", "Drawn", text, PLAIN_CFG, Recorded::default()) {
-        Ok(Ran::Finished {
-            snapshot, compiler, ..
-        }) => {
-            assert!(snapshot.is_ok());
-            assert_eq!(compiler.err(), Some(CompileDecline::StartupDraws));
-        }
-        Ok(Ran::Settled(s)) => panic!("settled: {:?}", s.verdict),
-        Err(e) => panic!("stopped: {e:?}"),
-    }
+fn a_compiler_reads_the_value_startup_drew() {
+    let dir = Dir(std::env::temp_dir().join(format!("compiler-draw-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let spec = dir.0.join("Drawn.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE Drawn ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         C == RandomElement(1..3)\nASSUME PrintT(C)\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, PLAIN_CFG).unwrap();
+    let options = Options {
+        seed: Some(42),
+        ..Options::default()
+    };
+    startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(options, Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected ready run");
+            };
+            assert_eq!(ready.startup_prints(), [vec!["3"]]);
+            let snap = ready.snapshot().expect("snapshot");
+            for platform in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
+                let input = snap
+                    .compiler_input(CompileRequest::probe(platform))
+                    .expect("compiler input");
+                let at = input
+                    .program
+                    .ops
+                    .as_slice()
+                    .iter()
+                    .position(|op| op.name == "C")
+                    .expect("C");
+                let kept = input.startup.memos[at].as_ref().expect("a kept value");
+                assert_eq!(kept.as_ref().expect("canonical").to_string(), "3");
+            }
+            let (searched, exit) = ready.search()?;
+            searched.finish(exit)
+        },
+    )
+    .expect("run succeeded");
 }
 
 /// TLC's `TLCSet("-Dk", v)` sets the Java system property k, which `TLCGet("-Dk")` then reads
@@ -808,11 +840,8 @@ Visits == \A k \in {1} : []<>(x = k)"#;
 }
 
 #[test]
-fn declined_freeze_and_projection_keep_draws_output_and_captured_checks() {
-    for (case, cache) in [
-        ("failed_freeze", "ASSUME F(1) = 2"),
-        ("failed_projection", ""),
-    ] {
+fn a_declined_freeze_and_a_projection_keep_draws_output_and_captured_checks() {
+    for (case, cache) in [("failed_freeze", "ASSUME F(1) = 2"), ("projection", "")] {
         let body = format!(
             r#"EXTENDS Naturals, TLC, TLCExt, Randomization
 VARIABLE x
@@ -836,10 +865,7 @@ Bounded == \A k \in {{1}} : [](x <= k)"#
                 if cache.is_empty() {
                     let snap = ready.snapshot().unwrap();
                     for platform in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
-                        assert_eq!(
-                            snap.compiler_input(CompileRequest::probe(platform)).err(),
-                            Some(CompileDecline::StartupDraws)
-                        );
+                        assert!(snap.compiler_input(CompileRequest::probe(platform)).is_ok());
                     }
                     assert_eq!(snap.output(), &output);
                 } else {

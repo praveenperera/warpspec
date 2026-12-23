@@ -93,8 +93,6 @@ pub enum CompileDecline {
     QueueStopped,
     /// A compiled continuation requested effects the original machine cannot perform
     RuntimeEffectsDenied,
-    /// Startup drew random values, which a fresh evaluator cannot draw again
-    StartupDraws,
     /// Startup could not split Next into its actions
     ActionSplit,
     /// An active check or action names an expression the frozen program does not hold
@@ -122,7 +120,6 @@ impl std::fmt::Display for CompileDecline {
             }
             Self::QueueStopped => "startup stopped the search queue before the first dequeue",
             Self::RuntimeEffectsDenied => "an effect-free startup cannot grant runtime effects",
-            Self::StartupDraws => "startup drew random values a fresh evaluator cannot repeat",
             Self::ActionSplit => "startup could not split Next into its actions",
             Self::UnresolvedCheck => {
                 "a check, temporal atom or action names an expression the frozen program does not hold"
@@ -180,7 +177,6 @@ pub(crate) struct FrozenSemanticStore {
     rng: u64,
     enumerable: EnumerableRandom,
     environment_loaded: bool,
-    draws: Draws,
     /// Whether startup printed, held a write, left a register set, changed the world, loaded
     /// IOUtils' environment or drew a random value, which a fresh evaluator cannot repeat
     /// silently
@@ -321,7 +317,6 @@ impl FrozenSemanticStore {
             rng: m.rng_state(),
             enumerable: m.enumerable.get(),
             environment_loaded: m.io_utils_initialized(),
-            draws: m.draws.get(),
             had_effects,
         })
     }
@@ -654,10 +649,6 @@ unsafe impl StartupSource for StartupSnapshot {
             && request.target().effects() == EffectGrant::Runtime
         {
             return Err(CompileDecline::RuntimeEffectsDenied);
-        }
-        match self.store.draws {
-            Draws::Startup => return Err(CompileDecline::StartupDraws),
-            Draws::None | Draws::Other => {}
         }
         let (exprs, let_groups) = program_nodes(&self.program);
         let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {

@@ -15,7 +15,7 @@ use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, EffectGrant, ProbePlatform,
     lower::LowerError,
 };
-use warpspec_interp::{CompileDecline, Stop, Verdict};
+use warpspec_interp::{Stop, Verdict};
 
 const RING: &str = r#"---- MODULE Ring ----
 EXTENDS Naturals
@@ -122,23 +122,34 @@ fn startup_distinguishes_invalid_config_from_failed_assumption() {
 }
 
 #[test]
-fn startup_draws_refuse_both_requests() {
+fn a_startup_draw_is_a_constant_of_both_requests() {
     let tla = r#"---- MODULE Draw ----
 EXTENDS Naturals, TLC, Randomization
 VARIABLE x
 C == RandomElement(1..3)
 ASSUME C \in 1..3
 Init == x = C
-Next == x' = x
+Next == x' = C
 ====
 "#;
     let fixture = Fixture::load("Draw", tla, "INIT Init\nNEXT Next\n").unwrap();
-    for request in [VERDICT, PROBE] {
-        assert!(matches!(
-            fixture.compile(request, Default::default()),
-            Err(CompileError::Input(CompileDecline::StartupDraws))
-        ));
-    }
+    let verdict = fixture.compile(VERDICT, Default::default()).unwrap();
+    let model = CompiledModel::compile(verdict.lir().unwrap()).unwrap();
+    assert_eq!(
+        bfs::search(&model),
+        Counts {
+            generated: 2,
+            distinct: 1,
+            depth: 1,
+            stop: None
+        }
+    );
+    let probe = fixture.compile(PROBE, Default::default()).unwrap();
+    let CompiledArtifact::Probe(module) = probe.artifact() else {
+        panic!("expected a probe")
+    };
+    let counts = bfs::count(&CompiledProbe::compile(module).unwrap());
+    assert_eq!((counts.generated, counts.distinct), (2, 1));
 }
 
 #[test]
