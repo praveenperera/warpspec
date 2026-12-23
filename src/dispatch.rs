@@ -30,6 +30,7 @@ use warpspec_interp::{
     ReadyRun, RunConfig, StartupOutcome, Stats, Stop,
 };
 
+mod build;
 mod effects;
 mod gpu_report;
 mod simulate;
@@ -165,11 +166,10 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint_interval,
         recover,
         trace_limit,
-        build_only,
+        build_only: _,
         gpu_report: _,
     } = &r.features;
     for (requested, flag) in [
-        (*build_only, "--build-only"),
         (*install_nvrtc, "--install-nvrtc"),
         (gpu_device.is_some(), "--gpu-device"),
         (
@@ -295,6 +295,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     };
     if r.features.gpu_report {
         return gpu_report::run(r, &plan, output);
+    }
+    if r.features.build_only {
+        return match crate::cache::Store::for_check(&r, &pinned) {
+            Ok(store) => build::run(r, &plan, store.as_ref(), output),
+            Err(e) => output.stop(Stop::Fault(e.to_string())),
+        };
     }
     // nothing shares the printer before its search starts
     if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {

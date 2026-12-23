@@ -4,8 +4,10 @@
 #[path = "support/harness.rs"]
 mod harness;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -181,9 +183,14 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     }
 }
 
-/// What a `gen-cpu-bfs` of `spec`'s runner, built by `warpspec check --build-only`, gives
-/// with `args`
-fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
+/// The runner `warpspec check --build-only` builds for `spec`, and its one model's name, which
+/// the runner lists when asked for a model it does not have
+fn built_runner(spec: &str) -> (PathBuf, String) {
+    // one build for each spec, however often a test runs it
+    static BUILT: Mutex<BTreeMap<String, (PathBuf, String)>> = Mutex::new(BTreeMap::new());
+    if let Some(found) = BUILT.lock().expect("built runners").get(spec) {
+        return found.clone();
+    }
     let built = run(&[
         "check",
         spec,
@@ -195,12 +202,62 @@ fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
     ]);
     let v = json(&built);
     assert_eq!(built.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "built", "{v}");
     let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let unknown = Command::new(&runner)
+        .args(["gen-cpu-bfs", "--model", "?"])
+        .output()
+        .expect("run the runner");
+    let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
+    let (_, names) = said.split_once("; have ").expect(&said);
+    // the report may end in a color code
+    let model = names.split(['\u{1b}', '\n']).next().expect("a model");
+    let found = (runner, model.trim().to_owned());
+    BUILT
+        .lock()
+        .expect("built runners")
+        .insert(spec.to_owned(), found.clone());
+    found
+}
+
+/// Asserts both compiled backends decline `spec` for `why` with no answer, and the default
+/// check, which then uses the reference interpreter, exits `code` with TLC's `counts`; returns
+/// that check's report
+fn declined_then_answered(
+    spec: &str,
+    (kind, why): (&str, &str),
+    code: i32,
+    want: (u64, u64, u64),
+) -> Value {
+    for backend in ["jit", "rustc"] {
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{backend}: {v}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(why), "{backend}: {v}");
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null() && v["prints"] == serde_json::json!([]),
+            "{backend}: {v}"
+        );
+    }
+    let out = run(&["check", spec, "--cpu", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(code), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(counts(&v), want, "{v}");
+    v
+}
+
+/// What a `gen-cpu-bfs` of `spec`'s runner gives with `args`
+fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
+    let (runner, model) = built_runner(spec);
     Command::new(runner)
         .args([
             "gen-cpu-bfs",
             "--model",
-            "user_spec",
+            &model,
             "--skip-liveness",
             "--no-trace",
         ])
@@ -285,68 +342,33 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     }
 }
 
-/// 80,000 initial states share one VIEW and no temporal PROPERTY reads them again, so the
-/// model lists one initial state, as before Init's order was kept: the run fits a 128 KiB
-/// budget and counts each generated state, as TLC does (80,001 generated, 1 distinct)
+/// 80,000 initial states share one VIEW, and the check counts each one generated, as TLC does
+/// (80,001 generated, 1 distinct). A compiled backend declines an Init that lists so many
 #[test]
 fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
-    let (ok, v) = runner_bfs(
+    declined_then_answered(
         "tests/specs/ViewPressure.tla",
-        &["--threads", "1", "--auto-ram", "128K"],
+        ("capacity", "an interval of 80000 is too large"),
+        0,
+        (1, 80_001, 1),
     );
-    assert!(ok, "{v}");
-    assert_eq!(runner_counts(&v), (1, 80_001, 1), "{v}");
 }
 
 #[test]
-fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
-    // one state's 1,024 successors overflow a 16-slot table many times over in one expansion:
-    // each that finds no room is checked at once and owed to the table, which doubles once
-    // the chunk ends. A 2 KiB budget holds the old and doubled table of no more than 64 slots,
-    // and a model that writes registers cannot spill, so the run stops at the budget. Its one
-    // word is its own key, so by default it keeps a 256-byte dense bitmap, which never fills
-    // but keeps the budget too: its frontier of 1,024 states passes it the same way
-    for (flags, set) in [
-        (&[][..], "the dense bitmap and frontier reached"),
-        (&["--no-dense-bitmap"][..], "the 2 KiB memory budget"),
+fn a_model_that_writes_registers_is_never_searched_out_of_order() {
+    // one state's 1,024 successors, and a level's last state's 4,096: a compiled search moves
+    // them to a table or a spill tier that checks them later than Next made them, where the
+    // registers have changed, so it is granted no effects and declines the model
+    for (spec, want) in [
+        ("tests/specs/RegisterFan.tla", (1_025, 2_049, 2)),
+        ("tests/specs/LevelEndFan.tla", (4_099, 8_196, 3)),
     ] {
-        let mut args = vec!["--threads", "1", "--auto-start", "16", "--auto-ram", "2048"];
-        args.extend_from_slice(flags);
-        let out = runner_bfs_output("tests/specs/RegisterFan.tla", &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{flags:?}: {stderr}");
-        assert!(
-            stderr.contains(set)
-                && stderr.contains("the 2 KiB memory budget")
-                && stderr.contains("writes TLC's registers")
-                && stderr.contains("so the search stops here"),
-            "{flags:?}: {stderr}"
+        declined_then_answered(
+            spec,
+            ("runner", "the compilation is granted no effects"),
+            0,
+            want,
         );
-    }
-    let out = runner_bfs_output(
-        "tests/specs/RegisterFan.tla",
-        &[
-            "--threads",
-            "1",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "2048",
-            "--no-dense-bitmap",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for line in stderr
-        .lines()
-        .filter(|l| l.starts_with("fingerprint table grown to 2^"))
-    {
-        let k: u32 = line["fingerprint table grown to 2^".len()..]
-            .split(' ')
-            .next()
-            .and_then(|k| k.parse().ok())
-            .unwrap_or_else(|| panic!("{line}"));
-        // the old table, the doubled one and its rehash all fit the budget
-        assert!(3 * (1u64 << (k - 1)) * 8 <= 2048, "{stderr}");
     }
 }
 
@@ -398,12 +420,11 @@ fn a_dense_bitmap_spills_within_the_budget_with_tlcs_counts() {
 }
 
 /// A level's last parent or worker chunk can take both frontiers past the budget after the
-/// level's last mid-level check. The finished level still answers to the budget: a plain model
-/// whose two-state level fans out to 4,096 states spills with TLC's counts (4,099 distinct,
-/// 8,195 generated, depth 3), past what the packed frontier saves, and a model that writes
-/// TLC's registers, whose last state of a level fans out alike, stops. With four workers the
-/// dense bitmap meets the plain model's overrun only at the level's end; the table, which must
-/// grow, meets the budget earlier, and both visited sets must agree
+/// level's last mid-level check. The finished level still answers to the budget: a model whose
+/// 16-state level fans out to 4,080 states spills with TLC's counts (4,097 distinct, 8,177
+/// generated, depth 3), past what the packed frontier saves. With four workers the dense bitmap
+/// meets the overrun only at the level's end; the table, which must grow, meets the budget
+/// earlier, and both visited sets must agree
 #[test]
 fn a_finished_level_still_keeps_the_memory_budget() {
     for threads in ["1", "4"] {
@@ -427,30 +448,9 @@ fn a_finished_level_still_keeps_the_memory_budget() {
             }
             let (ok, v) = runner_bfs("tests/specs/LevelEndSpill.tla", &args);
             assert!(ok, "{at}: {v}");
-            assert_eq!(runner_counts(&v), (4_099, 8_195, 3), "{at}: {v}");
+            assert_eq!(runner_counts(&v), (4_097, 8_177, 3), "{at}: {v}");
             assert_eq!(v["extra"]["auto"]["spilled"], true, "{at}: {v}");
             assert_eq!(v["extra"]["dense"].is_object(), dense, "{at}: {v}");
-
-            let mut args = vec![
-                "--threads",
-                threads,
-                "--auto-start",
-                "16",
-                "--auto-ram",
-                "6K",
-            ];
-            if !dense {
-                args.push("--no-dense-bitmap");
-            }
-            let out = runner_bfs_output("tests/specs/LevelEndFan.tla", &args);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success(), "{at}: {stderr}");
-            assert!(
-                stderr.contains("the 6 KiB memory budget")
-                    && stderr.contains("writes TLC's registers")
-                    && stderr.contains("so the search stops here"),
-                "{at}: {stderr}"
-            );
         }
     }
 }
@@ -494,43 +494,16 @@ fn a_view_run_stops_at_the_budget_rather_than_spill() {
 }
 
 #[test]
-fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
+fn a_printing_model_is_never_spilled_out_of_order() {
     // spilling expands a batch before checking its new states' invariants, which would print
-    // Next's PrintT calls ahead of Inv's PrintT calls; both plain and --continue auto-spill
-    // must stop at the budget instead. The table asked for takes the whole budget at its
-    // smallest, where the model's one-word dense bitmap would fit beside the frontier
-    let dir = target().join("print-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let spill = dir.to_str().expect("utf-8");
-    for mode in [&[][..], &["--continue"]] {
-        let mut args = vec![
-            "--threads",
-            "1",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "128",
-            "--auto-spill-dir",
-            spill,
-            "--no-dense-bitmap",
-        ];
-        args.extend_from_slice(mode);
-        let out = runner_bfs_output("tests/specs/SpillPrint.tla", &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{mode:?}: {stderr}");
-        assert!(
-            stderr.contains("the 128 B memory budget")
-                && stderr.contains("Print or PrintT")
-                && stderr.contains("so the search stops here"),
-            "{mode:?}: {stderr}"
-        );
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("spill dir").count(),
-            0,
-            "{mode:?}"
-        );
-    }
+    // Next's PrintT calls ahead of Inv's PrintT calls
+    let v = declined_then_answered(
+        "tests/specs/SpillPrint.tla",
+        ("runner", "identity-sensitive"),
+        0,
+        (5, 5, 3),
+    );
+    assert_eq!(v["prints"].as_array().map(Vec::len), Some(7), "{v}");
 }
 
 #[test]
@@ -719,75 +692,30 @@ fn continued_search_keeps_a_pruned_assertion_failure() {
 }
 
 #[test]
-fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
-    // Init's state and successors 1 to 15 fill 16 slots, so x = 16 finds no room, and x = 17
-    // sets the register Inv reads on x = 16: TLC finds Inv false there on plain and checkpointed
-    // runs, while --continue stops unsettled because TLC's trace recovery re-runs Init and Next
-    // and keeps the registers they write
-    let spec = "tests/specs/RegisterRoom.tla";
-    let dir = target().join("register-room");
-    let _ = std::fs::remove_dir_all(&dir);
-    let ck = dir.join("ck");
-    let ck = ck.to_str().expect("utf-8");
-    for mode in [&[][..], &["--checkpoint", ck]] {
-        let mut args = vec!["--threads", "1", "--auto-start", "16"];
-        args.extend_from_slice(mode);
-        let out = runner_bfs_output(spec, &args);
-        let all = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-        assert!(!out.status.success(), "{mode:?}: {all}");
-        assert!(
-            all.contains("invariant violated: Inv") || all.contains("\"Inv\""),
-            "{mode:?}: {all}"
-        );
-    }
-    let (success, summary) = runner_bfs(
-        spec,
-        &["--threads", "1", "--auto-start", "16", "--continue"],
+fn a_register_writers_successor_is_checked_as_next_generates_it() {
+    // x = 17 sets the register Inv reads on x = 16, so Inv is false only where x = 16 is
+    // checked before Next goes on, which TLC does and a table with no room for it would not
+    let v = declined_then_answered(
+        "tests/specs/RegisterRoom.tla",
+        ("runner", "TLCGet reads TLC's registers"),
+        12,
+        (17, 17, 2),
     );
-    assert!(!success, "{summary}");
-    assert_eq!(
-        summary["runner_stop"]["kind"], "trace_recovery",
-        "{summary}"
-    );
-    assert_eq!(
-        summary["trace_recovery"]["reason"], "EffectsNotReplayed",
-        "{summary}"
-    );
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(v["trace"][1]["vars"]["x"], 16, "{v}");
 }
 
 #[test]
-fn a_search_that_spills_among_inits_states_stops_on_inits_later_error() {
+fn inits_later_error_stops_the_check() {
     // Init's x = 0 passes Inv, then its second branch divides by zero, where TLC stops (exit
-    // 75): a budget of nothing hands Init's level to the spill tier, checkpointed or not, and
-    // the tier must stop there too rather than expand Next and pass
-    let spec = "tests/specs/tlc/InitFaultPasses.tla";
-    let dir = target().join("init-fault-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    let spill = dir.join("spill");
-    std::fs::create_dir_all(&spill).expect("spill dir");
-    let ck = dir.join("ck");
-    let (spill, ck) = (spill.to_str().expect("utf-8"), ck.to_str().expect("utf-8"));
-    for mode in [&[][..], &["--checkpoint", ck]] {
-        let mut args = vec![
-            "--threads",
-            "1",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "0",
-            "--auto-spill-dir",
-            spill,
-        ];
-        args.extend_from_slice(mode);
-        let out = runner_bfs_output(spec, &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{mode:?}: {stderr}");
-        assert!(
-            stderr.contains("moving to the compact set and spilling"),
-            "{mode:?}: {stderr}"
-        );
-        assert!(stderr.contains("checker error:"), "{mode:?}: {stderr}");
-    }
+    // 75): a compiled search keeps the states Init made and must not expand Next from them
+    let v = declined_then_answered(
+        "tests/specs/tlc/InitFaultPasses.tla",
+        ("runner", "an Init that stops with an error"),
+        75,
+        (1, 1, 1),
+    );
+    assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
 }
 
 #[test]
@@ -1210,17 +1138,7 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     // rest of the level nor grow; a spill now would write its runs to a file larger than
     // the process may write, and that error would stand in for the violation
     let spec = "tests/specs/WideInitInv.tla";
-    let built = run(&[
-        "check",
-        spec,
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--build-only",
-        "--json",
-    ]);
-    let v = json(&built);
-    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let (runner, model) = built_runner(spec);
     let dir = target().join("wideinitinv-spill");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("spill dir");
@@ -1228,7 +1146,7 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     cmd.args([
         "gen-cpu-bfs",
         "--model",
-        "user_spec",
+        &model,
         "--skip-liveness",
         "--no-trace",
     ])

@@ -15,6 +15,7 @@
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order instead of being refused when `T` may fail on a member.
 - The interpreter reports TLC's error and counts when SYMMETRY compares values of different types in functions of plain values in an initial state. It refused these before.
 - Compiled checks decline a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records. TLC calls `[a |-> 1] = <<>>` false but fails on `[a |-> 1] = [i \in 1..0 |-> 0]`, and a compiled value cannot tell the two apart. The JIT and rustc backends could pass a model that TLC stops with exit 75. Automatic selection uses the interpreter.
+- `--build-only` works again for `--cpu` checks. It runs startup without its writes or processes, compiles the model for the JIT, or for `--cpu-backend rustc`, into the cache and searches nothing. It stops with exit 1 if the model does not compile, if startup reads what an earlier startup write would have made, or with `--gpu`, `--simulate`, `--generate` or the interpreter.
 - `--gpu-report` works again with the new compiler. It lists every PROPERTY, variable and runtime operator the GPU cannot check, with its place in the spec, and never writes a file or starts a process.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU instead of stopping with a fault. `--gpu` stops with the reason.
 

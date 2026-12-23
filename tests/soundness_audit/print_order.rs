@@ -3,7 +3,6 @@
 //! successors, so PrintT output and the first violation match TLC's one worker
 
 use std::path::Path;
-use std::process::Output;
 
 use serde_json::Value;
 
@@ -135,35 +134,37 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
     }
 }
 
-/// Runs `gen-cpu-bfs` directly on the built runner for `backend` (`jit` via `warpspec __runner`,
-/// `rustc` via the cached runner binary) so tests can pass `--auto-ram` and `--auto-spill-dir`
-fn run_bfs_direct(
-    dir: &Path,
-    name: &str,
-    tla: &str,
-    cfg: &str,
-    backend: &str,
-    extra: &[&str],
-) -> Output {
-    let (spec, conf) = write_spec(dir, name, tla, cfg);
-    crate::support::run_bfs_files(&spec, &conf, backend, extra)
+/// Asserts both compiled backends decline the model with no answer and no print: they are
+/// granted no effects, and a table past its memory budget would check a chunk's successors
+/// only after expanding its states
+fn assert_compiled_declines(spec: &Path, conf: &Path) {
+    for b in ["jit", "rustc"] {
+        let (code, v) = crate::support::check(spec, conf, b, &[]);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["result"], "stopped", "{b}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
+            "{b}: {v}"
+        );
+        assert!(prints(&v).is_empty(), "{b}: {v}");
+    }
 }
 
-/// An auto-sized run that must keep TLC's candidate order — a printing model on one worker,
-/// or a model that writes TLC's registers with TLCSet — stops with a capacity error when the
-/// table outgrows `--auto-ram` instead of falling back to the compact set and spill tier,
-/// which check a chunk's successors after expanding its states and could flip the first
-/// violation (`Late` at x = 600, y = 1 instead of TLC's `Inv` at x = 499, y = 3). A printing
-/// model on two workers, where TLC's own order is unfixed, stops at the budget too, as the
-/// spill tier runs a span again when it overflows and cannot stop the prints at TLC's failure
+/// A run that must keep TLC's candidate order — a printing model, or one that writes TLC's
+/// registers with TLCSet — is never searched where a full table or a spill would check a
+/// chunk's successors after expanding its states, which could flip the first violation (`Late`
+/// at x = 600, y = 1 instead of TLC's `Inv` at x = 499, y = 3)
 #[test]
-fn an_ordered_run_stops_at_the_memory_budget_instead_of_spilling() {
+fn an_ordered_run_is_never_searched_out_of_order() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let spill = dir.path().join("spill");
 
-    // SpillWrong: Late precedes Inv in cfg; TLC (-workers 1) hits Inv at x = 499, y = 3,
-    // while spilling out of order would hit Late at x = 600, y = 1
-    let spill_wrong_tla = "---- MODULE SpillWrong ----
+    // Late precedes Inv in cfg; TLC (-workers 1) hits Inv at x = 499, y = 3, while checking a
+    // batch at a time would hit Late at x = 600, y = 1
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "SpillWrong",
+        "---- MODULE SpillWrong ----
 EXTENDS Naturals, TLC
 VARIABLES x, y
 TypeOK == x \\in 1..2000 /\\ y \\in 0..4
@@ -174,11 +175,24 @@ Next == Fan \\/ Stay
 Late == (x # 600 \\/ y # 1)
 Inv == PrintT(<<\"inv\", x, y>>) /\\ (x # 499 \\/ y # 3)
 ====
-";
-    let spill_wrong_cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Late Inv\n";
+",
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK Late Inv\n",
+    );
+    assert_compiled_declines(&spec, &conf);
+    let (code, v) = crate::support::check(&spec, &conf, AUTO_COLD, &[]);
+    assert_eq!(code, Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(
+        v["trace"][1]["vars"],
+        serde_json::json!({"x": 499, "y": 3}),
+        "{v}"
+    );
 
-    // RegisterFanBudget: writes TLCSet(0, x) and fans 1,024 successors past a tiny 2 KiB budget
-    let reg_tla = "---- MODULE RegisterFanBudget ----
+    // one state's 1,024 successors, each generated after a register write
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "RegisterFanBudget",
+        "---- MODULE RegisterFanBudget ----
 EXTENDS Naturals, TLC
 VARIABLE x
 TypeOK == x \\in 0..1024
@@ -187,142 +201,13 @@ Fan == x = 0 /\\ TLCSet(0, x) /\\ x' \\in 1..1024
 Stay == x > 0 /\\ UNCHANGED x
 Next == Fan \\/ Stay
 ====
-";
-    let reg_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-
-    let print_level_tla = spec("PrintLevelBudget", "", "");
-
-    // the runners alone, as tier 0 has no memory budget to spill past, on the hashed table:
-    // a one-word model's dense bitmap would fit these budgets beside the packed frontier
-    for b in ["jit", "rustc"] {
-        // 1. Single-worker printing model stops with a capacity error at 96 KiB
-        let _ = std::fs::remove_dir_all(&spill);
-        std::fs::create_dir_all(&spill).expect("spill dir");
-        let out = run_bfs_direct(
-            dir.path(),
-            "SpillWrong",
-            spill_wrong_tla,
-            spill_wrong_cfg,
-            b,
-            &[
-                "--threads",
-                "1",
-                "--auto-ram",
-                "98304",
-                "--auto-spill-dir",
-                arg(&spill),
-                "--no-dense-bitmap",
-            ],
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "SpillWrong {b}: expected capacity stop:\nstdout: {}\nstderr: {stderr}",
-            stdout(&out)
-        );
-        assert!(
-            stderr.contains("checker error:")
-                && stderr.contains("memory budget")
-                && stderr.contains("Print or PrintT as it searches on one worker")
-                && stderr.contains("so the search stops here"),
-            "SpillWrong {b}: {stderr}"
-        );
-        assert!(
-            !stderr.contains("moving to the compact set and spilling")
-                && !stderr.contains("Invariant Late"),
-            "SpillWrong {b}: must not spill or report Late:\n{stderr}"
-        );
-        assert_eq!(
-            std::fs::read_dir(&spill).expect("spill dir").count(),
-            0,
-            "SpillWrong {b}: spill dir must stay empty"
-        );
-
-        // 2. Register-writing model (TLCSet) also stops with a capacity error at 2 KiB even
-        //    when asked for 2 threads (rt_begin pins it to 1 worker)
-        let _ = std::fs::remove_dir_all(&spill);
-        std::fs::create_dir_all(&spill).expect("spill dir");
-        let out = run_bfs_direct(
-            dir.path(),
-            "RegisterFanBudget",
-            reg_tla,
-            reg_cfg,
-            b,
-            &[
-                "--threads",
-                "2",
-                "--auto-start",
-                "16",
-                "--auto-ram",
-                "2048",
-                "--auto-spill-dir",
-                arg(&spill),
-                "--no-dense-bitmap",
-            ],
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "RegisterFanBudget {b}: expected capacity stop:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("checker error:")
-                && stderr.contains("memory budget")
-                && stderr.contains("TLCSet")
-                && stderr.contains("so the search stops here"),
-            "RegisterFanBudget {b}: {stderr}"
-        );
-        assert!(
-            !stderr.contains("moving to the compact set and spilling"),
-            "RegisterFanBudget {b}: must not spill:\n{stderr}"
-        );
-        assert_eq!(
-            std::fs::read_dir(&spill).expect("spill dir").count(),
-            0,
-            "RegisterFanBudget {b}: spill dir must stay empty"
-        );
-
-        // 3. Same 96 KiB budget on a printing model with 2 workers stops too, before it
-        //    writes anything to the spill directory
-        let _ = std::fs::remove_dir_all(&spill);
-        std::fs::create_dir_all(&spill).expect("spill dir");
-        let out = run_bfs_direct(
-            dir.path(),
-            "PrintLevelBudget",
-            &print_level_tla,
-            CFG,
-            b,
-            &[
-                "--threads",
-                "2",
-                "--auto-ram",
-                "98304",
-                "--auto-spill-dir",
-                arg(&spill),
-                "--no-dense-bitmap",
-            ],
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "PrintLevelBudget {b}: expected a stop:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("memory budget")
-                && stderr.contains("prints with Print or PrintT")
-                && stderr.contains("so the search stops here"),
-            "PrintLevelBudget {b}: {stderr}"
-        );
-        assert!(
-            !stderr.contains("moving to the compact set and spilling"),
-            "PrintLevelBudget {b}: must not spill:\n{stderr}"
-        );
-        assert_eq!(
-            std::fs::read_dir(&spill).expect("spill dir").count(),
-            0,
-            "PrintLevelBudget {b}: spill dir must stay empty"
-        );
-    }
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    );
+    assert_compiled_declines(&spec, &conf);
+    let (code, v) = crate::support::check(&spec, &conf, AUTO_COLD, &[]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(counts(&v), (1025, 2049, 2), "{v}");
 }
 
 /// An invariant that prints or writes TLC's registers on an initial state the CONSTRAINT
@@ -617,12 +502,11 @@ Inv == x = 0
     }
 }
 
-/// One initial state fans out to 800 successors. On two workers under a 4 KiB budget the
+/// One initial state fans out to 500 successors. On two workers under a 4 KiB budget the
 /// table grows to 256 slots and the search moves to the compact set and the spill tier in
-/// the middle of the level; TLC (2026.11.28) counts 1601 generated, 801 distinct, depth 2,
+/// the middle of the level; TLC (2026.11.28) counts 1001 generated, 501 distinct, depth 2,
 /// which the hand-off must keep. The same model with an invariant that prints each state,
-/// as TLC prints each of the 801 once, stops at the budget instead, as the spill tier refuses
-/// a model that prints, before it writes anything to the spill directory
+/// as TLC prints each of the 501 once, never reaches a compiled search
 #[test]
 fn a_mid_level_spill_checks_each_waiting_state_once() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -632,9 +516,9 @@ fn a_mid_level_spill_checks_each_waiting_state_once() {
             "---- MODULE {name} ----
 EXTENDS Naturals, TLC
 VARIABLE x
-TypeOK == x \\in 0..800
+TypeOK == x \\in 0..500
 Init == x = 0
-Fan == x = 0 /\\ x' \\in 1..800
+Fan == x = 0 /\\ x' \\in 1..500
 Stay == x # 0 /\\ UNCHANGED x
 Next == Fan \\/ Stay
 Inv == {inv}
@@ -642,74 +526,56 @@ Inv == {inv}
 "
         )
     };
-    let quiet = tla("MidSpill", "x # 801");
+    let quiet = tla("MidSpill", "x # 501");
     let printing = tla("DuplicatePrint", "PrintT(<<\"inv\", x>>)");
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
-    let budget = |spill: &Path| {
-        [
-            "--threads".to_string(),
-            "2".to_string(),
-            "--auto-ram".to_string(),
-            "4096".to_string(),
-            "--auto-spill-dir".to_string(),
-            arg(spill).to_string(),
-            "--no-dense-bitmap".to_string(),
-        ]
-    };
-    // the runners alone, as tier 0 has no memory budget to spill past, on the hashed table:
-    // a one-word model's dense bitmap would fit these budgets beside the packed frontier
-    for b in ["jit", "rustc"] {
-        let _ = std::fs::remove_dir_all(&spill);
-        std::fs::create_dir_all(&spill).expect("spill dir");
-        let args = budget(&spill);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_bfs_direct(dir.path(), "MidSpill", &quiet, cfg, b, &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "MidSpill {b}: {stderr}");
-        assert!(
-            stderr.contains("moving to the compact set and spilling"),
-            "MidSpill {b}: expected a spill:\n{stderr}"
-        );
-        let text = stdout(&out);
-        let summary: Value = text
-            .lines()
-            .last()
-            .and_then(|l| serde_json::from_str(l).ok())
-            .unwrap_or_else(|| panic!("summary JSON for MidSpill {b}: {text}"));
-        assert_eq!(
-            (
-                summary["distinct"].as_u64(),
-                summary["generated_all"].as_u64(),
-                summary["depth"].as_u64()
-            ),
-            (Some(801), Some(1601), Some(2)),
-            "MidSpill {b}: {summary}"
-        );
+    let _ = std::fs::remove_dir_all(&spill);
+    std::fs::create_dir_all(&spill).expect("spill dir");
+    // the runner alone, as tier 0 has no memory budget to spill past, on the hashed table: a
+    // one-word model's dense bitmap would fit this budget beside the packed frontier
+    let (tla_file, conf) = write_spec(dir.path(), "MidSpill", &quiet, cfg);
+    let out = crate::support::run_bfs_files(
+        &tla_file,
+        &conf,
+        &[
+            "--threads",
+            "2",
+            "--auto-ram",
+            "4096",
+            "--auto-spill-dir",
+            arg(&spill),
+            "--no-dense-bitmap",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("moving to the compact set and spilling"),
+        "expected a spill:\n{stderr}"
+    );
+    let text = stdout(&out);
+    let summary: Value = text
+        .lines()
+        .last()
+        .and_then(|l| serde_json::from_str(l).ok())
+        .unwrap_or_else(|| panic!("summary JSON: {text}"));
+    assert_eq!(
+        (
+            summary["distinct"].as_u64(),
+            summary["generated_all"].as_u64(),
+            summary["depth"].as_u64()
+        ),
+        (Some(501), Some(1001), Some(2)),
+        "{summary}"
+    );
 
-        let _ = std::fs::remove_dir_all(&spill);
-        std::fs::create_dir_all(&spill).expect("spill dir");
-        let out = run_bfs_direct(dir.path(), "DuplicatePrint", &printing, cfg, b, &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "DuplicatePrint {b}: expected a stop:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("memory budget")
-                && stderr.contains("prints with Print or PrintT")
-                && stderr.contains("so the search stops here"),
-            "DuplicatePrint {b}: {stderr}"
-        );
-        assert!(
-            !stderr.contains("moving to the compact set and spilling"),
-            "DuplicatePrint {b}: must not spill:\n{stderr}"
-        );
-        assert_eq!(
-            std::fs::read_dir(&spill).expect("spill dir").count(),
-            0,
-            "DuplicatePrint {b}: spill dir must stay empty"
-        );
-    }
+    let (tla_file, conf) = write_spec(dir.path(), "DuplicatePrint", &printing, cfg);
+    assert_compiled_declines(&tla_file, &conf);
+    let (code, v) = crate::support::check(&tla_file, &conf, AUTO_COLD, &[]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(counts(&v), (501, 1001, 2), "{v}");
+    let want: Vec<String> = (0..=500).map(|x| format!("<<\"inv\", {x}>>")).collect();
+    assert_eq!(prints(&v), want, "{v}");
 }
 
 /// A model that only reads `TLCGet("level")` neither writes registers nor prints, so `--compact`

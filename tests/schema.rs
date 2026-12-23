@@ -281,11 +281,11 @@ fn every_kind_of_report_matches_the_schema() {
             "--dump-dot",
             dot.to_str().unwrap(),
         ],
-        1,
-        "stopped",
+        0,
+        "ok",
     );
-    assert_closed_stop(&diagnosed, 0);
-    assert_eq!(diagnosed["error"]["reason"], "unsupported");
+    assert_eq!(diagnosed["cpu_backend"], "interp");
+    assert!(diagnosed["coverage"].is_array(), "{diagnosed}");
 
     let dfid = check(
         &v,
@@ -506,11 +506,11 @@ fn every_kind_of_report_matches_the_schema() {
             &format!("{tlc}/InvalidInvariant.cfg"),
             "--cpu",
         ],
-        1,
-        "stopped",
+        76,
+        "error",
     );
-    assert_closed_stop(&level, 0);
-    assert_eq!(level["error"]["reason"], "unsupported");
+    assert_eq!(level["error"]["kind"], "invariant_level");
+    assert_eq!(level["error"]["invariant"], "Primed");
     let tautology = check(
         &v,
         &[
@@ -536,9 +536,21 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(temporal["error"]["kind"], "temporal_evaluation");
     assert_eq!(temporal["error"]["property"], "Failing");
 
-    let built = check(&v, &[live, "--cpu", "--build-only"], 1, "stopped");
-    assert_closed_stop(&built, 0);
-    assert_eq!(built["error"]["reason"], "unsupported");
+    let safe = "tests/specs/WidenCount.tla";
+    let built = check(&v, &[safe, "--cpu", "--build-only"], 0, "built");
+    assert_eq!(built["cpu_backend"], "jit");
+    assert!(built["cache"]["key"].is_string(), "{built}");
+    for key in ["stats", "trace", "violation", "error"] {
+        assert!(built[key].is_null(), "{key}: {built}");
+    }
+    let unbuilt = check(
+        &v,
+        &[safe, "--cpu-backend", "interp", "--build-only"],
+        1,
+        "stopped",
+    );
+    assert_closed_stop(&unbuilt, 0);
+    assert_eq!(unbuilt["error"]["reason"], "unsupported");
 
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
     assert_eq!(harness::counts(&widened), (101, 101, 101));

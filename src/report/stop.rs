@@ -24,6 +24,25 @@ pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
     );
 }
 
+impl Output {
+    /// Reports a model compiled into the cache with no search run, which answers nothing about
+    /// the spec
+    pub(crate) fn built(self) -> ExitCode {
+        if self.json {
+            let mut out = self.envelope("built", 0, []);
+            out["cache"] = self.cache_entry();
+            println!("{out}");
+        } else {
+            let kept = match &self.cache {
+                Some(_) => "",
+                None => " and nothing was cached",
+            };
+            println!("Compiled the model; no search ran{kept} (--build-only).");
+        }
+        ExitCode::SUCCESS
+    }
+}
+
 /// A check stopped before it began, on how it was run rather than on its spec
 pub(super) fn unstarted(output: &Output, message: &str, hint: Option<&str>) -> ExitCode {
     publish(

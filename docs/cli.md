@@ -281,6 +281,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--gpu-report` | Report whether the GPU can check the spec, and every reason it cannot, without checking it ([above](#can-it-run-on-the-gpu)) |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
+| `--build-only` | Compile the model for the CPU into the [cache](#warpspec-cache) without searching it, so that a later check starts at once. Startup runs, but makes no write and starts no process. It stops with exit 1 if the model does not compile, if startup needs one of those writes or processes, or with `--gpu`, `--simulate`, `--generate` or `--cpu-backend interp`. |
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
 
 ## `warpspec gen`

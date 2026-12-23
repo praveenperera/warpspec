@@ -11,8 +11,8 @@ use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, tlc, write_spec};
 
 // a stopped CLI report discards the runner, so check its reason at the protocol boundary
-fn recovery_detail(p: &std::path::Path, c: &std::path::Path, backend: &str) -> serde_json::Value {
-    let out = crate::support::run_bfs_files(p, c, backend, &["--threads", "1"]);
+fn recovery_detail(p: &std::path::Path, c: &std::path::Path) -> serde_json::Value {
+    let out = crate::support::run_bfs_files(p, c, &["--threads", "1"]);
     assert!(!out.status.success(), "{out:?}");
     let text = crate::harness::stdout(&out);
     let summary: serde_json::Value = serde_json::from_str(text.lines().last().unwrap_or_default())
@@ -777,9 +777,9 @@ fn continue_checks_every_trace_tlc_recovers_past_a_pruned_state() {
                     assert!(v["trace"].is_null(), "{name} {flags:?} on {b}: {v}");
                     assert!(v["runner"].is_null(), "{b}: {v}");
                 }
-                if matches!(b, "jit" | "rustc") {
+                if b == "rustc" {
                     assert_eq!(
-                        recovery_detail(&p, &c, b),
+                        recovery_detail(&p, &c),
                         serde_json::json!({"phase":"PrefixRecovery","uncertainty":"PrunedTwin"}),
                         "{b}"
                     );
@@ -1484,11 +1484,7 @@ Small == x < 3
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
         assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
-        assert_eq!(
-            recovery_detail(&p, &c, backend)["reason"],
-            "EffectsNotReplayed",
-            "{v}"
-        );
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
     }
 }
 
@@ -2001,11 +1997,7 @@ Inv == x # 3
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
-        assert_eq!(
-            recovery_detail(&p, &c, backend),
-            serde_json::json!({"phase":"LastStateRecovery","uncertainty":"RaisedClass"}),
-            "{v}"
-        );
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
         assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
     }
 }
