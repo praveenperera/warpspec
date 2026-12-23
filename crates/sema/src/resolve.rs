@@ -293,6 +293,11 @@ impl References {
             .values()
             .any(|r| matches!(r, Reference::Bound(b) if b.rebound && b.source == source))
     }
+
+    /// Whether `name` has the bare spelling of a root state variable (`opName.getVarLoc() >= 0`)
+    pub fn is_root_var(&self, name: &str) -> bool {
+        !name.contains('!') && self.vars.contains_key(name)
+    }
 }
 
 /// What a global name means, apart from the locals in scope
@@ -693,7 +698,7 @@ impl<'a> Resolver<'a> {
         // the substitution is the instantiating module's, where no ENABLED primes apart; the
         // loader made its name
         let was = self.fresh.take();
-        let sub = self.ident_read(name, |r| r.made(name));
+        let sub = self.ident_read(name, name, |r| r.made(name));
         self.fresh = was;
         Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
     }
@@ -819,22 +824,32 @@ impl<'a> Resolver<'a> {
     }
 
     fn ident(&mut self, name: &Name) -> Expr {
-        self.ident_read(name, |r| r.occurrence(name))
+        self.ident_read(name, name.written(), |r| r.occurrence(name))
     }
 
-    /// The name `name`, which `read` looks up beneath the frames and the ENABLED around it
+    /// The name `name`, whose original written spelling is `written` and which `read` looks up
+    /// beneath the frames and the ENABLED around it
     fn ident_read(
         &mut self,
         name: &str,
+        written: &str,
         read: impl FnOnce(&References) -> Result<Occurrence, ReferenceError>,
     ) -> Expr {
+        let is_root_var = self.g.references.is_root_var(written);
+        let mark_var = |mut e: Expr| {
+            if is_root_var {
+                e.named_as_variable = true;
+            }
+            e
+        };
         if let Some((slot, e)) = self.lookup(name) {
             return match e {
-                Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
-                    mk(ExprKind::Unsupported(refusal))
-                }
-                // an operator named without arguments is passed as one, a local all the same
-                _ => mk(ExprKind::Local(slot)),
+                Entry::LetNative { refusal, .. } => mk(ExprKind::Unsupported(refusal)),
+                Entry::LetRefused(refusal) => mark_var(mk(ExprKind::Unsupported(refusal))),
+                // an operator named without arguments is an OpArgNode, never an OpApplNode
+                Entry::OpParam => mk(ExprKind::Local(slot)),
+                Entry::LetDef(arities) if !arities.is_empty() => mk(ExprKind::Local(slot)),
+                Entry::Val | Entry::LetDef(_) => mark_var(mk(ExprKind::Local(slot))),
             };
         }
         if let Some(fresh) = self.fresh_var(name) {
@@ -842,36 +857,38 @@ impl<'a> Resolver<'a> {
         }
         let found = match read(self.g.references) {
             Ok(Occurrence::Variable(i)) => return mk(ExprKind::Var(i)),
-            Ok(Occurrence::Undefined) => return undefined(name),
+            Ok(Occurrence::Undefined) => return mark_var(undefined(name)),
             Ok(found) => found,
             Err(why) => return self.refuse(why),
         };
         if let Some(e) = self.java_mismatch(name, found, &[]) {
-            return e;
+            return mark_var(e);
         }
         match self.target(name, found) {
             Err(why) => return why,
-            Ok(Some(Target::Value(c))) => return mk(ExprKind::Const(c)),
-            Ok(Some(Target::Native(bi, 0))) => return mk(ExprKind::Builtin(bi, Vec::new())),
+            Ok(Some(Target::Value(c))) => return mark_var(mk(ExprKind::Const(c))),
+            Ok(Some(Target::Native(bi, 0))) => {
+                return mark_var(mk(ExprKind::Builtin(bi, Vec::new())));
+            }
             Ok(Some(Target::Table {
                 table,
                 value,
                 arity,
             })) => {
-                return self.apply_table(table, value, arity, &[]);
+                return mark_var(self.apply_table(table, value, arity, &[]));
             }
             Ok(Some(Target::Operator(id))) => {
                 if let Some(bi) = self.g.natives.get(&id)
                     && self.params_of(id).is_empty()
                 {
-                    return mk(ExprKind::Builtin(*bi, Vec::new()));
+                    return mark_var(mk(ExprKind::Builtin(*bi, Vec::new())));
                 }
                 let here = match self.op_here(id, name) {
                     Ok(h) => h,
                     Err(refused) => return refused,
                 };
                 return if self.params_of(id).is_empty() {
-                    mk(ExprKind::Call(here, Vec::new()))
+                    mark_var(mk(ExprKind::Call(here, Vec::new())))
                 } else {
                     mk(ExprKind::OpRef(here))
                 };
@@ -883,9 +900,9 @@ impl<'a> Resolver<'a> {
                 "TLC attempted to evaluate an unbounded CHOOSE or quantifier.",
             )));
         }
-        unsupported(format!(
+        mark_var(unsupported(format!(
             "the name {name}, which no loaded definition defines"
-        ))
+        )))
     }
 
     /// An argument for a parameter of arity `arity`: an operator when it is positive
@@ -1075,9 +1092,16 @@ impl<'a> Resolver<'a> {
     }
 
     fn apply(&mut self, name: &Name, args: &[Ast]) -> Expr {
+        let is_root_var = self.g.references.is_root_var(name.written());
+        let mark_var = |mut e: Expr| {
+            if is_root_var {
+                e.named_as_variable = true;
+            }
+            e
+        };
         if let Some((slot, e)) = self.lookup(name) {
             if self.passes_undefined(name, &e) {
-                return undefined(name);
+                return mark_var(undefined(name));
             }
             match e {
                 Entry::LetNative {
@@ -1086,22 +1110,22 @@ impl<'a> Resolver<'a> {
                     refusal,
                 } => {
                     if arities.len() == args.len() {
-                        return self.apply_native(bi, &arities, args);
+                        return mark_var(self.apply_native(bi, &arities, args));
                     }
-                    return mk(ExprKind::Unsupported(refusal));
+                    return mark_var(mk(ExprKind::Unsupported(refusal)));
                 }
-                Entry::LetRefused(refusal) => return mk(ExprKind::Unsupported(refusal)),
+                Entry::LetRefused(refusal) => return mark_var(mk(ExprKind::Unsupported(refusal))),
                 Entry::LetDef(arities) => {
                     let args = args
                         .iter()
                         .enumerate()
                         .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
                         .collect();
-                    return mk(ExprKind::CallLocal(slot, args));
+                    return mark_var(mk(ExprKind::CallLocal(slot, args)));
                 }
                 _ => {
                     let args = args.iter().map(|a| self.arg_guess(a)).collect();
-                    let applied = mk(ExprKind::CallLocal(slot, args));
+                    let applied = mark_var(mk(ExprKind::CallLocal(slot, args)));
                     if matches!(e, Entry::OpParam) {
                         self.g
                             .applied
@@ -1114,7 +1138,7 @@ impl<'a> Resolver<'a> {
             }
         }
         let found = match self.found(name) {
-            Ok(Occurrence::Undefined) => return undefined(name),
+            Ok(Occurrence::Undefined) => return mark_var(undefined(name)),
             Ok(found) => found,
             Err(refused) => return refused,
         };
@@ -1123,13 +1147,13 @@ impl<'a> Resolver<'a> {
             Err(refused) => return refused,
         };
         if let Some(e) = self.java_mismatch(name, found, args) {
-            return e;
+            return mark_var(e);
         }
         if let Some(Target::Value(c)) = target {
             // TLC's lookup finds a value, which replaces the whole application, including
             // arguments it never evaluates
             self.erased_operands |= !args.is_empty();
-            return mk(ExprKind::Const(c));
+            return mark_var(mk(ExprKind::Const(c)));
         }
         if let Some(Target::Table {
             table,
@@ -1137,21 +1161,21 @@ impl<'a> Resolver<'a> {
             arity,
         }) = target
         {
-            return self.apply_table(table, value, arity, args);
+            return mark_var(self.apply_table(table, value, arity, args));
         }
         if let Some(Target::Native(bi, k)) = target {
             if k != args.len() {
-                return unsupported(format!(
+                return mark_var(unsupported(format!(
                     "the native replacement of {name} expects {k} arguments"
-                ));
+                )));
             }
-            return mk(ExprKind::Builtin(bi, self.all(args)));
+            return mark_var(mk(ExprKind::Builtin(bi, self.all(args))));
         }
         if let Some(Target::Operator(id)) = target {
             if let Some(&bi) = self.g.natives.get(&id)
                 && self.params_of(id).len() == args.len()
             {
-                return self.apply_native(bi, self.params_of(id), args);
+                return mark_var(self.apply_native(bi, self.params_of(id), args));
             }
             let here = match self.op_here(id, name) {
                 Ok(h) => h,
@@ -1159,18 +1183,18 @@ impl<'a> Resolver<'a> {
             };
             let arities = self.params_of(id);
             if arities.len() != args.len() {
-                return unsupported(format!(
+                return mark_var(unsupported(format!(
                     "{name}, which takes {} arguments, applied to {}",
                     arities.len(),
                     args.len()
-                ));
+                )));
             }
             let args = args
                 .iter()
                 .zip(arities)
                 .map(|(a, &k)| self.arg(a, k))
                 .collect();
-            return mk(ExprKind::Call(here, args));
+            return mark_var(mk(ExprKind::Call(here, args)));
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");
@@ -1180,9 +1204,9 @@ impl<'a> Resolver<'a> {
         {
             return e;
         }
-        unsupported(format!(
+        mark_var(unsupported(format!(
             "the operator {name}, which no loaded definition defines"
-        ))
+        )))
     }
 
     /// An argument of an operator parameter, whose own parameters' arities are not known: an
@@ -1563,11 +1587,46 @@ impl<'a> Resolver<'a> {
             .iter()
             .zip(overrides)
             .map(|(d, override_body)| {
+                let let_private = matches!(
+                    d.instance,
+                    InstanceRole::Substitution
+                        | InstanceRole::LetPrivate
+                        | InstanceRole::LetPrivateSubstituted
+                        | InstanceRole::LetPrivateLevelOnly
+                );
+                let level_only = matches!(
+                    d.instance,
+                    InstanceRole::LetLevelOnly | InstanceRole::LetPrivateLevelOnly
+                );
+                let hir_instance = match d.instance {
+                    InstanceRole::LetPrivate
+                    | InstanceRole::LetLevelOnly
+                    | InstanceRole::LetPrivateLevelOnly => InstanceRole::Plain,
+                    InstanceRole::LetPrivateSubstituted => InstanceRole::SubstitutedCopy,
+                    other => other,
+                };
                 let params: Vec<u32> = d.op_arity.iter().map(|&a| a as u32).collect();
-                let prev = self.hit_replace.replace(false);
-                let body = override_body.unwrap_or_else(|| self.body(d));
-                let def_replaced = self.hit_replace.get();
-                self.hit_replace.set(prev || def_replaced);
+                let had_override = override_body.is_some();
+                let (mut body, def_replaced) = if level_only {
+                    (Expr::bool(false), false)
+                } else {
+                    let prev = self.hit_replace.replace(false);
+                    let body = override_body.unwrap_or_else(|| self.body(d));
+                    let def_replaced = self.hit_replace.get();
+                    self.hit_replace.set(prev || def_replaced);
+                    (body, def_replaced)
+                };
+                body.let_private = let_private;
+                if level_only || (!let_private && had_override) {
+                    let saved_hit = self.hit_replace.replace(false);
+                    let saved_erased = self.erased_operands;
+                    let saved_refused = self.refused.take();
+                    let lvl = self.body(d);
+                    self.hit_replace.set(saved_hit);
+                    self.erased_operands = saved_erased;
+                    self.refused = saved_refused;
+                    body.level_body = Some(Box::new(lvl));
+                }
                 LetDef {
                     name: d.name.clone(),
                     literal_body: StartupLiteral::of(&d.body).is_some(),
@@ -1578,7 +1637,7 @@ impl<'a> Resolver<'a> {
                     recursive: d.in_recursive
                         || (d.name.ends_with(warpspec_syntax::lower::FUNCTION_APP)
                             && warpspec_syntax::lower::pinst::mentions(&d.body, &d.name)),
-                    instance: d.instance,
+                    instance: hir_instance,
                 }
             })
             .collect();

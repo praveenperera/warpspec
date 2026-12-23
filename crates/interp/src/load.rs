@@ -1409,7 +1409,6 @@ fn load_inner(
         apart: Apart::new(),
         substitutions: HashSet::new(),
         substituted_copies: HashSet::new(),
-        let_instance_names: HashMap::new(),
     };
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
@@ -1524,7 +1523,6 @@ fn load_inner(
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
     loader.substituted_copies = scope.substituted_copies;
-    loader.let_instance_names = scope.let_instance_names;
     loader.parsed = parsed;
     let mut program = loader.finish(&cfg, opts, mode, &fresh, &bindings)?;
     program.modules = checked
@@ -1598,9 +1596,6 @@ struct LoadScope<'s> {
     /// copies in an enclosing instance)
     substitutions: HashSet<String>,
     substituted_copies: HashSet<String>,
-    /// Unqualified identifier spellings inside the exported definitions of `LET INSTANCE`
-    /// modules, keyed by the enclosing definition's `(origin_module, origin_name)`
-    let_instance_names: HashMap<(String, String), HashSet<String>>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -1916,7 +1911,90 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 };
                 scope.bindings.implicit(&mut inst, group);
                 match scope.let_overrides.expand(&mut inst, group, &body) {
-                    Ok(x) => Ast::Let(x.defs, Box::new(body)),
+                    Ok(x) => {
+                        let prefix = if inst.name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}!", inst.name)
+                        };
+                        let is_exported = |d: &Def| {
+                            d.instance != lower::InstanceRole::Substitution
+                                && d.name.strip_prefix(&prefix).is_some_and(|inner| {
+                                    scope
+                                        .bindings
+                                        .plan
+                                        .symbol(&inst.module, inner)
+                                        .is_some_and(|s| s.is_exported())
+                                })
+                        };
+                        let kept: HashSet<String> = x.defs.iter().map(|d| d.name.clone()).collect();
+                        let mut defs: Vec<Arc<Def>> = x
+                            .defs
+                            .into_iter()
+                            .map(|d| {
+                                if is_exported(&d) {
+                                    d
+                                } else {
+                                    let instance = match d.instance {
+                                        lower::InstanceRole::Plain => {
+                                            lower::InstanceRole::LetPrivate
+                                        }
+                                        lower::InstanceRole::SubstitutedCopy => {
+                                            lower::InstanceRole::LetPrivateSubstituted
+                                        }
+                                        other => other,
+                                    };
+                                    Arc::new(Def {
+                                        name: d.name.clone(),
+                                        params: d.params.clone(),
+                                        op_arity: d.op_arity.clone(),
+                                        body: d.body.clone(),
+                                        in_recursive: d.in_recursive,
+                                        origin: d.origin.clone(),
+                                        instance,
+                                    })
+                                }
+                            })
+                            .collect();
+                        // `LetOverrides::expand` prunes definitions unreachable from `body` when
+                        // the instantiated module declares variables; retain pruned definitions as
+                        // level-only so TLC's `getLevelBound` still walks every exported def in
+                        // SANY's `LetInNode.getLets()`
+                        let pruned_any = group.iter().any(|gm| {
+                            gm.defs
+                                .iter()
+                                .any(|d| !kept.contains(&format!("{prefix}{}", d.name)))
+                        });
+                        if pruned_any && let Ok(full) = lower::expand(&inst, group) {
+                            let full = if inst.params.is_empty() {
+                                Ok(full)
+                            } else {
+                                lower::pinst::parameterize(&inst, group, full)
+                            };
+                            if let Ok(full) = full {
+                                for d in full.defs {
+                                    if kept.contains(&d.name) {
+                                        continue;
+                                    }
+                                    let instance = if is_exported(&d) {
+                                        lower::InstanceRole::LetLevelOnly
+                                    } else {
+                                        lower::InstanceRole::LetPrivateLevelOnly
+                                    };
+                                    defs.push(Arc::new(Def {
+                                        name: d.name.clone(),
+                                        params: d.params.clone(),
+                                        op_arity: d.op_arity.clone(),
+                                        body: d.body.clone(),
+                                        in_recursive: d.in_recursive,
+                                        origin: d.origin.clone(),
+                                        instance,
+                                    }));
+                                }
+                            }
+                        }
+                        Ast::Let(defs, Box::new(body))
+                    }
                     _ => {
                         scope.scoping.skipped.insert(key);
                         Ast::Let(Vec::new(), Box::new(body))
@@ -1934,25 +2012,8 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     let mut groups: HashMap<String, Option<Vec<Module>>> = HashMap::new();
     let mut ext_names = HashSet::new();
     let mut decl_params = HashMap::new();
-    let base_op_names = collect_module_scope_op_names(scope, m);
     for d in &m.defs {
         if has_let_instance(&d.body) {
-            let key = scope
-                .scoping
-                .renamed
-                .get(&d.name)
-                .filter(|(owner, _)| owner == &m.name)
-                .cloned()
-                .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
-            let mut op_names = base_op_names.clone();
-            bind_def_op_names(&mut op_names, d);
-            let mut names = HashSet::new();
-            collect_pre_expand_names(scope, &d.body, &op_names, &mut names);
-            scope
-                .let_instance_names
-                .entry(key)
-                .or_default()
-                .extend(names);
             collect_inst_info(
                 scope,
                 &mut groups,
@@ -1998,767 +2059,6 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 lower::alpha_rename_let_instance_shadows_ast(&a.expr, &ext_names, &decl_params);
             a.expr = walk(scope, &mut groups, &cleaned);
         }
-    }
-}
-
-/// Updates `op_names` for a definition's formal parameters: operator parameters (arity > 0)
-/// become `OpArgNode` when passed bare as `Ast::Ident`, while 0-arity value parameters shadow
-/// any outer operator of the same name
-fn bind_def_op_names(op_names: &mut HashSet<String>, d: &Def) {
-    for (p, &arity) in d.params.iter().zip(&d.op_arity) {
-        if arity > 0 {
-            op_names.insert(p.clone());
-        } else {
-            op_names.remove(p.as_str());
-        }
-    }
-}
-
-/// Updates `op_names` for a `LET` block's definitions: parameterized definitions denote
-/// operators (arity >= 1) while 0-arity definitions shadow any outer operator of the same name
-fn bind_let_op_names(op_names: &mut HashSet<String>, defs: &[Arc<Def>]) {
-    for ld in defs {
-        if !ld.params.is_empty() {
-            op_names.insert(ld.name.clone());
-        } else {
-            op_names.remove(ld.name.as_str());
-        }
-    }
-}
-
-/// Updates `op_names` for a module's own constants, variables, and definitions: arity >= 1
-/// constants and definitions insert their names, while 0-arity constants, variables, and
-/// definitions remove shadowed names from extended or bare-instantiated modules
-fn apply_module_op_names(
-    m: &Module,
-    include_local: bool,
-    plan: &InitialBindings,
-    out: &mut HashSet<String>,
-) {
-    for c in &m.constants {
-        if m.constant_arity.get(c).copied().unwrap_or(0) > 0 {
-            out.insert(c.clone());
-        } else {
-            out.remove(c.as_str());
-        }
-    }
-    for (name, &arity) in &m.constant_arity {
-        if arity > 0 {
-            out.insert(name.clone());
-        }
-    }
-    for v in &m.variables {
-        out.remove(v.as_str());
-    }
-    for d in &m.defs {
-        let visible = include_local
-            || plan
-                .symbol(&m.name, &d.name)
-                .is_none_or(|s| s.is_exported());
-        if visible {
-            if !d.params.is_empty() {
-                out.insert(d.name.clone());
-            } else {
-                out.remove(d.name.as_str());
-            }
-        }
-    }
-}
-
-/// Collects the arity >= 1 operator names visible unqualified in `m` (its own definitions and
-/// higher-order constants, plus exported ones from modules it transitively EXTENDS or
-/// bare-instantiates, with 0-arity declarations removing shadowed names)
-fn collect_module_scope_op_names(scope: &LoadScope<'_>, m: &Module) -> HashSet<String> {
-    fn collect_imported(
-        scope: &LoadScope<'_>,
-        module: &str,
-        seen: &mut HashSet<String>,
-        out: &mut HashSet<String>,
-    ) {
-        if !seen.insert(module.to_string()) {
-            return;
-        }
-        let m = match (scope.sources.get(module), scope.standard.get(module)) {
-            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
-            _ => return,
-        };
-        for ext in &m.extends {
-            collect_imported(scope, ext, seen, out);
-        }
-        for inst in &m.instances {
-            if !inst.local && inst.name.is_empty() {
-                collect_imported(scope, &inst.module, seen, out);
-            }
-        }
-        apply_module_op_names(m, false, scope.bindings.plan, out);
-    }
-
-    let mut out = HashSet::new();
-    let mut seen = HashSet::new();
-    seen.insert(m.name.clone());
-    for ext in &m.extends {
-        collect_imported(scope, ext, &mut seen, &mut out);
-    }
-    for inst in &m.instances {
-        if inst.name.is_empty() {
-            collect_imported(scope, &inst.module, &mut seen, &mut out);
-        }
-    }
-    apply_module_op_names(m, true, scope.bindings.plan, &mut out);
-    out
-}
-
-/// Collects every unqualified non-`OpArgNode` identifier spelling that TLC's `getLevelBound`
-/// visits inside a definition before `Ast::LetInstance` nodes are expanded into `Ast::Let`, so
-/// private `LOCAL INSTANCE` helpers of instantiated modules are not conflated with
-/// `LetInNode.getLets()`
-fn collect_pre_expand_names(
-    scope: &LoadScope<'_>,
-    a: &Ast,
-    op_names: &HashSet<String>,
-    out: &mut HashSet<String>,
-) {
-    match a {
-        Ast::Lambda(..) => {}
-        Ast::Ident(n) => {
-            if !op_names.contains(n.as_str()) {
-                let raw = lower::strip_hygiene_suffix(n.as_str());
-                if !raw.contains('!') {
-                    out.insert(raw.to_string());
-                }
-            }
-        }
-        Ast::Apply(n, args) => {
-            let raw = lower::strip_hygiene_suffix(n.as_str());
-            if !raw.contains('!') {
-                out.insert(raw.to_string());
-            }
-            for arg in args {
-                collect_pre_expand_names(scope, arg, op_names, out);
-            }
-        }
-        Ast::Let(defs, body) => {
-            let mut let_ops = op_names.clone();
-            bind_let_op_names(&mut let_ops, defs);
-            for ld in defs {
-                let mut ld_ops = let_ops.clone();
-                bind_def_op_names(&mut ld_ops, ld);
-                collect_pre_expand_names(scope, &ld.body, &ld_ops, out);
-            }
-            collect_pre_expand_names(scope, body, &let_ops, out);
-        }
-        Ast::LetInstance(inst, body) => {
-            collect_exported_module_names(scope, &inst.module, &mut HashSet::new(), out);
-            let mut sub_ops = op_names.clone();
-            for (p, arity) in &inst.params {
-                if *arity > 0 {
-                    sub_ops.insert(p.clone());
-                } else {
-                    sub_ops.remove(p.as_str());
-                }
-            }
-            for (_, e) in &inst.subs {
-                collect_pre_expand_names(scope, e, &sub_ops, out);
-            }
-            collect_pre_expand_names(scope, body, op_names, out);
-        }
-        Ast::Quant(_, bounds, body) | Ast::FuncCons(bounds, body) | Ast::SetMap(body, bounds) => {
-            let mut inner_ops = op_names.clone();
-            for b in bounds {
-                collect_pre_expand_names(scope, &b.set, &inner_ops, out);
-                for name in &b.names {
-                    inner_ops.remove(name.as_str());
-                }
-            }
-            collect_pre_expand_names(scope, body, &inner_ops, out);
-        }
-        Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
-            collect_pre_expand_names(scope, &b.set, op_names, out);
-            let mut inner_ops = op_names.clone();
-            for name in &b.names {
-                inner_ops.remove(name.as_str());
-            }
-            collect_pre_expand_names(scope, body, &inner_ops, out);
-        }
-        _ => {
-            for c in lower::children(a) {
-                collect_pre_expand_names(scope, c, op_names, out);
-            }
-        }
-    }
-}
-
-/// Walks the exported definitions of `module` (and modules it transitively EXTENDS or
-/// non-locally instantiates), plus any helper definitions those definitions call (including
-/// `LOCAL` definitions and `LOCAL INSTANCE` targets, each walked in its own defining module's
-/// scope), collecting every unqualified non-`OpArgNode` `OpApplNode` spelling TLC checks
-/// against `opName.getVarLoc() >= 0`
-fn collect_exported_module_names(
-    scope: &LoadScope<'_>,
-    module: &str,
-    visited_mods: &mut HashSet<String>,
-    out: &mut HashSet<String>,
-) {
-    #[derive(Clone)]
-    struct InstSubstSpec<'a> {
-        caller_mod: String,
-        params: &'a [(String, usize)],
-        subs: &'a [(String, Ast)],
-    }
-
-    struct SubstFrame<'a> {
-        id: usize,
-        depth: usize,
-        caller_mod: String,
-        params: &'a [(String, usize)],
-        subs: &'a [(String, Ast)],
-        parent: Option<Rc<SubstFrame<'a>>>,
-    }
-
-    #[derive(Clone)]
-    struct CallTarget<'a> {
-        owner_mod: String,
-        def: &'a Def,
-        substs: Vec<InstSubstSpec<'a>>,
-    }
-
-    struct ModuleEnv<'a> {
-        mod_op_names: HashSet<String>,
-        own_defs: HashSet<String>,
-        callable: HashMap<String, CallTarget<'a>>,
-    }
-
-    #[derive(Clone)]
-    struct LexScope {
-        op_names: HashSet<String>,
-        local_bound: HashSet<String>,
-    }
-
-    impl LexScope {
-        fn for_module(mod_op_names: &HashSet<String>) -> Self {
-            Self {
-                op_names: mod_op_names.clone(),
-                local_bound: HashSet::new(),
-            }
-        }
-
-        fn bind_def(&mut self, d: &Def) {
-            for (p, &arity) in d.params.iter().zip(&d.op_arity) {
-                self.local_bound.insert(p.clone());
-                if arity > 0 {
-                    self.op_names.insert(p.clone());
-                } else {
-                    self.op_names.remove(p.as_str());
-                }
-            }
-        }
-
-        fn bind_inst_params(&mut self, params: &[(String, usize)]) {
-            for (p, arity) in params {
-                self.local_bound.insert(p.clone());
-                if *arity > 0 {
-                    self.op_names.insert(p.clone());
-                } else {
-                    self.op_names.remove(p.as_str());
-                }
-            }
-        }
-
-        fn bind_let(&mut self, defs: &[Arc<Def>]) {
-            for ld in defs {
-                self.local_bound.insert(ld.name.clone());
-                if !ld.params.is_empty() {
-                    self.op_names.insert(ld.name.clone());
-                } else {
-                    self.op_names.remove(ld.name.as_str());
-                }
-            }
-        }
-
-        fn bind_values(&mut self, names: &[String]) {
-            for name in names {
-                self.local_bound.insert(name.clone());
-                self.op_names.remove(name.as_str());
-            }
-        }
-    }
-
-    struct WalkState<'a, 'b, 's> {
-        scope: &'a LoadScope<'s>,
-        envs: HashMap<String, ModuleEnv<'a>>,
-        subst_intern: HashMap<(usize, usize), Rc<SubstFrame<'a>>>,
-        next_subst_id: usize,
-        visited_mods: &'b mut HashSet<String>,
-        visited_defs: HashSet<(String, String, usize)>,
-        out: &'b mut HashSet<String>,
-    }
-
-    impl<'a> WalkState<'a, '_, '_> {
-        fn push_subst(
-            &mut self,
-            spec: &InstSubstSpec<'a>,
-            parent: Option<Rc<SubstFrame<'a>>>,
-        ) -> Rc<SubstFrame<'a>> {
-            let parent_id = parent.as_ref().map_or(0, |f| f.id);
-            let key = (parent_id, spec.subs.as_ptr() as usize);
-            if let Some(existing) = self.subst_intern.get(&key) {
-                return existing.clone();
-            }
-            self.next_subst_id += 1;
-            let depth = parent.as_ref().map_or(1, |f| f.depth + 1);
-            let frame = Rc::new(SubstFrame {
-                id: self.next_subst_id,
-                depth,
-                caller_mod: spec.caller_mod.clone(),
-                params: spec.params,
-                subs: spec.subs,
-                parent,
-            });
-            self.subst_intern.insert(key, frame.clone());
-            frame
-        }
-    }
-
-    fn lookup_module<'a>(scope: &'a LoadScope<'_>, module: &str) -> Option<&'a Module> {
-        match (scope.sources.get(module), scope.standard.get(module)) {
-            (Some(Ok(m)), _) | (_, Some((m, _))) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn collect_exported_defs<'a>(
-        scope: &'a LoadScope<'_>,
-        module: &str,
-        prefix: &str,
-        substs: &[InstSubstSpec<'a>],
-        path: &mut HashSet<String>,
-        callable: &mut HashMap<String, CallTarget<'a>>,
-    ) {
-        if !path.insert(module.to_string()) {
-            return;
-        }
-        if let Some(m) = lookup_module(scope, module) {
-            for ext in &m.extends {
-                collect_exported_defs(scope, ext, prefix, substs, path, callable);
-            }
-            for inst in &m.instances {
-                if !inst.local {
-                    let next_prefix = if inst.name.is_empty() {
-                        prefix.to_string()
-                    } else {
-                        format!("{prefix}{}!", inst.name)
-                    };
-                    let mut next_substs = substs.to_vec();
-                    if !inst.subs.is_empty() {
-                        next_substs.push(InstSubstSpec {
-                            caller_mod: m.name.clone(),
-                            params: &inst.params,
-                            subs: &inst.subs,
-                        });
-                    }
-                    collect_exported_defs(
-                        scope,
-                        &inst.module,
-                        &next_prefix,
-                        &next_substs,
-                        path,
-                        callable,
-                    );
-                }
-            }
-            for d in &m.defs {
-                let exported = scope
-                    .bindings
-                    .plan
-                    .symbol(&m.name, &d.name)
-                    .is_none_or(|s| s.is_exported());
-                let arity = lower::pinst::written_arity(d);
-                // Java-overridden operators resolve to MethodValue in getLevelBoundAppl and do
-                // not walk their TLA+ body when called through an import
-                if exported && !warpspec_sema::overrides::installed(&m.name, &d.name, arity) {
-                    callable.insert(
-                        format!("{prefix}{}", d.name),
-                        CallTarget {
-                            owner_mod: m.name.clone(),
-                            def: d.as_ref(),
-                            substs: substs.to_vec(),
-                        },
-                    );
-                }
-            }
-        }
-        path.remove(module);
-    }
-
-    fn ensure_env(state: &mut WalkState<'_, '_, '_>, module: &str) -> bool {
-        if state.envs.contains_key(module) {
-            return true;
-        }
-        let Some(m) = lookup_module(state.scope, module) else {
-            return false;
-        };
-        let mod_op_names = collect_module_scope_op_names(state.scope, m);
-        let own_defs = m.defs.iter().map(|d| d.name.clone()).collect();
-        let mut callable = HashMap::new();
-        for ext in &m.extends {
-            collect_exported_defs(
-                state.scope,
-                ext,
-                "",
-                &[],
-                &mut HashSet::new(),
-                &mut callable,
-            );
-        }
-        for inst in &m.instances {
-            let prefix = if inst.name.is_empty() {
-                String::new()
-            } else {
-                format!("{}!", inst.name)
-            };
-            let substs = if inst.subs.is_empty() {
-                Vec::new()
-            } else {
-                vec![InstSubstSpec {
-                    caller_mod: m.name.clone(),
-                    params: &inst.params,
-                    subs: &inst.subs,
-                }]
-            };
-            collect_exported_defs(
-                state.scope,
-                &inst.module,
-                &prefix,
-                &substs,
-                &mut HashSet::new(),
-                &mut callable,
-            );
-        }
-        for d in &m.defs {
-            let arity = lower::pinst::written_arity(d);
-            if !warpspec_sema::overrides::installed(&m.name, &d.name, arity) {
-                callable.insert(
-                    d.name.clone(),
-                    CallTarget {
-                        owner_mod: m.name.clone(),
-                        def: d.as_ref(),
-                        substs: Vec::new(),
-                    },
-                );
-            }
-        }
-        state.envs.insert(
-            module.to_string(),
-            ModuleEnv {
-                mod_op_names,
-                own_defs,
-                callable,
-            },
-        );
-        true
-    }
-
-    fn unfold_target<'a>(
-        state: &mut WalkState<'a, '_, '_>,
-        target: &CallTarget<'a>,
-        active_subst: Option<&Rc<SubstFrame<'a>>>,
-    ) {
-        const MAX_SUBST_DEPTH: usize = 64;
-        let mut next_subst = active_subst.cloned();
-        for spec in &target.substs {
-            let next_depth = next_subst.as_ref().map_or(1, |f| f.depth + 1);
-            if next_depth > MAX_SUBST_DEPTH {
-                return;
-            }
-            next_subst = Some(state.push_subst(spec, next_subst));
-        }
-        let subst_id = next_subst.as_ref().map_or(0, |f| f.id);
-        if !state
-            .visited_defs
-            .insert((target.owner_mod.clone(), target.def.name.clone(), subst_id))
-        {
-            return;
-        }
-        if !ensure_env(state, &target.owner_mod) {
-            return;
-        }
-        let mut ld_lex = LexScope::for_module(&state.envs[&target.owner_mod].mod_op_names);
-        ld_lex.bind_def(target.def);
-        walk_body(
-            state,
-            &target.owner_mod,
-            &target.def.body,
-            &ld_lex,
-            next_subst.as_ref(),
-        );
-    }
-
-    fn walk_subst_ref<'a>(
-        state: &mut WalkState<'a, '_, '_>,
-        owner_mod: &str,
-        name: &str,
-        applied: bool,
-        active_subst: Option<&Rc<SubstFrame<'a>>>,
-    ) {
-        let Some(frame) = active_subst else {
-            return;
-        };
-        if state
-            .envs
-            .get(owner_mod)
-            .is_some_and(|env| env.own_defs.contains(name))
-        {
-            return;
-        }
-        let Some((_, expr)) = frame.subs.iter().find(|(k, _)| k == name) else {
-            return;
-        };
-        if !ensure_env(state, &frame.caller_mod) {
-            return;
-        }
-        let mut sub_lex = LexScope::for_module(&state.envs[&frame.caller_mod].mod_op_names);
-        sub_lex.bind_inst_params(frame.params);
-        if applied
-            && let Ast::Ident(op_name) = expr
-            && !sub_lex.local_bound.contains(op_name.as_str())
-            && let Some(target) = state.envs[&frame.caller_mod]
-                .callable
-                .get(op_name.as_str())
-                .cloned()
-        {
-            unfold_target(state, &target, frame.parent.as_ref());
-        }
-        walk_body(
-            state,
-            &frame.caller_mod,
-            expr,
-            &sub_lex,
-            frame.parent.as_ref(),
-        );
-    }
-
-    fn walk_body<'a>(
-        state: &mut WalkState<'a, '_, '_>,
-        owner_mod: &str,
-        a: &Ast,
-        lex: &LexScope,
-        active_subst: Option<&Rc<SubstFrame<'a>>>,
-    ) {
-        match a {
-            // SANY represents LAMBDA as an OpArgNode, whose getLevelBound is 0
-            Ast::Lambda(..) => {}
-            Ast::Ident(n) => {
-                // An arity >= 1 operator referenced bare is an OpArgNode, whose getLevelBound
-                // is 0 without unfolding its body
-                if !lex.op_names.contains(n.as_str()) {
-                    let raw = lower::strip_hygiene_suffix(n.as_str());
-                    if !raw.contains('!') {
-                        state.out.insert(raw.to_string());
-                        if !lex.local_bound.contains(n.as_str()) {
-                            walk_subst_ref(state, owner_mod, raw, false, active_subst);
-                        }
-                    }
-                    // Only unfold 0-arity targets on bare Ast::Ident; a qualified arity >= 1
-                    // reference such as `Ignore(J!x)` is an OpArgNode whose body is not walked
-                    if !lex.local_bound.contains(n.as_str())
-                        && let Some(target) = state
-                            .envs
-                            .get(owner_mod)
-                            .and_then(|e| e.callable.get(n.as_str()))
-                            .filter(|t| t.def.params.is_empty())
-                            .cloned()
-                    {
-                        unfold_target(state, &target, active_subst);
-                    }
-                }
-            }
-            Ast::Apply(n, args) => {
-                let raw = lower::strip_hygiene_suffix(n.as_str());
-                if !raw.contains('!') {
-                    state.out.insert(raw.to_string());
-                    if !lex.local_bound.contains(n.as_str()) {
-                        walk_subst_ref(state, owner_mod, raw, true, active_subst);
-                    }
-                }
-                if !lex.local_bound.contains(n.as_str())
-                    && let Some(target) = state
-                        .envs
-                        .get(owner_mod)
-                        .and_then(|e| e.callable.get(n.as_str()))
-                        .cloned()
-                {
-                    unfold_target(state, &target, active_subst);
-                }
-                for arg in args {
-                    walk_body(state, owner_mod, arg, lex, active_subst);
-                }
-            }
-            Ast::Let(defs, body) => {
-                let mut let_lex = lex.clone();
-                let_lex.bind_let(defs);
-                for ld in defs {
-                    let mut ld_lex = let_lex.clone();
-                    ld_lex.bind_def(ld);
-                    walk_body(state, owner_mod, &ld.body, &ld_lex, active_subst);
-                }
-                walk_body(state, owner_mod, body, &let_lex, active_subst);
-            }
-            Ast::LetInstance(nested, body) => {
-                walk_exported_module(state, &nested.module);
-                let mut sub_lex = lex.clone();
-                sub_lex.bind_inst_params(&nested.params);
-                for (_, e) in &nested.subs {
-                    walk_body(state, owner_mod, e, &sub_lex, active_subst);
-                }
-                walk_body(state, owner_mod, body, lex, active_subst);
-            }
-            Ast::Quant(_, bounds, body)
-            | Ast::FuncCons(bounds, body)
-            | Ast::SetMap(body, bounds) => {
-                let mut inner_lex = lex.clone();
-                for b in bounds {
-                    walk_body(state, owner_mod, &b.set, &inner_lex, active_subst);
-                    inner_lex.bind_values(&b.names);
-                }
-                walk_body(state, owner_mod, body, &inner_lex, active_subst);
-            }
-            Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
-                walk_body(state, owner_mod, &b.set, lex, active_subst);
-                let mut inner_lex = lex.clone();
-                inner_lex.bind_values(&b.names);
-                walk_body(state, owner_mod, body, &inner_lex, active_subst);
-            }
-            _ => {
-                for c in lower::children(a) {
-                    walk_body(state, owner_mod, c, lex, active_subst);
-                }
-            }
-        }
-    }
-
-    fn walk_exported_module(state: &mut WalkState<'_, '_, '_>, module: &str) {
-        if !state.visited_mods.insert(module.to_string()) {
-            return;
-        }
-        let Some(m) = lookup_module(state.scope, module) else {
-            return;
-        };
-        if !ensure_env(state, module) {
-            return;
-        }
-        for ext in &m.extends {
-            walk_exported_module(state, ext);
-        }
-        for inst in &m.instances {
-            if !inst.local {
-                walk_exported_module(state, &inst.module);
-                let mut sub_lex = LexScope::for_module(&state.envs[module].mod_op_names);
-                sub_lex.bind_inst_params(&inst.params);
-                for (_, e) in &inst.subs {
-                    walk_body(state, module, e, &sub_lex, None);
-                }
-            }
-        }
-        for d in &m.defs {
-            let exported = state
-                .scope
-                .bindings
-                .plan
-                .symbol(&m.name, &d.name)
-                .is_none_or(|s| s.is_exported());
-            if exported
-                && state
-                    .visited_defs
-                    .insert((m.name.clone(), d.name.clone(), 0))
-            {
-                let mut def_lex = LexScope::for_module(&state.envs[module].mod_op_names);
-                def_lex.bind_def(d);
-                walk_body(state, module, &d.body, &def_lex, None);
-            }
-        }
-    }
-
-    let mut state = WalkState {
-        scope,
-        envs: HashMap::new(),
-        subst_intern: HashMap::new(),
-        next_subst_id: 0,
-        visited_mods,
-        visited_defs: HashSet::new(),
-        out,
-    };
-    walk_exported_module(&mut state, module);
-}
-
-/// Whether `a` contains an unqualified non-`OpArgNode` identifier or call whose original TLA+
-/// spelling matches a state variable in `vars`, matching TLC's `opName.getVarLoc() >= 0` check
-/// in `SymbolNodeValueLookupProvider.getLevelBoundAppl`
-fn ast_hits_var_name(a: &Ast, vars: &HashMap<String, u32>, op_names: &HashSet<String>) -> bool {
-    if vars.is_empty() {
-        return false;
-    }
-    match a {
-        Ast::Lambda(..) => false,
-        Ast::Ident(n) => {
-            if op_names.contains(n.as_str()) {
-                return false;
-            }
-            let raw = lower::strip_hygiene_suffix(n.as_str());
-            !raw.contains('!') && vars.contains_key(raw)
-        }
-        Ast::Apply(n, args) => {
-            let raw = lower::strip_hygiene_suffix(n.as_str());
-            (!raw.contains('!') && vars.contains_key(raw))
-                || args.iter().any(|c| ast_hits_var_name(c, vars, op_names))
-        }
-        Ast::Let(defs, body) => {
-            let mut let_ops = op_names.clone();
-            bind_let_op_names(&mut let_ops, defs);
-            defs.iter().any(|d| {
-                let mut ld_ops = let_ops.clone();
-                bind_def_op_names(&mut ld_ops, d);
-                ast_hits_var_name(&d.body, vars, &ld_ops)
-            }) || ast_hits_var_name(body, vars, &let_ops)
-        }
-        Ast::LetInstance(inst, body) => {
-            let mut sub_ops = op_names.clone();
-            for (p, arity) in &inst.params {
-                if *arity > 0 {
-                    sub_ops.insert(p.clone());
-                } else {
-                    sub_ops.remove(p.as_str());
-                }
-            }
-            inst.subs
-                .iter()
-                .any(|(_, e)| ast_hits_var_name(e, vars, &sub_ops))
-                || ast_hits_var_name(body, vars, op_names)
-        }
-        Ast::Quant(_, bounds, body) | Ast::FuncCons(bounds, body) | Ast::SetMap(body, bounds) => {
-            let mut inner_ops = op_names.clone();
-            for b in bounds {
-                if ast_hits_var_name(&b.set, vars, &inner_ops) {
-                    return true;
-                }
-                for name in &b.names {
-                    inner_ops.remove(name.as_str());
-                }
-            }
-            ast_hits_var_name(body, vars, &inner_ops)
-        }
-        Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
-            if ast_hits_var_name(&b.set, vars, op_names) {
-                return true;
-            }
-            let mut inner_ops = op_names.clone();
-            for name in &b.names {
-                inner_ops.remove(name.as_str());
-            }
-            ast_hits_var_name(body, vars, &inner_ops)
-        }
-        _ => lower::children(a)
-            .into_iter()
-            .any(|c| ast_hits_var_name(c, vars, op_names)),
     }
 }
 
@@ -2970,10 +2270,6 @@ struct Loader<'a> {
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
-    /// Unqualified identifier spellings from exported definitions of `LET INSTANCE` modules,
-    /// keyed by the enclosing definition's `(origin_module, origin_name)`, matching TLC's
-    /// `getLevelBound` walk of `LetInNode.getLets()`
-    let_instance_names: HashMap<(String, String), HashSet<String>>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -3035,7 +2331,6 @@ impl<'a> Loader<'a> {
             replaced_defs: HashMap::new(),
             cfg_overrides,
             parsed: HashMap::new(),
-            let_instance_names: HashMap::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
             for d in &m.defs {
@@ -4179,65 +3474,6 @@ impl<'a> Loader<'a> {
             })
             .map(|(i, _)| OpId::from_index(i))
             .collect();
-        // Arity >= 1 operator names visible unqualified in each loaded module, so bare
-        // references to operators (SANY `OpArgNode`) are not counted as `OpApplNode` uses
-        let mod_index: HashMap<&str, usize> = self
-            .modules
-            .iter()
-            .enumerate()
-            .map(|(mi, m)| (m.name.as_str(), mi))
-            .collect();
-        let renamed_ops: Vec<String> = self
-            .defs
-            .iter()
-            .filter(|d| !d.params.is_empty() && self.renamed.contains_key(&d.name))
-            .map(|d| d.name.clone())
-            .collect();
-        let module_op_names: Vec<HashSet<String>> = (0..self.modules.len())
-            .map(|mi| {
-                fn collect_mod(
-                    modules: &[Module],
-                    mod_index: &HashMap<&str, usize>,
-                    plan: &InitialBindings,
-                    idx: usize,
-                    include_local: bool,
-                    seen: &mut HashSet<usize>,
-                    out: &mut HashSet<String>,
-                ) {
-                    if !seen.insert(idx) {
-                        return;
-                    }
-                    let m = &modules[idx];
-                    for ext in &m.extends {
-                        if let Some(&ei) = mod_index.get(ext.as_str()) {
-                            collect_mod(modules, mod_index, plan, ei, false, seen, out);
-                        }
-                    }
-                    for inst in &m.instances {
-                        if (include_local || !inst.local)
-                            && inst.name.is_empty()
-                            && let Some(&ii) = mod_index.get(inst.module.as_str())
-                        {
-                            collect_mod(modules, mod_index, plan, ii, false, seen, out);
-                        }
-                    }
-                    apply_module_op_names(m, include_local, plan, out);
-                }
-
-                let mut out = HashSet::new();
-                collect_mod(
-                    self.modules,
-                    &mod_index,
-                    self.plan,
-                    mi,
-                    true,
-                    &mut HashSet::new(),
-                    &mut out,
-                );
-                out.extend(renamed_ops.iter().cloned());
-                out
-            })
-            .collect();
         // each definition, then each copy an instance's ENABLED reads its variables apart in
         let compiled = (0..self.defs.len())
             .map(|id| (id, None))
@@ -4260,14 +3496,14 @@ impl<'a> Loader<'a> {
                             )));
                 let globals = if use_java_g { &java_g } else { &g };
                 let mut least_level = 0;
-                let (body, is_java_override) = match warpspec_sema::resolve::java_def_body(
+                let body = match warpspec_sema::resolve::java_def_body(
                     globals.library,
                     om,
                     on,
                     params,
                     true,
                 ) {
-                    Some(body) => (body, true),
+                    Some(body) => body,
                     None => {
                         let mut c = match apart {
                             Some(f) => Resolver::primed_apart(globals, f),
@@ -4286,7 +3522,7 @@ impl<'a> Loader<'a> {
                                 LevelSemantics::TlcBound,
                             ));
                         }
-                        (e, false)
+                        e
                     }
                 };
                 if let Some(parsed) = self.parsed.get(om) {
@@ -4295,29 +3531,10 @@ impl<'a> Loader<'a> {
                 let read_once = warpspec_sema::resolve::read_once(&body, params);
                 let recursive = d.in_recursive;
                 let library = self.library_def(OpId::from_index(id));
-                // TLC's getLevelBoundAppl checks opName.getVarLoc() >= 0 before lookup for any
-                // non-builtin OpApplNode, and LetInNode walks every non-local OpDefNode body
-                // directly (even Java-overridden ones). A definition's own name only affects
-                // callers (`named_as_variable`), while a non-OpArgNode variable-name hit in its
-                // body raises its own `least_level` to `Level::State`
+                // TLC's `getLevelBoundAppl` checks `opName.getVarLoc() >= 0` on the called
+                // operator's name; a definition whose unqualified name matches a root variable
+                // raises callers' `TlcBound` level without raising its own body level
                 let named_as_variable = self.vars.contains_key(on) && !d.name.contains('!');
-                if !is_java_override {
-                    let body_hits_var = match self.let_instance_names.get(&(om.clone(), on.clone()))
-                    {
-                        Some(names) => names.iter().any(|n| self.vars.contains_key(n)),
-                        None => {
-                            let mut op_names = self.homes[id]
-                                .map(|mi| module_op_names[mi].clone())
-                                .or_else(|| module_op_names.last().cloned())
-                                .unwrap_or_default();
-                            bind_def_op_names(&mut op_names, d);
-                            ast_hits_var_name(&d.body, &self.vars, &op_names)
-                        }
-                    };
-                    if body_hits_var {
-                        least_level = least_level.max(level::rank(Level::State));
-                    }
-                }
                 Ok(OpDef {
                     name: d.name.clone(),
                     params: params.clone(),

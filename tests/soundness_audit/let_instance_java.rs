@@ -1710,7 +1710,12 @@ Q(x(_)) == x(1)
             let v = json(&out);
             let at = format!("{what} on {backend}: {v}");
             if out.status.code() == Some(1) {
+                assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+                assert!(v["trace"].is_null(), "{at}");
             } else {
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["result"], "violation", "{at}");
@@ -1928,7 +1933,12 @@ R == J!U
             let v = json(&out);
             let at = format!("{what} on {backend}: {v}");
             if out.status.code() == Some(1) {
+                assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+                assert!(v["trace"].is_null(), "{at}");
             } else {
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["result"], "violation", "{at}");
@@ -2190,7 +2200,12 @@ R == J!B!Q
             let v = json(&out);
             let at = format!("{what} on {backend}: {v}");
             if out.status.code() == Some(1) {
+                assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+                assert!(v["trace"].is_null(), "{at}");
             } else {
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["result"], "violation", "{at}");
@@ -2271,6 +2286,195 @@ R == J!B!Q
             assert!(v["stats"].is_null(), "{at}");
             assert!(v["trace"].is_null(), "{at}");
             assert_eq!(v["prints"], serde_json::json!(["\"hi\""]), "{at}");
+        }
+    }
+}
+
+/// Implicit `WITH` substitutions alongside explicit ones (`WITH P <- 1` while `K` is captured
+/// implicitly), deep `LOCAL INSTANCE` chains past 64 levels, and inherited `EXTENDS` definitions
+/// (`Base!K == 1`) that must not be captured by an enclosing module's `CONSTANT K` all match
+/// TLC's `getLevelBound` across both colliding (`VARIABLE x`) and non-colliding (`VARIABLE state`)
+/// root specs. Confirmed against TLC (`-workers 1`)
+#[test]
+fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let assert_state_level = |what: &str, d: &std::path::Path, var: &str| {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            if out.status.code() == Some(1) {
+                assert_ne!(backend, "interp", "interpreter must answer: {at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+                assert!(v["trace"].is_null(), "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                let trace = v["trace"].as_array().expect("initial-state trace");
+                assert_eq!(trace.len(), 1, "{at}");
+                assert_eq!(trace[0]["vars"], serde_json::json!({var: 0}), "{at}");
+                if !v["stats"].is_null() {
+                    assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                }
+            }
+        }
+    };
+
+    let assert_constant = |what: &str, d: &std::path::Path| {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(151), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "config", "{at}");
+            assert_eq!(
+                v["error"]["message"], "The invariant of Inv is equal to FALSE",
+                "{at}"
+            );
+            assert!(v["stats"].is_null(), "{at}");
+            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(v["prints"], serde_json::json!(["\"hi\""]), "{at}");
+        }
+    };
+
+    let root_tla = |var: &str, target: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {var}\nInit == {var} = 0\nNext == UNCHANGED {var}\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE {target} IN I!R) = 1\nInv == (LET I == INSTANCE {target} IN I!R) = 0\n====\n"
+        )
+    };
+
+    // 1. Implicit substitution K <- K preserved across explicit WITH P <- 1
+    for var in ["x", "state"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("Inner.tla"),
+            "---- MODULE Inner ----\nCONSTANT P, K\nQ == K\n====\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("Middle.tla"),
+            "---- MODULE Middle ----\nCONSTANT K\nLOCAL J == INSTANCE Inner WITH P <- 1\nR == J!Q\n====\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("Helper.tla"),
+            "---- MODULE Helper ----\nLOCAL x == 1\nLOCAL J == INSTANCE Middle WITH K <- x\nR == J!R\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            &root_tla(var, "Helper"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        if var == "x" {
+            assert_state_level("implicit K <- K across WITH P <- 1 (VARIABLE x)", d, var);
+        } else {
+            assert_constant("implicit K <- K across WITH P <- 1 (VARIABLE state)", d);
+        }
+    }
+
+    // 2. Deep LOCAL INSTANCE chains (65 levels and 64-level control)
+    for depth in [65usize, 64] {
+        for var in ["x", "state"] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(
+                d.join(format!("D{depth}.tla")),
+                format!("---- MODULE D{depth} ----\nLOCAL x == 1\nR == x\n====\n"),
+            )
+            .unwrap();
+            for i in (1..depth).rev() {
+                let next = i + 1;
+                std::fs::write(
+                    d.join(format!("D{i}.tla")),
+                    format!("---- MODULE D{i} ----\nLOCAL J == INSTANCE D{next}\nR == J!R\n====\n"),
+                )
+                .unwrap();
+            }
+            write_spec(
+                d,
+                "M",
+                &root_tla(var, "D1"),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let label = format!("depth-{depth} LOCAL INSTANCE chain (VARIABLE {var})");
+            if var == "x" {
+                assert_state_level(&label, d, var);
+            } else {
+                assert_constant(&label, d);
+            }
+        }
+    }
+
+    // 3. Inherited EXTENDS Base K == 1 (and direct Inner K == 1 control) are not captured by
+    // Middle's CONSTANT K substitution K <- x
+    let inherited_cases = [
+        (
+            "inherited EXTENDS Base K == 1 not captured by Middle CONSTANT K",
+            Some("---- MODULE Base ----\nK == 1\n====\n"),
+            "---- MODULE Inner ----\nEXTENDS Base\nQ == K\n====\n",
+        ),
+        (
+            "direct Inner K == 1 not captured by Middle CONSTANT K",
+            None,
+            "---- MODULE Inner ----\nK == 1\nQ == K\n====\n",
+        ),
+    ];
+    for (what, base, inner) in inherited_cases {
+        for var in ["x", "state"] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            if let Some(base_src) = base {
+                std::fs::write(d.join("Base.tla"), base_src).unwrap();
+            }
+            std::fs::write(d.join("Inner.tla"), inner).unwrap();
+            std::fs::write(
+                d.join("Middle.tla"),
+                "---- MODULE Middle ----\nCONSTANT K\nLOCAL J == INSTANCE Inner\nR == J!Q\n====\n",
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("Helper.tla"),
+                "---- MODULE Helper ----\nLOCAL x == 1\nLOCAL J == INSTANCE Middle WITH K <- x\nR == J!R\n====\n",
+            )
+            .unwrap();
+            write_spec(
+                d,
+                "M",
+                &root_tla(var, "Helper"),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            assert_constant(&format!("{what} (VARIABLE {var})"), d);
         }
     }
 }

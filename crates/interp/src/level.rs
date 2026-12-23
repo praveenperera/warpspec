@@ -54,6 +54,10 @@ enum Kind<'p> {
     /// The definitions of a LET [`LevelSemantics::SanyLexical`] reads, with the frames
     /// around the LET
     Let(&'p LetGroup, Ctx<'p>),
+    /// The definitions of a LET [`LevelSemantics::TlcBound`] reads: non-private defs read as
+    /// constants (TLC binds `LetInNode.getLets()` to `IntValue.ValOne`), while private
+    /// `LET INSTANCE` helpers unfold on use
+    LetTlc(&'p LetGroup, Ctx<'p>),
 }
 
 impl<'p> Ctx<'p> {
@@ -229,14 +233,18 @@ impl<'p> IrLevels<'p> {
             LevelSemantics::SanyLexical => home.push(self, Kind::Params(args, c.clone())),
             LevelSemantics::TlcBound => home.push(self, Kind::Bound),
         };
+        let body = match sem {
+            LevelSemantics::TlcBound => d.body.level_body.as_deref().unwrap_or(&d.body),
+            LevelSemantics::SanyLexical => &d.body,
+        };
         Form::Use {
             least: Level::Constant,
             args: nodes(args, c),
             unfold: Some(Unfold {
                 // the body closes over the scope around its LET, so its level is kept for that
                 // scope alone, and only where the call's arguments count by their levels
-                key: key(&d.body, around),
-                body: Node::Expr(&d.body, frames),
+                key: key(body, around),
+                body: Node::Expr(body, frames),
                 memo: sem == LevelSemantics::TlcBound || by_args,
                 by_args,
             }),
@@ -271,6 +279,19 @@ impl<'p> IrLevels<'p> {
                         lazy(
                             &d.body,
                             before.push(self, Kind::Let(g, before.clone())),
+                            before.scope(),
+                        )
+                    } else {
+                        Form::Constant
+                    }
+                }
+                Kind::LetTlc(g, before) => {
+                    let d = &g.defs[s.idx as usize];
+                    if d.body.let_private && d.params.is_empty() {
+                        let body = d.body.level_body.as_deref().unwrap_or(&d.body);
+                        lazy(
+                            body,
+                            before.push(self, Kind::LetTlc(g, before.clone())),
                             before.scope(),
                         )
                     } else {
@@ -326,6 +347,15 @@ impl<'p> IrLevels<'p> {
                     let home = before.push(self, Kind::Let(g, before.clone()));
                     self.let_call(d, home, before.scope(), args, c, sem)
                 }
+                Kind::LetTlc(g, before) => {
+                    let d = &g.defs[s.idx as usize];
+                    if d.body.let_private {
+                        let home = before.push(self, Kind::LetTlc(g, before.clone()));
+                        self.let_call(d, home, before.scope(), args, c, sem)
+                    } else {
+                        Form::Other(nodes(args, c))
+                    }
+                }
             };
         }
         let s = LocalSlot {
@@ -376,6 +406,11 @@ impl<'p> LevelHost for IrLevels<'p> {
             }
             Node::Expr(e, c) => (*e, c),
         };
+        // TLC's `getLevelBoundAppl` checks `opName.getVarLoc() >= 0` before lookup for every
+        // non-builtin `OpApplNode` and immediately returns `Level::State`
+        if sem == LevelSemantics::TlcBound && e.named_as_variable {
+            return Form::Variable;
+        }
         let at = |x: &'p Expr| Node::Expr(x, c.clone());
         let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(self, n));
         match &e.kind {
@@ -421,15 +456,27 @@ impl<'p> LevelHost for IrLevels<'p> {
                     defs: Vec::new(),
                     body: Node::Expr(body, c.push(self, Kind::Let(g, c.clone()))),
                 },
-                // TLC walks each definition with the LET's names bound to constants
-                LevelSemantics::TlcBound => Form::Let {
-                    defs: g
-                        .defs
-                        .iter()
-                        .map(|d| under(&d.body, 1 + usize::from(!d.params.is_empty())))
-                        .collect(),
-                    body: under(body, 1),
-                },
+                // TLC walks each definition in SANY's `LetInNode.getLets()` (non-private defs)
+                // with those names bound to constants, while private `LET INSTANCE` helpers
+                // unfold on use
+                LevelSemantics::TlcBound => {
+                    let inner = c.push(self, Kind::LetTlc(g, c.clone()));
+                    Form::Let {
+                        defs: g
+                            .defs
+                            .iter()
+                            .filter(|d| !d.body.let_private)
+                            .map(|d| {
+                                let body = d.body.level_body.as_deref().unwrap_or(&d.body);
+                                Node::Expr(
+                                    body,
+                                    inner.bound(self, usize::from(!d.params.is_empty())),
+                                )
+                            })
+                            .collect(),
+                        body: Node::Expr(body, inner),
+                    }
+                }
             },
             ExprKind::Quant(_, bs, body)
             | ExprKind::FuncCons(bs, body)

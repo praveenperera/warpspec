@@ -202,6 +202,8 @@ impl PartialEq for Site {
 pub struct Name {
     text: String,
     site: SiteId,
+    /// Original written spelling before module-instance or local-clash rewrites, if renamed
+    written: Option<Box<str>>,
 }
 
 impl Name {
@@ -210,6 +212,7 @@ impl Name {
         Name {
             text: text.into(),
             site: SiteId::fresh(),
+            written: None,
         }
     }
 
@@ -221,6 +224,58 @@ impl Name {
     /// The name's text
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// The name's original written spelling before rewrites
+    pub fn written(&self) -> &str {
+        self.written.as_deref().unwrap_or(&self.text)
+    }
+
+    /// This occurrence rewritten to `text`, keeping its [`SiteId`] and original written spelling
+    pub fn renamed(&self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let written = match &self.written {
+            Some(w) => Some(w.clone()),
+            None if text == self.text => None,
+            None => Some(Box::from(self.text.as_str())),
+        };
+        Name {
+            text,
+            site: self.site,
+            written,
+        }
+    }
+
+    /// A fresh occurrence copying this one with text `text`, preserving its original written
+    /// spelling
+    pub fn copied_as(&self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let written = match &self.written {
+            Some(w) => Some(w.clone()),
+            None if text == self.text => None,
+            None => Some(Box::from(self.text.as_str())),
+        };
+        Name {
+            text,
+            site: SiteId::fresh(),
+            written,
+        }
+    }
+
+    /// A fresh occurrence of `text` whose original written spelling was `written`
+    pub fn with_written(text: impl Into<String>, written: impl Into<Box<str>>) -> Self {
+        let text = text.into();
+        let written = written.into();
+        let written = if *written == *text {
+            None
+        } else {
+            Some(written)
+        };
+        Name {
+            text,
+            site: SiteId::fresh(),
+            written,
+        }
     }
 
     /// The name's text, owned
@@ -466,6 +521,18 @@ pub enum InstanceRole {
     SubstitutedCopy,
     /// A private helper of a Java override, independent of configuration replacements
     BuiltinCopy,
+    /// A private LET INSTANCE helper (`LOCAL` def or `LOCAL INSTANCE` copy) without enclosing
+    /// substitutions; excluded from SANY's `LetInNode.getLets()`
+    LetPrivate,
+    /// A private LET INSTANCE helper wrapped in a `SubstInNode`; excluded from SANY's
+    /// `LetInNode.getLets()` while retaining [`Self::SubstitutedCopy`] semantics
+    LetPrivateSubstituted,
+    /// An exported LET INSTANCE def pruned from runtime evaluation because it is unreachable
+    /// from the `LET` body, retained solely for TLC's `getLevelBound` walk
+    LetLevelOnly,
+    /// A private LET INSTANCE helper pruned from runtime evaluation, retained solely for
+    /// unfolding from a [`Self::LetLevelOnly`] def during TLC's `getLevelBound` walk
+    LetPrivateLevelOnly,
 }
 
 /// An operator definition

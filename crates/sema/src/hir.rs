@@ -774,6 +774,15 @@ pub enum Temporal {
 pub struct Expr {
     id: ExprId,
     pub kind: ExprKind,
+    /// Whether this `OpApplNode`'s original written operator spelling matches a root state
+    /// variable (`opName.getVarLoc() >= 0`), so TLC's `getLevelBoundAppl` returns `Level::State`
+    pub named_as_variable: bool,
+    /// Whether this expression is the body of a private `LET INSTANCE` helper (`LOCAL` def,
+    /// `LOCAL INSTANCE` copy, or `WITH` substitution) absent from SANY's `LetInNode.getLets()`
+    pub let_private: bool,
+    /// Original TLA+ body for TLC's `getLevelBound` when a non-private `LET INSTANCE` def's
+    /// runtime body was replaced by a Java override or refusal stub
+    pub level_body: Option<Box<Expr>>,
 }
 
 impl Expr {
@@ -782,6 +791,9 @@ impl Expr {
         Expr {
             id: ExprId::fresh(),
             kind,
+            named_as_variable: false,
+            let_private: false,
+            level_body: None,
         }
     }
 
