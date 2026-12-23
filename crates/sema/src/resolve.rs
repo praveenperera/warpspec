@@ -473,8 +473,6 @@ pub struct Resolver<'a> {
     fresh: Option<Scope>,
     /// Whether resolution followed any cfg `CONSTANT X <- Y` operator replacement
     hit_replace: Cell<bool>,
-    /// A value replaced a call whose arguments still count toward TLC's level bound
-    erased_operands: bool,
     /// The first reference refused in the definition or expression being resolved, which
     /// [`Resolver::def`] or [`Resolver::top`] returns in place of the code
     refused: Option<ReferenceError>,
@@ -637,7 +635,6 @@ impl<'a> Resolver<'a> {
             frames: Vec::new(),
             fresh: None,
             hit_replace: Cell::new(false),
-            erased_operands: false,
             refused: None,
         }
     }
@@ -653,11 +650,6 @@ impl<'a> Resolver<'a> {
     /// Whether resolving through this resolver followed any cfg operator replacement
     pub fn used_replace(&self) -> bool {
         self.hit_replace.get()
-    }
-
-    /// Whether a level walk needs the source operands that runtime lookup discarded
-    pub fn erased_operands(&self) -> bool {
-        self.erased_operands
     }
 
     /// The operator global operator `id` is read as here: inside an ENABLED that primes
@@ -1140,7 +1132,18 @@ impl<'a> Resolver<'a> {
             }
         }
         let found = match self.found(name) {
-            Ok(Occurrence::Undefined) => return mark_var(undefined(name)),
+            Ok(Occurrence::Undefined) => {
+                let mut out = mark_var(undefined(name));
+                if !args.is_empty() {
+                    let saved_hit = self.hit_replace.replace(false);
+                    let saved_refused = self.refused.take();
+                    let operands = args.iter().map(|a| self.arg_guess(a)).collect();
+                    self.hit_replace.set(saved_hit);
+                    self.refused = saved_refused;
+                    out.level_body = Some(Box::new(mk(ExprKind::Tuple(operands))));
+                }
+                return out;
+            }
             Ok(found) => found,
             Err(refused) => return refused,
         };
@@ -1153,9 +1156,17 @@ impl<'a> Resolver<'a> {
         }
         if let Some(Target::Value(c)) = target {
             // TLC's lookup finds a value, which replaces the whole application, including
-            // arguments it never evaluates
-            self.erased_operands |= !args.is_empty();
-            return mark_var(mk(ExprKind::Const(c)));
+            // arguments it never evaluates, while getLevelBound still walks those arguments
+            let mut out = mark_var(mk(ExprKind::Const(c)));
+            if !args.is_empty() {
+                let saved_hit = self.hit_replace.replace(false);
+                let saved_refused = self.refused.take();
+                let operands = args.iter().map(|a| self.arg_guess(a)).collect();
+                self.hit_replace.set(saved_hit);
+                self.refused = saved_refused;
+                out.level_body = Some(Box::new(mk(ExprKind::Tuple(operands))));
+            }
+            return out;
         }
         if let Some(Target::Table {
             table,
@@ -1621,11 +1632,9 @@ impl<'a> Resolver<'a> {
                 body.let_private = let_private;
                 if level_only || (!let_private && had_override) {
                     let saved_hit = self.hit_replace.replace(false);
-                    let saved_erased = self.erased_operands;
                     let saved_refused = self.refused.take();
                     let lvl = self.body(d);
                     self.hit_replace.set(saved_hit);
-                    self.erased_operands = saved_erased;
                     self.refused = saved_refused;
                     body.level_body = Some(Box::new(lvl));
                 }

@@ -223,10 +223,7 @@ impl<'p> IrLevels<'p> {
             LevelSemantics::SanyLexical => home.push(self, Kind::Params(args, c.clone())),
             LevelSemantics::TlcBound => home.push(self, Kind::Bound),
         };
-        let body = match sem {
-            LevelSemantics::TlcBound => d.body.level_body.as_deref().unwrap_or(&d.body),
-            LevelSemantics::SanyLexical => &d.body,
-        };
+        let body = &d.body;
         Form::Use {
             least: Level::Constant,
             args: nodes(args, c),
@@ -278,9 +275,8 @@ impl<'p> IrLevels<'p> {
                 Kind::LetTlc(g, before) => {
                     let d = &g.defs[s.idx as usize];
                     if d.body.let_private && d.params.is_empty() {
-                        let body = d.body.level_body.as_deref().unwrap_or(&d.body);
                         lazy(
-                            body,
+                            &d.body,
                             before.push(self, Kind::LetTlc(g, before.clone())),
                             before.scope(),
                         )
@@ -401,6 +397,11 @@ impl<'p> LevelHost for IrLevels<'p> {
         if sem == LevelSemantics::TlcBound && e.named_as_variable {
             return Form::Variable;
         }
+        if sem == LevelSemantics::TlcBound
+            && let Some(lvl) = &e.level_body
+        {
+            return Form::Other(vec![Node::Expr(lvl, c.clone())]);
+        }
         let at = |x: &'p Expr| Node::Expr(x, c.clone());
         let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(self, n));
         match &e.kind {
@@ -457,9 +458,8 @@ impl<'p> LevelHost for IrLevels<'p> {
                             .iter()
                             .filter(|d| !d.body.let_private)
                             .map(|d| {
-                                let body = d.body.level_body.as_deref().unwrap_or(&d.body);
                                 Node::Expr(
-                                    body,
+                                    &d.body,
                                     inner.bound(self, usize::from(!d.params.is_empty())),
                                 )
                             })

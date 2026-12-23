@@ -1011,18 +1011,22 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             _ => children(a).into_iter().any(|c| mentions(c, n)),
         }
     }
-    fn rewrite(a: &Ast, f: &str, app: &str, whole: &Ast) -> Ast {
+    fn rewrite(a: &Ast, f: &str, app: &str, whole: &impl Fn(&Name) -> Ast) -> Ast {
         match a {
-            Ast::App(g, args) if matches!(&**g, Ast::Ident(x) if x == f) => {
-                let mut args: Vec<Ast> = args.iter().map(|x| rewrite(x, f, app, whole)).collect();
-                let arg = if args.len() == 1 {
-                    args.remove(0)
-                } else {
-                    Ast::Tuple(args)
-                };
-                Ast::Apply(Name::from(app.to_owned()), vec![arg])
-            }
-            Ast::Ident(x) if x == f => whole.clone(),
+            Ast::App(g, args) => match &**g {
+                Ast::Ident(x) if x == f => {
+                    let mut args: Vec<Ast> =
+                        args.iter().map(|a| rewrite(a, f, app, whole)).collect();
+                    let arg = if args.len() == 1 {
+                        args.remove(0)
+                    } else {
+                        Ast::Tuple(args)
+                    };
+                    Ast::Apply(x.copied_as(app), vec![arg])
+                }
+                _ => map_children(a, &mut |c| rewrite(c, f, app, whole)),
+            },
+            Ast::Ident(x) if x == f => whole(x),
             _ => map_children(a, &mut |c| rewrite(c, f, app, whole)),
         }
     }
@@ -1034,11 +1038,11 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                     Ast::Tuple(
                         b.names
                             .iter()
-                            .map(|n| Ast::Ident(Name::from(n.clone())))
+                            .map(|n| Ast::Ident(Name::synthetic(n.clone())))
                             .collect(),
                     )
                 } else {
-                    Ast::Ident(Name::from(b.names[0].clone()))
+                    Ast::Ident(Name::synthetic(b.names[0].clone()))
                 }
             })
             .collect();
@@ -1049,12 +1053,15 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
         }
     };
     let app = format!("{name}{FUNCTION_APP}");
-    let whole = Ast::FuncCons(
-        bounds.clone(),
-        Box::new(Ast::Apply(Name::from(app.clone()), vec![arg_of(&bounds)])),
-    );
+    let whole_with = |callee: Name| {
+        Ast::FuncCons(
+            bounds.clone(),
+            Box::new(Ast::Apply(callee, vec![arg_of(&bounds)])),
+        )
+    };
+    let whole = whole_with(Name::synthetic(app.clone()));
     // the argument is destructured into the bound names
-    let arg = Ast::Ident(Name::from(FUNCTION_ARG.to_owned()));
+    let arg = Ast::Ident(Name::synthetic(FUNCTION_ARG.to_owned()));
     let nth = |v: &Ast, i: usize| Ast::App(Box::new(v.clone()), vec![Ast::Num(i as i64 + 1)]);
     let part = |j: usize| {
         if bounds.len() == 1 {
@@ -1090,7 +1097,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
         }
     }
     let body = if mentions(&body, &name) {
-        rewrite(&body, &name, &app, &whole)
+        rewrite(&body, &name, &app, &|x| whole_with(x.copied_as(&app)))
     } else {
         body
     };

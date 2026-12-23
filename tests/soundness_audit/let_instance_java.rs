@@ -2742,4 +2742,187 @@ fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
         );
         assert_constant("parameterized Ignore(x) OpArgNode (VARIABLE x)", d);
     }
+
+    // 5. Function definition lowering (`F[n \in {1}] == ...`) and exported standard-module
+    // definitions in `LET INSTANCE`:
+    // - Synthetic `F!app` / bound-argument plumbing must not trigger `named_as_variable`
+    // - Real references to `n` or recursive `f[...]` / `f` inside the body must preserve
+    //   their written spelling and raise to state level when colliding with a root VARIABLE
+    // - `LET I == INSTANCE H` where `H` has `EXTENDS Naturals` walks `Naturals`'s exported
+    //   `a - b == CHOOSE n : b + n = a` in `LetInNode.getLets()` (exit 12 for `VARIABLE n`,
+    //   exit 151 for `VARIABLE state`); without `EXTENDS Naturals` (or with `LOCAL INSTANCE
+    //   Naturals`), `F[n \in {1}] == 0` stays constant (exit 151) even for `VARIABLE n`.
+    let fcn_extends_cases = [
+        (
+            "EXTENDS H: F[n \\in {1}] == 0 with VARIABLE n",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET F[n \\in {1}] == 0 IN 1\n====\n",
+            "n",
+            false,
+        ),
+        (
+            "EXTENDS H: F[n \\in {1}] == 0 with VARIABLE state",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET F[n \\in {1}] == 0 IN 1\n====\n",
+            "state",
+            false,
+        ),
+        (
+            "EXTENDS H: F[n \\in {1}] == n with VARIABLE n",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET F[n \\in {1}] == n IN 1\n====\n",
+            "n",
+            true,
+        ),
+        (
+            "EXTENDS H: recursive f[n \\in {0}] == IF n = 0 THEN 1 ELSE f[n - 1] with VARIABLE f",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET f[n \\in {0}] == IF n = 0 THEN 1 ELSE f[n - 1] IN 1\n====\n",
+            "f",
+            true,
+        ),
+        (
+            "EXTENDS H: recursive f[n \\in {0}] with VARIABLE state",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET f[n \\in {0}] == IF n = 0 THEN 1 ELSE f[n - 1] IN 1\n====\n",
+            "state",
+            false,
+        ),
+    ];
+    for (what, h_src, var, expect_state) in fcn_extends_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("H.tla"), h_src).unwrap();
+        write_spec(
+            d,
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals, TLC, H\nVARIABLE {var}\nInit == {var} = 0\nNext == {var}' = {var}\nC == PrintT(\"hi\") /\\ R = 1\nInv == R = 0\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        if expect_state {
+            assert_state_level(what, d, var);
+        } else {
+            assert_constant(what, d);
+        }
+    }
+
+    let fcn_let_instance_cases = [
+        (
+            "LET INSTANCE H (EXTENDS Naturals): F[n \\in {1}] == 0 with VARIABLE n",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET F[n \\in {1}] == 0 IN 1\n====\n",
+            "n",
+            true,
+        ),
+        (
+            "LET INSTANCE H (EXTENDS Naturals): F[n \\in {1}] == 0 with VARIABLE state",
+            "---- MODULE H ----\nEXTENDS Naturals\nR == LET F[n \\in {1}] == 0 IN 1\n====\n",
+            "state",
+            false,
+        ),
+        (
+            "LET INSTANCE H (no Naturals): F[n \\in {1}] == 0 with VARIABLE n",
+            "---- MODULE H ----\nR == LET F[n \\in {1}] == 0 IN 1\n====\n",
+            "n",
+            false,
+        ),
+        (
+            "LET INSTANCE H (LOCAL INSTANCE Naturals): F[n \\in {1}] == 0 with VARIABLE n",
+            "---- MODULE H ----\nLOCAL INSTANCE Naturals\nR == LET F[n \\in {1}] == 0 IN 1\n====\n",
+            "n",
+            false,
+        ),
+    ];
+    for (what, h_src, var, expect_state) in fcn_let_instance_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("H.tla"), h_src).unwrap();
+        write_spec(
+            d,
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {var}\nInit == {var} = 0\nNext == {var}' = {var}\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE H IN I!R) = 1\nInv == (LET I == INSTANCE H IN I!R) = 0\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        if expect_state {
+            assert_state_level(what, d, var);
+        } else {
+            assert_constant(what, d);
+        }
+    }
+
+    // 6. Erased operands under `CONSTANT F = 1`: `IrLevels` walks erased operands for
+    // `TlcBound` without evaluating them at runtime.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("H.tla"),
+            "---- MODULE H ----\nEXTENDS TLC\nF(a) == a\nG(x) == x\nC == PrintT(\"hi\") /\\ F(G(1)) = 1\nInv == F(G(1)) = 0\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, H\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\n",
+        );
+        assert_state_level("CONSTANT F = 1 erased operand G(x) with VARIABLE x", d, "x");
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("H.tla"),
+            "---- MODULE H ----\nEXTENDS TLC\nF(a) == a\nG(y) == y\nC == PrintT(\"hi\") /\\ F(G(1)) = 1\nInv == F(G(1)) = 0\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, H\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\n",
+        );
+        assert_constant("CONSTANT F = 1 erased operand G(y) with VARIABLE x", d);
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("H.tla"),
+            "---- MODULE H ----\nEXTENDS TLC\nF(a) == a\nC == PrintT(\"hi\") /\\ F(PrintT(\"dead\")) = 1\nInv == F(PrintT(\"dead\")) = 1\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, H\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("CONSTANT F = 1 erased PrintT(\"dead\") on {backend}: {v}");
+            if out.status.code() == Some(1) {
+                assert_ne!(backend, "interp", "interpreter must answer: {at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+                assert!(v["trace"].is_null(), "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(v["prints"], serde_json::json!(["\"hi\""]), "{at}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            }
+        }
+    }
 }

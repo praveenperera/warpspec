@@ -1883,6 +1883,59 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
             collect_inst_info(scope, groups, c, ext_names, decl_params);
         }
     }
+    fn collect_exported_standard_defs(
+        scope: &LoadScope<'_>,
+        root_mod: &str,
+        prefix: &str,
+        defs: &mut Vec<Arc<Def>>,
+    ) {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root_mod.to_string()];
+        while let Some(name) = stack.pop() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let m = if let Some((sm, _)) = scope.standard.get(&name) {
+                let locals: HashSet<&str> = sm
+                    .decls
+                    .iter()
+                    .filter_map(|d| match d {
+                        lower::Decl::Sym {
+                            name, local: true, ..
+                        } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for d in &sm.defs {
+                    if locals.contains(d.name.as_str()) {
+                        continue;
+                    }
+                    defs.push(Arc::new(Def {
+                        name: format!("{prefix}!__std_{name}!{}", d.name),
+                        params: d.params.clone(),
+                        op_arity: d.op_arity.clone(),
+                        body: d.body.clone(),
+                        in_recursive: d.in_recursive,
+                        origin: Some((name.clone(), d.name.clone())),
+                        instance: lower::InstanceRole::LetLevelOnly,
+                    }));
+                }
+                sm
+            } else if let Some(Ok(um)) = scope.sources.get(&name) {
+                um
+            } else {
+                continue;
+            };
+            for ext in &m.extends {
+                stack.push(ext.clone());
+            }
+            for inst in &m.instances {
+                if !inst.local {
+                    stack.push(inst.module.clone());
+                }
+            }
+        }
+    }
     fn walk(
         scope: &mut LoadScope<'_>,
         groups: &mut HashMap<String, Option<Vec<Module>>>,
@@ -1993,6 +2046,11 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                                 }
                             }
                         }
+                        // Standard modules are skipped by `load_module`, but SANY still places
+                        // their exported definitions (e.g. `Naturals` `a - b == CHOOSE n : ...`)
+                        // into `LetInNode.getLets()`, so TLC's `getLevelBound` walks their TLA+
+                        // bodies
+                        collect_exported_standard_defs(scope, &inst.module, &prefix, &mut defs);
                         Ast::Let(defs, Box::new(body))
                     }
                     _ => {
@@ -3495,7 +3553,6 @@ impl<'a> Loader<'a> {
                                 self.defs[id].params.len(),
                             )));
                 let globals = if use_java_g { &java_g } else { &g };
-                let mut least_level = 0;
                 let body = match warpspec_sema::resolve::java_def_body(
                     globals.library,
                     om,
@@ -3512,15 +3569,6 @@ impl<'a> Loader<'a> {
                         let e = c.def(d).map_err(refused_reference)?;
                         if !use_java_g {
                             uses_cfg_replace |= c.used_replace();
-                        }
-                        // getLevelBound counts even the operands that a cfg value
-                        // discards. Keep their level without running their effects
-                        if c.erased_operands() {
-                            least_level = level::rank(level::module_level(
-                                &self,
-                                &d.body,
-                                LevelSemantics::TlcBound,
-                            ));
                         }
                         e
                     }
@@ -3541,8 +3589,7 @@ impl<'a> Loader<'a> {
                     constant: false,
                     startup: Default::default(),
                     startup_reads_state: false,
-                    least_level,
-                    named_as_variable: false,
+                    least_level: 0,
                     uses_cfg_replace,
                     recursive,
                     library,
