@@ -25,7 +25,6 @@ pub(crate) mod repr;
 use std::num::NonZeroUsize;
 
 use warpspec_sema::hir::VarId;
-use warpspec_sema::plan::CheckPlan;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::Tree;
 
@@ -220,7 +219,6 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         }
         None => None,
     };
-    let plan = input.plan;
     let has_constraints = !input.checks.constraints.is_empty();
     let has_action_constraints = !input.checks.action_constraints.is_empty();
     let plan = LayoutPlan {
@@ -230,7 +228,7 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         has_constraints,
         has_action_constraints,
         has_pruned_checks: has_constraints || has_action_constraints,
-        has_liveness: !input.checks.temporal.is_empty() || has_fairness(plan),
+        has_liveness: !input.checks.temporal.is_empty(),
     };
     Ok(Layout { solved, plan })
 }
@@ -253,11 +251,6 @@ pub(super) fn unpacked(solved: &Solved<'_, '_>) -> Vec<DeclineReason> {
             }
         })
         .collect()
-}
-
-/// Whether the SPECIFICATION conjoins fairness, which TLC checks as liveness
-fn has_fairness(plan: &CheckPlan) -> bool {
-    !plan.fairness.is_empty()
 }
 
 /// A slot to place: a state variable or the VIEW's value

@@ -304,6 +304,44 @@ pub(crate) struct St {
     pub primed: Vec<Option<CoreVal>>,
 }
 
+/// The class TLC reports an error in, by where it is raised
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Raising {
+    /// The error's own class
+    Own,
+    /// In an entry of a function TLC builds, whose conversion wraps any exception of an entry
+    /// in one of its evaluator's
+    Entry,
+    /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
+    /// source to wrap with, so an error in an entry keeps its class
+    Fingerprint,
+}
+
+impl Raising {
+    /// Inside an entry of a function TLC builds here
+    fn entry(self) -> Self {
+        match self {
+            Self::Own | Self::Entry => Self::Entry,
+            Self::Fingerprint => Self::Fingerprint,
+        }
+    }
+
+    /// The cause TLC reports for an error of `cause`
+    fn reported(self, cause: FaultCause) -> FaultCause {
+        match (self, cause) {
+            (
+                Self::Entry,
+                FaultCause::EvalError
+                | FaultCause::AssertFalse
+                | FaultCause::ModuleError
+                | FaultCause::UndefinedIdent,
+            ) => FaultCause::EvalError,
+            (Self::Entry, FaultCause::EncodingLimit | FaultCause::UnknownError)
+            | (Self::Own | Self::Fingerprint, _) => cause,
+        }
+    }
+}
+
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
@@ -320,6 +358,8 @@ pub(crate) struct Spec<'a> {
     b: CoreBuilder,
     /// The check stage faults are raised in now
     stage: FaultStage,
+    /// How TLC reports an error raised now
+    raising: Raising,
     /// The phase of the effects written now
     phase: EffectPhase,
     /// How many run-time loops enclose the current point, inside which an effect has no
@@ -361,6 +401,7 @@ impl<'a> Spec<'a> {
             effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
+            raising: Raising::Own,
             phase: EffectPhase::Init,
             loops: 0,
             depth: 0,
@@ -475,7 +516,9 @@ impl<'a> Spec<'a> {
             mode: Mode::State,
             primed: vec![None; self.vars()],
         };
-        let block = self.block(|s| s.value(e, &None, &st))?;
+        let block = self.raising(Raising::Fingerprint, |s| {
+            s.block(|s| s.value(e, &None, &st))
+        })?;
         if super::core_ir::block_needs_runtime(&block) {
             return Err(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -519,8 +562,17 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Runs `f` with its errors reported as `raising` says
+    fn raising<T>(&mut self, raising: Raising, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.raising, raising);
+        let result = f(self);
+        self.raising = outer;
+        result
+    }
+
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
+        let cause = self.raising.reported(cause);
         self.b.site(FaultKind::new(cause, self.stage), label, expr)
     }
 

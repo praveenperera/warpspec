@@ -2471,7 +2471,9 @@ struct Pin {
 #[test]
 fn searches_stop_where_and_as_tlc_does() {
     let module = |name: &str, body: &str| {
-        format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{body}\n====\n")
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\n{body}\n====\n"
+        )
     };
     let found = |distinct, generated, stop: Option<&str>| Found {
         distinct,
@@ -2480,7 +2482,40 @@ fn searches_stop_where_and_as_tlc_does() {
     };
     let module_error = FaultKind::ModuleError;
     let int01: Vars = |_| vec![(Sort::Int, int(0, 1))];
+    let int0300: Vars = |_| vec![(Sort::Int, int(0, 9))];
+    // an operand that is no integer, read before any successor is generated: 301/301. A
+    // method that tests its operand raises its module's error (exit 255), one that casts it
+    // the evaluator's (exit 75)
+    let operand = |name, spec, fault| Pin {
+        name,
+        spec,
+        cfg: "INIT Init\nNEXT Next\n",
+        vars: int0300,
+        found: found(301, 301, Some("fault")),
+        site: Some((0, fault)),
+        prints: Some(vec![]),
+    };
     let pins = [
+        operand(
+            "SubSeqSecond",
+            "Init == x \\in 0..300\nNext == x' = x /\\ SubSeq(<<x>>, TRUE, 1) = <<x>>",
+            module_error,
+        ),
+        operand(
+            "SubSeqThird",
+            "Init == x \\in 0..300\nNext == x' = x /\\ SubSeq(<<x>>, 5, x = 0) = <<>>",
+            module_error,
+        ),
+        operand(
+            "Compared",
+            "Init == x \\in 0..300\nNext == x' = x /\\ x < (x = 0)",
+            module_error,
+        ),
+        operand(
+            "Added",
+            "Init == x \\in 0..300\nNext == x' = x /\\ x + (x = 0) = 1",
+            FaultKind::EvalError,
+        ),
         // a failure before any successor is generated: exit 255, 1/1, and the later
         // disjunct's print never runs
         Pin {

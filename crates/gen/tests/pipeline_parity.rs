@@ -424,15 +424,13 @@ Next == x' = x",
         "",
     )
     .compiles(End::Pass, (1, 2, 1));
-    for (name, answer, init) in [
+    for (name, init) in [
         (
             "FilteredInit",
-            Answer::Declines(End::Pass, (860, 1720, 1), Decline::Feature),
             r"can \in {c \in Can : c.black + c.white \in 1..40}",
         ),
         (
             "WalkedInit",
-            Answer::Declines(End::Pass, (860, 1720, 1), Decline::Feature),
             r"\E c \in Can : c.black + c.white \in 1..40 /\ can = c",
         ),
     ] {
@@ -448,7 +446,7 @@ TypeOK == can \in Can"
             ),
             "INVARIANT TypeOK",
         )
-        .gives(answer);
+        .compiles(End::Pass, (860, 1720, 1));
     }
 }
 
@@ -512,7 +510,7 @@ fn many_actions_over_wide_states() {
             ),
             "INVARIANT OK\nCHECK_DEADLOCK FALSE",
         )
-        .declines(End::Pass, (514, 514, 2), Decline::Feature);
+        .declines(End::Pass, (514, 514, 2), Decline::Budget);
     }
     // as many successors of one state, which compile
     for (name, answer, next) in [
@@ -808,7 +806,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymSparse",
-            Answer::Declines(End::Pass, (7, 13, 3), Decline::Feature),
+            Answer::Compiles(End::Pass, (7, 13, 3)),
             "SymSparse",
         ),
         (
@@ -1316,7 +1314,7 @@ fn regression_specs() {
         ),
         (
             "TraceWideSeq",
-            Answer::Declines(violated("Bad"), (35, 36, 4), Decline::Feature),
+            Answer::Compiles(violated("Bad"), (35, 36, 4)),
         ),
         (
             "RuntimeRegisterIf",
@@ -1334,10 +1332,7 @@ fn regression_specs() {
             "InternLazyProduct",
             Answer::Declines(End::Pass, (2, 2, 2), Decline::Feature),
         ),
-        (
-            "InternShapes",
-            Answer::Declines(End::Pass, (107, 152, 9), Decline::Feature),
-        ),
+        ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         (
             "FamilyLoops",
             Answer::Declines(End::Pass, (42, 1476, 11), Decline::Feature),
@@ -1381,7 +1376,7 @@ fn regression_specs() {
         ),
         (
             "SparseInts",
-            Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Resource),
+            Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Feature),
         ),
         (
             "SparseNested",
@@ -1393,11 +1388,11 @@ fn regression_specs() {
         ),
         (
             "SparseStoreWide",
-            Answer::Declines(End::Pass, (598, 1130, 8), Decline::Resource),
+            Answer::Compiles(End::Pass, (598, 1130, 8)),
         ),
         (
             "SparseBitsetUnion",
-            Answer::Declines(End::Pass, (301, 301, 301), Decline::Feature),
+            Answer::Declines(End::Pass, (301, 301, 301), Decline::Set),
         ),
         (
             "SparseNatField",

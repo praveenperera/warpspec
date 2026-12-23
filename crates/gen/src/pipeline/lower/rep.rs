@@ -7,7 +7,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
@@ -15,8 +15,8 @@ use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use crate::pipeline::core_ir::{
-    Action, Block, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, FoldPlan,
-    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt,
+    Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, FoldPlan,
+    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
@@ -720,6 +720,22 @@ pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
+/// The temporaries of `p` read only as the set of a membership test
+pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
+    let mut tests: HashMap<TempId, usize> = HashMap::new();
+    let mut reads: HashMap<TempId, usize> = HashMap::new();
+    visit_program(p, &mut |seen| match seen {
+        Seen::Expr(CoreExpr::Binary(CoreBinOp::In, _, CoreVal::Dynamic(set, _))) => {
+            *tests.entry(*set).or_default() += 1;
+        }
+        Seen::Val(CoreVal::Dynamic(t, _), _) => *reads.entry(*t).or_default() += 1,
+        Seen::Expr(_) | Seen::Producer(..) | Seen::Key(_) | Seen::Val(CoreVal::Static(_), _) => {}
+    });
+    // a test's set is one of the operands read
+    tests.retain(|t, n| reads.get(t) == Some(n));
+    tests.into_keys().collect()
+}
+
 fn visit_plan(plan: &IterPlan, f: &mut impl FnMut(Seen<'_>)) {
     plan.bounds
         .iter()
@@ -830,7 +846,6 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
 }
 
 fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
-    use crate::pipeline::types::CoreBinOp;
     match e {
         CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(Seen::Val(v, false)),
         CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}

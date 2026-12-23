@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 
 /// Maximum expansion work before a model must use another engine
-pub const NODE_LIMIT: NonZeroU64 = NonZeroU64::new(200_000).unwrap();
+pub const NODE_LIMIT: NonZeroU64 = NonZeroU64::new(250_000).unwrap();
 
 /// A snapshot of the work already done, including discarded intermediate code
 #[derive(Clone, Copy, Debug, Default)]

@@ -342,6 +342,22 @@ fn generators(members: &[Member], atoms: usize) -> Result<Vec<usize>, DeclineRea
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Group, HashMap};
+    use warpspec_value::canon::CanonValue;
+
+    /// The group that swaps the model values `a` and `b`
+    pub(crate) fn swap(a: &CanonValue, b: &CanonValue) -> Group {
+        Group {
+            atoms: vec![a.clone(), b.clone()],
+            at: HashMap::from([(a.clone(), 0), (b.clone(), 1)]),
+            members: vec![[1, 0].into()],
+            generators: vec![0],
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Member, generators};
 

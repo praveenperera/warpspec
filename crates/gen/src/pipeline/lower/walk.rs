@@ -23,8 +23,8 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
@@ -69,6 +69,8 @@ pub struct Lowering<'m> {
     pub view: Option<ViewKey<'m>>,
     /// The cfg's SYMMETRY, whose least image of a state stands for it in every key
     pub symmetry: Option<&'m Group>,
+    /// The temporaries read only as the set of a membership test
+    pub tested: &'m HashSet<TempId>,
 }
 
 /// The VIEW's block and the packed key its value is stored in
@@ -300,6 +302,9 @@ pub struct Ctx<'m> {
     temps: HashMap<TempId, (StagedLocal, Rep)>,
     /// The temporaries that hold a variable of the current state as it is
     reads: HashMap<TempId, VarId>,
+    /// The function or sequence each unlisted domain is of, which its membership tests read
+    /// instead of a list of its keys
+    domains: HashMap<TempId, CoreVal>,
 }
 
 pub(super) fn u64v(v: u64) -> StagedVal {
@@ -324,6 +329,7 @@ impl<'m> Ctx<'m> {
             generated: false,
             temps: HashMap::new(),
             reads: HashMap::new(),
+            domains: HashMap::new(),
         }
     }
 
@@ -348,6 +354,13 @@ impl<'m> Ctx<'m> {
     fn stmt(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         match s {
             Stmt::Let { dst, sort, def } => {
+                if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
+                    && self.l.tested.contains(dst)
+                    && self.tests_keys(f)?
+                {
+                    self.domains.insert(*dst, f.clone());
+                    return Ok(());
+                }
                 let rep = Rep::of(sort, self.u())?;
                 let v = match def {
                     Def::Expr(e) => self.expr(b, e, &rep)?,
@@ -1173,6 +1186,41 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// Whether the register of `f` tells a key of it at once, by its mask of scalar keys or its
+    /// length, without a list of the keys
+    fn tests_keys(&self, f: &CoreVal) -> LR<bool> {
+        Ok(match self.rep_of(f)? {
+            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) => true,
+            Rep::Fun(Keys::Compound(_), _)
+            | Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Members(..)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_) => false,
+        })
+    }
+
+    /// Whether `x` is a key of `f`, which [`Self::tests_keys`] allowed
+    fn has_key(&self, b: &mut BlockBuilder<'_, '_>, f: &CoreVal, x: &CoreVal) -> LR<StagedVal> {
+        let rep = self.rep_of(f)?;
+        let held = self.operand(f, &rep)?;
+        if let Rep::Seq(..) = rep {
+            let i = self.int(x)?;
+            let len = held.field(0)?.cast(Int::I64)?;
+            return Ok(i.clone().ge(StagedVal::i64(1))?.and(i.le(len)?)?);
+        }
+        let Rep::Fun(keys, _) = rep else {
+            return bug("the keys of a value that is no represented function");
+        };
+        let held = held.field(0)?;
+        let (found, at) = self.key_position(b, x, keys)?;
+        Ok(found.and(held.shift_right(at)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
+    }
+
     /// The value of `e` in the register form `rep`
     fn expr(&self, b: &mut BlockBuilder<'_, '_>, e: &CoreExpr, rep: &Rep) -> LR<StagedVal> {
         let u = self.u();
@@ -1698,6 +1746,11 @@ impl<'m> Ctx<'m> {
                 )?)
             }
             O::In => {
+                if let CoreVal::Dynamic(t, _) = y
+                    && let Some(f) = self.domains.get(t)
+                {
+                    return self.has_key(b, f, x);
+                }
                 let r = self.rep_of(y)?;
                 if let Rep::Members(e, _) = &r {
                     let item = self.operand(x, e)?;

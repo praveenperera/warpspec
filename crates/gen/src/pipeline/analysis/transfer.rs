@@ -37,7 +37,7 @@ use warpspec_value::canon::{
 use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::Division;
 
-use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
+use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Keyed, Keys, Lazy, POSITION_LIMIT, Val};
 use super::facts::{Behind, Delegates, Listing, Powersets, SetFacts, Shown, is_set};
 use super::proof::{Operation, Unproven};
 use crate::pipeline::types::{DeclineReason, EffectSummary};
@@ -45,6 +45,13 @@ use crate::pipeline::types::{DeclineReason, EffectSummary};
 /// Members a set the analysis builds one by one may have; a larger interval is kept as a set
 /// known by its size, and any other larger set is a [`Halt::Gap`]
 pub(crate) const MEMBER_LIMIT: usize = 4096;
+
+/// Paths of one step compared with one another to drop those that say the same
+const DISTINCT_LIMIT: usize = 1024;
+
+/// Members of a set filter whose test may go either way that it follows one choice at a time,
+/// which keeps what a later construct reads from the set exact
+const UNSURE_LIMIT: usize = 4;
 
 /// Why the analysis stops without a result
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +95,15 @@ pub(crate) fn too_large<T>(at: &Expr, what: &'static str, size: usize) -> R<T> {
             size: u64::try_from(size).unwrap_or(u64::MAX),
         },
     })
+}
+
+/// Stops where the members of `l` are needed one by one: on the typed resource limit of a
+/// product whose size is known, else as the gap `why`
+fn unlisted<T>(at: &Expr, l: &Lazy, why: &str) -> R<T> {
+    match l.product_size() {
+        Some((what, size)) => too_large(at, what, size),
+        None => gap(at, why),
+    }
 }
 
 /// Requires the proof [`super::proof::require`] gives that TLC does `op` with a value held as
@@ -182,6 +198,7 @@ pub(crate) enum Memo {
     Fault(ExprId, EffectSummary),
 }
 
+#[derive(Clone)]
 struct Frame<'p> {
     stable: Vec<bool>,
     slots: Vec<Binding<'p>>,
@@ -254,6 +271,23 @@ impl<'p> Env<'p> {
             *slot = Some(m);
         }
     }
+
+    /// These frames where slot `s` keeps only `m`, for the rest of a path that read that value
+    fn pinned(&self, s: LocalSlot, m: Memo) -> Env<'p> {
+        let Some(frame) = &self.0 else {
+            return self.clone();
+        };
+        let mut frame = Frame::clone(frame);
+        match s.depth.checked_sub(1) {
+            Some(depth) => frame.parent = frame.parent.pinned(LocalSlot { depth, idx: s.idx }, m),
+            None => {
+                if let Some(slot) = frame.memo.get_mut().get_mut(s.idx as usize) {
+                    *slot = Some(Rc::new(vec![m]));
+                }
+            }
+        }
+        Env(Some(Rc::new(frame)))
+    }
 }
 
 // ---- contexts ----
@@ -303,11 +337,76 @@ pub(crate) struct Cx<'p> {
     guards: Guards,
 }
 
-/// The bounds the comparisons a path took prove of its integer variables: past `y < N`, `y` is
-/// below `N` wherever the path reads it. Every read of a variable meets them, and a value kept
-/// for other paths (a LET definition's) is evaluated without them
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Guards(Option<Rc<Vec<(VarId, Sides)>>>);
+/// The bounds the comparisons a path took prove of the integers its variables hold: past
+/// `y < N`, `y` is below `N` wherever the path reads it, and past `f[k] < N` the value of `f`
+/// at `k` is. Every read of a variable meets them, and a value kept for other paths (a LET
+/// definition's) is evaluated without them
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Guards(Option<Rc<Vec<(Spot, Sides)>>>);
+
+/// An integer a comparison reads: a state variable, a value at fixed keys inside it, or the
+/// size of either
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Spot {
+    pub var: VarId,
+    /// The keys applied to the variable in turn, a field's name as its string
+    pub keys: Vec<CanonValue>,
+    /// Whether the integer is the value's `Len` or `Cardinality` rather than the value
+    pub size: bool,
+}
+
+impl Cx<'_> {
+    /// Whether what follows on this path goes as on `o` but for what their comparisons proved
+    fn continues_as(&self, o: &Self) -> bool {
+        let same = |a: &Option<Rc<Vec<Slot>>>, b: &Option<Rc<Vec<Slot>>>| match (a, b) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        let frames = match (&self.env.0, &o.env.0) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        frames
+            && Rc::ptr_eq(&self.cur, &o.cur)
+            && same(&self.next, &o.next)
+            && self.target == o.target
+            && self.primed == o.primed
+            && self.effects == o.effects
+    }
+}
+
+impl Guards {
+    fn all(&self) -> &[(Spot, Sides)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Both hold
+    fn meet(&self, o: &Guards) -> Guards {
+        let mut all = self.all().to_vec();
+        for (spot, sides) in o.all() {
+            match all.iter_mut().find(|(s, _)| s == spot) {
+                Some((_, old)) => *old = old.meet(*sides),
+                None => all.push((spot.clone(), *sides)),
+            }
+        }
+        Guards((!all.is_empty()).then(|| Rc::new(all)))
+    }
+
+    /// Only what holds either way
+    fn either(&self, o: &Guards) -> Guards {
+        let all: Vec<_> = self
+            .all()
+            .iter()
+            .filter_map(|(spot, sides)| {
+                let (_, other) = o.all().iter().find(|(s, _)| s == spot)?;
+                Some((spot.clone(), sides.either(*other)))
+            })
+            .collect();
+        Guards((!all.is_empty()).then(|| Rc::new(all)))
+    }
+}
 
 /// The bounds comparisons proved of one variable, none on a side none did
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -346,6 +445,19 @@ impl Sides {
             least: tighter(self.least, o.least, i64::max),
             most: tighter(self.most, o.most, i64::min),
         }
+    }
+
+    /// What holds where either's bounds do
+    fn either(self, o: Sides) -> Sides {
+        Sides {
+            least: self.least.zip(o.least).map(|(a, b)| a.min(b)),
+            most: self.most.zip(o.most).map(|(a, b)| a.max(b)),
+        }
+    }
+
+    /// Whether `n` is within these bounds
+    fn hold(self, n: i64) -> bool {
+        self.least.is_none_or(|least| least <= n) && self.most.is_none_or(|most| n <= most)
     }
 
     /// The integers of `iv` within these bounds, or `iv` itself where none is, which no path
@@ -504,27 +616,17 @@ impl<'p> Cx<'p> {
         self.guards.clone()
     }
 
-    /// The path past `v op limit`. Only an integer known by its bounds has a side to tighten:
-    /// an exact value already answered the comparison
-    fn compared(&self, v: VarId, op: IntCmp, limit: Iv) -> Self {
-        let Some(Slot::Assigned(Val::Int(_), _)) = self.cur.get(v.index()) else {
-            return self.clone();
-        };
-        let mut all = self.guards.0.as_deref().cloned().unwrap_or_default();
-        let sides = Sides::of(op, limit);
-        match all.iter_mut().find(|(w, _)| *w == v) {
-            Some((_, old)) => *old = old.meet(sides),
-            None => all.push((v, sides)),
+    /// The path past `spot op limit`. An exact variable has no side to tighten: its value
+    /// already answered the comparison
+    fn compared(&self, spot: Spot, op: IntCmp, limit: Iv) -> Self {
+        match self.cur.get(spot.var.index()) {
+            Some(Slot::Assigned(Val::Canon(_), _) | Slot::Unassigned) | None => {
+                return self.clone();
+            }
+            Some(Slot::Assigned(..)) => {}
         }
-        self.guarded_by(Guards(Some(Rc::new(all))))
-    }
-
-    /// The integers `iv` of `v` within what the path's comparisons proved
-    fn within(&self, v: VarId, iv: Iv) -> Iv {
-        let proved = self.guards.0.iter().flat_map(|all| all.iter());
-        proved
-            .filter(|(w, _)| *w == v)
-            .fold(iv, |iv, (_, sides)| sides.within(iv))
+        let one = Guards(Some(Rc::new(vec![(spot, Sides::of(op, limit))])));
+        self.guarded_by(self.guards.meet(&one))
     }
 
     /// Whether evaluation here reads one fixed state pair, so a LET definition that reads
@@ -765,6 +867,23 @@ impl<'p, T> Flow<'p, T> {
         )
     }
 
+    /// The same outcomes, each successful path knowing what `f` says of its variables
+    fn guards_with(self, f: impl Fn(&T, &Cx<'p>) -> Guards) -> Self {
+        Flow(
+            self.0
+                .into_iter()
+                .map(|o| match o {
+                    Outcome::Return(v, cx, form) => {
+                        let guards = f(&v, &cx);
+                        Outcome::Return(v, cx.guarded_by(guards), form)
+                    }
+                    Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
+                    Outcome::Prune(fx) => Outcome::Prune(fx),
+                })
+                .collect(),
+        )
+    }
+
     /// The outcomes of a value read in the next state, each successful path continuing on
     /// `outer` with the effects it performed
     pub fn unprime(self, outer: &Cx<'p>) -> Self {
@@ -856,6 +975,29 @@ impl<'p> Flow<'p, Val> {
             .unwrap_or_default()
     }
 
+    /// The same outcomes, those nothing after them tells apart taken once. A value known only
+    /// by a cover is read again at each use, so equal answers about it come from many paths
+    pub fn distinct(self) -> Self {
+        if !(2..=DISTINCT_LIMIT).contains(&self.0.len()) {
+            return self;
+        }
+        let mut out: Vec<Outcome<'p, Val>> = Vec::with_capacity(self.0.len());
+        for o in self.0 {
+            let met = out.iter().any(|had| match (had, &o) {
+                (Outcome::Return(a, at, fa), Outcome::Return(b, cx, fb)) => {
+                    at.continues_as(cx) && fa == fb && at.guards == cx.guards && a == b
+                }
+                (Outcome::Fault(a, fa), Outcome::Fault(b, fb)) => (a, fa) == (b, fb),
+                (Outcome::Prune(a), Outcome::Prune(b)) => a == b,
+                (Outcome::Return(..) | Outcome::Fault(..) | Outcome::Prune(_), _) => false,
+            });
+            if !met {
+                out.push(o);
+            }
+        }
+        Flow(out)
+    }
+
     /// Every successful path supplies a set TLC materializes outside KeepLazy
     pub fn builds_entries(&self) -> bool {
         Constructor::of(
@@ -873,7 +1015,7 @@ impl<'p> Flow<'p, Val> {
         let mut proven = false;
         for outcome in &self.0 {
             if let Outcome::Return(f, ..) = outcome {
-                if !matches!(f, Val::Seq { .. })
+                if !matches!(f, Val::Seq { .. } | Val::Keyed(_))
                     && !matches!(f, Val::Canon(v) if matches!(v.node(), Node::Seq(_) | Node::Fun(_) | Node::Rec(_)))
                 {
                     return gap(at, "an application without a proven function value");
@@ -901,13 +1043,19 @@ impl<'p> Flow<'p, Val> {
             .collect()
     }
 
-    /// A kept LET value read on the path `cx`
-    pub fn replay(memo: &[Memo], cx: &Cx<'p>) -> Self {
+    /// The value kept in the LET slot `s` read on the path `cx`. TLC computes one, so a path
+    /// that read one of several reads the same one after
+    pub fn replay(memo: &[Memo], s: LocalSlot, cx: &Cx<'p>) -> Self {
         Flow(
             memo.iter()
                 .map(|m| match m {
                     Memo::Ret(v, fx, facts) => {
-                        Outcome::Return(v.clone(), cx.clone().effect(*fx), *facts)
+                        let env = match memo.len() {
+                            0 | 1 => cx.env.clone(),
+                            _ => cx.env.pinned(s, m.clone()),
+                        };
+                        let cx = cx.clone().effect(*fx).with_env(env);
+                        Outcome::Return(v.clone(), cx, *facts)
                     }
                     Memo::Fault(e, fx) => Outcome::Fault(*e, fx.join(cx.effects)),
                 })
@@ -960,7 +1108,12 @@ impl NormalizedMembers {
 /// A value proven to be a sequence (never a string)
 pub(crate) enum AsSequence {
     Exact(Vec<CanonValue>),
-    Abstract { len: Iv, elem: Option<Rc<Cover>> },
+    /// One length, each position covered apart from the others
+    Positions(Vec<Cover>),
+    Abstract {
+        len: Iv,
+        elem: Option<Rc<Cover>>,
+    },
 }
 
 /// An operator of arity `N` that is a definition TLC applies, not a literal it resolved the
@@ -980,6 +1133,76 @@ pub(crate) enum Operand<'p, const N: usize> {
     /// A definition TLC resolved to its literal value, which the method refuses only where it
     /// would apply it
     Literal,
+}
+
+/// Where EXCEPT replaces a value
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// At the key of this number in a function known key by key
+    Key(usize),
+    /// At some position of a sequence of several lengths
+    Somewhere,
+}
+
+/// The values EXCEPT may put at one place
+#[derive(Clone, Debug)]
+pub(crate) struct Update {
+    place: Place,
+    new: Cover,
+}
+
+impl Update {
+    /// `new` put at `place`
+    pub fn new(at: &Expr, place: Place, new: &Val) -> R<Self> {
+        Ok(Update {
+            place,
+            new: Kit::cover_of(at, new)?,
+        })
+    }
+
+    /// Either update, none at different places or where no one cover holds both values
+    fn either(&self, o: &Update) -> Option<Self> {
+        (self.place == o.place).then_some(())?;
+        Some(Update {
+            place: self.place,
+            new: self.new.join(&o.new).ok()?,
+        })
+    }
+}
+
+impl Flow<'_, Option<Update>> {
+    /// The same outcomes, the paths that differ only in the value they put at one place taken
+    /// as one
+    fn merged(self) -> Self {
+        let mut out: Vec<Outcome<'_, Option<Update>>> = Vec::new();
+        for o in self.0 {
+            let Outcome::Return(Some(new), cx, facts) = &o else {
+                out.push(o);
+                continue;
+            };
+            let same = out.iter_mut().find_map(|had| match had {
+                Outcome::Return(Some(old), at, held) if held == facts && at.continues_as(cx) => {
+                    Some((old.either(new)?, old, at))
+                }
+                Outcome::Return(..) | Outcome::Fault(..) | Outcome::Prune(_) => None,
+            });
+            match same {
+                Some((both, old, at)) => {
+                    *old = both;
+                    at.guards = at.guards.either(&cx.guards);
+                }
+                None => out.push(o),
+            }
+        }
+        Flow(out)
+    }
+}
+
+/// The value EXCEPT replaces, and where it stands
+#[derive(Clone, Debug)]
+pub(crate) struct Selected {
+    pub place: Place,
+    pub old: Val,
 }
 
 /// A value TLC prints as its canonical text, whatever Java class holds it
@@ -1078,6 +1301,99 @@ pub(crate) struct Kit<'a> {
 const LAZY_OPERAND: &str = "a value TLC builds lazily from an operand of another kind, whose \
                             error TLC raises only where the value is used";
 
+/// Why a subset test whose answer depends on which member TLC lists first halts the analysis
+const UNORDERED_RACE: &str = "a subset test of a set TLC lists in an order of its own, where a \
+                              member outside the right set and one whose test fails race";
+
+/// Every way a membership test may end: true, false or TLC's error
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Answers {
+    yes: bool,
+    no: bool,
+    fails: bool,
+}
+
+impl Answers {
+    const YES: Answers = Answers {
+        yes: true,
+        no: false,
+        fails: false,
+    };
+    const NO: Answers = Answers {
+        yes: false,
+        no: true,
+        fails: false,
+    };
+    const FAILS: Answers = Answers {
+        yes: false,
+        no: false,
+        fails: true,
+    };
+
+    /// The one way a test on exact values ends, none for TLC's error
+    fn exactly(t: Option<bool>) -> Answers {
+        match t {
+            Some(true) => Answers::YES,
+            Some(false) => Answers::NO,
+            None => Answers::FAILS,
+        }
+    }
+
+    /// The ways the test `f` gives ends
+    fn of(f: &Flow<'_, Val>) -> Answers {
+        f.0.iter().fold(Answers::default(), |all, o| {
+            all.or(match o {
+                Outcome::Return(Val::Canon(v), ..) => match v.node() {
+                    Node::Bool(b) => Answers::exactly(Some(b)),
+                    Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Set(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => Answers::FAILS,
+                },
+                Outcome::Return(..) | Outcome::Fault(..) | Outcome::Prune(_) => Answers::FAILS,
+            })
+        })
+    }
+
+    /// Either test's
+    fn or(self, o: Answers) -> Answers {
+        Answers {
+            yes: self.yes || o.yes,
+            no: self.no || o.no,
+            fails: self.fails || o.fails,
+        }
+    }
+
+    /// The conjunction of `tests` in order, which stops at the first that is false or fails
+    fn in_order(tests: impl IntoIterator<Item = R<Answers>>) -> R<Answers> {
+        let mut all = Answers::YES;
+        for t in tests {
+            let t = t?;
+            all = Answers {
+                yes: t.yes,
+                no: all.no || t.no,
+                fails: all.fails || t.fails,
+            };
+            if !all.yes {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// The outcomes of the test at `at` on the path `cx`
+    fn flow<'p>(self, kit: &Kit<'_>, at: &Expr, cx: Cx<'p>) -> Flow<'p, Val> {
+        let out = match self.fails {
+            true => Flow::fault(at, &cx),
+            false => Flow::empty(),
+        };
+        out.union(kit.either(self.yes, self.no, cx))
+    }
+}
+
 /// How a canonical operator's error reads: TLC's error is a fault on the path, a decline is
 /// identity sensitivity or a gap
 enum Failed {
@@ -1151,13 +1467,6 @@ fn kind_of(v: &CanonValue) -> ValueKind {
 /// lists the empty set, so one shows wherever its members are all listed. Where no powerset is
 /// behind the set, no test of such a value fails
 fn meets_powerset(c: &CanonValue, samples: &[&CanonValue], d: Delegates) -> bool {
-    /// The parts of the samples at one position of the candidate
-    fn parts<'v>(
-        samples: &[&'v CanonValue],
-        at: impl Fn(&'v CanonValue) -> Option<&'v CanonValue>,
-    ) -> Vec<&'v CanonValue> {
-        samples.iter().filter_map(|s| at(s)).collect()
-    }
     if d.powersets == Powersets::None || !holds_untyped_model(c) {
         return false;
     }
@@ -1170,47 +1479,31 @@ fn meets_powerset(c: &CanonValue, samples: &[&CanonValue], d: Delegates) -> bool
             let base = set_parts(samples);
             d.powersets == Powersets::Nested && xs.iter().any(|x| meets_powerset(x, &base, d))
         }
-        Node::Seq(xs) => xs.iter().enumerate().any(|(i, x)| {
-            let at = parts(samples, |s| match s.node() {
-                Node::Seq(ys) if ys.len() == xs.len() => ys.get(i),
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Seq(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => None,
-            });
-            meets_powerset(x, &at, d)
-        }),
-        Node::Rec(fs) => fs.iter().any(|(name, x)| {
-            let at = parts(samples, |s| match s.node() {
-                Node::Rec(gs) => gs.iter().find(|(n, _)| n == name).map(|(_, y)| y),
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Seq(_)
-                | Node::Fun(_) => None,
-            });
-            meets_powerset(x, &at, d)
-        }),
-        Node::Fun(kv) => kv.iter().any(|(key, x)| {
-            let at = parts(samples, |s| match s.node() {
-                Node::Fun(gs) => gs.iter().find(|(k, _)| k == key).map(|(_, y)| y),
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Seq(_)
-                | Node::Rec(_) => None,
-            });
-            meets_powerset(x, &at, d)
-        }),
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => {
+            Keyed::of(c).is_some_and(|row| row_meets_powerset(&row, samples, d))
+        }
     }
+}
+
+/// [`meets_powerset`] for the value at some key of `row`, tested beside the samples' values at
+/// that key
+fn row_meets_powerset(row: &Keyed, samples: &[&CanonValue], d: Delegates) -> bool {
+    row.vals().iter().enumerate().any(|(i, c)| {
+        let at: Vec<&CanonValue> = samples
+            .iter()
+            .filter_map(|s| match (row.keys(), s.node()) {
+                (Keys::Positions(n), Node::Seq(ys)) if ys.len() == *n => ys.get(i),
+                (Keys::Fields(names), Node::Rec(fs)) => {
+                    fs.iter().find(|(n, _)| *n == names[i]).map(|(_, y)| y)
+                }
+                (Keys::Points(keys), Node::Fun(kv)) => {
+                    kv.iter().find(|(k, _)| *k == keys[i]).map(|(_, y)| y)
+                }
+                (Keys::Positions(_) | Keys::Fields(_) | Keys::Points(_), _) => None,
+            })
+            .collect();
+        cover_meets_powerset(c, &at, d)
+    })
 }
 
 /// [`meets_powerset`] for some value `c` covers
@@ -1219,8 +1512,9 @@ fn cover_meets_powerset(c: &Cover, samples: &[&CanonValue], d: Delegates) -> boo
         return false;
     }
     match c {
-        Cover::Exact(vs) => vs.iter().any(|v| meets_powerset(v, samples, d)),
+        Cover::Exact(vs) | Cover::Atoms(vs) => vs.iter().any(|v| meets_powerset(v, samples, d)),
         Cover::Int(_) => false,
+        Cover::Keyed(rows) => rows.iter().any(|row| row_meets_powerset(row, samples, d)),
         Cover::Seq { elem, .. } => elem.as_ref().is_some_and(|e| {
             let elements: Vec<&CanonValue> = samples
                 .iter()
@@ -1261,6 +1555,49 @@ fn set_parts<'v>(samples: &[&'v CanonValue]) -> Vec<&'v CanonValue> {
             | Node::Fun(_) => [].iter(),
         })
         .collect()
+}
+
+/// Whether some value `a` covers may equal one `b` does: no integer interval meets one apart
+/// from it, and no function one that differs from it at a key
+fn may_equal(a: &Cover, b: &Cover) -> bool {
+    match (a, b) {
+        (Cover::Int(x), Cover::Int(y)) => x.max() >= y.min() && y.max() >= x.min(),
+        (Cover::Int(x), Cover::Exact(vs)) | (Cover::Exact(vs), Cover::Int(x)) => {
+            vs.iter().any(|v| match v.node() {
+                Node::Int(i) => (x.min()..=x.max()).contains(&i64::from(i)),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => false,
+            })
+        }
+        (Cover::Exact(xs) | Cover::Atoms(xs), Cover::Exact(ys) | Cover::Atoms(ys)) => {
+            xs.iter().any(|x| ys.contains(x))
+        }
+        (Cover::Keyed(xs), Cover::Keyed(ys)) => {
+            xs.iter().any(|x| ys.iter().any(|y| rows_may_equal(x, y)))
+        }
+        (Cover::Keyed(rows), Cover::Exact(vs)) | (Cover::Exact(vs), Cover::Keyed(rows)) => vs
+            .iter()
+            .filter_map(Keyed::of)
+            .any(|v| rows.iter().any(|row| rows_may_equal(row, &v))),
+        (
+            Cover::Exact(_)
+            | Cover::Int(_)
+            | Cover::Seq { .. }
+            | Cover::Set { .. }
+            | Cover::Keyed(_)
+            | Cover::Atoms(_),
+            _,
+        ) => true,
+    }
+}
+
+fn rows_may_equal(a: &Keyed, b: &Keyed) -> bool {
+    a.keys() == b.keys() && a.vals().iter().zip(b.vals()).all(|(x, y)| may_equal(x, y))
 }
 
 fn holds_untyped_model(c: &CanonValue) -> bool {
@@ -1342,7 +1679,320 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => None,
             },
             Val::Int(iv) => Some(*iv),
-            Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+            Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) | Val::Lazy(_) => {
+                None
+            }
+        }
+    }
+
+    // ---- values known key by key ----
+
+    /// The values of `x`, read from the variable `v`, within what the path's comparisons
+    /// proved
+    fn narrowed(&self, cx: &Cx<'_>, v: VarId, x: &Val) -> Val {
+        let mut out = x.clone();
+        for (spot, sides) in cx.guards.all().iter().filter(|(s, _)| s.var == v) {
+            let Ok(cover) = Cover::of_val(&out) else {
+                continue;
+            };
+            let within = self.cover_within(&cover, &spot.keys, spot.size, *sides);
+            // a cover that would be read as several values is no one value
+            if let [one] = within.choices().as_slice() {
+                out = self.settled(one.clone());
+            }
+        }
+        self.settled(out)
+    }
+
+    /// The values of `c` whose integer at `keys` (or whose value's size there) is within
+    /// `sides`, or `c` itself where none is or the analysis does not know the integer apart
+    fn cover_within(&self, c: &Cover, keys: &[CanonValue], size: bool, sides: Sides) -> Cover {
+        match (c, keys) {
+            (Cover::Exact(vs), _) => {
+                let kept: Vec<CanonValue> = vs
+                    .iter()
+                    .filter(|v| self.integer_at(v, keys, size).is_none_or(|n| sides.hold(n)))
+                    .cloned()
+                    .collect();
+                match kept.is_empty() {
+                    true => c.clone(),
+                    false => Cover::Exact(kept),
+                }
+            }
+            (Cover::Int(iv), []) if !size => Cover::Int(sides.within(*iv)),
+            (Cover::Seq { len, elem }, []) if size => Cover::Seq {
+                len: sides.within(*len),
+                elem: elem.clone(),
+            },
+            (Cover::Set { card, elem }, []) if size => Cover::Set {
+                card: sides.within(*card),
+                elem: elem.clone(),
+            },
+            (Cover::Keyed(rows), [k, rest @ ..]) => {
+                let within = |row: &Keyed| match self.key_at(row.keys(), k) {
+                    Some(i) => {
+                        let inner = self.cover_within(&row.vals()[i], rest, size, sides);
+                        row.replaced(i, inner)
+                    }
+                    None => row.clone(),
+                };
+                Cover::Keyed(rows.iter().map(within).collect())
+            }
+            (
+                Cover::Int(_)
+                | Cover::Seq { .. }
+                | Cover::Set { .. }
+                | Cover::Keyed(_)
+                | Cover::Atoms(_),
+                _,
+            ) => c.clone(),
+        }
+    }
+
+    /// The number of the key `k` among `keys`, none where it is not one of them
+    fn key_at(&self, keys: &Keys, k: &CanonValue) -> Option<usize> {
+        match (keys, k.node()) {
+            (Keys::Positions(n), Node::Int(i)) => usize::try_from(i)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .filter(|i| i < n),
+            (Keys::Fields(names), Node::Str(s)) => names.iter().position(|n| n == s),
+            (Keys::Points(points), _) => points.iter().position(|p| p == k),
+            (
+                Keys::Positions(_) | Keys::Fields(_),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_),
+            ) => None,
+        }
+    }
+
+    /// The integer the exact `v` holds at `keys`, or the size of its value there
+    fn integer_at(&self, v: &CanonValue, keys: &[CanonValue], size: bool) -> Option<i64> {
+        let Some((k, rest)) = keys.split_first() else {
+            return match (v.node(), size) {
+                (Node::Int(i), false) => Some(i64::from(i)),
+                (Node::Seq(xs) | Node::Set(xs), true) => i64::try_from(xs.len()).ok(),
+                (
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Set(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_),
+                    _,
+                ) => None,
+            };
+        };
+        let x = match v.node() {
+            Node::Seq(xs) => &xs[self.key_at(&Keys::Positions(xs.len()), k)?],
+            Node::Rec(fields) => {
+                let Node::Str(s) = k.node() else {
+                    return None;
+                };
+                &fields.iter().find(|(n, _)| n == s)?.1
+            }
+            Node::Fun(graph) => &graph.iter().find(|(p, _)| p == k)?.1,
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
+                return None;
+            }
+        };
+        self.integer_at(x, rest, size)
+    }
+
+    /// The state `cx` reads, each value within what the path's comparisons proved
+    pub fn narrowed_state(&self, cx: &Cx<'_>) -> Vec<Option<Val>> {
+        cx.cur
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                Slot::Assigned(x, _) => Some(self.narrowed(cx, VarId::from_index(i), x)),
+                Slot::Unassigned => None,
+            })
+            .collect()
+    }
+
+    /// `v`, canonical where it is an integer interval of one member
+    fn settled(&self, v: Val) -> Val {
+        match v {
+            Val::Int(iv) => self.int_val(iv),
+            Val::Canon(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => v,
+        }
+    }
+
+    /// The values `c` covers, one path for each way the analysis reads them
+    pub fn held<'p>(&self, c: &Cover, cx: Cx<'p>) -> Flow<'p, Val> {
+        c.choices().into_iter().fold(Flow::empty(), |out, v| {
+            out.union(Flow::val(self.settled(v), cx.clone()))
+        })
+    }
+
+    /// The function on `keys` whose value at the key numbered `i` is `at(i)`
+    fn on_keys(
+        &self,
+        keys: &Keys,
+        at: impl Fn(usize) -> CanonValue,
+    ) -> Result<CanonValue, OpError> {
+        let vals = (0..keys.len()).map(at);
+        match keys {
+            Keys::Positions(_) => ops::seq(self.tree, vals.collect()),
+            Keys::Fields(names) => {
+                ops::record(self.tree, names.iter().cloned().zip(vals).collect())
+            }
+            Keys::Points(points) => {
+                ops::function(self.tree, points.iter().cloned().zip(vals).collect())
+            }
+        }
+    }
+
+    /// A stand-in for every function on `keys`: the value at each key is that key's number.
+    /// A canonical operator that only looks a key up or reads the domain answers on it as on
+    /// the functions themselves, errors and declines included
+    fn numbered(&self, at: &Expr, keys: &Keys) -> R<CanonValue> {
+        let number = |i: usize| self.tree.int(i32::try_from(i).unwrap_or(i32::MAX));
+        self.on_keys(keys, number)
+            .or_else(|e| match op_failed(at, e) {
+                Failed::Fault => gap(at, "a function whose keys TLC does not order"),
+                Failed::Halt(h) => Err(h),
+            })
+    }
+
+    /// The key number a [`Self::numbered`] function gave
+    fn number(at: &Expr, v: &Val) -> R<usize> {
+        match Self::ints(v).and_then(Iv::single).map(usize::try_from) {
+            Some(Ok(i)) => Ok(i),
+            Some(Err(_)) | None => gap(at, "a key without a number"),
+        }
+    }
+
+    /// The function a canonical operator built from [`Self::numbered`] parts: `f`, with the
+    /// cover of `vals` each value numbers in its place
+    fn placed(&self, at: &Expr, f: &CanonValue, vals: &[Cover]) -> R<Val> {
+        let Some(row) = Keyed::of(f) else {
+            return gap(at, "a function built as another kind of value");
+        };
+        let covers = row
+            .vals()
+            .iter()
+            .map(|c| match c {
+                Cover::Int(iv) => {
+                    let i = Self::number(at, &Val::Int(*iv))?;
+                    vals.get(i)
+                        .cloned()
+                        .ok_or(())
+                        .or_else(|()| gap(at, "a key without a value"))
+                }
+                Cover::Exact(_)
+                | Cover::Seq { .. }
+                | Cover::Set { .. }
+                | Cover::Keyed(_)
+                | Cover::Atoms(_) => gap(at, "a key without a number"),
+            })
+            .collect::<R<Vec<_>>>()?;
+        Ok(self.keyed(Keyed::new(row.keys().clone(), covers)))
+    }
+
+    /// The functions `k` covers, canonical where it leaves one value at each key
+    fn keyed(&self, k: Keyed) -> Val {
+        let one = |c: &Cover| match c {
+            Cover::Exact(vs) | Cover::Atoms(vs) => match vs.as_slice() {
+                [v] => Some(v.clone()),
+                _ => None,
+            },
+            Cover::Int(iv) => iv.single().and_then(i32_of).map(|i| self.tree.int(i)),
+            Cover::Keyed(rows) => match rows.as_slice() {
+                [row] => match self.keyed(row.clone()) {
+                    Val::Canon(v) => Some(v),
+                    Val::Int(_)
+                    | Val::Seq { .. }
+                    | Val::Set { .. }
+                    | Val::Keyed(_)
+                    | Val::Atoms(_)
+                    | Val::Lazy(_) => None,
+                },
+                _ => None,
+            },
+            Cover::Seq { .. } | Cover::Set { .. } => None,
+        };
+        let vals: Option<Vec<CanonValue>> = k.vals().iter().map(one).collect();
+        match vals.map(|vals| self.on_keys(k.keys(), |i| vals[i].clone())) {
+            Some(Ok(v)) => Val::Canon(v),
+            Some(Err(_)) | None => Val::Keyed(Rc::new(k)),
+        }
+    }
+
+    /// The function, record or tuple `v` is, key by key, none for any other value and for a
+    /// sequence of several lengths
+    fn row(v: &Val) -> Option<Rc<Keyed>> {
+        match v {
+            Val::Canon(c) => Keyed::of(c).map(Rc::new),
+            Val::Keyed(k) => Some(k.clone()),
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Atoms(_) | Val::Lazy(_) => None,
+        }
+    }
+
+    /// The least sort of every value `c` covers, none where TLC's comparisons among them are
+    /// not proven free of errors
+    fn cover_sort(&self, c: &Cover) -> Option<SortId> {
+        let sorts = self.tree.sorts();
+        match c {
+            Cover::Exact(vs) | Cover::Atoms(vs) => sorts.join_all(vs.iter().map(CanonValue::sort)),
+            Cover::Int(_) => Some(SortId::INT),
+            Cover::Set { elem: None, .. } => Some(SortId::EMPTY_SET),
+            Cover::Set { elem: Some(e), .. } => Some(sorts.set(self.cover_sort(e)?)),
+            Cover::Seq { elem: None, .. } => Some(SortId::EMPTY_FCN),
+            // no sort holds the tuples of every length
+            Cover::Seq { elem: Some(_), .. } => None,
+            Cover::Keyed(rows) => {
+                let of_row = |row: &Keyed| {
+                    let vals = row
+                        .vals()
+                        .iter()
+                        .map(|v| self.cover_sort(v))
+                        .collect::<Option<Vec<_>>>()?;
+                    match row.keys() {
+                        Keys::Positions(_) => Some(sorts.tuple(&vals)),
+                        Keys::Points(keys) => Some(
+                            sorts.fun(sorts.join_all(keys.iter().map(CanonValue::sort))?, &vals),
+                        ),
+                        Keys::Fields(_) => {
+                            let zero = |_| self.tree.int(0);
+                            let named = self.on_keys(row.keys(), zero).ok()?;
+                            match sorts.get(named.sort()) {
+                                Sort::Fcn(f) => match f.class {
+                                    FcnClass::Records(by_names) => {
+                                        let (names, _) = by_names.first()?;
+                                        Some(sorts.record(names, &vals))
+                                    }
+                                    FcnClass::Empty | FcnClass::Tuples(_) | FcnClass::Funs(_) => {
+                                        None
+                                    }
+                                },
+                                Sort::Never
+                                | Sort::Bool
+                                | Sort::Int
+                                | Sort::Str
+                                | Sort::Model(_)
+                                | Sort::Set(_) => None,
+                            }
+                        }
+                    }
+                };
+                let all = rows.iter().map(of_row).collect::<Option<Vec<_>>>()?;
+                sorts.join_all(all)
+            }
         }
     }
 
@@ -1419,8 +2069,10 @@ impl<'a> Kit<'a> {
             Some(Slot::Assigned(x, facts)) => {
                 let facts = *facts;
                 let x = match x {
-                    Val::Int(iv) => self.int_val(cx.within(v, *iv)),
-                    Val::Canon(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => x.clone(),
+                    Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) => {
+                        self.narrowed(&cx, v, x)
+                    }
+                    Val::Canon(_) | Val::Atoms(_) | Val::Lazy(_) => x.clone(),
                 };
                 Ok(Flow::val(x, cx).with_facts(|_| facts))
             }
@@ -1454,11 +2106,8 @@ impl<'a> Kit<'a> {
         facts: SetFacts,
         mut cx: Cx<'p>,
     ) -> R<Flow<'p, ()>> {
-        if let Val::Lazy(_) = x {
-            return gap(
-                at,
-                "a state assigned an infinite set, which TLC cannot fingerprint",
-            );
+        if let Val::Lazy(l) = &x {
+            return unlisted(at, l, "a state assigned a set TLC holds unconverted");
         }
         let slots = match cx.target {
             Target::Init => &mut cx.cur,
@@ -1519,7 +2168,12 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => Flow::fault(at, &cx),
             },
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => Flow::fault(at, &cx),
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => Flow::fault(at, &cx),
         }
     }
 
@@ -1543,8 +2197,10 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => Ok(Flow::fault(at, &cx)),
             },
             Val::Set { .. } => gap(at, "enumerating a set the analysis knows only by its size"),
-            Val::Lazy(_) => gap(at, "enumerating an infinite set"),
-            Val::Int(_) | Val::Seq { .. } => Ok(Flow::fault(at, &cx)),
+            Val::Lazy(l) => unlisted(at, l, "enumerating a set TLC holds unconverted"),
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => {
+                Ok(Flow::fault(at, &cx))
+            }
         }
     }
 
@@ -1569,7 +2225,7 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => gap(at, LAZY_OPERAND),
             },
             Val::Set { .. } | Val::Lazy(_) => self.members(at, v, cx),
-            Val::Int(_) | Val::Seq { .. } => gap(at, LAZY_OPERAND),
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => gap(at, LAZY_OPERAND),
         }
     }
 
@@ -1594,6 +2250,14 @@ impl<'a> Kit<'a> {
                 },
                 cx,
             )),
+            Val::Keyed(k) => Ok(match k.keys() {
+                Keys::Positions(_) => Flow::ret(AsSequence::Positions(k.vals().to_vec()), cx),
+                Keys::Fields(_) | Keys::Points(_) => Flow::fault(at, &cx),
+            }),
+            Val::Atoms(vs) => match vs.iter().any(|v| kind_of(v) == ValueKind::Str) {
+                true => gap(at, "a sequence operation on a string"),
+                false => Ok(Flow::fault(at, &cx)),
+            },
             Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => Ok(Flow::fault(at, &cx)),
         }
     }
@@ -1618,7 +2282,7 @@ impl<'a> Kit<'a> {
         // FoldSeq deliberately accepts every function, not just sequences. The
         // restricted walk never enumerates the function's own domain
         if method != F::Set
-            && !matches!(v, Val::Seq { .. })
+            && !matches!(v, Val::Seq { .. } | Val::Keyed(_))
             && !matches!(v, Val::Canon(c) if matches!(c.node(), Node::Seq(_) | Node::Fun(_) | Node::Rec(_)))
         {
             return Ok(Flow::fault(at, &cx));
@@ -1778,8 +2442,8 @@ impl<'a> Kit<'a> {
                 Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,
                 Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
             },
-            Val::Int(_) => true,
-            Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => false,
+            Val::Int(_) | Val::Atoms(_) => true,
+            Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_) => false,
         };
         match scalar {
             true => Ok(Renderable(v.clone())),
@@ -1928,17 +2592,48 @@ impl<'a> Kit<'a> {
     pub fn limit(a: &Val, b: &Val) -> Option<i64> {
         match a {
             Val::Int(_) => Self::ints(b)?.single(),
-            Val::Canon(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+            Val::Canon(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => None,
         }
     }
 
-    /// The outcomes `f` of the comparison `a op b`, each path reading a variable it compared
+    /// The outcomes `f` of the equality `a = b`, each path where it holds reading an integer
+    /// it compared within the other's bounds
+    pub fn guarded_equal<'p>(
+        f: Flow<'p, Val>,
+        a: (Option<Spot>, &Val),
+        b: (Option<Spot>, &Val),
+    ) -> Flow<'p, Val> {
+        let (Some(x), Some(y)) = (Self::ints(a.1), Self::ints(b.1)) else {
+            return f;
+        };
+        f.guards_with(|v, cx| {
+            let equal = matches!(v, Val::Canon(c) if matches!(c.node(), Node::Bool(true)));
+            let mut cx = cx.clone();
+            if equal {
+                for op in [IntCmp::Le, IntCmp::Ge] {
+                    for (spot, limit) in [(&a.0, y), (&b.0, x)] {
+                        if let Some(spot) = spot {
+                            cx = cx.compared(spot.clone(), op, limit);
+                        }
+                    }
+                }
+            }
+            cx.guards
+        })
+    }
+
+    /// The outcomes `f` of the comparison `a op b`, each path reading an integer it compared
     /// within the bound its answer proves
     pub fn guarded<'p>(
         f: Flow<'p, Val>,
         op: IntCmp,
-        a: (Option<VarId>, &Val),
-        b: (Option<VarId>, &Val),
+        a: (Option<Spot>, &Val),
+        b: (Option<Spot>, &Val),
     ) -> Flow<'p, Val> {
         let (Some(x), Some(y)) = (Self::ints(a.1), Self::ints(b.1)) else {
             return f;
@@ -1958,18 +2653,23 @@ impl<'a> Kit<'a> {
                                 | Node::Rec(_)
                                 | Node::Fun(_) => None,
                             },
-                            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+                            Val::Int(_)
+                            | Val::Seq { .. }
+                            | Val::Set { .. }
+                            | Val::Keyed(_)
+                            | Val::Atoms(_)
+                            | Val::Lazy(_) => None,
                         };
                         if let Some(truth) = truth {
                             let op = match truth {
                                 true => op,
                                 false => op.negated(),
                             };
-                            if let Some(u) = a.0 {
-                                cx = cx.compared(u, op, y);
+                            if let Some(u) = &a.0 {
+                                cx = cx.compared(u.clone(), op, y);
                             }
-                            if let Some(u) = b.0 {
-                                cx = cx.compared(u, op.flipped(), x);
+                            if let Some(u) = &b.0 {
+                                cx = cx.compared(u.clone(), op.flipped(), x);
                             }
                         }
                         Outcome::Return(v, cx, facts)
@@ -2055,7 +2755,17 @@ impl<'a> Kit<'a> {
             },
         };
         match c {
-            Cover::Exact(us) => us.iter().try_for_each(check),
+            Cover::Exact(us) | Cover::Atoms(us) => us.iter().try_for_each(check),
+            Cover::Keyed(_) => match self
+                .cover_sort(c)
+                .is_some_and(|s| self.tree.sorts().compatible(s, v.sort()))
+            {
+                true => Ok(()),
+                false => gap(
+                    at,
+                    "compares a function with a value it may not compare with",
+                ),
+            },
             Cover::Int(_) => match v.node() {
                 Node::Int(_) => Ok(()),
                 Node::Bool(_)
@@ -2113,8 +2823,14 @@ impl<'a> Kit<'a> {
 
     /// Whether two covers are comparable, by the kinds the abstract transfers pair
     fn covers_comparable(&self, at: &Expr, a: &Cover, b: &Cover) -> R<()> {
+        if let (Some(x), Some(y)) = (self.cover_sort(a), self.cover_sort(b))
+            && self.tree.sorts().compatible(x, y)
+        {
+            return Ok(());
+        }
         match (a, b) {
-            (Cover::Exact(us), other) | (other, Cover::Exact(us)) => us
+            (Cover::Exact(us) | Cover::Atoms(us), other)
+            | (other, Cover::Exact(us) | Cover::Atoms(us)) => us
                 .iter()
                 .try_for_each(|u| self.comparable_with(at, other, u)),
             (Cover::Int(_), Cover::Int(_)) => Ok(()),
@@ -2123,7 +2839,30 @@ impl<'a> Kit<'a> {
                 (Some(x), Some(y)) => self.covers_comparable(at, x, y),
                 (Some(_), None) | (None, Some(_)) | (None, None) => Ok(()),
             },
-            (Cover::Int(_) | Cover::Seq { .. } | Cover::Set { .. }, _) => {
+            (Cover::Seq { elem, .. }, Cover::Keyed(rows))
+            | (Cover::Keyed(rows), Cover::Seq { elem, .. }) => {
+                for row in rows {
+                    if !matches!(row.keys(), Keys::Positions(_)) {
+                        return gap(at, "compares a sequence with another kind");
+                    }
+                    for v in row.vals() {
+                        if let Some(e) = elem {
+                            self.covers_comparable(at, e, v)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            // a domain either settles the comparison or is one both are defined on
+            (Cover::Keyed(x), Cover::Keyed(y)) => match (x.as_slice(), y.as_slice()) {
+                ([x], [y]) if x.keys() == y.keys() => x
+                    .vals()
+                    .iter()
+                    .zip(y.vals())
+                    .try_for_each(|(x, y)| self.covers_comparable(at, x, y)),
+                _ => gap(at, "compares functions on domains the analysis cannot pair"),
+            },
+            (Cover::Int(_) | Cover::Seq { .. } | Cover::Set { .. } | Cover::Keyed(_), _) => {
                 gap(at, "compares values of kinds the analysis cannot pair")
             }
         }
@@ -2155,11 +2894,7 @@ impl<'a> Kit<'a> {
                 let (cx_, cy) = (Self::cover_of(at, x)?, Self::cover_of(at, y)?);
                 self.covers_comparable(at, &cx_, &cy)?;
                 // equal only where both may be one value
-                let t = match (Self::ints(x), Self::ints(y)) {
-                    (Some(p), Some(q)) => p.max() >= q.min() && q.max() >= p.min(),
-                    (Some(_), None) | (None, Some(_)) | (None, None) => true,
-                };
-                Ok(self.either(t, true, cx))
+                Ok(self.either(may_equal(&cx_, &cy), true, cx))
             }
         }
     }
@@ -2208,42 +2943,75 @@ impl<'a> Kit<'a> {
                         let span = i128::from(iv.max()) - i128::from(iv.min()) + 1;
                         Ok(self.either(inside > 0, (inside as i128) < span, cx))
                     }
-                    Val::Seq { .. } | Val::Set { .. } => {
-                        let c = Self::cover_of(at, x)?;
-                        for m in members {
-                            self.comparable_with(at, &c, m)?;
+                    Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) => {
+                        if members.is_empty() {
+                            return Ok(self.boolean(false, cx));
                         }
-                        Ok(self.either(!members.is_empty(), true, cx))
+                        let (c, ms) = (Self::cover_of(at, x)?, Cover::Exact(members.to_vec()));
+                        self.covers_comparable(at, &c, &ms)?;
+                        Ok(self.either(may_equal(&c, &ms), true, cx))
                     }
                     Val::Lazy(_) => identity(at, "tests membership of a set TLC holds unconverted"),
                 }
             }
-            Val::Set { elem, .. } => {
+            Val::Set { card, elem } => {
+                let Some(e) = elem else {
+                    return Ok(self.boolean(false, cx));
+                };
                 let c = Self::cover_of(at, x)?;
-                if let Some(e) = elem {
-                    self.covers_comparable(at, &c, e)?;
+                self.covers_comparable(at, &c, e)?;
+                // a set of as many integers as its interval holds them all
+                if let (Cover::Int(all), Some(i)) = (&**e, Self::ints(x))
+                    && card.single().is_some()
+                    && card.single() == all.max().checked_sub(all.min()).map(|n| n + 1)
+                {
+                    let yes = i.min() <= all.max() && i.max() >= all.min();
+                    let no = i.min() < all.min() || i.max() > all.max();
+                    return Ok(self.either(yes, no, cx));
                 }
-                Ok(self.either(elem.is_some(), true, cx))
+                Ok(self.either(may_equal(&c, e), true, cx))
             }
             Val::Lazy(l) => self.lazy_member(at, x, l, cx),
-            Val::Int(_) | Val::Seq { .. } => Ok(Flow::fault(at, &cx)),
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => {
+                Ok(Flow::fault(at, &cx))
+            }
         }
     }
 
     /// Membership in `Nat`, `Int`, `STRING` or `Seq(S)`, as TLC tests it without converting
     /// the set: by the value's kind; a model value, whose test depends on its type, is a gap
     fn lazy_member<'p>(&self, at: &Expr, x: &Val, l: &Lazy, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        if let Lazy::Functions { .. } | Lazy::Tuples(_) | Lazy::Records(_) = l {
+            return Ok(self.in_product(at, x, l)?.flow(self, at, cx));
+        }
         match (l, x) {
             (Lazy::Nat | Lazy::Int, Val::Int(iv)) => {
                 let t = match l {
                     Lazy::Nat => (iv.max() >= 0, iv.min() < 0),
-                    Lazy::Int | Lazy::Strings | Lazy::SeqOf(_) => (true, false),
+                    Lazy::Int
+                    | Lazy::Strings
+                    | Lazy::SeqOf(_)
+                    | Lazy::Functions { .. }
+                    | Lazy::Tuples(_)
+                    | Lazy::Records(_) => (true, false),
                 };
                 Ok(self.either(t.0, t.1, cx))
             }
-            (Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_), Val::Lazy(_)) => {
-                identity(at, "tests membership of a set TLC holds unconverted")
+            (_, Val::Lazy(_)) => identity(at, "tests membership of a set TLC holds unconverted"),
+            (_, Val::Atoms(vs)) => {
+                let mut all = Answers::default();
+                for v in vs.iter() {
+                    all = all.or(Answers::exactly(self.lazy_holds(at, l, v)?));
+                }
+                Ok(all.flow(self, at, cx))
             }
+            (Lazy::SeqOf(s), Val::Keyed(k)) => match k.keys() {
+                Keys::Positions(_) => {
+                    let tests = k.vals().iter().map(|v| self.covers_in(at, v, s));
+                    Ok(Answers::in_order(tests)?.flow(self, at, cx))
+                }
+                Keys::Fields(_) | Keys::Points(_) => Ok(Flow::fault(at, &cx)),
+            },
             (Lazy::SeqOf(s), Val::Seq { elem, .. }) => {
                 if let Some(e) = elem {
                     for value in e.choices() {
@@ -2259,9 +3027,16 @@ impl<'a> Kit<'a> {
                 }
                 Ok(self.either(true, true, cx))
             }
-            (Lazy::Nat | Lazy::Int | Lazy::Strings, Val::Seq { .. } | Val::Set { .. })
+            (
+                Lazy::Nat | Lazy::Int | Lazy::Strings,
+                Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_),
+            )
             | (Lazy::Strings, Val::Int(_))
             | (Lazy::SeqOf(_), Val::Int(_) | Val::Set { .. }) => Ok(Flow::fault(at, &cx)),
+            (
+                Lazy::Functions { .. } | Lazy::Tuples(_) | Lazy::Records(_),
+                Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_),
+            ) => gap(at, "a product tested as another set"),
             (_, Val::Canon(v)) => Ok(match self.lazy_holds(at, l, v)? {
                 Some(t) => self.boolean(t, cx),
                 None => Flow::fault(at, &cx),
@@ -2269,9 +3044,133 @@ impl<'a> Kit<'a> {
         }
     }
 
+    /// How a test of any value `c` covers in the set `s` may end
+    fn covers_in(&self, at: &Expr, c: &Cover, s: &Val) -> R<Answers> {
+        let mut all = Answers::default();
+        for v in c.choices() {
+            let f = self.member(at, &self.settled(v), s, Cx::state(Vec::new()))?;
+            all = all.or(Answers::of(&f));
+        }
+        Ok(all)
+    }
+
+    /// How a test of `x` in a product of sets the analysis does not list may end: TLC tests a
+    /// function's domain, a tuple's length or a record's names, then each part in order
+    /// (`SetOfFcnsValue.member`, `SetOfTuplesValue.member`, `SetOfRcdsValue.member`)
+    fn in_product(&self, at: &Expr, x: &Val, l: &Lazy) -> R<Answers> {
+        let atom = |v: &CanonValue| matches!(v.node(), Node::Model(_));
+        let model = match x {
+            Val::Canon(v) => atom(v),
+            Val::Atoms(vs) => vs.iter().any(atom),
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_) => false,
+        };
+        if model {
+            return gap(at, "membership of a model value in a product of sets");
+        }
+        if let Val::Lazy(_) = x {
+            return identity(at, "tests membership of a set TLC holds unconverted");
+        }
+        if let Val::Seq { len, elem } = x {
+            return self.sequences_in_product(at, *len, elem.as_deref(), l);
+        }
+        let Some(row) = Self::row(x) else {
+            return Ok(Answers::FAILS);
+        };
+        let each = |sets: &[&Val]| {
+            let tests = row.vals().iter().zip(sets);
+            Answers::in_order(tests.map(|(v, s)| self.covers_in(at, v, s)))
+        };
+        match l {
+            Lazy::Functions { domain, range } => match self.on_domain(at, row.keys(), domain)? {
+                true => each(&vec![&**range; row.keys().len()]),
+                false => Ok(Answers::NO),
+            },
+            Lazy::Tuples(sets) => match row.keys() {
+                Keys::Positions(n) if *n == sets.len() => each(&sets.iter().collect::<Vec<_>>()),
+                Keys::Positions(_) => Ok(Answers::NO),
+                Keys::Fields(_) | Keys::Points(_) => {
+                    gap(at, "a product test of a function that is no tuple")
+                }
+            },
+            Lazy::Records(sets) => match row.keys() {
+                Keys::Fields(names) if names.len() != sets.len() => Ok(Answers::NO),
+                Keys::Fields(names) if names.iter().zip(sets).all(|(n, (m, _))| n == m) => {
+                    each(&sets.iter().map(|(_, s)| s).collect::<Vec<_>>())
+                }
+                Keys::Fields(_) | Keys::Positions(_) | Keys::Points(_) => {
+                    gap(at, "a record product test of a value on other names")
+                }
+            },
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_) => {
+                gap(at, "an infinite set tested as a product")
+            }
+        }
+    }
+
+    /// [`Self::in_product`] of a sequence of a length in `len` whose elements `elem` covers
+    fn sequences_in_product(
+        &self,
+        at: &Expr,
+        len: Iv,
+        elem: Option<&Cover>,
+        l: &Lazy,
+    ) -> R<Answers> {
+        let sets: Vec<&Val> = match l {
+            Lazy::Functions { domain, range } => {
+                let Node::Set(keys) = domain.node() else {
+                    return gap(at, LAZY_OPERAND);
+                };
+                match self.on_domain(at, &Keys::Positions(keys.len()), domain)? {
+                    true => vec![&**range; keys.len()],
+                    false => return Ok(Answers::NO),
+                }
+            }
+            Lazy::Tuples(sets) => sets.iter().collect(),
+            Lazy::Records(_) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_) => {
+                return gap(at, "a record product test of a sequence");
+            }
+        };
+        let n = i64::try_from(sets.len()).unwrap_or(INT_MAX);
+        let (fits, other) = (
+            (len.min()..=len.max()).contains(&n),
+            len.single() != Some(n),
+        );
+        let mut all = match fits {
+            true => Answers::in_order(
+                sets.iter()
+                    .filter_map(|s| elem.map(|e| self.covers_in(at, e, s))),
+            )?,
+            false => Answers::default(),
+        };
+        if other {
+            all = all.or(Answers::NO);
+        }
+        Ok(all)
+    }
+
+    /// Whether the functions on `keys` have the canonical set `domain` as theirs, as TLC
+    /// compares the two
+    fn on_domain(&self, at: &Expr, keys: &Keys, domain: &CanonValue) -> R<bool> {
+        let have = ops::domain::<_, OpError>(self.tree, &self.numbered(at, keys)?);
+        let Ok(have) = have else {
+            return gap(at, "the domain of a function");
+        };
+        self.tree
+            .eq(&have, domain)
+            .or_else(|_| identity(at, "a function set's domain compared by class"))
+    }
+
     /// Whether the canonical `v` is in the infinite set `l`, none where TLC stops with its
     /// error; a model value, whose test depends on its type, is a gap
     fn lazy_holds(&self, at: &Expr, l: &Lazy, v: &CanonValue) -> R<Option<bool>> {
+        if let Lazy::Functions { .. } | Lazy::Tuples(_) | Lazy::Records(_) = l {
+            return match self.in_product(at, &Val::Canon(v.clone()), l)? {
+                Answers::YES => Ok(Some(true)),
+                Answers::NO => Ok(Some(false)),
+                Answers::FAILS => Ok(None),
+                _ => gap(at, "a membership test in a set not held exactly"),
+            };
+        }
         Ok(match (l, v.node()) {
             (Lazy::Nat, Node::Int(i)) => Some(i >= 0),
             (Lazy::Int, Node::Int(_)) | (Lazy::Strings, Node::Str(_)) => Some(true),
@@ -2296,7 +3195,13 @@ impl<'a> Kit<'a> {
                 return gap(at, "membership of a string in a set of sequences");
             }
             (
-                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_),
+                Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::SeqOf(_)
+                | Lazy::Functions { .. }
+                | Lazy::Tuples(_)
+                | Lazy::Records(_),
                 Node::Bool(_)
                 | Node::Int(_)
                 | Node::Str(_)
@@ -2317,7 +3222,7 @@ impl<'a> Kit<'a> {
         for x in &xs {
             match x {
                 Val::Canon(c) => canon.push(c.clone()),
-                Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
+                Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) => {
                     return self.abstract_set(at, &xs, cx);
                 }
                 Val::Lazy(_) => {
@@ -2439,7 +3344,7 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => None,
             },
             Val::Set { card, elem } => Some((*card, elem.as_deref().cloned())),
-            Val::Int(_) | Val::Seq { .. } | Val::Lazy(_) => None,
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) | Val::Lazy(_) => None,
         }
     }
 
@@ -2457,11 +3362,90 @@ impl<'a> Kit<'a> {
 
     /// `x \in s` for a set whose test walks a record product's fields
     pub fn shape_member<'p>(&self, at: &Expr, x: &Val, s: &Tested, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let x = Self::exact(at, x)?;
-        Ok(match self.holds(at, &x, s)? {
-            Some(t) => self.boolean(t, cx),
-            None => Flow::fault(at, &cx),
-        })
+        Ok(self.tested_in(at, x, s)?.flow(self, at, cx))
+    }
+
+    /// How a test of `x` in a set tested by its parts may end
+    fn tested_in(&self, at: &Expr, x: &Val, s: &Tested) -> R<Answers> {
+        if let Val::Canon(x) = x {
+            return Ok(Answers::exactly(self.holds(at, x, s)?));
+        }
+        let covered = |c: &Cover, s: &Tested| {
+            let mut all = Answers::default();
+            for v in c.choices() {
+                all = all.or(self.tested_in(at, &self.settled(v), s)?);
+            }
+            Ok(all)
+        };
+        match s {
+            Tested::Whole { set, facts } => {
+                self.lazily_tested(at, x, set, facts)?;
+                let f = self.member(at, x, set, Cx::state(Vec::new()))?;
+                Ok(Answers::of(&f))
+            }
+            Tested::Records(product) => {
+                let row = Self::row(x);
+                let Some((row, Keys::Fields(names))) = row.as_ref().map(|r| (r, r.keys())) else {
+                    return gap(at, "a record product test of a value that is no record");
+                };
+                let fields = names.iter().cloned().zip(row.vals()).collect();
+                let ranked = |e: &dyn std::fmt::Debug| Halt::Gap {
+                    expr: at.id(),
+                    why: format!("a record product test TLC cannot rank: {e:?}"),
+                };
+                let candidate = RankedFields::new(fields).map_err(|e| ranked(&e))?;
+                match product.lockstep(&candidate).map_err(|e| ranked(&e))? {
+                    Lockstep::Lengths => Ok(Answers::NO),
+                    Lockstep::Walk { prefix, end } => {
+                        let parts = prefix.into_iter().map(|p| covered(p.have, p.want));
+                        let last = (end != WalkEnd::Matched).then_some(Ok(Answers::NO));
+                        Answers::in_order(parts.chain(last))
+                    }
+                }
+            }
+            Tested::Union(parts) => {
+                let mut all = Answers::NO;
+                for p in parts {
+                    if !all.no {
+                        break;
+                    }
+                    all = Answers { no: false, ..all }.or(self.tested_in(at, x, p)?);
+                }
+                Ok(all)
+            }
+            Tested::Functions(domain, range) => {
+                let Tested::Whole {
+                    set: Val::Canon(domain),
+                    ..
+                } = &**domain
+                else {
+                    return gap(at, "a function set over a domain not held exactly");
+                };
+                let Some(row) = Self::row(x) else {
+                    return gap(at, "a function set test of a value not known by its keys");
+                };
+                match self.on_domain(at, row.keys(), domain)? {
+                    true => Answers::in_order(row.vals().iter().map(|v| covered(v, range))),
+                    false => Ok(Answers::NO),
+                }
+            }
+            Tested::Subsets(base) => match x {
+                Val::Set { card, elem } => {
+                    let each = match elem {
+                        Some(e) => covered(e, base)?,
+                        None => Answers::YES,
+                    };
+                    // any number of members may all lie in the base, or none be there to test
+                    Ok(Answers {
+                        yes: each.yes || card.min() <= 0,
+                        ..each
+                    })
+                }
+                Val::Atoms(_) => gap(at, "a powerset test of a model value"),
+                Val::Canon(_) | Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) => Ok(Answers::FAILS),
+                Val::Lazy(_) => identity(at, "tests membership of a set TLC holds unconverted"),
+            },
+        }
     }
 
     /// `x \in SUBSET base` as `SubsetValue.member` tests it: each member of `x`, listed as
@@ -2474,6 +3458,9 @@ impl<'a> Kit<'a> {
         base: &Tested,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
+        if let Val::Set { .. } = x {
+            return self.shape_subset(at, x, listing, base, cx);
+        }
         let exact = Self::exact(at, x)?;
         match exact.node() {
             Node::Set(_) => self.shape_subset(at, x, listing, base, cx),
@@ -2497,6 +3484,20 @@ impl<'a> Kit<'a> {
         s: &Tested,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
+        if let Val::Set { card, elem } = xs {
+            let mut each = Answers::default();
+            for v in elem.iter().flat_map(|e| e.choices()) {
+                each = each.or(self.tested_in(at, &self.settled(v), s)?);
+            }
+            if each.no && each.fails && listing == Listing::Unordered {
+                return identity(at, UNORDERED_RACE);
+            }
+            let all = Answers {
+                yes: each.yes || card.min() <= 0,
+                ..each
+            };
+            return Ok(all.flow(self, at, cx));
+        }
         let xs = Self::exact(at, xs)?;
         let Node::Set(xs) = xs.node() else {
             return gap(at, LAZY_OPERAND);
@@ -2527,11 +3528,7 @@ impl<'a> Kit<'a> {
             }
         }
         match (outside, fails) {
-            (true, true) => identity(
-                at,
-                "a subset test of a set TLC lists in an order of its own, where a member \
-                 outside the right set and one whose test fails race",
-            ),
+            (true, true) => identity(at, UNORDERED_RACE),
             (true, false) => Ok(self.boolean(false, cx)),
             (false, true) => Ok(Flow::fault(at, &cx)),
             (false, false) => Ok(self.boolean(true, cx)),
@@ -2564,7 +3561,7 @@ impl<'a> Kit<'a> {
                 | Node::Fun(_) => Ok(None),
             },
             Val::Lazy(l) => self.lazy_holds(at, l, x),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) => {
                 gap(at, "a membership test in a set not held exactly")
             }
         }
@@ -2584,7 +3581,12 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => None,
             },
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => None,
         }
     }
 
@@ -2656,7 +3658,12 @@ impl<'a> Kit<'a> {
     fn canonical(v: &Val) -> Option<&CanonValue> {
         match v {
             Val::Canon(c) => Some(c),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => None,
         }
     }
 
@@ -2672,7 +3679,7 @@ impl<'a> Kit<'a> {
         };
         let proven = match x {
             Val::Canon(c) => self.tests_as_listed(c, s, d),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) => {
                 self.covers_test_as_listed(at, &Self::cover_of(at, x)?, s, d)
             }
             Val::Lazy(_) => false,
@@ -2725,13 +3732,22 @@ impl<'a> Kit<'a> {
                 };
             }
             Val::Lazy(Lazy::Nat | Lazy::Int | Lazy::Strings) => return true,
+            Val::Lazy(Lazy::Functions { .. } | Lazy::Tuples(_) | Lazy::Records(_)) => {
+                return self.parts_test_as_listed(&Val::Canon(c.clone()), s, |c, s| match c {
+                    Cover::Exact(vs) => vs.iter().all(|v| self.tests_as_listed(v, s, d)),
+                    Cover::Int(_) => self.tests_as_listed(&self.tree.int(0), s, d),
+                    Cover::Seq { .. } | Cover::Set { .. } | Cover::Keyed(_) | Cover::Atoms(_) => {
+                        false
+                    }
+                });
+            }
             // an abstract set shows only a cover of its members, which the test itself
             // compares with, but no powerset
             Val::Set { .. } => {
                 return d.powersets == Powersets::None && self.beside_hidden(c.sort(), None, d);
             }
             // a value that is no set tests nothing
-            Val::Int(_) | Val::Seq { .. } => return true,
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => return true,
         };
         let Node::Set(members) = set.node() else {
             return true;
@@ -2743,6 +3759,33 @@ impl<'a> Kit<'a> {
         sorts.compatible(c.sort(), listed)
             && self.beside_hidden(c.sort(), Some(listed), d)
             && !meets_powerset(c, &members.iter().collect::<Vec<_>>(), d)
+    }
+
+    /// Whether `test` holds of each part of the function or tuple `c` and the set of the
+    /// product `s` TLC tests that part in. A value of another form reaches no such test
+    fn parts_test_as_listed(&self, c: &Val, s: &Val, test: impl Fn(&Cover, &Val) -> bool) -> bool {
+        let Val::Lazy(l) = s else {
+            return false;
+        };
+        if let Val::Seq { elem, .. } = c {
+            return elem.as_deref().is_none_or(|e| match l {
+                Lazy::Functions { range, .. } => test(e, range),
+                Lazy::Tuples(sets) => sets.iter().all(|s| test(e, s)),
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_) | Lazy::Records(_) => true,
+            });
+        }
+        let Some(row) = Self::row(c) else {
+            return true;
+        };
+        let each = |sets: Vec<&Val>| {
+            sets.len() != row.vals().len() || row.vals().iter().zip(sets).all(|(c, s)| test(c, s))
+        };
+        match l {
+            Lazy::Functions { range, .. } => each(vec![&**range; row.vals().len()]),
+            Lazy::Tuples(sets) => each(sets.iter().collect()),
+            Lazy::Records(sets) => each(sets.iter().map(|(_, s)| s).collect()),
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_) => true,
+        }
     }
 
     /// Whether a candidate of sort `c` is comparable with every member a test delegating as
@@ -2767,7 +3810,9 @@ impl<'a> Kit<'a> {
         let sorts = self.tree.sorts();
         match c {
             Cover::Exact(vs) => vs.iter().all(|v| sorts.compatible(v.sort(), s)),
+            Cover::Atoms(vs) => vs.iter().all(|v| sorts.compatible(v.sort(), s)),
             Cover::Int(_) => sorts.compatible(SortId::INT, s),
+            Cover::Keyed(_) => self.cover_sort(c).is_some_and(|c| sorts.compatible(c, s)),
             Cover::Set { elem, .. } => {
                 s == SortId::NEVER
                     || sorts
@@ -2793,7 +3838,7 @@ impl<'a> Kit<'a> {
 
     /// [`Self::tests_as_listed`] for every value `c` covers
     fn covers_test_as_listed(&self, at: &Expr, c: &Cover, s: &Val, d: Delegates) -> bool {
-        if let Cover::Exact(vs) = c {
+        if let Cover::Exact(vs) | Cover::Atoms(vs) = c {
             return vs.iter().all(|v| self.tests_as_listed(v, s, d));
         }
         match s {
@@ -2815,14 +3860,24 @@ impl<'a> Kit<'a> {
             },
             Val::Lazy(Lazy::SeqOf(of)) => match c {
                 Cover::Seq { elem: Some(e), .. } => self.covers_test_as_listed(at, e, of, d),
+                Cover::Keyed(rows) => rows
+                    .iter()
+                    .flat_map(|row| row.vals())
+                    .all(|v| self.covers_test_as_listed(at, v, of, d)),
                 Cover::Seq { elem: None, .. }
                 | Cover::Exact(_)
                 | Cover::Int(_)
+                | Cover::Atoms(_)
                 | Cover::Set { .. } => true,
             },
+            Val::Lazy(Lazy::Functions { .. } | Lazy::Tuples(_) | Lazy::Records(_)) => {
+                c.choices().iter().all(|c| {
+                    self.parts_test_as_listed(c, s, |c, s| self.covers_test_as_listed(at, c, s, d))
+                })
+            }
             Val::Lazy(Lazy::Nat | Lazy::Int | Lazy::Strings) => true,
             Val::Set { .. } => d.powersets == Powersets::None && self.cover_beside_hidden(c, d),
-            Val::Int(_) | Val::Seq { .. } => true,
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => true,
         }
     }
 
@@ -2987,12 +4042,33 @@ impl<'a> Kit<'a> {
                 }
                 Ok(self.either(ca.min() <= cb.max(), ca.max() > 0, cx))
             }
-            (Val::Canon(_) | Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_), _) => {
-                gap(
-                    at,
-                    "a subset test on a set the analysis does not hold exactly",
-                )
+            (Val::Canon(x), Val::Lazy(l)) => {
+                let Node::Set(xs) = x.node() else {
+                    return gap(at, "a subset test on a non-set");
+                };
+                let tests = xs.iter().map(|m| self.lazy_holds(at, l, m));
+                self.walked(at, listing, tests, cx)
             }
+            (Val::Set { .. }, Val::Lazy(_)) => {
+                let whole = Tested::Whole {
+                    set: b.clone(),
+                    facts: SetFacts::infinite(None),
+                };
+                self.shape_subset(at, a, listing, &whole, cx)
+            }
+            (
+                Val::Canon(_)
+                | Val::Int(_)
+                | Val::Seq { .. }
+                | Val::Set { .. }
+                | Val::Keyed(_)
+                | Val::Atoms(_)
+                | Val::Lazy(_),
+                _,
+            ) => gap(
+                at,
+                "a subset test on a set the analysis does not hold exactly",
+            ),
         }
     }
 
@@ -3027,6 +4103,19 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => self.canon(at, ops::domain(self.tree, x), cx),
             },
+            (SetUnary::Domain, Val::Keyed(k)) => {
+                let numbered = Val::Canon(self.numbered(at, k.keys())?);
+                self.set_unary(at, which, &numbered, cx)
+            }
+            (SetUnary::Subset | SetUnary::Union, Val::Keyed(_) | Val::Atoms(_)) => {
+                gap(at, LAZY_OPERAND)
+            }
+            (SetUnary::Domain, Val::Atoms(vs)) => {
+                match vs.iter().any(|v| kind_of(v) == ValueKind::Str) {
+                    true => gap(at, "DOMAIN of a string"),
+                    false => Ok(Flow::fault(at, &cx)),
+                }
+            }
             (SetUnary::Domain, Val::Seq { len, .. }) => {
                 let top = len.max();
                 let elem = (top >= 1).then(|| Rc::new(Cover::Int(Iv::closed(1, top))));
@@ -3076,10 +4165,13 @@ impl<'a> Kit<'a> {
                 Ok(out)
             }
             None => match a {
-                Val::Lazy(_) => gap(at, "Cardinality of an infinite set"),
-                Val::Canon(_) | Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
-                    Ok(Flow::fault(at, &cx))
-                }
+                Val::Lazy(l) => unlisted(at, l, "Cardinality of a set TLC holds unconverted"),
+                Val::Canon(_)
+                | Val::Int(_)
+                | Val::Seq { .. }
+                | Val::Set { .. }
+                | Val::Keyed(_)
+                | Val::Atoms(_) => Ok(Flow::fault(at, &cx)),
             },
         }
     }
@@ -3094,8 +4186,8 @@ impl<'a> Kit<'a> {
                 Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => (false, false),
             },
             Val::Set { .. } => (true, false),
-            Val::Seq { .. } => (false, true),
-            Val::Int(_) => (false, false),
+            Val::Seq { .. } | Val::Keyed(_) => (false, true),
+            Val::Int(_) | Val::Atoms(_) => (false, false),
             Val::Lazy(_) => return gap(at, "a Bags operator on a set TLC holds unconverted"),
         };
         match check {
@@ -3117,9 +4209,13 @@ impl<'a> Kit<'a> {
     pub fn is_finite<'p>(&self, at: &Expr, a: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match a {
             Val::Lazy(Lazy::Nat | Lazy::Int) => Ok(self.boolean(false, cx)),
-            Val::Lazy(Lazy::Strings | Lazy::SeqOf(_)) => {
-                gap(at, "IsFiniteSet of a set TLC holds unconverted")
-            }
+            Val::Lazy(
+                Lazy::Strings
+                | Lazy::SeqOf(_)
+                | Lazy::Functions { .. }
+                | Lazy::Tuples(_)
+                | Lazy::Records(_),
+            ) => gap(at, "IsFiniteSet of a set TLC holds unconverted"),
             Val::Set { .. } => Ok(self.boolean(true, cx)),
             Val::Canon(c) => match c.node() {
                 Node::Set(_) => Ok(self.boolean(true, cx)),
@@ -3133,7 +4229,8 @@ impl<'a> Kit<'a> {
                 }
             },
             Val::Seq { .. } => identity(at, "IsFiniteSet on a sequence depends on its TLC class"),
-            Val::Int(_) => Ok(Flow::fault(at, &cx)),
+            Val::Keyed(_) => identity(at, "IsFiniteSet on a function depends on its TLC class"),
+            Val::Int(_) | Val::Atoms(_) => Ok(Flow::fault(at, &cx)),
         }
     }
 
@@ -3151,37 +4248,38 @@ impl<'a> Kit<'a> {
         self.canon(at, ops::set(self.tree, members), cx)
     }
 
-    /// `S \X T \X ...` of canonical sets
-    pub fn product<'p>(&self, at: &Expr, sets: Vec<Val>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let mut rows: Vec<Vec<CanonValue>> = vec![Vec::new()];
-        for s in &sets {
-            let Val::Canon(c) = s else {
-                return gap(at, "a product of sets the analysis does not hold exactly");
-            };
-            let ms = match c.node() {
-                Node::Set(ms) => ms,
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Seq(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => return gap(at, LAZY_OPERAND),
-            };
-            if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-                return too_large(at, "a product of sets", rows.len().saturating_mul(ms.len()));
+    /// The rows of a product of `sets`, one member of each, none where some set is not
+    /// canonical or there are more than [`MEMBER_LIMIT`] rows to list
+    fn listed_rows(at: &Expr, sets: &[&Val]) -> R<Option<Vec<Vec<CanonValue>>>> {
+        let mut parts = Vec::with_capacity(sets.len());
+        for s in sets {
+            match s {
+                Val::Canon(c) => {
+                    let Node::Set(ms) = c.node() else {
+                        return gap(at, LAZY_OPERAND);
+                    };
+                    parts.push(Some(ms));
+                }
+                Val::Set { .. } | Val::Lazy(_) => parts.push(None),
+                Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => {
+                    return gap(at, LAZY_OPERAND);
+                }
             }
-            rows = rows
-                .into_iter()
-                .flat_map(|r| {
-                    ms.iter().map(move |m| {
-                        let mut r = r.clone();
-                        r.push(m.clone());
-                        r
-                    })
-                })
-                .collect();
         }
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        // an empty set anywhere leaves no rows, however many the sets before it would make
+        let rows = ops::product_rows(parts, MEMBER_LIMIT, "the rows of a product");
+        Ok(rows.ok().map(Iterator::collect))
+    }
+
+    /// `S \X T \X ...`: a canonical set up to [`MEMBER_LIMIT`] tuples, past which it is only
+    /// tested
+    pub fn product<'p>(&self, at: &Expr, sets: Vec<Val>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        let Some(rows) = Self::listed_rows(at, &sets.iter().collect::<Vec<_>>())? else {
+            return Ok(Flow::val(Val::Lazy(Lazy::Tuples(sets)), cx));
+        };
         let mut tuples = Vec::with_capacity(rows.len());
         for r in rows {
             match ops::seq::<_, OpError>(self.tree, r) {
@@ -3197,17 +4295,41 @@ impl<'a> Kit<'a> {
         self.collected(at, tuples, cx)
     }
 
-    /// `[S -> T]` of canonical sets
+    /// `[S -> T]` over a canonical domain: a canonical set up to [`MEMBER_LIMIT`] functions,
+    /// past which, or over a range not held exactly, it is only tested
     pub fn func_set<'p>(&self, at: &Expr, s: &Val, t: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let (Val::Canon(sv), Val::Canon(tv)) = (s, t) else {
-            return gap(at, "a set of functions over sets not held exactly");
+        let Val::Canon(sv) = s else {
+            return gap(at, "a set of functions over a domain not held exactly");
         };
-        let (Node::Set(dom), Node::Set(rng)) = (sv.node(), tv.node()) else {
+        let Node::Set(dom) = sv.node() else {
             return gap(at, LAZY_OPERAND);
+        };
+        let untold = || {
+            let functions = Lazy::Functions {
+                domain: sv.clone(),
+                range: Box::new(t.clone()),
+            };
+            Ok(Flow::val(Val::Lazy(functions), cx.clone()))
+        };
+        let rng = match t {
+            Val::Canon(tv) => match tv.node() {
+                Node::Set(rng) => rng,
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => return gap(at, LAZY_OPERAND),
+            },
+            Val::Set { .. } | Val::Lazy(_) => return untold(),
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => {
+                return gap(at, LAZY_OPERAND);
+            }
         };
         let count = (rng.len() as f64).powi(dom.len() as i32);
         if count > MEMBER_LIMIT as f64 {
-            return too_large(at, "a set of functions", count as usize);
+            return untold();
         }
         let mut graphs: Vec<Vec<(CanonValue, CanonValue)>> = vec![Vec::new()];
         for k in dom {
@@ -3246,6 +4368,10 @@ impl<'a> Kit<'a> {
                 let n = i32::try_from(xs.len()).unwrap_or(i32::MAX);
                 Flow::val(Val::Canon(self.tree.int(n)), cx)
             }
+            AsSequence::Positions(xs) => {
+                let n = i32::try_from(xs.len()).unwrap_or(i32::MAX);
+                Flow::val(Val::Canon(self.tree.int(n)), cx)
+            }
             AsSequence::Abstract { len, .. } => Flow::val(self.int_val(*len), cx),
         }
     }
@@ -3255,11 +4381,17 @@ impl<'a> Kit<'a> {
         let Some(e) = elem else {
             return gap(at, "an element of a sequence that is always empty");
         };
-        let mut out = Flow::empty();
-        for v in e.choices() {
-            out = out.union(Flow::val(v, cx.clone()));
+        Ok(self.held(e, cx))
+    }
+
+    /// The tuples whose positions `parts` cover, or the sequences of that length where the
+    /// analysis does not follow that many positions apart
+    fn positions(&self, at: &Expr, parts: Vec<Cover>) -> R<Val> {
+        if parts.len() <= POSITION_LIMIT {
+            return Ok(self.keyed(Keyed::new(Keys::Positions(parts.len()), parts)));
         }
-        Ok(out)
+        let n = i64::try_from(parts.len()).unwrap_or(INT_MAX);
+        self.seq_val(at, Iv::closed(n, n), parts)
     }
 
     /// `Head(s)`: TLC's error on the empty sequence
@@ -3267,6 +4399,10 @@ impl<'a> Kit<'a> {
         match s {
             AsSequence::Exact(xs) => match xs.first() {
                 Some(x) => Ok(Flow::val(Val::Canon(x.clone()), cx)),
+                None => Ok(Flow::fault(at, &cx)),
+            },
+            AsSequence::Positions(xs) => match xs.first() {
+                Some(x) => Ok(self.held(x, cx)),
                 None => Ok(Flow::fault(at, &cx)),
             },
             AsSequence::Abstract { len, elem } => {
@@ -3287,6 +4423,10 @@ impl<'a> Kit<'a> {
         match s {
             AsSequence::Exact(xs) => match xs.split_first() {
                 Some((_, rest)) => self.canon(at, ops::seq(self.tree, rest.to_vec()), cx),
+                None => Ok(Flow::fault(at, &cx)),
+            },
+            AsSequence::Positions(xs) => match xs.split_first() {
+                Some((_, rest)) => Ok(Flow::val(self.positions(at, rest.to_vec())?, cx)),
                 None => Ok(Flow::fault(at, &cx)),
             },
             AsSequence::Abstract { len, elem } => {
@@ -3314,8 +4454,8 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// A sequence of length `len` with these elements, abstract where any is
-    fn seq_of<'p>(&self, at: &Expr, len: Iv, parts: Vec<Cover>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    /// Some sequence of a length in `len` whose elements lie in `parts`
+    fn seq_val(&self, at: &Expr, len: Iv, parts: Vec<Cover>) -> R<Val> {
         let mut elem: Option<Cover> = None;
         for c in parts {
             if let Some(e) = &elem {
@@ -3329,26 +4469,38 @@ impl<'a> Kit<'a> {
                 None => c,
             });
         }
-        Ok(Flow::val(
-            Val::Seq {
-                len,
-                elem: elem.map(Rc::new),
-            },
-            cx,
-        ))
+        Ok(Val::Seq {
+            len,
+            elem: elem.map(Rc::new),
+        })
     }
 
-    /// The element cover and length of a sequence
-    fn seq_shape(s: &AsSequence) -> (Iv, Option<Cover>) {
+    /// The cover of each position of a sequence of one length, none for one of several
+    fn seq_positions(s: &AsSequence) -> Option<Vec<Cover>> {
+        match s {
+            AsSequence::Exact(xs) => {
+                Some(xs.iter().map(|x| Cover::Exact(vec![x.clone()])).collect())
+            }
+            AsSequence::Positions(xs) => Some(xs.clone()),
+            AsSequence::Abstract { .. } => None,
+        }
+    }
+
+    /// The length of a sequence and covers that together hold its elements
+    fn seq_shape(s: &AsSequence) -> (Iv, Vec<Cover>) {
         match s {
             AsSequence::Exact(xs) => {
                 let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
-                (
-                    Iv::closed(n, n),
-                    (!xs.is_empty()).then(|| Cover::Exact(xs.clone())),
-                )
+                let elem = (!xs.is_empty()).then(|| Cover::Exact(xs.clone()));
+                (Iv::closed(n, n), elem.into_iter().collect())
             }
-            AsSequence::Abstract { len, elem } => (*len, elem.as_deref().cloned()),
+            AsSequence::Positions(xs) => {
+                let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
+                (Iv::closed(n, n), xs.clone())
+            }
+            AsSequence::Abstract { len, elem } => {
+                (*len, elem.as_deref().cloned().into_iter().collect())
+            }
         }
     }
 
@@ -3360,10 +4512,12 @@ impl<'a> Kit<'a> {
                 all.push(v.clone());
                 self.canon(at, ops::seq(self.tree, all), cx)
             }
-            (AsSequence::Exact(_) | AsSequence::Abstract { .. }, Val::Lazy(_)) => {
-                gap(at, "a sequence holding a set TLC holds unconverted")
-            }
+            (_, Val::Lazy(_)) => gap(at, "a sequence holding a set TLC holds unconverted"),
             (s, x) => {
+                if let Some(mut parts) = Self::seq_positions(s) {
+                    parts.push(Self::cover_of(at, x)?);
+                    return Ok(Flow::val(self.positions(at, parts)?, cx));
+                }
                 let (len, elem) = Self::seq_shape(s);
                 let len = Iv {
                     lo: len.lo.saturating_add(1),
@@ -3372,7 +4526,7 @@ impl<'a> Kit<'a> {
                 };
                 let mut parts = vec![Self::cover_of(at, x)?];
                 parts.extend(elem);
-                self.seq_of(at, len, parts, cx)
+                Ok(Flow::val(self.seq_val(at, len, parts)?, cx))
             }
         }
     }
@@ -3391,6 +4545,10 @@ impl<'a> Kit<'a> {
                 self.canon(at, ops::seq(self.tree, all), cx)
             }
             (s, t) => {
+                if let (Some(mut x), Some(y)) = (Self::seq_positions(s), Self::seq_positions(t)) {
+                    x.extend(y);
+                    return Ok(Flow::val(self.positions(at, x)?, cx));
+                }
                 let ((a, x), (b, y)) = (Self::seq_shape(s), Self::seq_shape(t));
                 let len = Iv {
                     lo: a.lo.saturating_add(b.lo),
@@ -3398,12 +4556,14 @@ impl<'a> Kit<'a> {
                     open_lo: false,
                     open_hi: a.open_hi || b.open_hi,
                 };
-                self.seq_of(at, len, x.into_iter().chain(y).collect(), cx)
+                let all = x.into_iter().chain(y).collect();
+                Ok(Flow::val(self.seq_val(at, len, all)?, cx))
             }
         }
     }
 
-    /// `SubSeq(s, m, n)` of a canonical sequence
+    /// `SubSeq(s, m, n)`: `<<>>` where `m > n`, else TLC's error for a bound outside the
+    /// sequence
     pub fn subseq<'p>(
         &self,
         at: &Expr,
@@ -3415,6 +4575,17 @@ impl<'a> Kit<'a> {
         let (Some(m), Some(n)) = (Self::ints(m), Self::ints(n)) else {
             return Ok(Flow::fault(at, &cx));
         };
+        if let (AsSequence::Positions(xs), Some(m), Some(n)) = (s, m.single(), n.single()) {
+            if m > n {
+                return self.canon(at, ops::seq(self.tree, Vec::new()), cx);
+            }
+            return match (usize::try_from(m), usize::try_from(n)) {
+                (Ok(m @ 1..), Ok(n)) if n <= xs.len() => {
+                    Ok(Flow::val(self.positions(at, xs[m - 1..n].to_vec())?, cx))
+                }
+                _ => Ok(Flow::fault(at, &cx)),
+            };
+        }
         match (s, m.single(), n.single()) {
             (AsSequence::Exact(xs), Some(m), Some(n)) => {
                 let v = ops::seq::<_, OpError>(self.tree, xs.clone());
@@ -3426,8 +4597,39 @@ impl<'a> Kit<'a> {
                     },
                 }
             }
-            (AsSequence::Exact(_) | AsSequence::Abstract { .. }, _, _) => {
-                gap(at, "SubSeq of bounds or a sequence not held exactly")
+            (s, _, _) => {
+                let (len, elem) = Self::seq_shape(s);
+                let mut out = Flow::empty();
+                if m.max() > n.min() {
+                    out = out.union(self.canon(at, ops::seq(self.tree, Vec::new()), cx.clone())?);
+                }
+                if m.min() > n.max() {
+                    return Ok(out);
+                }
+                if m.min() < 1 || n.max() > len.min() {
+                    out = out.union(Flow::fault(at, &cx));
+                }
+                // the bounds of a slice that is taken, with the seed an open length keeps
+                let (first, last) = (m.min().max(1), len.max().min(n.max()));
+                if first > last {
+                    return Ok(out);
+                }
+                let hi = match len.open_hi {
+                    true => last.min(len.hi.max(first)),
+                    false => last,
+                };
+                let most = hi - first + 1;
+                let len = Iv {
+                    lo: n
+                        .min()
+                        .saturating_sub(m.max())
+                        .saturating_add(1)
+                        .clamp(1, most),
+                    hi: most,
+                    open_lo: false,
+                    open_hi: hi < last,
+                };
+                Ok(out.union(Flow::val(self.seq_val(at, len, elem)?, cx)))
             }
         }
     }
@@ -3458,9 +4660,23 @@ impl<'a> Kit<'a> {
                 }
                 Ok(out)
             }
+            (Val::Keyed(k), x) => {
+                let numbered = Val::Canon(self.numbered(at, k.keys())?);
+                self.apply(at, &numbered, x, cx)?.bind(|i, c| {
+                    let i = Self::number(at, &i)?;
+                    Ok(self.held(&k.vals()[i], c))
+                })
+            }
             (Val::Canon(g), Val::Int(iv)) => self.apply_at_interval(at, g, *iv, cx),
-            (Val::Canon(_), Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_))
-            | (Val::Int(_) | Val::Set { .. } | Val::Lazy(_), _) => gap(
+            (Val::Canon(_), Val::Atoms(xs)) => {
+                let mut out = Flow::empty();
+                for x in xs.iter() {
+                    out = out.union(self.apply(at, f, &Val::Canon(x.clone()), cx.clone())?);
+                }
+                Ok(out)
+            }
+            (Val::Canon(_), Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_))
+            | (Val::Int(_) | Val::Set { .. } | Val::Atoms(_) | Val::Lazy(_), _) => gap(
                 at,
                 "a function application the analysis does not hold exactly",
             ),
@@ -3532,10 +4748,18 @@ impl<'a> Kit<'a> {
 
     /// `r.name`
     pub fn field<'p>(&self, at: &Expr, r: &Val, name: &str, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        let n = self.field_name(at, name)?;
+        if let Val::Keyed(k) = r {
+            let numbered = self.numbered(at, k.keys())?;
+            let field = self.canon(at, ops::field(self.tree, &numbered, &n), cx)?;
+            return field.bind(|i, c| {
+                let i = Self::number(at, &i)?;
+                Ok(self.held(&k.vals()[i], c))
+            });
+        }
         let Val::Canon(v) = r else {
             return gap(at, "a field of a value not held exactly");
         };
-        let n = self.field_name(at, name)?;
         self.canon(at, ops::field(self.tree, v, &n), cx)
     }
 
@@ -3545,13 +4769,12 @@ impl<'a> Kit<'a> {
         for x in &xs {
             match x {
                 Val::Canon(c) => canon.push(c.clone()),
-                Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
-                    let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
+                Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) => {
                     let parts = xs
                         .iter()
                         .map(|x| Self::cover_of(at, x))
                         .collect::<R<Vec<_>>>()?;
-                    return self.seq_of(at, Iv::closed(n, n), parts, cx);
+                    return Ok(Flow::val(self.positions(at, parts)?, cx));
                 }
                 Val::Lazy(_) => return gap(at, "a tuple holding a set TLC holds unconverted"),
             }
@@ -3559,51 +4782,53 @@ impl<'a> Kit<'a> {
         self.canon(at, ops::seq(self.tree, canon), cx)
     }
 
-    /// `[a |-> x, b |-> y, ...]` of canonical fields
+    /// `[a |-> x, b |-> y, ...]`
     pub fn record<'p>(&self, at: &Expr, fields: Vec<(&str, Val)>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let mut fs = Vec::with_capacity(fields.len());
+        let mut named = Vec::with_capacity(fields.len());
         for (name, v) in fields {
-            let Val::Canon(c) = v else {
-                return gap(at, "a record field not held exactly");
-            };
-            fs.push((self.field_name(at, name)?, c));
+            named.push((self.field_name(at, name)?, v));
         }
-        self.canon(at, ops::record(self.tree, fs), cx)
+        let (names, vals): (Vec<_>, Vec<_>) = named.into_iter().unzip();
+        if let Some(vals) = vals.iter().map(Self::canonical).collect::<Option<Vec<_>>>() {
+            let fs = names.into_iter().zip(vals.into_iter().cloned()).collect();
+            return self.canon(at, ops::record(self.tree, fs), cx);
+        }
+        let covers = vals
+            .iter()
+            .map(|v| Self::cover_of(at, v))
+            .collect::<R<Vec<_>>>()?;
+        let numbers = (0i32..).map(|i| self.tree.int(i));
+        let fs = names.into_iter().zip(numbers).collect();
+        self.canon(at, ops::record(self.tree, fs), cx)?
+            .bind(|r, c| {
+                Ok(Flow::val(
+                    self.placed(at, &Self::exact(at, &r)?, &covers)?,
+                    c,
+                ))
+            })
     }
 
-    /// `[a : S, b : T, ...]` of canonical sets
+    /// `[a : S, b : T, ...]`: a canonical set up to [`MEMBER_LIMIT`] records, past which it is
+    /// only tested
     pub fn record_set<'p>(
         &self,
         at: &Expr,
         fields: Vec<(&str, Val)>,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let mut rows: Vec<Vec<(Name, CanonValue)>> = vec![Vec::new()];
-        for (name, s) in fields {
-            let Val::Canon(c) = s else {
-                return gap(at, "a set of records over sets not held exactly");
-            };
-            let Node::Set(ms) = c.node() else {
-                return gap(at, LAZY_OPERAND);
-            };
-            if rows.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-                return too_large(at, "a set of records", rows.len().saturating_mul(ms.len()));
-            }
-            let n = self.field_name(at, name)?;
-            rows = rows
-                .into_iter()
-                .flat_map(|r| {
-                    let n = n.clone();
-                    ms.iter().map(move |m| {
-                        let mut r = r.clone();
-                        r.push((n.clone(), m.clone()));
-                        r
-                    })
-                })
-                .collect();
-        }
+        let sets: Vec<&Val> = fields.iter().map(|(_, s)| s).collect();
+        let Some(rows) = Self::listed_rows(at, &sets)? else {
+            let ranked = self.ranked(at, fields)?;
+            let fields = ranked.iter().map(|(n, s)| (n.clone(), s.clone())).collect();
+            return Ok(Flow::val(Val::Lazy(Lazy::Records(fields)), cx));
+        };
+        let names = fields
+            .iter()
+            .map(|(name, _)| self.field_name(at, name))
+            .collect::<R<Vec<_>>>()?;
         let mut recs = Vec::with_capacity(rows.len());
         for r in rows {
+            let r = names.iter().cloned().zip(r).collect();
             match ops::record::<_, OpError>(self.tree, r) {
                 Ok(v) => recs.push(v),
                 Err(e) => {
@@ -3617,23 +4842,68 @@ impl<'a> Kit<'a> {
         self.collected(at, recs, cx)
     }
 
-    /// The function a constructor TLC builds lazily makes of `graph`, every key and value
-    /// canonical
+    /// The function a constructor TLC builds lazily makes of `graph`, the value at each
+    /// canonical key among those beside it
     pub fn function<'p>(
         &self,
         at: &Expr,
-        graph: Vec<(CanonValue, CanonValue)>,
+        graph: Vec<(CanonValue, Cover)>,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        self.lazy_canon(at, ops::function(self.tree, graph), cx)
+        let (keys, vals): (Vec<_>, Vec<_>) = graph.into_iter().unzip();
+        let one = |c: &Cover| match c {
+            Cover::Exact(vs) => match vs.as_slice() {
+                [v] => Some(v.clone()),
+                _ => None,
+            },
+            Cover::Int(_)
+            | Cover::Seq { .. }
+            | Cover::Set { .. }
+            | Cover::Keyed(_)
+            | Cover::Atoms(_) => None,
+        };
+        if let Some(exact) = vals.iter().map(one).collect::<Option<Vec<_>>>() {
+            let graph = keys.into_iter().zip(exact).collect();
+            return self.lazy_canon(at, ops::function(self.tree, graph), cx);
+        }
+        let numbers = (0i32..).map(|i| self.tree.int(i));
+        let graph = keys.into_iter().zip(numbers).collect();
+        self.lazy_canon(at, ops::function(self.tree, graph), cx)?
+            .bind(|f, c| Ok(Flow::val(self.placed(at, &Self::exact(at, &f)?, &vals)?, c)))
+    }
+
+    /// One cover of every value `f` may return, for a part of a function
+    pub fn joined(&self, at: &Expr, vals: impl IntoIterator<Item = Val>) -> R<Cover> {
+        let mut all: Option<Cover> = None;
+        for v in vals {
+            let one = Self::cover_of(at, &v)?;
+            all = Some(match all {
+                Some(c) => c.join(&one).map_err(|l| Halt::Gap {
+                    expr: at.id(),
+                    why: l.0,
+                })?,
+                None => one,
+            });
+        }
+        all.ok_or(()).or_else(|()| gap(at, "a part with no value"))
     }
 
     /// `a :> b`
     pub fn colon_gt<'p>(&self, at: &Expr, a: &Val, b: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let (Val::Canon(k), Val::Canon(v)) = (a, b) else {
-            return gap(at, ":> of values not held exactly");
+        let Val::Canon(k) = a else {
+            return gap(at, ":> of a key not held exactly");
         };
-        self.canon(at, ops::single(self.tree, k, v), cx)
+        if let Val::Canon(v) = b {
+            return self.canon(at, ops::single(self.tree, k, v), cx);
+        }
+        let covers = [Self::cover_of(at, b)?];
+        self.canon(at, ops::single(self.tree, k, &self.tree.int(0)), cx)?
+            .bind(|f, c| {
+                Ok(Flow::val(
+                    self.placed(at, &Self::exact(at, &f)?, &covers)?,
+                    c,
+                ))
+            })
     }
 
     /// `f @@ g`, which TLC builds in vectors it grows to the merged domain's size, even where
@@ -3646,8 +4916,23 @@ impl<'a> Kit<'a> {
         max_set_size: u64,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let (Val::Canon(f), Val::Canon(g)) = (f, g) else {
-            return gap(at, "@@ of values not held exactly");
+        let numbered;
+        let (f, g, covers) = match (f, g) {
+            (Val::Canon(f), Val::Canon(g)) => (f, g, None),
+            (f, g) => {
+                let (Some(x), Some(y)) = (Self::row(f), Self::row(g)) else {
+                    return gap(at, "@@ of a value the analysis does not know key by key");
+                };
+                // the merge takes each value from one operand, which its number tells
+                let from = x.vals().len();
+                let number = |i: usize| self.tree.int(i32::try_from(i).unwrap_or(i32::MAX));
+                let Ok(second) = self.on_keys(y.keys(), |i| number(from + i)) else {
+                    return gap(at, "@@ of a function whose keys TLC does not order");
+                };
+                let covers: Vec<Cover> = x.vals().iter().chain(y.vals()).cloned().collect();
+                numbered = (self.numbered(at, x.keys())?, second);
+                (&numbered.0, &numbered.1, Some(covers))
+            }
         };
         let merged = ops::merge_fcn(self.tree, f, g);
         if let Ok(m) = &merged {
@@ -3660,29 +4945,89 @@ impl<'a> Kit<'a> {
             let keys = keys.len();
             proven(at, Operation::Grow(keys as u64), None, max_set_size)?;
         }
-        self.canon(at, merged, cx)
+        let merged = self.canon(at, merged, cx)?;
+        match covers {
+            None => Ok(merged),
+            Some(covers) => merged.bind(|m, c| {
+                Ok(Flow::val(
+                    self.placed(at, &Self::exact(at, &m)?, &covers)?,
+                    c,
+                ))
+            }),
+        }
     }
 
-    /// The value at `key` of the canonical function `f`, as EXCEPT selects it: none where the
-    /// key is outside the domain (TLC then leaves the function as it is and never evaluates
-    /// the new value), and TLC's error where `f` is no function
+    /// Where EXCEPT puts a value in `f` at `key`, with the value there: none where the key is
+    /// outside the domain (TLC then leaves the function as it is and never evaluates the new
+    /// value), and TLC's error where `f` is no function
     pub fn select<'p>(
         &self,
         at: &Expr,
         f: &Val,
         key: &Val,
         cx: Cx<'p>,
-    ) -> R<Flow<'p, Option<CanonValue>>> {
-        let (Val::Canon(g), Val::Canon(k)) = (f, key) else {
-            return gap(at, "EXCEPT on a value not held exactly");
-        };
-        match g.node() {
-            Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => {}
-            Node::Str(_) => return gap(at, "EXCEPT on a string"),
-            Node::Bool(_) | Node::Int(_) | Node::Model(_) | Node::Set(_) => {
-                return Ok(Flow::fault(at, &cx));
+    ) -> R<Flow<'p, Option<Selected>>> {
+        match f {
+            Val::Canon(g) => match g.node() {
+                Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => {}
+                Node::Str(_) => return gap(at, "EXCEPT on a string"),
+                Node::Bool(_) | Node::Int(_) | Node::Model(_) | Node::Set(_) => {
+                    return Ok(Flow::fault(at, &cx));
+                }
+            },
+            Val::Seq { len, elem } => {
+                let Some(i) = Self::ints(key) else {
+                    return gap(at, "EXCEPT on a sequence at a key that is no integer");
+                };
+                let mut out = Flow::empty();
+                if i.min() < 1 || i.max() > len.min() {
+                    out = out.union(Flow::ret(None, cx.clone()));
+                }
+                if i.max() >= 1 && i.min() <= len.max() {
+                    let old = self.elems(at, elem, cx)?;
+                    out = out.union(old.map(|old| {
+                        Some(Selected {
+                            place: Place::Somewhere,
+                            old,
+                        })
+                    }));
+                }
+                return Ok(out);
+            }
+            Val::Keyed(_) => {}
+            Val::Int(_) | Val::Set { .. } => return Ok(Flow::fault(at, &cx)),
+            Val::Atoms(_) | Val::Lazy(_) => {
+                return gap(at, "EXCEPT on a value not held exactly");
             }
         }
+        let Some(row) = Self::row(f) else {
+            return gap(
+                at,
+                "EXCEPT on a value the analysis does not know key by key",
+            );
+        };
+        self.key_number(at, row.keys(), key, cx)?.bind(|i, c| {
+            let Some(i) = i else {
+                return Ok(Flow::ret(None, c));
+            };
+            Ok(self.held(&row.vals()[i], c).map(|old| {
+                Some(Selected {
+                    place: Place::Key(i),
+                    old,
+                })
+            }))
+        })
+    }
+
+    /// The number of `key` among `keys`, as EXCEPT looks it up: none outside them
+    fn key_number<'p>(
+        &self,
+        at: &Expr,
+        keys: &Keys,
+        key: &Val,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Option<usize>>> {
+        let g = &self.numbered(at, keys)?;
         let dom = match ops::domain::<_, OpError>(self.tree, g) {
             Ok(d) => d,
             Err(e) => {
@@ -3690,6 +5035,41 @@ impl<'a> Kit<'a> {
                     Failed::Fault => Ok(Flow::fault(at, &cx)),
                     Failed::Halt(h) => Err(h),
                 };
+            }
+        };
+        let k = match key {
+            Val::Canon(k) => k,
+            // each key the interval holds, and any integer outside the domain
+            Val::Int(iv) => {
+                let Node::Set(ms) = dom.node() else {
+                    return gap(at, "a function whose domain is no set");
+                };
+                let mut out = Flow::empty();
+                let mut inside: i128 = 0;
+                for (i, m) in ms.iter().enumerate() {
+                    let Node::Int(n) = m.node() else {
+                        return gap(at, "an integer key against a domain of another kind");
+                    };
+                    if (iv.min()..=iv.max()).contains(&i64::from(n)) {
+                        inside += 1;
+                        out = out.union(Flow::ret(Some(i), cx.clone()));
+                    }
+                }
+                if inside < i128::from(iv.max()) - i128::from(iv.min()) + 1 {
+                    out = out.union(Flow::ret(None, cx));
+                }
+                return Ok(out);
+            }
+            Val::Atoms(vs) => {
+                let mut out = Flow::empty();
+                for v in vs.iter() {
+                    let one = Val::Canon(v.clone());
+                    out = out.union(self.key_number(at, keys, &one, cx.clone())?);
+                }
+                return Ok(out);
+            }
+            Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_) => {
+                return gap(at, "EXCEPT at a key not held exactly");
             }
         };
         match ops::mem::<_, OpError>(self.tree, k, &dom) {
@@ -3718,7 +5098,7 @@ impl<'a> Kit<'a> {
                 ),
             },
             Ok(true) => match ops::apply::<_, OpError>(self.tree, g, k) {
-                Ok(v) => Ok(Flow::ret(Some(v), cx)),
+                Ok(i) => Ok(Flow::ret(Some(Self::number(at, &Val::Canon(i))?), cx)),
                 Err(e) => match op_failed(at, e) {
                     Failed::Fault => Ok(Flow::fault(at, &cx)),
                     Failed::Halt(h) => Err(h),
@@ -3731,26 +5111,68 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// `[f EXCEPT ![key] = v]` where `key` is in `f`'s domain
+    /// `v` as each path of `news` updates it, `v` itself on a path whose key is outside its
+    /// domain. Where `v` is not held exactly, the paths that differ only in the value they put
+    /// at one place are taken as one that puts any of them, so updates do not multiply paths
     pub fn except<'p>(
         &self,
         at: &Expr,
-        f: &CanonValue,
-        key: &CanonValue,
         v: &Val,
-        cx: Cx<'p>,
+        news: Flow<'p, Option<Update>>,
     ) -> R<Flow<'p, Val>> {
-        let Val::Canon(v) = v else {
-            return gap(at, "EXCEPT with a value not held exactly");
+        let news = match v {
+            Val::Canon(_) => news,
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => news.merged(),
         };
-        self.canon(at, ops::except(self.tree, f, key, v), cx)
+        news.bind_with(|new, facts, cx| match new {
+            None => Ok(self.bound(v, facts, cx)),
+            Some(new) => Ok(Flow::val(self.updated(at, v, new)?, cx).with_facts(|_| facts)),
+        })
+    }
+
+    fn updated(&self, at: &Expr, f: &Val, new: Update) -> R<Val> {
+        let Update { place, new } = new;
+        match (place, f) {
+            (Place::Key(i), f) => {
+                let Some(row) = Self::row(f) else {
+                    return gap(
+                        at,
+                        "EXCEPT on a value the analysis does not know key by key",
+                    );
+                };
+                Ok(self.keyed(row.replaced(i, new)))
+            }
+            (Place::Somewhere, Val::Seq { len, elem }) => {
+                let parts = elem.as_deref().cloned().into_iter().chain([new]);
+                self.seq_val(at, *len, parts.collect())
+            }
+            (
+                Place::Somewhere,
+                Val::Canon(_)
+                | Val::Int(_)
+                | Val::Set { .. }
+                | Val::Keyed(_)
+                | Val::Atoms(_)
+                | Val::Lazy(_),
+            ) => gap(at, "EXCEPT at an unknown key of a value known key by key"),
+        }
     }
 
     /// The canonical value of `v` where the analysis holds it exactly
     pub fn exact(at: &Expr, v: &Val) -> R<CanonValue> {
         match v {
             Val::Canon(c) => Ok(c.clone()),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => gap(
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => gap(
                 at,
                 "a value not held exactly where its exact value is needed",
             ),
@@ -3762,7 +5184,8 @@ impl<'a> Kit<'a> {
     /// `\E` (or `\A` where `forall`) over members whose bodies gave `bodies`, as TLC may
     /// evaluate them in any order the set's Java form enumerates: true where some (every)
     /// member may give it, false where every (some) member may, and TLC's error where a body
-    /// may fail before the answer is settled
+    /// may fail before the answer is settled. A path no member decided evaluated every one of
+    /// them, so it knows what all their comparisons proved
     pub fn quantify<'p>(
         &self,
         at: &Expr,
@@ -3773,32 +5196,47 @@ impl<'a> Kit<'a> {
         let mut effects = EffectSummary::default();
         let mut fault = false;
         let (mut some_decides, mut all_continue) = (false, true);
+        let mut proved = cx.guards.clone();
         for b in bodies {
             let s = b.summary();
             effects = effects.join(s.effects);
             fault |= s.may_fault;
             let (mut decides, mut continues) = (false, false);
-            for (r, _) in b.returns() {
+            let mut each: Option<Guards> = None;
+            for (r, c) in b.returns() {
                 match r.holds() != forall {
                     true => decides = true,
-                    false => continues = true,
+                    false => {
+                        continues = true;
+                        each = Some(match each {
+                            Some(g) => g.either(&c.guards),
+                            None => c.guards,
+                        });
+                    }
                 }
             }
+            proved = each.map_or(proved.clone(), |g| proved.meet(&g));
             some_decides |= decides;
             all_continue &= continues;
         }
         let cx = cx.effect(effects);
-        let mut out = match fault {
+        let out = match fault {
             true => Flow::fault(at, &cx),
             false => Flow::empty(),
         };
         // `\E`'s deciding value is TRUE, `\A`'s is FALSE
-        out = out.union(self.either(
+        let out = out.union(self.either(
             if forall { all_continue } else { some_decides },
             if forall { some_decides } else { all_continue },
             cx,
         ));
-        out
+        out.guards_with(|v, cx| {
+            let holds = matches!(v, Val::Canon(c) if matches!(c.node(), Node::Bool(true)));
+            match holds == forall {
+                true => proved.clone(),
+                false => cx.guards.clone(),
+            }
+        })
     }
 
     /// `CHOOSE x \in S : P` over members whose predicates gave `bodies`: any member whose
@@ -3888,6 +5326,143 @@ impl<'a> Kit<'a> {
         }
     }
 
+    /// The members a set filter keeps, each test given by `parts`: one path for each choice of
+    /// up to [`UNSURE_LIMIT`] members whose test may go either way, past which the set is known
+    /// by its size
+    pub fn kept<'p>(
+        &self,
+        at: &Expr,
+        members: Vec<CanonValue>,
+        parts: Vec<Flow<'p, BooleanResult>>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let mut sure = Vec::new();
+        let mut unsure = Vec::new();
+        for (m, part) in members.into_iter().zip(parts) {
+            let s = part.summary();
+            if s.effects.any() {
+                return gap(at, "a construct whose parts print or write registers");
+            }
+            if s.may_fault {
+                return gap(
+                    at,
+                    "a construct TLC evaluates on demand, whose part may fail where demanded",
+                );
+            }
+            let answers: Vec<bool> = part.returns().map(|(t, _)| t.holds()).collect();
+            match (answers.contains(&true), answers.contains(&false)) {
+                (true, true) => unsure.push(m),
+                (true, false) => sure.push(m),
+                (false, true) => {}
+                (false, false) => return gap(at, "a set filter whose test has no value"),
+            }
+        }
+        if unsure.len() <= UNSURE_LIMIT {
+            let mut out = Flow::empty();
+            for choice in 0..1usize << unsure.len() {
+                let chosen = unsure
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| choice >> i & 1 == 1)
+                    .map(|(_, m)| m);
+                let members = sure.iter().chain(chosen).cloned().collect();
+                out = out.union(self.collected(at, members, cx.clone())?);
+            }
+            return Ok(out);
+        }
+        let least = i64::try_from(sure.len()).unwrap_or(INT_MAX);
+        let most = i64::try_from(sure.len() + unsure.len()).unwrap_or(INT_MAX);
+        let members = sure.into_iter().chain(unsure).map(Val::Canon);
+        Ok(Flow::val(
+            Val::Set {
+                card: Iv::closed(least, most),
+                elem: Some(Rc::new(self.joined(at, members)?)),
+            },
+            cx,
+        ))
+    }
+
+    /// The sequence `SelectSeq` keeps, each of `runs` the elements of as many positions as its
+    /// interval says and what the test makes of them
+    pub fn selected<'p>(
+        &self,
+        at: &Expr,
+        runs: Vec<(Iv, Flow<'p, (Val, BooleanResult)>)>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let one = Iv::closed(1, 1);
+        let mut fails = Flow::empty();
+        let (mut least, mut most) = (0i64, 0i64);
+        let mut kept: Vec<Cover> = Vec::new();
+        let mut placed = true;
+        for (times, tested) in runs {
+            let s = tested.summary();
+            if s.effects.any() {
+                return gap(at, "SelectSeq whose test prints or writes registers");
+            }
+            if s.may_fault {
+                fails = fails.union(Flow::fault(at, &cx));
+            }
+            let answers = tested.returns().map(|(v, _)| v);
+            let (yes, no): (Vec<_>, Vec<_>) = answers.partition(|(_, t)| t.holds());
+            if yes.is_empty() && no.is_empty() && times.min() > 0 {
+                return Ok(fails);
+            }
+            placed &= times == one && (yes.is_empty() || no.is_empty());
+            if yes.is_empty() {
+                continue;
+            }
+            most = most.saturating_add(times.max());
+            if no.is_empty() {
+                least = least.saturating_add(times.min());
+            }
+            kept.push(self.joined(at, yes.into_iter().map(|(v, _)| v))?);
+        }
+        let out = match placed {
+            true => self.positions(at, kept)?,
+            false => self.seq_val(at, Iv::closed(least, most), kept)?,
+        };
+        Ok(fails.union(Flow::val(out, cx)))
+    }
+
+    /// [`Self::each_member`] of a function's entries, each held by one cover of every value it
+    /// may take
+    pub fn each_entry<'p>(
+        &self,
+        at: &Expr,
+        lazy: bool,
+        parts: Vec<Flow<'p, Val>>,
+        cx: Cx<'p>,
+        build: impl FnOnce(Vec<Cover>, Cx<'p>) -> R<Flow<'p, Val>>,
+    ) -> R<Flow<'p, Val>> {
+        let covers = parts
+            .into_iter()
+            .map(|p| {
+                let mut out: Vec<Outcome<'p, Cover>> = Vec::new();
+                let mut vals = Vec::new();
+                let mut path = None;
+                for o in p.0 {
+                    match o {
+                        Outcome::Return(v, cx, facts) => {
+                            if cx.effects.any() {
+                                return gap(at, "a construct whose parts print or write registers");
+                            }
+                            vals.push(v);
+                            path = Some((cx, facts));
+                        }
+                        Outcome::Fault(e, fx) => out.push(Outcome::Fault(e, fx)),
+                        Outcome::Prune(fx) => out.push(Outcome::Prune(fx)),
+                    }
+                }
+                if let Some((cx, facts)) = path {
+                    out.push(Outcome::Return(self.joined(at, vals)?, cx, facts));
+                }
+                Ok(Flow(out))
+            })
+            .collect::<R<Vec<_>>>()?;
+        self.each_member(at, lazy, covers, cx, build)
+    }
+
     // ---- TLC module ----
 
     /// `Print(out, val)`: prints both and returns `val`
@@ -3926,7 +5501,12 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => false,
             },
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => false,
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => false,
         };
         if holds {
             return Ok(self.boolean(true, cx));
@@ -3974,7 +5554,12 @@ impl<'a> Kit<'a> {
                     return identity(at, "ToString of a compound value");
                 }
             },
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => {
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => {
                 return gap(at, "ToString of a value not held exactly");
             }
         };
@@ -3997,7 +5582,7 @@ impl<'a> Kit<'a> {
             },
             Val::Lazy(_) => Ok(Flow::val(Val::Lazy(Lazy::SeqOf(Box::new(s.clone()))), cx)
                 .with_facts(|_| SetFacts::infinite(None))),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Atoms(_) => {
                 gap(at, "Seq of a set not held exactly")
             }
         }
@@ -4037,8 +5622,16 @@ impl<'a> Kit<'a> {
                 }
                 return Ok(out);
             }
-            Val::Lazy(_) => return gap(at, "a variable drawn from an infinite set"),
-            Val::Int(_) | Val::Seq { .. } => return Ok(Flow::fault(at, &cx)),
+            Val::Lazy(l) => {
+                return unlisted(
+                    at,
+                    l,
+                    "a variable drawn from a set the analysis does not list",
+                );
+            }
+            Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => {
+                return Ok(Flow::fault(at, &cx));
+            }
         };
         if picks.is_empty() {
             return Ok(Flow(vec![Outcome::Prune(cx.effects)]));

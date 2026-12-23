@@ -11,7 +11,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::JavaOperator;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
@@ -71,12 +71,13 @@ impl<'a> Spec<'a> {
         }
         // a subset test against a set membership tests by its definition, or of a set TLC
         // lists in an order of its own, walks the left set's members one at a time in TLC's
-        // order
+        // order. An interval and a product stay unlisted: TLC tests each member by its bounds
+        // and by its components
         if let (B::Subseteq, [left, right]) = (b, args) {
             let shape = member_shape(self.input, right, env.clone());
             if matches!(
                 right.kind,
-                warpspec_sema::hir::ExprKind::Builtin(B::Range, _)
+                ExprKind::Builtin(B::Range, _) | ExprKind::Product(_)
             ) || shape.walks_fields()
                 || self.tests_subsets(&shape)
                 || self.set_facts(left).listing != Listing::Canonical
@@ -208,11 +209,7 @@ impl<'a> Spec<'a> {
             B::AtAt => self.computed(&vals, "a merge of functions", id, |s, v| {
                 ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
             }),
-            B::SubSeq => self.computed(&vals, "SubSeq", id, |s, v| {
-                let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
-                let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
-                ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
-            }),
+            B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
             B::TlcEval => Ok(arg(0)),
             B::Print => {
                 // TLC prints both arguments and returns the second
@@ -800,6 +797,68 @@ impl<'a> Spec<'a> {
         Ok(self.b.bind(CoreExpr::Unary(op, s), sort))
     }
 
+    /// `SubSeq(s, m, n)`, its positions walked up to the longest result the analysis proved
+    fn sub_seq(&mut self, s: CoreVal, m: CoreVal, n: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let vals = [s, m, n];
+        if all_static(&vals).is_some() {
+            return self.computed(&vals, "SubSeq", id, |s, v| {
+                let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
+                let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
+                ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
+            });
+        }
+        let [s, m, n] = vals;
+        if !is_sequence(&sorts::of(&s)) {
+            return unsupported("SubSeq of a value whose sort is no sequence");
+        }
+        let Some(&cap) = id.and_then(|id| self.applications.sequence_walks.get(&id)) else {
+            return unsupported("SubSeq without a proved result length");
+        };
+        let one = CoreVal::Static(self.tree.int(1));
+        let len = match &s {
+            CoreVal::Static(v) => {
+                let n = self.op(ops::len(self.tree, v), FaultCause::ModuleError, id)?;
+                let Ok(n) = i32::try_from(n) else {
+                    return unsupported("a length past 32 bits");
+                };
+                CoreVal::Static(self.tree.int(n))
+            }
+            CoreVal::Dynamic(..) => self
+                .b
+                .bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int),
+        };
+        // TLC tests that both bounds are integers, in this order, before it returns the empty
+        // sequence, and that before it tests either against the domain
+        let m = self.integer(m, FaultCause::ModuleError, id)?;
+        let n = self.integer(n, FaultCause::ModuleError, id)?;
+        let empty = self.compare(CoreBinOp::Gt, m.clone(), n.clone(), id)?;
+        let inside = self.short(false, empty.clone(), |b| {
+            let from = b.compare(CoreBinOp::Ge, m.clone(), one.clone(), id)?;
+            b.short(true, from, |b| b.compare(CoreBinOp::Le, n.clone(), len, id))
+        })?;
+        self.check(
+            inside,
+            FaultCause::ModuleError,
+            "A bound of SubSeq is outside the domain of its sequence".into(),
+            id,
+        )?;
+        // the bounds of an empty result may lie too far apart to subtract
+        let taken = self.cond(
+            empty,
+            |b| Ok(CoreVal::Static(b.tree.int(0))),
+            |b| {
+                let span = b.arith(CoreBinOp::Sub, n, m.clone(), id)?;
+                b.arith(CoreBinOp::Add, span, one.clone(), id)
+            },
+        )?;
+        self.sequence_walk(taken, cap, id, |b, i, acc| {
+            let past = b.arith(CoreBinOp::Add, m.clone(), i, id)?;
+            let at = b.arith(CoreBinOp::Sub, past, one.clone(), id)?;
+            let x = b.apply(s.clone(), at, id)?;
+            b.extend(true, acc, x, id)
+        })
+    }
+
     /// `lo..hi` as the set of its members. Bounds known only at run time choose them among the
     /// integers the analysis proved the interval `id` may hold, in the ascending order TLC
     /// lists an interval in
@@ -809,8 +868,8 @@ impl<'a> Spec<'a> {
         hi: &CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let lo = self.integer(lo.clone(), id)?;
-        let hi = self.integer(hi.clone(), id)?;
+        let lo = self.integer(lo.clone(), FaultCause::EvalError, id)?;
+        let hi = self.integer(hi.clone(), FaultCause::EvalError, id)?;
         if let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) {
             return self.span(lo.into(), hi.into(), id);
         }
@@ -905,8 +964,8 @@ impl<'a> Spec<'a> {
 
     /// Fold with the startup policy, or guard the wide result before its next use
     fn arith(&mut self, op: CoreBinOp, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
+        let x = self.integer(x, FaultCause::EvalError, id)?;
+        let y = self.integer(y, FaultCause::EvalError, id)?;
         if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {
             let (p, q) = (i64::from(p), i64::from(q));
             let integers = self.input.config.integers;
@@ -967,8 +1026,8 @@ impl<'a> Spec<'a> {
     /// `\div` (floor division, an error on 0) or `%` (the floor remainder, an error unless the
     /// divisor is positive)
     fn divide(&mut self, div: Division, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
+        let x = self.integer(x, FaultCause::EvalError, id)?;
+        let y = self.integer(y, FaultCause::EvalError, id)?;
         match (static_int(&x), static_int(&y), div) {
             (Some(p), Some(q), _) => {
                 return self.integer_result(
@@ -1013,8 +1072,8 @@ impl<'a> Spec<'a> {
 
     /// `x ^ y` on values known at compile time
     fn power(&mut self, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
+        let x = self.integer(x, FaultCause::EvalError, id)?;
+        let y = self.integer(y, FaultCause::EvalError, id)?;
         let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) else {
             return unsupported("an exponent of values known only at run time");
         };

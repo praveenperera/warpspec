@@ -54,6 +54,9 @@ use crate::pipeline::symmetry::Group;
 /// States the walk visits one by one before it keeps covers instead
 const STATE_LIMIT: usize = 20_000;
 
+/// Pre-states a round enumerates before it reads functions key by key rather than one by one
+const FUNCTION_LIMIT: usize = 32;
+
 /// Rounds over covers before a growing bound is widened
 const WIDEN_AFTER: u32 = 3;
 
@@ -61,8 +64,8 @@ const WIDEN_AFTER: u32 = 3;
 /// limit some comparison sets
 const LIMIT_AFTER: u32 = 16;
 
-/// Rounds over covers before integers still held one by one, and still growing, are held by
-/// their bounds, which leaves the rounds after it to settle them
+/// Rounds over covers before values still held one by one, and still growing in number, are
+/// held by their shape, which leaves the rounds after it to settle them
 const OPEN_AFTER: u32 = 56;
 
 /// Rounds over covers before the solve gives up
@@ -116,7 +119,12 @@ fn exact(st: &[Val]) -> Option<Vec<CanonValue>> {
     st.iter()
         .map(|v| match v {
             Val::Canon(c) => Some(c.clone()),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+            Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_) => None,
         })
         .collect()
 }
@@ -400,6 +408,41 @@ impl<'p> Solver<'_, 'p> {
         self.all_may_hold(&checks.constraints, || Cx::state(held.clone()))
     }
 
+    /// The state `st` with each value within what the state constraints that keep it prove of
+    /// the integers they compare, none where they discard it
+    fn constrained_within(&mut self, st: &Made) -> R<Option<Made>> {
+        let checks = &self.input.checks;
+        let mut st = st.clone();
+        for p in &checks.constraints {
+            let held = self.as_assigned(&st);
+            let f = self.rules.root().constraint(p.expr, Cx::state(held))?;
+            let mut within: Vec<Option<Cover>> = vec![None; self.nvars];
+            let mut keeps = false;
+            for (_, cx) in f.returns().filter(|(b, _)| b.holds()) {
+                keeps = true;
+                let values = self.rules.narrowed(&cx);
+                let values = values.into_iter().collect::<Option<Vec<Val>>>();
+                let Some(values) = values else {
+                    return gap(
+                        p.expr,
+                        "a constraint on a state with an unassigned variable",
+                    );
+                };
+                join_into(p.expr, &mut within, &values)?;
+            }
+            if !keeps {
+                return Ok(None);
+            }
+            for (value, cover) in st.values.iter_mut().zip(within) {
+                // several paths may leave no one value that covers them all
+                if let Some([one]) = cover.as_ref().map(Cover::choices).as_deref() {
+                    *value = one.clone();
+                }
+            }
+        }
+        Ok(Some(st))
+    }
+
     /// Whether the action constraints may keep the step from the kept state `pre` to
     /// `post`, which TLC has not fingerprinted yet
     fn action_constrained(&mut self, pre: &Made, post: &Made) -> R<bool> {
@@ -436,7 +479,9 @@ impl<'p> Solver<'_, 'p> {
                     u32::try_from(card.hi.max(0)).unwrap_or(u32::MAX)
                 }
                 Val::Set { .. } => continue,
-                Val::Int(_) | Val::Seq { .. } | Val::Lazy(_) => continue,
+                Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) | Val::Lazy(_) => {
+                    continue;
+                }
             };
             let n = self.kept_sets.entry(VarId::from_index(i)).or_default();
             *n = (*n).max(count);
@@ -662,8 +707,11 @@ impl<'p> Solver<'_, 'p> {
             for pre in pre_states(next, &kept)? {
                 let pre = self.joined(pre);
                 for post in self.successors(&pre)? {
-                    if self.constrained(&post)? && self.action_constrained(&pre, &post)? {
-                        join_into(next, &mut grown, &post.values)?;
+                    let Some(kept) = self.constrained_within(&post)? else {
+                        continue;
+                    };
+                    if self.action_constrained(&pre, &post)? {
+                        join_into(next, &mut grown, &kept.values)?;
                     }
                 }
             }
@@ -763,17 +811,20 @@ fn holds_somewhere(f: Flow<'_, super::transfer::BooleanResult>) -> bool {
     f.returns().any(|(b, _)| b.holds())
 }
 
-/// The states the covers allow, as a product of each variable's choices, the widest exact
-/// cover generalized while there are more than [`STATE_LIMIT`]
+/// The states the covers allow, as a product of each variable's choices: the widest exact
+/// cover of functions is generalized while there are more than [`FUNCTION_LIMIT`], since each
+/// key keeps its own values, and the widest of any kind while there are more than
+/// [`STATE_LIMIT`]
 fn pre_states(at: &Expr, covers: &[Cover]) -> R<Vec<Vec<Val>>> {
     let mut covers = covers.to_vec();
     loop {
         let size = covers
             .iter()
             .try_fold(1usize, |n, c| n.checked_mul(c.width()));
-        if size.is_some_and(|n| n <= STATE_LIMIT) {
+        if size.is_some_and(|n| n <= FUNCTION_LIMIT) {
             break;
         }
+        let few = size.is_some_and(|n| n <= STATE_LIMIT);
         let mut order: Vec<usize> = (0..covers.len())
             .filter(|&i| covers[i].width() > 1)
             .collect();
@@ -782,11 +833,15 @@ fn pre_states(at: &Expr, covers: &[Cover]) -> R<Vec<Vec<Val>>> {
         for i in order {
             if let Ok(c) = covers[i].coarsen()
                 && c.width() < covers[i].width()
+                && (!few || matches!(c, Cover::Keyed(_)))
             {
                 covers[i] = c;
                 coarsened = true;
                 break;
             }
+        }
+        if !coarsened && few {
+            break;
         }
         if !coarsened {
             return gap(

@@ -20,7 +20,7 @@ fn functions_on_a_growing_interval() {
     Case::regress("MapZSeq", "MapZSeqTrace").declines(
         violated("Bad"),
         (277, 280, 3),
-        Decline::Resource,
+        Decline::Identity,
     );
 }
 
