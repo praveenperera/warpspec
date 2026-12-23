@@ -2539,6 +2539,51 @@ fn spec_parts_inside_let_match_tlc() {
             "",
             CYCLE,
         ),
+        // a definition before the one a RECURSIVE declares may name it
+        case(
+            "RecursiveLater",
+            r"Spec == LET RECURSIVE Q P == Q Q == Init /\ [][Next]_x IN P",
+            "",
+            TWO,
+        ),
+        case(
+            "RecursiveLaterChain",
+            r"Spec == LET RECURSIVE Q O == Q P == O Q == Init /\ [][Next]_x IN P",
+            "",
+            TWO,
+        ),
+        case(
+            "RecursiveCycleAlone",
+            r"Spec == LET RECURSIVE L L == L IN (Init /\ L) /\ [][Next]_x",
+            "",
+            CYCLE,
+        ),
+        // TLC sees through no RECURSIVE operator that takes arguments, so one that holds the
+        // whole formula gives it no initial predicate, while one of state level is a predicate
+        case(
+            "RecursiveOperator",
+            "RECURSIVE F(_)\nF(a) == Init /\\ [][Next /\\ a]_x\nSpec == F(TRUE)",
+            "",
+            Stops(151, "did not specify the initial state predicate"),
+        ),
+        case(
+            "RecursiveOperatorLocal",
+            r"Spec == LET RECURSIVE F(_) F(a) == Init /\ [][Next /\ a]_x IN F(TRUE)",
+            "",
+            Stops(151, "did not specify the initial state predicate"),
+        ),
+        case(
+            "RecursiveOperatorState",
+            "RECURSIVE F(_)\nF(a) == x = a\nSpec == F(0) /\\ [][Next]_x",
+            "",
+            TWO,
+        ),
+        case(
+            "RecursiveOperatorCycle",
+            "RECURSIVE F(_)\nF(a) == F(a)\nSpec == F(TRUE)",
+            "",
+            Refused("evaluation recursed deeper"),
+        ),
         // fairness and other assumptions; without WF the spec may stutter
         interpreted(
             "Weak",
@@ -2807,6 +2852,38 @@ fn spec_parts_inside_let_match_tlc() {
             "",
             CAST,
         ),
+        case(
+            "CastMethod",
+            "F(Op(_)) == Init /\\ [][Op(\"a\")]_x\nSpec == F(PrintT)",
+            "",
+            CAST,
+        ),
+        // a definition of the spec named as a Java method of a module it does not extend is
+        // its own, and a module's definition with no method is seen through as one
+        case(
+            "MethodNamePassed",
+            "Head(k) == x' = k - x\nF(Op(_)) == Init /\\ [][Op(1)]_x\nSpec == F(Head)",
+            INV,
+            Fails("Head"),
+        ),
+        case(
+            "MethodNameApplied",
+            "Head(k) == Init /\\ [][x' = k - x]_x\nSpec == Head(1)",
+            "",
+            TWO,
+        ),
+        case(
+            "MethodNameFalse",
+            "Head(k) == k\nSpec == Init /\\ [][Next]_x /\\ Head(FALSE)",
+            "",
+            Stops(151, "The spec is trivially false because FALSE is false."),
+        ),
+        case(
+            "ModuleDefinition",
+            "RT == INSTANCE RealTime WITH now <- x\nSpec == Init /\\ [][Next]_x /\\ RT!RTnow(0)",
+            "",
+            Refused("two [][Next]_vars parts"),
+        ),
         // it finds a symbol of the language in a table of its own instead
         case(
             "LanguageSymbol",
@@ -2854,11 +2931,55 @@ fn spec_parts_inside_let_match_tlc() {
             "CONSTANT C = 2\n",
             Holds(2, 13, 2),
         ),
-        // unless an argument fails to evaluate, which the loader cannot tell of every one
+        // where every argument evaluates, and every set it depends on
         case(
-            "AliasUncertain",
+            "AliasComputed",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E p \\in 1..2 : L(p + 1)]_x\nSpec == F(Next)",
+            "",
+            Holds(2, 13, 2),
+        ),
+        case(
+            "AliasDependent",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E i \\in {1, 2} : \\E p \\in 1..i : L(p)]_x\nSpec == F(Next)",
+            "",
+            Holds(2, 19, 2),
+        ),
+        case(
+            "AliasThrough",
+            "F(a, S) == LET M(k) == (Next /\\ k = k) \\/ a L(k) == \\E j \\in 1..k : M(j)\n           \
+             IN Init /\\ [][\\E p \\in S : L(p)]_x\nSpec == F(Next, 1..2)",
+            "",
+            Holds(2, 19, 2),
+        ),
+        case(
+            "AliasEmpty",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E p \\in {} : L(1 \\div 0)]_x\nSpec == F(Next)",
+            "CHECK_DEADLOCK FALSE\n",
+            Holds(1, 1, 1),
+        ),
+        // the call alone is the action where one fails, and an effect shows how often it runs
+        case(
+            "AliasUnread",
             "F(a) == LET L(k) == (Next /\\ TRUE) \\/ (x > 5 /\\ k = 1) \\/ a\n        \
-             IN Init /\\ [][L(CHOOSE y \\in {1} : y = 2)]_x\nSpec == F(Next)",
+             IN Init /\\ [][\\E p \\in 1..2 : L(1 \\div (p - 1))]_x\nSpec == F(Next)",
+            "",
+            Refused("TLC splits in part"),
+        ),
+        case(
+            "AliasFails",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E p \\in 1..2 : L(CHOOSE y \\in {} : TRUE)]_x\nSpec == F(Next)",
+            "",
+            Refused("TLC splits in part"),
+        ),
+        case(
+            "AliasSetFails",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E i \\in {1, 2} : \\E p \\in 1..(1 \\div (i - 1)) : L(p)]_x\nSpec == F(Next)",
+            "",
+            Refused("TLC splits in part"),
+        ),
+        case(
+            "AliasEffect",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E p \\in 1..2 : L(PrintT(p))]_x\nSpec == F(Next)",
             "",
             Refused("TLC splits in part"),
         ),
@@ -2911,6 +3032,34 @@ fn spec_parts_inside_let_match_tlc() {
                 &[A; 12],
             )
         },
+        printing(
+            "EffectRecursive",
+            r#"Spec == LET RECURSIVE L L == PrintT("a") IN (Init /\ (L \/ L) /\ L = L) /\ [][Next]_x"#,
+            TWO,
+            &[A; 3],
+        ),
+        printing(
+            "EffectRecursiveLater",
+            r#"Spec == LET RECURSIVE Q R == Q Q == PrintT("a") IN (Init /\ (R \/ R) /\ R = R) /\ [][Next]_x"#,
+            TWO,
+            &[A; 3],
+        ),
+        Case {
+            cfg: FAIR,
+            ..printing(
+                "EffectRecursiveFair",
+                "Spec == LET RECURSIVE L L == PrintT(\"a\")\n        \
+                 IN Init /\\ [][Next]_x /\\ WF_x(Next /\\ L /\\ L)",
+                TWO,
+                &[A; 12],
+            )
+        },
+        case(
+            "EffectRecursiveCycle",
+            r#"Spec == LET RECURSIVE L L == PrintT("a") /\ L IN (Init /\ L) /\ [][Next]_x"#,
+            "",
+            CYCLE,
+        ),
         // while an operator the action applies keeps the value of its own argument
         printing(
             "EffectKept",
