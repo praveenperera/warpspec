@@ -7,7 +7,7 @@
 //! write nobody made, so such a read stops the build rather than guess
 
 use super::{CheckEffects, Engine, Path, Plan, Prepared, Run, eligibility, lower_decline, prepare};
-use crate::cache::{CodeUse, Keyed, Store};
+use crate::cache::{CodeUse, Store};
 use crate::report;
 use crate::request::{Backend, Cpu, Mode, Request};
 use std::path::Path as FilePath;
@@ -105,7 +105,13 @@ pub(super) fn run(
         }
         (_, Backend::Cpu(cpu) | Backend::Automatic { cpu, .. }) => match cpu {
             Cpu::Auto | Cpu::Jit => Engine::Jit,
-            Cpu::Rustc => Engine::Rustc,
+            Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Engine::Rustc,
+            Cpu::Rustc => {
+                return output.stop(Stop::Unsupported(
+                    "--build-only --cpu-backend rustc with the cache off, which keeps no runner"
+                        .into(),
+                ));
+            }
             Cpu::Interp => {
                 return output.stop(Stop::Unsupported(
                     "--build-only has nothing to build for the interpreter".into(),
@@ -185,11 +191,16 @@ fn build(
     };
     match prepared {
         Prepared::Jit(_, code) => Ok(code),
-        Prepared::Rustc(source) => keyed
-            .as_ref()
-            .filter(|keyed: &&Keyed<'_>| keyed.keeps_runners())
-            .map(|keyed| keyed.runner(&source).map(|held| held.code.clone()))
-            .transpose()
-            .map_err(|e| Stop::Fault(format!("build the rustc runner: {e:#}"))),
+        // the runner is compiled only into its cache entry, so nothing is built without one
+        Prepared::Rustc(source) => {
+            let keyed = keyed
+                .as_ref()
+                .filter(|keyed| keyed.keeps_runners())
+                .ok_or_else(|| declined("the cache has no entry to keep the runner in".into()))?;
+            let runner = keyed
+                .runner(&source)
+                .map_err(|e| Stop::Fault(format!("build the rustc runner: {e:#}")))?;
+            Ok(Some(runner.code.clone()))
+        }
     }
 }

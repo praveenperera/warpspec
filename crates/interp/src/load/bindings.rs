@@ -14,6 +14,7 @@ use warpspec_sema::overrides::JavaOverride;
 use warpspec_sema::resolve::{References, SiteBinding, Target};
 use warpspec_sema::scopes::Scopes;
 use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, QualifiedName};
+use warpspec_syntax::resolved::DeclKey;
 
 use super::{L, Loader, config, refused_reference, unsupported, value_err};
 use crate::value::{Dom, Items, Value};
@@ -31,10 +32,18 @@ pub(super) struct Bindings<'a> {
     /// ordinary sites and an INSTANCE substitutes at the instantiating module, so the binding
     /// pass looks each occurrence up where it is written. It decides no meaning
     cfg_names: HashSet<String>,
+    /// The constants no cfg value reaches, which modules only `-postCondition` loads declare,
+    /// each with its spelling
+    undefined: HashMap<DeclKey, String>,
 }
 
 impl<'a> Bindings<'a> {
-    pub(super) fn new(scopes: &'a Scopes<'a>, plan: &'a InitialBindings) -> Self {
+    /// The bindings of `plan`, where the spec sees none of the modules named in `option_only`
+    pub(super) fn new(
+        scopes: &'a Scopes<'a>,
+        plan: &'a InitialBindings,
+        option_only: &HashSet<String>,
+    ) -> Self {
         let cfg_names = plan
             .declarations()
             .iter()
@@ -46,10 +55,17 @@ impl<'a> Bindings<'a> {
                     .map(|(_, b)| lowered(b.name()).to_owned()),
             )
             .collect();
+        let undefined = plan
+            .modules()
+            .constants()
+            .filter(|(owner, ..)| option_only.contains(*owner))
+            .map(|(_, key, name)| (key, name.to_owned()))
+            .collect();
         Self {
             scopes,
             plan,
             cfg_names,
+            undefined,
         }
     }
 
@@ -61,13 +77,26 @@ impl<'a> Bindings<'a> {
 
     /// Give implicit arguments the same caller-owned substitution site as explicit WITH
     pub(super) fn implicit(&self, inst: &mut Instance, group: &[Module]) {
-        for n in group.iter().flat_map(|m| &m.constants) {
-            if self.cfg_names.contains(n)
-                && !inst.params.iter().any(|(p, _)| p == n)
-                && !inst.subs.iter().any(|(s, _)| s == n)
-            {
-                inst.subs
-                    .push((n.clone(), Ast::Ident(Name::new(n.as_str()))));
+        for m in group {
+            for n in &m.constants {
+                if inst.params.iter().any(|(p, _)| p == n) {
+                    continue;
+                }
+                let at = inst.subs.iter().position(|(s, _)| s == n);
+                let itself = at.is_none_or(|i| matches!(&inst.subs[i].1, Ast::Ident(y) if y == n));
+                let own = if itself && self.undefined.values().any(|u| u == n) {
+                    // the expansion keeps `F <- F` as the group's own occurrence of F, which
+                    // would read the constant left undefined there and not the caller's F
+                    caller_operator(n, m.constant_arity.get(n).copied().unwrap_or(0))
+                } else if at.is_none() && self.cfg_names.contains(n) {
+                    Ast::Ident(Name::new(n.as_str()))
+                } else {
+                    continue;
+                };
+                match at {
+                    Some(i) => inst.subs[i].1 = own,
+                    None => inst.subs.push((n.clone(), own)),
+                }
             }
         }
     }
@@ -114,6 +143,9 @@ impl<'a> Bindings<'a> {
         };
         for name in &self.cfg_names {
             sites.refs.require_bound(name);
+        }
+        for name in self.undefined.values() {
+            sites.refs.require_seen(name);
         }
         for (i, (d, (owner, _))) in loader.defs.iter().zip(&loader.origins).enumerate() {
             let source = loader
@@ -197,8 +229,19 @@ impl<'a> Sites<'a> {
     /// there means. A declaration as its module wrote it is the loaded namespace's to
     /// implement, so only what a cfg binding or a Java method put in its place is recorded
     fn bind(&mut self, owner: &str, name: &Name) -> L<()> {
-        let Bindings { scopes, plan, .. } = self.bindings;
+        let Bindings {
+            scopes,
+            plan,
+            undefined,
+            ..
+        } = self.bindings;
         let (module, original) = self.writer(owner, name);
+        if plan
+            .symbol(module, original)
+            .is_some_and(|s| undefined.contains_key(&s.key()))
+        {
+            return self.refs.leave_undefined(name).map_err(refused_reference);
+        }
         let resolution = plan.lookup(LookupSite::Occurrence {
             module,
             name: original,
@@ -211,8 +254,15 @@ impl<'a> Sites<'a> {
             Source::Body(id) => plan.bodies().at(id).source() != BodySource::Java,
             // every occurrence of a name the cfg binds somewhere is recorded, so the resolver
             // never reads the bound declaration's in the place of another of its spelling
-            Source::Written | Source::Nothing if self.spelled_like_bound(name, original) => {
+            Source::Written | Source::Nothing
+                if self.spelled_like(name, original, |n| self.refs.requires_bound(n)) =>
+            {
                 return self.bind_written(owner, name, resolution);
+            }
+            Source::Builtin | Source::Written | Source::Nothing
+                if self.spelled_like(name, original, |n| self.refs.requires_seen(n)) =>
+            {
+                return self.refs.read_as_written(name).map_err(refused_reference);
             }
             Source::Builtin | Source::Written | Source::Nothing => {
                 return Ok(());
@@ -251,18 +301,15 @@ impl<'a> Sites<'a> {
     }
 
     /// Whether the occurrence `name`, whose declaration its writer names `original`, ends in
-    /// a spelling the cfg binds somewhere, which the resolver requires every occurrence of to
-    /// be recorded
-    fn spelled_like_bound(&self, name: &str, original: &str) -> bool {
+    /// a spelling the resolver `requires` every occurrence of to be recorded
+    fn spelled_like(&self, name: &str, original: &str, requires: impl Fn(&str) -> bool) -> bool {
         let base = QualifiedName::parse(name).terminal();
         let renamed = self
             .loader
             .renamed
             .get(base)
             .map_or(base, |(_, n)| n.as_str());
-        [name, original, base, renamed]
-            .into_iter()
-            .any(|n| self.refs.requires_bound(n))
+        [name, original, base, renamed].into_iter().any(requires)
     }
 
     /// Records the occurrence `name` written in module `owner`, of a spelling the cfg binds
@@ -330,6 +377,21 @@ impl<'a> Sites<'a> {
             Meaning::Own(_) | Meaning::Variable(_) | Meaning::Absent => return Err(missing()),
         })
     }
+}
+
+/// The caller's `name`, of `arity` arguments, as an argument an INSTANCE substitutes: a
+/// LAMBDA that applies it, or the name alone where it takes none
+fn caller_operator(name: &str, arity: usize) -> Ast {
+    let read = Name::new(name);
+    if arity == 0 {
+        return Ast::Ident(read);
+    }
+    let params: Vec<String> = (1..=arity).map(|i| format!("{name}!{i}")).collect();
+    let args = params
+        .iter()
+        .map(|p| Ast::Ident(Name::new(p.as_str())))
+        .collect();
+    Ast::Lambda(params, Box::new(Ast::Apply(read, args)))
 }
 
 fn builtin(name: &str) -> Option<(BuiltinId, usize)> {

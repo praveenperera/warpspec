@@ -100,6 +100,8 @@ impl SiteBinding {
 enum Reference {
     Bound(SiteBinding),
     LocalOnly(ReferenceError),
+    Undefined,
+    Written,
 }
 
 /// What one occurrence of the lowered trees reads, beneath the lexical frames around it
@@ -109,6 +111,9 @@ pub enum Occurrence {
     Bound(SiteBinding),
     /// A state variable of the root module
     Variable(VarId),
+    /// A constant no cfg value reaches, whose every read is TLC's undefined identifier error,
+    /// whatever else the loaded namespace names so
+    Undefined,
     /// The declaration as its module wrote it, which the loaded namespace implements: no cfg
     /// binding or Java method changes it
     Global,
@@ -122,6 +127,9 @@ pub enum ReferenceError {
     /// An occurrence the binding pass never saw of a name the cfg binds, whose global lookup
     /// could read the written definition in the cfg's place
     UnboundOverride { name: String },
+    /// An occurrence the binding pass never saw of a name some module leaves undefined, whose
+    /// global lookup could read another module's operator in its place
+    UnseenUndefined { name: String },
     /// One occurrence the binding pass met twice, in places that give it different meanings
     Conflicting { name: String },
 }
@@ -135,6 +143,10 @@ impl std::fmt::Display for ReferenceError {
             Self::UnboundOverride { name } => write!(
                 f,
                 "a reference to {name}, which the cfg overrides, that the loader did not bind to its declaration"
+            ),
+            Self::UnseenUndefined { name } => write!(
+                f,
+                "a reference to {name}, a constant no cfg value reaches, that the loader did not bind to its declaration"
             ),
             Self::Conflicting { name } => write!(
                 f,
@@ -152,6 +164,9 @@ pub struct References {
     /// The names, by their unqualified spelling, the cfg binds, so that every occurrence must
     /// be one the binding pass saw
     required: HashSet<String>,
+    /// The names, by their unqualified spelling, that some module declares a constant no cfg
+    /// value reaches, so that every occurrence must be one the binding pass saw
+    undefined: HashSet<String>,
     /// The root module's state variables, which an occurrence the binding pass did not settle
     /// reads before any definition
     vars: HashMap<String, VarId>,
@@ -189,6 +204,28 @@ impl References {
         self.required.contains(unqualified(name))
     }
 
+    /// Require every occurrence of `name`, which some module declares a constant no cfg value
+    /// reaches, to be one the binding pass saw
+    pub fn require_seen(&mut self, name: &str) {
+        self.undefined.insert(unqualified(name).to_owned());
+    }
+
+    /// Whether some module leaves this terminal name undefined
+    pub fn requires_seen(&self, name: &str) -> bool {
+        self.undefined.contains(unqualified(name))
+    }
+
+    /// Record that the occurrence `name` reads a constant no cfg value reaches
+    pub fn leave_undefined(&mut self, name: &Name) -> Result<(), ReferenceError> {
+        self.record(name, Reference::Undefined)
+    }
+
+    /// Record that the occurrence `name`, of a spelling another module leaves undefined, reads
+    /// its declaration as written
+    pub fn read_as_written(&mut self, name: &Name) -> Result<(), ReferenceError> {
+        self.record(name, Reference::Written)
+    }
+
     /// Bind the occurrence `name`
     pub fn bind(&mut self, name: &Name, bound: SiteBinding) -> Result<(), ReferenceError> {
         self.record(name, Reference::Bound(bound))
@@ -224,10 +261,12 @@ impl References {
     }
 
     fn find(&self, name: &str, site: Option<SiteId>) -> Result<Occurrence, ReferenceError> {
-        let local_only = match site.and_then(|s| self.sites.get(&s)) {
+        let (local_only, seen) = match site.and_then(|s| self.sites.get(&s)) {
             Some(Reference::Bound(b)) => return Ok(Occurrence::Bound(*b)),
-            Some(Reference::LocalOnly(why)) => Some(why),
-            None => None,
+            Some(Reference::Undefined) => return Ok(Occurrence::Undefined),
+            Some(Reference::LocalOnly(why)) => (Some(why), true),
+            Some(Reference::Written) => (None, true),
+            None => (None, false),
         };
         if let Some(&i) = self.vars.get(name) {
             return Ok(Occurrence::Variable(i));
@@ -237,6 +276,11 @@ impl References {
         }
         if self.requires_bound(name) {
             return Err(ReferenceError::UnboundOverride {
+                name: name.to_owned(),
+            });
+        }
+        if !seen && self.requires_seen(name) {
+            return Err(ReferenceError::UnseenUndefined {
                 name: name.to_owned(),
             });
         }
@@ -268,9 +312,6 @@ pub struct Globals<'a> {
     pub op_params: &'a [Vec<u32>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
-    /// Declared constants that no cfg value reaches, whose every read is TLC's undefined
-    /// identifier error
-    pub unbound: &'a HashSet<String>,
     /// Java methods keyed by the definition id selected by lexical lookup
     pub natives: &'a HashMap<OpId, BuiltinId>,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
@@ -422,6 +463,13 @@ pub struct Resolver<'a> {
 
 fn mk(kind: ExprKind) -> Expr {
     Expr::new(kind)
+}
+
+/// TLC's error for reading `name`, a constant no cfg value reaches
+fn undefined(name: &str) -> Expr {
+    mk(ExprKind::EvalError(Arc::from(format!(
+        "In evaluation, the identifier {name} is either undefined or not an operator."
+    ))))
 }
 
 fn unsupported(why: impl Into<String>) -> Expr {
@@ -720,7 +768,7 @@ impl<'a> Resolver<'a> {
                 self.hit_replace.set(self.hit_replace.get() || b.rebound);
                 Ok(Some(b.target))
             }
-            Occurrence::Variable(_) => Ok(None),
+            Occurrence::Variable(_) | Occurrence::Undefined => Ok(None),
             Occurrence::Global => self.global(name),
         }
     }
@@ -778,6 +826,7 @@ impl<'a> Resolver<'a> {
         }
         let found = match read(self.g.references) {
             Ok(Occurrence::Variable(i)) => return mk(ExprKind::Var(i)),
+            Ok(Occurrence::Undefined) => return undefined(name),
             Ok(found) => found,
             Err(why) => return self.refuse(why),
         };
@@ -817,9 +866,6 @@ impl<'a> Resolver<'a> {
             return mk(ExprKind::EvalError(Arc::from(
                 "TLC attempted to evaluate an unbounded CHOOSE or quantifier.",
             )));
-        }
-        if let Some(undefined) = self.unbound(name) {
-            return undefined;
         }
         unsupported(format!(
             "the name {name}, which no loaded definition defines"
@@ -1018,6 +1064,7 @@ impl<'a> Resolver<'a> {
             }
         }
         let found = match self.found(name) {
+            Ok(Occurrence::Undefined) => return undefined(name),
             Ok(found) => found,
             Err(refused) => return refused,
         };
@@ -1083,21 +1130,9 @@ impl<'a> Resolver<'a> {
         {
             return e;
         }
-        if let Some(undefined) = self.unbound(name) {
-            return undefined;
-        }
         unsupported(format!(
             "the operator {name}, which no loaded definition defines"
         ))
-    }
-
-    /// TLC's error for reading `name`, where it is a constant no cfg value reaches
-    fn unbound(&self, name: &str) -> Option<Expr> {
-        self.g.unbound.contains(name).then(|| {
-            mk(ExprKind::EvalError(Arc::from(format!(
-                "In evaluation, the identifier {name} is either undefined or not an operator."
-            ))))
-        })
     }
 
     /// An argument of an operator parameter, whose own parameters' arities are not known: an
@@ -1806,7 +1841,6 @@ mod tests {
         ops: HashMap<String, OpId>,
         op_params: Vec<Vec<u32>>,
         ambiguous: HashMap<String, String>,
-        unbound: HashSet<String>,
         natives: HashMap<OpId, crate::hir::BuiltinId>,
         skipped: HashSet<String>,
         interner: Interner,
@@ -1824,7 +1858,6 @@ mod tests {
                 ops: &self.ops,
                 op_params: &self.op_params,
                 ambiguous: &self.ambiguous,
-                unbound: &self.unbound,
                 natives: &self.natives,
                 skipped: &self.skipped,
                 interner: &self.interner,
@@ -2098,6 +2131,31 @@ Uses == Written + N
             assert_eq!(refs.occurrence(&named), unbound("I!!!"));
             assert_eq!(refs.occurrence(&other), Ok(Occurrence::Global));
         }
+    }
+
+    /// A constant one module leaves undefined is no other module's: its own occurrence reads as
+    /// undefined, another module's recorded one as written, and one no pass saw refuses
+    #[test]
+    fn an_undefined_constant_belongs_to_the_occurrences_that_read_it() {
+        let [own, other, unseen] = std::array::from_fn(|_| Name::new("Cardinality"));
+        let mut refs = References::default();
+        refs.require_seen("Cardinality");
+        refs.leave_undefined(&own).expect("one record");
+        refs.read_as_written(&other).expect("one record");
+        assert_eq!(refs.occurrence(&own), Ok(Occurrence::Undefined));
+        assert_eq!(refs.occurrence(&other), Ok(Occurrence::Global));
+        assert_eq!(
+            refs.occurrence(&unseen),
+            Err(ReferenceError::UnseenUndefined {
+                name: "Cardinality".to_owned(),
+            })
+        );
+        assert_eq!(
+            refs.read_as_written(&own),
+            Err(ReferenceError::Conflicting {
+                name: "Cardinality".to_owned(),
+            })
+        );
     }
 
     /// A clone of a lowered tree keeps its occurrences: every name in the copy reads what the

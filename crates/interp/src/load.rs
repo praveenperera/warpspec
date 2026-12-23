@@ -987,7 +987,7 @@ fn load_inner(
     let plan =
         SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
     let parsed = parsed_modules(&checked);
-    let bindings = bindings::Bindings::new(&scopes, &plan);
+    let bindings = bindings::Bindings::new(&scopes, &plan, &option_only);
     let mut scope = LoadScope {
         bindings: &bindings,
         let_overrides: scopes.let_overrides(
@@ -2089,7 +2089,7 @@ impl<'a> Loader<'a> {
                 Target::Operator(id) => id,
                 Target::Native(..) | Target::Value(_) | Target::Table { .. } => return Ok(None),
             },
-            Occurrence::Variable(_) => return Ok(None),
+            Occurrence::Variable(_) | Occurrence::Undefined => return Ok(None),
             Occurrence::Global if self.ambiguous.contains_key(n.as_str()) => return Ok(None),
             Occurrence::Global => match self.index.get(n.as_str()) {
                 Some(&id) => id,
@@ -2939,12 +2939,6 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|(n, &i)| (n.clone(), VarId::from_index(i as usize)))
             .collect();
-        let unbound: HashSet<String> = self
-            .modules
-            .iter()
-            .filter(|m| self.option_only.contains(&m.name))
-            .flat_map(|m| m.constants.iter().cloned())
-            .collect();
         let empty_cfg_overrides: HashSet<(Option<String>, String)> = HashSet::new();
         // the Java helpers read their modules' text, which no cfg binding changes
         let java_refs = References::new(var_ids);
@@ -2956,7 +2950,6 @@ impl<'a> Loader<'a> {
             ops: &java_index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
-            unbound: &unbound,
             natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
@@ -2971,7 +2964,6 @@ impl<'a> Loader<'a> {
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
-            unbound: &unbound,
             natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
@@ -4912,7 +4904,7 @@ impl<'a> Loader<'a> {
                 Meaning::Written(_) => b.rebound,
                 Meaning::Own(_) | Meaning::Variable(_) | Meaning::Absent => false,
             },
-            Occurrence::Variable(_) | Occurrence::Global => {
+            Occurrence::Variable(_) | Occurrence::Undefined | Occurrence::Global => {
                 let r = self.plan.lookup(LookupSite::Occurrence {
                     module: self.plan.root_module(),
                     name: n,
@@ -5167,7 +5159,7 @@ impl<'b> ModuleNames<'b> for &'b Loader<'_> {
             },
             // every walked tree is a definition's or an ASSUME's, whose compilation refuses
             // the occurrence and stops loading
-            Err(_) => return Global::Opaque(Level::Constant),
+            Err(_) | Ok(Occurrence::Undefined) => return Global::Opaque(Level::Constant),
             Ok(Occurrence::Global) => {}
         }
         match self.site_def(n).ok().flatten() {
@@ -5758,7 +5750,7 @@ mod tests {
             .collect();
         let sany = LoadedModules::of(&checked.spec().unwrap(), &loaded).unwrap();
         let plan = SpecProcessor::plan(sany, &cfg.base, &cfg.scoped_values).unwrap();
-        let bindings = bindings::Bindings::new(&scopes, &plan);
+        let bindings = bindings::Bindings::new(&scopes, &plan, &HashSet::new());
         let z = sources["Z"].clone().unwrap();
         let mut m = sources["M"].clone().unwrap();
         let copied = lower::expand(&m.instances[0], std::slice::from_ref(&z)).unwrap();

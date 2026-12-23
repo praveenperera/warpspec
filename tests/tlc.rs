@@ -3205,6 +3205,98 @@ fn names_a_module_shares_with_the_root_stay_its_own() {
     }
 }
 
+/// TLC (2026.11.28) reads a constant only a `-postCondition` module declares as an undefined
+/// identifier even where a standard operator has its name, in that module and one extending
+/// it, while the spec and an INSTANCE that substitutes the constant still read the operator.
+/// Passed as an operator argument, which TLC reports by the parameter's name, it is refused
+#[test]
+fn a_postcondition_modules_constant_is_never_the_standard_operator() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let module = |name: &str, body: &str| {
+        let text = format!("---- MODULE {name} ----\n{body}====\n");
+        std::fs::write(work.path().join(format!("{name}.tla")), text).expect("write the module");
+    };
+    let spec = "VARIABLE x\nInit == x = 0\nNext == x' = x\n";
+    module("Bare", spec);
+    module(
+        "Counts",
+        &format!("EXTENDS FiniteSets\n{spec}Inv == Cardinality({{x}}) = 1\n"),
+    );
+    std::fs::write(work.path().join("Bare.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    std::fs::write(
+        work.path().join("Counts.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    module(
+        "Unbound",
+        "CONSTANT Cardinality(_)\nCheck == Cardinality({}) = 0\n",
+    );
+    module("Extends", "EXTENDS Unbound\nMine == Cardinality({1}) = 1\n");
+    module("Set", "CONSTANT Nat\nCheck == 1 \\in Nat\n");
+    module("Infix", "CONSTANT _+_\nCheck == 1 + 2 = 3\n");
+    module("Other", "CONSTANT Foo(_)\nCheck == Foo({}) = 0\n");
+    module(
+        "Standard",
+        "EXTENDS FiniteSets\nCheck == Cardinality({}) = 0\n",
+    );
+    module(
+        "Substitutes",
+        "EXTENDS FiniteSets\nI == INSTANCE Unbound\nCheck == I!Check\n",
+    );
+    module(
+        "Itself",
+        "EXTENDS FiniteSets\nI == INSTANCE Unbound WITH Cardinality <- Cardinality\nCheck == I!Check\n",
+    );
+    module(
+        "Passes",
+        "CONSTANT Cardinality(_)\nApp(f(_)) == f({}) = 0\nCheck == App(Cardinality)\n",
+    );
+    let counts = "2 states generated, 1 distinct states found, 0 states left on queue.\n";
+    for backend in BACKENDS {
+        for root in ["Bare", "Counts"] {
+            let run = |check: &str| {
+                let args = ["-workers", "1", "-postCondition", check, root];
+                let out = tlc_on(backend, work.path(), &args);
+                (out.status.code(), stdout(&out))
+            };
+            for (check, identifier) in [
+                ("Unbound!Check", "Cardinality"),
+                ("Extends!Mine", "Cardinality"),
+                ("Extends!Check", "Cardinality"),
+                ("Set!Check", "Nat"),
+                ("Infix!Check", "+"),
+                ("Other!Check", "Foo"),
+            ] {
+                let (code, text) = run(check);
+                assert_eq!(code, Some(10), "{backend} {root} {check}: {text}");
+                assert!(
+                    text.contains(&format!(
+                        "In evaluation, the identifier {identifier} is either undefined or not an operator.\n"
+                    )),
+                    "{backend} {root} {check}: {text}"
+                );
+                assert!(text.contains(counts), "{backend} {root} {check}: {text}");
+            }
+            for check in ["Standard!Check", "Substitutes!Check", "Itself!Check"] {
+                let (code, text) = run(check);
+                assert_eq!(code, Some(0), "{backend} {root} {check}: {text}");
+                assert!(text.contains(counts), "{backend} {root} {check}: {text}");
+            }
+            let (code, text) = run("Passes!Check");
+            assert_eq!(code, Some(1), "{backend} {root}: {text}");
+            assert!(
+                text.contains("Error: the operator argument Cardinality\n"),
+                "{backend} {root}: {text}"
+            );
+            assert!(
+                !text.contains("states generated"),
+                "{backend} {root}: {text}"
+            );
+        }
+    }
+}
+
 /// `-postCondition MOD!OP` evaluates the body module MOD gives OP, past a cfg substitution
 /// for OP, and `TLCGet("all:named")` holds the named registers the ASSUMEs set and
 /// `_POSSIBLE`'s, as `java tlc2.TLC -workers 1` gives them

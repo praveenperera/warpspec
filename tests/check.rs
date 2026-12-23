@@ -220,6 +220,37 @@ fn built_runner(spec: &str) -> (PathBuf, String) {
     found
 }
 
+/// The rustc runner is compiled only into the cache, so with the cache off `--build-only`
+/// says it built nothing, while the JIT compiles without one and a kept runner is usable
+#[test]
+fn a_build_with_the_cache_off_never_claims_a_rustc_runner() {
+    let spec = "tests/specs/WidenCount.tla";
+    let build = |backend: &str| {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--build-only",
+            "--cache-max",
+            "0",
+            "--json",
+        ]);
+        (out.status.code(), json(&out))
+    };
+    let (code, v) = build("rustc");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    let (code, v) = build("jit");
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["result"], "built", "{v}");
+    let (runner, model) = built_runner(spec);
+    assert!(runner.is_file(), "{}", runner.display());
+    assert!(!model.is_empty());
+}
+
 /// Asserts both compiled backends decline `spec` for `why` with no answer, and the default
 /// check, which then uses the reference interpreter, exits `code` with TLC's `counts`; returns
 /// that check's report

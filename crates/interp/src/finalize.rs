@@ -828,6 +828,19 @@ impl DumpedTrace {
     }
 }
 
+/// What a VIEW that failed with `f` on a state `-view` prints stops the check with. An internal
+/// fault stays one, never an input this declines
+fn view_fault(view: &str, f: Fault) -> Fault {
+    if matches!(f, Fault::Internal(_)) || f.is_refusal() {
+        return f;
+    }
+    // TLC stops its trace at this state with a general error
+    Fault::unsupported(format!(
+        "-view with the VIEW {view} failing on a state it prints: {}",
+        f.message()
+    ))
+}
+
 /// The row of a state TLC prints without an ALIAS: by the VIEW under `-view`, or raw
 fn state_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
     let Some(trace) = &m.prog.view_trace else {
@@ -837,11 +850,7 @@ fn state_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
         |why: String| Fault::unsupported(format!("-view with the VIEW {} {why}", trace.name));
     let drawn = || (m.rng_state(), m.enumerable.get());
     let before = drawn();
-    let value = view_value(m, state).map_err(|f| match f.is_refusal() {
-        true => f,
-        // TLC stops its trace at this state with a general error
-        false => refused(format!("failing on a state it prints: {}", f.message())),
-    })?;
+    let value = view_value(m, state).map_err(|f| view_fault(&trace.name, f))?;
     let Some(value) = value else {
         return raw_row(m, state);
     };
@@ -1955,4 +1964,27 @@ pub(crate) fn finish_walk(
         transcript: f.transcript(m),
         witness: WitnessOutcome::NotScheduled,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::view_fault;
+    use crate::error::Fault;
+
+    /// A VIEW's TLC error is declined, while an internal fault and a refusal keep their class
+    #[test]
+    fn a_view_that_fails_on_a_printed_state_keeps_internal_faults() {
+        assert_eq!(
+            view_fault("V", Fault::Internal("broken".into())),
+            Fault::Internal("broken".into())
+        );
+        assert_eq!(
+            view_fault("V", Fault::unsupported("a lazy value")),
+            Fault::unsupported("a lazy value")
+        );
+        assert_eq!(
+            view_fault("V", Fault::Eval("no value".into())),
+            Fault::unsupported("-view with the VIEW V failing on a state it prints: no value")
+        );
+    }
 }
