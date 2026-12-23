@@ -322,6 +322,25 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
     }
 }
 
+/// The operator the definition `d` passes on unchanged, where an expansion made `d` for a
+/// substitution `F <- G` ([`operator_substitute`]) rather than for a LAMBDA the source wrote. A
+/// parameterized instance's parameters come before `d`'s own
+pub fn passed_operator(d: &Def) -> Option<&Name> {
+    let (_, x) = d.name.rsplit_once("!__sub_")?;
+    let own = |p: &str| {
+        p.strip_prefix(x)
+            .and_then(|p| p.strip_prefix('!'))
+            .is_some_and(|i| i.parse::<usize>().is_ok())
+    };
+    let params = &d.params[d.params.iter().position(|p| own(p))?..];
+    let Ast::Apply(g, args) = &d.body else {
+        return None;
+    };
+    let last = &args[args.len().checked_sub(params.len())?..];
+    let same = |(p, a): (&String, &Ast)| matches!(a, Ast::Ident(n) if n == p);
+    (d.instance == InstanceRole::Substitution && params.iter().zip(last).all(same)).then_some(g)
+}
+
 /// Expands `inst` over `group`: the instantiated module and the modules it extends, each with
 /// its own instances already expanded into its definitions and the operator symbols it binds,
 /// itself or through the modules it extends and instantiates, resolved

@@ -3527,6 +3527,7 @@ fn missing_gpu_gives_a_setup_hint() {
 /// A one-word model whose sequence of a one-value type may grow past the 65,536 elements the
 /// trace decoder takes, so Metal searches it but cannot decode its states; it reaches
 /// `<<0, 0>>`, which violates Inv
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn long_seq_spec(dir: &Path) -> PathBuf {
     std::fs::write(
         dir.join("LongSeq.tla"),

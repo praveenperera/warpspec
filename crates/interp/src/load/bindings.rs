@@ -140,6 +140,7 @@ impl<'a> Bindings<'a> {
                     .collect(),
             ),
             internal: HashMap::new(),
+            lets: Vec::new(),
         };
         for name in &self.cfg_names {
             sites.refs.require_bound(name);
@@ -183,16 +184,28 @@ struct Sites<'a> {
     written: &'a HashMap<String, OpId>,
     refs: References,
     internal: HashMap<&'a str, &'a InternalRef>,
+    /// The LET definitions around the occurrence, innermost last, each with whether it only
+    /// passes on a constant left undefined
+    lets: Vec<(String, bool)>,
 }
 
 impl<'a> Sites<'a> {
     fn visit(&mut self, owner: &str, a: &Ast) -> L<()> {
         if let Ast::Let(defs, body) = a {
+            let around = self.lets.len();
+            for d in defs {
+                let from = d.origin.as_ref().map_or(owner, |(m, _)| m.as_str());
+                let undefined =
+                    lower::passed_operator(d).is_some_and(|g| self.reads_undefined(from, g));
+                self.lets.push((d.name.clone(), undefined));
+            }
             for d in defs {
                 let from = d.origin.as_ref().map_or(owner, |(m, _)| m.as_str());
                 self.visit(from, &d.body)?;
             }
-            return self.visit(owner, body);
+            self.visit(owner, body)?;
+            self.lets.truncate(around);
+            return Ok(());
         }
         if let Ast::Ident(name) | Ast::Apply(name, _) = a {
             self.bind(owner, name)?;
@@ -225,23 +238,45 @@ impl<'a> Sites<'a> {
         }
     }
 
-    /// Binds the occurrence `name` written in module `owner` to what the plan's lookup of it
-    /// there means. A declaration as its module wrote it is the loaded namespace's to
-    /// implement, so only what a cfg binding or a Java method put in its place is recorded
-    fn bind(&mut self, owner: &str, name: &Name) -> L<()> {
+    /// Whether `name`, written in module `owner`, reads a constant left undefined, itself or as
+    /// what INSTANCEs substitute for a constant of theirs, which TLC resolves to the constant
+    /// passed rather than to a definition around it
+    fn reads_undefined(&self, owner: &str, name: &str) -> bool {
         let Bindings {
-            scopes,
-            plan,
-            undefined,
-            ..
+            plan, undefined, ..
         } = self.bindings;
+        if undefined.is_empty() {
+            return false;
+        }
         let (module, original) = self.writer(owner, name);
         if plan
             .symbol(module, original)
             .is_some_and(|s| undefined.contains_key(&s.key()))
         {
+            return true;
+        }
+        if let Some((_, undefined)) = self.lets.iter().rev().find(|(n, _)| n == name) {
+            return *undefined;
+        }
+        if self.loader.ambiguous.contains_key(name) {
+            return false;
+        }
+        self.written.get(name).is_some_and(|id| {
+            let from = &self.loader.origins[id.index()].0;
+            lower::passed_operator(&self.loader.defs[id.index()])
+                .is_some_and(|g| g != name && self.reads_undefined(from, g))
+        })
+    }
+
+    /// Binds the occurrence `name` written in module `owner` to what the plan's lookup of it
+    /// there means. A declaration as its module wrote it is the loaded namespace's to
+    /// implement, so only what a cfg binding or a Java method put in its place is recorded
+    fn bind(&mut self, owner: &str, name: &Name) -> L<()> {
+        if self.reads_undefined(owner, name) {
             return self.refs.leave_undefined(name).map_err(refused_reference);
         }
+        let Bindings { scopes, plan, .. } = self.bindings;
+        let (module, original) = self.writer(owner, name);
         let resolution = plan.lookup(LookupSite::Occurrence {
             module,
             name: original,

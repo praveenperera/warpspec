@@ -404,6 +404,7 @@ impl<T: Summary> Walk<'_, T> {
                 (self.expr)(e).join(self.frames(env, seen))
             }
             Binding::Op(Closure::Global(id)) => (self.op)(*id),
+            Binding::Op(Closure::Undefined) => T::default(),
             Binding::Op(Closure::Lambda(l, env)) => {
                 (self.expr)(&l.body).join(self.frames(env, seen))
             }

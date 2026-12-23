@@ -55,7 +55,7 @@ use warpspec_sema::plan::{
     ResolvedProgram, StartupError, StartupPlan, StartupStep, SubstituteFailure,
 };
 use warpspec_sema::projection::ViewProjection;
-use warpspec_sema::resolve::{DefScope, FreshScopes, Globals, Resolver, Scope};
+use warpspec_sema::resolve::{AppliedParameters, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod bindings;
 mod locals;
@@ -189,6 +189,10 @@ pub struct FrozenProgram {
     pub(crate) cache_plan: Vec<CachePlan>,
     pub(crate) init_sources: Vec<InitSource>,
     pub(crate) locations: locations::Locations,
+    /// The operator parameter each application names, as TLC names an undefined operator
+    pub(crate) applied_parameters: HashMap<ExprId, Arc<str>>,
+    /// The operators TLC computes in Java, by a method that casts each argument to a value
+    pub(crate) java_operators: HashSet<OpId>,
     pub(crate) has_specification: bool,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
@@ -2942,6 +2946,7 @@ impl<'a> Loader<'a> {
         let empty_cfg_overrides: HashSet<(Option<String>, String)> = HashSet::new();
         // the Java helpers read their modules' text, which no cfg binding changes
         let java_refs = References::new(var_ids);
+        let applied = AppliedParameters::default();
         let java_g = Globals {
             references: &java_refs,
             library: &self.standard.library,
@@ -2955,6 +2960,7 @@ impl<'a> Loader<'a> {
             interner: &self.interner,
             names: &self.names,
             fresh: &fresh_scopes,
+            applied: &applied,
         };
         let g = Globals {
             references: &self.references,
@@ -2969,7 +2975,19 @@ impl<'a> Loader<'a> {
             interner: &self.interner,
             names: &self.names,
             fresh: &fresh_scopes,
+            applied: &applied,
         };
+        // the operators TLC computes in Java, their copies included
+        let java_operators: HashSet<OpId> = (0..self.defs.len())
+            .chain(specials.iter().map(|(id, _)| id.index()))
+            .enumerate()
+            .filter(|&(_, id)| {
+                let (module, name) = &self.origins[id];
+                let arity = lower::pinst::written_arity(&self.defs[id]);
+                warpspec_sema::overrides::installed(module, name, arity)
+            })
+            .map(|(i, _)| OpId::from_index(i))
+            .collect();
         // each definition, then each copy an instance's ENABLED reads its variables apart in
         let compiled = (0..self.defs.len())
             .map(|id| (id, None))
@@ -4128,6 +4146,8 @@ impl<'a> Loader<'a> {
             },
             init_sources,
             locations: locations.into_inner(),
+            applied_parameters: applied.into_names(),
+            java_operators,
             has_specification: cfg.specification.is_some(),
             fingerprint_source,
             spec_checks,

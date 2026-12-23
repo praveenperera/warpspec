@@ -3207,8 +3207,7 @@ fn names_a_module_shares_with_the_root_stay_its_own() {
 
 /// TLC (2026.11.28) reads a constant only a `-postCondition` module declares as an undefined
 /// identifier even where a standard operator has its name, in that module and one extending
-/// it, while the spec and an INSTANCE that substitutes the constant still read the operator.
-/// Passed as an operator argument, which TLC reports by the parameter's name, it is refused
+/// it, while the spec and an INSTANCE that substitutes the constant still read the operator
 #[test]
 fn a_postcondition_modules_constant_is_never_the_standard_operator() {
     let work = tempfile::tempdir().expect("a temporary directory");
@@ -3248,10 +3247,6 @@ fn a_postcondition_modules_constant_is_never_the_standard_operator() {
         "Itself",
         "EXTENDS FiniteSets\nI == INSTANCE Unbound WITH Cardinality <- Cardinality\nCheck == I!Check\n",
     );
-    module(
-        "Passes",
-        "CONSTANT Cardinality(_)\nApp(f(_)) == f({}) = 0\nCheck == App(Cardinality)\n",
-    );
     let counts = "2 states generated, 1 distinct states found, 0 states left on queue.\n";
     for backend in BACKENDS {
         for root in ["Bare", "Counts"] {
@@ -3283,15 +3278,133 @@ fn a_postcondition_modules_constant_is_never_the_standard_operator() {
                 assert_eq!(code, Some(0), "{backend} {root} {check}: {text}");
                 assert!(text.contains(counts), "{backend} {root} {check}: {text}");
             }
-            let (code, text) = run("Passes!Check");
-            assert_eq!(code, Some(1), "{backend} {root}: {text}");
+        }
+    }
+}
+
+/// TLC (2026.11.28) passes on an operator constant with no value and fails only where a callee
+/// applies it, before the arguments, naming the parameter applied. An INSTANCE's constant that
+/// one is substituted for is that same constant. One of TLC's Java methods fails on it by a
+/// JVM cast even when it applies nothing, which is refused
+#[test]
+fn an_undefined_operator_argument_fails_only_where_it_is_applied() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let module = |name: &str, body: &str| {
+        let text = format!("---- MODULE {name} ----\n{body}====\n");
+        std::fs::write(work.path().join(format!("{name}.tla")), text).expect("write the module");
+    };
+    module("Bare", "VARIABLE x\nInit == x = 0\nNext == x' = x\n");
+    std::fs::write(work.path().join("Bare.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    module(
+        "Passes",
+        "EXTENDS TLC\n\
+         CONSTANT Cardinality(_)\n\
+         Ignore(f(_)) == TRUE\n\
+         App(f(_)) == f(PrintT(\"argument\")) = 0\n\
+         Either(f(_), g(_)) == IF TRUE THEN f({}) = 0 ELSE g({}) = 0\n\
+         Zero(s) == 0\n\
+         Unused == Ignore(Cardinality)\n\
+         UnusedOnward(g(_)) == Ignore(g)\n\
+         UnusedTwice == UnusedOnward(Cardinality)\n\
+         UnusedBranch == Either(Zero, Cardinality)\n\
+         UnusedLet == LET Skip(f(_)) == TRUE IN Skip(Cardinality)\n\
+         Applied == App(Cardinality)\n\
+         Onward(g(_)) == App(g)\n\
+         AppliedOnward == Onward(Cardinality)\n\
+         AppliedLet == LET Do(h(_)) == h({}) = 0 IN Do(Cardinality)\n",
+    );
+    module(
+        "Inner",
+        "EXTENDS Sequences\n\
+         CONSTANT F(_)\n\
+         Ignore(f(_)) == TRUE\n\
+         Unused == Ignore(F)\n\
+         Applied == F({}) = 0\n\
+         Selected == SelectSeq(<<>>, F) = <<>>\n",
+    );
+    module(
+        "Substitutes",
+        "CONSTANT Foo(_)\n\
+         Yes(a) == a = a\n\
+         I == INSTANCE Inner WITH F <- Foo\n\
+         J == INSTANCE Inner WITH F <- Yes\n\
+         Unused == I!Unused\n\
+         Applied == I!Applied\n\
+         Selected == I!Selected\n\
+         SelectedDefined == J!Selected\n",
+    );
+    module(
+        "Reduces",
+        "EXTENDS SequencesExt\n\
+         CONSTANT Foo(_,_)\n\
+         Fold(f(_,_)) == FoldLeft(f, 0, <<>>) = 0\n\
+         First(a, b) == a\n\
+         Undefined == Fold(Foo)\n\
+         Defined == Fold(First)\n",
+    );
+    let counts = "2 states generated, 1 distinct states found, 0 states left on queue.\n\
+                  The depth of the complete state graph search is 1.\n";
+    for backend in BACKENDS {
+        let run = |check: &str| {
+            let args = ["-workers", "1", "-postCondition", check, "Bare"];
+            let out = tlc_on(backend, work.path(), &args);
+            (out.status.code(), stdout(&out))
+        };
+        for check in [
+            "Passes!Unused",
+            "Passes!UnusedTwice",
+            "Passes!UnusedBranch",
+            "Passes!UnusedLet",
+            "Substitutes!Unused",
+            "Substitutes!SelectedDefined",
+            "Reduces!Defined",
+        ] {
+            let (code, text) = run(check);
+            assert_eq!(code, Some(0), "{backend} {check}: {text}");
+            assert!(text.contains(counts), "{backend} {check}: {text}");
+        }
+        for (check, identifier, at) in [
+            (
+                "Passes!Applied",
+                "f",
+                "line 5, col 14 to line 5, col 34 of module Passes",
+            ),
+            (
+                "Passes!AppliedOnward",
+                "f",
+                "line 5, col 14 to line 5, col 34 of module Passes",
+            ),
+            (
+                "Passes!AppliedLet",
+                "h",
+                "line 16, col 31 to line 16, col 35 of module Passes",
+            ),
+            (
+                "Substitutes!Applied",
+                "F",
+                "line 6, col 12 to line 6, col 16 of module Inner",
+            ),
+        ] {
+            let (code, text) = run(check);
+            assert_eq!(code, Some(10), "{backend} {check}: {text}");
             assert!(
-                text.contains("Error: the operator argument Cardinality\n"),
-                "{backend} {root}: {text}"
+                text.contains(&format!(
+                    "In evaluation, the identifier {identifier} is either undefined or not an operator.\n{at}\n{counts}"
+                )),
+                "{backend} {check}: {text}"
+            );
+            assert!(!text.contains("\"argument\""), "{backend} {check}: {text}");
+        }
+        for check in ["Substitutes!Selected", "Reduces!Undefined"] {
+            let (code, text) = run(check);
+            assert_eq!(code, Some(1), "{backend} {check}: {text}");
+            assert!(
+                text.contains("Error: a constant with no value passed as an operator to one TLC computes in Java"),
+                "{backend} {check}: {text}"
             );
             assert!(
                 !text.contains("states generated"),
-                "{backend} {root}: {text}"
+                "{backend} {check}: {text}"
             );
         }
     }

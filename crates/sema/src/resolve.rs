@@ -6,7 +6,7 @@
 //! [`ExprKind::Unsupported`], which fails only when evaluated, so a spec whose unused
 //! definitions hold such things still checks
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,8 +17,8 @@ use warpspec_syntax::lower::{
 
 use crate::binding::{Meaning, TableId};
 use crate::hir::{
-    Bind, BuiltinId, ConstId, Expr, ExprKind, FreshVar, JavaNative, Lambda, LetDef, LetGroup,
-    Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
+    Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, FreshVar, JavaNative, Lambda, LetDef,
+    LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
 };
 use crate::order::Interner;
 use crate::overrides::{
@@ -322,6 +322,20 @@ pub struct Globals<'a> {
     pub names: &'a NameTable,
     /// The variables the instances' ENABLEDs prime apart, and where
     pub fresh: &'a FreshScopes,
+    /// The operator parameter each application names, recorded as the resolver meets it
+    pub applied: &'a AppliedParameters,
+}
+
+/// The name of the operator parameter each `f(...)` applies, by the application's id, as TLC
+/// names an undefined operator by the parameter that holds it where it is applied
+#[derive(Debug, Default)]
+pub struct AppliedParameters(RefCell<HashMap<ExprId, Arc<str>>>);
+
+impl AppliedParameters {
+    /// The names recorded so far, for the resolved program to keep
+    pub fn into_names(self) -> HashMap<ExprId, Arc<str>> {
+        self.0.into_inner()
+    }
 }
 
 /// The variables an ENABLED stated in an instantiated module's definition primes as its own:
@@ -465,8 +479,10 @@ fn mk(kind: ExprKind) -> Expr {
     Expr::new(kind)
 }
 
-/// TLC's error for reading `name`, a constant no cfg value reaches
+/// TLC's error for reading `name`, a constant no cfg value reaches, or what an INSTANCE
+/// substitutes with one, which TLC names by the constant the instance's module declares
 fn undefined(name: &str) -> Expr {
+    let name = name.rsplit_once("!__sub_").map_or(name, |(_, x)| x);
     mk(ExprKind::EvalError(Arc::from(format!(
         "In evaluation, the identifier {name} is either undefined or not an operator."
     ))))
@@ -878,9 +894,23 @@ impl<'a> Resolver<'a> {
             return self.expr(a);
         }
         match a {
+            // a parameterized instance passes its own operator `n` as `LAMBDA a : n(x, a)`
+            Ast::Lambda(ps, body)
+                if let Ast::Apply(n, _) = &**body
+                    && ps.iter().all(|p| {
+                        p.strip_prefix(n.as_str())
+                            .is_some_and(|p| p.starts_with("!/"))
+                    })
+                    && self.g.references.occurrence(n) == Ok(Occurrence::Undefined) =>
+            {
+                undefined(n)
+            }
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::Ident(n) => {
                 if let Some((slot, e)) = self.lookup(n) {
+                    if self.passes_undefined(n, &e) {
+                        return undefined(n);
+                    }
                     return match e {
                         Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
                             mk(ExprKind::Unsupported(refusal))
@@ -901,6 +931,8 @@ impl<'a> Resolver<'a> {
                         .collect()
                 };
                 let found = match self.found(n) {
+                    // an undefined operator fails where a callee applies it, not here
+                    Ok(Occurrence::Undefined) => return undefined(n),
                     Ok(found) => found,
                     Err(refused) => return refused,
                 };
@@ -1035,8 +1067,18 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether the occurrence `name`, which finds the local `e`, only passes on a constant no
+    /// cfg value reaches, as a LET INSTANCE's substitution does
+    fn passes_undefined(&self, name: &Name, e: &Entry) -> bool {
+        matches!(e, Entry::LetDef(_))
+            && self.g.references.occurrence(name) == Ok(Occurrence::Undefined)
+    }
+
     fn apply(&mut self, name: &Name, args: &[Ast]) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
+            if self.passes_undefined(name, &e) {
+                return undefined(name);
+            }
             match e {
                 Entry::LetNative {
                     bi,
@@ -1059,7 +1101,15 @@ impl<'a> Resolver<'a> {
                 }
                 _ => {
                     let args = args.iter().map(|a| self.arg_guess(a)).collect();
-                    return mk(ExprKind::CallLocal(slot, args));
+                    let applied = mk(ExprKind::CallLocal(slot, args));
+                    if matches!(e, Entry::OpParam) {
+                        self.g
+                            .applied
+                            .0
+                            .borrow_mut()
+                            .insert(applied.id(), Arc::from(name.as_str()));
+                    }
+                    return applied;
                 }
             }
         }
@@ -1142,6 +1192,7 @@ impl<'a> Resolver<'a> {
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::Ident(n) => {
                 match self.lookup(n) {
+                    Some((_, e)) if self.passes_undefined(n, &e) => return undefined(n),
                     Some((slot, Entry::OpParam)) => return mk(ExprKind::Local(slot)),
                     Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => {
                         return mk(ExprKind::Local(slot));
@@ -1748,8 +1799,8 @@ mod tests {
     use warpspec_syntax::lower::{Ast, Def, Name, children, parse_module};
 
     use super::{
-        DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References, Resolver,
-        SiteBinding, Target,
+        AppliedParameters, DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References,
+        Resolver, SiteBinding, Target,
     };
     use crate::binding::Meaning;
     use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
@@ -1846,6 +1897,7 @@ mod tests {
         interner: Interner,
         names: NameTable,
         fresh: FreshScopes,
+        applied: AppliedParameters,
     }
 
     impl Namespace {
@@ -1863,6 +1915,7 @@ mod tests {
                 interner: &self.interner,
                 names: &self.names,
                 fresh: &self.fresh,
+                applied: &self.applied,
             }
         }
     }

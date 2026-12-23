@@ -167,6 +167,13 @@ impl<'p> OperatorSource<'p> {
     }
 }
 
+/// Whether the operator argument `a` names an operator nothing defines, which TLC passes on
+/// and fails on only where a callee applies it. The resolver gives an operator position a
+/// name, a LAMBDA, a refusal or this error, so an error there is never a failed value
+pub fn undefined_operator(a: &Expr) -> bool {
+    matches!(a.kind, ExprKind::EvalError(_))
+}
+
 /// When an ordinary operator or LAMBDA evaluates a value argument
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Defer {
