@@ -47,7 +47,7 @@ use warpspec_value::canon::{CanonValue, Node, Store};
 use super::domain::{Cover, Limits, Lost, Val};
 use super::facts::{Fingerprinted, SetFacts, StateFacts};
 use super::rules::Rules;
-use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
+use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, Uses, gap};
 use super::{Applications, Capture, SearchPlan};
 use crate::pipeline::symmetry::Group;
 
@@ -230,8 +230,13 @@ fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
                     Binding::Val(v, facts)
                 })
                 .collect(),
+            // TLC reads an action or a property through its LETs and keeps none of their values
             Capture::Definitions(group) => (0..group.defs.len())
-                .map(|idx| Binding::Def { group, idx })
+                .map(|idx| Binding::Def {
+                    group,
+                    idx,
+                    uses: Uses::Own,
+                })
                 .collect(),
         })
     })

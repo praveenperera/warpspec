@@ -321,7 +321,7 @@ Next == i <= 3 /\ sum' = sum + Weight[i] + Get(i) /\ i' = i + 1
 Inv == sum <= 26",
         "CONSTANT Weight <- Heavy\nCONSTANT Get <- Doubled\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     )
-    .declines(End::Pass, (4, 4, 4), Decline::Feature);
+    .compiles(End::Pass, (4, 4, 4));
 }
 
 /// A key outside the domain changes nothing, and one the operator argument picks is used

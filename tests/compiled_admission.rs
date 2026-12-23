@@ -278,3 +278,57 @@ Next == x < 2 /\ F[{{}}] = TRUE /\ x' = IF F[{{1}}] THEN x + 1 ELSE x"
     );
     holds("Read", &body, QUIET, (3, 3, 3));
 }
+
+/// `getInitStatesAppl` evaluates the function an initial predicate applies with `KeepLazy`
+/// clear, so TLC builds one constructed anywhere in it and takes its one value
+#[test]
+fn an_initial_predicate_applies_a_function_tlc_builds_in_place() {
+    let body = r"EXTENDS Naturals
+VARIABLE x
+Init == (CHOOSE f \in {[b \in 1..2 |-> TRUE \/ TRUE]} : TRUE)[1] /\ x = 0
+Next == UNCHANGED x";
+    holds_on(COMPILED, "InitChosen", body, QUIET, (1, 2, 1));
+    let body = format!(
+        r"EXTENDS Naturals
+VARIABLE x
+F == TRUE \/ TRUE
+Id(f) == f
+Init == /\ (CHOOSE r \in [a : {{[b \in 1..2 |-> F]}}, unused : {{{UNBUILT}}}] : TRUE).a[1]
+        /\ (CHOOSE f \in UNION {{{{[b \in 1..2 |-> F]}}}} : TRUE)[1]
+        /\ (CHOOSE f \in {{g \in {{[b \in 1..2 |-> F]}} : g[2]}} : TRUE)[1]
+        /\ (CHOOSE f \in {{[b \in 1..2 |-> F] : i \in {{1}}}} : TRUE)[1]
+        /\ (CHOOSE f \in ({{[b \in 1..2 |-> F]}} \cup {{}}) \ {{}} : TRUE)[1]
+        /\ (CHOOSE r \in {{[a |-> [b \in 1..2 |-> F]]}} : TRUE).a[1]
+        /\ [[a |-> 0] EXCEPT !.a = [b \in 1..2 |-> F]].a[1]
+        /\ (IF F THEN [b \in 1..2 |-> F] ELSE <<TRUE>>)[1]
+        /\ (LET f == [b \in 1..2 |-> F] IN f)[1]
+        /\ Id([b \in 1..2 |-> F])[1]
+        /\ x = 0
+Next == UNCHANGED x"
+    );
+    holds_on(COMPILED, "InitForms", &body, QUIET, (1, 2, 1));
+}
+
+/// A function read for its value steps once however TLC holds it, and an unbuilt one never
+/// evaluates an entry no use asks for. Outside a target a function is built where it is made
+#[test]
+fn a_function_a_target_constructs_reads_as_its_value() {
+    let body = format!(
+        r"EXTENDS Naturals, FiniteSets
+VARIABLE x
+F == TRUE \/ TRUE
+Fails == [n \in 1..2 |-> IF n = 1 THEN CHOOSE z \in {{}} : TRUE ELSE 5]
+Only(f) == \E g \in {{f}} : g[1]
+Init == x = 0
+Next == /\ x = 0
+        /\ \E r \in [a : {{[b \in 1..2 |-> F]}}, unused : {{{UNBUILT}}}] : r.a[1]
+        /\ \E g \in {{LET f == [b \in 1..2 |-> F] IN f}} : g[1]
+        /\ Only([b \in 1..2 |-> F])
+        /\ (CHOOSE r \in [a : {{[b \in 1..2 |-> F]}}, c : {{0}}] : TRUE).a[1] = TRUE
+        /\ (CHOOSE t \in {{[b \in 1..2 |-> F]}} \X {{0}} : TRUE)[1][1] = TRUE
+        /\ (IF x = 0 THEN [b \in 1..2 |-> F] ELSE <<TRUE>>)[1] = TRUE
+        /\ <<\A e \in {{1}} : Cardinality(DOMAIN Fails) = 2>>[1] = TRUE
+        /\ x' = <<Cardinality(DOMAIN Fails)>>[1]"
+    );
+    holds_on(COMPILED, "ValueForms", &body, QUIET, (2, 2, 2));
+}

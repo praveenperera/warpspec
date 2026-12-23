@@ -2845,20 +2845,109 @@ fn an_action_applies_only_a_function_tlc_has_built() {
             ),
         ]);
     for (body, cfg, owner) in cases {
-        let tla = module("Unbuilt", &format!("EXTENDS Naturals, TLC\n{body}"));
-        with_input(&tla, cfg, |input| match analyze(input, probe()) {
-            Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
-                let at = at.expect("the decline names its operator");
-                assert!(
-                    at == op(input, owner) || tla.contains("A(f)") && at == op(input, "A"),
-                    "{tla}"
-                );
-                assert!(expr.is_some(), "{tla}");
-            }
-            Err(other) => panic!("{tla}: expected an identity-sensitive decline, got {other:?}"),
-            Ok(_) => panic!("{tla}: expected an identity-sensitive decline"),
-        });
+        declines_as_unbuilt(&body, cfg, owner);
     }
+}
+
+/// `Tool` evaluates everything a function target reads with `KeepLazy` set, whatever forms it
+/// is written with, so a function constructed anywhere in it is unbuilt. `getInitStatesAppl`
+/// alone leaves the flag clear, and an application inside the target sets it there too. A
+/// value TLC keeps from its first use (`LazyValue`) stays as that use left it. TLC 2026.11.28
+/// takes two steps through each of these actions and gives each initial predicate two states
+#[test]
+fn a_function_target_keeps_every_function_it_constructs_unbuilt() {
+    let f = r"[b \in 1..2 |-> TRUE \/ TRUE]";
+    let lazy = r"[S \in SUBSET {1} |-> TRUE \/ TRUE]";
+    let next =
+        |applied: &str| format!("VARIABLE x\nInit == x = 0\nNext == {applied} /\\ UNCHANGED x");
+    let targets = [
+        format!(r"(CHOOSE r \in [a : {{{f}}}, unused : {{{lazy}}}] : TRUE).a[1]"),
+        format!(r"(CHOOSE t \in {{{f}}} \X {{0}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE g \in [{{7}} -> {{{f}}}] : TRUE)[7][1]"),
+        format!(r"(CHOOSE g \in {{{f}}} \cup {{}} : TRUE)[1]"),
+        format!(r"(CHOOSE g \in {{{f}}} \ {{}} : TRUE)[1]"),
+        format!(r"(CHOOSE g \in UNION {{{{{f}}}}} : TRUE)[1]"),
+        format!(r"(CHOOSE g \in (CHOOSE s \in SUBSET {{{f}}} : s # {{}}) : TRUE)[1]"),
+        format!(r"(CHOOSE t \in {{<<{f}>>}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE r \in {{[a |-> {f}]}} : TRUE).a[1]"),
+        format!("<<{f}>>[1][1]"),
+        format!("[a |-> {f}].a[1]"),
+        format!("[[a |-> 0] EXCEPT !.a = {f}].a[1]"),
+        format!("[{f} EXCEPT ![2] = FALSE][1]"),
+        format!("(IF x = 0 THEN {f} ELSE <<TRUE>>)[1]"),
+        format!("(CASE x = 0 -> {f})[1]"),
+        format!(r"[q \in {{1}} |-> {f}][1][1]"),
+        format!("Head(<<{f}>>)[1]"),
+        // an application read for its value sets the flag for its own target
+        format!(r"(\E g \in {{<<{f}>>[1]}} : g[1])"),
+        format!(r"(\E s \in {{<<[a : {{{f}}}]>>[1]}} : \E g \in s : g.a[1])"),
+        // an unbuilt function evaluates an entry with the flag its use gives it
+        format!(r"(\E g \in {{[S \in SUBSET {{1}} |-> {f}]}} : g[{{1}}][1])"),
+        // the first use leaves the value unbuilt for the next, which is no target
+        format!(r"(\E g \in {{LET h == {f} IN IF h[2] THEN h ELSE h}} : g[1])"),
+    ];
+    for target in &targets {
+        declines_as_unbuilt(&next(target), PLAIN, "Next");
+    }
+    let kept = [
+        r"f[2] = TRUE /\ \E g \in {f} : g[1]",
+        r"\E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1]",
+        r"\A i \in 1..2 : IF i = 2 THEN \E g \in {f} : g[1] ELSE f[1] = TRUE",
+    ];
+    for body in kept {
+        let body = next(&format!("A({f})")).replace("Init", &format!("A(f) == {body}\nInit"));
+        declines_as_unbuilt(&body, PLAIN, "Next");
+    }
+    let applied_twice = [
+        format!("<<{f}>>[1][1]"),
+        format!(r"(CHOOSE t \in {{{f}}} \X {{0}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE t \in {{<<{f}>>}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE g \in [{{7}} -> {{{f}}}] : TRUE)[7][1]"),
+    ];
+    for target in applied_twice {
+        let body = format!("VARIABLE x\nInit == {target} /\\ x = 0\nNext == UNCHANGED x");
+        declines_as_unbuilt(&body, PLAIN, "Init");
+    }
+}
+
+/// A Java method runs its operator with the flag clear, so a function whose domain alone the
+/// operator reads is built there, and TLC stops at the entry that fails. A value TLC keeps
+/// from its first use fails or not by that use, which the analysis does not follow
+#[test]
+fn an_entry_that_may_fail_declines_where_tlc_may_or_may_not_build_it() {
+    let f = r"[i \in 1..2 |-> IF i = 1 THEN CHOOSE z \in {} : TRUE ELSE 5]";
+    let values = [
+        format!("LET f == {f} IN IF f[2] = 5 THEN Cardinality({{f}}) ELSE 7"),
+        format!("SelectSeq(<<1>>, LAMBDA e : Cardinality(DOMAIN {f}) = 2)[1]"),
+    ];
+    for value in values {
+        let body = format!(
+            "EXTENDS Naturals, Sequences, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+             Next == x = 0 /\\ x' = {value}"
+        );
+        declines_with("Fails", &body, PLAIN, unsupported);
+    }
+}
+
+/// Asserts that the analysis declines `body` at `owner`, or at the operator `A` it passes a
+/// function to, for a function TLC may keep unbuilt
+fn declines_as_unbuilt(body: &str, cfg: &str, owner: &str) {
+    let tla = module(
+        "Unbuilt",
+        &format!("EXTENDS Naturals, Sequences, TLC\n{body}"),
+    );
+    with_input(&tla, cfg, |input| match analyze(input, probe()) {
+        Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
+            let at = at.expect("the decline names its operator");
+            assert!(
+                at == op(input, owner) || tla.contains("A(f)") && at == op(input, "A"),
+                "{tla}"
+            );
+            assert!(expr.is_some(), "{tla}");
+        }
+        Err(other) => panic!("{tla}: expected an identity-sensitive decline, got {other:?}"),
+        Ok(_) => panic!("{tla}: expected an identity-sensitive decline"),
+    });
 }
 
 /// A value holding a record product compares the product field by field in TLC's intern

@@ -130,6 +130,17 @@ impl Summary {
 
 // ---- frames ----
 
+/// Whether every use of a definition or an argument finds a function TLC made under the
+/// control of that use
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Uses {
+    /// Each use evaluates it again, as in a LET an action holds, or no use sets `KeepLazy`
+    Own,
+    /// TLC keeps the value of the first use (`LazyValue`), which may have set `KeepLazy` where
+    /// a later one does not
+    Shared,
+}
+
 /// What one local slot holds
 #[derive(Clone)]
 pub(crate) enum Binding<'p> {
@@ -137,9 +148,17 @@ pub(crate) enum Binding<'p> {
     Val(Val, SetFacts),
     /// An operator argument, evaluated where it is used, in its caller's frames and the
     /// state of the use
-    Deferred { e: &'p Expr, env: Env<'p> },
+    Deferred {
+        e: &'p Expr,
+        env: Env<'p>,
+        uses: Uses,
+    },
     /// Definition `idx` of the LET group whose frame holds this slot
-    Def { group: &'p LetGroup, idx: usize },
+    Def {
+        group: &'p LetGroup,
+        idx: usize,
+        uses: Uses,
+    },
     /// An operator handed to an operator parameter
     Op(Closure<'p>),
 }
@@ -188,7 +207,7 @@ impl<'p> Env<'p> {
             .iter()
             .map(|b| match b {
                 Binding::Val(..) => true,
-                Binding::Def { group, idx } => {
+                Binding::Def { group, idx, .. } => {
                     let def = &group.defs[*idx];
                     def.memo
                         || def.memo_with(|s| {
@@ -855,26 +874,8 @@ impl<'p> Flow<'p, Val> {
         .builds(FunctionTarget::Reduce)
     }
 
-    /// A target can be built only if every returning path proves the same reduction
-    pub fn constructor_domain(self, at: &Expr, target: FunctionTarget) -> R<Self> {
-        for outcome in &self.0 {
-            if let Outcome::Return(v, _, facts) = outcome {
-                let reducible = match facts.class.reduces() {
-                    Some(true) => true,
-                    Some(false) => false,
-                    None if matches!(v, Val::Lazy(_)) => false,
-                    None => return gap(at, "an unknown constructor domain form"),
-                };
-                if !Constructor::of(false, [reducible]).builds(target) {
-                    return gap(at, "a target with an unbuilt or unproven constructor");
-                }
-            }
-        }
-        Ok(self)
-    }
-
     /// Tool checks the target before evaluating any key
-    pub fn built_function(self, at: &Expr) -> R<Self> {
+    pub fn proven_function(self, at: &Expr) -> R<Self> {
         let mut proven = false;
         for outcome in &self.0 {
             if let Outcome::Return(f, ..) = outcome {

@@ -493,22 +493,31 @@ fn keep_lazy_reaches_nested_constructors_before_the_key() {
     for expression in [
         r"[a |-> [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0]].a[0]",
         r"Head(<< [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0] >>)[0]",
+        r#"<<0, [i \in {0,1} |-> Print("entry", i)]>>[Print("key", 1)]"#,
+        r"Wrap([i \in {0,1} |-> 1 \div i])[1]",
+        r"LET t == <<0, [i \in {0,1} |-> 1 \div i]>> IN t[1]",
+    ] {
+        declines(&format!(
+            "Wrap(a) == <<0, a>>\nInit == x = 0\nNext == x' = {expression}"
+        ));
+    }
+    // TLC never evaluates an entry no key asks for, which only an entry that may fail shows
+    for expression in [
         r"[a |-> [i \in {0,1} |-> i]].a[0]",
         r"Head(<< [i \in {0,1} |-> i] >>)[0]",
         r"<<0, [i \in {0,1} |-> i]>>[1]",
-        r#"<<0, [i \in {0,1} |-> Print("entry", i)]>>[Print("key", 1)]"#,
         r#"[a |-> 0, b |-> [i \in {0,1} |-> i]]["a"]"#,
         r"Wrap([i \in {0,1} |-> i])[1]",
         r"LET t == <<0, [i \in {0,1} |-> i]>> IN t[1]",
     ] {
-        declines(&format!(
+        accepts(&format!(
             "Wrap(a) == <<0, a>>\nInit == x = 0\nNext == x' = {expression}"
         ));
     }
 }
 
 #[test]
-fn a_shared_target_must_be_proven_in_each_callers_frame() {
+fn a_shared_target_is_proven_in_each_callers_frame() {
     let spec =
         |a: &str, b: &str| format!("Op(f) == f[1]\nInit == x = 0\nNext == x' = Op({a}) + Op({b})");
     let snap = frozen(&spec("<<x>>", "<<0>>"), AfterAssigned::Test);
@@ -519,8 +528,18 @@ fn a_shared_target_must_be_proven_in_each_callers_frame() {
         Ok(Application::EagerFunction(..))
     ));
     let lazy = r"[i \in {1,2} |-> i-1]";
-    declines(&spec("<<x>>", lazy));
-    declines(&spec(lazy, "<<x>>"));
+    accepts(&spec("<<x>>", lazy));
+    accepts(&spec(lazy, "<<x>>"));
+    let fails = r"[i \in {1,2} |-> 1 \div (2-i)]";
+    declines(&spec("<<x>>", fails));
+    declines(&spec(fails, "<<x>>"));
+}
+
+/// Asserts that the pipeline accepts `body`
+fn accepts(body: &str) {
+    let snap = frozen(body, AfterAssigned::Test);
+    let input = snap.compiler_input(REQUEST).unwrap();
+    verify_core(specialize(infer_schema(solved(&input)).unwrap()).unwrap()).unwrap();
 }
 
 #[test]
@@ -544,8 +563,16 @@ fn init_reduction_depends_on_the_evaluated_domain() {
         let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
         generates(&input, &core.program().init, 0);
     }
-    declines(&spec("Nat", "0"));
-    declines(&spec("SUBSET {0,1}", "{}"));
+    // TLC keeps a function over a set it does not list unbuilt, in an initial predicate too
+    for (domain, key) in [("Nat", "0"), ("SUBSET {0,1}", "{}")] {
+        let snap = frozen(&spec(domain, key), AfterAssigned::Test);
+        let input = snap.compiler_input(REQUEST).unwrap();
+        let result = analyze(&input, CompileOptions::default());
+        assert!(
+            matches!(result, Err(DeclineReason::IdentitySensitive { .. })),
+            "{domain}: {result:?}"
+        );
+    }
 }
 
 #[test]

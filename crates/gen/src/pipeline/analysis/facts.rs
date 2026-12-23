@@ -544,6 +544,15 @@ impl Unbuilt {
         }
     }
 
+    /// The kinds of the keys of `v` itself, none where it is no function
+    fn own(v: &Val) -> Unbuilt {
+        match v {
+            Val::Canon(c) => Unbuilt::keys(c),
+            Val::Seq { .. } => Unbuilt::INT,
+            Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => Unbuilt::NONE,
+        }
+    }
+
     /// The kinds of the keys of `c` itself, none where it is no function
     fn keys(c: &CanonValue) -> Unbuilt {
         match c.node() {
@@ -747,7 +756,7 @@ impl SetFacts {
     /// (`FcnLambdaValue`) with its one bound set `bound` as its domain, or a product of its
     /// bound sets `bounds` where it binds several names. That domain lists each key once where
     /// `S` is an interval or an enumeration holding no repeat. Where TLC may keep the function
-    /// unbuilt, [`Self::kept_unbuilt`] says so
+    /// unbuilt, [`Self::unbuilt_itself`] and [`Self::kept_unbuilt`] say so
     pub fn lambda(
         sorts: &Sorts,
         bound: Option<&SetFacts>,
@@ -780,11 +789,21 @@ impl SetFacts {
         }
     }
 
-    /// These facts of the function `v`, which TLC may keep unbuilt
+    /// These facts of the function `v`, which TLC keeps unbuilt although it builds any other
+    /// it may as it evaluates an entry
+    pub fn unbuilt_itself(self, v: &Val) -> SetFacts {
+        SetFacts {
+            unbuilt: self.unbuilt.or(Unbuilt::own(v)),
+            ..self
+        }
+    }
+
+    /// These facts of `v`, made where TLC may keep every function it constructs unbuilt
     pub fn kept_unbuilt(self, v: &Val) -> SetFacts {
         let kept = match v {
             Val::Canon(c) => Unbuilt::kept(c),
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => Unbuilt::ANY,
+            Val::Int(_) => Unbuilt::NONE,
+            Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => Unbuilt::ANY,
         };
         SetFacts {
             unbuilt: self.unbuilt.or(kept),
@@ -794,12 +813,7 @@ impl SetFacts {
 
     /// Whether TLC may keep the value `v` itself unbuilt, a function an action applies
     pub fn may_be_unbuilt(&self, v: &Val) -> bool {
-        let keys = match v {
-            Val::Canon(c) => Unbuilt::keys(c),
-            Val::Seq { .. } => Unbuilt::INT,
-            Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => Unbuilt::NONE,
-        };
-        self.unbuilt.0 & keys.0 != 0
+        self.unbuilt.0 & Unbuilt::own(v).0 != 0
     }
 
     /// A value EXCEPT builds from this one, `new` (as [`SetFacts::element`] gives it, none
