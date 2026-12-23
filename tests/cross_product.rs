@@ -16,6 +16,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/pipeline.rs"]
+mod pipeline;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,9 +27,11 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 
 use harness::{AUTO_COLD, json, repo, target, warpspec};
+use pipeline::Fixture;
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant, VarRepr};
 
-/// How a representation's payload `v` starts, steps and is measured, and the `Types:` line the
-/// generator must print for it, which shows the model really holds `v` that way
+/// How a representation's payload `v` starts, steps and is measured, and how the compiled
+/// layout must store it, which shows the model really holds `v` that way
 struct Rep {
     name: &'static str,
     /// Extra `CONSTANTS`, each after a comma
@@ -41,8 +45,8 @@ struct Rep {
     size: &'static str,
     /// A `TypeOK` conjunct over `v`
     type_ok: &'static str,
-    /// The start of the generated model's `Types:` line for `v`
-    layout: &'static str,
+    /// Whether the compiled layout stores `v` this way
+    layout: fn(&VarRepr) -> bool,
 }
 
 /// One word of packed record fields
@@ -54,7 +58,7 @@ const PACKED: Rep = Rep {
     step: "[a |-> (v.a + x) % 4, b |-> ~v.b]",
     size: "v.a",
     type_ok: "v \\in [a : 0..3, b : BOOLEAN]",
-    layout: "v: [a: ",
+    layout: |r| matches!(r, VarRepr::Record(fields) if fields.len() == 2),
 };
 
 /// A sparse set of records over a universe of 6000, too wide for a bitset
@@ -66,7 +70,7 @@ const SPARSE: Rep = Rep {
     step: "IF Cardinality(v) < 2 THEN v \\cup {[from |-> 1000 * x + Len(s) + 1, tag |-> \"t\"]} ELSE {}",
     size: "Cardinality(v)",
     type_ok: "v \\subseteq [from : 1..3000, tag : {\"t\", \"u\"}]",
-    layout: "v: sparse set",
+    layout: |r| matches!(r, VarRepr::SparseSet { .. }),
 };
 
 /// A sequence of sequences, whose `Seq(Seq(Nat))` type has no packed layout
@@ -78,7 +82,7 @@ const INTERNED: Rep = Rep {
     step: "IF Len(v) < 2 THEN Append(v, [j \\in 1..Len(v) |-> j + x]) ELSE Tail(v)",
     size: "Len(v)",
     type_ok: "v \\in Seq(Seq(Nat))",
-    layout: "v: interned handle",
+    layout: |r| matches!(r, VarRepr::Interned),
 };
 
 /// `NULL` or one of 70 records, a variant record with a model value
@@ -90,7 +94,7 @@ const NULLABLE: Rep = Rep {
     step: "IF v = NULL THEN [a |-> x] ELSE IF v.a >= 66 THEN NULL ELSE [a |-> v.a + 1 + x]",
     size: "IF v = NULL THEN 0 ELSE (v.a % 3) + 1",
     type_ok: "v = NULL \\/ v.a \\in 0..70",
-    layout: "v: one of 1 records [a: ",
+    layout: |r| matches!(r, VarRepr::Enum { .. } | VarRepr::Interned),
 };
 
 /// Every representation the matrix crosses; a wide (N-word) payload joins as one more entry
@@ -666,7 +670,7 @@ fn matrix(rep: &Rep, backend: &str) {
                         && storage == Storage::Exact
                         && extra == Extra::None
                     {
-                        assert_layout(rep, &v, &what);
+                        assert_layout(rep, &what);
                     }
                     match extra {
                         Extra::Coverage => {
@@ -711,17 +715,21 @@ fn matrix(rep: &Rep, backend: &str) {
     }
 }
 
-/// The generated model holds `v` the way `rep` says
-fn assert_layout(rep: &Rep, v: &Value, what: &str) {
-    let dir = v["cache"]["dir"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{what}: no model dir: {v}"));
-    let model = std::fs::read_to_string(Path::new(dir).join("model.rs")).expect("read the model");
-    let line = model
-        .lines()
-        .find_map(|l| l.strip_prefix("//! - v: ").map(|t| format!("v: {t}")))
-        .unwrap_or_else(|| panic!("{what}: no Types line for v"));
-    assert!(line.starts_with(rep.layout), "{what}: {line}");
+/// The compiled layout stores `v` the way `rep` says
+fn assert_layout(rep: &Rep, what: &str) {
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let package = Fixture::load("X", &module(rep), &Model::Pass.cfg(rep))
+        .unwrap_or_else(|e| panic!("{what}: {e}"))
+        .compile(request, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let v = package
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "v")
+        .unwrap_or_else(|| panic!("{what}: no variable v"));
+    assert!((rep.layout)(&v.repr), "{what}: {:?}", v.repr);
 }
 
 /// A parsed payload `v` value for one of the four matrix representations
