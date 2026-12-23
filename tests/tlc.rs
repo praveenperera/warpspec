@@ -3637,9 +3637,10 @@ fn the_assumes_replay_reads_the_runs_seed() {
     }
 }
 
-/// TLC exits 10 after checking this postcondition. Continued checks cannot run it yet
+/// TLC reports `Inv`, then the false postcondition, and exits 10. The stream of a continued
+/// search cannot show that yet, so the check stops with no answer
 #[test]
-fn continue_refuses_a_postcondition_before_search() {
+fn continue_refuses_a_postcondition_that_does_not_hold() {
     for backend in ["auto", "interp", "jit", "rustc"] {
         let args = [
             "-workers",
@@ -3653,10 +3654,11 @@ fn continue_refuses_a_postcondition_before_search() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
         assert!(
-            text.contains("option -postCondition is not supported"),
-            "{text}"
+            text.contains("the postcondition Fail, which does not hold after the violations"),
+            "{backend}: {text}"
         );
-        assert!(!text.contains("Computing initial states"), "{text}");
+        assert!(!text.contains("Inv is violated"), "{backend}: {text}");
+        assert!(!text.contains("states generated"), "{backend}: {text}");
     }
 }
 
@@ -4262,16 +4264,7 @@ fn user_file_takes_the_prints() {
         (&["-userFile", "FILE", "-bogus"][..], 1),
         (&["-bogus", "-userFile", "FILE"][..], 1),
         (&["-userFile", "FILE", "-help"][..], 0),
-        (
-            &[
-                "-userFile",
-                "FILE",
-                "-continue",
-                "-postCondition",
-                "PostChecks!Says",
-            ][..],
-            1,
-        ),
+        (&["-userFile", "FILE", "-continue", "-view"][..], 1),
     ] {
         std::fs::write(&first, "stale\n").expect("write the stale file");
         let path = first.to_str().expect("a UTF-8 path");

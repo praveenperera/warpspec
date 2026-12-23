@@ -813,12 +813,14 @@ impl ContinueTracker {
                 self.index.insert(name.clone(), idx);
             }
             self.entries.push(ContinueFailure {
-                display,
                 diagnostics: std::mem::take(&mut self.diagnostics),
                 kind,
                 states: 1,
                 depth,
                 trace: trace.map(|mut trace| {
+                    if let Some(alias) = display.as_ref().and_then(|d| d.first.alias()) {
+                        trace.show(alias);
+                    }
                     // the TLC stream renders structured rows, never the native text copy
                     if self.every_occurrence {
                         trace.text = String::new();
@@ -828,6 +830,7 @@ impl ContinueTracker {
                 first,
                 first_seq: seq,
                 stop_totals,
+                display,
             });
         }
     }

@@ -741,10 +741,10 @@ Post == PrintT(<<"POST", Pick>>)
     }
 }
 
-/// A continued search stops on a deadlock after a Next error. A named postcondition
-/// prevents this search from starting, independent of trace display limits
+/// A continued search stops on a deadlock after a Next error. The postcondition TLC runs there
+/// is part of the report, whatever hides the trace
 #[test]
-fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
+fn a_continued_stop_and_its_postcondition_match_the_schema() {
     let v = validator();
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Raise.tla");
@@ -752,7 +752,7 @@ fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
     std::fs::write(
         &spec,
         r#"---- MODULE Raise ----
-EXTENDS Naturals, TLC, FiniteSets, TLCExt
+EXTENDS Naturals, TLC
 ASSUME PrintT("startup")
 VARIABLE x
 Init == x = 0
@@ -760,7 +760,8 @@ Next == \/ x = 0 /\ x' \in {1, 10}
         \/ x = 1 /\ x' = 1 \div (x - 1)
         \/ x = 10 /\ x' = 11
 Early == x # 10
-Post == Cardinality(CounterExample.state) = 2
+Shown == [double |-> 2 * x]
+Post == PrintT(<<"POST", TLCGet("distinct")>>)
 ====
 "#,
     )
@@ -809,7 +810,7 @@ Post == Cardinality(CounterExample.state) = 2
 
     std::fs::write(
         &cfg,
-        "INIT Init NEXT Next INVARIANT Early POSTCONDITION Post",
+        "INIT Init NEXT Next INVARIANT Early ALIAS Shown POSTCONDITION Post",
     )
     .unwrap();
     for backend in ["interp", "jit"] {
@@ -819,12 +820,28 @@ Post == Cardinality(CounterExample.state) = 2
             &["--no-trace", "--trace-limit", "1"],
         ] {
             let args = [&base[..], &[backend], extra].concat();
-            let report = check_tier0(&v, &args, &[], 1, "stopped");
-            assert_closed_stop(&report, 0);
-            assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
-            assert!(report["compiled_bfs"].is_null());
-            assert!(report.get("invariants_before_stop").is_none());
-            assert!(report.get("error_before_stop").is_none());
+            let report = check_tier0(&v, &args, &[], 11, "deadlock");
+            assert_eq!(
+                report["postcondition"]["printed"],
+                serde_json::json!([r#"<<"POST", 3>>"#]),
+                "{report:#}"
+            );
+            assert_eq!(
+                report["postcondition"]["checked"][0]["outcome"], "true",
+                "{report:#}"
+            );
+            assert_eq!(
+                report["prints"],
+                serde_json::json!(["\"startup\"", r#"<<"POST", 3>>"#]),
+                "{report:#}"
+            );
+            let rows = report["trace"].as_array();
+            let doubles = rows.map(|t| t.iter().map(|s| &s["vars"]["double"]).collect::<Vec<_>>());
+            if extra.is_empty() {
+                assert_eq!(doubles, Some(vec![&0.into(), &2.into()]), "{report:#}");
+            } else {
+                assert_eq!(doubles, None, "{report:#}");
+            }
         }
     }
 }

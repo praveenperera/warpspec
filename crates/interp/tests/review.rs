@@ -4105,25 +4105,16 @@ fn ordered_startup_keeps_output_on_mode_refusals() {
         continue_search: true,
         ..Options::default()
     };
-    for (field, reason) in [
-        ("_POSSIBLE Act", "the cfg's _POSSIBLE"),
-        (
-            "POSTCONDITION Good",
-            "an ALIAS or POSTCONDITION after a search that continues past its failures",
-        ),
-    ] {
-        let cfg = format!("INIT Init NEXT Next {field}");
-        let [_, result, _] = startup_stops("continue_finalizer", STARTUP_MODEL, &cfg, &opts);
-        assert_eq!(
-            result,
-            Err(Stop::Startup {
-                stop: Box::new(Stop::Unsupported(reason.into())),
-                prints: vec![vec!["\"boot\"".into()]],
-                warned: vec![],
-            }),
-            "{field}"
-        );
-    }
+    let cfg = "INIT Init NEXT Next _POSSIBLE Act";
+    let [_, result, _] = startup_stops("continue_finalizer", STARTUP_MODEL, cfg, &opts);
+    assert_eq!(
+        result,
+        Err(Stop::Startup {
+            stop: Box::new(Stop::Unsupported("the cfg's _POSSIBLE".into())),
+            prints: vec![vec!["\"boot\"".into()]],
+            warned: vec![],
+        })
+    );
     let results = startup_stops(
         "continue",
         STARTUP_MODEL,

@@ -1606,7 +1606,6 @@ TypeOK == x \in 0..5 /\ f \in SUBSET ({1} \X {2})
 Real == Assert(x # 1, "first") /\ (x # 2 \/ TLCSet("exit", TRUE)) /\ (x # 3 \/ <<1,2>> \in f)
 Active == Assert(x # 5, "after") /\ (x # 2 \/ TLCSet("exit", TRUE)) /\ (x # 3 \/ <<1,2>> \in f)
 Plain == (x # 2 \/ <<1,2>> \in f) /\ (x # 7 \/ TLCSet("exit", TRUE))
-Before == (x # 2 \/ <<1,2>> \in f) /\ (x # 3 \/ TLCSet("exit", TRUE))
 Late == x # 4
 NextFirst == Next \/ (x = 2 /\ TLCSet("exit", TRUE) /\ UNCHANGED <<x,f>>) \/ (x = 3 /\ Assert(FALSE, "later") /\ UNCHANGED <<x,f>>)
 NextSecond == Next \/ (x = 3 /\ TLCSet("exit", TRUE) /\ UNCHANGED <<x,f>>) \/ (x = 2 /\ Assert(FALSE, "first") /\ UNCHANGED <<x,f>>)
@@ -1621,116 +1620,88 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
         write_spec(dir.path(), "Mixed", tla, &cfg)
     };
     let opts = ["--threads", "1", "--continue"].map(String::from);
-    #[derive(Clone, Copy)]
     enum Answer {
         Exit(u64, u64),
-        Error(&'static str, u64, &'static [i64]),
-        Unsupported(u64, u64),
+        Error(&'static str, [u64; 2], &'static [i64]),
     }
-    use Answer::{Error, Exit, Unsupported};
-    let real = Error("evaluation", 2, &[0, 1]);
-    let first = Error("assert", 4, &[0, 1, 2]);
-    // the ordered replay stops at the first action error, even if a later
-    // action raises too. Only the interpreter can perform TLCSet("exit")
-    for (next, inv, automatic, compiled) in [
-        ("Next", "Real", real, real),
-        ("Next", "Active", Exit(3, 3), Unsupported(3, 0)),
-        ("NextFirst", "", Exit(5, 4), Unsupported(4, 1)),
-        ("NextSecond", "", first, first),
-        ("NextShared", "", first, first),
+    use Answer::{Error, Exit};
+    // the ordered search stops at the first action error, even if a later action raises too
+    for (next, inv, answer) in [
+        ("Next", "Real", Error("evaluation", [2, 0], &[0, 1])),
+        ("Next", "Active", Exit(3, 3)),
+        ("NextFirst", "", Exit(5, 4)),
+        ("NextSecond", "", Error("assert", [4, 1], &[0, 1, 2])),
+        ("NextShared", "", Error("assert", [4, 1], &[0, 1, 2])),
     ] {
         let (p, c) = model(next, inv);
-        for backend in [AUTO_COLD, "jit", "rustc"] {
-            let answer = if backend == AUTO_COLD {
-                automatic
-            } else {
-                compiled
-            };
-            for trace in [true, false] {
-                let mut args = opts.to_vec();
-                if !trace {
-                    args.push("--no-trace".into());
-                }
-                let (code, v) = check(&p, &c, backend, &args);
-                let at = format!("{next} {inv} {backend} {trace}: {v}");
-                let (totals, generated, distinct, queue) = match answer {
-                    Exit(generated, distinct) => {
-                        assert_eq!(code, Some(0), "{at}");
-                        assert_eq!(v["violations"], serde_json::json!([]), "{at}");
-                        assert!(v["trace"].is_null(), "{at}");
-                        assert_eq!(
-                            v["postcondition"]["printed"],
-                            serde_json::json!([format!(r#"<<"AFTER", {distinct}>>"#)]),
-                            "{at}"
-                        );
-                        (&v["stats"], generated, distinct, 1)
-                    }
-                    Error(kind, total, path) => {
-                        assert_eq!(code, Some(14), "{at}");
-                        assert_eq!(v["error"]["kind"], kind, "{at}");
-                        if trace {
-                            let xs: Vec<_> = v["trace"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .map(|s| s["vars"]["x"].as_i64().unwrap())
-                                .collect();
-                            assert_eq!(xs, path, "{at}");
-                        } else {
-                            assert!(v["trace"].is_null(), "{at}");
-                        }
-                        if kind == "assert" {
-                            let totals = if v["cpu_backend"] == "interp" {
-                                &v["stopped_bfs"]
-                            } else {
-                                &v["compiled_bfs"]
-                            };
-                            (totals, total, total, 1)
-                        } else {
-                            assert!(v["runner"].is_null(), "{at}");
-                            (&v["compiled_bfs"], total, total, 0)
-                        }
-                    }
-                    Unsupported(total, queue) => {
-                        assert_eq!(code, Some(1), "{at}");
-                        assert_eq!(v["result"], "stopped", "{at}");
-                        assert!(v["runner"].is_null() && v["trace"].is_null(), "{at}");
-                        assert_eq!(v["error"]["kind"], "runner", "{at}");
-                        (&v["compiled_bfs"], total, total, queue)
-                    }
-                };
-                assert_eq!(totals["depth"], distinct, "{at}");
-                assert_eq!(totals["distinct"], distinct, "{at}");
-                assert_eq!(totals["generated"], generated, "{at}");
-                assert_eq!(totals["queue"], queue, "{at}");
-                if !matches!(answer, Exit(..)) {
-                    assert_eq!(v["prints"], serde_json::json!([]), "{at}");
-                    for k in ["violations", "stats", "postcondition", "auto_widen"] {
-                        assert!(v[k].is_null(), "{at}");
-                    }
-                }
-                assert!(!v.to_string().contains("Late"), "{at}");
-                assert!(!v.to_string().contains("(runtime effect)"), "{at}");
-            }
+        // only the interpreter performs TLCSet("exit"), so a forced compiled backend refuses
+        // the check before its search
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(&p, &c, backend, &opts);
+            assert_eq!(code, Some(1), "{next} {inv} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{next} {inv} {backend}: {v}");
+            assert_eq!(
+                v["error"]["message"],
+                "continued checks with properties or runtime effects require the interpreter",
+                "{next} {inv} {backend}: {v}"
+            );
+            assert!(v["compiled_bfs"].is_null(), "{next} {inv} {backend}: {v}");
         }
-        let (exit, total, path) = match compiled {
-            Error(_, total, path) => (14, total, path),
-            Unsupported(total, _) => (1, total, &[][..]),
-            Exit(..) => unreachable!(),
+        for trace in [true, false] {
+            let mut args = opts.to_vec();
+            if !trace {
+                args.push("--no-trace".into());
+            }
+            let (code, v) = check(&p, &c, AUTO_COLD, &args);
+            let at = format!("{next} {inv} {trace}: {v}");
+            let (totals, generated, distinct, queue) = match answer {
+                Exit(generated, distinct) => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(v["violations"], serde_json::json!([]), "{at}");
+                    assert!(v["trace"].is_null(), "{at}");
+                    let printed = format!(r#"<<"AFTER", {distinct}>>"#);
+                    let post = &v["postcondition"]["printed"];
+                    assert_eq!(*post, serde_json::json!([printed]), "{at}");
+                    (&v["stats"], generated, distinct, 1)
+                }
+                Error(kind, [total, queue], path) => {
+                    assert_eq!(code, Some(14), "{at}");
+                    assert_eq!(v["error"]["kind"], kind, "{at}");
+                    if trace {
+                        let xs: Vec<_> = v["trace"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|s| s["vars"]["x"].as_i64().unwrap())
+                            .collect();
+                        assert_eq!(xs, path, "{at}");
+                    } else {
+                        assert!(v["trace"].is_null(), "{at}");
+                    }
+                    assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                    for k in ["stats", "postcondition"] {
+                        assert!(v[k].is_null(), "{k}: {at}");
+                    }
+                    (&v["stopped_bfs"], total, total, queue)
+                }
+            };
+            assert_eq!(totals["depth"], distinct, "{at}");
+            assert_eq!(totals["distinct"], distinct, "{at}");
+            assert_eq!(totals["generated"], generated, "{at}");
+            assert_eq!(totals["queue"], queue, "{at}");
+            assert!(!v.to_string().contains("Late"), "{at}");
+        }
+        let Error(_, [total, _], path) = answer else {
+            continue;
         };
         for tool in [false, true] {
             let mut args = vec!["-continue", "-config", "Mixed.cfg", "Mixed.tla"];
             if tool {
                 args.insert(0, "-tool");
             }
-            let (code, text) = tlc(dir.path(), "jit", &args);
-            assert_eq!(code, Some(exit), "{text}");
-            for forbidden in [
-                "Late",
-                "AFTER",
-                "(runtime effect)",
-                "Model checking completed",
-            ] {
+            let (code, text) = tlc(dir.path(), AUTO_COLD, &args);
+            assert_eq!(code, Some(14), "{text}");
+            for forbidden in ["Late", "AFTER", "Model checking completed"] {
                 assert!(!text.contains(forbidden), "{text}");
             }
             let xs: Vec<_> = text
@@ -1738,7 +1709,8 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
                 .filter_map(|s| s.trim().strip_prefix("/\\ x = "))
                 .map(|x| x.parse::<i64>().unwrap())
                 .collect();
-            assert_eq!(xs, path, "{text}");
+            // TLC prints the trace again under the message of the raised Assert
+            assert_eq!(xs, [path, path].concat(), "{text}");
             assert!(
                 text.contains(&format!(
                     "{total} states generated, {total} distinct states found"
@@ -1749,43 +1721,46 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
     }
     // TLC's -continue finds Late false at x = 4 on both cycles and Plain false at x = 2 on
     // the second, once f is empty, then runs the POSTCONDITION and exits 0 (13 generated, 12
-    // distinct). The compiled Plain leaves the encoding at x = 2 on the first cycle, which no
-    // wider layout holds. That is where the ordered replay places the first stop it cannot
-    // judge, so the check stops there with exit 1 rather than answer past it
+    // distinct)
     let (p, c) = model("Next", "Plain");
-    let (code, v) = check(&p, &c, "jit", &opts);
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
-    assert_eq!(v["error"]["invariant"], "Plain", "{v}");
-    assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
-    assert_eq!(v["invariants_before_stop"], serde_json::json!([]), "{v}");
-    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
-    assert!(!v.to_string().contains("Late"), "{v}");
-    let (p, c) = model("Next", "Before");
-    let (code, v) = check(&p, &c, "jit", &opts);
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["invariant"], "Before", "{v}");
-    assert_eq!(
-        v["auto_widen"]["steps"].as_array().map(Vec::len),
-        Some(3),
-        "{v}"
+    let (code, v) = check(&p, &c, AUTO_COLD, &opts);
+    assert_eq!(code, Some(12), "{v}");
+    let found: Vec<_> = (v["violations"].as_array().unwrap().iter())
+        .map(|f| {
+            (
+                f["name"].as_str(),
+                f["states"].as_u64(),
+                f["depth"].as_u64(),
+            )
+        })
+        .collect();
+    let want = [
+        (Some("Late"), Some(2), Some(5)),
+        (Some("Plain"), Some(1), Some(9)),
+    ];
+    assert_eq!(found, want, "{v}");
+    assert_eq!(v["stats"]["generated"], 13, "{v}");
+    assert_eq!(v["stats"]["distinct"], 12, "{v}");
+    let printed = serde_json::json!([r#"<<"AFTER", 12>>"#]);
+    assert_eq!(v["postcondition"]["printed"], printed, "{v}");
+    let (code, text) = tlc(
+        dir.path(),
+        AUTO_COLD,
+        &["-continue", "-config", "Mixed.cfg", "Mixed.tla"],
     );
-    assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
-    let (p, c) = model("Next", "Active");
-    let (code, v) = check(&p, &c, "jit", &[]);
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["invariant"], "Active", "{v}");
-    assert_eq!(v["error"]["cause"]["kind"], "invariant_effect", "{v}");
-    assert!(!v.to_string().contains("(runtime effect)"), "{v}");
-    assert!(v["auto_widen"].is_null(), "{v}");
-    let (p, c) = model("NextSecond", "");
-    let mut args = opts.to_vec();
-    args.extend(["--trace-limit", "1"].map(String::from));
-    let (code, v) = check(&p, &c, "jit", &args);
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert_eq!(v["compiled_bfs"]["generated"], 16, "{v}");
-    assert!(v["runner"].is_null() && v["trace"].is_null(), "{v}");
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text.matches("Invariant Late is violated").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("Invariant Plain is violated").count(),
+        1,
+        "{text}"
+    );
+    let last = text.rfind("Invariant ").unwrap();
+    assert!(text[last..].contains(r#"<<"AFTER", 12>>"#), "{text}");
 }
 
 // A spilled search has no ordered replay. Neither the first action error seen by

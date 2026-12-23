@@ -527,10 +527,6 @@ fn parse(
                 with,
             });
         }
-        // a continued search runs no check after its failures
-        if matches!(search, Search::Continue) && !dumps.command.is_empty() {
-            return Err(unsupported("-postCondition"));
-        }
     }
     if view {
         // TLC writes the VIEW of each state to the dump

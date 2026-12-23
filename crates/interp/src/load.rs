@@ -725,8 +725,7 @@ pub(crate) enum LoadMode {
     /// ([`Options::counterexample`])
     Bfs,
     /// Breadth-first search whose finalizers are the cfg's own, run in the interpreter
-    /// ([`crate::run`]): a POSTCONDITION reads the counterexample. It
-    /// permits `--continue` only without ALIAS or POSTCONDITION
+    /// ([`crate::run`]): a POSTCONDITION reads the counterexample
     Finalized,
     /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses,
     /// whose draws start from `seed` where the simulator knows it
@@ -3734,15 +3733,6 @@ impl<'a> Loader<'a> {
             fields.mode_error = Some(StartupError::Unsupported(
                 "a missing Next outside full breadth-first checking".into(),
             ));
-        } else if mode == LoadMode::Finalized
-            && opts.continue_search
-            && (alias.is_some()
-                || !postconditions.is_empty()
-                || command_checks.iter().any(|c| c.op().is_some()))
-        {
-            fields.mode_error = Some(StartupError::Unsupported(
-                "an ALIAS or POSTCONDITION after a search that continues past its failures".into(),
-            ));
         }
         let walk = fields.ordered(ops.len(), alias.iter().chain(&postconditions));
         let startup = self.startup(
@@ -4031,6 +4021,8 @@ impl<'a> Loader<'a> {
             // the TLC stream needs a display schedule for each continued trace
             LoadMode::Finalized => {
                 !opts.continue_search
+                    || named
+                    || command_checks.iter().any(|c| c.op().is_some())
                     || opts.continue_policy
                         == warpspec_abi::check_order::ContinueExitPolicy::TlcLastRaise
             }
