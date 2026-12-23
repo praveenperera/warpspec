@@ -841,7 +841,6 @@ Next == x' = {expr}
 "
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    let totals = answered_totals(declined);
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in
             crate::support::check_modes_with_args(&tla, cfg, &[], backend, flags)
@@ -860,7 +859,15 @@ Next == x' = {expr}
                 if declined.is_some() {
                     assert!(printed(&v).is_empty(), "{mode}: {v}");
                 }
-                assert_eq!(totals(&v), [1, 1, 1, 0]);
+                // where a backend refuses the case, a run that answers without forcing the
+                // compiled search must give TLC's own totals
+                let refused = declined.is_some() || !unsupported.is_empty();
+                let totals = if refused && !forces_compiled(backend) {
+                    stopped_totals(&v)
+                } else {
+                    interrupted(&v)
+                };
+                assert_eq!(totals, [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
