@@ -306,6 +306,10 @@ Matching rejections count as `no_reference`. For a
 continued search that stops on an error after invariant violations, it compares
 the prior invariant names and the path to the error. Trace replay permits earlier
 false invariants in the same state only for continued searches.
+TLC can list several temporal properties for one finite trace, including some that
+fail only if the last state repeats forever. When a configuration
+has several properties, the harness therefore checks the one WarpSpec names by
+itself on the reported states: TLC must find that the trace alone violates it.
 When the interpreter diagnoses an initial-state error before a compiled runner
 starts, the report credits the interpreter. A TLC depth-first search that fails
 inside Java while writing an uninitialized worker register has no reference

@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use xtask::fuzz::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
-use xtask::fuzz::diff::{self, Case, Check, CheckResult, Oracles, Session};
+use xtask::fuzz::diff::{self, Case, Check, CheckResult, Field, Oracles, Session};
 use xtask::fuzz::minimize;
 use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, Walk, WsMode};
 use xtask::fuzz::spec::{Action, Cmp, Expr, Init, Kind, Spec, Update, Var};
@@ -973,6 +973,155 @@ Second == x # 2
         } else {
             assert!(matches!(result, CheckResult::Mismatch { .. }));
         }
+    }
+}
+
+#[test]
+fn a_property_tlc_lists_beside_another_needs_its_own_finite_violation() {
+    use serde_json::json;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    // TLC lists each property that fails when `x = 0` repeats forever, but the state itself
+    // refutes only the one that folds to FALSE
+    fs::write(
+        dir.join("Fuzz.tla"),
+        r"---- MODULE Fuzz ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Folded == IF TRUE THEN FALSE ELSE <>(x = 1)
+Eventually == <>(x = 1)
+Other == <><<x' = x + 1>>_x
+====
+",
+    )
+    .unwrap();
+    let configure = |properties: &str| {
+        fs::write(
+            dir.join("Fuzz.cfg"),
+            format!("SPECIFICATION Spec\nPROPERTY {properties}\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .unwrap();
+    };
+    let start = json!({"action":"Initial predicate","tla":{"x":"0"}});
+    let finite = |property: &str| {
+        json!({
+            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "violation":{"kind":"safety_temporal","property":property},
+            "trace":[start],
+            "stats":{"generated":2,"distinct":2,"depth":2}
+        })
+    };
+    let oracles = with_report(dir, 12);
+    let compare = |report: &serde_json::Value| {
+        fs::write(dir.join("report.json"), report.to_string()).unwrap();
+        let mut session = Session::new(&oracles, dir, "Fuzz", 3);
+        let reference = session.tlc(TlcMode::Bfs).unwrap();
+        (reference, session.check(Check::Bfs).unwrap())
+    };
+    for (listed, bogus, why) in [
+        ("Folded Eventually", "Eventually", "TLC needs a cycle"),
+        ("Eventually Folded", "Eventually", "TLC needs a cycle"),
+        (
+            "Folded Other",
+            "Other",
+            "Temporal formulas containing actions",
+        ),
+        (
+            "Other Folded",
+            "Other",
+            "Temporal formulas containing actions",
+        ),
+    ] {
+        configure(listed);
+        let (reference, result) = compare(&finite("Folded"));
+        assert_eq!(reference.outcome, Outcome::Invariant(String::new()));
+        assert!(reference.one_of.iter().any(|name| name == bogus));
+        assert_eq!((reference.trace, reference.finite_trace), (Some(1), true));
+        assert_eq!(result, CheckResult::Agree, "{listed}");
+        let (_, CheckResult::Mismatch { mismatches }) = compare(&finite(bogus)) else {
+            panic!("{listed}: a finite violation of {bogus} was accepted");
+        };
+        assert_eq!(mismatches.len(), 1, "{mismatches:?}");
+        assert_eq!(mismatches[0].field, Field::Trace);
+        assert!(mismatches[0].warpspec.contains(why), "{mismatches:?}");
+    }
+
+    // the same state is a counterexample of `Eventually` only as a cycle
+    configure("Eventually");
+    assert!(matches!(
+        compare(&finite("Eventually")).1,
+        CheckResult::Mismatch { .. }
+    ));
+    let oracles = with_report(dir, 13);
+    let mut session = Session::new(&oracles, dir, "Fuzz", 3);
+    let reference = session.tlc(TlcMode::Bfs).unwrap();
+    assert_eq!(reference.outcome, Outcome::Temporal("Eventually".into()));
+    assert!(!reference.finite_trace);
+    let mut lasso = json!({
+        "result":"violation","exit_code":13,"cpu_backend":"rustc",
+        "violation":{"kind":"temporal","property":"Eventually"},
+        "stats":reference.stats.unwrap(),
+        "lasso_trace":{
+            "stem":[],"cycle":[start],"back_to":{"action":"Stuttering","state":1}
+        }
+    });
+    fs::write(dir.join("report.json"), lasso.to_string()).unwrap();
+    assert_eq!(session.check(Check::Bfs).unwrap(), CheckResult::Agree);
+    lasso["lasso_trace"] = serde_json::Value::Null;
+    lasso["trace"] = json!([start]);
+    fs::write(dir.join("report.json"), lasso.to_string()).unwrap();
+    assert!(matches!(
+        Session::new(&oracles, dir, "Fuzz", 3)
+            .check(Check::Bfs)
+            .unwrap(),
+        CheckResult::Mismatch { .. }
+    ));
+}
+
+#[test]
+fn a_lone_property_is_judged_on_the_values_tlc_built() {
+    use serde_json::json;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    // `2..2` equals `{2}`, so TLC prints one state, and only TLC's own search sees that the
+    // step rebuilt it as a range, which prints differently
+    fs::write(
+        dir.join("Form.tla"),
+        r#"---- MODULE Form ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = {2}
+Next == x' = 2..2
+View == x
+Prop == [][](ToString(x) = "{2}")
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Form.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nVIEW View\n",
+    )
+    .unwrap();
+    let oracles = with_report(dir, 12);
+    for (value, agrees) in [("{2}", true), ("{3}", false)] {
+        let report = json!({
+            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "violation":{"kind":"safety_temporal","property":"Prop"},
+            "trace":[{"action":"Initial predicate","tla":{"x":value}}]
+        });
+        fs::write(dir.join("report.json"), report.to_string()).unwrap();
+        let result = Session::new(&oracles, dir, "Form", 3)
+            .check(Check::Bfs)
+            .unwrap();
+        assert_eq!(result == CheckResult::Agree, agrees, "{value}: {result:?}");
     }
 }
 

@@ -49,7 +49,8 @@ use serde_json::json;
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
 use super::oracle::{
-    CpuBackend, CreatedModels, Outcome, Run, Tlc, TlcMode, Unanswered, Walk, Warpspec, WsMode,
+    CpuBackend, CreatedModels, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered, Walk, Warpspec,
+    WsMode,
 };
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
@@ -511,7 +512,7 @@ impl<'a> Session<'a> {
                 && found.get(name) == Some(&depth)
                 && ws.trace == Some(depth)
                 && ws.replay_failure.is_none()
-                && (ws.trace_check == Some(super::oracle::TraceCheck::Safety)
+                && (ws.trace_check == Some(TraceCheck::Safety)
                     || cont.continued_traces.get(name).is_some_and(|trace| {
                         trace.trace_len() as u64 == depth
                             && trace.trace_difference(&ws.evidence).is_none()
@@ -763,7 +764,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         }
         if rules.invariant {
             match (&reference.outcome, &ws.outcome) {
-                // TLC names every property it checked together, so it only bounds the answer
+                // TLC's list only bounds the answer; the replay shows which property failed
                 (Outcome::Invariant(_), Outcome::Invariant(b))
                 | (Outcome::Temporal(_), Outcome::Temporal(b))
                     if !reference.one_of.is_empty() =>
@@ -850,6 +851,16 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     // keep disagreements about startup errors, but two rejections exercised no search
     if matches!(reference.outcome, Outcome::Rejected(_)) {
         return unanswered(Unanswered::Tlc, reference);
+    }
+    // no replay has shown which of the properties TLC lists the native trace violates
+    if !reference.one_of.is_empty() && matches!(ws.trace_check, None | Some(TraceCheck::Prefix)) {
+        return CheckResult::Unanswered {
+            why: Unanswered::Tlc,
+            detail: format!(
+                "TLC lists {} together, and no replay shows which failed",
+                reference.one_of.join(", ")
+            ),
+        };
     }
     for run in [reference, ws] {
         if let Some(Failure::Unavailable(detail)) = &run.replay_failure {
@@ -2566,12 +2577,34 @@ mod tests {
         let named = |name: &str| Run {
             outcome: Outcome::Invariant(name.into()),
             one_of: vec![],
+            trace_check: Some(TraceCheck::TemporalPrefix),
             ..several.clone()
         };
         assert_eq!(
             compare(Check::Bfs, &bfs, &several, &named("Folded")),
             CheckResult::Agree
         );
+        // a listed name is no evidence without a replay, and a replay that refutes it wins
+        let unproved = Run {
+            trace_check: None,
+            ..named("Folded")
+        };
+        assert!(matches!(
+            compare(Check::Bfs, &bfs, &several, &unproved),
+            CheckResult::Unanswered {
+                why: Unanswered::Tlc,
+                ..
+            }
+        ));
+        let refuted = Run {
+            replay_failure: Some(Failure::Refuted("TLC needs a cycle".into())),
+            ..named("Other")
+        };
+        let CheckResult::Mismatch { mismatches } = compare(Check::Bfs, &bfs, &several, &refuted)
+        else {
+            panic!("expected a refuted prefix to mismatch");
+        };
+        assert_eq!(mismatches[0].field, Field::Trace);
         let CheckResult::Mismatch { mismatches } =
             compare(Check::Bfs, &bfs, &several, &named("Inv"))
         else {

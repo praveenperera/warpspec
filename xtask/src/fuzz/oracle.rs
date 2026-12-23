@@ -21,7 +21,7 @@ use crate::verify::trace_validate::{
     Expect, RowVerdict,
     oracle::{Failure, Oracle},
     report::{Counterexample, Parsed, parse_report},
-    validate_report,
+    validate_prefix_report, validate_report,
 };
 use serde_json::Value;
 
@@ -131,8 +131,11 @@ pub struct Stats {
 /// How a native counterexample can be checked
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TraceCheck {
-    /// TLC prints the finite property prefix directly
+    /// TLC prints the finite prefix of the initial or action property it names
     Prefix,
+    /// TLC must find that the prefix alone violates the named temporal property, since its own
+    /// report can name others beside it
+    TemporalPrefix,
     /// TLC can replay an invariant violation or deadlock
     Safety,
     /// TLC must verify a fair cycle
@@ -169,8 +172,9 @@ pub struct Run {
     pub backend: Option<String>,
     /// The interpreter supplied a result after another engine declined the search
     pub fallback: bool,
-    /// The properties TLC lists when it cannot tell which of them failed; the outcome then
-    /// names none
+    /// The properties TLC lists together; the outcome then names none. TLC lists each one that
+    /// fails when the last state of its trace repeats forever, so a name here does not show that
+    /// the finite trace violates that property
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub one_of: Vec<String>,
     /// warpspec's cached model directory when this run created it, for the session to remove
@@ -360,8 +364,9 @@ impl Tlc {
     /// Replay native reports before the isolated model directory goes away
     fn check_report(&self, dir: &Path, module: &str, raw: &Value, mut run: Run) -> Run {
         let expect = match run.trace_check {
-            Some(TraceCheck::Lasso) => Expect::Lasso,
-            Some(TraceCheck::Safety) => Expect::Safety,
+            Some(TraceCheck::Lasso) => Some(Expect::Lasso),
+            Some(TraceCheck::Safety) => Some(Expect::Safety),
+            Some(TraceCheck::TemporalPrefix) => None,
             Some(TraceCheck::Prefix) | None => return run,
         };
         let oracle = Oracle::for_search(
@@ -371,14 +376,14 @@ impl Tlc {
             self.cache.clone(),
         )
         .with_modules([self.modules.clone()]);
-        let row = validate_report(
-            &oracle,
-            &dir.join(format!("{module}.tla")),
-            &dir.join(format!("{module}.cfg")),
-            raw,
-            expect,
-            &dir.join("replay"),
-        );
+        let spec = dir.join(format!("{module}.tla"));
+        let cfg = dir.join(format!("{module}.cfg"));
+        let work = dir.join("replay");
+        let Some(expect) = expect else {
+            run.replay_failure = validate_prefix_report(&oracle, &spec, &cfg, raw, &work).err();
+            return run;
+        };
+        let row = validate_report(&oracle, &spec, &cfg, raw, expect, &work);
         run.replay_failure = match row.verdict {
             RowVerdict::Pass => None,
             RowVerdict::Unavailable => Some(Failure::Unavailable(row.detail)),
@@ -1170,8 +1175,8 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         depth: run.evidence.depth,
     });
     run.trace_check = match (&run.outcome, violation_kind.as_deref()) {
-        (Outcome::Invariant(_), Some("safety_temporal"))
-        | (Outcome::Temporal(_), Some("action" | "initial")) => Some(TraceCheck::Prefix),
+        (Outcome::Invariant(_), Some("safety_temporal")) => Some(TraceCheck::TemporalPrefix),
+        (Outcome::Temporal(_), Some("action" | "initial")) => Some(TraceCheck::Prefix),
         (Outcome::Invariant(_), None | Some("invariant")) | (Outcome::Deadlock, _) => {
             Some(TraceCheck::Safety)
         }
@@ -1183,7 +1188,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     };
     run.finite_trace = matches!(
         run.trace_check,
-        Some(TraceCheck::Prefix | TraceCheck::Safety)
+        Some(TraceCheck::Prefix | TraceCheck::TemporalPrefix | TraceCheck::Safety)
     );
     run.trace = if run.trace_check == Some(TraceCheck::Lasso) {
         match parse_report(raw) {
@@ -1206,7 +1211,11 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     {
         run.finite_trace = run.trace.is_some();
     }
-    if run.trace_check == Some(TraceCheck::Prefix) && run.trace.is_none() {
+    if matches!(
+        run.trace_check,
+        Some(TraceCheck::Prefix | TraceCheck::TemporalPrefix)
+    ) && run.trace.is_none()
+    {
         return Run::new(Outcome::Fault, "missing finite property trace");
     }
     if let Some(found) = report.violations {

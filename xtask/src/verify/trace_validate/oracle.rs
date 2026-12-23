@@ -19,6 +19,11 @@
 //! and violates the property. With deadlock checking on, a state the lasso stutters on
 //! forever must have a successor, or TLC would report a deadlock first.
 //!
+//! A finite prefix said to violate a temporal property becomes a spec that walks its states and
+//! stops, checked against that property alone. TLC exits 12 at the last state only when no
+//! continuation can satisfy the property: a property that merely fails when the last state
+//! repeats forever is a liveness violation, which exits 13.
+//!
 //! Every state must give exactly the spec's variables, and each model value a trace prints is
 //! bound to a wrapper constant of its own (`_TV_MV_p1 = p1`), so no identifier in a value can
 //! name a constant or definition of the spec
@@ -33,7 +38,9 @@ use std::time::Duration;
 use regex::Regex;
 
 use super::cfg::{Behavior, TlcCfg};
-use super::report::{Action, Closing, Lasso, SafetyTrace, Search, State, Step, Witness};
+use super::report::{
+    Action, Closing, Lasso, PropertyPrefix, SafetyTrace, Search, State, Step, Witness,
+};
 use super::spec::{Clause, ClauseKind, SpecInfo};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
@@ -169,6 +176,7 @@ enum TlcError {
 
 struct TlcRun {
     error: TlcError,
+    exit_code: i32,
     /// The error trace, when TLC printed one
     trace: Vec<TlcState>,
     /// The number of states in the error trace, 1 for an error in an initial state
@@ -329,8 +337,8 @@ impl Oracle {
             |out| out.stdout.contains("TLC2 Version "),
         )
         .map_err(|e| format!("running TLC: {e:#}"))?;
-        let out = match outcome {
-            Outcome::Exited(out) => out.both(),
+        let (out, exit_code) = match outcome {
+            Outcome::Exited(out) => (out.both(), out.exit_code),
             Outcome::Killed { .. } => return Err("TLC was killed during replay".into()),
             Outcome::TimedOut { .. } => {
                 return Err(format!(
@@ -356,6 +364,7 @@ impl Oracle {
         let initial = out.contains("While working on the initial state:");
         Ok(TlcRun {
             error: classify(&out, module),
+            exit_code,
             level: if initial { 1 } else { trace.len() },
             trace,
             distinct: DISTINCT
@@ -1648,6 +1657,82 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             refuted(format!("evaluating {what} on {} is an error{at}", step()))
         }
         TlcError::Other(text) => refuted(format!("TLC: {}{at}", short(text, 300))),
+    }
+}
+
+/// Validates that `prefix` alone violates its property, whatever follows it; `work` holds the
+/// run's files. The states are taken as given: whether the model reaches them is for the caller,
+/// which has TLC's own path to compare
+pub fn validate_prefix(
+    oracle: &Oracle,
+    model: &Model,
+    prefix: &PropertyPrefix,
+    work: &Path,
+) -> Verdict {
+    let PropertyPrefix { property, steps } = prefix;
+    if !model.cfg.properties.contains(property) {
+        return refuted(format!("{property} is not a PROPERTY of the config"));
+    }
+    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
+    check_variables(steps.iter(), &info.variables)?;
+    let mut values = Values::default();
+    let states: Vec<Rendered> = steps
+        .iter()
+        .map(|s| render(&s.state, &mut values))
+        .collect();
+    let arms: Vec<String> = (1..states.len())
+        .map(|k| {
+            format!(
+                "(({COUNTER} = {k}) /\\ ({COUNTER}' = {}) /\\ {})",
+                k + 1,
+                state_pred(&states[k], true)
+            )
+        })
+        .collect();
+    let next = if arms.is_empty() {
+        "FALSE".into()
+    } else {
+        arms.join(" \\/ ")
+    };
+    let mut module = header(&info, &values);
+    let _ = writeln!(
+        module,
+        "VARIABLE {COUNTER}\n\
+         {MODULE}_Init == ({COUNTER} = 1) /\\ {}\n\
+         {MODULE}_Next == {next}\n\
+         {MODULE}_Spec == {MODULE}_Init /\\ [][{MODULE}_Next]_{}\n\
+         ====",
+        state_pred(&states[0], false),
+        var_tuple(&steps[0].state, true)
+    );
+    // the property is checked by itself, since TLC names each one beside it that fails when the
+    // last state repeats forever
+    let mut cfg = cfg_header(model, &values, true);
+    let _ = writeln!(cfg, "PROPERTY {property}\nCHECK_DEADLOCK FALSE");
+    let run = oracle.run(model, &work.join("prefix"), &module, &cfg)?;
+    let at = location(&run);
+    let len = plural(steps.len(), "state", "states");
+    match (&run.error, run.exit_code) {
+        (TlcError::Temporal(_) | TlcError::Invariant(_), 12) if run.level == steps.len() => Ok(
+            format!("TLC confirms that the prefix of {len} violates {property}"),
+        ),
+        (TlcError::Temporal(_) | TlcError::Invariant(_), 12) => refuted(format!(
+            "state {} already violates {property}, before the end of the prefix of {len}{at}",
+            run.level
+        )),
+        (TlcError::Temporal(_), _) => refuted(format!(
+            "the prefix of {len} does not violate {property}: TLC needs a cycle after it{at}"
+        )),
+        (TlcError::None, _) => refuted(format!(
+            "the prefix of {len} does not violate {property}{at}"
+        )),
+        (TlcError::Other(text), _) => refuted(format!(
+            "TLC finds no violation of {property} by itself: {}{at}",
+            short(text, 300)
+        )),
+        (err, code) => refuted(format!(
+            "TLC reports {err:?} (exit {code}) for {property}, not a violation by the prefix{at}"
+        )),
     }
 }
 

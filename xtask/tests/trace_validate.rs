@@ -8,10 +8,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use xtask::tlc_cache::{CacheSettings, DIR_VAR, TlcCache};
-use xtask::verify::trace_validate::oracle::Oracle;
+use xtask::verify::trace_validate::oracle::{Failure, Oracle};
 use xtask::verify::trace_validate::report::Witness;
 use xtask::verify::trace_validate::{
-    Expect, Row, RowVerdict, ValidateOpts, report_case, tools_dir, validate_report, validate_traces,
+    Expect, Row, RowVerdict, ValidateOpts, report_case, tools_dir, validate_prefix_report,
+    validate_report, validate_traces,
 };
 
 fn root() -> PathBuf {
@@ -1223,4 +1224,63 @@ fn pins_an_evaluation_error_on_the_clause_that_raises_it() {
         &c.check(&error("Okay")),
         "evaluating a check TLC makes before property Okay (of PROPERTY Combo) is an error in state 2",
     );
+}
+
+#[test]
+fn a_finite_prefix_must_refute_its_property_at_its_last_state() {
+    let c = Counter::with_spec(
+        "Prefix",
+        r"---- MODULE Prefix ----
+EXTENDS Naturals
+CONSTANT Tag
+VARIABLES x, tag
+Init == x = 0 /\ tag = Tag
+Next == x < 3 /\ x' = x + 1 /\ UNCHANGED tag
+Spec == Init /\ [][Next]_<<x, tag>>
+StaysLow == []((x = 0) => [](x < 2))
+Reaches == <>(x = 3)
+====
+",
+        "CONSTANT Tag = mv\nSPECIFICATION Spec\nPROPERTY StaysLow Reaches\nCHECK_DEADLOCK FALSE\n",
+    );
+    let d = c.dir.path();
+    let check = |property: &str, len: usize| {
+        let trace: Vec<_> = (0..len)
+            .map(|k| {
+                let action = if k == 0 { "Initial predicate" } else { "Next" };
+                (action, json!({"x": k.to_string(), "tag": "mv"}))
+            })
+            .collect();
+        let report = json!({
+            "result": "violation",
+            "violation": {"kind": "safety_temporal", "property": property},
+            "trace": steps(&trace),
+        });
+        validate_prefix_report(
+            &oracle(d),
+            &d.join("Prefix.tla"),
+            &d.join("Prefix.cfg"),
+            &report,
+            &d.join("work"),
+        )
+    };
+    assert_eq!(
+        check("StaysLow", 3).unwrap(),
+        "TLC confirms that the prefix of 3 states violates StaysLow"
+    );
+    for (property, len, why) in [
+        (
+            "StaysLow",
+            2,
+            "the prefix of 2 states does not violate StaysLow",
+        ),
+        ("StaysLow", 4, "state 3 already violates StaysLow"),
+        ("Reaches", 3, "TLC needs a cycle after it"),
+        ("Init", 1, "Init is not a PROPERTY of the config"),
+    ] {
+        let Err(Failure::Refuted(detail)) = check(property, len) else {
+            panic!("{property} was accepted on {len} states");
+        };
+        assert!(detail.contains(why), "{detail}");
+    }
 }

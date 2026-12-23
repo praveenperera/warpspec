@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use self::cfg::parse_cfg;
 use self::oracle::{Failure, Model, Oracle};
-use self::report::{Counterexample, Parsed, Witness, parse_report};
+use self::report::{Counterexample, Parsed, Witness, parse_prefix, parse_report};
 use crate::util::{self, Catalog, ManifestModel, Waited, capture, say};
 
 /// The header of `results/gen/trace-validate.tsv`
@@ -332,6 +332,29 @@ pub fn validate_report(
             ),
         )
     }
+}
+
+/// Validates that the finite trace of a report's `safety_temporal` violation refutes the property
+/// it names; `work` holds the TLC run's files. See [`oracle::validate_prefix`] for what is left
+/// to the caller, which also covers a config's only PROPERTY: TLC's search already checks that one
+/// by itself, on its own values, while a replay of printed states loses how TLC built them, which
+/// `ToString` can tell apart
+pub fn validate_prefix_report(
+    oracle: &Oracle,
+    spec: &Path,
+    cfg: &Path,
+    report: &Value,
+    work: &Path,
+) -> oracle::Verdict {
+    let prefix =
+        parse_prefix(report).map_err(|why| Failure::Refuted(format!("malformed: {why}")))?;
+    let text = fs::read_to_string(cfg)
+        .map_err(|e| Failure::Unavailable(format!("reading {}: {e}", cfg.display())))?;
+    let cfg = parse_cfg(&text).map_err(Failure::Unavailable)?;
+    if cfg.properties == [prefix.property.as_str()] {
+        return Ok(format!("{} is the only PROPERTY", prefix.property));
+    }
+    oracle::validate_prefix(oracle, &Model { spec, cfg: &cfg }, &prefix, work)
 }
 
 fn run_warpspec(ws: &Warpspec, case: &Case) -> Result<Value, String> {

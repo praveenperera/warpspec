@@ -118,6 +118,14 @@ pub struct SafetyTrace {
     pub steps: Vec<Step>,
 }
 
+/// A finite path said to violate a temporal property whatever follows it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertyPrefix {
+    pub property: String,
+    /// Never empty; the first step is [`Action::Initial`] and no other is
+    pub steps: Vec<Step>,
+}
+
 /// The step that closes a lasso's cycle, from its last state back to its first
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Closing {
@@ -344,6 +352,23 @@ fn parse_continued(list: &[Value]) -> Result<Parsed, String> {
         }
     } else {
         Parsed::Counterexamples(out)
+    })
+}
+
+/// Reads the prefix a report's `safety_temporal` violation claims; an `Err` names what is
+/// malformed about it
+pub fn parse_prefix(report: &Value) -> Result<PropertyPrefix, String> {
+    let violation = field(report, "violation")
+        .filter(|v| text(v, "kind") == Some("safety_temporal"))
+        .ok_or("the report claims no safety-temporal violation")?;
+    let property = text(violation, "property").ok_or("the violation names no property")?;
+    let steps = field(report, "trace")
+        .and_then(Value::as_array)
+        .filter(|steps| !steps.is_empty())
+        .ok_or("the violation has no trace")?;
+    Ok(PropertyPrefix {
+        property: property.to_string(),
+        steps: parse_steps(steps, 1)?,
     })
 }
 
