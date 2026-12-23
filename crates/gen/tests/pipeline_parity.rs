@@ -7,7 +7,7 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{Answer, Case, Decline, End, invariant_error, rustc_agrees, violated};
+use parity::{Answer, Case, Decline, End, each_gives, invariant_error, rustc_agrees, violated};
 use warpspec_cranelift::Arena;
 use warpspec_gen::pipeline::{CheckKind, VarRepr};
 use warpspec_lir::interp::Value;
@@ -88,10 +88,7 @@ Picky == W[x]
 Pair == <<x, {x, 3 - x}, [k |-> tag]>>"#;
     for (v, answer) in [
         ("Plain", Answer::Compiles(End::Pass, (4, 9, 2))),
-        (
-            "Picky",
-            Answer::Declines(End::NextError, (3, 9, 1), Decline::Feature),
-        ),
+        ("Picky", Answer::Compiles(End::NextError, (3, 9, 1))),
         ("Pair", Answer::Compiles(End::Pass, (8, 12, 2))),
     ] {
         case(
@@ -317,7 +314,7 @@ Init == x = 0
 Next == /\ 1 \div x > 0 /\ x # 0 /\ x' = 1",
         "",
     )
-    .declines(End::NextError, (1, 1, 1), Decline::Feature);
+    .compiles(End::NextError, (1, 1, 1));
     case(
         "GuardBeforeFault",
         r"EXTENDS Naturals
@@ -326,7 +323,7 @@ Init == x = 0
 Next == /\ x # 0 /\ 1 \div x > 0 /\ x' = 1",
         "CHECK_DEADLOCK FALSE",
     )
-    .declines(End::Pass, (1, 1, 1), Decline::Feature);
+    .compiles(End::Pass, (1, 1, 1));
     case(
         "ComposedFault",
         r"EXTENDS Naturals
@@ -563,7 +560,7 @@ Next == x' = IF x = None THEN [a |-> TRUE] ELSE None
 OK == x = None",
         "CONSTANT None = None\nINVARIANT OK",
     )
-    .declines(violated("OK"), (2, 2, 2), Decline::Identity);
+    .compiles(violated("OK"), (2, 2, 2));
 }
 
 #[test]
@@ -604,18 +601,14 @@ OK == {ok}"
         ));
     }
     // both of Next's disjuncts test the fields a member of the set has
-    for (name, answer) in [
-        (
-            "PacketFields",
-            Answer::Declines(End::Deadlock, (4, 5, 3), Decline::Feature),
-        ),
+    let cases = [
+        ("PacketFields", Answer::Compiles(End::Deadlock, (4, 5, 3))),
         (
             "GuardedPacket",
             Answer::Declines(End::Deadlock, (2, 2, 2), Decline::Feature),
         ),
-    ] {
-        Case::repo("tests/specs", name, name).gives(answer);
-    }
+    ];
+    each_gives(cases.map(|(name, answer)| (Case::repo("tests/specs", name, name), answer)));
 }
 
 #[test]
@@ -686,7 +679,7 @@ Next == dst' = src /\ UNCHANGED src
 Inv == dst # [b |-> 2]",
         "INVARIANT TypeOK Inv",
     )
-    .declines(violated("Inv"), (2, 2, 2), Decline::Identity);
+    .declines(violated("Inv"), (2, 2, 2), Decline::Feature);
     case(
         "EmptyLogs",
         r"EXTENDS Naturals, Sequences
@@ -989,7 +982,7 @@ Changes == [][x' # x]_x",
     ] {
         Case::regress("LiveCounter", cfg).gives(answer);
     }
-    for (name, answer) in [
+    let cases = [
         (
             "InternLive",
             Answer::Declines(
@@ -1030,9 +1023,8 @@ Changes == [][x' # x]_x",
                 Decline::Uncompiled(CheckKind::Temporal, "P".into()),
             ),
         ),
-    ] {
-        Case::regress(name, name).gives(answer);
-    }
+    ];
+    each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
 }
 
 #[test]
@@ -1049,6 +1041,23 @@ Next == /\ PrintT(x) /\ x' = ~x",
     assert_eq!(m.prints(), [["FALSE"], ["TRUE"]]);
     let meta = &m.lir().meta;
     assert!(meta.runtime && meta.prints && !meta.one_worker);
+}
+
+/// TLC walks the first context of a universal action and then the others from the last, the
+/// first bound varying fastest
+#[test]
+fn a_universal_action_prints_in_tlcs_order() {
+    let contexts = case(
+        "Contexts",
+        r"EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == /\ x < 1 /\ \A a \in {1,2}, b \in {1,2} : PrintT(10 * a + b)
+        /\ x' = x + 1",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 2, 2));
+    assert_eq!(contexts.prints().concat(), ["11", "22", "12", "21"]);
 }
 
 /// TLC generates a successor for each witness of a quantifier that assigns nothing
@@ -1135,10 +1144,10 @@ Next == Step(1) \/ Step(2)",
 
 #[test]
 fn recursion() {
-    for (name, answer, body, checks) in [
+    let cases = [
         (
             "RecursiveRoot",
-            Answer::Declines(invariant_error("Inv"), (3, 3, 2), Decline::Startup),
+            Answer::Declines(invariant_error("Inv"), (3, 3, 2), Decline::Recursion),
             r#"EXTENDS Naturals, TLC
 Nodes == 1..2
 RECURSIVE Root(_, _)
@@ -1187,9 +1196,8 @@ Next == UNCHANGED x
 Inv == R(x)",
             "INVARIANT Inv",
         ),
-    ] {
-        case(name, body, checks).gives(answer);
-    }
+    ];
+    each_gives(cases.map(|(name, answer, body, checks)| (case(name, body, checks), answer)));
 }
 
 /// A SUBSET family whose continuation forks, and 2^10 subsets of a state's set
@@ -1285,7 +1293,7 @@ fn java_operators_that_read_the_run() {
 
 #[test]
 fn regression_specs() {
-    for (name, answer) in [
+    let cases = [
         (
             "JavaBits",
             Answer::Declines(End::Pass, (5, 5, 5), Decline::Feature),
@@ -1296,7 +1304,7 @@ fn regression_specs() {
         ),
         (
             "RecTailLoop",
-            Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Startup),
+            Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Recursion),
         ),
         (
             "AngleWitness",
@@ -1334,10 +1342,7 @@ fn regression_specs() {
             "FamilyLoops",
             Answer::Declines(End::Pass, (42, 1476, 11), Decline::Feature),
         ),
-        (
-            "FamilyCut",
-            Answer::Declines(violated("Safe"), (1, 2, 1), Decline::Feature),
-        ),
+        ("FamilyCut", Answer::Compiles(violated("Safe"), (1, 2, 1))),
         (
             "InternActionNest",
             Answer::Declines(End::Pass, (158, 727, 8), Decline::Feature),
@@ -1348,7 +1353,7 @@ fn regression_specs() {
         ),
         (
             "SpillAllPruned",
-            Answer::Declines(violated("Inv"), (0, 1, 0), Decline::Feature),
+            Answer::Compiles(violated("Inv"), (0, 1, 0)),
         ),
         (
             "LazyConstDom",
@@ -1360,7 +1365,7 @@ fn regression_specs() {
         ),
         (
             "GuardedEnumCounter",
-            Answer::Declines(violated("Inv"), (2, 2, 2), Decline::Identity),
+            Answer::Compiles(violated("Inv"), (2, 2, 2)),
         ),
         (
             "Unlift",
@@ -1384,7 +1389,7 @@ fn regression_specs() {
         ),
         (
             "SparseMem",
-            Answer::Declines(End::Pass, (2292, 7727, 5), Decline::Feature),
+            Answer::Declines(End::Pass, (2292, 7727, 5), Decline::Identity),
         ),
         (
             "SparseStoreWide",
@@ -1421,9 +1426,8 @@ fn regression_specs() {
             "InvBoundSeen",
             Answer::Compiles(violated("TypeOK"), (2, 2, 2)),
         ),
-    ] {
-        Case::regress(name, name).gives(answer);
-    }
+    ];
+    each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
     for (cfg, answer) in [
         (
             "InvBoundConViol",

@@ -1903,13 +1903,8 @@ impl<'m> Ctx<'m> {
                                     .l
                                     .no("a dynamic record lookup with differing field forms");
                             }
-                            let Some(rank) = u.values(Kind::Str).iter().position(
-                                |x| matches!(x.node(), Node::Str(s) if s.as_str() == name),
-                            ) else {
-                                return self.l.no("a record field without a string rank");
-                            };
                             result = StagedVal::select(
-                                key.clone().eq(StagedVal::u32(super::rep::index(rank)?))?,
+                                key.clone().eq(self.field_rank(name)?)?,
                                 fv.clone().field(super::rep::index(i)?)?,
                                 result,
                             )?;
@@ -1921,6 +1916,20 @@ impl<'m> Ctx<'m> {
             Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => self
                 .l
                 .no("an application of a value that is no represented function"),
+        }
+    }
+
+    /// The string universe's rank of a record field's name, which a key held as a string
+    /// compares with
+    fn field_rank(&self, name: &str) -> LR<StagedVal> {
+        let rank = self
+            .u()
+            .values(Kind::Str)
+            .iter()
+            .position(|x| matches!(x.node(), Node::Str(s) if s.as_str() == name));
+        match rank {
+            Some(rank) => Ok(StagedVal::u32(super::rep::index(rank)?)),
+            None => self.l.no("a record field without a string rank"),
         }
     }
 
@@ -2035,7 +2044,25 @@ impl<'m> Ctx<'m> {
                     }
                     None => Ok(fv),
                 },
-                CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
+                CoreVal::Dynamic(..) => {
+                    // a key outside the domain matches no field and leaves the record as it is
+                    let key = b.share("key", self.operand(key, &Rep::Atom(Kind::Str))?)?;
+                    let mut replacements = HashMap::new();
+                    let mut parts = Vec::with_capacity(fs.len());
+                    for (i, (name, r)) in fs.iter().enumerate() {
+                        let old = fv.clone().field(super::rep::index(i)?)?;
+                        // every field's sort joined the new value's, so each form holds it
+                        let v = match replacements.entry(r) {
+                            Entry::Occupied(slot) => slot.into_mut(),
+                            Entry::Vacant(slot) => {
+                                slot.insert(b.share("replacement", self.operand(value, r)?)?)
+                            }
+                        };
+                        let hit = key.clone().eq(self.field_rank(name)?)?;
+                        parts.push(StagedVal::select(hit, v.clone(), old)?);
+                    }
+                    Ok(StagedVal::tuple(parts))
+                }
             },
             Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => {
                 self.l

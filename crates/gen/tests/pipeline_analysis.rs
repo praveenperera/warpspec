@@ -3289,3 +3289,79 @@ Inv == x \in {{0, 1}}"
         });
     }
 }
+
+/// A comparison bounds the variable it reads on every path past it, so a counter with more
+/// values than the analysis lists keeps the limit its guard gives it, also where another step
+/// leaves it unchanged
+#[test]
+fn a_guard_bounds_a_counter_past_the_exact_limit() {
+    let guards = ["y < 600", "600 > y", "~(y >= 600)", "y <= 599"];
+    for guard in guards {
+        let tla = module(
+            "Guarded",
+            &format!(
+                r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ {guard} /\ y' = y + 1 /\ x' = x
+        \/ y = 600 /\ y' = 0 /\ x' = 1 - x
+        \/ x' = 1 - x /\ UNCHANGED y"
+            ),
+        );
+        with_input(&tla, "INIT Init\nNEXT Next\n", |input| {
+            let (_, plan) = compile(input, &probe());
+            assert_eq!(var(&plan, "y").bounds, closed(0, 600), "{guard}");
+        });
+    }
+}
+
+/// A constraint that keeps every other value leaves a list of kept values that grows by one
+/// a round, which the solve holds by its bounds rather than following forever
+#[test]
+fn a_thinned_unbounded_counter_settles() {
+    let tla = module(
+        "Thinned",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x + 3 \/ x' = x + 2
+Keep == x % 2 = 0",
+    );
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\n";
+    with_input(&tla, cfg, |input| {
+        let (_, plan) = compile(input, &probe());
+        let bounds = &var(&plan, "x").bounds;
+        assert!(
+            matches!(
+                bounds,
+                Bounds::IntRange {
+                    min: 0,
+                    open_low: false,
+                    open_high: true,
+                    ..
+                }
+            ),
+            "{bounds:?}"
+        );
+    });
+}
+
+/// A LET definition is evaluated once for every path that reads it, so no path's guard bounds
+/// the value the others read
+#[test]
+fn a_guard_never_bounds_a_let_value_another_path_reads() {
+    let tla = module(
+        "Shared",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == LET z == y IN
+        \/ y < 600 /\ z >= 0 /\ y' = y + 1 /\ x' = x
+        \/ y >= 600 /\ y' = 0 /\ x' = z",
+    );
+    with_input(&tla, "INIT Init\nNEXT Next\n", |input| {
+        let (_, plan) = compile(input, &probe());
+        assert_eq!(var(&plan, "y").bounds, closed(0, 600));
+        assert_eq!(var(&plan, "x").bounds, closed(0, 600));
+    });
+}

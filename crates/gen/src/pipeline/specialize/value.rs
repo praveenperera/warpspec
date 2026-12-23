@@ -158,7 +158,7 @@ impl<'a> Spec<'a> {
             ExprKind::Call(..)
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
-            | ExprKind::Builtin(..) => match self.application(e, st)? {
+            | ExprKind::Builtin(..) => match self.application(e)? {
                 Application::Kept(v) => CoreVal::Static((*v).clone()),
                 Application::Selected(selection) => {
                     let (body, inner) = self.selected(e, selection, env, st)?;
@@ -235,12 +235,12 @@ impl<'a> Spec<'a> {
             ExprKind::Eq(a, b) => {
                 let a = self.value(a, env, st)?;
                 let b = self.value(b, env, st)?;
-                self.eq(a, b, id)?
+                self.equality(e, a, b)?
             }
             ExprKind::Neq(a, b) => {
                 let a = self.value(a, env, st)?;
                 let b = self.value(b, env, st)?;
-                let v = self.eq(a, b, id)?;
+                let v = self.equality(e, a, b)?;
                 self.not(v)
             }
             ExprKind::In(x, s) => self.member_of(x, s, env, st)?,
@@ -304,19 +304,12 @@ impl<'a> Spec<'a> {
         self.demand(v, d, id)
     }
 
-    /// What applying `e` does, as the analysis proved it. A later invariant is never evaluated
-    /// where the analysis saw one before it certainly fail, though a run that goes on past a
-    /// violation does, so only an action or constraint tells an unreached application apart
-    fn application(&self, e: &Expr, st: &St) -> R<&'a Application<'a>> {
-        match st.mode {
-            Mode::Init | Mode::Next | Mode::Candidate | Mode::Step | Mode::Primed
-                if !self.applications.demanded(e.id()) =>
-            {
-                Err(Halt::Unreached(e.id()))
-            }
-            Mode::Init | Mode::Next | Mode::Candidate | Mode::Step | Mode::Primed | Mode::State => {
-                Ok(self.applications.get(e.id(), Entry::Value)?)
-            }
+    /// What applying `e` does, as the analysis proved it, or that no state the search meets
+    /// evaluates it
+    fn application(&self, e: &Expr) -> R<&'a Application<'a>> {
+        match self.applications.demanded(e.id()) {
+            true => Ok(self.applications.get(e.id(), Entry::Value)?),
+            false => Err(Halt::Unreached(e.id())),
         }
     }
 
@@ -639,19 +632,10 @@ impl<'a> Spec<'a> {
         let stmts = self.b.close();
         match r {
             Ok(v) => Ok(Arm::Yields(stmts, v)),
-            Err(Halt::Fails(fails)) => Ok(Arm::Fails(Failing { stmts, fails })),
-            Err(Halt::Unreached(at)) => {
-                let site = self.site(
-                    FaultCause::EncodingLimit,
-                    "an arm the analysis found no state to take".into(),
-                    Some(at),
-                );
-                Ok(Arm::Fails(Failing {
-                    stmts,
-                    fails: Fails::Raise(site),
-                }))
-            }
-            Err(h @ Halt::Decline(_)) => Err(h),
+            Err(h) => Ok(Arm::Fails(Failing {
+                stmts,
+                fails: self.fails(h)?,
+            })),
         }
     }
 
@@ -822,6 +806,29 @@ impl<'a> Spec<'a> {
         Ok(self
             .b
             .bind(CoreExpr::Binary(CoreBinOp::Eq, a, b), Sort::Bool))
+    }
+
+    /// `a = b` as the spec writes it at `e`. The analysis compared every pair of values the
+    /// search meets there, so where none is TLC's error the sorts need not show that: a
+    /// variable that is a model value in one state and a string in another equals a string
+    /// only where it is one
+    fn equality(&mut self, e: &Expr, a: CoreVal, b: CoreVal) -> R<CoreVal> {
+        let proved = match self.analysis.expr_classes.get(&e.id()) {
+            Some(ExprClass::ValuePure) => true,
+            Some(ExprClass::ValueFault | ExprClass::Effectful | ExprClass::IdentitySensitive)
+            | None => false,
+        };
+        if proved
+            && matches!(
+                (&a, &b),
+                (CoreVal::Dynamic(..), _) | (_, CoreVal::Dynamic(..))
+            )
+        {
+            return Ok(self
+                .b
+                .bind(CoreExpr::Binary(CoreBinOp::Eq, a, b), Sort::Bool));
+        }
+        self.eq(a, b, Some(e.id()))
     }
 
     /// `x \in set` for an evaluated set

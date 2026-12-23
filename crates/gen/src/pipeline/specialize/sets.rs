@@ -24,7 +24,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
 use warpspec_value::canon::{
-    CanonValue, Lockstep, Node, OpError, RankedFields, Reader, WalkEnd, ops,
+    CanonValue, Lockstep, Name, Node, OpError, RankedFields, Reader, WalkEnd, ops,
 };
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
@@ -89,7 +89,7 @@ enum SetVal<'a> {
     Subset(Box<SetVal<'a>>),
     FuncSet(Box<SetVal<'a>>, Box<SetVal<'a>>),
     /// `[a : S, b : T, ...]`, its field sets in their names' rank order
-    RecordSet(RankedFields<SetVal<'a>>),
+    RecordSet(SetVals<'a>),
     /// A union TLC keeps lazily, which tests its operands in written order
     Union(Vec<SetVal<'a>>),
     Product(Vec<SetVal<'a>>),
@@ -99,6 +99,19 @@ enum SetVal<'a> {
         pred: &'a Expr,
         env: Env<'a>,
     },
+}
+
+/// The field sets of a record set in their names' rank order
+type SetVals<'a> = RankedFields<SetVal<'a>>;
+
+/// The field names a record candidate may have
+enum RecordNames {
+    /// Always these
+    One(RankedFields<()>),
+    /// One of these, which its domain tells at run time
+    Any(Vec<RankedFields<()>>),
+    /// The value has no record form known here
+    Unknown,
 }
 
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
@@ -1415,10 +1428,24 @@ impl<'a> Spec<'a> {
                 }
             },
             SetVal::FuncSet(d, r) => {
-                let SetVal::Value(dom) = &**d else {
-                    return unsupported("a function set over a domain TLC keeps lazily");
+                let dom = match &**d {
+                    SetVal::Value(dom) => dom.clone(),
+                    // an interval equals the enumeration of its members
+                    SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
+                    SetVal::Listed(_)
+                    | SetVal::Nat
+                    | SetVal::Int
+                    | SetVal::Sequences(_)
+                    | SetVal::Subset(_)
+                    | SetVal::FuncSet(..)
+                    | SetVal::Union(_)
+                    | SetVal::RecordSet(_)
+                    | SetVal::Product(_)
+                    | SetVal::Filter { .. } => {
+                        return unsupported("a function set over a domain TLC keeps lazily");
+                    }
                 };
-                let CoreVal::Static(dom_c) = dom else {
+                let CoreVal::Static(dom_c) = &dom else {
                     return unsupported("a function set over a domain known only at run time");
                 };
                 let Some(keys) = members(dom_c) else {
@@ -1458,34 +1485,15 @@ impl<'a> Spec<'a> {
                 }
                 // TLC calls toRcd before it walks the fields. Canonical sequences lose whether
                 // an empty function came from an interval, which cannot convert
-                let Some(candidate) = self.record_names(&x)? else {
-                    return unsupported("record-set membership without a known record form");
-                };
-                let walk = product.lockstep(&candidate).map_err(|e| {
-                    Halt::Decline(DeclineReason::UnsupportedFeature {
-                        why: format!("a record-set test TLC cannot rank: {e:?}"),
-                    })
-                })?;
-                match walk {
-                    Lockstep::Lengths => Ok(self.bool(false)),
-                    Lockstep::Walk { prefix, end } => {
-                        let mut acc = self.bool(true);
-                        for pair in prefix {
-                            let key = self.op(
-                                self.tree.str(pair.name.clone()),
-                                FaultCause::EvalError,
-                                id,
-                            )?;
-                            acc = self.short(true, acc, |s| {
-                                let v = s.apply(x.clone(), CoreVal::Static(key), id)?;
-                                s.member(v, pair.want, st, id)
-                            })?;
-                        }
-                        match end {
-                            WalkEnd::Matched => Ok(acc),
-                            // the names part after every field before them held
-                            WalkEnd::NameMismatch => self.short(true, acc, |s| Ok(s.bool(false))),
-                        }
+                match self.record_names(&x)? {
+                    RecordNames::One(names) => self.record_walk(&x, &names, product, st, id),
+                    RecordNames::Any(rows) => {
+                        // the domain decides which names TLC walks, and the rows' differ
+                        let have = self.domain(x.clone(), id)?;
+                        self.record_rows(&x, &have, rows, product, st, id)
+                    }
+                    RecordNames::Unknown => {
+                        unsupported("record-set membership without a known record form")
                     }
                 }
             }
@@ -1595,9 +1603,81 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The field names of a record candidate in rank order, none for a value whose record
-    /// form is not known here
-    fn record_names(&self, x: &CoreVal) -> R<Option<RankedFields<()>>> {
+    /// Whether the record `x`, whose domain `have` is one of `rows`, is in the record set
+    /// `product`
+    fn record_rows(
+        &mut self,
+        x: &CoreVal,
+        have: &CoreVal,
+        mut rows: Vec<RankedFields<()>>,
+        product: &SetVals<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Some(names) = rows.pop() else {
+            return unsupported("record-set membership of a record with no form");
+        };
+        if rows.is_empty() {
+            return self.record_walk(x, &names, product, st, id);
+        }
+        let keys = names
+            .iter()
+            .map(|(n, ())| self.tree.str(n.clone()))
+            .collect::<Result<Vec<_>, _>>();
+        let keys = self.op(keys, FaultCause::EvalError, id)?;
+        let dom = self.op(self.tree.set(keys), FaultCause::EvalError, id)?;
+        let here = self.eq(have.clone(), CoreVal::Static(dom), id)?;
+        self.cond(
+            here,
+            |s| s.record_walk(x, &names, product, st, id),
+            |s| s.record_rows(x, have, rows, product, st, id),
+        )
+    }
+
+    /// Whether the record `x` with the fields `names` is in the record set `product`, tested
+    /// field by field in the names' rank order as `SetOfRcdsValue.member` does
+    fn record_walk(
+        &mut self,
+        x: &CoreVal,
+        names: &RankedFields<()>,
+        product: &SetVals<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let walk = product.lockstep(names).map_err(|e| {
+            Halt::Decline(DeclineReason::UnsupportedFeature {
+                why: format!("a record-set test TLC cannot rank: {e:?}"),
+            })
+        })?;
+        match walk {
+            Lockstep::Lengths => Ok(self.bool(false)),
+            Lockstep::Walk { prefix, end } => {
+                let mut acc = self.bool(true);
+                for pair in prefix {
+                    let key =
+                        self.op(self.tree.str(pair.name.clone()), FaultCause::EvalError, id)?;
+                    acc = self.short(true, acc, |s| {
+                        let v = s.apply(x.clone(), CoreVal::Static(key), id)?;
+                        s.member(v, pair.want, st, id)
+                    })?;
+                }
+                match end {
+                    WalkEnd::Matched => Ok(acc),
+                    // the names part after every field before them held
+                    WalkEnd::NameMismatch => self.short(true, acc, |s| Ok(s.bool(false))),
+                }
+            }
+        }
+    }
+
+    /// The field names of a record candidate in rank order
+    fn record_names(&self, x: &CoreVal) -> R<RecordNames> {
+        let ranked = |names: Vec<Name>| match RankedFields::new(
+            names.into_iter().map(|n| (n, ())).collect(),
+        ) {
+            Ok(fields) => Ok(fields),
+            Err(e) => unsupported(format!("a record whose fields TLC cannot rank: {e:?}")),
+        };
         let names: Vec<_> = match (x, sorts::of(x)) {
             (CoreVal::Static(c), _) => match c.node() {
                 Node::Rec(fs) => fs.iter().map(|(n, _)| n.clone()).collect(),
@@ -1607,10 +1687,17 @@ impl<'a> Spec<'a> {
                 | Node::Model(_)
                 | Node::Set(_)
                 | Node::Seq(_)
-                | Node::Fun(_) => return Ok(None),
+                | Node::Fun(_) => return Ok(RecordNames::Unknown),
             },
             (CoreVal::Dynamic(..), Sort::Record(fs)) => {
                 fs.keys().map(|k| self.ranked_name(k)).collect::<R<_>>()?
+            }
+            (CoreVal::Dynamic(..), Sort::Variants(rows)) => {
+                let rows = rows
+                    .iter()
+                    .map(|fs| ranked(fs.keys().map(|k| self.ranked_name(k)).collect::<R<_>>()?))
+                    .collect::<R<Vec<_>>>()?;
+                return Ok(RecordNames::Any(rows));
             }
             (
                 CoreVal::Dynamic(..),
@@ -1622,15 +1709,11 @@ impl<'a> Spec<'a> {
                 | Sort::Set(_)
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
-                | Sort::Variants(_)
                 | Sort::Function { .. }
                 | Sort::Dynamic,
-            ) => return Ok(None),
+            ) => return Ok(RecordNames::Unknown),
         };
-        match RankedFields::new(names.into_iter().map(|n| (n, ())).collect()) {
-            Ok(fields) => Ok(Some(fields)),
-            Err(e) => unsupported(format!("a record whose fields TLC cannot rank: {e:?}")),
-        }
+        ranked(names).map(RecordNames::One)
     }
 
     /// Whether `x` is a value TLC tests against a set of functions: a function, or a model

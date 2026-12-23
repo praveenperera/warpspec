@@ -519,6 +519,9 @@ pub(crate) struct SetFacts {
     /// included, whether or not TLC has normalized it since: what it copies as the receiver
     /// of an eager `\cup`
     pub stored: Count,
+    /// The entries of that vector past its distinct members: the repeats the operations that
+    /// built the value left in it, however many members it has
+    pub repeats: Count,
     /// The entries enumerating the value yields, repeats included
     pub enumerated: Count,
     /// The entries a growing vector holds while TLC builds the value: when the operation
@@ -551,6 +554,7 @@ impl SetFacts {
         distinct: Count::Unknown,
         least: 0,
         stored: Count::Unknown,
+        repeats: Count::Unknown,
         enumerated: Count::Unknown,
         construction: Count::Unknown,
         record_fields: true,
@@ -568,6 +572,7 @@ impl SetFacts {
         distinct: Count::ZERO,
         least: 0,
         stored: Count::ZERO,
+        repeats: Count::ZERO,
         enumerated: Count::ZERO,
         construction: Count::ZERO,
         record_fields: false,
@@ -592,7 +597,7 @@ impl SetFacts {
             listing: self.listing,
             enumerated: self.enumerated,
             stored: self.stored,
-            repeats: excess(self.stored, self.least),
+            repeats: self.excess(),
             record_fields: self.record_fields,
             delegates: self.delegates,
             keys: self.keys,
@@ -617,6 +622,7 @@ impl SetFacts {
             distinct: Count::ZERO,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: Count::ZERO,
             construction: Count::ZERO,
             record_fields: false,
@@ -717,6 +723,7 @@ impl SetFacts {
             distinct: Count::Unknown,
             least: 0,
             stored: self.members.stored,
+            repeats: self.members.repeats,
             enumerated: self.members.enumerated,
             construction,
             record_fields,
@@ -744,6 +751,7 @@ impl SetFacts {
             listing: Listing::Canonical,
             enumerated: Count::ZERO,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             ..self.settle(v)
         };
         match v {
@@ -772,6 +780,7 @@ impl SetFacts {
                     distinct,
                     least: floor(v),
                     stored: distinct,
+                    repeats: Count::ZERO,
                     enumerated: distinct,
                     construction: Count::ZERO,
                     record_fields,
@@ -805,13 +814,20 @@ impl SetFacts {
     }
 
     /// These facts of the value `v`: no set has more distinct members than `v` holds, nor
-    /// fewer than it surely holds
+    /// fewer than it surely holds, and its vector holds no entry past them but its repeats
     pub fn settle(self, v: &Val) -> SetFacts {
+        let distinct = self.distinct.meet(size(v));
         SetFacts {
-            distinct: self.distinct.meet(size(v)),
+            distinct,
             least: self.least.max(floor(v)),
+            stored: self.stored.meet(distinct.plus(self.repeats)),
             ..self
         }
+    }
+
+    /// The entries the value's own vector may hold past its distinct members
+    fn excess(&self) -> Count {
+        self.repeats.meet(excess(self.stored, self.least))
     }
 
     /// `{a, b, ...}` of `entries` operands, whose own facts are `elems`: a preallocated
@@ -830,6 +846,7 @@ impl SetFacts {
             distinct,
             least: floor(v),
             stored: Count::of(entries),
+            repeats: excess(Count::of(entries), floor(v)),
             enumerated: distinct,
             construction: Count::ZERO,
             record_fields: false,
@@ -843,8 +860,10 @@ impl SetFacts {
 
     /// A value startup admitted as canonical, as TLC holds it: admission refuses a lazy set,
     /// an unbuilt function or an order TLC has yet to normalize anywhere inside the value, so
-    /// every set inside is a normalized `SetEnumValue` and every function, record and tuple
-    /// is built, whatever its definition's form
+    /// every set inside is a normalized `SetEnumValue` or an `IntervalValue` and every
+    /// function, record and tuple is built, whatever its definition's form. The canonical set
+    /// `{1, 2}` is both `{1, 2}` and `1..2` as TLC holds them, so a set that is some interval
+    /// has the class [`SetClass::Reducible`], which claims neither
     pub fn admitted(sorts: &Sorts, c: &CanonValue) -> SetFacts {
         let parts = |xs: &mut dyn Iterator<Item = &CanonValue>| -> Vec<SetFacts> {
             xs.filter_map(|x| SetFacts::admitted(sorts, x).element(&Val::Canon(x.clone())))
@@ -852,12 +871,18 @@ impl SetFacts {
         };
         match c.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => SetFacts::SCALAR,
-            Node::Set(xs) => SetFacts::listed(
-                sorts,
-                xs.len(),
-                &parts(&mut xs.iter()),
-                &Val::Canon(c.clone()),
-            ),
+            Node::Set(xs) => SetFacts {
+                class: match is_interval(xs) {
+                    true => SetClass::Reducible,
+                    false => SetClass::Enumerated,
+                },
+                ..SetFacts::listed(
+                    sorts,
+                    xs.len(),
+                    &parts(&mut xs.iter()),
+                    &Val::Canon(c.clone()),
+                )
+            },
             Node::Seq(xs) => SetFacts::built(sorts, &parts(&mut xs.iter())),
             Node::Rec(fs) => SetFacts::built(sorts, &parts(&mut fs.iter().map(|(_, x)| x))),
             // a key that is or holds a set is compared like a value, so it counts as a part
@@ -876,6 +901,7 @@ impl SetFacts {
             distinct: n,
             least: floor(v),
             stored: n,
+            repeats: Count::ZERO,
             enumerated: n,
             construction: Count::ZERO,
             record_fields: false,
@@ -901,6 +927,7 @@ impl SetFacts {
             distinct: n,
             least: 0,
             stored: n,
+            repeats: Count::ZERO,
             enumerated: n,
             construction: Count::ZERO,
             record_fields: false,
@@ -928,6 +955,7 @@ impl SetFacts {
             distinct: n,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: n,
             construction: Count::ZERO,
             record_fields: base.record_fields,
@@ -964,6 +992,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: contexts,
+            repeats: contexts,
             enumerated: distinct,
             construction: contexts,
             record_fields: false,
@@ -994,6 +1023,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: a.enumerated.plus(b.enumerated),
             construction: a.enumerated.plus(b.enumerated),
             record_fields: a.record_fields || b.record_fields,
@@ -1003,8 +1033,9 @@ impl SetFacts {
             members,
             keys: Keys::Unknown,
         };
-        // the receiver's entries are copied and only the right operand's members it lacks
-        // are added, which no more than the union holds beyond the receiver's members
+        // the receiver's entries are copied, repeats included, and only the right operand's
+        // members it lacks are added, which no more than the union holds beyond the receiver's
+        // members
         let added = match size(v) {
             Count::AtMost(n) => Count::AtMost(n.saturating_sub(a.least)),
             Count::Unknown => Count::Unknown,
@@ -1016,6 +1047,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: built,
+            repeats: a.excess(),
             enumerated: distinct,
             construction: built,
             record_fields: false,
@@ -1055,6 +1087,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: receiver.kept(distinct),
+            repeats: receiver.excess(),
             enumerated: distinct,
             construction: receiver.kept(distinct),
             record_fields: false,
@@ -1071,6 +1104,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: a.enumerated,
             construction: a.enumerated,
             record_fields: a.record_fields || b.record_fields,
@@ -1106,6 +1140,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: a.kept(distinct),
+            repeats: a.excess(),
             enumerated: distinct,
             construction: a.kept(distinct),
             record_fields: false,
@@ -1122,6 +1157,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: a.enumerated,
             construction: a.enumerated,
             record_fields: a.record_fields || b.record_fields,
@@ -1147,6 +1183,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: distinct,
+            repeats: distinct,
             enumerated: distinct,
             construction: distinct,
             record_fields: false,
@@ -1162,6 +1199,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: base.enumerated,
             construction: base.enumerated,
             record_fields: base.record_fields,
@@ -1193,6 +1231,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: distinct,
+            repeats: distinct,
             enumerated: distinct,
             construction: distinct,
             record_fields: false,
@@ -1209,6 +1248,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: outer.members.enumerated,
             construction: outer.members.enumerated,
             // UnionValue.member tests the candidate in each member, a record product's fields
@@ -1267,6 +1307,7 @@ impl SetFacts {
             distinct: size(v),
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: entries,
             construction: entries,
             record_fields: fields || parts.iter().any(|p| p.record_fields),
@@ -1304,6 +1345,7 @@ impl SetFacts {
             distinct: size(v),
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: entries,
             construction: entries,
             record_fields: range.record_fields,
@@ -1434,6 +1476,7 @@ impl SetFacts {
             distinct: self.distinct.join(o.distinct),
             least: self.least.min(o.least),
             stored: self.stored.join(o.stored),
+            repeats: self.repeats.join(o.repeats),
             enumerated: self.enumerated.join(o.enumerated),
             construction: self.construction.join(o.construction),
             record_fields: self.record_fields || o.record_fields,
@@ -1511,7 +1554,7 @@ impl Plain {
             keys: f.keys,
             members_class: f.members.class,
             members_keys: f.members.keys,
-            repeats: excess(f.stored, f.least),
+            repeats: f.excess(),
             members_repeats: f.members.repeats,
         })
     }
@@ -1597,6 +1640,7 @@ impl StateFacts {
             distinct,
             least: floor(v),
             stored: distinct.plus(p.repeats),
+            repeats: p.repeats,
             // an enumeration or an interval lists each member once
             enumerated: distinct,
             construction: Count::ZERO,
@@ -1686,6 +1730,16 @@ fn member_sizes(v: &Val) -> Count {
         Val::Set { .. } | Val::Lazy(_) | Val::Seq { .. } => Count::Unknown,
         Val::Int(_) => Count::ZERO,
     }
+}
+
+/// Whether the members `xs` of a canonical set are those of some interval, the empty one
+/// included
+fn is_interval(xs: &[CanonValue]) -> bool {
+    xs.iter().all(|x| matches!(x.node(), Node::Int(_)))
+        && xs.windows(2).all(|w| match (w[0].node(), w[1].node()) {
+            (Node::Int(a), Node::Int(b)) => i64::from(a) + 1 == i64::from(b),
+            _ => false,
+        })
 }
 
 /// Whether `v` is a set, of any form
@@ -1964,6 +2018,30 @@ mod tests {
         assert_eq!(plain.stored, Count::AtMost(2));
     }
 
+    /// A part taken out of a function whose values differ in size stores no more than its own
+    /// members where none repeats, so moving members between two values of a function gives
+    /// the same facts however often a step does it
+    #[test]
+    fn members_moved_between_parts_gain_no_repeats() {
+        let tree = Tree::new(NameTable::new([]));
+        let sorts = tree.sorts();
+        let (none, all) = (ints(&tree, &[]), ints(&tree, &[1, 2, 3]));
+        let set = |v: &Val| SetFacts::normalized(v).settle(v);
+        let f = SetFacts::built(sorts, &[set(&all), set(&none)]);
+        assert_eq!(f.members.stored, Count::AtMost(3));
+        let west = f.taken().settle(&none);
+        assert_eq!(west.stored, Count::ZERO);
+        let one = ints(&tree, &[1]);
+        let moved = SetFacts::union(sorts, &west, &set(&one), None, &one);
+        let kept = ints(&tree, &[2, 3]);
+        let east = SetFacts::difference(sorts, &f.taken().settle(&all), &set(&one), None, &kept);
+        let next = SetFacts::built(
+            sorts,
+            &[moved.element(&one).unwrap(), east.element(&kept).unwrap()],
+        );
+        assert_eq!(next.members.repeats, Count::ZERO);
+    }
+
     /// Joining members keeps each one's repeats rather than reading them off the joined
     /// bounds, which may come from different members
     #[test]
@@ -2049,7 +2127,7 @@ mod tests {
         assert_eq!(before.domain(&keys).listing, Listing::Unordered);
         // a configured set lists canonically, each entry once
         let set = SetFacts::admitted(tree.sorts(), c3);
-        assert_eq!(set.class, SetClass::Enumerated);
+        assert_eq!(set.class, SetClass::Reducible);
         assert_eq!(set.listing, Listing::Canonical);
         assert_eq!((set.stored, set.least), (Count::AtMost(3), 3));
     }

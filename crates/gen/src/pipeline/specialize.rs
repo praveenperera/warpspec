@@ -263,25 +263,12 @@ pub(crate) fn judge_prefix(stmts: Vec<Stmt>, j: Judge) -> Judge {
 pub(crate) enum Halt {
     /// Every path from here fails: the regions that raise, which close the enclosing one
     Fails(Fails),
-    /// An action or constraint reached this expression, which the analysis evaluated on no
-    /// state the search explores. The arm of a condition known only at run time that holds it
-    /// is one no run takes, so it stops a run that would; anywhere else the check is declined
+    /// The walk reached this expression, which the analysis evaluated on no state the search
+    /// meets. No run takes the path that holds it, so the path stops a run that would with no
+    /// answer ([`Spec::fails`])
     Unreached(ExprId),
     /// The whole check is declined
     Decline(DeclineReason),
-}
-
-impl Halt {
-    /// The regions that raise, or why the check is declined
-    fn fails(self) -> Result<Fails, DeclineReason> {
-        match self {
-            Halt::Fails(f) => Ok(f),
-            Halt::Unreached(at) => Err(DeclineReason::UnsupportedFeature {
-                why: format!("the analysis evaluated {at:?} on no state"),
-            }),
-            Halt::Decline(d) => Err(d),
-        }
-    }
 }
 
 impl From<DeclineReason> for Halt {
@@ -508,7 +495,7 @@ impl<'a> Spec<'a> {
                 stmts,
                 end: End::Yield(v),
             }),
-            Err(h) => h.fails().map(|f| Block {
+            Err(h) => self.fails(h).map(|f| Block {
                 stmts,
                 end: f.end(),
             }),
@@ -516,6 +503,21 @@ impl<'a> Spec<'a> {
     }
 
     // checks, faults and declines
+
+    /// The regions a halted walk ends its path with, or why the check is declined. A path the
+    /// analysis found no state to take raises the engine's own limit, which stops a run that
+    /// takes it without an answer, never as TLC's error
+    fn fails(&mut self, h: Halt) -> Result<Fails, DeclineReason> {
+        match h {
+            Halt::Fails(f) => Ok(f),
+            Halt::Unreached(at) => Ok(Fails::Raise(self.site(
+                FaultCause::EncodingLimit,
+                "an expression the analysis found no state to evaluate".into(),
+                Some(at),
+            ))),
+            Halt::Decline(d) => Err(d),
+        }
+    }
 
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {

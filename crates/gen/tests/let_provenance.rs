@@ -133,12 +133,12 @@ fn an_unapplied_key_runs_no_java() {
     for (name, answer, unread) in [
         (
             "WideKeyPureEffectFallback",
-            Answer::Declines(End::Pass, (65, 130, 1), Decline::Feature),
+            Answer::Compiles(End::Pass, (65, 130, 1)),
             "FromCBOR(<<0>>)",
         ),
         (
             "WideKeyDeserializeFallback",
-            Answer::Declines(End::Pass, (65, 130, 1), Decline::Feature),
+            Answer::Compiles(End::Pass, (65, 130, 1)),
             "CBORDeserialize(\"nope.cbor\")",
         ),
     ] {

@@ -44,7 +44,7 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{ActiveConstraint, CompilerInput};
 use warpspec_value::canon::{CanonValue, Node, Store};
 
-use super::domain::{Cover, Lost, Val};
+use super::domain::{Cover, Limits, Lost, Val};
 use super::facts::{SetFacts, StateFacts};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
@@ -56,6 +56,14 @@ const STATE_LIMIT: usize = 20_000;
 
 /// Rounds over covers before a growing bound is widened
 const WIDEN_AFTER: u32 = 3;
+
+/// Rounds over covers before a bound still growing is opened rather than taken to the next
+/// limit some comparison sets
+const LIMIT_AFTER: u32 = 16;
+
+/// Rounds over covers before integers still held one by one, and still growing, are held by
+/// their bounds, which leaves the rounds after it to settle them
+const OPEN_AFTER: u32 = 56;
 
 /// Rounds over covers before the solve gives up
 const MAX_ROUNDS: u32 = 64;
@@ -390,16 +398,14 @@ impl<'p> Solver<'_, 'p> {
         })
     }
 
-    /// The invariants of a state TLC checks them on, held as `held` says, in order, each
-    /// where those before it may hold
+    /// The invariants of a state TLC checks them on, held as `held` says, in order. Each is
+    /// evaluated even past one that certainly fails, as a run that continues past a violation
+    /// does, so the proofs cover that run too
     fn invariants(&mut self, held: Vec<(Val, SetFacts)>) -> R<()> {
         for check in &self.search.invariants {
             let mut cx = Cx::state(held.clone());
             cx.env = environment(&check.frames);
-            let f = self.rules.root().predicate(check.root.expr, cx)?;
-            if !holds_somewhere(f) {
-                break;
-            }
+            let _ = self.rules.root().predicate(check.root.expr, cx)?;
         }
         Ok(())
     }
@@ -650,15 +656,25 @@ impl<'p> Solver<'_, 'p> {
                 }
             }
             let grown = self.viewable(grown)?;
+            let none = Limits::default();
+            let limits = match round > LIMIT_AFTER {
+                true => &none,
+                false => &self.rules.limits,
+            };
             let mut changed = false;
             for (old, new) in kept.iter_mut().zip(grown) {
                 let Some(new) = new else { continue };
                 if *old == new {
                     continue;
                 }
-                let settled = match round > WIDEN_AFTER {
-                    true => old.widen(&new).map_err(|l| lost(next, l))?,
-                    false => new,
+                let settled = if round > OPEN_AFTER {
+                    old.bounds()
+                        .widen(&new.bounds(), limits)
+                        .map_err(|l| lost(next, l))?
+                } else if round > WIDEN_AFTER {
+                    old.widen(&new, limits).map_err(|l| lost(next, l))?
+                } else {
+                    new
                 };
                 changed |= *old != settled;
                 *old = settled;

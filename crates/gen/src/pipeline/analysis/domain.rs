@@ -9,6 +9,7 @@
 //! for "nothing known": a variable with no value has no cover at all, and a cover that cannot
 //! hold what it must is a [`Lost`] the analysis declines on
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use warpspec_value::canon::{CanonValue, Node, Tree};
@@ -94,23 +95,57 @@ impl Iv {
         }
     }
 
-    /// `newer`, a later round's interval, with every side that moved past `self` opened, so
-    /// a growing interval settles within one more round; a side already open keeps the seed
-    /// it was opened at, so the seed stops moving too
-    pub fn widen(self, newer: Iv) -> Iv {
-        let j = self.join(newer);
+    /// `newer`, a later round's interval, with every side that moved past `self` taken to the
+    /// next of `limits`, or opened past the last one, so a growing interval settles within a
+    /// round of each limit it passes; a side already open keeps the seed it was opened at, so
+    /// the seed stops moving too
+    pub fn widen(self, newer: Iv, limits: &Limits) -> Iv {
+        let (lo, open_lo) = match (self.open_lo, newer.open_lo) {
+            (true, _) => (self.lo, true),
+            (false, true) => (self.lo.min(newer.lo), true),
+            (false, false) if newer.lo >= self.lo => (self.lo, false),
+            (false, false) => match limits.below(newer.lo) {
+                Some(n) => (n, false),
+                None => (newer.lo, true),
+            },
+        };
+        let (hi, open_hi) = match (self.open_hi, newer.open_hi) {
+            (true, _) => (self.hi, true),
+            (false, true) => (self.hi.max(newer.hi), true),
+            (false, false) if newer.hi <= self.hi => (self.hi, false),
+            (false, false) => match limits.above(newer.hi) {
+                Some(n) => (n, false),
+                None => (newer.hi, true),
+            },
+        };
         Iv {
-            lo: match self.open_lo {
-                true => self.lo,
-                false => self.lo.min(newer.lo),
-            },
-            hi: match self.open_hi {
-                true => self.hi,
-                false => self.hi.max(newer.hi),
-            },
-            open_lo: j.open_lo || newer.min() < self.min(),
-            open_hi: j.open_hi || newer.max() > self.max(),
+            lo,
+            hi,
+            open_lo,
+            open_hi,
         }
+    }
+}
+
+/// Bounds a growing integer is likely to stop at, which widening tries before it gives up on
+/// the side. Any bound is sound to try, as the rounds that follow check it
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Limits(BTreeSet<i64>);
+
+impl Limits {
+    /// A comparison with `n` stops a counter at it or one step to either side
+    pub fn compared(&mut self, n: i64) {
+        self.0.extend([n - 1, n, n + 1]);
+    }
+
+    /// The least limit no integer up to `n` is past
+    fn above(&self, n: i64) -> Option<i64> {
+        self.0.range(n..).next().copied()
+    }
+
+    /// The greatest limit no integer down to `n` is past
+    fn below(&self, n: i64) -> Option<i64> {
+        self.0.range(..=n).next_back().copied()
     }
 }
 
@@ -284,22 +319,46 @@ impl Cover {
         }
     }
 
-    /// The join of `self` and `newer`, with every abstract bound that grew past `self`
-    /// opened, so the rounds of a solve settle
-    pub fn widen(&self, newer: &Cover) -> Result<Cover, Lost> {
+    /// The join of `self` and `newer`, with every abstract bound that grew past `self` taken to
+    /// the next of `limits` for an integer, or opened, so the rounds of a solve settle
+    pub fn widen(&self, newer: &Cover, limits: &Limits) -> Result<Cover, Lost> {
         let j = self.join(newer)?;
+        // a comparison bounds an integer, never a length or a size
+        let sizes = Limits::default();
         Ok(match (self, j) {
-            (Cover::Int(a), Cover::Int(b)) => Cover::Int(a.widen(b)),
+            (Cover::Int(a), Cover::Int(b)) => Cover::Int(a.widen(b, limits)),
             (Cover::Seq { len: a, elem: x }, Cover::Seq { len: b, elem: y }) => Cover::Seq {
-                len: a.widen(b),
-                elem: widen_elem(x, y)?,
+                len: a.widen(b, &sizes),
+                elem: widen_elem(x, y, limits)?,
             },
             (Cover::Set { card: a, elem: x }, Cover::Set { card: b, elem: y }) => Cover::Set {
-                card: a.widen(b),
-                elem: widen_elem(x, y)?,
+                card: a.widen(b, &sizes),
+                elem: widen_elem(x, y, limits)?,
             },
             (_, j) => j,
         })
+    }
+
+    /// This cover with the integers it holds one by one held by their bounds instead
+    pub fn bounds(&self) -> Cover {
+        let elem = |e: &Option<Box<Cover>>| e.as_ref().map(|e| Box::new(e.bounds()));
+        match self {
+            Cover::Exact(vs) => match generalize(vs) {
+                Ok(Cover::Int(iv)) => Cover::Int(iv),
+                Ok(Cover::Exact(_) | Cover::Seq { .. } | Cover::Set { .. }) | Err(_) => {
+                    self.clone()
+                }
+            },
+            Cover::Int(iv) => Cover::Int(*iv),
+            Cover::Seq { len, elem: e } => Cover::Seq {
+                len: *len,
+                elem: elem(e),
+            },
+            Cover::Set { card, elem: e } => Cover::Set {
+                card: *card,
+                elem: elem(e),
+            },
+        }
     }
 
     /// The least cover holding every image under `group` of each value this one holds, with
@@ -399,9 +458,10 @@ fn join_elem(a: &Option<Box<Cover>>, b: &Option<Box<Cover>>) -> Result<Option<Bo
 fn widen_elem(
     old: &Option<Box<Cover>>,
     new: Option<Box<Cover>>,
+    limits: &Limits,
 ) -> Result<Option<Box<Cover>>, Lost> {
     Ok(match (old, new) {
-        (Some(o), Some(n)) => Some(Box::new(o.widen(&n)?)),
+        (Some(o), Some(n)) => Some(Box::new(o.widen(&n, limits)?)),
         (_, n) => n,
     })
 }
@@ -464,22 +524,47 @@ fn generalize(vs: &[CanonValue]) -> Result<Cover, Lost> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cover, INT_MAX, INT_MIN, Iv};
+    use super::{Cover, INT_MAX, INT_MIN, Iv, Limits};
 
     #[test]
     fn widening_opens_only_the_side_that_grew() {
         let a = Iv::closed(0, 5);
         let b = Iv::closed(0, 6);
-        let w = a.widen(b);
+        let none = Limits::default();
+        let w = a.widen(b, &none);
         assert_eq!((w.lo, w.hi, w.open_lo, w.open_hi), (0, 6, false, true));
         assert_eq!((w.min(), w.max()), (0, INT_MAX));
         // a settled interval stays closed
-        assert_eq!(a.widen(a), a);
+        assert_eq!(a.widen(a, &none), a);
         // an open side keeps its seed however far a later round reaches
-        let further = w.widen(Iv::closed(0, 9));
+        let further = w.widen(Iv::closed(0, 9), &none);
         assert_eq!((further.hi, further.open_hi), (6, true));
-        let c = Cover::Int(a).widen(&Cover::Int(b)).unwrap();
+        let c = Cover::Int(a).widen(&Cover::Int(b), &none).unwrap();
         assert_eq!(c, Cover::Int(w));
+    }
+
+    #[test]
+    fn widening_stops_at_each_compared_limit_first() {
+        let mut limits = Limits::default();
+        limits.compared(9);
+        let a = Iv::closed(0, 5);
+        // each side that grew takes the next limit that holds it, and opens past them all
+        assert_eq!(a.widen(Iv::closed(0, 6), &limits), Iv::closed(0, 8));
+        assert_eq!(a.widen(Iv::closed(0, 10), &limits), Iv::closed(0, 10));
+        let past = a.widen(Iv::closed(-1, 11), &limits);
+        assert_eq!((past.lo, past.hi), (-1, 11));
+        assert!(past.open_lo && past.open_hi);
+        let down = Iv::closed(20, 30).widen(Iv::closed(15, 30), &limits);
+        assert_eq!(down, Iv::closed(10, 30));
+        // a length or a size is no integer a comparison bounds
+        let seq = |hi| Cover::Seq {
+            len: Iv::closed(0, hi),
+            elem: None,
+        };
+        let Cover::Seq { len, .. } = seq(5).widen(&seq(6), &limits).unwrap() else {
+            panic!("a sequence cover")
+        };
+        assert!(len.open_hi);
     }
 
     #[test]

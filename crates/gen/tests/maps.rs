@@ -79,7 +79,7 @@ Sym == Permutations({a, b})",
 /// quantifier, so the member TLC takes first gives the answer
 #[test]
 fn quantifier_errors_follow_the_member_taken_first() {
-    Case::regress("MapQuant", "MapQuantAll").declines(End::Pass, (2, 4, 1), Decline::Identity);
+    Case::regress("MapQuant", "MapQuantAll").compiles(End::Pass, (2, 4, 1));
     Case::regress("MapQuant", "MapQuantSome").compiles(End::Pass, (2, 4, 1));
     Case::regress("MapQuant", "MapQuantOrder").compiles(invariant_error("Order"), (2, 2, 1));
     // bfs::search counts both initial states before checking Err on the first
@@ -290,7 +290,7 @@ Init == s = <<>>
 Next == Len(s) < 3 /\ s' = Append(s, Len(s))
 Inv == DOMAIN s = 1..Len(s) /\ \A i \in DOMAIN s : s[i] = i - 1",
     )
-    .declines(End::Pass, (4, 4, 4), Decline::Feature);
+    .compiles(End::Pass, (4, 4, 4));
 }
 
 /// A later update of one key wins, and `@` reads the update before it

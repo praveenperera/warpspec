@@ -160,6 +160,10 @@ pub(crate) enum Closure<'p> {
 /// What a zero-argument LET definition evaluated to in its frame, kept so every use reads
 /// the one value TLC computes
 #[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every one holds a value, so boxing its facts would allocate for each"
+)]
 pub(crate) enum Memo {
     Ret(Val, EffectSummary, SetFacts),
     Fault(ExprId, EffectSummary),
@@ -243,6 +247,10 @@ impl<'p> Env<'p> {
 
 /// A state variable on one path
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every one holds a value, so boxing its facts would allocate for each"
+)]
 pub(crate) enum Slot {
     Unassigned,
     /// Holding this value, held as the facts say
@@ -279,6 +287,82 @@ pub(crate) struct Cx<'p> {
     /// Whether the state read is a next state reached through a prime
     primed: bool,
     effects: EffectSummary,
+    guards: Guards,
+}
+
+/// The bounds the comparisons a path took prove of its integer variables: past `y < N`, `y` is
+/// below `N` wherever the path reads it. Every read of a variable meets them, and a value kept
+/// for other paths (a LET definition's) is evaluated without them
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Guards(Option<Rc<Vec<(VarId, Sides)>>>);
+
+/// The bounds comparisons proved of one variable, none on a side none did
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Sides {
+    least: Option<i64>,
+    most: Option<i64>,
+}
+
+impl Sides {
+    /// What `v op limit` proves of `v`. A side `limit` holds open proves nothing: it stands
+    /// for TLC's limit, which bounds every integer
+    fn of(op: IntCmp, limit: Iv) -> Sides {
+        let below = |by: i64| Sides {
+            least: None,
+            most: (!limit.open_hi).then(|| limit.hi.saturating_sub(by)),
+        };
+        let above = |by: i64| Sides {
+            least: (!limit.open_lo).then(|| limit.lo.saturating_add(by)),
+            most: None,
+        };
+        match op {
+            IntCmp::Lt => below(1),
+            IntCmp::Le => below(0),
+            IntCmp::Gt => above(1),
+            IntCmp::Ge => above(0),
+        }
+    }
+
+    /// Both hold
+    fn meet(self, o: Sides) -> Sides {
+        let tighter = |a: Option<i64>, b: Option<i64>, pick: fn(i64, i64) -> i64| match (a, b) {
+            (Some(a), Some(b)) => Some(pick(a, b)),
+            (one, None) | (None, one) => one,
+        };
+        Sides {
+            least: tighter(self.least, o.least, i64::max),
+            most: tighter(self.most, o.most, i64::min),
+        }
+    }
+
+    /// The integers of `iv` within these bounds, or `iv` itself where none is, which no path
+    /// a comparison allows meets
+    fn within(self, iv: Iv) -> Iv {
+        let mut out = iv;
+        if let Some(n) = self.most
+            && n < out.max()
+        {
+            (out.hi, out.open_hi) = (n, false);
+            // an open side's seed is no bound
+            out.lo = match out.open_lo {
+                true => out.lo.min(n),
+                false => out.lo,
+            };
+        }
+        if let Some(n) = self.least
+            && n > out.min()
+        {
+            (out.lo, out.open_lo) = (n, false);
+            out.hi = match out.open_hi {
+                true => out.hi.max(n),
+                false => out.hi,
+            };
+        }
+        match out.lo <= out.hi {
+            true => out,
+            false => iv,
+        }
+    }
 }
 
 impl<'p> Cx<'p> {
@@ -291,6 +375,7 @@ impl<'p> Cx<'p> {
             target: Target::Init,
             primed: false,
             effects: EffectSummary::default(),
+            guards: Guards::default(),
         }
     }
 
@@ -304,6 +389,7 @@ impl<'p> Cx<'p> {
             target: Target::Next,
             primed: false,
             effects: EffectSummary::default(),
+            guards: Guards::default(),
         }
     }
 
@@ -317,6 +403,7 @@ impl<'p> Cx<'p> {
             target: Target::Neither,
             primed: false,
             effects: EffectSummary::default(),
+            guards: Guards::default(),
         }
     }
 
@@ -330,6 +417,7 @@ impl<'p> Cx<'p> {
             target: Target::Neither,
             primed: false,
             effects: EffectSummary::default(),
+            guards: Guards::default(),
         }
     }
 
@@ -377,9 +465,53 @@ impl<'p> Cx<'p> {
                 target: Target::Neither,
                 primed: true,
                 effects: self.effects,
+                // they bound the variables of the state read before the prime
+                guards: Guards::default(),
             }),
             None => gap(at, "a prime where no next state is defined"),
         }
+    }
+
+    /// The path as it was before any comparison on it bounded a variable, for a value other
+    /// paths read as well
+    pub fn unguarded(&self) -> Self {
+        self.guarded_by(Guards::default())
+    }
+
+    /// The same path knowing only `guards` of its variables
+    fn guarded_by(&self, guards: Guards) -> Self {
+        Cx {
+            guards,
+            ..self.clone()
+        }
+    }
+
+    /// What the comparisons on the path proved of its variables
+    pub fn guards(&self) -> Guards {
+        self.guards.clone()
+    }
+
+    /// The path past `v op limit`. Only an integer known by its bounds has a side to tighten:
+    /// an exact value already answered the comparison
+    fn compared(&self, v: VarId, op: IntCmp, limit: Iv) -> Self {
+        let Some(Slot::Assigned(Val::Int(_), _)) = self.cur.get(v.index()) else {
+            return self.clone();
+        };
+        let mut all = self.guards.0.as_deref().cloned().unwrap_or_default();
+        let sides = Sides::of(op, limit);
+        match all.iter_mut().find(|(w, _)| *w == v) {
+            Some((_, old)) => *old = old.meet(sides),
+            None => all.push((v, sides)),
+        }
+        self.guarded_by(Guards(Some(Rc::new(all))))
+    }
+
+    /// The integers `iv` of `v` within what the path's comparisons proved
+    fn within(&self, v: VarId, iv: Iv) -> Iv {
+        let proved = self.guards.0.iter().flat_map(|all| all.iter());
+        proved
+            .filter(|(w, _)| *w == v)
+            .fold(iv, |iv, (_, sides)| sides.within(iv))
     }
 
     /// Whether evaluation here reads one fixed state pair, so a LET definition that reads
@@ -452,6 +584,10 @@ impl<'p> Cx<'p> {
 // ---- flows ----
 
 /// One way an evaluation step may end
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every one holds a value, so boxing its facts would allocate for each"
+)]
 enum Outcome<'p, T> {
     /// It succeeds with this value, on this path, held as its facts say
     Return(T, Cx<'p>, SetFacts),
@@ -590,6 +726,24 @@ impl<'p, T> Flow<'p, T> {
                 .map(|o| match o {
                     Outcome::Return(v, cx, form) => {
                         Outcome::Return(v, cx.with_env(env.clone()), form)
+                    }
+                    Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
+                    Outcome::Prune(fx) => Outcome::Prune(fx),
+                })
+                .collect(),
+        )
+    }
+
+    /// The same outcomes, each successful path knowing only `guards` of its variables, for a
+    /// step whose own paths say nothing of what follows it, such as one member's turn in a
+    /// quantifier
+    pub fn guarded_by(self, guards: &Guards) -> Self {
+        Flow(
+            self.0
+                .into_iter()
+                .map(|o| match o {
+                    Outcome::Return(v, cx, form) => {
+                        Outcome::Return(v, cx.guarded_by(guards.clone()), form)
                     }
                     Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
                     Outcome::Prune(fx) => Outcome::Prune(fx),
@@ -886,6 +1040,28 @@ pub(crate) enum IntCmp {
     Gt,
     Le,
     Ge,
+}
+
+impl IntCmp {
+    /// What holds where the comparison does not
+    fn negated(self) -> IntCmp {
+        match self {
+            IntCmp::Lt => IntCmp::Ge,
+            IntCmp::Ge => IntCmp::Lt,
+            IntCmp::Gt => IntCmp::Le,
+            IntCmp::Le => IntCmp::Gt,
+        }
+    }
+
+    /// The same comparison with its operands swapped
+    fn flipped(self) -> IntCmp {
+        match self {
+            IntCmp::Lt => IntCmp::Gt,
+            IntCmp::Gt => IntCmp::Lt,
+            IntCmp::Le => IntCmp::Ge,
+            IntCmp::Ge => IntCmp::Le,
+        }
+    }
 }
 
 /// The set operators the analysis builds canonically
@@ -1247,7 +1423,11 @@ impl<'a> Kit<'a> {
         match cx.cur.get(v.index()) {
             Some(Slot::Assigned(x, facts)) => {
                 let facts = *facts;
-                Ok(Flow::val(x.clone(), cx).with_facts(|_| facts))
+                let x = match x {
+                    Val::Int(iv) => self.int_val(cx.within(v, *iv)),
+                    Val::Canon(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => x.clone(),
+                };
+                Ok(Flow::val(x, cx).with_facts(|_| facts))
             }
             Some(Slot::Unassigned) => Ok(Flow::fault(at, &cx)),
             None => gap(at, "a variable outside the state"),
@@ -1749,6 +1929,63 @@ impl<'a> Kit<'a> {
         self.arith(at, IntOp::Sub, &zero, a, cx)
     }
 
+    /// The one integer `b` is, where `a` is an integer known only by its bounds
+    pub fn limit(a: &Val, b: &Val) -> Option<i64> {
+        match a {
+            Val::Int(_) => Self::ints(b)?.single(),
+            Val::Canon(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+        }
+    }
+
+    /// The outcomes `f` of the comparison `a op b`, each path reading a variable it compared
+    /// within the bound its answer proves
+    pub fn guarded<'p>(
+        f: Flow<'p, Val>,
+        op: IntCmp,
+        a: (Option<VarId>, &Val),
+        b: (Option<VarId>, &Val),
+    ) -> Flow<'p, Val> {
+        let (Some(x), Some(y)) = (Self::ints(a.1), Self::ints(b.1)) else {
+            return f;
+        };
+        Flow(
+            f.0.into_iter()
+                .map(|o| match o {
+                    Outcome::Return(v, mut cx, facts) => {
+                        let truth = match &v {
+                            Val::Canon(c) => match c.node() {
+                                Node::Bool(b) => Some(b),
+                                Node::Int(_)
+                                | Node::Str(_)
+                                | Node::Model(_)
+                                | Node::Set(_)
+                                | Node::Seq(_)
+                                | Node::Rec(_)
+                                | Node::Fun(_) => None,
+                            },
+                            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+                        };
+                        if let Some(truth) = truth {
+                            let op = match truth {
+                                true => op,
+                                false => op.negated(),
+                            };
+                            if let Some(u) = a.0 {
+                                cx = cx.compared(u, op, y);
+                            }
+                            if let Some(u) = b.0 {
+                                cx = cx.compared(u, op.flipped(), x);
+                            }
+                        }
+                        Outcome::Return(v, cx, facts)
+                    }
+                    Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
+                    Outcome::Prune(fx) => Outcome::Prune(fx),
+                })
+                .collect(),
+        )
+    }
+
     /// An integer comparison: TLC's error for an operand of another kind
     pub fn compare<'p>(
         &self,
@@ -1768,6 +2005,11 @@ impl<'a> Kit<'a> {
             IntCmp::Ge => (x.max() >= y.min(), x.min() < y.max()),
         };
         self.either(t, f, cx)
+    }
+
+    /// The least and the greatest integer `a .. b` may hold, none for bounds of another kind
+    pub fn span(a: &Val, b: &Val) -> Option<(i64, i64)> {
+        Some((Self::ints(a)?.min(), Self::ints(b)?.max()))
     }
 
     /// `a .. b`: a canonical set up to [`MEMBER_LIMIT`] members, else a set known by its size
