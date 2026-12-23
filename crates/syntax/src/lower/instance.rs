@@ -312,9 +312,9 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
             let ps: Vec<String> = (1..=arity).map(|i| format!("{x}!{i}")).collect();
             let args = ps
                 .iter()
-                .map(|p| Ast::Ident(Name::new(p.as_str())))
+                .map(|p| Ast::Ident(Name::synthetic(p.as_str())))
                 .collect();
-            Some((ps, Ast::Apply(g.clone(), args)))
+            Some((ps, Ast::Apply(g.as_synthetic(), args)))
         }
         _ => None,
     }

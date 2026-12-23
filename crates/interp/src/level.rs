@@ -175,16 +175,6 @@ impl<'p> IrLevels<'p> {
         from_rank(self.ops[id.index()].least_level)
     }
 
-    /// The level a use of operator `id` counts at least under `sem`
-    fn least_used(&self, id: OpId, sem: LevelSemantics) -> Level {
-        let by_name =
-            match sem == LevelSemantics::TlcBound && self.ops[id.index()].named_as_variable {
-                true => Level::State,
-                false => Level::Constant,
-            };
-        self.least(id).max(by_name)
-    }
-
     /// Operator `id`'s body, read as a call with `args` from `c` reads it
     fn call(
         &self,
@@ -365,7 +355,7 @@ impl<'p> IrLevels<'p> {
         let (b, frame) = lookup(&c.env, s);
         match b {
             Binding::Op(Closure::Global(id)) if self.outer == Outer::Bound => Form::Use {
-                least: self.least_used(*id, sem),
+                least: self.least(*id),
                 args: nodes(args, c),
                 unfold: Some(self.call(*id, Some((args, c)), sem)),
             },
@@ -429,7 +419,7 @@ impl<'p> LevelHost for IrLevels<'p> {
             ExprKind::Enabled(x) => Form::Enabled(vec![at(x)]),
             ExprKind::Temporal(..) => Form::Temporal,
             ExprKind::Call(id, args) => Form::Use {
-                least: self.least_used(*id, sem),
+                least: self.least(*id),
                 args: nodes(args, c),
                 unfold: Some(self.call(*id, Some((args, c)), sem)),
             },
@@ -438,7 +428,7 @@ impl<'p> LevelHost for IrLevels<'p> {
                 Form::Constant
             }
             ExprKind::OpRef(id) => Form::Use {
-                least: self.least_used(*id, sem),
+                least: self.least(*id),
                 args: Vec::new(),
                 unfold: Some(self.call(*id, None, sem)),
             },

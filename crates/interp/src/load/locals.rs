@@ -232,54 +232,6 @@ fn explicit_instances(a: &Ast, x: &str, plan: &InitialBindings) -> Ast {
     out
 }
 
-/// `a` with every free use of `x` renamed to `y`, preserving each occurrence's original written
-/// spelling while refusing a binder that would capture `x` or `y`
-fn rename_preserving_written(a: &Ast, x: &str, y: &str) -> Result<Ast, String> {
-    let named = |n: &str| n == x || n == y;
-    let shadows = match a {
-        Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => {
-            bs.iter().any(|b| b.names.iter().any(|n| named(n)))
-        }
-        Ast::Choose(b, _) | Ast::SetFilter(b, _) => b.names.iter().any(|n| named(n)),
-        Ast::Lambda(ps, _) => ps.iter().any(|p| named(p)),
-        Ast::Let(ds, _) => ds
-            .iter()
-            .any(|d| named(&d.name) || d.params.iter().any(|p| named(p))),
-        Ast::LetInstance(inst, _) => inst.params.iter().any(|(p, _)| named(p)),
-        _ => false,
-    };
-    if shadows {
-        return Err(format!(
-            "a binder of {x} or {y} inside would change what it names"
-        ));
-    }
-    let mut err = None;
-    let out = match a {
-        Ast::Ident(n) if n == x => Ast::Ident(n.copied_as(y)),
-        Ast::Apply(n, args) if n == x => Ast::Apply(
-            n.copied_as(y),
-            args.iter()
-                .map(|e| {
-                    rename_preserving_written(e, x, y).unwrap_or_else(|w| {
-                        err.get_or_insert(w);
-                        e.clone()
-                    })
-                })
-                .collect(),
-        ),
-        _ => lower::map_children(a, &mut |e| {
-            rename_preserving_written(e, x, y).unwrap_or_else(|w| {
-                err.get_or_insert(w);
-                e.clone()
-            })
-        }),
-    };
-    match err {
-        Some(w) => Err(w),
-        None => Ok(out),
-    }
-}
-
 /// `m` with its definition `x` named `y` and every use of `x` in it renamed, or none where a
 /// binder of either name would change what a use names
 fn rename_module(m: &Module, x: &str, y: &str, plan: &InitialBindings) -> Option<Module> {
@@ -295,7 +247,7 @@ fn rename_module(m: &Module, x: &str, y: &str, plan: &InitialBindings) -> Option
             defs.push(d.clone());
             continue;
         }
-        let body = match rename_preserving_written(&written, x, y) {
+        let body = match lower::rename(&written, x, y) {
             Ok(body) if !d.params.iter().any(|p| p == x || p == y) => body,
             _ => {
                 // the module's own definition would hide a recursive reference
@@ -328,14 +280,14 @@ fn rename_module(m: &Module, x: &str, y: &str, plan: &InitialBindings) -> Option
     }
     out.defs = defs;
     for a in &mut out.assumes {
-        a.expr = rename_preserving_written(&explicit_instances(&a.expr, x, plan), x, y).ok()?;
+        a.expr = lower::rename(&explicit_instances(&a.expr, x, plan), x, y).ok()?;
     }
     for i in &mut out.instances {
         if i.params.iter().any(|(p, _)| p == x || p == y) {
             return None;
         }
         for (_, e) in &mut i.subs {
-            *e = rename_preserving_written(e, x, y).ok()?;
+            *e = lower::rename(e, x, y).ok()?;
         }
     }
     if let Some(r) = out.body_ranges.remove(x) {

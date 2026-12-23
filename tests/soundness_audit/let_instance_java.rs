@@ -2477,4 +2477,269 @@ fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
             assert_constant(&format!("{what} (VARIABLE {var})"), d);
         }
     }
+
+    // 4. Parameterized `LET I(x) == INSTANCE M` with unused param (`K <- 0`), used param
+    // (`K <- x`), and `M` binding `x` (parameter/LOCAL) so `pinst` renames `x` to a fresh name
+    let pinst_mod = "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT K\nHelper == 1\nOut == Helper + K\n====\n";
+
+    // 4a. Unused param `x` (`K <- 0`): synthetic threaded args must not raise level to State
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("Mod.tla"), pinst_mod).unwrap();
+        std::fs::write(
+            d.join("Mid.tla"),
+            "---- MODULE Mid ----\nEXTENDS Naturals, TLC\nC == PrintT(\"hi\") /\\ (LET I(x) == INSTANCE Mod WITH K <- 0 IN I(1)!Out = 1)\nInv == LET I(x) == INSTANCE Mod WITH K <- 0 IN PrintT(\"printed1\") /\\ I(1)!Out = 1\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Mid\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("parameterized LET INSTANCE K <- 0 TRUE on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["\"hi\"", "\"printed1\""]),
+                "{at}"
+            );
+        }
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("Mod.tla"), pinst_mod).unwrap();
+        std::fs::write(
+            d.join("Mid.tla"),
+            "---- MODULE Mid ----\nEXTENDS Naturals, TLC\nC == PrintT(\"hi\") /\\ (LET I(x) == INSTANCE Mod WITH K <- 0 IN I(1)!Out = 1)\nInv == LET I(x) == INSTANCE Mod WITH K <- 0 IN PrintT(\"printed1\") /\\ I(1)!Out = 0\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Mid\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("parameterized LET INSTANCE K <- 0 FALSE on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(151), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "config", "{at}");
+            assert_eq!(
+                v["error"]["message"], "The invariant of Inv is equal to FALSE",
+                "{at}"
+            );
+            assert!(v["stats"].is_null(), "{at}");
+            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["\"hi\"", "\"printed1\""]),
+                "{at}"
+            );
+        }
+    }
+
+    // 4b. Used param `x` (`K <- x`): renamed instance param keeps written spelling `"x"`
+    for var in ["x", "state"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("Mod.tla"), pinst_mod).unwrap();
+        std::fs::write(
+            d.join("Mid.tla"),
+            "---- MODULE Mid ----\nEXTENDS Naturals, TLC\nC == PrintT(\"hi\") /\\ (LET I(x) == INSTANCE Mod WITH K <- x IN I(1)!Out = 2)\nInv == LET I(x) == INSTANCE Mod WITH K <- x IN PrintT(\"printed2\") /\\ I(1)!Out = 0\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Mid\nVARIABLE {var}\nInit == {var} = 0\nNext == {var}' = {var}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at =
+                format!("parameterized LET INSTANCE K <- x (VARIABLE {var}) on {backend}: {v}");
+            if var == "x" {
+                if out.status.code() == Some(1) {
+                    assert_ne!(backend, "interp", "interpreter must answer: {at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["kind"], "runner", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    assert!(v["stats"].is_null(), "{at}");
+                    assert!(v["trace"].is_null(), "{at}");
+                } else {
+                    assert_eq!(out.status.code(), Some(12), "{at}");
+                    assert_eq!(v["result"], "violation", "{at}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                    assert_eq!(v["prints"], serde_json::json!(["\"printed2\""]), "{at}");
+                    let trace = v["trace"].as_array().expect("initial-state trace");
+                    assert_eq!(trace.len(), 1, "{at}");
+                    assert_eq!(trace[0]["vars"], serde_json::json!({var: 0}), "{at}");
+                    if !v["stats"].is_null() {
+                        assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                    }
+                }
+            } else {
+                assert_eq!(out.status.code(), Some(151), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "config", "{at}");
+                assert_eq!(
+                    v["error"]["message"], "The invariant of Inv is equal to FALSE",
+                    "{at}"
+                );
+                assert!(v["stats"].is_null(), "{at}");
+                assert!(v["trace"].is_null(), "{at}");
+                assert_eq!(
+                    v["prints"],
+                    serde_json::json!(["\"hi\"", "\"printed2\""]),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    // 4c. Parameterized `LET I(x) == INSTANCE Mod` where `Mod` binds `x` as a param or `LOCAL`
+    let pinst_shadow_cases = [
+        (
+            "Mod binds param x with K <- x (VARIABLE x)",
+            "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT K\nHelper(x) == x + 1\nOut == Helper(0) + K\n====\n",
+            "x",
+            "x",
+            true,
+        ),
+        (
+            "Mod binds param x with K <- x (VARIABLE state)",
+            "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT K\nHelper(x) == x + 1\nOut == Helper(0) + K\n====\n",
+            "x",
+            "state",
+            false,
+        ),
+        (
+            "Mod binds LOCAL x with K <- x (VARIABLE x)",
+            "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT K\nLOCAL x == 10\nHelper == 1\nOut == Helper + K\n====\n",
+            "x",
+            "x",
+            true,
+        ),
+        (
+            "Mod binds LOCAL x with K <- 0 (VARIABLE x)",
+            "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT K\nLOCAL x == 10\nHelper == 1\nOut == Helper + K\n====\n",
+            "0",
+            "x",
+            false,
+        ),
+    ];
+    for (what, mod_src, sub, var, expect_state) in pinst_shadow_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("Mod.tla"), mod_src).unwrap();
+        std::fs::write(
+            d.join("Mid.tla"),
+            format!(
+                "---- MODULE Mid ----\nEXTENDS Naturals, TLC\nC == PrintT(\"hi\") /\\ (LET I(x) == INSTANCE Mod WITH K <- {sub} IN I(1)!Out = 2)\nInv == LET I(x) == INSTANCE Mod WITH K <- {sub} IN I(1)!Out = 0\n====\n"
+            ),
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Mid\nVARIABLE {var}\nInit == {var} = 0\nNext == {var}' = {var}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        if expect_state {
+            assert_state_level(what, d, var);
+        } else {
+            assert_constant(what, d);
+        }
+    }
+
+    // 4d. Operator `OpArgNode` eta-expansion (`WITH F <- x` and parameterized `Ignore(x)`)
+    // where `x(a)` is an operator colliding with root `VARIABLE x`: TLC evaluates both at
+    // constant level (exit 151 with `"hi"` printed at startup).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("Mod.tla"),
+            "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT F(_)\nOut == F(1)\n====\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("Mid.tla"),
+            "---- MODULE Mid ----\nEXTENDS Naturals, TLC\nLOCAL x(a) == a + 1\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE Mod WITH F <- x IN I!Out = 2)\nInv == LET I == INSTANCE Mod WITH F <- x IN I!Out = 0\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Mid\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        assert_constant("WITH F <- x operator substitution (VARIABLE x)", d);
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("Mod.tla"),
+            "---- MODULE Mod ----\nEXTENDS Naturals\nCONSTANT K\nLOCAL x(a) == a + 1\nIgnore(Op(_)) == 1\nOut == Ignore(x) + K\n====\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("Mid.tla"),
+            "---- MODULE Mid ----\nEXTENDS Naturals, TLC\nC == PrintT(\"hi\") /\\ (LET I(p) == INSTANCE Mod WITH K <- 0 IN I(1)!Out = 1)\nInv == LET I(p) == INSTANCE Mod WITH K <- 0 IN I(1)!Out = 0\n====\n",
+        )
+        .unwrap();
+        write_spec(
+            d,
+            "M",
+            "---- MODULE M ----\nEXTENDS Mid\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        assert_constant("parameterized Ignore(x) OpArgNode (VARIABLE x)", d);
+    }
 }

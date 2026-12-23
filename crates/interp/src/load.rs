@@ -3531,10 +3531,6 @@ impl<'a> Loader<'a> {
                 let read_once = warpspec_sema::resolve::read_once(&body, params);
                 let recursive = d.in_recursive;
                 let library = self.library_def(OpId::from_index(id));
-                // TLC's `getLevelBoundAppl` checks `opName.getVarLoc() >= 0` on the called
-                // operator's name; a definition whose unqualified name matches a root variable
-                // raises callers' `TlcBound` level without raising its own body level
-                let named_as_variable = self.vars.contains_key(on) && !d.name.contains('!');
                 Ok(OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
@@ -3546,7 +3542,7 @@ impl<'a> Loader<'a> {
                     startup: Default::default(),
                     startup_reads_state: false,
                     least_level,
-                    named_as_variable,
+                    named_as_variable: false,
                     uses_cfg_replace,
                     recursive,
                     library,

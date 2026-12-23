@@ -196,14 +196,24 @@ impl PartialEq for Site {
     }
 }
 
+/// How a [`Name`]'s current text relates to what TLA+ source wrote
+#[derive(Clone)]
+enum Spelling {
+    /// Original source text matches `Name::text`
+    Own,
+    /// Rewritten from this original source spelling
+    Written(Box<str>),
+    /// Compiler-synthesized identifier with no source spelling
+    Synthetic,
+}
+
 /// A name as one occurrence of the lowered trees writes it: its text, which equality,
 /// ordering and hashing read, and the [`SiteId`] of the occurrence, which they ignore
 #[derive(Clone)]
 pub struct Name {
     text: String,
     site: SiteId,
-    /// Original written spelling before module-instance or local-clash rewrites, if renamed
-    written: Option<Box<str>>,
+    spelling: Spelling,
 }
 
 impl Name {
@@ -212,7 +222,25 @@ impl Name {
         Name {
             text: text.into(),
             site: SiteId::fresh(),
-            written: None,
+            spelling: Spelling::Own,
+        }
+    }
+
+    /// A compiler-synthesized identifier with no original TLA+ source spelling
+    pub fn synthetic(text: impl Into<String>) -> Self {
+        Name {
+            text: text.into(),
+            site: SiteId::fresh(),
+            spelling: Spelling::Synthetic,
+        }
+    }
+
+    /// This occurrence marked as compiler-synthesized while keeping its text and [`SiteId`]
+    pub fn as_synthetic(&self) -> Self {
+        Name {
+            text: self.text.clone(),
+            site: self.site,
+            spelling: Spelling::Synthetic,
         }
     }
 
@@ -226,23 +254,32 @@ impl Name {
         &self.text
     }
 
-    /// The name's original written spelling before rewrites
-    pub fn written(&self) -> &str {
-        self.written.as_deref().unwrap_or(&self.text)
+    /// The name's original written spelling before rewrites, or `None` if compiler-synthesized
+    pub fn written(&self) -> Option<&str> {
+        match &self.spelling {
+            Spelling::Own => Some(&self.text),
+            Spelling::Written(w) => Some(w),
+            Spelling::Synthetic => None,
+        }
+    }
+
+    fn rewritten_spelling(&self, new_text: &str) -> Spelling {
+        match &self.spelling {
+            Spelling::Own if new_text == self.text => Spelling::Own,
+            Spelling::Own => Spelling::Written(Box::from(self.text.as_str())),
+            Spelling::Written(w) => Spelling::Written(w.clone()),
+            Spelling::Synthetic => Spelling::Synthetic,
+        }
     }
 
     /// This occurrence rewritten to `text`, keeping its [`SiteId`] and original written spelling
     pub fn renamed(&self, text: impl Into<String>) -> Self {
         let text = text.into();
-        let written = match &self.written {
-            Some(w) => Some(w.clone()),
-            None if text == self.text => None,
-            None => Some(Box::from(self.text.as_str())),
-        };
+        let spelling = self.rewritten_spelling(&text);
         Name {
             text,
             site: self.site,
-            written,
+            spelling,
         }
     }
 
@@ -250,15 +287,11 @@ impl Name {
     /// spelling
     pub fn copied_as(&self, text: impl Into<String>) -> Self {
         let text = text.into();
-        let written = match &self.written {
-            Some(w) => Some(w.clone()),
-            None if text == self.text => None,
-            None => Some(Box::from(self.text.as_str())),
-        };
+        let spelling = self.rewritten_spelling(&text);
         Name {
             text,
             site: SiteId::fresh(),
-            written,
+            spelling,
         }
     }
 
@@ -266,15 +299,15 @@ impl Name {
     pub fn with_written(text: impl Into<String>, written: impl Into<Box<str>>) -> Self {
         let text = text.into();
         let written = written.into();
-        let written = if *written == *text {
-            None
+        let spelling = if *written == *text {
+            Spelling::Own
         } else {
-            Some(written)
+            Spelling::Written(written)
         };
         Name {
             text,
             site: SiteId::fresh(),
-            written,
+            spelling,
         }
     }
 

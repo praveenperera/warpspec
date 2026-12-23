@@ -698,7 +698,7 @@ impl<'a> Resolver<'a> {
         // the substitution is the instantiating module's, where no ENABLED primes apart; the
         // loader made its name
         let was = self.fresh.take();
-        let sub = self.ident_read(name, name, |r| r.made(name));
+        let sub = self.ident_read(name, Some(name), |r| r.made(name));
         self.fresh = was;
         Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
     }
@@ -827,15 +827,15 @@ impl<'a> Resolver<'a> {
         self.ident_read(name, name.written(), |r| r.occurrence(name))
     }
 
-    /// The name `name`, whose original written spelling is `written` and which `read` looks up
-    /// beneath the frames and the ENABLED around it
+    /// The name `name`, whose original written spelling is `written` (none if synthesized) and
+    /// which `read` looks up beneath the frames and the ENABLED around it
     fn ident_read(
         &mut self,
         name: &str,
-        written: &str,
+        written: Option<&str>,
         read: impl FnOnce(&References) -> Result<Occurrence, ReferenceError>,
     ) -> Expr {
-        let is_root_var = self.g.references.is_root_var(written);
+        let is_root_var = written.is_some_and(|w| self.g.references.is_root_var(w));
         let mark_var = |mut e: Expr| {
             if is_root_var {
                 e.named_as_variable = true;
@@ -1092,7 +1092,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn apply(&mut self, name: &Name, args: &[Ast]) -> Expr {
-        let is_root_var = self.g.references.is_root_var(name.written());
+        let is_root_var = name
+            .written()
+            .is_some_and(|w| self.g.references.is_root_var(w));
         let mark_var = |mut e: Expr| {
             if is_root_var {
                 e.named_as_variable = true;
