@@ -84,18 +84,20 @@ impl<'s> Clashes<'s> {
         self.apart.iter().any(|m| m.name == module) && !self.instantiated.contains(module)
     }
 
-    /// Equal bodies can read different declarations or run separate startup effects
+    /// Equal bodies can read different declarations or run separate startup effects. Every
+    /// other module may read a standard operator, which no loaded module defines
     fn clashes(&self, origin: &str, x: &str) -> bool {
-        self.declared.contains(x)
+        is_standard_op(x)
+            || self.declared.contains(x)
             || self
                 .defs
                 .get(x)
                 .is_some_and(|owners| owners.iter().any(|&m| m != origin))
     }
 
-    /// Only synthetic symbols and operators computed by name have fixed spellings
-    fn kept(&self, x: &str) -> bool {
-        (is_symbol(x) && lower::spelling(x).is_none()) || is_standard_op(x)
+    /// Only synthetic symbols have fixed spellings
+    fn kept(x: &str) -> bool {
+        is_symbol(x) && lower::spelling(x).is_none()
     }
 }
 
@@ -159,7 +161,7 @@ pub(super) fn rename_local_clashes(
             m.defs.iter().any(|d| d.name == **x)
                 // a LOCAL INSTANCE owns a declaration apart from its source
                 && clashes.clashes(&m.name, x)
-                && !clashes.kept(x)
+                && !Clashes::kept(x)
         })
         .cloned()
         .collect();

@@ -1912,8 +1912,12 @@ impl<'a> Loader<'a> {
             }
         }
         // a LOCAL definition named like a standard operator is its own module's, and the
-        // standard one everyone else's, which one namespace cannot tell apart
-        for n in locals.iter().filter(|n| is_standard_op(n)) {
+        // standard one everyone else's, which one namespace cannot tell apart where a binder
+        // kept the definition from being renamed
+        for n in locals
+            .iter()
+            .filter(|n| is_standard_op(n) && l.index.contains_key(*n))
+        {
             l.ambiguous.insert(
                 n.clone(),
                 format!("{n}, which a module defines LOCALly while others read the standard {n}"),

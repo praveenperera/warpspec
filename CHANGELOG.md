@@ -19,6 +19,7 @@
 - `warpspec tlc -postCondition MOD!OP` works again. It evaluates operator `OP` of module `MOD` after the check, in command order with `-dumpTrace`, as TLC does.
 - `warpspec tlc -view` works again. It prints the states of a counterexample as the cfg's `VIEW`, as TLC does, and stops with exit 1 where TLC's text depends on Java's hash order or the `VIEW` fails on a printed state.
 - `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
+- A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module, as in TLC. Every backend refused such a spec before.
 - A definition that uses another module's `LOCAL` definition named like a state variable is no longer computed at startup, as in TLC, so its `PrintT` prints only where it is used.
 - `--gpu-report` works again with the new compiler. It lists every PROPERTY, variable and runtime operator the GPU cannot check, with its place in the spec, and never writes a file or starts a process.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU instead of stopping with a fault. `--gpu` stops with the reason.

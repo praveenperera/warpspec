@@ -246,24 +246,13 @@ fn comment_only_local_copies_check_as_the_built_in_modules() {
 
 /// A LOCAL definition is its own module's: `LOCAL Len(s) == 0` in a helper the spec extends
 /// leaves the spec's Len Sequences', so x = Len(<<1>>) is 1 and violates Inv on the initial
-/// state (exit 12), where one namespace once read the helper's Len everywhere and passed.
-/// The interpreter, which holds one namespace, refuses it, and the default backend hands it
-/// to the compiled model
+/// state (exit 12), where one namespace once read the helper's Len everywhere and passed
 #[test]
 fn a_local_definition_stays_in_its_module() {
     let helper = "---- MODULE Helper ----\nLOCAL Len(s) == 0\nH == Len(<<1, 2>>)\n====\n";
     let tla = "---- MODULE Counter ----\nEXTENDS Sequences, Helper\nVARIABLE x\nInit == x = Len(<<1>>)\nNext == UNCHANGED x\nInv == x = 0\n====\n";
     for backend in BACKENDS.into_iter().chain([AUTO, INTERP]) {
         let (code, v) = beside("Helper", helper, tla, backend);
-        if backend == INTERP {
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            let message = v["error"]["message"].as_str().expect("a message");
-            assert!(
-                message.contains("Len, which a module defines LOCALly"),
-                "{message}"
-            );
-            continue;
-        }
         assert_eq!(code, Some(12), "{backend}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 1, "{backend}: {v}");

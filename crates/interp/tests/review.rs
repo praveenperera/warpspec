@@ -568,11 +568,7 @@ fn a_local_definition_never_reaches_an_importer() {
     // TLC reads Sequences' Len outside the helper that defines its own LOCAL Len, as the
     // helper's own extends, instance or LOCAL INSTANCE brings it (exit 12 at x = 1)
     for name in ["LocalLen", "LocalLenInst"] {
-        let m = refused(name);
-        assert!(
-            m.contains("Len, which a module defines LOCALly"),
-            "{name}: {m}"
-        );
+        assert_eq!(violated(run(name)), "Inv", "{name}");
     }
     // a LOCAL INSTANCE in the helper keeps the instanced module's Len out of the root's
     // scope, which the binding plan reads, so the root's Len is Sequences' as TLC finds it
