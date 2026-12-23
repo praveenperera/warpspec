@@ -3,9 +3,12 @@
 //! [`Value::to_canon`] reads a [`Value`] into a [`CanonValue`] of a [`Tree`] exactly when the
 //! canonical value behaves as TLC's object does under every operation the core defines: it
 //! admits only the Java classes the canonical form stands for (a set enumeration TLC has
-//! normalized, a tuple, a record whose fields all print as names, and a function on its listed
-//! keys that is neither a sequence nor a record), and only collections whose members or keys
-//! are all comparable. It reads the value as it is, never forcing a lazy set, normalizing an
+//! normalized, an interval, a tuple, a record whose fields all print as names, and a function
+//! on its listed keys that is neither a sequence nor a record), and only collections whose
+//! members or keys are all comparable. An interval and the enumeration of its members compare,
+//! hash, walk and test membership alike, and differ only in how TLC prints them (`1..2`) and in
+//! which it builds a `UNION` or a function on, so a reader of the canonical set must not assume
+//! either class. It reads the value as it is, never forcing a lazy set, normalizing an
 //! order or guessing which operand TLC would make the receiver, and it publishes nothing
 //! back into the value. Anything else is declined ([`Decline`]), for the reference evaluator
 //! to answer
@@ -17,7 +20,12 @@ use warpspec_value::canon::{
 };
 use warpspec_value::is_name;
 
+use crate::val::interval_len;
 use crate::{Atom, Budget, Dom, Interner, Normalization, RecordForm, RuntimeClass, Value};
+
+/// The most members an interval is admitted with. TLC never lists one, so a constant such as
+/// `0..1000000000` costs it nothing, while its canonical value lists every member
+const MAX_INTERVAL: u64 = 4096;
 
 impl Value {
     /// The canonical value of this value in `tree`, whose names take the ranks `interner`
@@ -105,6 +113,9 @@ struct Admit<'a, 'b> {
 impl Admit<'_, '_> {
     fn value(&self, v: &Value) -> Result<CanonValue, AdmissionError> {
         self.b.tick()?;
+        if let Some((lo, hi)) = v.interval() {
+            return self.interval(lo, hi);
+        }
         let class = v.runtime_class();
         match v.normalization() {
             Normalization::Normalized => {}
@@ -195,6 +206,21 @@ impl Admit<'_, '_> {
                 "TLC keeps this {class:?} unlisted or unbuilt"
             ))),
         }
+    }
+
+    /// The set of the members of `lo..hi`
+    fn interval(&self, lo: i64, hi: i64) -> Result<CanonValue, AdmissionError> {
+        let len = interval_len(lo, hi);
+        if len > MAX_INTERVAL {
+            return Err(identity(format!(
+                "an interval of {len} members, which TLC never lists"
+            )));
+        }
+        let bound = |i: i64| i32::try_from(i).map_err(|_| AdmissionError::IntegerWidth(i));
+        // an empty interval's bounds are read too, as TLC's own 32-bit ones are
+        let (lo, hi) = (bound(lo)?, bound(hi)?);
+        self.b.admit_items::<CanonValue>(len as usize)?;
+        built(self.tree.set((lo..=hi).map(|i| self.tree.int(i)).collect()))
     }
 
     /// The tree's name for `a`, at the rank `a` has in the interner's order

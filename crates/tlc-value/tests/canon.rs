@@ -213,14 +213,17 @@ fn values_whose_heap_form_matters_are_declined() {
     let (a, z) = (i.atom("a"), i.atom("z"));
     let lazy = |l| Value::Lazy(LazySet::new(l));
 
-    // lazy sets, intervals included, stay TLC's to enumerate, and so does anything holding one
+    // other lazy sets stay TLC's to enumerate, and so does anything holding one, as does an
+    // interval too long to list
     for v in [
-        lazy(Lazy::Interval(1, 3)),
         lazy(Lazy::Nat),
         tuple(vec![lazy(Lazy::Strings)]),
+        lazy(Lazy::Interval(1, 4097)),
+        tuple(vec![lazy(Lazy::Interval(0, i64::from(i32::MAX)))]),
     ] {
         assert!(matches!(declined(&i, &t, &v), Decline::Identity(_)), "{v}");
     }
+    assert!(lazy(Lazy::Interval(1, 4096)).to_canon(&i, &t, B).is_ok());
     // a record whose fields TLC has yet to sort
     let unsorted = Value::insertion_record(
         vec![(z.clone(), Value::Int(1)), (a.clone(), Value::Int(2))],
@@ -256,6 +259,34 @@ fn values_whose_heap_form_matters_are_declined() {
         Value::Int(big).to_canon(&i, &t, B),
         Err(AdmissionError::IntegerWidth(big))
     );
+}
+
+/// An interval has the canonical value of the enumeration of its members, and compares with
+/// every admitted value as that enumeration does, whichever is the receiver
+#[test]
+fn an_interval_is_admitted_as_the_set_of_its_members() {
+    let i = Interner::default();
+    let t = tree();
+    let interval = |lo, hi| Value::Lazy(LazySet::new(Lazy::Interval(lo, hi)));
+    let listed = |lo, hi| set((lo..=hi).map(Value::Int).collect());
+    let canon = |v: &Value| v.to_canon(&i, &t, B).unwrap();
+    assert_eq!(canon(&interval(1, 3)).to_string(), "{1, 2, 3}");
+    for (lo, hi) in [(1, 3), (-2, 0), (5, 5), (3, 1)] {
+        let (v, l) = (interval(lo, hi), listed(lo, hi));
+        assert_eq!(canon(&v), canon(&l), "{v}");
+        assert_eq!(
+            canon(&tuple(vec![v.clone(), l.clone()])),
+            canon(&tuple(vec![l.clone(), v.clone()])),
+            "{v} in a tuple"
+        );
+        for x in admissible(&i) {
+            let cx = canon(&x);
+            for (a, b, ca, cb) in [(&v, &x, canon(&v), cx.clone()), (&x, &v, cx, canon(&v))] {
+                agree(&format!("{a} vs {b}"), cmp(a, b, B), t.cmp(&ca, &cb));
+                agree(&format!("{a} = {b}"), eq(a, b, B), t.eq(&ca, &cb));
+            }
+        }
+    }
 }
 
 #[test]
