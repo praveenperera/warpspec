@@ -536,6 +536,11 @@ pub(crate) struct SetFacts {
     /// member's member) lists in an order of its own ([`Listing::Unordered`]), so walking it
     /// canonically may meet its members in another order than TLC
     pub deep_unordered: bool,
+    /// The value, or one anywhere inside it, may be a function TLC keeps unbuilt
+    /// (`FcnLambdaValue`): over a set it holds lazily, such as a powerset. An action that
+    /// applies one walks the body as an action, a step for each way it holds, where a function
+    /// TLC built gives one value
+    pub unbuilt: bool,
     /// Membership in the value, or a comparison with it, may enter a powerset
     /// (`SubsetValue.member`), which walks the candidate's members in the order TLC lists
     /// them: the value is `SUBSET`, or holds or combines one anywhere. With it, whether the
@@ -560,6 +565,7 @@ impl SetFacts {
         record_fields: true,
         deep_record_fields: true,
         deep_unordered: true,
+        unbuilt: true,
         delegates: Delegates::UNKNOWN,
         members: Members::UNKNOWN,
         keys: Keys::Unknown,
@@ -578,6 +584,7 @@ impl SetFacts {
         record_fields: false,
         deep_record_fields: false,
         deep_unordered: false,
+        unbuilt: false,
         delegates: Delegates::NONE,
         members: Members::NONE,
         keys: Keys::Unknown,
@@ -629,6 +636,7 @@ impl SetFacts {
             deep_record_fields: deep,
             deep_unordered: parts.iter().any(SetFacts::has_unordered)
                 || kept.iter().any(|k| k.deep_unordered),
+            unbuilt: parts.iter().chain(kept).any(|p| p.unbuilt),
             delegates: Delegates::all(sorts, parts.iter().chain(kept).map(|p| p.delegates)),
             members,
             keys,
@@ -654,6 +662,7 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields
                 || key.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: f.deep_unordered || key.is_some_and(SetFacts::has_unordered),
+            unbuilt: f.unbuilt || key.is_some_and(|k| k.unbuilt),
             delegates: Delegates::all(sorts, key.map(|k| k.delegates)).join(f.delegates, sorts),
             ..f
         }
@@ -662,12 +671,14 @@ impl SetFacts {
     /// `[x \in S |-> e]` of the body values `body`, which TLC keeps unbuilt
     /// (`FcnLambdaValue`) with its one bound set `bound` as its domain, or a product of its
     /// bound sets `bounds` where it binds several names. That domain lists each key once where
-    /// `S` is an interval or an enumeration holding no repeat
+    /// `S` is an interval or an enumeration holding no repeat. `built` says TLC computes every
+    /// entry at once instead
     pub fn lambda(
         sorts: &Sorts,
         bound: Option<&SetFacts>,
         bounds: &[SetFacts],
         body: &[SetFacts],
+        built: bool,
     ) -> SetFacts {
         let keys = match bound {
             Some(s) => match (s.class, s.stored) {
@@ -688,6 +699,7 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields || keyed,
             // the bound sets are its domain, listed as TLC holds them
             deep_unordered: f.deep_unordered || bounds.iter().any(SetFacts::has_unordered),
+            unbuilt: !built || f.unbuilt || bounds.iter().any(|b| b.unbuilt),
             delegates: Delegates::all(sorts, bounds.iter().map(|b| b.delegates))
                 .join(f.delegates, sorts),
             ..f
@@ -729,6 +741,7 @@ impl SetFacts {
             record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: self.deep_unordered,
+            unbuilt: self.unbuilt,
             // a member of `SUBSET S` is a fresh enumeration, whatever a test of the powerset
             // delegates to
             delegates: self.members.delegates,
@@ -786,6 +799,7 @@ impl SetFacts {
                     record_fields,
                     deep_record_fields: self.deep_record_fields,
                     deep_unordered: self.deep_unordered,
+                    unbuilt: self.unbuilt,
                     delegates: self.delegates.inside(),
                     members: Members {
                         class: SetClass::Unknown,
@@ -807,6 +821,7 @@ impl SetFacts {
                     delegates: self.delegates.deeper(),
                     ..Members::UNKNOWN
                 },
+                unbuilt: self.unbuilt,
                 ..SetFacts::UNKNOWN
             }
             .settle(v),
@@ -852,6 +867,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
+            unbuilt: elems.iter().any(|e| e.unbuilt),
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -907,6 +923,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
+            unbuilt: false,
             delegates: Delegates::NONE,
             members: Members {
                 class: SetClass::Unknown,
@@ -933,6 +950,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
+            unbuilt: false,
             delegates: Delegates::NONE,
             members: Members {
                 enumerated: member_sizes(v),
@@ -963,6 +981,7 @@ impl SetFacts {
             // its members are fresh enumerations, listed canonically, of the base's members as
             // the base holds them
             deep_unordered: base.deep_unordered,
+            unbuilt: base.unbuilt,
             delegates: base.delegates.subset(tested),
             members: Members {
                 enumerated: member_sizes(v),
@@ -998,6 +1017,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
+            unbuilt: elems.iter().any(|e| e.unbuilt),
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -1029,6 +1049,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt || b.unbuilt,
             delegates: delegates.lazy(delegates.merged(), tested),
             members,
             keys: Keys::Unknown,
@@ -1053,6 +1074,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt || b.unbuilt,
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -1093,6 +1115,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt || b.unbuilt,
             delegates: receiver.members.delegates.inside(),
             members: receiver.members,
             keys: Keys::Unknown,
@@ -1110,6 +1133,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt || b.unbuilt,
             delegates: delegates.lazy(delegates.surviving(v), tested),
             members: a.members,
             keys: Keys::Unknown,
@@ -1146,6 +1170,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
+            unbuilt: a.unbuilt,
             delegates: a.members.delegates.inside(),
             members: a.members,
             keys: Keys::Unknown,
@@ -1163,6 +1188,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
+            unbuilt: a.unbuilt,
             delegates: delegates.lazy(delegates.surviving(v), tested),
             members: a.members,
             keys: Keys::Unknown,
@@ -1189,6 +1215,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
+            unbuilt: base.unbuilt,
             delegates: base.members.delegates.inside(),
             members: base.members,
             keys: Keys::Unknown,
@@ -1205,6 +1232,7 @@ impl SetFacts {
             record_fields: base.record_fields,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
+            unbuilt: base.unbuilt,
             delegates: base.delegates.lazy(base.delegates.surviving(v), tested),
             members: base.members,
             keys: Keys::Unknown,
@@ -1237,6 +1265,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
+            unbuilt: outer.unbuilt,
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -1256,6 +1285,7 @@ impl SetFacts {
             record_fields: outer.members.record_fields,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
+            unbuilt: outer.unbuilt,
             // each member set lists its members here or is covered by what is known of it
             delegates: Delegates {
                 shown: tests.merged(),
@@ -1314,6 +1344,7 @@ impl SetFacts {
             deep_record_fields: parts.iter().any(|p| p.compares_record_fields()),
             // its members hold the parts' members, as the parts hold them
             deep_unordered: parts.iter().any(|p| p.deep_unordered),
+            unbuilt: parts.iter().any(|p| p.unbuilt),
             delegates: delegates.lazy(delegates.multiplied(v), tested),
             members: Members {
                 delegates: Delegates::all(sorts, parts.iter().map(|p| p.members.delegates)),
@@ -1352,6 +1383,7 @@ impl SetFacts {
             deep_record_fields: [domain, range].iter().any(|p| p.compares_record_fields()),
             // each member's domain is the domain set itself, as TLC holds it
             deep_unordered: domain.has_unordered() || range.deep_unordered,
+            unbuilt: domain.unbuilt || range.unbuilt,
             delegates: delegates.lazy(delegates.multiplied(v), tested),
             members: Members {
                 delegates: domain.delegates.join(range.members.delegates, sorts),
@@ -1368,6 +1400,7 @@ impl SetFacts {
             record_fields: of.is_some_and(|s| s.record_fields),
             deep_record_fields: of.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: of.is_some_and(SetFacts::has_unordered),
+            unbuilt: of.is_some_and(|o| o.unbuilt),
             delegates: of.map_or(Delegates::NONE, |s| s.delegates),
             members: Members {
                 delegates: of.map_or(Delegates::NONE, |s| s.members.delegates),
@@ -1482,6 +1515,7 @@ impl SetFacts {
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
             deep_unordered: self.deep_unordered || o.deep_unordered,
+            unbuilt: self.unbuilt || o.unbuilt,
             delegates: self.delegates.join(o.delegates, sorts),
             members: self.members.join(o.members, sorts),
             keys: self.keys.join(o.keys),
@@ -1630,6 +1664,8 @@ impl StateFacts {
                     delegates: self.members_delegates,
                     ..Members::UNKNOWN
                 },
+                // fingerprinting the state built every function in it
+                unbuilt: false,
                 ..SetFacts::UNKNOWN
             }
             .of_value(v);
@@ -1647,6 +1683,7 @@ impl StateFacts {
             record_fields: self.record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: false,
+            unbuilt: false,
             delegates: self.delegates,
             members: Members {
                 class: p.members_class,
@@ -2141,7 +2178,7 @@ mod tests {
         let key = SetFacts::listed(tree.sorts(), 1, &[], &ints(&tree, &[7]));
         let one = ints(&tree, &[7]);
         // [k \in {7} |-> 0], and what a later state reads of it
-        let built = SetFacts::lambda(tree.sorts(), Some(&key), &[key], &[]);
+        let built = SetFacts::lambda(tree.sorts(), Some(&key), &[key], &[], true);
         assert_eq!(built.keys, Keys::BUILT);
         let g = ops::function::<_, OpError>(&tree, vec![(tree.int(7), tree.int(0))]).unwrap();
         let held = state(&built, &Val::Canon(g));
@@ -2157,20 +2194,20 @@ mod tests {
         let none = ints(&tree, &[]);
         let shrunk = SetFacts::difference(tree.sorts(), &domain, &key, None, &none).settle(&none);
         for bound in [grown, shrunk] {
-            let f = SetFacts::lambda(tree.sorts(), Some(&bound), &[bound], &[]);
+            let f = SetFacts::lambda(tree.sorts(), Some(&bound), &[bound], &[], true);
             assert_eq!(f.keys, Keys::BUILT);
         }
 
         // facts joined over both evaluations no longer say so
         let joined = grown.join(&shrunk, tree.sorts());
         assert_eq!(
-            SetFacts::lambda(tree.sorts(), Some(&joined), &[joined], &[]).keys,
+            SetFacts::lambda(tree.sorts(), Some(&joined), &[joined], &[], true).keys,
             Keys::Unknown
         );
         // nor does a bound set that may list a key twice, {7, 7}
         let twice = SetFacts::listed(tree.sorts(), 2, &[], &one);
         assert_eq!(
-            SetFacts::lambda(tree.sorts(), Some(&twice), &[twice], &[]).keys,
+            SetFacts::lambda(tree.sorts(), Some(&twice), &[twice], &[], true).keys,
             Keys::Unknown
         );
     }

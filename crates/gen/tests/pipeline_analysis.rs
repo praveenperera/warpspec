@@ -2759,6 +2759,72 @@ fn a_view_explores_each_class_a_state_is_held_in() {
     });
 }
 
+/// An action that applies a function TLC keeps unbuilt walks its body as an action, one step
+/// for each way it holds, where a function TLC built gives one value. TLC generates 3 states
+/// on each of these against 2 with the function built, so the analysis declines unless it
+/// proves the function built
+#[test]
+fn an_action_applies_only_a_function_tlc_has_built() {
+    let two = r"TRUE \/ TRUE";
+    let lazy = format!(r"[S \in SUBSET {{1}} |-> {two}]");
+    let declared = |defs: &str, applied: &str| {
+        format!("{defs}\nVARIABLE x\nInit == x = 0\nNext == {applied} /\\ UNCHANGED x")
+    };
+    let stepped = [
+        declared(&format!("F == {lazy}"), "F[{}]"),
+        declared(&format!("F == {lazy}\nG == F"), "G[{}]"),
+        declared(&format!("F[S \\in SUBSET {{1}}] == {two}"), "F[{}]"),
+        declared(
+            &format!(r"F == [a \in (1..2) \X (1..2) |-> {two}]"),
+            "F[<<1, 1>>]",
+        ),
+        declared(&format!(r"F == [{lazy} EXCEPT ![{{1}}] = FALSE]"), "F[{}]"),
+        declared(&format!(r"G == [s \in 1..2 |-> {lazy}]"), "G[1][{}]"),
+        declared(&format!("G == [a |-> {lazy}]"), "G.a[{}]"),
+        declared(&format!("F == {lazy}\nA(f) == f[{{}}]"), "A(F)"),
+        declared(
+            &format!("F == {lazy}\nPick == CHOOSE f \\in {{F}} : TRUE"),
+            "Pick[{}]",
+        ),
+        declared(
+            &format!("VARIABLE y\nF == {lazy}"),
+            "UNCHANGED y /\\ (IF x = 0 THEN F ELSE F)[{}]",
+        )
+        .replace("Init == x = 0", "Init == x = 0 /\\ y = 0"),
+    ];
+    let cases = stepped
+        .into_iter()
+        .map(|body| (body, PLAIN, "Next"))
+        .chain([
+            (
+                format!("F == {lazy}\nVARIABLE x\nInit == F[{{}}] /\\ x = 0\nNext == UNCHANGED x"),
+                PLAIN,
+                "Init",
+            ),
+            // a VIEW is fingerprinted in place of the state, which leaves the function unbuilt
+            (
+                format!("VARIABLE x\nInit == x = {lazy}\nNext == x[{{}}] /\\ UNCHANGED x\nV == 1"),
+                "INIT Init\nNEXT Next\nVIEW V\n",
+                "Next",
+            ),
+        ]);
+    for (body, cfg, owner) in cases {
+        let tla = module("Unbuilt", &format!("EXTENDS Naturals\n{body}"));
+        with_input(&tla, cfg, |input| match analyze(input, probe()) {
+            Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
+                let at = at.expect("the decline names its operator");
+                assert!(
+                    at == op(input, owner) || tla.contains("A(f)") && at == op(input, "A"),
+                    "{tla}"
+                );
+                assert!(expr.is_some(), "{tla}");
+            }
+            Err(other) => panic!("{tla}: expected an identity-sensitive decline, got {other:?}"),
+            Ok(_) => panic!("{tla}: expected an identity-sensitive decline"),
+        });
+    }
+}
+
 /// A value holding a record product compares the product field by field in TLC's intern
 /// order, which canonical comparison does not follow, wherever it sits; TLC 2026.11.28 raises
 /// exit 76 on each, so the analysis declines at the comparison

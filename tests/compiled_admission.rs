@@ -1,8 +1,8 @@
 //! Specs the compiled backends answer without the interpreter, each against TLC's counts and
 //! output: an interval TLC holds unlisted, a record updated at a field chosen at run time, a
 //! record set tested against records on several field sets, an interval whose ends a state
-//! decides, a guarded counter of more values than the analysis lists and an invariant after
-//! one that always fails
+//! decides, a guarded counter of more values than the analysis lists, an invariant after one
+//! that always fails and an action that applies a built function
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -10,15 +10,25 @@ mod harness;
 use harness::{counts, json, run};
 use serde_json::Value;
 
-/// Runs `module` on every CPU engine, each of which must answer itself, and gives each report
-fn reports(name: &str, body: &str, cfg: &str, extra: &[&str]) -> Vec<(&'static str, Value)> {
+const COMPILED: &[&str] = &["jit", "rustc"];
+const ENGINES: &[&str] = &["jit", "rustc", "interp"];
+
+/// Runs `module` on each of `engines`, each of which must answer itself, and gives each report
+fn reports<'a>(
+    engines: &[&'a str],
+    name: &str,
+    body: &str,
+    cfg: &str,
+    extra: &[&str],
+) -> Vec<(&'a str, Value)> {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join(format!("{name}.tla"));
     let text = format!("---- MODULE {name} ----\n{body}\n====\n");
     std::fs::write(&spec, text).unwrap();
     std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
-    ["jit", "rustc", "interp"]
-        .map(|backend| {
+    engines
+        .iter()
+        .map(|&backend| {
             let mut args = vec!["check", spec.to_str().unwrap(), "--cpu", "--json"];
             args.extend(["--cpu-backend", backend]);
             args.extend(extra);
@@ -26,11 +36,15 @@ fn reports(name: &str, body: &str, cfg: &str, extra: &[&str]) -> Vec<(&'static s
             assert_eq!(v["cpu_backend"], backend, "{name}: {v}");
             (backend, v)
         })
-        .to_vec()
+        .collect()
 }
 
 fn holds(name: &str, body: &str, cfg: &str, expected: (u64, u64, u64)) {
-    for (backend, v) in reports(name, body, cfg, &[]) {
+    holds_on(ENGINES, name, body, cfg, expected);
+}
+
+fn holds_on(engines: &[&str], name: &str, body: &str, cfg: &str, expected: (u64, u64, u64)) {
+    for (backend, v) in reports(engines, name, body, cfg, &[]) {
         assert_eq!(v["result"], "ok", "{name} {backend}: {v}");
         assert_eq!(v["exit_code"], 0, "{name} {backend}");
         assert_eq!(counts(&v), expected, "{name} {backend}");
@@ -109,7 +123,7 @@ Next == x < 3 /\ x' = x + 1
 Never == x < 0
 Later == x # 2";
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS Never Later\nCHECK_DEADLOCK FALSE\n";
-    for (backend, v) in reports("Later", body, cfg, &["--continue"]) {
+    for (backend, v) in reports(ENGINES, "Later", body, cfg, &["--continue"]) {
         assert_eq!(v["result"], "violation", "{backend}: {v}");
         assert_eq!(counts(&v), (4, 4, 4), "{backend}");
         let broken = v["violations"].as_array().expect("violations");
@@ -153,4 +167,60 @@ Held == y \in -1..4 /\ (x .. 3 = {}) = (x > 3)",
         "INIT Init\nNEXT Next\nINVARIANT Held\nCHECK_DEADLOCK FALSE\n",
         (11, 31, 3),
     );
+}
+
+const QUIET: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+/// A function over a powerset, which TLC keeps unbuilt until it fingerprints a state holding
+/// it, of a body that holds in two ways
+const UNBUILT: &str = r"[S \in SUBSET {1} |-> TRUE \/ TRUE]";
+
+/// An action that applies a function TLC has built takes its one value, however many ways the
+/// body holds
+#[test]
+fn an_action_takes_one_step_through_a_built_function() {
+    let body = r"EXTENDS Naturals
+VARIABLE x
+F == [a \in 1..2, b \in 1..2 |-> TRUE \/ TRUE]
+G == [a \in {i + 1 : i \in 1..2} |-> [b \in 1..2 |-> TRUE \/ TRUE]]
+Init == x = 0
+Next == F[1, 2] /\ G[2][1] /\ UNCHANGED x";
+    holds("Built", body, QUIET, (1, 2, 1));
+}
+
+/// Fingerprinting a state builds the functions it holds, at any depth
+#[test]
+fn an_action_takes_one_step_through_a_function_a_state_holds() {
+    let body = format!(
+        r"EXTENDS Naturals
+VARIABLE x
+Init == x = [q \in 1..2 |-> {UNBUILT}]
+Next == x[1][{{}}] /\ UNCHANGED x"
+    );
+    // the interpreter refuses every function of a state it cannot prove built
+    holds_on(COMPILED, "Held", &body, QUIET, (1, 2, 1));
+}
+
+/// A constructor an action applies there steps once for each way its body holds
+#[test]
+fn an_action_walks_the_body_of_a_constructor_it_applies() {
+    let body = format!(
+        r"VARIABLE x
+Init == x = 0
+Next == LET F == {UNBUILT} IN F[{{}}] /\ UNCHANGED x"
+    );
+    holds("Walked", &body, QUIET, (1, 3, 1));
+}
+
+/// Applying an unbuilt function for its value takes one step
+#[test]
+fn an_unbuilt_function_read_for_its_value_steps_once() {
+    let body = format!(
+        r"EXTENDS Naturals
+VARIABLE x
+F == {UNBUILT}
+Init == x = 0
+Next == x < 2 /\ F[{{}}] = TRUE /\ x' = IF F[{{1}}] THEN x + 1 ELSE x"
+    );
+    holds("Read", &body, QUIET, (3, 3, 3));
 }

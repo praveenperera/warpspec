@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::{Entry, FunctionTarget, JavaOperator};
+use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
@@ -322,6 +322,13 @@ impl<'p> Rules<'p> {
             self.prove_application(at, entry, Application::EagerFunction(f, args))?;
             return values
                 .bind_with(|fv, facts, c| {
+                    if facts.unbuilt && entry != Entry::Value {
+                        return identity(
+                            at,
+                            "an action applies a function TLC may keep unbuilt, whose body it \
+                             walks as an action until something has built the function",
+                        );
+                    }
                     let taken = facts.taken();
                     let ks = self.without_target(|this| this.each_with(args, c))?;
                     let ks = ks.bind(|ks, c| {
@@ -1414,9 +1421,10 @@ impl<'p> Rules<'p> {
     }
 
     /// A constant definition named as a function target, whose value startup has yet to
-    /// compute: TLC computes it once in its constant processing, outside any target, so it
-    /// hands the application a function already built. Where that computation fails, TLC
-    /// keeps the definition's body instead and evaluates it on each use
+    /// compute: TLC computes it once in its constant processing, outside any target, and
+    /// hands the application that one value, whose facts say whether TLC may keep a function
+    /// in it unbuilt. Where that computation fails, TLC keeps the definition's body instead
+    /// and evaluates it on each use
     fn computed_constant(&mut self, at: &'p Expr, id: OpId, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match self.constant_ends(at, id)? {
             ConstantEnd::Value => self.without_target(|this| this.call(at, id, &[], cx)),
@@ -1992,7 +2000,14 @@ impl<'p> Rules<'p> {
                     [b] if b.n == 1 && !b.tuple => own.as_ref(),
                     _ => None,
                 };
-                let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body);
+                // a target that passed `constructor_domain` is built, and so is any other over
+                // sets TLC computes at once
+                let reduced = bounds.iter().map(|b| b.class.reduces() == Some(true));
+                let built = match own {
+                    Some(_) => !lazy,
+                    None => Constructor::of(false, reduced).builds(FunctionTarget::Reduce),
+                };
+                let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body, built);
                 let built = self.kit.each_member(at, lazy, parts, c, |vals, c| {
                     let graph = keys
                         .iter()
