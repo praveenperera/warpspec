@@ -7,6 +7,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{
+    Decline, assert_declined, check_all_modes_declined, forces_compiled,
+};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, check_all_modes_printing,
@@ -640,17 +643,25 @@ fn lazy_apply_mixed_domain_follows_written_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let pass_tla = "---- MODULE LazyMixedDom ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {1, TRUE} |-> i][1] = v\n====\n";
-    check_all_modes(dir.path(), "LazyMixedDom", pass_tla, cfg, |at, code, v| {
-        assert_eq!(code, Some(0), "{at}: {v}");
-        assert_eq!(v["result"], "ok", "{at}: {v}");
-        assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
-    });
+    check_all_modes_declined(
+        dir.path(),
+        "LazyMixedDom",
+        pass_tla,
+        cfg,
+        Decline::Incomparable,
+        |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        },
+    );
     let err_tla = "---- MODULE LazyMixedDomRev ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
-    check_all_modes(
+    check_all_modes_declined(
         dir.path(),
         "LazyMixedDomRev",
         err_tla,
         cfg,
+        Decline::Incomparable,
         |at, code, v| {
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
@@ -1808,6 +1819,10 @@ Inv ==
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if forces_compiled(b) {
+                assert_declined(&at, code, &v, Decline::Incomparable);
+                continue;
+            }
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
             assert!(v["trace"].is_null(), "{at}: {v}");
@@ -1862,6 +1877,10 @@ Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if forces_compiled(b) {
+                assert_declined(&at, code, &v, Decline::Incomparable);
+                continue;
+            }
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
             assert!(v["trace"].is_null(), "{at}: {v}");
@@ -1908,6 +1927,11 @@ Inv == {inv}
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                if forces_compiled(b) {
+                    let at = format!("{inv} on {at}");
+                    assert_declined(&at, code, &v, Decline::Incomparable);
+                    continue;
+                }
                 assert_eq!(code, Some(75), "{inv} on {at}: {v}");
                 assert_eq!(v["result"], "error", "{inv} on {at}: {v}");
                 assert!(
@@ -1950,6 +1974,10 @@ Inv ==
         for (at, (code, v)) in
             crate::support::check_modes(tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
         {
+            if forces_compiled(b) {
+                assert_declined(&at, code, &v, Decline::UnnamedJavaMethod);
+                continue;
+            }
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
             assert_eq!(v["prints"], json!(["3  3"]), "{at}: {v}");

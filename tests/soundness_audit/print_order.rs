@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -78,6 +79,12 @@ fn prints_keep_tlc_order_while_the_table_grows() {
     for b in BACKENDS {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevel", &tla, b, extra);
+            if forces_compiled(b) {
+                let at = format!("{b} {extra:?}");
+                assert_declined(&at, code, &v, Decline::PrintedText);
+                assert!(prints(&v).is_empty(), "{at}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(0), "{b} {extra:?}: {v}");
             assert_eq!(counts(&v), (10000, 18000, 2), "{b} {extra:?}: {v}");
             let got = prints(&v);
@@ -112,6 +119,12 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
     for b in BACKENDS {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevelStop", &tla, b, extra);
+            if forces_compiled(b) {
+                let at = format!("{b} {extra:?}");
+                assert_declined(&at, code, &v, Decline::PrintedText);
+                assert!(prints(&v).is_empty(), "{at}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(12), "{b} {extra:?}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{b} {extra:?}: {v}");
             let trace: Vec<&Value> = v["trace"]
@@ -481,6 +494,11 @@ Inv == x = 0
             "--json",
         ]);
         let v = json(&out);
+        if forces_compiled(b) {
+            assert_declined(b, out.status.code(), &v, Decline::Effects);
+            assert!(prints(&v).is_empty(), "{b}: {v}");
+            continue;
+        }
         assert_eq!(out.status.code(), Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         let xs: Vec<i64> = v["trace"]

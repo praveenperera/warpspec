@@ -13,6 +13,7 @@
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -206,6 +207,9 @@ Post == PrintT(_Counts)
 ====
 ";
 
+/// The Java method that counts a `_POSSIBLE` predicate's witnesses
+const WITNESS_COUNTER: Decline = Decline::JavaMethod("TLCExt!TLCGetOrDefault");
+
 /// The exit code and report of checking `tla` with `cfg` on `backend`, one thread
 fn check(
     dir: &std::path::Path,
@@ -267,18 +271,26 @@ fn a_witness_search_reports_the_failure_tlc_meets_first() {
     for b in BACKENDS {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen Never\n";
         let (code, v) = check(dir.path(), "InvBeforeDeadlock", INV_BEFORE_DEADLOCK, cfg, b);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(v["result"], "violation", "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
-        assert_eq!(
-            v["postcondition"]["printed"],
-            json!(["[Seen |-> 1, Never |-> 0]"]),
-            "{b}: {v}"
-        );
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            assert_eq!(code, Some(12), "{b}: {v}");
+            assert_eq!(v["result"], "violation", "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["[Seen |-> 1, Never |-> 0]"]),
+                "{b}: {v}"
+            );
+        }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Seen Late\n";
         let (code, v) = check(dir.path(), "InvOrder", INV_ORDER, cfg, b);
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+            continue;
+        }
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "B", "{b}: {v}");
         assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
@@ -381,13 +393,7 @@ fn a_stop_only_tlc_can_place_is_refused() {
                 "{b}: {v}"
             );
         } else {
-            assert_eq!(code, Some(1), "{b}: {v}");
-            assert_eq!(v["violation"], Value::Null, "{b}: {v}");
-            assert_eq!(
-                v["postcondition"]["checked"][0]["outcome"], "unknown",
-                "{b}: {v}"
-            );
-            assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+            assert_declined(b, code, &v, WITNESS_COUNTER);
         }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
@@ -406,20 +412,14 @@ fn a_stop_only_tlc_can_place_is_refused() {
                 "{b} UnknownInitStop: {v}"
             );
         } else {
-            assert_eq!(code, Some(1), "{b} UnknownInitStop: {v}");
-            assert_eq!(v["violation"], Value::Null, "{b} UnknownInitStop: {v}");
-            assert_eq!(
-                v["postcondition"]["checked"][0]["outcome"], "unknown",
-                "{b} UnknownInitStop: {v}"
-            );
-            assert_eq!(
-                v["postcondition"]["printed"],
-                json!([]),
-                "{b} UnknownInitStop: {v}"
-            );
+            assert_declined(&format!("{b} UnknownInitStop"), code, &v, WITNESS_COUNTER);
         }
 
         let (code, v) = check(dir.path(), "OrderInitStop", ORDER_INIT_STOP, cfg, b);
+        if forces_compiled(b) {
+            assert_declined(&format!("{b} OrderInitStop"), code, &v, WITNESS_COUNTER);
+            continue;
+        }
         assert_eq!(code, Some(12), "{b} OrderInitStop: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b} OrderInitStop: {v}");
         assert_eq!(
@@ -438,14 +438,22 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
         // TLC 2.19 exits 255 for this division by zero, which the Integers module raises
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
         let (code, v) = check(d, "WitnessHeadFault", HEAD_FAULT, cfg, b);
-        assert_eq!(code, Some(255), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "next_evaluation", "{b}: {v}");
-        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
-        assert_eq!(stopped(&v), json!([2, 2, 1, 1]), "{b}: {v}");
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            assert_eq!(code, Some(255), "{b}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{b}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+            assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 1, 1]), "{b}: {v}");
+        }
 
         let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE Seen\nPOSTCONDITION Post\n";
         let (code, v) = check(d, "WitnessCursorGap", CURSOR_GAP, cfg, b);
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+            continue;
+        }
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
         assert_eq!(xs(&v), [json!(2), json!(0)], "{b}: {v}");

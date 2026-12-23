@@ -1,9 +1,27 @@
 use serde_json::json;
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::AUTO_COLD;
 use crate::support::{Tlc, assert_report, check, modes, write_module, write_spec};
 
 fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc) {
+    verify_past(imports, invariant, files, None, expected);
+}
+
+/// Asserts as [`verify`] does, where the forced compiled backends decline for `declined`
+fn verify_past(
+    imports: &str,
+    invariant: &str,
+    files: &[(&str, &str)],
+    declined: Option<Decline>,
+    expected: Tlc,
+) {
+    let assert_run = |at: &str, backend: &str, code, report| match declined {
+        Some(why) if forces_compiled(backend) => assert_declined(at, code, &report, why),
+        _ => {
+            assert_report(at, code, report, &expected);
+        }
+    };
     let spec = format!(
         "---- MODULE M ----\n{imports}\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ {invariant}\n====\n"
     );
@@ -15,11 +33,11 @@ fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc)
     let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
     for backend in ["interp", AUTO_COLD, "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
-        assert_report(&format!("{spec} on {backend}"), code, report, &expected);
+        assert_run(&format!("{spec} on {backend}"), backend, code, report);
     }
     for flags in modes(dir.path(), "M") {
         let (code, report) = check(&tla, &conf, "jit", &flags);
-        assert_report(&format!("{spec} on jit {flags:?}"), code, report, &expected);
+        assert_run(&format!("{spec} on jit {flags:?}"), "jit", code, report);
     }
 }
 
@@ -212,16 +230,18 @@ fn nested_modules_keep_their_definitions() {
 
 #[test]
 fn bare_instances_keep_their_java_owner() {
-    verify(
+    verify_past(
         "EXTENDS Integers\nINSTANCE Bags",
         "~IsABag([a |-> 1])",
         &[("Bags", "IsABag(B) == FALSE")],
+        Some(Decline::JavaMethod("Bags!IsABag")),
         Tlc::Violated("Inv", &[json!({"x": 0})]),
     );
-    verify(
+    verify_past(
         "EXTENDS Integers\nINSTANCE Bitwise",
         r"shiftR(8, 1) = 4 /\ Not(-1) = 0",
         &[],
+        Some(Decline::JavaMethod("Bitwise!shiftR")),
         Tlc::Passed((1, 2, 1)),
     );
 }
@@ -258,6 +278,11 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
+        if forces_compiled(backend) {
+            let why = Decline::JavaMethod("Bags!BagCardinality");
+            assert_declined(backend, code, &report, why);
+            continue;
+        }
         let trace = [json!({"x": 0}), json!({"x": 1})];
         assert_report(backend, code, report, &Tlc::InvReplay(255, &trace, (2, 0)));
     }

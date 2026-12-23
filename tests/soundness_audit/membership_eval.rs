@@ -3,6 +3,7 @@
 //! where they do not compare, `Seq(S)` against `Seq(T)` compares their bases, and a typed
 //! model value tested against `Nat`, `Int` or `STRING` is an error
 
+use crate::evaluation_order::{Decline, assert_verdict_declined};
 use crate::support::{Verdict, assert_verdict};
 
 /// The module `M` checking `Inv == x = 0 /\ inv`, with the constants `a_A` and `u`
@@ -315,9 +316,16 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let reached = r"x = 1 \/ {} \in SUBSET {1, TRUE}";
+    assert_verdict_declined(
+        reached,
+        &spec(reached),
+        cfg,
+        Decline::Incomparable,
+        Verdict::Ok(1, 2),
+    );
     // TLC searches a literal as it was written, meeting `{}` or `1` first
     for inv in [
-        r"x = 1 \/ {} \in SUBSET {1, TRUE}",
         r"{{}} \in SUBSET (SUBSET {1, TRUE})",
         r"{} \in {{}, {TRUE, 1}}",
         r"LET S == {{}, {TRUE}, {1}, {TRUE, 1}} IN {} \in S",
@@ -326,7 +334,13 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
         assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Ok(1, 2));
     }
     for inv in [r"{2} \in SUBSET {1, TRUE}", r"{} \in {{TRUE, 1}, {}}"] {
-        assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Error(75));
+        assert_verdict_declined(
+            inv,
+            &spec(inv),
+            cfg,
+            Decline::Incomparable,
+            Verdict::Error(75),
+        );
     }
 }
 
@@ -446,11 +460,11 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
             r"(x = x) /\ (TRUE \in (S \cup {TRUE}))",
         ),
     ] {
-        assert_verdict(
+        assert_verdict_declined(
             what,
             &r20_model(extra, inv),
             R20_CFG,
-            &[],
+            Decline::Receiver(r"\cup"),
             Verdict::Ok(2, 3),
         );
     }
@@ -578,13 +592,19 @@ fn membership_in_a_constant_set_of_one_shape_matches_tlc() {
 /// even when the pair occurs inside a tuple in a record
 #[test]
 fn nested_model_values_keep_their_comparison_kind() {
-    for (atom, want) in [
-        ("u", Verdict::Ok(1, 2)),
-        ("a_A", Verdict::ErrorTrace(75, "x", &["0"])),
-    ] {
-        let inv = format!(r#"[key |-> <<{atom}>>] \notin {{[key |-> <<"nil">>]}}"#);
-        assert_verdict(atom, &spec(&inv), CFG, &[], want);
-    }
+    let module = |atom: &str| {
+        spec(&format!(
+            r#"[key |-> <<{atom}>>] \notin {{[key |-> <<"nil">>]}}"#
+        ))
+    };
+    assert_verdict("u", &module("u"), CFG, &[], Verdict::Ok(1, 2));
+    assert_verdict_declined(
+        "a_A",
+        &module("a_A"),
+        CFG,
+        Decline::Receiver("test membership of"),
+        Verdict::ErrorTrace(75, "x", &["0"]),
+    );
 }
 
 /// TLC removes the shorter record first and deadlocks when both packets are gone
