@@ -168,7 +168,7 @@ pub struct Run {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// The interpreter supplied a result after another engine declined the search
-    pub(super) fallback: bool,
+    pub fallback: bool,
     /// warpspec's cached model directory when this run created it, for the session to remove
     /// ([`Warpspec::check`] clears it for one that was there before)
     #[serde(skip)]
