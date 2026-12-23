@@ -465,7 +465,30 @@ fn interrupted(v: &Value) -> [u64; 4] {
     } else {
         &v["stopped_bfs"]
     };
-    ["generated", "distinct", "depth", "queue"].map(|key| totals[key].as_u64().unwrap())
+    bfs_totals(v, totals)
+}
+
+/// TLC's closing totals of a check an error stopped. `compiled_bfs` holds only what the
+/// compiled search counted, so it never stands in for them
+fn stopped_totals(v: &Value) -> [u64; 4] {
+    bfs_totals(v, &v["stopped_bfs"])
+}
+
+/// The generated and distinct states, depth and queue in `totals`, a part of the report `v`
+fn bfs_totals(v: &Value, totals: &Value) -> [u64; 4] {
+    ["generated", "distinct", "depth", "queue"].map(|key| {
+        let n = totals[key].as_u64();
+        n.unwrap_or_else(|| panic!("no {key} where the check stopped: {v}"))
+    })
+}
+
+/// How to read the totals of a run that answers a case, by why the forced compiled backends
+/// decline it. The runs left then search nothing compiled, so they must give TLC's totals
+fn answered_totals(declined: Option<Decline>) -> fn(&Value) -> [u64; 4] {
+    match declined {
+        Some(_) => stopped_totals,
+        None => interrupted,
+    }
 }
 
 #[test]
@@ -611,12 +634,13 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
 "
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let totals = answered_totals(declined);
     let verify = |v: &Value, code| {
         assert_eq!(code, Some(exit), "{expr}: {v}");
         assert_eq!(v["result"], "error");
         assert_eq!(v["error"]["kind"], "evaluation");
         assert_eq!(v["error"]["invariant"], "Inv");
-        assert_eq!(interrupted(v), [2, 2, 2, 0]);
+        assert_eq!(totals(v), [2, 2, 2, 0]);
         assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
     };
     breadth_first_past(&tla, cfg, &["--tlc-ints"], declined, verify);
@@ -631,7 +655,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
                 assert_eq!(code, Some(exit), "{expr}: {v}");
                 assert_eq!(v["result"], "error");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(v), [2, 2, 2, 1]);
+                assert_eq!(totals(v), [2, 2, 2, 1]);
                 assert_eq!(trace(v), json!([{"x":"0"}]));
             },
         );
@@ -683,6 +707,7 @@ Next == x' = {expr}
     );
     let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{replacement}\n");
     let cfg = cfg.as_str();
+    let totals = answered_totals(declined);
     let verify = |v: &Value, code| {
         assert_eq!(code, Some(exit), "{expr}: {v}");
         if exit == 0 {
@@ -701,7 +726,7 @@ Next == x' = {expr}
         } else {
             assert_eq!(v["result"], "error");
             assert_eq!(v["error"]["kind"], error_kind);
-            assert_eq!(interrupted(v), [1, 1, 1, 0]);
+            assert_eq!(totals(v), [1, 1, 1, 0]);
             assert_eq!(trace(v), json!([{"x":"0"}]));
         }
     };
@@ -816,6 +841,7 @@ Next == x' = {expr}
 "
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let totals = answered_totals(declined);
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in
             crate::support::check_modes_with_args(&tla, cfg, &[], backend, flags)
@@ -834,7 +860,7 @@ Next == x' = {expr}
                 if declined.is_some() {
                     assert!(printed(&v).is_empty(), "{mode}: {v}");
                 }
-                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(totals(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
@@ -901,7 +927,7 @@ Next == x' = {expr}
                 assert!(v["trace"].is_null());
             } else {
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(stopped_totals(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
@@ -1000,7 +1026,7 @@ Next == x' = BagCardinality(IF x = 0 THEN
             } else {
                 assert_eq!(code, Some(255), "{v}");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
-                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(stopped_totals(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
@@ -1235,7 +1261,7 @@ fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
             assert_eq!(v["result"], "error", "{mode}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv");
             assert!(printed(&v).is_empty(), "{mode}: {v}");
-            assert_eq!(interrupted(&v), [1, 1, 1, 1]);
+            assert_eq!(stopped_totals(&v), [1, 1, 1, 1]);
             assert_eq!(trace(&v), json!([{"x":"0"}]));
         }
     }
