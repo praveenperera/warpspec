@@ -332,3 +332,37 @@ Next == /\ x = 0
     );
     holds_on(COMPILED, "ValueForms", &body, QUIET, (2, 2, 2));
 }
+
+/// TLC evaluates an argument when an operator first reads it. An initial predicate that
+/// applies it leaves `KeepLazy` clear, so TLC builds the function, and a constant is built at
+/// startup whatever reads it
+#[test]
+fn an_initial_predicate_applies_an_argument_tlc_builds() {
+    let body = r"EXTENDS Naturals
+VARIABLE x
+Op(f) == f[1] /\ x = 0
+Init == Op([b \in {1, 2} |-> TRUE \/ TRUE])
+Next == UNCHANGED x";
+    holds_on(COMPILED, "InitOpArgSet", body, QUIET, (1, 2, 1));
+    let body = r"EXTENDS Naturals
+VARIABLE x
+F == TRUE \/ TRUE
+K == [b \in {1, 2} |-> F]
+Apply(g) == g[1]
+Same(g) == g = g
+Nested(f) == Same(f) /\ Apply(f)
+Arms(f) == IF F THEN (CASE F -> f[1] [] OTHER -> f[2]) ELSE f[2]
+Bound(f) == (\E i \in {1} : f[i]) /\ (\A i \in 1..2 : f[i]) /\ (F => f[1])
+Named(f) == LET g == f IN g[1]
+Held(f) == \E g \in {f} : g[1]
+Constant(f) == (f[1] = TRUE) /\ <<DOMAIN f>>[1] = {1, 2} /\ f[1]
+Init == /\ Nested([b \in {1, 2} |-> F])
+        /\ Arms([b \in {1, 2} |-> F])
+        /\ Bound([b \in {1, 2} |-> F])
+        /\ Named([b \in {1, 2} |-> F])
+        /\ Held([b \in {1, 2} |-> F])
+        /\ Constant(K)
+        /\ x = 0
+Next == Constant(K) = TRUE /\ (\E g \in {K} : g[1]) /\ UNCHANGED x";
+    holds_on(COMPILED, "InitArguments", body, QUIET, (1, 2, 1));
+}

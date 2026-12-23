@@ -156,9 +156,10 @@ pub(super) fn solve<'p>(
     let nvars = input.program.vars.len();
     let mut held = vec![None; nvars];
     let mut explored = vec![None; nvars];
+    let mut shared = HashSet::new();
     for round in 0..FACT_ROUNDS {
         let mut s = Solver {
-            rules: Rules::new(input),
+            rules: Rules::new(input).sharing(shared.clone()),
             input,
             search,
             symmetry,
@@ -175,7 +176,9 @@ pub(super) fn solve<'p>(
         };
         let first = s.initial()?;
         s.walk(first)?;
-        if s.widened {
+        let newly_shared = s.rules.newly_shared();
+        if s.widened || newly_shared.is_some() {
+            shared = newly_shared.unwrap_or(shared);
             held = s.held;
             explored = s.explored;
             continue;

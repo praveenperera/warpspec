@@ -2898,6 +2898,31 @@ fn a_function_target_keeps_every_function_it_constructs_unbuilt() {
         let body = next(&format!("A({f})")).replace("Init", &format!("A(f) == {body}\nInit"));
         declines_as_unbuilt(&body, PLAIN, "Next");
     }
+    // a read inside an unbuilt function's entry, or of the set a membership test names, may be
+    // the first
+    let shared = [
+        r"(\E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1] = TRUE) /\ \E g \in {f} : g[1]",
+        r"(\E h \in {[S \in SUBSET {1}, i \in {1} |-> f]} : h[{1}, 1][1] = TRUE) /\ \E g \in {f} : g[1]",
+        r"<<DOMAIN f>>[1] = {1, 2} /\ \E g \in {f} : g[1]",
+    ];
+    for body in shared {
+        let body = next(&format!("A({f})")).replace("Init", &format!("A(f) == {body}\nInit"));
+        declines_as_unbuilt(&body, PLAIN, "Next");
+    }
+    let kept_in_init = [
+        format!("A(f) == (f[1] = TRUE) /\\ f[1] /\\ x = 0\nInit == A({f})"),
+        format!("B(g) == g[1] = TRUE\nA(f) == B(f) /\\ f[1] /\\ x = 0\nInit == A({f})"),
+        format!("A(f) == (IF f[1] THEN f[1] ELSE f[2]) /\\ x = 0\nInit == A({f})"),
+        format!(
+            "A(f) == <<([a |-> <<TRUE, TRUE>>, b |-> 2] \\in f)>>[1] = FALSE\n\
+             \x20       /\\ (\\E g \\in f : g.a[1]) /\\ x = 0\n\
+             Init == A([b : {{1}}, a : {{{f}}}])"
+        ),
+    ];
+    for init in kept_in_init {
+        let body = format!("VARIABLE x\n{init}\nNext == UNCHANGED x");
+        declines_as_unbuilt(&body, PLAIN, "Init");
+    }
     let applied_twice = [
         format!("<<{f}>>[1][1]"),
         format!(r"(CHOOSE t \in {{{f}}} \X {{0}} : TRUE)[1][1]"),
@@ -2940,7 +2965,7 @@ fn declines_as_unbuilt(body: &str, cfg: &str, owner: &str) {
         Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
             let at = at.expect("the decline names its operator");
             assert!(
-                at == op(input, owner) || tla.contains("A(f)") && at == op(input, "A"),
+                at == op(input, owner) || tla.contains("\nA(f)") && at == op(input, "A"),
                 "{tla}"
             );
             assert!(expr.is_some(), "{tla}");

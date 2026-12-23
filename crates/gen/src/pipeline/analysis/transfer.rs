@@ -130,14 +130,12 @@ impl Summary {
 
 // ---- frames ----
 
-/// Whether every use of a definition or an argument finds a function TLC made under the
-/// control of that use
+/// How the uses of a zero-argument LET definition share its value
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Uses {
-    /// Each use evaluates it again, as in a LET an action holds, or no use sets `KeepLazy`
+    /// Each use evaluates it again, in a LET an action holds
     Own,
-    /// TLC keeps the value of the first use (`LazyValue`), which may have set `KeepLazy` where
-    /// a later one does not
+    /// TLC keeps the value of the first use (`LazyValue`), in a LET it evaluates for a value
     Shared,
 }
 
@@ -148,11 +146,7 @@ pub(crate) enum Binding<'p> {
     Val(Val, SetFacts),
     /// An operator argument, evaluated where it is used, in its caller's frames and the
     /// state of the use
-    Deferred {
-        e: &'p Expr,
-        env: Env<'p>,
-        uses: Uses,
-    },
+    Deferred { e: &'p Expr, env: Env<'p> },
     /// Definition `idx` of the LET group whose frame holds this slot
     Def {
         group: &'p LetGroup,
