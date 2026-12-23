@@ -4248,9 +4248,9 @@ impl<'a> Kit<'a> {
         self.canon(at, ops::set(self.tree, members), cx)
     }
 
-    /// The members of every set of a product listed one by one, none where some set is not
+    /// The rows of a product of `sets`, one member of each, none where some set is not
     /// canonical or there are more than [`MEMBER_LIMIT`] rows to list
-    fn listed_parts<'v>(at: &Expr, sets: &[&'v Val]) -> R<Option<Vec<&'v [CanonValue]>>> {
+    fn listed_rows(at: &Expr, sets: &[&Val]) -> R<Option<Vec<Vec<CanonValue>>>> {
         let mut parts = Vec::with_capacity(sets.len());
         for s in sets {
             match s {
@@ -4269,32 +4269,17 @@ impl<'a> Kit<'a> {
         let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
-        let rows = parts
-            .iter()
-            .try_fold(1usize, |n, ms| n.checked_mul(ms.len()));
-        let empty = parts.iter().any(|ms| ms.is_empty());
-        Ok((empty || rows.is_some_and(|n| n <= MEMBER_LIMIT)).then_some(parts))
+        // an empty set anywhere leaves no rows, however many the sets before it would make
+        let rows = ops::product_rows(parts, MEMBER_LIMIT, "the rows of a product");
+        Ok(rows.ok().map(Iterator::collect))
     }
 
     /// `S \X T \X ...`: a canonical set up to [`MEMBER_LIMIT`] tuples, past which it is only
     /// tested
     pub fn product<'p>(&self, at: &Expr, sets: Vec<Val>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let Some(parts) = Self::listed_parts(at, &sets.iter().collect::<Vec<_>>())? else {
+        let Some(rows) = Self::listed_rows(at, &sets.iter().collect::<Vec<_>>())? else {
             return Ok(Flow::val(Val::Lazy(Lazy::Tuples(sets)), cx));
         };
-        let mut rows: Vec<Vec<CanonValue>> = vec![Vec::new()];
-        for ms in parts {
-            rows = rows
-                .into_iter()
-                .flat_map(|r| {
-                    ms.iter().map(move |m| {
-                        let mut r = r.clone();
-                        r.push(m.clone());
-                        r
-                    })
-                })
-                .collect();
-        }
         let mut tuples = Vec::with_capacity(rows.len());
         for r in rows {
             match ops::seq::<_, OpError>(self.tree, r) {
@@ -4832,28 +4817,18 @@ impl<'a> Kit<'a> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let sets: Vec<&Val> = fields.iter().map(|(_, s)| s).collect();
-        let Some(parts) = Self::listed_parts(at, &sets)? else {
+        let Some(rows) = Self::listed_rows(at, &sets)? else {
             let ranked = self.ranked(at, fields)?;
             let fields = ranked.iter().map(|(n, s)| (n.clone(), s.clone())).collect();
             return Ok(Flow::val(Val::Lazy(Lazy::Records(fields)), cx));
         };
-        let mut rows: Vec<Vec<(Name, CanonValue)>> = vec![Vec::new()];
-        for ((name, _), ms) in fields.iter().zip(parts) {
-            let n = self.field_name(at, name)?;
-            rows = rows
-                .into_iter()
-                .flat_map(|r| {
-                    let n = n.clone();
-                    ms.iter().map(move |m| {
-                        let mut r = r.clone();
-                        r.push((n.clone(), m.clone()));
-                        r
-                    })
-                })
-                .collect();
-        }
+        let names = fields
+            .iter()
+            .map(|(name, _)| self.field_name(at, name))
+            .collect::<R<Vec<_>>>()?;
         let mut recs = Vec::with_capacity(rows.len());
         for r in rows {
+            let r = names.iter().cloned().zip(r).collect();
             match ops::record::<_, OpError>(self.tree, r) {
                 Ok(v) => recs.push(v),
                 Err(e) => {

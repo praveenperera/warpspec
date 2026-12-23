@@ -881,7 +881,7 @@ impl<'a> Spec<'a> {
             .bind(CoreExpr::Binary(CoreBinOp::SubsetEq, a, b), Sort::Bool))
     }
 
-    /// An integer comparison
+    /// An integer comparison, with the error of TLC's module for an operand of another kind
     pub(super) fn compare(
         &mut self,
         op: CoreBinOp,
@@ -889,8 +889,8 @@ impl<'a> Spec<'a> {
         b: CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let a = self.integer(a, id)?;
-        let b = self.integer(b, id)?;
+        let a = self.integer(a, FaultCause::ModuleError, id)?;
+        let b = self.integer(b, FaultCause::ModuleError, id)?;
         if let (Some(x), Some(y)) = (static_int(&a), static_int(&b)) {
             let r = match op {
                 CoreBinOp::Lt => x < y,
@@ -919,11 +919,18 @@ impl<'a> Spec<'a> {
         Ok(self.b.bind(CoreExpr::Binary(op, a, b), Sort::Bool))
     }
 
-    /// `v` as an integer, TLC's error for a value of another kind
-    pub(super) fn integer(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    /// `v` as an integer, TLC's error of `cause` for a value of another kind: a method that
+    /// tests its operand raises its module's own error, and one that only casts it fails in
+    /// Java, which TLC reports as an error of its evaluator
+    pub(super) fn integer(
+        &mut self,
+        v: CoreVal,
+        cause: FaultCause,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         match &v {
             CoreVal::Static(c) => {
-                self.op(ops::as_int(self.tree, c), FaultCause::EvalError, id)?;
+                self.op(ops::as_int(self.tree, c), cause, id)?;
                 Ok(v)
             }
             CoreVal::Dynamic(_, Sort::Int) => Ok(v),
@@ -942,7 +949,7 @@ impl<'a> Spec<'a> {
                 | Sort::Variants(_)
                 | Sort::Function { .. },
             ) => self.fail(
-                FaultCause::EvalError,
+                cause,
                 "A value that is no integer was used as an integer".into(),
                 id,
             ),
@@ -1630,7 +1637,7 @@ impl<'a> Spec<'a> {
             && matches!(&lo.kind, ExprKind::Lit(Literal::Int(1)))
         {
             let upper = self.value(hi, env, st)?;
-            let upper = self.integer(upper, id)?;
+            let upper = self.integer(upper, FaultCause::EvalError, id)?;
             if matches!(upper, CoreVal::Static(_)) {
                 let Some(n) = static_int(&upper) else {
                     return unsupported("a non-integer sequence length");

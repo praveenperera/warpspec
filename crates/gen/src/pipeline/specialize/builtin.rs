@@ -827,7 +827,10 @@ impl<'a> Spec<'a> {
                 .b
                 .bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int),
         };
-        // TLC returns the empty sequence before it looks at either bound
+        // TLC tests that both bounds are integers, in this order, before it returns the empty
+        // sequence, and that before it tests either against the domain
+        let m = self.integer(m, FaultCause::ModuleError, id)?;
+        let n = self.integer(n, FaultCause::ModuleError, id)?;
         let empty = self.compare(CoreBinOp::Gt, m.clone(), n.clone(), id)?;
         let inside = self.short(false, empty.clone(), |b| {
             let from = b.compare(CoreBinOp::Ge, m.clone(), one.clone(), id)?;
@@ -865,8 +868,8 @@ impl<'a> Spec<'a> {
         hi: &CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let lo = self.integer(lo.clone(), id)?;
-        let hi = self.integer(hi.clone(), id)?;
+        let lo = self.integer(lo.clone(), FaultCause::EvalError, id)?;
+        let hi = self.integer(hi.clone(), FaultCause::EvalError, id)?;
         if let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) {
             return self.span(lo.into(), hi.into(), id);
         }
@@ -961,8 +964,8 @@ impl<'a> Spec<'a> {
 
     /// Fold with the startup policy, or guard the wide result before its next use
     fn arith(&mut self, op: CoreBinOp, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
+        let x = self.integer(x, FaultCause::EvalError, id)?;
+        let y = self.integer(y, FaultCause::EvalError, id)?;
         if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {
             let (p, q) = (i64::from(p), i64::from(q));
             let integers = self.input.config.integers;
@@ -1023,8 +1026,8 @@ impl<'a> Spec<'a> {
     /// `\div` (floor division, an error on 0) or `%` (the floor remainder, an error unless the
     /// divisor is positive)
     fn divide(&mut self, div: Division, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
+        let x = self.integer(x, FaultCause::EvalError, id)?;
+        let y = self.integer(y, FaultCause::EvalError, id)?;
         match (static_int(&x), static_int(&y), div) {
             (Some(p), Some(q), _) => {
                 return self.integer_result(
@@ -1069,8 +1072,8 @@ impl<'a> Spec<'a> {
 
     /// `x ^ y` on values known at compile time
     fn power(&mut self, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let x = self.integer(x, id)?;
-        let y = self.integer(y, id)?;
+        let x = self.integer(x, FaultCause::EvalError, id)?;
+        let y = self.integer(y, FaultCause::EvalError, id)?;
         let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) else {
             return unsupported("an exponent of values known only at run time");
         };

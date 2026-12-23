@@ -3,8 +3,8 @@
 //! record set tested against records on several field sets, an interval whose ends a state
 //! decides, a guarded counter of more values than the analysis lists, an invariant after one
 //! that always fails, an action that applies a built function and functions, records and
-//! sequences of more values than the analysis lists, known key by key, and an error in an entry
-//! of a function TLC builds
+//! sequences of more values than the analysis lists, known key by key, an error in an entry of a
+//! function TLC builds, an operand that is no integer, and a large product with an empty factor
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -458,6 +458,98 @@ Next == x < 3 /\ x' = x + 1 /\ (x = 1 => {test})"
                 assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{backend}");
             }
         }
+    }
+}
+
+/// `SubSeq` tests that its second and third arguments are integers, in that order and before it
+/// returns the empty sequence, and a comparison tests its operands: each raises its module's
+/// error, at the first state and before a successor is generated
+#[test]
+fn an_operand_that_is_no_integer_is_its_modules_error() {
+    let body = |test: &str| {
+        format!(
+            r"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in 0..300
+Next == x' = x /\ {test}"
+        )
+    };
+    let second = "The second argument of SubSeq should be a";
+    let third = "The third argument of SubSeq should be a";
+    // one case of each kind builds a rustc runner, since both engines run the same program
+    let cases = [
+        (ENGINES, "SubSeq(<<x>>, TRUE, 1) = <<x>>", second),
+        (ENGINES, "SubSeq(<<x>>, 1, TRUE) = <<x>>", third),
+        (&["jit"], r#"SubSeq(<<x>>, "a", TRUE) = <<x>>"#, second),
+        (&["jit"], "SubSeq(<<x>>, 5, x = 0) = <<>>", third),
+        (ENGINES, "x < (x = 0)", "as an integer"),
+        (&["jit"], "(x = 0) >= x", "as an integer"),
+    ];
+    for (engines, test, message) in cases {
+        for (backend, v) in reports(engines, "Operand", &body(test), QUIET, &[]) {
+            assert_eq!(v["result"], "error", "{test} {backend}: {v}");
+            assert_eq!(v["exit_code"], 255, "{test} {backend}");
+            assert_eq!(counts(&v), (301, 301, 1), "{test} {backend}");
+            let text = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(text.contains(message), "{test} {backend}: {text}");
+            let trace = v["trace"].as_array().map(Vec::as_slice);
+            let [state] = trace.unwrap_or_default() else {
+                panic!("{test} {backend}: one state: {v}");
+            };
+            assert_eq!(state["vars"]["x"], 0, "{test} {backend}: {state}");
+        }
+    }
+    let cut = body("SubSeq(<<x>>, 1, 1) = <<x>>");
+    holds("Whole", &cut, QUIET, (301, 602, 1));
+    // reversed bounds too far apart to subtract give the empty sequence
+    let reversed = body("SubSeq(<<x>>, 2147483000 + x, -2147483000 - x) = <<>>");
+    holds("Reversed", &reversed, QUIET, (301, 602, 1));
+}
+
+/// A product with an empty factor is empty wherever that factor stands, and is found so
+/// without a row of the factors before it, which here would be 2^36 of them
+#[test]
+fn a_large_product_with_an_empty_factor_is_empty() {
+    let r = "(0..4095)";
+    let cases = [
+        (
+            ENGINES,
+            format!(r"<<x, x, x, x>> \notin ({r} \X {r} \X {r} \X {{}})"),
+        ),
+        (
+            ENGINES,
+            "Cardinality([a : x..4095, b : 0..4095, c : 0..4095, d : {}]) = 0".into(),
+        ),
+        (
+            &["jit"],
+            format!(r"<<x, x, x, x>> \notin ({{}} \X {r} \X {r} \X {r})"),
+        ),
+        (
+            &["jit"],
+            "Cardinality([a : {}, b : x..4095, c : 0..4095, d : 0..4095]) = 0".into(),
+        ),
+    ];
+    let cfg = format!("{QUIET}INVARIANT Inv\n");
+    for (engines, inv) in cases {
+        let body = format!(
+            r"EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == {inv}"
+        );
+        holds_on(engines, "Late", &body, &cfg, (1, 2, 1));
+    }
+    // TLC still tests the members before the empty factor, and fails on one of another kind
+    let unlike = format!(
+        r"EXTENDS Integers
+VARIABLE x
+Init == x \in 0..300
+Next == x' = x /\ <<x = 0, x, x, x>> \notin ({r} \X {r} \X {r} \X {{}})"
+    );
+    for (backend, v) in reports(&["jit", "interp"], "Unlike", &unlike, QUIET, &[]) {
+        assert_eq!(v["exit_code"], 75, "{backend}: {v}");
+        assert_eq!(counts(&v), (301, 301, 1), "{backend}");
     }
 }
 

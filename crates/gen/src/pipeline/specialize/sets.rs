@@ -1169,9 +1169,9 @@ impl<'a> Spec<'a> {
             ExprKind::Builtin(BuiltinId::IntSet, args) if args.is_empty() => Ok(SetVal::Int),
             ExprKind::Builtin(BuiltinId::Range, args) if args.len() == 2 => {
                 let lo = self.value(&args[0], env, st)?;
-                let lo = self.integer(lo, id)?;
+                let lo = self.integer(lo, FaultCause::EvalError, id)?;
                 let hi = self.value(&args[1], env, st)?;
-                let hi = self.integer(hi, id)?;
+                let hi = self.integer(hi, FaultCause::EvalError, id)?;
                 Ok(SetVal::Interval(lo, hi))
             }
             ExprKind::Builtin(BuiltinId::Subset, args) if args.len() == 1 => {
