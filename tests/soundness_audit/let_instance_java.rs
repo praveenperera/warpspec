@@ -2925,4 +2925,58 @@ fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
             }
         }
     }
+
+    // 7. `OpArgNode` passed to an operator replaced by `CONSTANT F = 1`, even when the passed
+    // `LOCAL G(a)` also has a scoped cfg value `CONSTANT G = [H] 2` and collides with root
+    // `VARIABLE G`: TLC treats `G` in `F(G)` as an `OpArgNode` (level 0 -> prints `"hi"`,
+    // exit 151), while applying `G(1)` directly is an `OpApplNode` (state level -> skips
+    // `"hi"`, exit 12, trace `G = 0`).
+    let op_arg_cfg_value_cases = [
+        (
+            "CONSTANT F = 1, CONSTANT G = [H] 2, F(G) OpArgNode with VARIABLE G",
+            "---- MODULE H ----\nEXTENDS TLC\nLOCAL G(a) == a\nF(Op(_)) == Op(1)\nC == PrintT(\"hi\") /\\ F(G) = 1\nInv == F(G) = 0\n====\n",
+            "G",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\nCONSTANT G = [H] 2\n",
+            false,
+        ),
+        (
+            "CONSTANT F = 1, CONSTANT G = [H] 2, F(G) OpArgNode with VARIABLE state",
+            "---- MODULE H ----\nEXTENDS TLC\nLOCAL G(a) == a\nF(Op(_)) == Op(1)\nC == PrintT(\"hi\") /\\ F(G) = 1\nInv == F(G) = 0\n====\n",
+            "state",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\nCONSTANT G = [H] 2\n",
+            false,
+        ),
+        (
+            "CONSTANT F = 1 without G override, F(G) OpArgNode with VARIABLE G",
+            "---- MODULE H ----\nEXTENDS TLC\nLOCAL G(a) == a\nF(Op(_)) == Op(1)\nC == PrintT(\"hi\") /\\ F(G) = 1\nInv == F(G) = 0\n====\n",
+            "G",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\n",
+            false,
+        ),
+        (
+            "CONSTANT G = [H] 2, direct G(1) OpApplNode with VARIABLE G",
+            "---- MODULE H ----\nEXTENDS TLC\nLOCAL G(a) == a\nF(Op(_)) == Op(1)\nC == PrintT(\"hi\") /\\ G(1) = 1\nInv == G(1) = 0\n====\n",
+            "G",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F = 1\nCONSTANT G = [H] 2\n",
+            true,
+        ),
+    ];
+    for (what, h_src, var, cfg_src, expect_state) in op_arg_cfg_value_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("H.tla"), h_src).unwrap();
+        write_spec(
+            d,
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals, TLC, H\nVARIABLE {var}\nInit == {var} = 0\nNext == {var}' = {var}\n====\n"
+            ),
+            cfg_src,
+        );
+        if expect_state {
+            assert_state_level(what, d, var);
+        } else {
+            assert_constant(what, d);
+        }
+    }
 }

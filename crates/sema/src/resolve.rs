@@ -1161,7 +1161,16 @@ impl<'a> Resolver<'a> {
             if !args.is_empty() {
                 let saved_hit = self.hit_replace.replace(false);
                 let saved_refused = self.refused.take();
-                let operands = args.iter().map(|a| self.arg_guess(a)).collect();
+                let operands = if let Some(&id) = self.g.ops.get(name.as_str())
+                    && self.params_of(id).len() == args.len()
+                {
+                    args.iter()
+                        .zip(self.params_of(id))
+                        .map(|(a, &k)| self.arg(a, k))
+                        .collect()
+                } else {
+                    args.iter().map(|a| self.arg_guess(a)).collect()
+                };
                 self.hit_replace.set(saved_hit);
                 self.refused = saved_refused;
                 out.level_body = Some(Box::new(mk(ExprKind::Tuple(operands))));
@@ -1252,6 +1261,15 @@ impl<'a> Resolver<'a> {
                         Ok(Some(Target::Table { arity, .. })) if arity > 0 => {
                             return self.arg(a, arity as u32);
                         }
+                        Ok(Some(Target::Value(_))) => match self.global(n) {
+                            Ok(Some(Target::Operator(id))) if !self.params_of(id).is_empty() => {
+                                return self.arg(a, self.params_of(id).len() as u32);
+                            }
+                            Ok(Some(Target::Native(_, k))) if k > 0 => {
+                                return self.arg(a, k as u32);
+                            }
+                            _ => {}
+                        },
                         Ok(_) => {}
                         Err(refused) => return refused,
                     }
