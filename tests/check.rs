@@ -2439,6 +2439,8 @@ fn spec_parts_inside_let_match_tlc() {
     const INV: &str = "INVARIANT Inv\n";
     const TWO: SpecAnswer = Holds(2, 3, 2);
     const CAST: SpecAnswer = Refused("a parameter of an operator in the SPECIFICATION as its next");
+    const CYCLE: SpecAnswer = Refused("a SPECIFICATION whose definitions name each other");
+    const A: &str = "\"a\"";
     let cases = [
         // a LET around the whole formula
         case("Next", r"Spec == LET N == Next IN Init /\ [][N]_x", "", TWO),
@@ -2499,6 +2501,43 @@ fn spec_parts_inside_let_match_tlc() {
             "Spec == LET Later == x = 0 IN Later /\\ [][Next]_x\nLater == x = 7",
             "",
             TWO,
+        ),
+        // a RECURSIVE declaration is no cycle by itself, and may name a definition after it
+        interpreted(
+            "RecursiveInit",
+            r"Spec == (LET RECURSIVE P P == Init IN P) /\ [][Next]_x",
+            "",
+            TWO,
+        ),
+        case(
+            "RecursiveWhole",
+            r"Spec == LET RECURSIVE P P == Init /\ [][Next]_x IN P",
+            "",
+            TWO,
+        ),
+        case(
+            "RecursiveAction",
+            r"Spec == LET RECURSIVE N N == Next IN Init /\ [][N]_x",
+            INV,
+            Fails("Next"),
+        ),
+        case(
+            "RecursiveForward",
+            r"Spec == LET RECURSIVE P, Q, R P == Q Q == R R == Init /\ [][Next]_x IN P",
+            "",
+            TWO,
+        ),
+        case(
+            "RecursiveCycle",
+            r"Spec == LET RECURSIVE P P == P IN P /\ [][Next]_x",
+            "",
+            CYCLE,
+        ),
+        case(
+            "RecursiveCycleOfTwo",
+            r"Spec == LET RECURSIVE P, Q P == Q Q == P IN P /\ [][Next]_x",
+            "",
+            CYCLE,
         ),
         // fairness and other assumptions; without WF the spec may stutter
         interpreted(
@@ -2756,20 +2795,130 @@ fn spec_parts_inside_let_match_tlc() {
             "",
             CAST,
         ),
-        // TLC keeps one value of an argument, which a print would show
         case(
+            "CastOperator",
+            "G(k) == x' = k\nF(Op(_), a) == Init /\\ [][Op(a)]_x\nSpec == F(G, 1 - x)",
+            "",
+            CAST,
+        ),
+        case(
+            "CastSymbol",
+            "F(Op(_, _)) == Init /\\ [][Op(1, 2)]_x\nSpec == F(<)",
+            "",
+            CAST,
+        ),
+        // it finds a symbol of the language in a table of its own instead
+        case(
+            "LanguageSymbol",
+            "F(Op(_, _)) == Init /\\ [][Op(x', 1 - x)]_x\nSpec == F(=)",
+            "",
+            TWO,
+        ),
+        case(
+            "LanguageDisjunction",
+            "F(Op(_, _)) == Init /\\ [][Op(Next, x' = 1 - x)]_x\nSpec == F(\\/)",
+            "",
+            Holds(2, 5, 2),
+        ),
+        // a definition around the parameter catches the exception, and is the action
+        case(
+            "Alias",
+            "F(a) == LET L == a IN Init /\\ [][L]_x\nSpec == F(Next)",
+            "",
+            TWO,
+        ),
+        case(
+            "AliasName",
+            "F(a) == LET L == a IN Init /\\ [][L]_x\nSpec == F(Next)",
+            INV,
+            Fails("L"),
+        ),
+        case(
+            "AliasConjunct",
+            "F(a) == LET L == a IN Init /\\ [][L /\\ TRUE]_x\nSpec == F(Next)",
+            "",
+            TWO,
+        ),
+        // after the actions TLC had already found in it, which it keeps
+        case(
+            "AliasDisjunct",
+            "F(a) == LET L == (Next /\\ TRUE) \\/ a IN Init /\\ [][L]_x\nSpec == F(Next)",
+            "",
+            Holds(2, 7, 2),
+        ),
+        case(
+            "AliasApplied",
+            "CONSTANT C\n\
+             F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E p \\in 1..C : L(p)]_x\n\
+             Spec == F(Next)",
+            "CONSTANT C = 2\n",
+            Holds(2, 13, 2),
+        ),
+        // unless an argument fails to evaluate, which the loader cannot tell of every one
+        case(
+            "AliasUncertain",
+            "F(a) == LET L(k) == (Next /\\ TRUE) \\/ (x > 5 /\\ k = 1) \\/ a\n        \
+             IN Init /\\ [][L(CHOOSE y \\in {1} : y = 2)]_x\nSpec == F(Next)",
+            "",
+            Refused("TLC splits in part"),
+        ),
+        // TLC evaluates an argument, or a LET around the formula, again at each use
+        printing(
             "EffectArgument",
             "F(a) == Init /\\ [][Next /\\ a]_x\nSpec == F(PrintT(\"a\"))",
-            "",
-            Refused("whose evaluation has an effect"),
+            TWO,
+            &[A; 2],
         ),
-        case(
-            "RandomArgument",
-            "F(a) == Init /\\ [][Next /\\ a = a]_x\nSpec == F(RandomElement(1..9))",
-            "",
-            Refused("whose evaluation has an effect"),
+        printing(
+            "EffectRepeated",
+            "F(a) == Init /\\ [][Next /\\ a /\\ a]_x\nSpec == F(PrintT(\"a\"))",
+            TWO,
+            &[A; 4],
         ),
-        // a LET's operator symbol keeps its name, which an applied operator's body may reuse
+        printing(
+            "EffectLambda",
+            "F(Op(_)) == Init /\\ [][Next /\\ Op(\"a\")]_x\nSpec == F(LAMBDA k : PrintT(k))",
+            TWO,
+            &[A; 2],
+        ),
+        printing(
+            "EffectOperator",
+            "P(k) == PrintT(k)\nF(Op(_)) == Init /\\ [][Next /\\ Op(\"a\")]_x\nSpec == F(P)",
+            TWO,
+            &[A; 2],
+        ),
+        printing(
+            "EffectInit",
+            "F(a) == (Init /\\ (a \\/ a) /\\ a = a) /\\ [][Next]_x\nSpec == F(PrintT(\"a\"))",
+            TWO,
+            &[A; 3],
+        ),
+        Case {
+            cfg: FAIR,
+            ..printing(
+                "EffectFair",
+                "F(a) == Init /\\ [][Next]_x /\\ WF_x(Next /\\ a /\\ a)\nSpec == F(PrintT(\"a\"))",
+                TWO,
+                &[A; 12],
+            )
+        },
+        Case {
+            cfg: FAIR,
+            ..printing(
+                "EffectFairLocal",
+                r#"Spec == LET L == PrintT("a") IN Init /\ [][Next]_x /\ WF_x(Next /\ L /\ L)"#,
+                TWO,
+                &[A; 12],
+            )
+        },
+        // while an operator the action applies keeps the value of its own argument
+        printing(
+            "EffectKept",
+            "G(b) == b /\\ b\nF(a) == Init /\\ [][Next /\\ G(a)]_x\nSpec == F(PrintT(\"a\"))",
+            TWO,
+            &[A; 2],
+        ),
+        // operator symbols a LET defines, around an operator it applies or in an argument
         case(
             "Symbol",
             r"Spec == LET a \ominus b == a - b IN Init /\ [][x' = 1 \ominus x]_x",
@@ -2780,15 +2929,34 @@ fn spec_parts_inside_let_match_tlc() {
             "SymbolArgument",
             "F(a) == Init /\\ [][x' = a]_x\nSpec == LET p \\ominus q == p - q IN F(1 \\ominus x)",
             "",
-            Refused("the LET operator symbol"),
+            TWO,
         ),
-        // as an instance's operators do
+        case(
+            "SymbolUnused",
+            "F(a) == Init /\\ [][x' = a]_x\nSpec == LET p \\ominus q == p - q IN F(1 - x)",
+            "",
+            TWO,
+        ),
+        case(
+            "SymbolInArgument",
+            "F(a) == Init /\\ [][x' = a]_x\nSpec == F(LET p \\ominus q == p - q IN 1 \\ominus x)",
+            "",
+            TWO,
+        ),
+        case(
+            "SymbolPassed",
+            "p \\ominus q == x' = p - x + q\nF(Op(_, _)) == Init /\\ [][Op(1, 0)]_x\n\
+             Spec == F(\\ominus)",
+            "",
+            TWO,
+        ),
+        // a definition of an instance has a meaning in each scope that reads it
         case(
             "InstanceTwice",
             "F(Op(_), a) == LET I == INSTANCE Flip WITH y <- x IN Op(a + I!FOne)\n\
              G(m) == Init /\\ [][x' = m - x]_x\nSpec == F(LAMBDA m : F(G, m - 2), 1)",
             "",
-            Refused("two meanings of I!FOne"),
+            TWO,
         ),
         case(
             "UnexpandedInstance",

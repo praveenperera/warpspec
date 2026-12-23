@@ -10,6 +10,7 @@
 //! SPECIFICATION's fairness are kept as written for the liveness pass (`live.rs`), which
 //! refuses what it does not check as TLC does
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -878,14 +879,13 @@ fn spec_frames<'s, 'b>(scope: &'s SpecScope<'b>) -> Vec<&'s Rc<SpecFrame<'b>>> {
 }
 
 /// The definitions of `defs` whose names are in `names`, in order, through the bodies of the
-/// ones kept, whose names join `names`; an operator symbol is kept wherever it is defined, as
-/// a use of it need not name it
+/// ones kept, whose names join `names`
 fn defs_read<'b>(defs: &'b [Arc<Def>], names: &mut HashSet<&'b str>) -> Vec<&'b Arc<Def>> {
     let mut kept = vec![false; defs.len()];
     loop {
         let mut more = false;
         for (d, kept) in defs.iter().zip(&mut kept) {
-            if !*kept && (names.contains(d.name.as_str()) || is_bare_symbol(&d.name)) {
+            if !*kept && names.contains(d.name.as_str()) {
                 collect_ast_names(&d.body, names);
                 (*kept, more) = (true, true);
             }
@@ -993,6 +993,498 @@ impl<'b> ClosedNames<'b> {
         }
         read
     }
+}
+
+/// A name for each LET definition and parameter of `frames` apart from every name the closed
+/// expression reads
+fn names_apart<'b>(
+    frames: &[(&Rc<SpecFrame<'b>>, ClosedBinding<'b>)],
+    fresh: &mut FreshNames,
+) -> ClosedNames<'b> {
+    let mut params = HashMap::new();
+    let mut defs = HashMap::new();
+    for (f, binding) in frames {
+        match (&f.binding, binding) {
+            (SpecBinding::Param(p, ..), _) => {
+                params.insert(Rc::as_ptr(f), fresh.apart(p));
+            }
+            // SANY names the definition of a LAMBDA so
+            (SpecBinding::Operator(_, Ast::Lambda(..), _), _) => {
+                params.insert(Rc::as_ptr(f), fresh.apart("LAMBDA"));
+            }
+            (SpecBinding::Let(_), ClosedBinding::Let(read)) => {
+                for d in read {
+                    defs.insert((Rc::as_ptr(f), Arc::as_ptr(d)), fresh.apart(&d.name));
+                }
+            }
+            (SpecBinding::Operator(..) | SpecBinding::Let(_), _) => {}
+        }
+    }
+    ClosedNames::Apart { params, defs }
+}
+
+/// Rewrites a next-state action under an applied operator so the split every engine shares
+/// ([`warpspec_sema::actions`]) finds TLC's actions. A parameter TLC reaches there is no
+/// definition, so its cast to one throws, where the closed expression reads a LET definition.
+/// `Tool.getActionsAppl` catches the throw at the nearest definition or `\E` around it, which
+/// it adds whole after the actions the definition's body had already added
+struct ActionSplit<'l, 'a> {
+    loader: &'l Loader<'a>,
+    applied: &'l AppliedNames,
+    /// Which operators of the module have an effect ([`op_effects`])
+    effects: &'l [bool],
+    fresh: RefCell<FreshNames>,
+    steps: Cell<usize>,
+}
+
+/// What TLC's split of an expression comes to
+enum Splits {
+    /// The shared split finds the same actions
+    AsWritten,
+    /// The shared split of `ast` finds TLC's actions; `repeats` says whether one of them is a
+    /// part of another, so `ast` generates more successors than the expression as written
+    Rewritten { ast: Ast, repeats: bool },
+    /// The split throws, after adding the actions of `kept`
+    Throws { kept: Vec<Ast>, by: Throw },
+}
+
+/// What TLC throws while it splits
+#[derive(Clone, Copy)]
+enum Throw {
+    /// The cast of a parameter or a bound name to a definition
+    Cast,
+    /// A number or a string as an action
+    NotBoolean,
+}
+
+impl Splits {
+    /// The split of an expression that holds this one, where `around` puts a part back in it
+    fn map(self, around: impl Fn(Ast) -> Ast) -> Self {
+        match self {
+            Splits::AsWritten => Splits::AsWritten,
+            Splits::Rewritten { ast, repeats } => Splits::Rewritten {
+                ast: around(ast),
+                repeats,
+            },
+            Splits::Throws { kept, by } => Splits::Throws {
+                kept: kept.into_iter().map(around).collect(),
+                by,
+            },
+        }
+    }
+}
+
+/// How a call names its operator
+#[derive(Clone, Copy)]
+enum Called {
+    /// By its own name, or by one [`AppliedNames`] holds
+    Name,
+    /// By an operator parameter bound to the symbol that names the operator
+    Parameter,
+}
+
+/// Whether `params` are those the parser gives the LAMBDA of an operator symbol passed as an
+/// argument, which no name in a spec is spelled as
+fn is_symbol_lambda(params: &[String]) -> bool {
+    !params.is_empty() && params.iter().all(|p| p == "$l" || p == "$r")
+}
+
+/// Whether `a` applies an operator symbol TLC finds in its table of the language's operators
+/// (`BuiltInOPs`), not in a module
+fn is_language_symbol(a: &Ast) -> bool {
+    match a {
+        Ast::Bin(op, ..) => matches!(
+            *op,
+            "=" | "#"
+                | "=>"
+                | "<=>"
+                | "\\in"
+                | "\\notin"
+                | "\\subseteq"
+                | "\\cup"
+                | "\\cap"
+                | "\\"
+                | "\\cdot"
+                | "-+->"
+        ),
+        Ast::And(_)
+        | Ast::Not(_)
+        | Ast::Prefix(..)
+        | Ast::Prime(_)
+        | Ast::Unchanged(_)
+        | Ast::Temporal(..)
+        | Ast::Product(_) => true,
+        _ => false,
+    }
+}
+
+/// A definition a call in an action names, as [`ActionSplit::call`] splits it
+struct SplitCall<'b> {
+    def: &'b Def,
+    /// The scope of the definition
+    up: SpecScope<'b>,
+}
+
+impl ActionSplit<'_, '_> {
+    const MAX_STEPS: usize = 1_000_000;
+
+    /// `Tool.getActions` of `a`, read in `scope`
+    fn actions<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>, depth: u32) -> L<Splits> {
+        self.steps.set(self.steps.get() + 1);
+        if depth > MAX_SPLIT_DEPTH || self.steps.get() > Self::MAX_STEPS {
+            return Err(cyclic("SPECIFICATION"));
+        }
+        Ok(match a {
+            Ast::Label(x) => self
+                .actions(x, scope, depth)?
+                .map(|x| Ast::Label(Box::new(x))),
+            Ast::Let(defs, x) => self
+                .actions(x, &spec_let(scope, defs), depth)?
+                .map(|x| Ast::Let(defs.clone(), Box::new(x))),
+            Ast::Or(xs) => self.disjuncts(xs, scope, depth)?,
+            Ast::Quant(false, bounds, x)
+                if !bounds.iter().any(|b| {
+                    // TLC keeps an unbounded `\E` whole, and one whose domain reads the state
+                    matches!(&b.set, Ast::Ident(n) if n.as_str() == lower::UNBOUNDED)
+                        || self.loader.spec_level(&b.set, scope) > Level::Constant
+                }) =>
+            {
+                let names = bounds.iter().flat_map(|b| &b.names);
+                match self.actions(x, &spec_values(scope, names), depth)? {
+                    Splits::Throws { .. } => Splits::Rewritten {
+                        ast: Ast::And(vec![a.clone()]),
+                        repeats: false,
+                    },
+                    Splits::Rewritten { repeats: true, .. }
+                        if !bounds.iter().all(|b| self.splits_over(&b.set, scope)) =>
+                    {
+                        return Err(uncertain_split());
+                    }
+                    splits => splits.map(|x| Ast::Quant(false, bounds.clone(), Box::new(x))),
+                }
+            }
+            Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Lambda(..) => Splits::Throws {
+                kept: Vec::new(),
+                by: Throw::NotBoolean,
+            },
+            Ast::Ident(n) => self.call(a, n, &[], scope, depth, Called::Name)?,
+            Ast::Apply(n, args) => self.call(a, n, args, scope, depth, Called::Name)?,
+            _ => Splits::AsWritten,
+        })
+    }
+
+    /// The split of the disjunction of `xs`
+    fn disjuncts<'b>(&'b self, xs: &'b [Ast], scope: &SpecScope<'b>, depth: u32) -> L<Splits> {
+        let mut kept = Vec::new();
+        let (mut rewritten, mut repeated) = (false, false);
+        for x in xs {
+            match self.actions(x, scope, depth)? {
+                Splits::AsWritten => kept.push(x.clone()),
+                Splits::Rewritten { ast, repeats } => {
+                    kept.push(ast);
+                    (rewritten, repeated) = (true, repeated || repeats);
+                }
+                Splits::Throws { kept: more, by } => {
+                    kept.extend(more);
+                    return Ok(Splits::Throws { kept, by });
+                }
+            }
+        }
+        Ok(if rewritten {
+            Splits::Rewritten {
+                ast: Ast::Or(kept),
+                repeats: repeated,
+            }
+        } else {
+            Splits::AsWritten
+        })
+    }
+
+    /// The split of the call `a` of the operator symbol an operator parameter is bound to,
+    /// which the parser reads as the LAMBDA of `body`. TLC looks the symbol up: it reads one
+    /// of the language as its operator, and casts the name of one a module defines
+    fn symbol<'b>(
+        &'b self,
+        a: &'b Ast,
+        body: &'b Ast,
+        args: &'b [Ast],
+        scope: &SpecScope<'b>,
+        depth: u32,
+    ) -> L<Splits> {
+        Ok(match body {
+            Ast::Or(_) => match self.disjuncts(args, scope, depth)? {
+                Splits::AsWritten => Splits::Rewritten {
+                    ast: Ast::Or(args.to_vec()),
+                    repeats: false,
+                },
+                splits => splits,
+            },
+            Ast::Apply(n, _) => self.call(a, n, args, scope, depth, Called::Parameter)?,
+            _ if is_language_symbol(body) => Splits::Rewritten {
+                ast: Ast::And(vec![a.clone()]),
+                repeats: false,
+            },
+            _ => Splits::Throws {
+                kept: Vec::new(),
+                by: Throw::Cast,
+            },
+        })
+    }
+
+    /// `Tool.getActionsAppl` of the call `a` of `n`
+    fn call<'b>(
+        &'b self,
+        a: &'b Ast,
+        n: &'b lower::Name,
+        args: &'b [Ast],
+        scope: &SpecScope<'b>,
+        depth: u32,
+        called: Called,
+    ) -> L<Splits> {
+        let throws = || Splits::Throws {
+            kept: Vec::new(),
+            by: Throw::Cast,
+        };
+        let cast = matches!(called, Called::Parameter)
+            || self.applied.operators.contains(&n.site())
+            || self.applied.lambdas.contains(n.as_str());
+        if self.applied.values.contains(n.as_str()) {
+            return Ok(throws());
+        }
+        let call = match spec_lookup(scope, n) {
+            // a parameter of a definition in the split, or a bound name
+            Some(SpecBound::Param(..) | SpecBound::Operator(..)) => return Ok(throws()),
+            Some(SpecBound::Let(d, _))
+                if self.applied.lambdas.contains(n.as_str()) && is_symbol_lambda(&d.params) =>
+            {
+                return self.symbol(a, &d.body, args, scope, depth);
+            }
+            Some(SpecBound::Let(d, s)) => SplitCall {
+                def: d,
+                up: s.clone(),
+            },
+            // the shared split reads a definition of the module as TLC does
+            None if !cast => return Ok(Splits::AsWritten),
+            None => match self.loader.site_def(n).map_err(refused_reference)? {
+                Some((_, d)) if !is_standard_op(n) => SplitCall { def: d, up: None },
+                _ => return Ok(throws()),
+            },
+        };
+        let d = call.def;
+        // an argument that reads the state fails to evaluate where SANY's level lets TLC try
+        if d.params.len() != args.len()
+            || args
+                .iter()
+                .any(|x| self.loader.spec_level(x, scope) > Level::Constant)
+        {
+            return Ok(if cast { throws() } else { Splits::AsWritten });
+        }
+        if self.loader.substitutes(d) {
+            return Ok(Splits::AsWritten);
+        }
+        let inner = spec_values(&call.up, &d.params);
+        Ok(match self.actions(&d.body, &inner, depth + 1)? {
+            Splits::AsWritten => Splits::AsWritten,
+            Splits::Rewritten { ast, repeats } => Splits::Rewritten {
+                ast: self.copy(&call, ast, repeats, args, scope)?,
+                repeats,
+            },
+            Splits::Throws { mut kept, .. } => {
+                if !kept.is_empty() {
+                    let body = match kept.len() {
+                        1 => kept.remove(0),
+                        _ => Ast::Or(kept),
+                    };
+                    kept = vec![self.copy(&call, body, true, args, scope)?];
+                }
+                if cast {
+                    return Ok(Splits::Throws {
+                        kept,
+                        by: Throw::Cast,
+                    });
+                }
+                let repeats = !kept.is_empty();
+                kept.push(self.binding(d, &[], Ast::And(vec![a.clone()]), &[]));
+                Splits::Rewritten {
+                    ast: match kept.len() {
+                        1 => kept.remove(0),
+                        _ => Ast::Or(kept),
+                    },
+                    repeats,
+                }
+            }
+        })
+    }
+
+    /// `call` of a definition named and applied as its own but with the body `body`, which TLC
+    /// adds more actions for than the definition's successors where `repeats`
+    fn copy<'b>(
+        &'b self,
+        call: &SplitCall<'b>,
+        body: Ast,
+        repeats: bool,
+        args: &[Ast],
+        scope: &SpecScope<'b>,
+    ) -> L<Ast> {
+        // where an argument throws, TLC adds the call alone
+        if repeats && !args.iter().all(|x| self.computed(x, scope, 0).is_some()) {
+            return Err(uncertain_split());
+        }
+        // the body moves to the call, where a name bound since its definition may capture it
+        let mut read = HashSet::new();
+        collect_ast_names(&body, &mut read);
+        for p in &call.def.params {
+            read.remove(p.as_str());
+        }
+        let mut at = scope;
+        while let Some(f) = at
+            && !call.up.as_ref().is_some_and(|up| Rc::ptr_eq(f, up))
+        {
+            let captures = match &f.binding {
+                SpecBinding::Param(p, ..) | SpecBinding::Operator(p, ..) => read.contains(p),
+                SpecBinding::Let(defs) => defs.iter().any(|d| read.contains(d.name.as_str())),
+            };
+            if captures {
+                return Err(unsupported(format!(
+                    "the action {} TLC splits in part, which reads a name its caller binds",
+                    call.def.name
+                )));
+            }
+            at = &f.up;
+        }
+        Ok(self.binding(call.def, &call.def.params, body, args))
+    }
+
+    /// `LET D(params) == body IN D(args)`, `D` shown under the name of `d`
+    fn binding(&self, d: &Def, params: &[String], body: Ast, args: &[Ast]) -> Ast {
+        let name = self.fresh.borrow_mut().apart(&d.name);
+        let call = lower::Name::synthetic(name.as_str());
+        let def = Def {
+            name,
+            params: params.to_vec(),
+            op_arity: match params {
+                [] => Vec::new(),
+                _ => d.op_arity.clone(),
+            },
+            body,
+            in_recursive: false,
+            origin: None,
+            instance: lower::InstanceRole::Plain,
+        };
+        let call = match args {
+            [] => Ast::Ident(call),
+            _ => Ast::Apply(call, args.to_vec()),
+        };
+        Ast::Let(vec![Arc::new(def)], Box::new(call))
+    }
+
+    /// What `a` comes to, where TLC computes it with no state for sure; none where it may fail
+    fn computed(&self, a: &Ast, scope: &SpecScope<'_>, depth: u32) -> Option<Computed> {
+        if depth > MAX_SPLIT_DEPTH {
+            return None;
+        }
+        let at = |x: &Ast| self.computed(x, scope, depth + 1);
+        match a {
+            Ast::Num(n) => Some(Computed::Int(*n)),
+            Ast::Str(_) | Ast::Bool(_) => Some(Computed::Other),
+            Ast::SetEnum(xs) | Ast::Tuple(xs) => xs
+                .iter()
+                .all(|x| at(x).is_some())
+                .then_some(Computed::Other),
+            Ast::Bin(op, l, r) => {
+                let (Computed::Int(l), Computed::Int(r)) = (at(l)?, at(r)?) else {
+                    return None;
+                };
+                let n = match *op {
+                    ".." => return Some(Computed::Other),
+                    "+" => l.checked_add(r)?,
+                    "-" => l.checked_sub(r)?,
+                    "*" => l.checked_mul(r)?,
+                    _ => return None,
+                };
+                // TLC's integers have 32 bits
+                i32::try_from(n).ok().map(|_| Computed::Int(n))
+            }
+            Ast::Ident(n) => match spec_lookup(scope, n) {
+                Some(SpecBound::Param(..)) => Some(Computed::Other),
+                Some(SpecBound::Let(d, s)) if d.params.is_empty() => {
+                    self.computed(&d.body, s, depth + 1)
+                }
+                Some(SpecBound::Let(..) | SpecBound::Operator(..)) => None,
+                None => match self.loader.references.occurrence(n) {
+                    Ok(Occurrence::Bound(b)) if let Target::Value(c) = b.target => {
+                        Some(match &self.loader.const_table[c.index()] {
+                            Value::Int(n) => Computed::Int(*n),
+                            _ => Computed::Other,
+                        })
+                    }
+                    _ => {
+                        let d = self.loader.spec_def(n).ok()??;
+                        self.computed(&d.body, &None, depth + 1)
+                    }
+                },
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `\E` over `set` splits as TLC splits it where the split fails inside it. A set
+    /// TLC fails to compute stops the action it is in too, unless it reads a bound name, which
+    /// may give it a value first, and one with an effect shows how often it is computed
+    fn splits_over(&self, set: &Ast, scope: &SpecScope<'_>) -> bool {
+        self.computed(set, scope, 0).is_some() || self.still(set, scope, 0)
+    }
+
+    /// Whether `a` reads no bound name and has no effect
+    fn still(&self, a: &Ast, scope: &SpecScope<'_>, depth: u32) -> bool {
+        if depth > MAX_SPLIT_DEPTH {
+            return false;
+        }
+        let named = match a {
+            Ast::Ident(n) | Ast::Apply(n, _) => match spec_lookup(scope, n) {
+                Some(SpecBound::Param(..) | SpecBound::Operator(..)) => false,
+                Some(SpecBound::Let(d, s)) => {
+                    self.still(&d.body, &spec_values(s, &d.params), depth + 1)
+                }
+                None => match self.loader.site_def(n) {
+                    Ok(Some((id, _))) => !self.effects[id.index()],
+                    Ok(None) => BuiltinId::named(n).is_none_or(|(bi, _)| !is_effect_bi(&bi)),
+                    Err(_) => false,
+                },
+            },
+            _ => true,
+        };
+        named
+            && lower::children(a)
+                .into_iter()
+                .all(|x| self.still(x, scope, depth))
+    }
+}
+
+/// What an expression TLC computes with no state comes to
+enum Computed {
+    Int(i64),
+    Other,
+}
+
+/// TLC adds the actions of a call or a `\E` again when the split fails inside it, and only the
+/// whole of it when an argument or a domain fails to evaluate
+fn uncertain_split() -> Stop {
+    unsupported(
+        "a next-state action of the SPECIFICATION TLC splits in part, with an argument or a \
+         domain it may fail to evaluate",
+    )
+}
+
+/// `scope` with `names` bound to values: the parameters of a definition or the names of a `\E`
+fn spec_values<'b>(
+    scope: &SpecScope<'b>,
+    names: impl IntoIterator<Item = &'b String>,
+) -> SpecScope<'b> {
+    const VALUE: &Ast = &Ast::Bool(true);
+    names.into_iter().fold(scope.clone(), |up, n| {
+        spec_bind(up, SpecBinding::Param(n, VALUE, None))
+    })
 }
 
 /// One part of a cfg PROPERTY, in cfg order, ready to be resolved after startup
@@ -1302,7 +1794,124 @@ struct ClosedPart<'b> {
     ast: Ast,
     /// What each LET around the expression came from, outermost first
     around: Vec<ClosedBinding<'b>>,
+    /// The expression as written, none where [`ActionSplit`] rewrote it
+    source: Option<&'b Ast>,
+}
+
+impl ClosedPart<'_> {
+    /// This part with each definition around it that holds no temporal formula made an operator
+    /// its uses apply. TLC binds the LETs and parameters of a SPECIFICATION to values it
+    /// evaluates again at each use (`Tool.getOpContext` with no caching), where an evaluation
+    /// keeps the value of a LET definition for its later uses
+    fn each_use(self) -> Self {
+        // no name in a spec is spelled so
+        const USE: &str = "$use";
+        fn holds_temporal(a: &Ast) -> bool {
+            matches!(a, Ast::Temporal(op, ..) if *op != "ENABLED")
+                || lower::children(a).into_iter().any(holds_temporal)
+        }
+        fn apply(a: &Ast, names: &HashSet<String>) -> Ast {
+            match a {
+                Ast::Ident(n) if names.contains(n.as_str()) => {
+                    Ast::Apply(n.clone(), vec![Ast::Bool(true)])
+                }
+                a => lower::map_children(a, &mut |c| apply(c, names)),
+            }
+        }
+        fn around(a: &Ast, lets: usize, names: &mut HashSet<String>) -> Ast {
+            let Ast::Let(defs, body) = a else {
+                return apply(a, names);
+            };
+            if lets == 0 {
+                return apply(a, names);
+            }
+            let used = |d: &Def| d.params.is_empty() && !d.in_recursive && !holds_temporal(&d.body);
+            names.extend(defs.iter().filter(|d| used(d)).map(|d| d.name.clone()));
+            let defs = defs
+                .iter()
+                .map(|d| {
+                    let mut own = Def {
+                        name: d.name.clone(),
+                        params: d.params.clone(),
+                        op_arity: d.op_arity.clone(),
+                        body: apply(&d.body, names),
+                        in_recursive: d.in_recursive,
+                        origin: d.origin.clone(),
+                        instance: d.instance,
+                    };
+                    if used(d) {
+                        own.params.push(USE.to_owned());
+                        own.op_arity.push(0);
+                    }
+                    Arc::new(own)
+                })
+                .collect();
+            Ast::Let(defs, Box::new(around(body, lets - 1, names)))
+        }
+        ClosedPart {
+            ast: around(&self.ast, self.around.len(), &mut HashSet::new()),
+            ..self
+        }
+    }
+}
+
+/// A [`ClosedPart`] before its LETs are put around its expression
+struct Closing<'b> {
+    /// The definitions of each LET, outermost first
+    lets: Vec<Vec<Arc<Def>>>,
+    body: Ast,
+    around: Vec<ClosedBinding<'b>>,
     source: &'b Ast,
+    applied: AppliedNames,
+    fresh: FreshNames,
+}
+
+impl<'b> Closing<'b> {
+    /// The LETs around `body`, the expression as written or as [`ActionSplit`] rewrote it
+    fn close(self, rewritten: Option<Ast>) -> ClosedPart<'b> {
+        let source = rewritten.is_none().then_some(self.source);
+        let body = rewritten.unwrap_or(self.body);
+        ClosedPart {
+            ast: self
+                .lets
+                .into_iter()
+                .rev()
+                .fold(body, |body, defs| Ast::Let(defs, Box::new(body))),
+            around: self.around,
+            source,
+        }
+    }
+}
+
+/// Which names of a [`Closing`] TLC reads as parameters, where the closed expression reads a
+/// definition
+#[derive(Default)]
+struct AppliedNames {
+    /// The parameters that take a value, under the names of their LET definitions
+    values: HashSet<String>,
+    /// The LAMBDAs operator parameters are bound to, under the names of their LET definitions
+    lambdas: HashSet<String>,
+    /// The occurrences of the operators that operator parameters are bound to
+    operators: HashSet<lower::SiteId>,
+}
+
+/// Names no expression reads yet
+struct FreshNames {
+    taken: HashSet<String>,
+    next: usize,
+}
+
+impl FreshNames {
+    /// A name shown as `n` is ([`lower::strip_hygiene_suffix`]), apart from every other
+    fn apart(&mut self, n: &str) -> String {
+        loop {
+            let own = format!("{}${}", lower::strip_hygiene_suffix(n), self.next);
+            self.next += 1;
+            if !self.taken.contains(&own) {
+                return own;
+            }
+        }
+    }
 }
 
 /// The source of one LET a [`ClosedPart`] puts around its expression
@@ -3933,7 +4542,7 @@ impl<'a> Loader<'a> {
         for op in &mut ops {
             refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
-        let locations = std::cell::RefCell::new(locations);
+        let locations = RefCell::new(locations);
         let resolve = |a: &Ast| -> L<Expr> {
             let mut e = Resolver::new(&g).top(a).map_err(refused_reference)?;
             refuse_effectful_let_inst_subs(&mut e, &effectful);
@@ -3963,7 +4572,6 @@ impl<'a> Loader<'a> {
             record(a, &e);
             Ok(e)
         };
-        let prints = op_effects(&ops);
         let closed = |part: &ClosedPart<'_>| -> L<Expr> {
             let whole = resolve(&part.ast)?;
             let mut e = &whole;
@@ -3979,22 +4587,36 @@ impl<'a> Loader<'a> {
                     }
                     ClosedBinding::Argument(arg) => {
                         for d in &group.defs {
-                            // TLC keeps an argument's value for its later reads in one
-                            // evaluation, where a LET definition is evaluated for each
-                            if expr_reaches(&d.body, &prints, is_effect_bi) {
-                                return Err(unsupported(
-                                    "an argument of an operator in the SPECIFICATION whose \
-                                     evaluation has an effect",
-                                ));
-                            }
                             record(arg, &d.body);
                         }
                     }
                 }
                 e = body;
             }
-            record(part.source, e);
+            if let Some(source) = part.source {
+                record(source, e);
+            }
             Ok(whole)
+        };
+        let effects = op_effects(&ops);
+        // a part TLC evaluates as a value, where an effect shows how often it does
+        let evaluated = |part: ClosedPart<'_>| -> L<Expr> {
+            let e = closed(&part)?;
+            let mut at = &e;
+            for _ in &part.around {
+                let ExprKind::Let(group, body) = &at.kind else {
+                    break;
+                };
+                if group
+                    .defs
+                    .iter()
+                    .any(|d| expr_reaches(&d.body, &effects, is_effect_bi))
+                {
+                    return closed(&part.each_use());
+                }
+                at = body;
+            }
+            Ok(e)
         };
         let level = |e: &Expr| crate::level::bound(&ops, e, &None);
 
@@ -4123,7 +4745,7 @@ impl<'a> Loader<'a> {
                 } = self.spec_parts(d)?;
                 fairness = fair
                     .iter()
-                    .map(|p| closed(&self.close_part(p)?))
+                    .map(|p| evaluated(self.close_part(p)?))
                     .collect::<L<_>>()?;
                 let mut inits = Vec::new();
                 let mut sources = Vec::new();
@@ -4164,10 +4786,11 @@ impl<'a> Loader<'a> {
                     .into_iter()
                     .map(|p| {
                         let part = self.close_part(p)?;
-                        let e = closed(&part)?;
+                        let bare = part.around.is_empty();
+                        let e = evaluated(part)?;
                         // TLC bounds a predicate in the context of the LETs around it, as
                         // `spec_conjunct` did, not as a LET whose definitions count
-                        if part.around.is_empty() {
+                        if bare {
                             init_level = init_level.max(level(&e));
                         }
                         Ok(e)
@@ -4177,7 +4800,7 @@ impl<'a> Loader<'a> {
                     0 | 1 => inits.pop(),
                     _ => Some(Expr::new(ExprKind::And(inits))),
                 };
-                let next = next.map(|p| self.close_action(&p)).transpose()?;
+                let next = next.map(|p| self.close_action(&p, &effects)).transpose()?;
                 let action = next.as_ref().map(closed).transpose()?;
                 spec_action = next.map(|p| p.ast);
 
@@ -5393,9 +6016,6 @@ impl<'a> Loader<'a> {
                         scope: s.clone(),
                         substituted: *substituted,
                     }),
-                    Some(SpecBound::Let(d, _)) if d.in_recursive => {
-                        return Err(cyclic("SPECIFICATION"));
-                    }
                     Some(SpecBound::Let(d, s)) if d.params.is_empty() => Some(into(d, s.clone())),
                     Some(SpecBound::Let(..) | SpecBound::Operator(..)) => None,
                     None => self.spec_def(n)?.map(|d| into(d, None)),
@@ -5511,72 +6131,62 @@ impl<'a> Loader<'a> {
     /// `part` as one expression, in the LETs it reads a definition of and a LET for each
     /// parameter it reads
     fn close_part<'b>(&'b self, part: &SpecPart<'b>) -> L<ClosedPart<'b>> {
-        self.close_as(part, |ast| ast)
+        Ok(self.closing(part)?.close(None))
     }
 
-    /// The next-state action `part` as one expression. TLC keeps an action an INSTANCE's
-    /// substitutions wrap whole and unnamed, as it does a conjunction. Where it would split
-    /// another action at a parameter, its cast of the parameter to a definition throws
-    fn close_action<'b>(&'b self, part: &SpecPart<'b>) -> L<ClosedPart<'b>> {
+    /// The next-state action `part` as one expression, which splits into the actions TLC splits
+    /// `part` into ([`ActionSplit`]). TLC keeps an action an INSTANCE's substitutions wrap
+    /// whole and unnamed, as it does a conjunction. `effects` is [`op_effects`] of the module
+    fn close_action<'b>(&'b self, part: &SpecPart<'b>, effects: &[bool]) -> L<ClosedPart<'b>> {
         let applied = spec_frames(&part.scope)
             .iter()
             .any(|f| !matches!(f.binding, SpecBinding::Let(_)));
         if !applied {
             return self.close_part(part);
         }
+        let mut closing = self.closing(part)?;
         if part.substituted {
-            return self.close_as(part, |ast| Ast::And(vec![ast]));
+            let whole = Ast::And(vec![closing.body.clone()]);
+            return Ok(closing.close(Some(whole)));
         }
-        if self.splits_parameter(part.ast, &part.scope, 0) {
-            return Err(unsupported(
-                "a parameter of an operator in the SPECIFICATION as its next-state action, \
-                 which TLC casts to a definition",
-            ));
-        }
-        self.close_part(part)
-    }
-
-    /// Whether `Tool.getActions` reaches a parameter splitting `a`, read in `scope`: through
-    /// labels, LETs, disjunctions, `\E` and LET definitions, as only those read a parameter
-    /// by its name
-    fn splits_parameter<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>, depth: u32) -> bool {
-        if depth > MAX_SPLIT_DEPTH {
-            return true;
-        }
-        let at = |x: &'b Ast, s: &SpecScope<'b>| self.splits_parameter(x, s, depth + 1);
-        match a {
-            Ast::Label(x) | Ast::Quant(false, _, x) => at(x, scope),
-            Ast::Or(xs) => xs.iter().any(|x| at(x, scope)),
-            Ast::Let(defs, x) => at(x, &spec_let(scope, defs)),
-            Ast::Ident(n) | Ast::Apply(n, _) => match spec_lookup(scope, n) {
-                Some(SpecBound::Param(..)) => true,
-                Some(SpecBound::Let(d, s)) => !self.substitutes(d) && at(&d.body, s),
-                // TLC names a call it keeps whole by the parameter, which its cast rejects
-                Some(SpecBound::Operator(_, target, s)) => {
-                    let whole = match a {
-                        Ast::Apply(_, args) => args
-                            .iter()
-                            .any(|x| self.spec_level(x, &spec_formal(scope)) > Level::Constant),
-                        _ => true,
-                    };
-                    whole
-                        || match target {
-                            Ast::Lambda(_, body) => at(body, s),
-                            target => at(target, s),
-                        }
-                }
-                None => false,
+        let fresh = std::mem::replace(
+            &mut closing.fresh,
+            FreshNames {
+                taken: HashSet::new(),
+                next: 0,
             },
-            _ => false,
-        }
+        );
+        let split = ActionSplit {
+            loader: self,
+            applied: &closing.applied,
+            effects,
+            fresh: RefCell::new(fresh),
+            steps: Cell::new(0),
+        };
+        let scope = closing
+            .lets
+            .iter()
+            .fold(None, |scope, defs| spec_let(&scope, defs));
+        let rewritten = match split.actions(&closing.body, &scope, 0)? {
+            Splits::AsWritten
+            // the split throws the same error for a number or a string
+            | Splits::Throws {
+                by: Throw::NotBoolean,
+                ..
+            } => None,
+            Splits::Rewritten { ast, .. } => Some(ast),
+            Splits::Throws { by: Throw::Cast, .. } => {
+                return Err(unsupported(
+                    "a parameter of an operator in the SPECIFICATION as its next-state action, \
+                     which TLC casts to a definition",
+                ));
+            }
+        };
+        Ok(closing.close(rewritten))
     }
 
-    /// Closes `part`, its expression first rewritten by `shape`
-    fn close_as<'b>(
-        &'b self,
-        part: &SpecPart<'b>,
-        shape: impl FnOnce(Ast) -> Ast,
-    ) -> L<ClosedPart<'b>> {
+    /// The definitions `part` reads, and its expression under their names
+    fn closing<'b>(&'b self, part: &SpecPart<'b>) -> L<Closing<'b>> {
         // the frames the expression reads, through what the ones it reads hold
         let mut names = HashSet::new();
         collect_ast_names(part.ast, &mut names);
@@ -5607,95 +6217,53 @@ impl<'a> Loader<'a> {
         let applied = frames
             .iter()
             .any(|(_, b)| matches!(b, ClosedBinding::Argument(_)));
+        let mut fresh = FreshNames {
+            taken: names.iter().map(ToString::to_string).collect(),
+            next: 0,
+        };
         let own = if applied {
-            self.names_apart(&frames, &names)?
+            names_apart(&frames, &mut fresh)
         } else {
             ClosedNames::Written
         };
 
-        let mut ast = shape(own.rename(part.ast, &part.scope));
-        for (f, binding) in frames.iter().rev() {
-            let defs = match &f.binding {
-                SpecBinding::Param(_, arg, s) | SpecBinding::Operator(_, arg, s) => {
-                    match own.argument(f, arg, s) {
-                        Some(d) => vec![d],
-                        None => continue,
+        let mut lets = Vec::new();
+        let mut around = Vec::new();
+        let mut applied = AppliedNames::default();
+        for (f, binding) in frames {
+            let defs = match (&f.binding, &binding) {
+                (SpecBinding::Param(_, arg, s), _) | (SpecBinding::Operator(_, arg, s), _) => {
+                    if let (SpecBinding::Operator(..), Ast::Ident(m)) = (&f.binding, arg) {
+                        applied.operators.insert(m.site());
                     }
-                }
-                SpecBinding::Let(_) => {
-                    let ClosedBinding::Let(defs) = binding else {
-                        unreachable!("a LET frame closes as its definitions")
+                    let Some(d) = own.argument(f, arg, s) else {
+                        continue;
                     };
+                    match &f.binding {
+                        SpecBinding::Operator(..) => applied.lambdas.insert(d.name.clone()),
+                        _ => applied.values.insert(d.name.clone()),
+                    };
+                    vec![d]
+                }
+                (SpecBinding::Let(_), ClosedBinding::Let(defs)) => {
                     let inner = Some(Rc::clone(f));
                     defs.iter().map(|d| own.define(d, &inner)).collect()
                 }
+                (SpecBinding::Let(_), ClosedBinding::Argument(_)) => {
+                    unreachable!("a LET frame closes as its definitions")
+                }
             };
-            ast = Ast::Let(defs, Box::new(ast));
+            lets.push(defs);
+            around.push(binding);
         }
-        let around = frames
-            .into_iter()
-            .filter(|(f, b)| matches!(b, ClosedBinding::Let(_)) || own.param(f).is_some())
-            .map(|(_, b)| b)
-            .collect();
-        Ok(ClosedPart {
-            ast,
+        Ok(Closing {
+            lets,
+            body: own.rename(part.ast, &part.scope),
             around,
             source: part.ast,
+            applied,
+            fresh,
         })
-    }
-
-    /// A name for each LET definition and parameter of `frames` apart from `names`, every name
-    /// the closed expression reads
-    fn names_apart<'b>(
-        &self,
-        frames: &[(&Rc<SpecFrame<'b>>, ClosedBinding<'b>)],
-        names: &HashSet<&str>,
-    ) -> L<ClosedNames<'b>> {
-        let mut fresh = 0usize;
-        let mut apart = |n: &str| loop {
-            let own = format!("{n}${fresh}");
-            fresh += 1;
-            if !names.contains(own.as_str()) {
-                break own;
-            }
-        };
-        let mut params = HashMap::new();
-        let mut defs = HashMap::new();
-        let mut qualified = HashSet::new();
-        for (f, binding) in frames {
-            let ClosedBinding::Let(read) = binding else {
-                match &f.binding {
-                    SpecBinding::Param(p, ..) => {
-                        params.insert(Rc::as_ptr(f), apart(p));
-                    }
-                    // SANY names the definition of a LAMBDA so
-                    SpecBinding::Operator(_, Ast::Lambda(..), _) => {
-                        params.insert(Rc::as_ptr(f), apart("LAMBDA"));
-                    }
-                    SpecBinding::Operator(..) | SpecBinding::Let(_) => {}
-                }
-                continue;
-            };
-            for d in read {
-                if is_bare_symbol(&d.name) {
-                    return Err(unsupported(format!(
-                        "the LET operator symbol {} around an operator applied in the \
-                         SPECIFICATION",
-                        d.name
-                    )));
-                }
-                // an instance's operators keep their qualified names
-                if !QualifiedName::parse(&d.name).is_qualified() {
-                    defs.insert((Rc::as_ptr(f), Arc::as_ptr(d)), apart(&d.name));
-                } else if !qualified.insert(d.name.as_str()) || self.index.contains_key(&d.name) {
-                    return Err(unsupported(format!(
-                        "two meanings of {} in one part of the SPECIFICATION",
-                        d.name
-                    )));
-                }
-            }
-        }
-        Ok(ClosedNames::Apart { params, defs })
     }
 
     /// Checks whether TLC's `SpecProcessor.SubscriptCollector` enters a confirmed cycle walking
@@ -6024,7 +6592,6 @@ impl<'a> Loader<'a> {
                 Some(SpecBound::Param(_, arg, s)) => {
                     self.spec_unfold(&at(arg, s), ops, out, depth + 1)
                 }
-                Some(SpecBound::Let(d, _)) if d.in_recursive => Err(cyclic("SPECIFICATION")),
                 // TLC makes a definition of state level an initial predicate and sees
                 // through any other, except one whose body is a literal TLC gave a value
                 // at startup, which its lookup of the name returns in place of the
@@ -6423,7 +6990,10 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
     }
 
     fn bind_let(&self, env: &Self::Env, defs: &'b [Arc<Def>]) -> Self::Env {
-        env.bind_let(defs)
+        // a definition reads those bound before it, so one a RECURSIVE declares, which an
+        // earlier one may name, is bound again for each such definition on a path of names
+        let rounds = defs.iter().filter(|d| d.in_recursive).count().max(1);
+        (0..rounds).fold(env.clone(), |env, _| env.bind_let(defs))
     }
 }
 
@@ -6511,12 +7081,6 @@ fn mentions(a: &Ast, n: &str) -> bool {
         Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
         _ => lower::children(a).into_iter().any(|c| mentions(c, n)),
     }
-}
-
-/// Whether an operator symbol a LET defines, such as `a \ominus b`, is written by itself, so
-/// a use of it need not name it as an identifier does
-fn is_bare_symbol(n: &str) -> bool {
-    is_symbol(n) && !QualifiedName::parse(n).is_qualified()
 }
 
 /// Collects every identifier and applied operator name referenced inside `a`
