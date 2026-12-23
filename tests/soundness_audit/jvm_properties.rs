@@ -9,6 +9,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{SelectCpu, cache_dir, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -238,8 +239,11 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
             .output()
             .expect("run warpspec check");
         let v = json(&native);
-        assert_eq!(native.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        if forced(backend) {
+            Decline::RegisterOrder.assert(backend, native.status.code(), &v);
+        } else {
+            Answer::new(0, (1, 2, 1)).assert(backend, native.status.code(), &v);
+        }
 
         // `warpspec java` with no `-D` must NOT reuse native cache or synthesize `cdot=true`
         let absent = run_java(backend, &[]);

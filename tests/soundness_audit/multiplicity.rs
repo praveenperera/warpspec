@@ -8,6 +8,7 @@
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::AUTO_COLD;
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -226,31 +227,50 @@ fn min_int_div_minus_one_is_tlc_s_overflow() {
 
 /// Each Init beside the `_Counts` record TLC prints for `P == x = 0` and `Q == x = 1`, with
 /// Next false so the check ends at a deadlock (TLC 2026.11.28, exit 11)
-const INIT_COPIES: [(&str, &str); 8] = [
-    ("x \\in {0, 1} /\\ (x = 0 \\/ TRUE)", "[P |-> 1, Q |-> 1]"),
-    ("x = 0 \\/ x = 0", "[P |-> 2, Q |-> 0]"),
-    ("(x = 0 \\/ TRUE) /\\ x \\in {0, 1}", "[P |-> 2, Q |-> 1]"),
+const INIT_COPIES: [(&str, &str, (u64, u64, u64)); 8] = [
+    (
+        "x \\in {0, 1} /\\ (x = 0 \\/ TRUE)",
+        "[P |-> 1, Q |-> 1]",
+        (2, 2, 1),
+    ),
+    ("x = 0 \\/ x = 0", "[P |-> 2, Q |-> 0]", (1, 2, 1)),
+    (
+        "(x = 0 \\/ TRUE) /\\ x \\in {0, 1}",
+        "[P |-> 2, Q |-> 1]",
+        (2, 3, 1),
+    ),
     (
         "x \\in {0, 1} /\\ (\\E i \\in {1, 2} : x = 0)",
         "[P |-> 1, Q |-> 0]",
+        (1, 1, 1),
     ),
     (
         "x \\in {0, 1} /\\ (x = 0 \\/ x = 1 \\/ x = 0)",
         "[P |-> 1, Q |-> 1]",
+        (2, 2, 1),
     ),
-    ("x = 0 /\\ (TRUE \\/ TRUE)", "[P |-> 1, Q |-> 0]"),
-    ("x \\in {0, 1} /\\ (x = 0 \\/ x = 0)", "[P |-> 1, Q |-> 0]"),
+    ("x = 0 /\\ (TRUE \\/ TRUE)", "[P |-> 1, Q |-> 0]", (1, 1, 1)),
+    (
+        "x \\in {0, 1} /\\ (x = 0 \\/ x = 0)",
+        "[P |-> 1, Q |-> 0]",
+        (1, 1, 1),
+    ),
     (
         "x \\in {0, 1} /\\ (\\E i \\in {1, 2} : x = 0 \\/ i = 1)",
         "[P |-> 1, Q |-> 1]",
+        (2, 2, 1),
     ),
 ];
+
+/// `_Possible` counts its witnesses in registers it reads through `TLCGetOrDefault`, a Java
+/// method whose operand order the compiled search has not proven
+const POSSIBLE_COUNTS: Decline = Decline::JavaMethod("TLCExt!TLCGetOrDefault");
 
 #[test]
 fn init_forks_copies_only_until_every_variable_is_assigned() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P Q\nPOSTCONDITION Show\n";
-    for (i, (init, counts)) in INIT_COPIES.iter().enumerate() {
+    for (i, (init, counts, totals)) in INIT_COPIES.iter().enumerate() {
         let name = format!("InitCopies{i}");
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Naturals, TLC, _Possible\nVARIABLE x\nInit == {init}\nNext == x' = x /\\ FALSE\nP == x = 0\nQ == x = 1\nShow == PrintT(_Counts)\n====\n"
@@ -269,7 +289,14 @@ fn init_forks_copies_only_until_every_variable_is_assigned() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(11), "{b} {init}: {v}");
+            if forced(b) {
+                POSSIBLE_COUNTS.assert(&format!("{b} {init}"), out.status.code(), &v);
+                continue;
+            }
+            Answer::new(11, *totals)
+                .prints(&[counts])
+                .trace(&["x = 0"])
+                .assert(&format!("{b} {init}"), out.status.code(), &v);
             assert_eq!(
                 v["postcondition"]["printed"],
                 json!([counts]),
@@ -323,10 +350,13 @@ C == PrintT(_Counts)
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(10), "{b} CountVerdict: {v}");
-        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
-        assert_eq!(v["stats"]["generated"], 5, "{b}: {v}");
-        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+        if forced(b) {
+            POSSIBLE_COUNTS.assert(&format!("{b} CountVerdict"), out.status.code(), &v);
+        } else {
+            let at = format!("{b} CountVerdict");
+            Answer::new(10, (1, 5, 1)).assert(&at, out.status.code(), &v);
+            assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
+        }
 
         let out = run(&[
             "check",
@@ -340,9 +370,12 @@ C == PrintT(_Counts)
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{b} InitialBranchCount: {v}");
-        assert_eq!(v["stats"]["generated"], 5, "{b}: {v}");
-        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+        if forced(b) {
+            POSSIBLE_COUNTS.assert(&format!("{b} InitialBranchCount"), out.status.code(), &v);
+            continue;
+        }
+        let answer = Answer::new(0, (1, 5, 1)).prints(&["[P |-> 5]"]);
+        answer.assert(&format!("{b} InitialBranchCount"), out.status.code(), &v);
         assert_eq!(
             v["postcondition"]["printed"],
             json!(["[P |-> 5]"]),

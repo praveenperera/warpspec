@@ -9,6 +9,7 @@
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, tlc, write_spec};
 
@@ -241,20 +242,25 @@ fn a_register_writer_s_stop_is_placed() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in BACKENDS {
         let (code, v) = check(d, "MidLevelSet", (MID_LEVEL_SET, cfg), b, &[]);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(stopped(&v), json!([7, 5, 2, 3]), "{b}: {v}");
+        let (tlc_code, text) = tlc(d, b, &["MidLevelSet"]);
+        assert_eq!(tlc_code, Some(12), "{b}: {text}");
+        assert!(
+            text.contains("7 states generated, 5 distinct states found, 2 states left on queue."),
+            "{b}: {text}"
+        );
+
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        }
+        let answer = Answer::new(12, (5, 7, 3)).trace(&["x = 0", "x = 1", "x = 4"]);
+        answer.assert(b, code, &v);
         assert_eq!(
             trace(&v),
             [(json!(0), false), (json!(1), false), (json!(4), false)],
             "{b}: {v}"
         );
-
-        let (code, text) = tlc(d, b, &["MidLevelSet"]);
-        assert_eq!(code, Some(12), "{b}: {text}");
-        assert!(
-            text.contains("7 states generated, 5 distinct states found, 2 states left on queue."),
-            "{b}: {text}"
-        );
+        assert_eq!(stopped(&v), json!([7, 5, 2, 3]), "{b}: {v}");
     }
 }
 

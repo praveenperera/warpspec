@@ -18,6 +18,7 @@
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{counts, json, repo, run};
 use crate::support::{BACKENDS, arg};
 
@@ -321,41 +322,26 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
         for backend in BACKENDS {
             let at = format!("{cfg} {backend} exact");
             let (code, v) = check("ForallRegister", cfg, backend);
-            assert_eq!(code, Some(12), "{at}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            let trace: Vec<(Value, Value)> = v["trace"]
-                .as_array()
-                .unwrap_or_else(|| panic!("a trace: {at}: {v}"))
-                .iter()
-                .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
-                .collect();
-            assert_eq!(
-                trace,
-                [(json!(0), json!(3)), (json!(1), json!(3))],
-                "{at}: {v}"
-            );
-            if cfg == "ForallRegisterBefore" {
-                let prints: Vec<&str> = v["prints"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("prints: {at}: {v}"))
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect();
-                assert!(
-                    prints.starts_with(&["1", "3", "2"]),
-                    "{at}: expected 1, 3, 2 print order: {prints:?}"
-                );
+            if forced(backend) {
+                Decline::RegisterOrder.assert(&at, code, &v);
+            } else {
+                // StepBefore prints its members in the search and in each of the two walks that
+                // rebuild the trace
+                let prints = match cfg {
+                    "ForallRegisterBefore" => ["1", "3", "2"].repeat(3),
+                    _ => Vec::new(),
+                };
+                let answer = Answer::new(12, (2, 2, 2))
+                    .prints(&prints)
+                    .trace(&["n = 3, x = 0", "n = 3, x = 1"]);
+                answer.assert(&at, code, &v);
+                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             }
             for &mode in refused_modes {
                 let at = format!("{cfg} {backend} {mode:?}");
                 let (code, v) = check_with("ForallRegister", cfg, backend, mode);
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("TLCSet")),
-                    "{at}: {v}"
-                );
+                // only a compiled search has a compact table, so the default check declines too
+                Decline::RegisterOrder.assert(&at, code, &v);
             }
         }
     }
@@ -495,16 +481,15 @@ fn a_powerset_loop_over_scattered_members_walks_tlcs_order() {
     let want = tlc_subsets(&[1, 3, 4, 6, 7, 8]);
     assert_eq!(want.len(), 64);
     assert_eq!(want[7], "{1, 3}");
+    let want: Vec<&str> = want.iter().map(String::as_str).collect();
     for backend in BACKENDS {
         let (code, v) = check("PowersetWalkOrder", "PowersetWalkOrder", backend);
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        let prints: Vec<&str> = v["prints"]
-            .as_array()
-            .unwrap_or_else(|| panic!("prints: {backend}: {v}"))
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert_eq!(prints, want, "{backend}: {v}");
+        if forced(backend) {
+            Decline::JavaText.assert(backend, code, &v);
+        } else {
+            let answer = Answer::new(0, (3, 66, 3)).prints(&want);
+            answer.assert(backend, code, &v);
+        }
     }
 }
 
@@ -642,6 +627,13 @@ fn initial_states_and_built_sets_follow_tlcs_string_order() {
 /// generation once refused the effect in the runtime loop
 #[test]
 fn an_interned_forall_with_effects_follows_tlcs_member_order() {
+    let walk = [
+        "q = <<>>, x = 0",
+        "q = <<<<0>>>>, x = 0",
+        "q = <<<<0>>, <<0>>>>, x = 0",
+        "q = <<<<0>>, <<0>>, <<0>>>>, x = 0",
+        "q = <<<<0>>, <<0>>, <<0>>>>, x = 1",
+    ];
     // all iterations belong to the final action unless Hold also prints.
     // A partial boundary cannot identify a mixed iteration by its hash
     for later in [false, true] {
@@ -673,17 +665,16 @@ Inv == x = 0
         );
         for backend in BACKENDS {
             let (code, v) = crate::support::check(&p, &f, backend, &[]);
-            if later && matches!(backend, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{v}");
-                assert_eq!(v["prints"], json!([]), "{v}");
-                assert!(v["trace"].is_null() && v["stats"].is_null(), "{v}");
+            if forced(backend) {
+                Decline::Effects.assert(&format!("{next} on {backend}"), code, &v);
                 continue;
             }
-            assert_eq!(code, Some(12), "{backend}: {v}");
             let mut prints = if later { vec!["\"hold\""; 3] } else { vec![] };
             prints.extend(["1", "3", "2"].repeat(3));
-            assert_eq!(v["prints"], json!(prints), "{v}");
+            let answer = Answer::new(12, (5, if later { 8 } else { 5 }, 5))
+                .prints(&prints)
+                .trace(&walk);
+            answer.assert(&format!("{next} on {backend}"), code, &v);
             let totals = crate::support::stop_totals(&v);
             assert_eq!(totals["generated"], if later { 8 } else { 5 }, "{v}");
             assert_eq!(totals["distinct"], 5, "{v}");
@@ -697,7 +688,12 @@ Inv == x = 0
     }
     for backend in BACKENDS {
         let (code, v) = check("InternForallWalk", "InternForallWalk", backend);
-        assert_eq!(code, Some(12), "{backend}: {v}");
+        if forced(backend) {
+            Decline::RegisterOrder.assert(backend, code, &v);
+            continue;
+        }
+        let answer = Answer::new(12, (5, 5, 5)).trace(&walk);
+        answer.assert(backend, code, &v);
         assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
         let totals = crate::support::stop_totals(&v);
         assert_eq!(totals["generated"], 5, "{backend}: {v}");

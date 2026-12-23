@@ -5,7 +5,8 @@
 //! read and refused an invariant holding it beside a CONSTRAINT, and refused a runtime one
 //! everywhere
 
-use crate::support::{BACKENDS, check, modes, write_spec};
+use crate::gen_error_class::{Answer, Decline, forced};
+use crate::support::{BACKENDS, check, modes, stopped_counts, write_spec};
 
 /// The module `name` whose definitions `defs` read `TLCGet(key)`, where `@K@` stands
 fn spec(name: &str, defs: &str, key: &str) -> String {
@@ -16,12 +17,13 @@ fn spec(name: &str, defs: &str, key: &str) -> String {
 }
 
 /// TLC 2026.11.28's exit codes (`-workers 1`, breadth-first and `-dfid 3`) for each key at
-/// each site that raises it on the state `x = 1`, on both CPU backends under exact,
-/// `--compact` and `--spill`
+/// each site that raises it on the state `x = 1`. Every compiled search, which `--compact` and
+/// `--spill` need, declines to read a register
 #[test]
 fn an_invalid_key_raises_tlcs_error_at_every_site() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    // (site, definitions, cfg, error kind, breadth-first exit, -dfid exit)
+    // (site, definitions, cfg, error kind, breadth-first exit, its counts, -dfid exit, its
+    // distinct and generated states, trace)
     let sites = [
         (
             "Kept",
@@ -29,7 +31,10 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
             "CONSTRAINT Keep\nINVARIANT Inv",
             "evaluation",
             76,
+            (2, 2, 2),
             76,
+            (2, 3),
+            &["x = 0", "x = 1"][..],
         ),
         (
             "Pruned",
@@ -37,7 +42,10 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
             "CONSTRAINT Keep\nINVARIANT Inv",
             "evaluation",
             75,
+            (1, 2, 1),
             76,
+            (1, 3),
+            &["x = 0", "x = 1"],
         ),
         (
             "Constraint",
@@ -45,7 +53,10 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
             "CONSTRAINT Keep",
             "next_evaluation",
             75,
+            (1, 2, 1),
             255,
+            (1, 3),
+            &["x = 0", "x = 1"],
         ),
         (
             "ActionConstraint",
@@ -53,7 +64,10 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
             "CONSTRAINT Keep\nACTION_CONSTRAINT Act",
             "next_evaluation",
             75,
+            (2, 3, 2),
             255,
+            (2, 4),
+            &["x = 0", "x = 1", "x = 2"],
         ),
         (
             "Init",
@@ -61,7 +75,10 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
             "",
             "init_evaluation",
             75,
+            (1, 1, 1),
             75,
+            (0, 0),
+            &[],
         ),
     ];
     let keys = [
@@ -71,7 +88,7 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
         ("StateBool", "(x = 1)"),
         ("StateSet", "{x}"),
     ];
-    for (site, defs, cfg, error, bfs, dfid) in sites {
+    for (site, defs, cfg, error, bfs, counts, dfid, dfid_counts, trace) in sites {
         for (kind, key) in keys {
             let name = format!("Get{kind}{site}");
             let (tla, cfg) = write_spec(
@@ -83,11 +100,25 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
             for backend in BACKENDS {
                 for mode in modes(dir.path(), &name) {
                     let (code, v) = check(&tla, &cfg, backend, &mode);
-                    assert_eq!(code, Some(bfs), "{name} {mode:?} {backend}: {v}");
-                    assert_eq!(v["error"]["kind"], error, "{name} {mode:?} {backend}: {v}");
+                    let at = format!("{name} {mode:?} {backend}");
+                    if forced(backend) || !mode.is_empty() {
+                        Decline::RegisterOrder.assert(&at, code, &v);
+                        continue;
+                    }
+                    Answer::new(bfs, counts).trace(trace).assert(&at, code, &v);
+                    assert_eq!(v["error"]["kind"], error, "{at}: {v}");
                 }
                 let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "3".into()]);
-                assert_eq!(code, Some(dfid), "{name} dfid {backend}: {v}");
+                let at = format!("{name} dfid {backend}");
+                if forced(backend) {
+                    Decline::RegisterOrder.assert(&at, code, &v);
+                    continue;
+                }
+                // TLC prints no depth here
+                let (distinct, generated, depth) = stopped_counts(&v);
+                assert_eq!((distinct, generated), dfid_counts, "{at}: {v}");
+                let answer = Answer::new(dfid, (distinct, generated, depth)).trace(trace);
+                answer.assert(&at, code, &v);
             }
         }
     }
@@ -112,12 +143,12 @@ fn a_key_that_prints_is_evaluated_once() {
     );
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        assert_eq!(
-            v["prints"],
-            serde_json::json!(["<<\"c\", 1>>  \"-Dnope\""]),
-            "{backend}: {v}"
-        );
+        if forced(backend) {
+            Decline::RegisterOrder.assert(backend, code, &v);
+        } else {
+            let answer = Answer::new(0, (1, 2, 1)).prints(&["<<\"c\", 1>>  \"-Dnope\""]);
+            answer.assert(backend, code, &v);
+        }
     }
 }
 

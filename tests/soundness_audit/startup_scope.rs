@@ -7,6 +7,7 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
     BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
@@ -202,7 +203,8 @@ Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
 }
 
 /// An inline write runs after the checker starts. A numeric write fails to fold, so
-/// TLC retries its whole definition at each use, including preceding named writes
+/// TLC retries its whole definition at each use, including preceding named writes. A compiled
+/// search is granted no writes, so it declines an invariant that makes one
 #[test]
 fn a_register_write_at_use_reaches_the_checker() {
     for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -219,15 +221,21 @@ ASSUME Write /\ TLCGet("s:d") = 3"#,
         let body = r"Write == TLCSet(1, 3)
 Inv == Write
 ASSUME TLCGetOrDefault(1, 0) = 0";
-        let v = register_case(backend, body, INV_CFG, 0);
-        assert_eq!(counts(&v), (1, 2, 1), "{v}");
-
-        let body = r"Write == TLCSet(1, 3)
+        let violating = r"Write == TLCSet(1, 3)
 Inv == Write /\ FALSE";
-        let v = register_case(backend, body, INV_CFG, 12);
+        if forced(backend) {
+            for body in [body, violating] {
+                let v = register_case(backend, body, INV_CFG, 1);
+                Decline::Effects.assert(&format!("{backend}: {body}"), Some(1), &v);
+            }
+            continue;
+        }
+        let v = register_case(backend, body, INV_CFG, 0);
+        Answer::new(0, (1, 2, 1)).assert(backend, Some(0), &v);
+
+        let v = register_case(backend, violating, INV_CFG, 12);
+        Answer::initial(12, &["x = 0"]).assert(backend, Some(12), &v);
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
-        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{v}");
-        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
     }
 }
 
@@ -617,7 +625,8 @@ fn an_extended_constant_substituted_by_unseeded_random_draw_checks_on_tier0() {
 /// Closed subexpressions inside parameterized operators that call `TLCSet` or `PrintT` must
 /// not be memoized across calls in `ASSUME`, `Init` or `Next` (confirmed with TLC: `Inc`
 /// exits 0 with 1 distinct, 2 generated; `Say` exits 0 with 2 distinct, 2 generated and
-/// prints `"hi"` four times)
+/// prints `"hi"` four times). The compiled searches may print nothing, so they decline `Say`
+/// once the ASSUME has printed twice
 #[test]
 fn closed_node_memoization_preserves_assume_tlcset_and_print() {
     let inc = "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\nInc(k) == (\\A i \\in {1} : TLCSet(1, TLCGetOrDefault(1, 0) + 1)) /\\ k = k\nASSUME Inc(1) /\\ Inc(2) /\\ TLCGet(1) = 2\nInit == x = 0\nNext == x' = x\n====\n";
@@ -637,13 +646,12 @@ fn closed_node_memoization_preserves_assume_tlcset_and_print() {
             "--json",
         ]);
         let (code, v) = (out.status.code(), json(&out));
-        assert_eq!(code, Some(0), "{b}: {v}");
-        assert_eq!(counts(&v), (2, 2, 2), "{b}: {v}");
-        assert_eq!(
-            v["prints"],
-            serde_json::json!(["\"hi\"", "\"hi\"", "\"hi\"", "\"hi\""]),
-            "{b}: {v}"
-        );
+        if forced(b) {
+            Decline::Effects.assert_after(b, code, &v, &["\"hi\"", "\"hi\""]);
+            continue;
+        }
+        let answer = Answer::new(0, (2, 2, 2)).prints(&["\"hi\""; 4]);
+        answer.assert(b, code, &v);
     }
 }
 

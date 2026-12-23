@@ -10,6 +10,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -641,6 +642,8 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             "incomplete_successor",
             75,
             (2, 1, 0, 1),
+            // TLC rebuilds the second state after the register changed, and fails to show it
+            &["x = 0, y = 0", "x = 1, y = null"][..],
         ),
         (
             "StopAfterWrite8",
@@ -649,10 +652,11 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             "next_evaluation",
             255,
             (1, 1, 0, 1),
+            &["x = 0, y = 0"],
         ),
     ];
     for b in BACKENDS {
-        for (name, then, other, kind, exit, totals) in cases {
+        for (name, then, other, kind, exit, totals, trace) in cases {
             let tla = format!(
                 "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
                  Init == x = 0 /\\ y = 0 /\\ TLCSet(0, 0)\n\
@@ -672,6 +676,13 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             ]);
             let v = json(&out);
             let at = format!("{name} {b}: {v}");
+            if forced(b) {
+                Decline::RegisterOrder.assert(&at, out.status.code(), &v);
+                continue;
+            }
+            let (generated, distinct, _, depth) = totals;
+            let answer = Answer::new(exit, (distinct, generated, depth)).trace(trace);
+            answer.assert(&at, out.status.code(), &v);
             // TLC 2.19 exits 255 on StopAfterWrite8's division by zero, which the Integers
             // module raises
             assert_eq!(out.status.code(), Some(exit), "{at}");

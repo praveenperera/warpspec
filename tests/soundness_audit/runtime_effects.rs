@@ -1,5 +1,6 @@
 //! TLC finishes Init or the current parent before honoring a stop request
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{check, modes, tlc, write_spec};
 use std::fs;
@@ -453,12 +454,12 @@ Next == x < 2 /\ x' = x + 1 /\ {guard}TLCSet(1, 0) /\ N /\ TLCGet(1) = 5
         );
         for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
             let (code, v) = check(&tla, &cfg, backend, &[]);
-            if named && matches!(backend, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{v}");
-                assert!(v["error"]["message"].as_str().unwrap().contains("TLCGet"));
+            let at = format!("named {named} on {backend}");
+            if forced(backend) {
+                // the compiled search fixes no order for a register's reads
+                Decline::RegisterOrder.assert(&at, code, &v);
             } else {
-                assert_eq!(code, Some(0), "{v}");
-                assert_eq!(counts(&v), (3, 3, 3));
+                Answer::new(0, (3, 3, 3)).assert(&at, code, &v);
                 assert_eq!(v["stats"]["queue"], 0);
             }
         }

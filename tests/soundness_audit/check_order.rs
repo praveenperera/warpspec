@@ -2,22 +2,22 @@
 //! gives, a repeat too, before the repeat is dropped, so its `TLCSet` runs each time; and a
 //! step's `[][A]_v` PROPERTY and ACTION_CONSTRAINT read `TLCGet("level")` as the level of the
 //! state the step leaves, where an invariant and a CONSTRAINT read the new state's
-//! (TLC 2026.11.28)
+//! (TLC 2026.11.28). No compiled search fixes the order the registers and the level are read
+//! in, so one asked for by name declines
 
 use serde_json::json;
 
+use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
 use crate::support::{Expect, Tlc, assert_every_run};
 
 #[test]
 fn the_constraint_runs_on_a_repeated_initial_state() {
     // TLC: exit 12, 3 generated, 2 distinct, Safe at x = 1
     let step = [json!({ "x": 0 }), json!({ "x": 1 })];
-    let want = Expect {
-        // the compiled model checks a CONSTRAINT that sets a register only on exact storage
-        compact: Tlc::Stopped("runner"),
-        ..Expect::everywhere(Tlc::Violated("Safe", &step))
-    };
-    assert_every_run("DupInitSwallow", &[], &want);
+    let want = Tlc::Violated("Safe", &step);
+    let answer = Answer::new(12, (2, 3, 2)).trace(&["x = 0", "x = 1"]);
+    let why = Decline::RegisterOrder;
+    assert_every_run_declined("DupInitSwallow", &[], why, want, &answer);
 }
 
 #[test]
@@ -26,12 +26,10 @@ fn next_tests_its_later_branches_once_every_variable_is_assigned() {
     // first runs, and the register is 2, not 3, at the first x = 2 (TLC: exit 12 on
     // 0 -> 1 -> 2; under -nowarning it walks both, exit 0, 5 generated, 3 distinct)
     let climb = [json!({ "x": 0 }), json!({ "x": 1 }), json!({ "x": 2 })];
-    let want = Expect {
-        // --compact and --spill check a register writer's invariants out of TLC's order
-        compact: Tlc::Stopped("runner"),
-        ..Expect::everywhere(Tlc::Violated("Inv", &climb))
-    };
-    assert_every_run("AfterAssigned", &[], &want);
+    let want = Tlc::Violated("Inv", &climb);
+    let answer = Answer::new(12, (3, 3, 3)).trace(&["x = 0", "x = 1", "x = 2"]);
+    let why = Decline::RegisterOrder;
+    assert_every_run_declined("AfterAssigned", &[], why, want, &answer);
 }
 
 #[test]
@@ -59,6 +57,8 @@ fn a_step_reads_the_level_of_the_state_it_leaves() {
     // `ACTION_CONSTRAINT TLCGet("level") = 1` keeps 0 -> 1, and x = 2, which it prunes,
     // still fails its invariant (TLC: exit 12)
     let climb = [json!({ "x": 0 }), json!({ "x": 1 }), json!({ "x": 2 })];
-    let want = Expect::everywhere(Tlc::Violated("Safe", &climb));
-    assert_every_run("ActionConstraintLevel", &[], &want);
+    let want = Tlc::Violated("Safe", &climb);
+    let answer = Answer::new(12, (2, 3, 2)).trace(&["x = 0", "x = 1", "x = 2"]);
+    let why = Decline::RegisterOrder;
+    assert_every_run_declined("ActionConstraintLevel", &[], why, want, &answer);
 }

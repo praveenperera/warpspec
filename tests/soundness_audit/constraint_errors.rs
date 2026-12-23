@@ -6,6 +6,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
@@ -63,16 +64,17 @@ fn a_constraint_error_after_a_violating_initial_state_reports_the_violation() {
 }
 
 /// Prints emitted inside a CONSTRAINT before an assertion error on the first or a later
-/// initial state must be preserved alongside exit 75 (`init_evaluation`), as TLC prints them
+/// initial state must be preserved alongside exit 75 (`init_evaluation`), as TLC prints them.
+/// A compiled search asked for by name is granted no effects, so it declines
 #[test]
 fn a_constraint_error_preserves_pre_error_prints() {
     let first = "---- MODULE CP1 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 1\nNext == UNCHANGED x\nCon == PrintT(x) /\\ Assert(FALSE, \"constraint failed\")\n====\n";
     let later = "---- MODULE CP2 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nCon == PrintT(x) /\\ (IF x = 1 THEN Assert(FALSE, \"constraint failed\") ELSE TRUE)\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
     for b in BACKENDS {
-        for (name, tla, want_prints) in [
-            ("CP1", first, serde_json::json!(["1"])),
-            ("CP2", later, serde_json::json!(["0", "1"])),
+        for (name, tla, want) in [
+            ("CP1", first, Answer::new(75, (0, 1, 1)).prints(&["1"])),
+            ("CP2", later, Answer::new(75, (1, 2, 1)).prints(&["0", "1"])),
         ] {
             let dir = tempdir().unwrap();
             let (p, c) = write_spec(dir.path(), name, tla, cfg);
@@ -86,9 +88,13 @@ fn a_constraint_error_preserves_pre_error_prints() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(75), "{name} on {b}: {v}");
+            let at = format!("{name} on {b}");
+            if forced(b) {
+                Decline::Effects.assert(&at, out.status.code(), &v);
+                continue;
+            }
+            want.assert(&at, out.status.code(), &v);
             assert_eq!(v["error"]["kind"], "init_evaluation", "{name} on {b}: {v}");
-            assert_eq!(v["prints"], want_prints, "{name} on {b}: {v}");
         }
     }
 }

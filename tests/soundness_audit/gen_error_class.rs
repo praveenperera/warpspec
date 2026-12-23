@@ -18,9 +18,233 @@
 use serde_json::Value;
 
 use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{
+    Expect, Tlc, Verdict, assert_every_run, assert_verdict_past, check, check_fixture_with,
+    check_modes, stop_totals, stopped_counts, write_spec,
+};
 
 const ALL_BACKENDS: [&str; 4] = [AUTO_COLD, "jit", "rustc", "interp"];
+
+/// Why a compiled search asked for by name declines a model whose answer TLC takes from Java
+/// internals, or from the order it explores states in, which the interpreter alone follows
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Decline {
+    /// It reads TLC's registers, level or statistics as the search runs
+    RegisterOrder,
+    /// It prints, sets a register or writes a file as the search runs
+    Effects,
+    /// It shows the text of a value, which TLC builds from its Java class
+    JavaText,
+    /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
+    /// for its operands
+    JavaMethod(&'static str),
+    /// It passes a LAMBDA to an operator TLC computes in Java, which the refusal does not name
+    LambdaJavaMethod,
+    /// It builds a set whose members TLC cannot all compare
+    MixedSet,
+    /// It tests membership in a set TLC holds unlisted, whose own test may fail
+    LazyMembership,
+}
+
+impl Decline {
+    /// What the refusal says
+    fn message(self) -> String {
+        match self {
+            Self::RegisterOrder => {
+                "TLCGet reads TLC's registers or statistics, whose order no compiled search fixes"
+                    .to_string()
+            }
+            Self::Effects => "the compilation is granted no effects".to_string(),
+            Self::JavaText => "shows a set, sequence, record or function, whose text TLC builds \
+                               from its Java class"
+                .to_string(),
+            Self::JavaMethod(name) => {
+                format!("{name}, a Java method without a proven operand plan")
+            }
+            Self::LambdaJavaMethod => "): a Java method without a proven operand plan".to_string(),
+            Self::MixedSet => "TLC's order cannot compare every pair of its members".to_string(),
+            Self::LazyMembership => "membership in a lazy set whose member test may differ from \
+                                     a comparison with the listed members"
+                .to_string(),
+        }
+    }
+
+    /// Asserts the check labeled `at`, which exited with `code` and reported `v`, declined for
+    /// this reason before giving any part of an answer
+    pub(crate) fn assert(self, at: &str, code: Option<i32>, v: &Value) {
+        self.assert_after(at, code, v, &[]);
+    }
+
+    /// Asserts as [`Decline::assert`] does, where the spec's startup printed `startup` first
+    pub(crate) fn assert_after(self, at: &str, code: Option<i32>, v: &Value, startup: &[&str]) {
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(&self.message()), "{at}: {self:?}: {v}");
+        for part in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+            assert!(v[part].is_null(), "{at}: {part}: {v}");
+        }
+        assert_eq!(v["prints"], serde_json::json!(startup), "{at}: {v}");
+    }
+
+    /// Asserts `warpspec tlc`, labeled `at`, exited with `code` and printed `text`, declining
+    /// for this reason with no verdict or counts
+    pub(crate) fn assert_tlc(self, at: &str, code: Option<i32>, text: &str) {
+        assert_eq!(code, Some(1), "{at}: {text}");
+        assert!(text.contains(&self.message()), "{at}: {self:?}: {text}");
+        for part in ["states generated", "is violated", "State 1:"] {
+            assert!(!text.contains(part), "{at}: {part}: {text}");
+        }
+    }
+}
+
+/// TLC's whole answer for a model, which the default cold check must give wherever a compiled
+/// search asked for by name declines
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Answer<'a> {
+    pub(crate) exit: i32,
+    /// The distinct and generated states and the depth, where the search ended or stopped, or
+    /// `None` where an initial state failed its check, which TLC reports with no counts
+    pub(crate) counts: Option<(u64, u64, u64)>,
+    pub(crate) prints: &'a [&'a str],
+    /// Each state of the behavior shown, as its variables in name order, `x = 0, y = 1`
+    pub(crate) trace: &'a [&'a str],
+}
+
+impl<'a> Answer<'a> {
+    /// The answer that prints nothing and shows no behavior
+    pub(crate) fn new(exit: i32, counts: (u64, u64, u64)) -> Self {
+        Self {
+            exit,
+            counts: Some(counts),
+            prints: &[],
+            trace: &[],
+        }
+    }
+
+    /// The answer where the initial state `state` fails its check
+    pub(crate) fn initial(exit: i32, state: &'a [&'a str; 1]) -> Self {
+        Self {
+            exit,
+            counts: None,
+            prints: &[],
+            trace: state,
+        }
+    }
+
+    /// This answer showing the behavior `trace`
+    pub(crate) fn trace(self, trace: &'a [&'a str]) -> Self {
+        Self { trace, ..self }
+    }
+
+    /// This answer printing `prints`
+    pub(crate) fn prints(self, prints: &'a [&'a str]) -> Self {
+        Self { prints, ..self }
+    }
+
+    /// Asserts the check labeled `at`, which exited with `code` and reported `v`, gave it
+    pub(crate) fn assert(&self, at: &str, code: Option<i32>, v: &Value) {
+        assert_eq!(code, Some(self.exit), "{at}: {v}");
+        match self.counts {
+            Some(counts) => assert_eq!(stopped_counts(v), counts, "{at}: {v}"),
+            None => {
+                assert!(v["stats"].is_null(), "{at}: {v}");
+                assert!(stop_totals(v).is_null(), "{at}: {v}");
+            }
+        }
+        assert_eq!(v["prints"], serde_json::json!(self.prints), "{at}: {v}");
+        let trace: Vec<String> = v["trace"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|state| {
+                let mut shown: Vec<String> = state["tla"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{at}: a state without values: {v}"))
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {}", value.as_str().unwrap_or("?")))
+                    .collect();
+                shown.sort();
+                shown.join(", ")
+            })
+            .collect();
+        assert_eq!(trace, self.trace, "{at}: {v}");
+    }
+}
+
+/// Whether a test names `backend` as a compiled search, which never falls back
+pub(crate) fn forced(backend: &str) -> bool {
+    matches!(backend, "jit" | "rustc")
+}
+
+/// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `answer` on the
+/// default cold check and the interpreter
+pub(crate) fn assert_answers(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    answer: &Answer<'_>,
+) {
+    for backend in [AUTO_COLD, "interp"] {
+        for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
+            answer.assert(&format!("{what} on {at}"), code, &v);
+        }
+    }
+}
+
+/// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want`, and the whole
+/// `answer`, on the default cold check, and that each compiled search asked for by name
+/// declines it for `why` in every storage mode
+pub(crate) fn assert_verdict_declined(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    why: Decline,
+    want: Verdict,
+    answer: &Answer<'_>,
+) {
+    assert_verdict_past(what, tla, cfg, others, Verdict::Refused, want);
+    assert_answers(what, tla, cfg, others, answer);
+    for backend in ["jit", "rustc"] {
+        for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
+            why.assert(&format!("{what} on {at}"), code, &v);
+        }
+    }
+}
+
+/// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
+/// whole `answer`, on the interpreter and the default backend, and that each compiled search
+/// asked for by name declines it for `why`
+pub(crate) fn assert_every_run_declined(
+    module: &str,
+    extra: &[&str],
+    why: Decline,
+    want: Tlc,
+    answer: &Answer<'_>,
+) {
+    let expect = Expect {
+        tier0: want,
+        ..Expect::everywhere(Tlc::Refused)
+    };
+    for backend in ALL_BACKENDS {
+        let args: Vec<String> = [&["--cpu-backend", backend][..], extra]
+            .concat()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (code, v) = check_fixture_with(module, &args);
+        let at = format!("{module} {extra:?} on {backend}");
+        if forced(backend) {
+            why.assert(&at, code, &v);
+        } else {
+            answer.assert(&at, code, &v);
+        }
+    }
+    assert_every_run(module, extra, &expect);
+}
 
 fn xs(v: &Value) -> Vec<i64> {
     v["trace"]

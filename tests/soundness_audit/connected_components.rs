@@ -11,8 +11,12 @@
 //! so such a graph is refused too. Every verdict was checked against TLC 2026.11.28 with
 //! CommunityModules
 
+use crate::gen_error_class::{Answer, Decline, assert_verdict_declined, forced};
 use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
+
+/// The Java override no compiled search has a proven operand order for
+const COMPONENTS: Decline = Decline::JavaMethod("UndirectedGraphs!ConnectedComponents");
 
 /// The module `M` checking `Inv == inv` on one state, with the model values `m1` and `m2`
 fn constant(inv: &str) -> String {
@@ -162,12 +166,19 @@ fn compound_nodes_and_endpoints_are_refused() {
     }
 }
 
-/// A mixed function domain fails during construction before the graph is read
+/// A mixed function domain fails during construction before the graph is read. The compiled
+/// searches have no proven operand order for the Java method, so they decline
 #[test]
 fn a_mixed_function_domain_fails_before_graph_conversion() {
     let inv = "ConnectedComponents([node |-> {[k \\in {1, \"x\"} |-> 0]}, edge |-> {{[k \\in {1, \"x\"} |-> 0]}}]) = {{[k \\in {1, \"x\"} |-> 0]}}";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in check_modes(&constant(inv), CONSTANT_CFG, &[], b) {
+            if forced(b) {
+                COMPONENTS.assert(&at, code, &v);
+                continue;
+            }
+            let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
+            answer.assert(&at, code, &v);
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert!(
@@ -305,7 +316,7 @@ fn graph_functions_with_keys_that_are_no_strings_are_refused() {
 /// Graphs' `AreConnectedIn` reads its graph with the same `toRcd` (exit 75 on a model value
 /// among the keys), so such a graph function stops or is refused, never answering, while a
 /// graph function a state picks the edges of, with an extra string key, answers as TLC does
-/// (exit 0, 2 distinct, 3 generated)
+/// (exit 0, 2 distinct, 3 generated) wherever the interpreter runs it
 #[test]
 fn are_connected_in_reads_graph_functions_as_tlc_does() {
     let module = |inv: &str| {
@@ -325,7 +336,10 @@ fn are_connected_in_reads_graph_functions_as_tlc_does() {
         }
     }
     let inv = "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) = (x = 1)";
-    assert_verdict(inv, &module(inv), cfg, &[], Verdict::Ok(2, 3));
+    let why = Decline::JavaMethod("Graphs!AreConnectedIn");
+    let want = Verdict::Ok(2, 3);
+    let answer = Answer::new(0, (2, 3, 2));
+    assert_verdict_declined(inv, &module(inv), cfg, &[], why, want, &answer);
 }
 
 /// TLC checks the full constant graph domain before it reads node and edge

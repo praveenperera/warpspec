@@ -6,6 +6,7 @@
 
 use serde_json::json;
 
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Expect, Tlc, arg, assert_every_run, assert_promoted, write_spec};
 
@@ -147,10 +148,13 @@ Next ==\n\
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{b}: {v}");
+        if forced(b) {
+            Decline::JavaText.assert(b, out.status.code(), &v);
+            continue;
+        }
+        let answer = Answer::new(0, (2, 3, 2)).prints(&want_prints);
+        answer.assert(b, out.status.code(), &v);
         assert_eq!(v["result"], "ok", "{b}: {v}");
-        assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
-        assert_eq!(v["prints"], json!(want_prints), "{b}: {v}");
     }
 
     let amb_tla = "---- MODULE PrintAmbiguousIntSetAudit ----\n\
