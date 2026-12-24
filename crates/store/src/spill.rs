@@ -13,7 +13,8 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -439,14 +440,24 @@ pub fn as_bytes_mut(w: &mut [u64]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast(), std::mem::size_of_val(w)) }
 }
 
+/// Creates a directory of the caller's own under `root`, `warpspec-spill-<pid>-<nanos>-<n>`.
+/// `warpspec check` removes those of a runner that dies of a signal, by the name up to the pid
+pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
+    // one search makes several at once, so the clock alone may not tell them apart
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(root)?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("warpspec-spill-{}-{nanos}-{n}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
 impl Store {
     /// A store in a new directory of its own under `cfg.dir`, sorting and looking up across
     /// `threads`
     pub fn new(cfg: &Config, threads: usize) -> Result<Self> {
-        std::fs::create_dir_all(&cfg.dir).map_err(|e| eyre!("--spill {}: {e}", cfg.dir.display()))?;
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = cfg.dir.join(format!("warpspec-spill-{}-{nanos}", std::process::id()));
-        std::fs::create_dir(&dir).map_err(|e| eyre!("--spill {}: {e}", dir.display()))?;
+        let dir = own_dir(&cfg.dir).map_err(|e| eyre!("--spill {}: {e}", cfg.dir.display()))?;
         Ok(Self { dir, budget: cfg.ram, used: 0, seq: 0, runs: Vec::new(), threads: threads.max(1), stats: Stats::default() })
     }
 
@@ -2227,6 +2238,26 @@ mod tests {
             },
             2,
         );
+    }
+
+    #[test]
+    fn stores_made_at_once_share_a_spill_directory() {
+        let cfg = Config { dir: dir("at-once"), ram: 0 };
+        let mut held = Vec::new();
+        for _ in 0..100 {
+            held.push((Pages::new(1, Some(&cfg)).unwrap(), DiscoveryRuns::new(&cfg).unwrap(), Store::new(&cfg, 1).unwrap()));
+        }
+        // the clock may give every name another time, so the last part alone must differ
+        let last = |e: std::io::Result<std::fs::DirEntry>| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            assert!(name.starts_with(&format!("warpspec-spill-{}-", std::process::id())), "{name}");
+            name.rsplit_once('-').unwrap().1.to_owned()
+        };
+        let names: std::collections::BTreeSet<_> = cfg.dir.read_dir().unwrap().map(last).collect();
+        assert_eq!(names.len(), 300);
+        drop(held);
+        assert_eq!(cfg.dir.read_dir().unwrap().count(), 0);
+        std::fs::remove_dir(&cfg.dir).unwrap();
     }
 
     /// Runs in memory and in files, merged and looked up, against a set that holds the same

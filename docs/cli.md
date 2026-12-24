@@ -132,7 +132,7 @@ warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --traces 2000
 warpspec tlc -generate num=2,file=walk,stats=off -depth 30 tests/specs/Jugs
 ```
 
-`--simulate` checks each successor of the chosen action in order before it picks one to follow. `--generate` checks a drawn candidate and retries if a constraint removes it. Both check invariants and properties before state and action constraints. If no successor remains, a deadlock ends the run with exit 11 unless deadlock checking is off. A completed sample says nothing about behaviors that were not checked.
+`--simulate` checks each successor of the chosen action in order before it picks one to follow. `--generate` checks a drawn candidate and retries if a constraint removes it. A compiled walk stops as unsupported, and automatic selection uses the interpreter, when a constraint raises an error, a successor does not fit the encoding, or Next raises an error before later choices of the same action, since it cannot tell what else could be drawn. Both check invariants and properties before state and action constraints. If no successor remains, a deadlock ends the run with exit 11 unless deadlock checking is off. A completed sample says nothing about behaviors that were not checked.
 
 Behavior numbers start at zero. Keep the mode, seed, depth, trace count and optional `--aril` unchanged for replay. Each behavior has its own SplitMix64 stream. A positive aril changes this stream, not the seed for startup. The first failure in behavior order wins, even with several workers. JSON reports the number in `simulation.failing_trace`. Replay cannot reproduce model draws or register writes shared between behaviors. Generation stops if candidate effects cannot be isolated.
 

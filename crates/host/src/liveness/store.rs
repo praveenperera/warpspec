@@ -20,7 +20,6 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use color_eyre::eyre::{Result, eyre};
 
@@ -111,9 +110,9 @@ pub struct LiveSpill {
     pub ram: u64,
 }
 
-/// A directory of the run's own under the spill root, `warpspec-spill-<pid>-<nanos>` as the
-/// spill tier names its own, so `warpspec check` removes it when the runner dies of a signal.
-/// Each file is unlinked once created, and the directory is removed when dropped
+/// A directory of the run's own under the spill root, named as the spill tier names its own, so
+/// `warpspec check` removes it when the runner dies of a signal. Each file is unlinked once
+/// created, and the directory is removed when dropped
 struct SpillDir {
     path: PathBuf,
     seq: Cell<u64>,
@@ -121,12 +120,7 @@ struct SpillDir {
 
 impl SpillDir {
     fn new(root: &Path) -> Result<Self> {
-        std::fs::create_dir_all(root).map_err(|e| eyre!("liveness spill directory {}: {e}", root.display()))?;
-        // the checks' workers each make one, so the clock alone may not tell them apart
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let path = root.join(format!("warpspec-spill-{}-{nanos}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir(&path).map_err(|e| eyre!("liveness spill directory {}: {e}", path.display()))?;
+        let path = warpspec_store::spill::own_dir(root).map_err(|e| eyre!("liveness spill directory {}: {e}", root.display()))?;
         Ok(Self { path, seq: Cell::new(0) })
     }
 
