@@ -588,7 +588,7 @@ impl StartupSnapshot {
             config: CheckerOptions {
                 integers: prog.integers,
                 after_assigned: prog.after_assigned,
-                workers: prog.workers,
+                workers: prog.tlc_workers,
                 fp: prog.fp,
                 seed: prog.seed,
                 check_deadlock: prog.check_deadlock,

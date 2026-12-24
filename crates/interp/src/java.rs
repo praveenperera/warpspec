@@ -2437,7 +2437,7 @@ impl<'p> Machine<'p> {
         if self.stage.get() == Stage::Startup {
             return Value::fun(Vec::new(), Dom::Listed, budget);
         }
-        let workers = self.prog.workers.max(1);
+        let workers = self.prog.tlc_workers.max(1);
         if matches!(&*self.context(), crate::execution::Context::Running) && workers > 1 {
             return Err(Fault::unsupported(
                 "_Possible!_Counts during search with multiple workers",

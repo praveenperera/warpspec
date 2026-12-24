@@ -1853,7 +1853,7 @@ pub(crate) fn search_counts(m: &Machine<'_>, stats: &Stats) -> SearchCounts {
 
 /// How many workers TLC runs the check on
 fn tlc_workers(m: &Machine<'_>) -> NonZeroU32 {
-    NonZeroU32::new(m.prog.workers).unwrap_or(NonZeroU32::MIN)
+    NonZeroU32::new(m.prog.tlc_workers).unwrap_or(NonZeroU32::MIN)
 }
 
 /// How the interpreter's search ended, as TLC's finalizer rule reads it

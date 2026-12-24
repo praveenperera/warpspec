@@ -224,7 +224,8 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         matches!(table, Keys::Exact).then_some(CpuOnly::NoDenseBitmap),
         frontier.is_some().then_some(CpuOnly::Frontier),
         (slots.is_some() && !matches!(table, Keys::Compact(_))).then_some(CpuOnly::Slots),
-        (workers > 1).then_some(CpuOnly::Threads),
+        (workers > 1 && r.options.worker_choice == interp::WorkerChoice::Requested)
+            .then_some(CpuOnly::Threads),
     ]
     .into_iter()
     .flatten()

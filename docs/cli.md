@@ -260,7 +260,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 |---|---|
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
 | `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on the interpreter and the rest on the GPU when one can run it, else on the Cranelift JIT ([the interpreter](#the-interpreter-and-the-cpu-backends)), `interp` runs the interpreter alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
-| `--threads N\|auto` | CPU threads (default 1, `auto` selects one per core) |
+| `--threads N\|auto` | CPU threads (default `auto`, one per core). Giving more than one also sets the number of TLC workers the spec sees and keeps the search on the CPU. The default leaves the GPU available, and the spec sees one worker on any machine |
 | `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the GPU when it can, or on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |

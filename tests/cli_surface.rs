@@ -685,6 +685,167 @@ fn backend_environment_and_precedence() {
     assert_eq!(r["cpu_backend"], "jit");
 }
 
+/// A check on the CPU fills the machine's cores by default, while `warpspec tlc` keeps TLC's
+/// one worker unless `-workers` asks for more
+#[test]
+fn checks_default_to_a_worker_per_core_and_tlc_to_one() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let dir = model();
+    for engine in ["interp", "jit"] {
+        for (flags, threads) in [
+            (&[][..], cores),
+            (&["--threads", "auto"], cores),
+            (&["--threads", "1"], 1),
+        ] {
+            let r = run(
+                check(&dir)
+                    .args(["--cpu", "--cpu-backend", engine])
+                    .args(flags),
+                0,
+            );
+            assert_eq!(r["threads"], threads, "{engine} {flags:?}: {r}");
+            assert_eq!(r["stats"]["generated"], 4, "{r}");
+            assert_eq!(r["stats"]["distinct"], 3, "{r}");
+        }
+    }
+    for (flags, workers) in [
+        (&[][..], "1 worker ".to_owned()),
+        (&["-workers", "3"], "3 workers ".to_owned()),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .arg("tlc")
+            .args(flags)
+            .args(["-deadlock", "Ring.tla"])
+            .env("WARPSPEC_CPU_BACKEND", "interp")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(
+            text.contains(&format!("Model-Checking with {workers}on the CPU")),
+            "{text}"
+        );
+        assert!(
+            text.contains("4 states generated, 3 distinct states found"),
+            "{text}"
+        );
+    }
+}
+
+/// The threads a check picks for itself only speed it up: a finalizer reads the totals and the
+/// worker count of TLC's one worker, as with `--threads 1`, where threads the user asked for
+/// are TLC's workers and leave the totals of a failure to their schedule
+#[test]
+fn default_threads_keep_the_answer_of_one_tlc_worker() {
+    const SPEC: &str = r#"---- MODULE Ring ----
+EXTENDS Naturals, TLC
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+Next == \/ x < 60 /\ x' = x + 1 /\ y' = y
+        \/ y < 60 /\ y' = y + 1 /\ x' = x
+Inv == vars # <<40, 45>>
+Total == [generated |-> TLCGet("generated"), distinct |-> TLCGet("distinct"),
+          queue |-> TLCGet("queue"), worker |-> TLCGet("config").worker]
+Show == [x |-> x, total |-> Total.distinct]
+Post == PrintT(Total)
+====
+"#;
+    let dir = model();
+    fs::write(dir.path().join("Ring.tla"), SPEC).unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for finalizer in ["POSTCONDITION Post", "ALIAS Show"] {
+        fs::write(dir.path().join("Ring.cfg"), format!("{cfg}{finalizer}\n")).unwrap();
+        for engine in ["interp", "jit"] {
+            let check = |threads: &[&str], code| {
+                let args = ["--cpu", "--cpu-backend", engine];
+                run(check(&dir).args(args).args(threads), code)
+            };
+            let one = check(&["--threads", "1"], 12);
+            let default = check(&[], 12);
+            assert_eq!(one["result"], "violation", "{one}");
+            assert_eq!(one["stats"]["distinct"], 3076, "{one}");
+            for key in ["result", "prints", "postcondition", "trace"] {
+                assert_eq!(default[key], one[key], "{engine} {finalizer} {key}");
+            }
+            for key in ["generated", "distinct", "queue"] {
+                assert_eq!(default["stats"][key], one["stats"][key], "{engine} {key}");
+            }
+            let two = check(&["--threads", "2"], 1);
+            assert_eq!(two["error"]["reason"], "unsupported", "{two}");
+            assert!(two["stats"].is_null(), "{two}");
+        }
+    }
+}
+
+/// Only threads the user asked for keep a check off the GPU: the default leaves it a
+/// candidate, and still fills the cores of a check that falls back to the CPU
+#[test]
+fn default_threads_leave_the_gpu_a_candidate() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let dir = model();
+    let off_gpu =
+        |args: &[&str], code| run(check(&dir).args(args).env("WARPSPEC_NO_GPU", "1"), code);
+    let named = |blocker: &Value| blocker["subject"]["name"].clone();
+    for (flags, eligible) in [(&[][..], true), (&["--threads", "2"], false)] {
+        let out = check(&dir)
+            .arg("--gpu-report")
+            .args(flags)
+            .env("WARPSPEC_NO_GPU", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["eligible"], eligible, "{flags:?}: {report}");
+        let blockers: Vec<_> = report["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(named)
+            .collect();
+        assert_eq!(
+            blockers,
+            flags.first().into_iter().copied().collect::<Vec<_>>()
+        );
+    }
+
+    // with no device, the machine is what stops a default --gpu check
+    for (flags, blocker) in [
+        (&["--gpu"][..], "WARPSPEC_NO_GPU"),
+        (&["--gpu", "--threads", "2"], "--threads"),
+    ] {
+        let r = off_gpu(flags, 1);
+        assert_eq!(r["result"], "stopped", "{r}");
+        assert_eq!(named(&r["gpu_ineligible"]["blockers"][0]), blocker, "{r}");
+        assert!(r["stats"].is_null(), "{r}");
+    }
+    for (flags, blocker, threads) in [
+        (&[][..], "WARPSPEC_NO_GPU", cores),
+        (&["--threads", "2"], "--threads", 2),
+    ] {
+        let r = off_gpu(flags, 0);
+        assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback", "{r}");
+        assert_eq!(named(&r["gpu_ineligible"]["blockers"][0]), blocker, "{r}");
+        assert_eq!(r["backend"], "cpu", "{r}");
+        assert_eq!(r["threads"], threads, "{r}");
+        assert_eq!(r["stats"]["generated"], 4, "{r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{r}");
+    }
+
+    // DFID has one worker, so the default count is not one it ignored
+    let ignored = "--threads is ignored for DFID, which uses one worker";
+    for (flags, noted) in [
+        (&["--dfid", "4"][..], false),
+        (&["--dfid", "4", "--threads", "2"], true),
+    ] {
+        let r = off_gpu(flags, 0);
+        assert_eq!(r["threads"], 1, "{r}");
+        let notes = r["notes"].as_array().unwrap();
+        assert_eq!(notes.contains(&json!(ignored)), noted, "{r}");
+    }
+}
+
 #[test]
 fn cpu_storage_and_depth_are_resolved_before_device_selection() {
     let dir = model();
