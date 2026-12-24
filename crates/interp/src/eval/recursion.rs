@@ -122,7 +122,7 @@ impl Drop for DepthGuard<'_> {
 
 impl<'p> Machine<'p> {
     pub(super) fn early_domain(&self, body: &Expr, sets: &[Value]) -> Option<EarlyDomain<'_>> {
-        self.startup_at.get()?;
+        self.startup.at.get()?;
         let ExprKind::Call(id, _) = &body.kind else {
             return None;
         };
@@ -131,8 +131,11 @@ impl<'p> Machine<'p> {
         if cache.rec_dom.borrow().value().is_some() {
             return None;
         }
-        self.early_domains.borrow_mut().push((owner, sets.to_vec()));
-        Some(EarlyDomain(&self.early_domains))
+        self.startup
+            .early_domains
+            .borrow_mut()
+            .push((owner, sets.to_vec()));
+        Some(EarlyDomain(&self.startup.early_domains))
     }
 
     /// The recursive function `id` as a use of it in `cx` finds it. TLC computes the domain
@@ -195,6 +198,7 @@ impl<'p> Machine<'p> {
         // only the lowered recursive call uses this activation's domain. A cfg
         // substitution that reads the function again constructs a fresh lambda
         let active = self
+            .startup
             .early_domains
             .borrow()
             .iter()

@@ -399,7 +399,7 @@ fn enumerate_actions(
         extra_generated: 0,
         count_compose: true,
         in_compose: false,
-        outer_level: m.level.get(),
+        outer_level: m.search.level.get(),
     };
     let walk = m
         .next_actions()
@@ -456,7 +456,7 @@ pub(crate) fn compose_states<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.level.get(),
+        outer_level: m.search.level.get(),
     };
     e.go(a, env, None, &Act::new("Next"))?;
     Ok(iss)
@@ -487,7 +487,7 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.level.get(),
+        outer_level: m.search.level.get(),
     };
     match e.go(a, &None, None, &Act::new("Init")) {
         Ok(_) => Ok(()),
@@ -530,9 +530,9 @@ pub(crate) fn witnesses<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.level.get(),
+        outer_level: m.search.level.get(),
     };
-    m.with_levels(m.level.get(), Some(1), || {
+    m.with_levels(m.search.level.get(), Some(1), || {
         e.go(a, env, None, &Act::new("Next"))
     })?;
     Ok(())
@@ -570,7 +570,7 @@ pub(crate) fn witnesses_changed<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.level.get(),
+        outer_level: m.search.level.get(),
     };
     let cont = Cont::Changed {
         sub,
@@ -578,7 +578,7 @@ pub(crate) fn witnesses_changed<'p>(
         next: None,
         refuse_partial: true,
     };
-    m.with_levels(m.level.get(), Some(1), || {
+    m.with_levels(m.search.level.get(), Some(1), || {
         e.go(a, env, Some(&cont), &Act::new("Next"))
     })?;
     Ok(found)
@@ -891,6 +891,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 )
             };
             self.m
+                .output
                 .init_diagnostic
                 .replace(Some(crate::check::InitDiagnostic::Predicate {
                     message: message.clone(),
@@ -965,10 +966,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     primed: false,
                     enabled,
                 };
-                self.m.unassigned.set(None);
+                self.m.search.unassigned.set(None);
                 let v0 = self.m.eval(sub, env, &cx0).map_err(|f| {
                     // TLC reads v in the state before the step without naming the operator
-                    if enabled && self.m.unassigned.get().is_some() {
+                    if enabled && self.m.search.unassigned.get().is_some() {
                         f
                     } else {
                         map_partial(cx0.cur, f)
@@ -980,11 +981,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     primed: false,
                     enabled,
                 };
-                self.m.unassigned.set(None);
+                self.m.search.unassigned.set(None);
                 let v1 = self
                     .m
                     .with_levels(next_lvl, None, || self.m.eval(sub, env, &cx1))
-                    .map_err(|f| match (f, self.m.unassigned.get()) {
+                    .map_err(|f| match (f, self.m.search.unassigned.get()) {
                         (Fault::Undefined(_), Some(v)) if enabled => {
                             Fault::Eval(subscript_unassigned(&self.m.prog.hir.vars[v.index()]))
                         }
@@ -1006,7 +1007,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.m.budget().push(out, self.next.clone())?;
                 // TLC's `StateVec.addElement` updates the mutable next-state buffer's level to
                 // `s0.getLevel() + 1` in place, so later choices in A read `level + 1`
-                self.m.next_level.set(Some(self.m.level.get() + 1));
+                self.m
+                    .search
+                    .next_level
+                    .set(Some(self.m.search.level.get() + 1));
                 return Ok(true);
             }
             // Tool.getState collects the action even when the worker rejected a partial state
@@ -1534,7 +1538,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
             )));
         }
-        let cur_lvl = self.m.level.get();
+        let cur_lvl = self.m.search.level.get();
         let outer_next = self.m.next_state_level();
         // TLC's `s0.copyWith(s1)`: every variable already assigned in `s1` (`self.next`) gets
         // its value from `s0` (`self.s`), and every other variable stays unassigned

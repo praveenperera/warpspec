@@ -29,7 +29,7 @@ use std::rc::Rc;
 use crate::action::{Label, witnesses_changed};
 use crate::check::Raised;
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Deferral, Effects, Env, Frame, Machine, Memo, St};
+use crate::eval::{Binding, Closure, Ctx, Deferral, Env, Frame, Machine, Memo, St};
 use crate::list::List;
 use crate::memory::BudgetedVec;
 use crate::value::{self, Value};
@@ -153,9 +153,12 @@ impl EdgeRows {
         self.width = width;
         for bits in [&mut self.values, &mut self.seen] {
             bits.clear();
-            bits.resize(edges.saturating_mul(width), 0, Some(&m.memory), || {
-                "liveness edge rows".into()
-            })?;
+            bits.resize(
+                edges.saturating_mul(width),
+                0,
+                Some(&m.limits.memory),
+                || "liveness edge rows".into(),
+            )?;
         }
         Ok(())
     }
@@ -308,7 +311,7 @@ impl<'p> Revisits<'_, 'p> {
     /// State atom `k` on `s`, checked against the shared graph state even under VIEW
     fn state(&mut self, k: usize, at: u32, s: &Visit) -> Result<bool, Stop> {
         let atom = &self.plan.state[k];
-        self.m.level.set(s.level);
+        self.m.search.level.set(s.level);
         let value = state_atom(self.m, atom, &s.values).map_err(|f| Stop::at(atom, f))?;
         StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
         Ok(value)
@@ -322,7 +325,7 @@ impl<'p> Expand for Revisits<'_, 'p> {
     fn grow(&mut self) -> Result<(), Stop> {
         self.pairs += 1;
         let pairs = self.pairs;
-        self.m.memory.charge(PAIR_BYTES, || {
+        self.m.limits.memory.charge(PAIR_BYTES, || {
             format!("TLC's tableau graph of {pairs} pairs")
         })?;
         Ok(())
@@ -643,10 +646,11 @@ impl<'p> Recorder<'p> {
             });
         let kept = self.states.len();
         if growth > 0 {
-            m.memory
+            m.limits
+                .memory
                 .admit_batched(growth, || format!("the liveness graph of {kept} states"))?;
         }
-        let gate = &m.memory;
+        let gate = &m.limits.memory;
         if self.states.try_reserve_admitted(states, gate).is_err()
             || self.init.try_reserve_admitted(states, gate).is_err()
             || self
@@ -731,11 +735,12 @@ impl<'p> Recorder<'p> {
             self.init.push_within_capacity(id);
         }
         let at = self.sbits.len();
-        self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
-            format!("the liveness graph of {} states", self.states.len())
-        })?;
+        self.sbits
+            .resize(at + self.sw, 0, Some(&m.limits.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
         self.sbits_set
-            .resize(at + self.sw, 0, Some(&m.memory), || {
+            .resize(at + self.sw, 0, Some(&m.limits.memory), || {
                 format!("the liveness graph of {} states", self.states.len())
             })?;
         Ok(())
@@ -752,7 +757,7 @@ impl<'p> Recorder<'p> {
         self.admit_state(m, id, t, true)?;
         let visit = Visit {
             values: t.clone(),
-            level: m.level.get(),
+            level: m.search.level.get(),
         };
         let mut row = Row::start(m, &self.counters);
         let mut result = Ok(());
@@ -812,11 +817,11 @@ impl<'p> Recorder<'p> {
                 None,
                 self.view.then(|| self.states[from as usize].clone()),
             ),
-            Some(&m.memory),
+            Some(&m.limits.memory),
             || "liveness stutter".into(),
         )?;
         self.pending.sort_by_key_budgeted(
-            Some(&m.memory),
+            Some(&m.limits.memory),
             || "liveness successors".into(),
             |e| e.0,
         )?;
@@ -827,7 +832,7 @@ impl<'p> Recorder<'p> {
         }
         let mut rows = std::mem::take(&mut self.rows);
         rows.start(m, self.pending.len(), self.ew + self.dw)?;
-        let restore = m.level.get();
+        let restore = m.search.level.get();
         let mut result = Ok(Expansion::Complete);
         for si in 0..self.tlc.len() {
             let r = self.run_solution(m, si, from, level, &mut rows, regen);
@@ -853,7 +858,7 @@ impl<'p> Recorder<'p> {
                 }
             }
         }
-        m.level.set(restore);
+        m.search.level.set(restore);
         self.store_edges(m, &rows)?;
         self.rows = rows;
         result
@@ -899,7 +904,7 @@ impl<'p> Recorder<'p> {
         let deeper = |ei: usize| u64::from(pending[ei].1.is_some());
         let mut source_bit = |k: usize| -> Result<bool, Stop> {
             let atom = &plan.state[k];
-            m.level.set(level);
+            m.search.level.set(level);
             let value = state_atom(m, atom, &source).map_err(|f| Stop::at(atom, f))?;
             StateRow::new(from, sw, sbits, sbits_set).record(k, &atom.label, value)?;
             Ok(value)
@@ -951,7 +956,7 @@ impl<'p> Recorder<'p> {
         for (p, particle) in solution.particles.iter().enumerate() {
             for ei in 0..n {
                 row.switch(m, ei);
-                m.level.set(level + deeper(ei));
+                m.search.level.set(level + deeper(ei));
                 let id = pending[ei].0;
                 let to = target(ei);
                 let own = !view || same_state(&to, &states[id as usize]);
@@ -1086,12 +1091,12 @@ impl<'p> Recorder<'p> {
             }
             let (actions, reached) = rows.row(i).split_at(self.ew);
             self.ebits
-                .extend_from_slice(actions, Some(&m.memory), || "liveness steps".into())?;
+                .extend_from_slice(actions, Some(&m.limits.memory), || "liveness steps".into())?;
             self.dbits
-                .extend_from_slice(reached, Some(&m.memory), || "VIEW tableau".into())?;
+                .extend_from_slice(reached, Some(&m.limits.memory), || "VIEW tableau".into())?;
             self.dbits_set.extend_from_slice(
                 &rows.tested(i)[self.ew..],
-                Some(&m.memory),
+                Some(&m.limits.memory),
                 || "VIEW tableau".into(),
             )?;
             self.dst.push_within_capacity(t);
@@ -1266,7 +1271,7 @@ impl<'p> Recorder<'p> {
         }
         let kept = self.states.len();
         self.pending
-            .push((to, Some(label), reached), Some(&m.memory), || {
+            .push((to, Some(label), reached), Some(&m.limits.memory), || {
                 format!("the liveness graph of {kept} states")
             })
     }
@@ -1279,11 +1284,12 @@ impl<'p> Recorder<'p> {
         let kept_states = self.states.len();
         // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
         // ask the memory gate again on every expanded state
-        self.pending.push((from, None, None), Some(&m.memory), || {
-            format!("the liveness graph of {kept_states} states")
-        })?;
+        self.pending
+            .push((from, None, None), Some(&m.limits.memory), || {
+                format!("the liveness graph of {kept_states} states")
+            })?;
         self.pending.sort_by_key_budgeted(
-            Some(&m.memory),
+            Some(&m.limits.memory),
             || format!("the liveness graph of {kept_states} states"),
             |&(t, ..)| t,
         )?;
@@ -1294,9 +1300,10 @@ impl<'p> Recorder<'p> {
         for i in 0..edge_count {
             let (t, label) = (self.pending[i].0, self.pending[i].1.take());
             let at = self.ebits.len();
-            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
-                format!("the liveness graph of {} states", self.states.len())
-            })?;
+            self.ebits
+                .resize(at + self.ew, 0, Some(&m.limits.memory), || {
+                    format!("the liveness graph of {} states", self.states.len())
+                })?;
             let tv = self.states[t as usize].clone();
             for &k in &self.plan.used_step {
                 if eval_step(m, &self.plan, k, &s, &tv)? {
@@ -1452,10 +1459,8 @@ impl AtomFault {
 
 /// An atom's evaluation, with no effect allowed and any error the interpreter's refusal
 fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
-    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-    let r = f();
-    m.effects.set(was);
-    r.map_err(|e| {
+    let _deferred = m.defer_as(Deferral::Liveness);
+    f().map_err(|e| {
         if matches!(e, Fault::Internal(_)) {
             return e;
         }
@@ -1476,10 +1481,8 @@ pub(crate) fn eval_state<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bo
 /// conformance checking, which distinguishes ordinary property evaluation errors from
 /// interpreter refusals) while still deferring side effects.
 pub(crate) fn eval_state_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
-    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-    let r = eval_state_body(m, a, s);
-    m.effects.set(was);
-    r
+    let _deferred = m.defer_as(Deferral::Liveness);
+    eval_state_body(m, a, s)
 }
 
 fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
@@ -1682,7 +1685,7 @@ mod tests {
             Default::default(),
             stack_for(None),
         );
-        m.memory = gate.into();
+        m.limits.memory = gate.into();
         let props = resolve_props(&m).unwrap_or_else(|_| panic!("the grid's props resolve"));
         let plan = Plan::new(&m, &props.temporal)
             .unwrap_or_else(|_| panic!("the grid's plan"))
@@ -1693,7 +1696,7 @@ mod tests {
             result,
             states: graph.states.len(),
             pairs: graph.tlc.iter().map(TlcGraph::len).sum(),
-            gate: m.memory.clone(),
+            gate: m.limits.memory.clone(),
         }
     }
 
@@ -1703,7 +1706,7 @@ mod tests {
         };
         let mut order = vec![(0, 0)];
         let mut ids = HashMap::from([((0, 0), 0u32)]);
-        m.level.set(1);
+        m.search.level.set(1);
         assert!(graph.init_state(m, 0, &state((0, 0)))?.is_none());
         let mut from = 0;
         while let Some(&(x, y)) = order.get(from) {

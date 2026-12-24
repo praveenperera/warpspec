@@ -429,8 +429,14 @@ impl<'p> Machine<'p> {
                 formats::chi_square(e, a, alpha.as_str(), budget)
             }
             (JavaNative::TlcModelValue, [Value::Str(m)]) => {
-                if self.made_models.borrow_mut().insert(m.as_str().to_string()) {
-                    self.made_models_order
+                if self
+                    .startup
+                    .made_models
+                    .borrow_mut()
+                    .insert(m.as_str().to_string())
+                {
+                    self.startup
+                        .made_models_order
                         .borrow_mut()
                         .push(m.as_str().to_string());
                 }
@@ -444,7 +450,7 @@ impl<'p> Machine<'p> {
             (JavaNative::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
                 .and_then(|r| {
                     self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
-                    self.regs.borrow().get(&r).cloned()
+                    self.registers.values.borrow().get(&r).cloned()
                 })
                 .unwrap_or_else(|| d.clone())),
             (JavaNative::SetToSeq, [s]) => stdlib::set_to_seq(s, budget),
@@ -511,7 +517,7 @@ impl<'p> Machine<'p> {
                     }
                     Context::Running => {}
                 }
-                if let Some(prefix) = self.trace_prefix.borrow().clone() {
+                if let Some(prefix) = self.search.trace_prefix.borrow().clone() {
                     // TLC builds each state's record afresh on every call, so no comparison
                     // made on an earlier call has normalized the one this call shows
                     let fresh = prefix
@@ -671,7 +677,7 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
-        let mut output = self.prints.borrow_mut();
+        let mut output = self.output.prints.borrow_mut();
         self.authority
             .print(self.stage.get() == Stage::Startup, &mut output, line)
             .map_err(Fault::unsupported)
@@ -815,7 +821,7 @@ impl<'p> Machine<'p> {
             return refuse("which cannot run for each state outside ordered evaluation");
         }
         if grant == ProcessGrant::Finalizer
-            && (!self.pending_writes.borrow().is_empty() || self.prog.dump.is_some())
+            && (!self.output.pending_writes.borrow().is_empty() || self.prog.dump.is_some())
         {
             return refuse("which would run before a write the check holds reaches the disk");
         }
@@ -854,7 +860,7 @@ impl<'p> Machine<'p> {
             WriteGrant::Startup => {
                 let mut result = None;
                 host.write(path, &mut |granted| {
-                    self.changed_world.set(true);
+                    self.output.changed_world.set(true);
                     result = Some(apply(granted));
                 })
                 .map_err(|why| {
@@ -1345,19 +1351,20 @@ impl<'p> Machine<'p> {
     fn hold(&self, w: PendingWrite) -> R<()> {
         let bytes = w.data.capacity().saturating_add(w.path.capacity()) as u64;
         let label = || "pending runtime file writes".to_string();
-        self.memory.admit_value_growth(bytes, label)?;
-        self.pending_writes
+        self.limits.memory.admit_value_growth(bytes, label)?;
+        self.output
+            .pending_writes
             .borrow_mut()
-            .push(w, Some(&self.memory), label)?;
-        self.memory.record_growth(bytes);
+            .push(w, Some(&self.limits.memory), label)?;
+        self.limits.memory.record_growth(bytes);
         Ok(())
     }
 
     /// Runs `write` and makes every write it holds a trace dump's
     pub(super) fn holding_trace_dump<T>(&self, write: impl FnOnce() -> R<T>) -> R<T> {
-        let first = self.pending_writes.borrow().len();
+        let first = self.output.pending_writes.borrow().len();
         let written = write()?;
-        for w in &mut self.pending_writes.borrow_mut()[first..] {
+        for w in &mut self.output.pending_writes.borrow_mut()[first..] {
             w.by = HeldBy::TraceDump;
         }
         Ok(written)
@@ -1365,14 +1372,14 @@ impl<'p> Machine<'p> {
 
     /// Checks the destinations while the search memory budget still applies
     pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
-        let writes = self.pending_writes.take();
+        let writes = self.output.pending_writes.take();
         if writes.is_empty() {
             return Ok(PendingWrites(writes));
         }
         let host = self.host("a runtime write", "checking where it writes")?;
         file::check_destinations(
             writes.iter().map(PendingWrite::pending),
-            &self.memory,
+            &self.limits.memory,
             |p| host.probe_write(p),
         )?;
         Ok(PendingWrites(writes))
@@ -1447,7 +1454,8 @@ impl<'p> Machine<'p> {
         }
         host.file_was(p).overlay(
             p,
-            self.pending_writes
+            self.output
+                .pending_writes
                 .borrow()
                 .iter()
                 .map(PendingWrite::pending),
@@ -1456,7 +1464,7 @@ impl<'p> Machine<'p> {
     }
 
     fn pending_directory(&self, host: &HostReads, p: &Path) -> R<bool> {
-        for w in self.pending_writes.borrow().iter() {
+        for w in self.output.pending_writes.borrow().iter() {
             if w.pending()
                 .creates_directory(p, &mut |p| host.identity(p))?
             {
@@ -1485,7 +1493,8 @@ impl<'p> Machine<'p> {
         }
         let held = FileWas::Missing.overlay(
             dir,
-            self.pending_writes
+            self.output
+                .pending_writes
                 .borrow()
                 .iter()
                 .map(PendingWrite::pending),
@@ -1619,7 +1628,7 @@ impl<'p> Machine<'p> {
     /// Whether model value `m` exists for CBOR's decoder: the cfg defines it or a
     /// `TLCModelValue` call made it
     fn has_model(&self, m: &str) -> bool {
-        self.prog.model_values.contains(m) || self.made_models.borrow().contains(m)
+        self.prog.model_values.contains(m) || self.startup.made_models.borrow().contains(m)
     }
 
     /// CBORDeserialize: the value a file's bytes encode
@@ -1800,7 +1809,7 @@ impl<'p> Machine<'p> {
             .collect();
         let out = host
             .run(grant, program.as_os_str(), &args, &env, &mut || {
-                self.changed_world.set(true)
+                self.output.changed_world.set(true)
             })
             .map_err(Fault::unsupported)?
             .map_err(|e| {
@@ -2320,7 +2329,8 @@ impl<'p> Machine<'p> {
         // SANY's level of the expression as written: the definition's parameters and bound
         // names are constants, whatever this run bound them to (`SemanticNode.getLevel`)
         let expr_lvl = *self
-            .tlc_cache_levels
+            .tlc_cache
+            .levels
             .borrow_mut()
             .entry(key_expr)
             .or_insert_with(|| {
@@ -2338,17 +2348,21 @@ impl<'p> Machine<'p> {
         if expr_lvl == Level::Constant {
             let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
             let cache_key = (key_expr, closure);
-            if let Some(hit) = self.cache.borrow().get(&cache_key) {
+            if let Some(hit) = self.tlc_cache.values.borrow().get(&cache_key) {
                 self.log_shared(|| crate::eval::Shared::CacheHit(cache_key.clone()));
                 return Ok(hit.clone());
             }
             let val = self.eval(&args[0], env, cx)?;
             self.log_shared(|| crate::eval::Shared::CacheFill(cache_key.clone()));
-            let mut cache = self.cache.borrow_mut();
+            let mut cache = self.tlc_cache.values.borrow_mut();
             let next_len = cache.len() + 1;
-            admit_hashmap_insert(&mut cache, cache_key, val.clone(), &self.memory, || {
-                format!("TLCCache holding {next_len} constant entries")
-            })?;
+            admit_hashmap_insert(
+                &mut cache,
+                cache_key,
+                val.clone(),
+                &self.limits.memory,
+                || format!("TLCCache holding {next_len} constant entries"),
+            )?;
             return Ok(val);
         }
         // State-level: TLC evaluates the closure against the current state only (no next state),
@@ -2922,7 +2936,7 @@ impl<'p> Machine<'p> {
         taken: Taken,
     ) -> R<Value> {
         if op.reach() != Reach::Pure {
-            match self.effects.get() {
+            match self.effects() {
                 Effects::Run => {}
                 // TLC reads the host once building its tableau, and a read changes nothing a
                 // later evaluation sees, so another count of reads gives the same values

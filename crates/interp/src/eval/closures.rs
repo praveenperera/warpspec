@@ -288,19 +288,21 @@ impl<'p> Machine<'p> {
     }
 
     fn closure_walk(&self, clear_sources: bool) -> R<Reachable<'_>> {
-        let functions = self.lazy_funs.borrow().len();
-        let filters = self.lazy_filters.borrow().len();
+        let functions = self.lazy.funs.borrow().len();
+        let filters = self.lazy.filters.borrow().len();
         Ok(Reachable {
             clear_sources,
-            pending: BudgetedVec::with_capacity(functions + filters, Some(&self.memory), || {
-                "live lazy closures".into()
-            })?,
+            pending: BudgetedVec::with_capacity(
+                functions + filters,
+                Some(&self.limits.memory),
+                || "live lazy closures".into(),
+            )?,
             functions: vec![false; functions],
             filters: vec![false; filters],
             frames: Visited::default(),
             shared: Visited::default(),
             budget: self.budget(),
-            gate: &self.memory,
+            gate: &self.limits.memory,
         })
     }
 
@@ -310,7 +312,7 @@ impl<'p> Machine<'p> {
         initial: &[Vec<Value>],
         props: &ResolvedProps<'p>,
     ) -> R<()> {
-        if self.lazy_funs.borrow().len() + self.lazy_filters.borrow().len() == 0 {
+        if self.lazy.funs.borrow().len() + self.lazy.filters.borrow().len() == 0 {
             return Ok(());
         }
         let mut live = self.closure_walk(false)?;
@@ -327,16 +329,16 @@ impl<'p> Machine<'p> {
         for prop in &props.temporal {
             live.env(&prop.env)?;
         }
-        live.values(self.regs.borrow().values())?;
-        if let Some(regs) = self.init_regs.borrow().as_ref() {
+        live.values(self.registers.values.borrow().values())?;
+        if let Some(regs) = self.registers.after_init.borrow().as_ref() {
             live.values(regs.values())?;
         }
-        for ((_, key), v) in self.cache.borrow().iter() {
+        for ((_, key), v) in self.tlc_cache.values.borrow().iter() {
             live.values([key, v])?;
         }
         live.values(self.seen_states.borrow().iter().flatten())?;
-        live.values(self.trace_prefix.borrow().iter().flatten())?;
-        for (set, _) in self.shared_cups.borrow().iter() {
+        live.values(self.search.trace_prefix.borrow().iter().flatten())?;
+        for (set, _) in self.startup.shared_cups.borrow().iter() {
             live.set(set)?;
         }
         for op in &self.prog.caches {
@@ -364,14 +366,14 @@ impl<'p> Machine<'p> {
             }
         }
         self.follow_closures(&mut live)?;
-        self.lazy_funs.borrow_mut().sweep(&live.functions);
-        self.lazy_filters.borrow_mut().sweep(&live.filters);
+        self.lazy.funs.borrow_mut().sweep(&live.functions);
+        self.lazy.filters.borrow_mut().sweep(&live.filters);
         Ok(())
     }
 
     fn follow_closures(&self, live: &mut Reachable<'_>) -> R<()> {
-        let funs = self.lazy_funs.borrow();
-        let filters = self.lazy_filters.borrow();
+        let funs = self.lazy.funs.borrow();
+        let filters = self.lazy.filters.borrow();
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
@@ -426,8 +428,8 @@ mod tests {
 
     /// `<<t, t>>` nested `depth` times around a tuple of every closure handle the machine holds
     fn shared_tower(m: &Machine<'_>, depth: usize) -> Value {
-        let funs = (0..m.lazy_funs.borrow().len()).map(|i| Value::LazyFun(LazyFunId(i as u32)));
-        let filters = (0..m.lazy_filters.borrow().len())
+        let funs = (0..m.lazy.funs.borrow().len()).map(|i| Value::LazyFun(LazyFunId(i as u32)));
+        let filters = (0..m.lazy.filters.borrow().len())
             .map(|i| Value::Lazy(LazySet::new(Lazy::Filter(LazyFilterId(i as u32)))));
         let leaf = m.budget().items(funs.chain(filters).collect()).unwrap();
         let mut t = Value::tuple(leaf);
@@ -452,7 +454,7 @@ mod tests {
         let inv = &props.invariants[0];
         let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
         assert!(matches!(holds, Ok(Value::Bool(true))));
-        let (funs, filters) = (m.lazy_funs.borrow().len(), m.lazy_filters.borrow().len());
+        let (funs, filters) = (m.lazy.funs.borrow().len(), m.lazy.filters.borrow().len());
         // Prop's quantified function and filter, Saved's, and Inv's own for r and t
         assert_eq!((funs, filters), (4, 3));
 
@@ -461,13 +463,13 @@ mod tests {
         let started = Instant::now();
         m.reclaim_closures(&[vec![tower]], &props).unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(live_slots(&m.lazy_funs.borrow()), funs);
-        assert_eq!(live_slots(&m.lazy_filters.borrow()), filters);
+        assert_eq!(live_slots(&m.lazy.funs.borrow()), funs);
+        assert_eq!(live_slots(&m.lazy.filters.borrow()), filters);
 
         // without the tower only Prop's and Saved's closures survive
         m.reclaim_closures(&[state.to_vec()], &props).unwrap();
-        assert_eq!(live_slots(&m.lazy_funs.borrow()), 2);
-        assert_eq!(live_slots(&m.lazy_filters.borrow()), 2);
+        assert_eq!(live_slots(&m.lazy.funs.borrow()), 2);
+        assert_eq!(live_slots(&m.lazy.filters.borrow()), 2);
     }
 
     #[test]
@@ -488,10 +490,10 @@ mod tests {
         let state = [Value::Int(0)];
         let inv = &props.invariants[0];
         // evaluate before the deadline passes, so the machine holds closures to walk
-        m.cutoff.deadline.set(None);
+        m.limits.cutoff.deadline.set(None);
         let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
         assert!(matches!(holds, Ok(Value::Bool(true))));
-        m.cutoff.deadline.set(Some(Instant::now()));
+        m.limits.cutoff.deadline.set(Some(Instant::now()));
 
         let wide = (0..TICKS_PER_CLOCK as i64).map(Value::Int).collect();
         let wide = Value::tuple(m.budget().items(wide).unwrap());
@@ -521,7 +523,7 @@ mod tests {
             .map(|i| Value::tuple(m.budget().items(vec![Value::Int(i)]).unwrap()))
             .collect();
         let wide = Value::tuple(m.budget().items(distinct).unwrap());
-        m.memory = Gate::with_byte_cap(MemoryLimit::default(), 16 << 10).into();
+        m.limits.memory = Gate::with_byte_cap(MemoryLimit::default(), 16 << 10).into();
         let err = m.reclaim_closures(&[vec![wide]], &props).unwrap_err();
         assert!(
             err.message()
@@ -529,9 +531,9 @@ mod tests {
             "{}",
             err.message()
         );
-        assert!(m.memory.stopped().is_some());
+        assert!(m.limits.memory.stopped().is_some());
         // a walk cut short sweeps nothing
-        assert_eq!(live_slots(&m.lazy_funs.borrow()), 4);
-        assert_eq!(live_slots(&m.lazy_filters.borrow()), 3);
+        assert_eq!(live_slots(&m.lazy.funs.borrow()), 4);
+        assert_eq!(live_slots(&m.lazy.filters.borrow()), 3);
     }
 }

@@ -2,7 +2,7 @@
 
 use warpspec_sema::hir::{Bind, Expr};
 
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Env, bind_slots, destructure_slots, push};
@@ -53,11 +53,14 @@ pub(crate) enum Members {
     PrefixFault(value::FilterPrefix),
 }
 
+/// The result of walking a set, which keeps a union's walk order apart from other faults
+pub(super) type Walked<T> = Result<T, WalkFault>;
+
 /// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup`/`Diff`
 /// leaf sets to [`value::tlc_is_empty`] so interval bounds, unreduced sets, and failed
 /// filters stay owned in one place, while checking `Cup` via `Members::of` + element `0`
 /// (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`).
-fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
+fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> Walked<bool> {
     if let Value::Lazy(l) = v {
         match &**l {
             Lazy::FunSet(d, r) => {
@@ -84,7 +87,7 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
                 return Ok(false);
             }
             Lazy::Cup(..) => {
-                let m = Members::of(v, budget)?;
+                let m = Members::walk(v, budget, false)?;
                 if m.len() == 0 {
                     return Ok(true);
                 }
@@ -97,7 +100,7 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
             _ => {}
         }
     }
-    value::tlc_is_empty(v, budget)
+    Ok(value::tlc_is_empty(v, budget)?)
 }
 
 impl Members {
@@ -105,10 +108,12 @@ impl Members {
     /// a member of both met twice, and huge `SUBSET` / `[D -> R]` / `[f : S]` / `S \X T`
     /// walked lazily without materializing all members
     pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
-        Self::walk(set, budget, false)
+        Self::walk(set, budget, false).map_err(WalkFault::into_fault)
     }
 
-    pub(super) fn walk(set: &Value, budget: value::Budget<'_>, fresh_unions: bool) -> R<Self> {
+    /// [`Members::of`] with why a walk failed, over the unions `set` reaches as built for this
+    /// walk where `fresh_unions` holds
+    pub(super) fn walk(set: &Value, budget: value::Budget<'_>, fresh_unions: bool) -> Walked<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
                 Lazy::Interval(a, z) => {
@@ -145,7 +150,7 @@ impl Members {
                             budget,
                         )?])));
                     }
-                    let rng = Self::of(r, budget)?;
+                    let rng = Self::walk(r, budget, false)?;
                     if rng.len() == 0 {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
@@ -153,7 +158,8 @@ impl Members {
                         return Err(Fault::unsupported(
                             "enumerating a function set whose range is a lazy filtered set whose \
                              predicate fails, whose lookahead order depends on TLC's enumerator",
-                        ));
+                        )
+                        .into());
                     }
                     if let Ok(exp) = u32::try_from(dom.len())
                         && let Some(len) = rng.len().checked_pow(exp)
@@ -176,7 +182,7 @@ impl Members {
                     ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
                     let mut pairs: Vec<(Atom, Members)> = Vec::with_capacity(ordered.len());
                     for (a, s) in ordered {
-                        let m = Self::of(s, budget)?;
+                        let m = Self::walk(s, budget, false)?;
                         if m.len() == 0 {
                             return Ok(Self::Listed(Items::small(Vec::new())));
                         }
@@ -184,7 +190,7 @@ impl Members {
                             return Err(Fault::unsupported(
                                 "enumerating a record set containing a lazy filtered set whose \
                                  predicate fails, whose lookahead order depends on TLC's enumerator",
-                            ));
+                            ).into());
                         }
                         pairs.push((a.clone(), m));
                     }
@@ -211,7 +217,8 @@ impl Members {
                             "enumerating a Cartesian product containing a lazy filtered set \
                                  whose predicate fails, whose lookahead order depends on TLC's \
                                  enumerator",
-                        ));
+                        )
+                        .into());
                     }
                     return Ok(product);
                 }
@@ -227,11 +234,11 @@ impl Members {
                     Lazy::Union(s) => {
                         let raw = Self::of_union(set, s, budget, false)?;
                         if raw.len() != xs.len() as u128 {
-                            return Err(value::union_walk_refused(set));
+                            return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
                         }
                         for j in 0..raw.len() {
                             if raw.get(j, budget)? != xs[j as usize] {
-                                return Err(value::union_walk_refused(set));
+                                return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
                             }
                         }
                     }
@@ -239,8 +246,8 @@ impl Members {
                         if listed.known() {
                             return Ok(Self::Listed(xs.clone()));
                         }
-                        let ma = Self::of(a, budget)?;
-                        let mb = Self::of(b, budget)?;
+                        let ma = Self::walk(a, budget, false)?;
+                        let mb = Self::walk(b, budget, false)?;
                         let total = ma.len().saturating_add(mb.len());
                         let mut same = total == xs.len() as u128;
                         if same {
@@ -263,7 +270,8 @@ impl Members {
                                 "the union {set} kept inside a value or state, which TLC \
                                  walks as written and with repeats until it converts it \
                                  in place"
-                            )));
+                            ))
+                            .into());
                         }
                     }
                     _ => {}
@@ -282,13 +290,19 @@ impl Members {
 
     /// SetOfTuplesValue.elements catches errors opening the factors, including
     /// the first lookup for isEmpty, before nextElement walks them outside the catch
-    pub(super) fn product(product: &LazySet, ss: &[Value], budget: value::Budget<'_>) -> R<Self> {
-        if value_is_empty(&Value::Lazy(product.clone()), budget).map_err(|f| product.caught(f))? {
+    pub(super) fn product(
+        product: &LazySet,
+        ss: &[Value],
+        budget: value::Budget<'_>,
+    ) -> Walked<Self> {
+        if value_is_empty(&Value::Lazy(product.clone()), budget)
+            .map_err(|f| f.map(|f| product.caught(f)))?
+        {
             return Ok(Self::Listed(Items::small(Vec::new())));
         }
         let mut sets = Vec::with_capacity(ss.len());
         for s in ss {
-            let m = Self::of(s, budget).map_err(|f| product.caught(f))?;
+            let m = Self::walk(s, budget, false).map_err(|f| f.map(|f| product.caught(f)))?;
             if m.len() == 0 {
                 return Ok(Self::Listed(Items::small(Vec::new())));
             }
@@ -312,18 +326,20 @@ impl Members {
         s: &Value,
         budget: value::Budget<'_>,
         allow_unsorted: bool,
-    ) -> R<Self> {
+    ) -> Walked<Self> {
         if !value::walkable(s) {
             return Err(Fault::Sourced(format!(
                 "Attempted to enumerate the non-enumerable set {set}"
-            )));
+            ))
+            .into());
         }
-        let ms = Self::of(s, budget)?;
+        let ms = Self::walk(s, budget, false)?;
         if ms.has_prefix_fault() {
             return Err(Fault::unsupported(
                 "enumerating UNION over a lazy filtered set whose predicate fails, whose \
                  lookahead order depends on TLC's enumerator",
-            ));
+            )
+            .into());
         }
         let mut xs = Vec::new();
         for i in 0..ms.len() {
@@ -332,20 +348,23 @@ impl Members {
             if !value::walkable(&m) {
                 return Err(Fault::Sourced(format!(
                     "Attempted to enumerate {set}, but member {m} is non-enumerable"
-                )));
+                ))
+                .into());
             }
-            let mm = Self::of(&m, budget)?;
+            let mm = Self::walk(&m, budget, false)?;
             if mm.has_prefix_fault() {
                 return Err(Fault::unsupported(
                     "enumerating UNION containing a lazy filtered set whose predicate fails, \
                      whose lookahead order depends on TLC's enumerator",
-                ));
+                )
+                .into());
             }
             let next_total = (xs.len() as u128).saturating_add(mm.len());
             if next_total > value::LIST_LIMIT as u128 {
                 return Err(Fault::unsupported(format!(
                     "listing a set of {next_total} members, more than the interpreter lists"
-                )));
+                ))
+                .into());
             }
             for j in 0..mm.len() {
                 budget.tick()?;
@@ -358,7 +377,7 @@ impl Members {
         if allow_unsorted && ms.sorted() {
             return Ok(Self::Walk(budget.items(xs)?));
         }
-        Err(value::union_walk_refused(set))
+        Err(WalkFault::UnionOrder(value::union_walk_refused(set)))
     }
 
     /// The members in TLC's `Ordering.NORMALIZED`, sorted and without repeats, as
@@ -372,7 +391,7 @@ impl Members {
                 Lazy::Product(ss) => {
                     // toSetEnum walks every tuple before sorting. Asking a union for
                     // its size here would wrap a later predicate error too early
-                    let m = Self::product(l, ss, budget)?;
+                    let m = Self::product(l, ss, budget).map_err(WalkFault::into_fault)?;
                     if m.has_prefix_fault() {
                         for i in 0..m.len() {
                             budget.tick()?;
@@ -539,6 +558,7 @@ impl<'p> Machine<'p> {
     pub(crate) fn assignment_members(&self, expr: &Expr, set: &Value) -> R<Members> {
         self.walk_shared(set)?;
         Members::walk(set, self.budget(), self.fresh_unions(expr, 32))
+            .map_err(WalkFault::into_fault)
     }
 
     /// The sets of each bound, evaluated in the scope around the binder once per set written:
@@ -661,6 +681,35 @@ impl<'p> Machine<'p> {
 mod tests {
     use super::*;
     use crate::error::TlcError;
+
+    #[test]
+    fn an_out_of_order_union_walk_is_told_apart_from_other_faults() {
+        let budget = value::Budget::TLC32_TEST;
+        let set = |xs: &[i64]| {
+            let xs = xs.iter().copied().map(Value::Int).collect();
+            Value::set(xs, budget, true).unwrap()
+        };
+        let union = |sets: Vec<Value>| {
+            let sets = Value::set(sets, budget, true).unwrap();
+            Value::Lazy(LazySet::new(Lazy::Union(sets)))
+        };
+
+        let in_order = union(vec![set(&[1, 2]), set(&[3, 4])]);
+        let walked = Members::walk(&in_order, budget, false).unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(walked.len(), 4);
+
+        let out_of_order = union(vec![set(&[1, 3]), set(&[2, 4])]);
+        let fault = Members::walk(&out_of_order, budget, false).err();
+        assert!(matches!(fault, Some(WalkFault::UnionOrder(_))), "{fault:?}");
+
+        // the same refusal reached through a product keeps its kind
+        let product = Value::Lazy(LazySet::new(Lazy::Product(vec![out_of_order])));
+        let fault = Members::walk(&product, budget, false).err();
+        assert!(matches!(fault, Some(WalkFault::UnionOrder(_))), "{fault:?}");
+
+        let no_set = Members::walk(&Value::Int(1), budget, false).err();
+        assert!(matches!(no_set, Some(WalkFault::Other(_))), "{no_set:?}");
+    }
 
     #[test]
     fn normalized_union_walk_keeps_the_predicate_exception() {

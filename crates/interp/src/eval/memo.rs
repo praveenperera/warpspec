@@ -117,10 +117,10 @@ pub(super) fn clear_frame_cyclic_lambdas(env: &Env<'_>) {
 
 impl Drop for LazyScope<'_, '_> {
     fn drop(&mut self) {
-        let next = self.0.lazy_depth.get() - 1;
-        self.0.lazy_depth.set(next);
+        let next = self.0.lazy.depth.get() - 1;
+        self.0.lazy.depth.set(next);
         if next == 0 {
-            let frames = std::mem::take(&mut *self.0.cyclic_frames.borrow_mut());
+            let frames = std::mem::take(&mut *self.0.lazy.cyclic_frames.borrow_mut());
             for weak in frames {
                 if let Some(frame) = weak.upgrade() {
                     clear_frame_cyclic_lambdas(&Some(frame));
@@ -295,7 +295,7 @@ impl<'p> Memo<'p> {
 
 impl<'p> Machine<'p> {
     pub(super) fn enter_lazy(&self) -> LazyScope<'_, 'p> {
-        self.lazy_depth.set(self.lazy_depth.get() + 1);
+        self.lazy.depth.set(self.lazy.depth.get() + 1);
         LazyScope(self)
     }
 }

@@ -34,7 +34,8 @@ impl<'p> Machine<'p> {
                 && self.shared_cup_direct(l).is_none()
                 && self.shared_repeat(v)?
             {
-                self.shared_cups
+                self.startup
+                    .shared_cups
                     .borrow_mut()
                     .push((l.clone(), op.name.clone()));
             }
@@ -46,7 +47,8 @@ impl<'p> Machine<'p> {
     /// Whether TLC has come to the step of startup that computes `id`. One a cfg substitution
     /// reads before its step is evaluated there as written
     pub(super) fn fold_due(&self, id: OpId) -> bool {
-        self.startup_at
+        self.startup
+            .at
             .get()
             .is_none_or(|at| self.prog.plan.startup.storage.keeps(id, at))
     }
@@ -97,13 +99,13 @@ impl<'p> Machine<'p> {
 
     /// Whether IOUtils has read its environment in this machine
     pub(crate) fn io_utils_initialized(&self) -> bool {
-        self.environment_loaded.get()
+        self.startup.environment_loaded.get()
     }
 
     /// Starts this machine where another of the same run left IOUtils: initialized there, its
     /// environment's names are already among those this machine's interner was seeded with
     pub(crate) fn thaw_io_utils(&self, initialized: bool) {
-        self.environment_loaded.set(initialized);
+        self.startup.environment_loaded.set(initialized);
     }
 
     /// IOUtils constructs ENV in its static initializer on the first method call, interning
@@ -111,7 +113,7 @@ impl<'p> Machine<'p> {
     /// machine is live, from the inputs a recorded run was given, and nowhere else: a machine
     /// that may not read the host refuses rather than initialize IOUtils without it
     pub(crate) fn initialize_io_utils(&self) -> R<()> {
-        if self.environment_loaded.get() {
+        if self.startup.environment_loaded.get() {
             return Ok(());
         }
         let Some(env) = self.authority.environment() else {
@@ -121,7 +123,7 @@ impl<'p> Machine<'p> {
             ));
         };
         let vars = env.all();
-        self.environment_loaded.set(true);
+        self.startup.environment_loaded.set(true);
         let interner = &self.prog.interner;
         match vars.and_then(|vars| warpspec_sema::order::io_environment_of(vars, &[])) {
             Ok(entries) => {
@@ -185,24 +187,27 @@ impl<'p> Machine<'p> {
 
     /// Whether a definition is being computed as TLC computes it at startup
     pub(crate) fn in_fold(&self) -> bool {
-        self.folding.get().is_some()
+        self.startup.folding.get().is_some()
     }
 
     /// Runs `compute` as `SpecProcessor.evalConstantDefn` runs at startup, wherever the run is now.
     /// The control and the diagnostic stack of a use are not startup's, and an error TLC drops
     /// there must leave no trace at the use
     pub(super) fn fold<T>(&self, id: OpId, compute: impl FnOnce() -> R<T>) -> R<T> {
-        let folding = self.folding.replace(Some(if self.prog.reads_state(id) {
-            Folding::ReadsState
-        } else {
-            Folding::Constant
-        }));
-        let keep_lazy = self.keep_lazy.replace(false);
-        let read_stateless = self.read_stateless.get();
+        let folding = self
+            .startup
+            .folding
+            .replace(Some(if self.prog.reads_state(id) {
+                Folding::ReadsState
+            } else {
+                Folding::Constant
+            }));
+        let keep_lazy = self.lazy.keep.replace(false);
+        let read_stateless = self.search.read_stateless.get();
         let result = self.off_stack(compute);
-        self.read_stateless.set(read_stateless);
-        self.keep_lazy.set(keep_lazy);
-        self.folding.set(folding);
+        self.search.read_stateless.set(read_stateless);
+        self.lazy.keep.set(keep_lazy);
+        self.startup.folding.set(folding);
         result
     }
 
@@ -220,7 +225,7 @@ impl<'p> Machine<'p> {
         // TLC computes every such definition at startup, in their order, and interns a
         // string one makes then; the startup pass computes each that may make one, so
         // a new string here is one that pass missed, whose rank may not be TLC's
-        if self.startup_at.get().is_none() && self.prog.interner.ranked() != ranked {
+        if self.startup.at.get().is_none() && self.prog.interner.ranked() != ranked {
             return Err(Fault::unsupported(format!(
                 "the constant definition {}, which makes a string TLC interns as it computes the definitions at startup",
                 op.name
@@ -239,7 +244,8 @@ impl<'p> Machine<'p> {
         if let Value::Lazy(l) = &v
             && self.shared_repeat(&v)?
         {
-            self.shared_cups
+            self.startup
+                .shared_cups
                 .borrow_mut()
                 .push((l.clone(), op.name.clone()));
         }
@@ -307,23 +313,24 @@ impl<'p> Machine<'p> {
 
     /// Whether any constant definition with a repeated unbuilt union is registered.
     pub(crate) fn has_shared_cups(&self) -> bool {
-        !self.shared_cups.borrow().is_empty()
+        !self.startup.shared_cups.borrow().is_empty()
     }
 
-    /// If `lazy` itself is registered in [`Machine::shared_cups`], returns the first matching
+    /// If `lazy` itself is registered in [`StartupState::shared_cups`], returns the first matching
     /// constant definition name.
     pub(crate) fn shared_cup_direct(&self, lazy: &LazySet) -> Option<String> {
-        self.shared_cups
+        self.startup
+            .shared_cups
             .borrow()
             .iter()
             .find(|(c, _)| c.shares_listing(lazy))
             .map(|(_, name)| name.clone())
     }
 
-    /// If walking `set` reaches an entry in [`Machine::shared_cups`], returns the first
+    /// If walking `set` reaches an entry in [`StartupState::shared_cups`], returns the first
     /// matching constant definition name in [`Machine::walk_shared`] traversal order.
     fn shared_cup_name(&self, set: &Value) -> Option<String> {
-        let shared = self.shared_cups.borrow();
+        let shared = self.startup.shared_cups.borrow();
         if shared.is_empty() {
             return None;
         }
@@ -344,13 +351,13 @@ impl<'p> Machine<'p> {
         find(set, &shared).map(str::to_owned)
     }
 
-    /// Registers a decoded startup memo value in [`Machine::shared_cups`] on a worker machine.
+    /// Registers a decoded startup memo value in [`StartupState::shared_cups`] on a worker machine.
     pub(crate) fn push_shared_cup(&self, lazy: LazySet, name: String) {
-        self.shared_cups.borrow_mut().push((lazy, name));
+        self.startup.shared_cups.borrow_mut().push((lazy, name));
     }
 
     /// Refuses walking `set` in TLC's `elements()` order where the walk reaches a union a
-    /// constant definition shares with a repeat ([`Machine::shared_cups`]): TLC meets the
+    /// constant definition shares with a repeat ([`StartupState::shared_cups`]): TLC meets the
     /// repeat only until some operation built the shared value in place, which the
     /// interpreter does not track
     pub(crate) fn walk_shared(&self, set: &Value) -> R<()> {

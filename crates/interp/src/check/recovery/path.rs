@@ -86,9 +86,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // them all, an action at a time, so where the VIEW writes a register as the walk
         // keys one, the writes come in another order than TLC's, which -continue keeps
         let keyed = |t: &List<Value>, level: u64, problem: &mut Option<&'static str>| {
-            let before = m.reg_writes.get();
+            let before = m.registers.writes.get();
             let key = self.key_and_state(t, level);
-            if m.reg_writes.get() != before {
+            if m.registers.writes.get() != before {
                 *problem = Some("a VIEW that writes a register");
             }
             key
@@ -99,7 +99,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let want_state = &first.0;
             let mut problem: Option<&'static str> = None;
             let mut found = false;
-            m.level.set(0);
+            m.search.level.set(0);
             let res = {
                 let (problem, found) = (&mut problem, &mut found);
                 // TLC's `getInitStates` generates every initial state, fingerprinting none
@@ -110,7 +110,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     let t = t.to_list();
                     let (key, norm_t) = keyed(&t, 1, problem)?;
-                    m.level.set(0);
+                    m.search.level.set(0);
                     if problem.is_some() {
                         return Ok(false);
                     }
@@ -176,7 +176,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let mut action: Option<(u64, u64)> = None;
             let mut over_cap = false;
             let boundary = Cell::new(None);
-            m.level.set(depth);
+            m.search.level.set(depth);
             if prog.uses_random_search {
                 m.seed_state_rng(from);
             }
@@ -235,7 +235,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             m.set_rng_state(r);
                         }
                         let (key, norm_t) = key_res?;
-                        m.level.set(depth);
+                        m.search.level.set(depth);
                         if problem.is_some() {
                             return Ok(false);
                         }

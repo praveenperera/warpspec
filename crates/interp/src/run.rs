@@ -452,7 +452,8 @@ fn begin<'run, C: RunGrant, T>(
     };
     let m = Machine::with_limits(prog, host.authority(), cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    m.walk
+    m.search
+        .walk
         .set(walk.as_ref().map(|plan| crate::simulate::WalkContext {
             kind: plan.kind,
             traces: plan.configured_traces,
@@ -470,9 +471,9 @@ fn begin<'run, C: RunGrant, T>(
             under_symmetry,
         } => {
             return run(StartupOutcome::Settled(StartupReport {
-                messages: m.messages.take(),
+                messages: m.output.messages.take(),
                 verdict,
-                prints: m.prints.take(),
+                prints: m.output.prints.take(),
                 notes,
                 under_symmetry,
             }));
@@ -482,7 +483,7 @@ fn begin<'run, C: RunGrant, T>(
     // what TLC computes once at startup is done; the snapshot is what it left
     m.enter_stage(Stage::Search);
     let output = Arc::new(StartupOutput {
-        prints: m.prints.borrow().clone(),
+        prints: m.output.prints.borrow().clone(),
         notes,
     });
     let snapshot = StartupSnapshot::freeze(&m, &started, Arc::clone(&output)).map(Arc::new);
@@ -581,7 +582,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
         let m = &self.m;
-        let Some(mut context) = m.walk.get() else {
+        let Some(mut context) = m.search.walk.get() else {
             return Err(self.rejected());
         };
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
@@ -604,7 +605,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         )?;
         context.completed =
             matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
-        m.walk.set(Some(context));
+        m.search.walk.set(Some(context));
         let stats = crate::Stats {
             init: found
                 .stats
@@ -669,7 +670,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// The facts startup found for TLC's messages before its search
     pub fn startup_messages(&self) -> crate::CheckMessages {
-        self.m.messages.borrow().clone()
+        self.m.output.messages.borrow().clone()
     }
 
     /// Whether the configured search checks deadlocks
@@ -827,7 +828,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         use crate::uses::Uses;
         let started = &self.phase.started;
         let uses = &self.prog.uses;
-        (!self.m.regs.borrow().is_empty() || uses.expr(started.init).any_of(Uses::WRITES_REGISTERS))
+        (!self.m.registers.values.borrow().is_empty()
+            || uses.expr(started.init).any_of(Uses::WRITES_REGISTERS))
             && started
                 .props
                 .invariants
@@ -872,14 +874,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     None => Ok((None, None)),
                 }
                 .map_err(|f| after_startup(&self.m, stop(f)))?;
-                self.m.init_end.set(Some(self.m.prints.borrow().len()));
+                self.m
+                    .output
+                    .init_end
+                    .set(Some(self.m.output.prints.borrow().len()));
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
-                self.m.distinct.set(Some(stats.distinct));
-                self.m.diameter.set(Some(stats.depth));
+                self.m.search.distinct.set(Some(stats.distinct));
+                self.m.search.diameter.set(Some(stats.depth));
                 if let Some(regs) = lookups.registers {
-                    *self.m.regs.borrow_mut() = regs;
+                    *self.m.registers.values.borrow_mut() = regs;
                 }
                 if let SeenInput::Supplied(seen) = lookups.seen {
                     *self.m.seen_states.borrow_mut() = seen;
@@ -922,7 +927,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
                 brand: PhantomData,
-                registers: self.m.regs.take(),
+                registers: self.m.registers.values.take(),
             }),
         };
         // the seen states are the search's largest table: a run whose finalizers never read
@@ -1234,7 +1239,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
         };
         if let Some(regs) = &registers {
-            if !crate::par::search_uses_impure(&self.m) && *regs != *self.m.regs.borrow() {
+            if !crate::par::search_uses_impure(&self.m)
+                && *regs != *self.m.registers.values.borrow()
+            {
                 return Err(self.rejected());
             }
             // the first predicate counted writes the register, so a search that stopped before
@@ -1279,7 +1286,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
         } = exit;
         // what the search handed on goes back to the machine the finalizers run on
         if let Requirement::Supplied(r) = registers {
-            *self.m.regs.borrow_mut() = r.registers;
+            *self.m.registers.values.borrow_mut() = r.registers;
         }
         if let Requirement::Supplied(seen) = seen_states {
             *self.m.seen_states.borrow_mut() = seen.states;
@@ -1333,12 +1340,12 @@ mod tests {
         };
         m.enter_stage(Stage::Search);
         let output = Arc::new(StartupOutput {
-            prints: m.prints.borrow().clone(),
+            prints: m.output.prints.borrow().clone(),
             notes,
         });
         // sample the Java stream's copy, never the stream on the machine
         let position = || {
-            let mut stream = m.enumerable.get();
+            let mut stream = m.random.enumerable.get();
             (m.rng_state(), stream.index(1 << 30), stream.index(1 << 30))
         };
         let before = position();
@@ -1347,7 +1354,8 @@ mod tests {
         assert!(snap.compiler_input(request).is_ok());
         assert_eq!(position(), before);
 
-        m.cache
+        m.tlc_cache
+            .values
             .borrow_mut()
             .insert((started.init.id(), Value::Int(1)), Value::Int(2));
         assert_eq!(

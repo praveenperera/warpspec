@@ -90,7 +90,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
         let rng = m.rng_state();
-        m.level.set(depth);
+        m.search.level.set(depth);
         if self.prog.uses_random_search {
             m.seed_state_rng(s);
         }
@@ -109,7 +109,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     if states.len() == states.capacity() {
                         let growth = states.len().max(4);
-                        m.memory
+                        m.limits
+                            .memory
                             .admit((growth * std::mem::size_of_val(vars)) as u64, || {
                                 "diagnostic successors".into()
                             })?;
@@ -156,7 +157,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     if let Some(r) = saved {
                         m.set_rng_state(r);
                     }
-                    m.level.set(depth);
+                    m.search.level.set(depth);
                     self.within_limits()?;
                     if let Some(stop) = stop {
                         break 'actions stop;

@@ -269,7 +269,7 @@ pub(crate) fn check<'p>(
             }
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
         };
-        m.messages.borrow_mut().warn_stuttering = lasso.cycle == 1
+        m.output.messages.borrow_mut().warn_stuttering = lasso.cycle == 1
             && !m.prog.has_specification
             && (!plan.fair.is_empty() || warns_on_stutter(&c.formula));
         return Ok(Some(Violation {

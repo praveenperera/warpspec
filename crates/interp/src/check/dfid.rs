@@ -41,16 +41,17 @@ impl Batch {
             )));
         }
         let label = || "DFID action vector".to_owned();
-        m.memory.admit_value_growth(
+        m.limits.memory.admit_value_growth(
             (vars.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64),
             label,
         )?;
         let mut values = Vec::new();
         values
             .try_reserve_exact(vars.len())
-            .map_err(|_| m.memory.refuse(label()))?;
+            .map_err(|_| m.limits.memory.refuse(label()))?;
         values.extend_from_slice(vars);
-        self.0.push((values, act.clone()), Some(&m.memory), label)?;
+        self.0
+            .push((values, act.clone()), Some(&m.limits.memory), label)?;
         Ok(true)
     }
 
@@ -139,7 +140,7 @@ impl<E: Evidence> Search<'_, '_, E> {
         let mut emitted = 0u64;
         let m = self.m;
         if self.prog.uses_trace {
-            *m.trace_prefix.borrow_mut() = Some(self.trace_records(id)?);
+            *m.search.trace_prefix.borrow_mut() = Some(self.trace_records(id)?);
         }
         if self.prog.uses_random_search {
             m.seed_state_rng(&source);
@@ -148,7 +149,7 @@ impl<E: Evidence> Search<'_, '_, E> {
             let mut batch = Batch::default();
             let mut collect =
                 |vars: &[Option<Value>], act: &crate::action::Act| batch.collect(m, vars, act);
-            m.level.set(depth);
+            m.search.level.set(depth);
             m.enter_stage(crate::eval::Stage::Ordered);
             let result = crate::action::action_states(
                 m,

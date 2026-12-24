@@ -133,7 +133,7 @@ impl Stop {
 /// Keep only the committed startup prefix. Capacity stops with a full table own their output
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
     let n = m.startup_prints();
-    let messages = m.messages.borrow();
+    let messages = m.output.messages.borrow();
     if (n == 0 && messages.constant_invariants.is_empty())
         || matches!(e, Stop::TableFull(_) | Stop::Startup { .. })
         || matches!(m.authority, crate::capability::Authority::NoEffects(_))
@@ -142,7 +142,7 @@ pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
     }
     Stop::Startup {
         stop: Box::new(e),
-        prints: m.prints.borrow()[..n].to_vec(),
+        prints: m.output.prints.borrow()[..n].to_vec(),
         warned: messages.constant_invariants.clone(),
     }
 }
@@ -153,7 +153,7 @@ pub(crate) fn settle_result<T>(
     limits: &Limits,
     result: Result<T, Stop>,
 ) -> Result<T, Stop> {
-    if let Some(why) = m.memory.stopped()
+    if let Some(why) = m.limits.memory.stopped()
         && !matches!(result, Err(Stop::TableFull(_) | Stop::Fault(_)))
     {
         return Err(after_startup(m, Stop::Memory(why)));
@@ -163,7 +163,7 @@ pub(crate) fn settle_result<T>(
             Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {
                 Stop::Limit(limits.passed())
             }
-            Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+            Stop::MaybeEval(why) if m.random.draws.get() != Draws::None => Stop::Unsupported(why),
             e => e,
         };
         after_startup(m, reason)

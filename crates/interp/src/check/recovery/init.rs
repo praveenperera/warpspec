@@ -244,7 +244,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: &List<Value>,
         pruned: bool,
     ) -> R<Option<(usize, Breach)>> {
-        self.m.level.set(1);
+        self.m.search.level.set(1);
         scan_invariants(self.m, self.props, St::Full(t), |name| {
             let Some(cont) = &mut self.cont else {
                 return Ok(false);
@@ -287,7 +287,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let prior_level = level.len() as u64;
         let m = self.m;
-        let mut pass = SecondPass::new(batch, m.prints.borrow().len());
+        let mut pass = SecondPass::new(batch, m.output.prints.borrow().len());
         m.start_diagnostic(DiagnosticPass::Init);
         let res = self.run_second_pass(&mut pass, &cause, level)?;
         if let Some(d) = pass.placed.as_mut() {
@@ -346,7 +346,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Result<(), NextFault>> {
         let (m, init) = (self.m, self.init);
         let mut next = vec![None; self.prog.hir.vars.len()];
-        m.level.set(0);
+        m.search.level.set(0);
         if pass.batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(Stage::Init);
@@ -404,7 +404,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         if self.prog.uses_trace {
             let rec = self.m.state_record(&t)?;
-            *self.m.trace_prefix.borrow_mut() = Some(vec![rec]);
+            *self.m.search.trace_prefix.borrow_mut() = Some(vec![rec]);
         }
         let going_on = self.recheck_initial(pass, &t, level);
         // a callback stops enumeration with Ok(false), while Init's frames are still active
@@ -412,9 +412,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             pass.place(self.m, *site, fault)?;
         }
         if self.prog.uses_trace {
-            *self.m.trace_prefix.borrow_mut() = None;
+            *self.m.search.trace_prefix.borrow_mut() = None;
         }
-        self.m.level.set(0);
+        self.m.search.level.set(0);
         going_on
     }
 
@@ -452,7 +452,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if let Admitted::New(id) = admitted {
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
-                    self.m.level.set(1);
+                    self.m.search.level.set(1);
                     let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
                     if let Some((atom, error)) = failed {
                         let message = CheckError::raised(error.fault().clone())?;
@@ -524,11 +524,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .take()
             .ok_or_else(|| Fault::Internal("an initial check that did not fail again".into()))?;
         self.m
+            .output
             .init_diagnostic
             .replace(Some(InitDiagnostic::Evaluation {
                 context,
                 diagnostic,
-                prints: self.m.prints.borrow_mut().split_off(pass.prints_before),
+                prints: self
+                    .m
+                    .output
+                    .prints
+                    .borrow_mut()
+                    .split_off(pass.prints_before),
             }));
         Ok(())
     }
@@ -554,8 +560,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 ));
             }
         }
-        let prints = self.m.prints.borrow_mut().split_off(pass.prints_before);
-        let mut diagnostic = self.m.init_diagnostic.borrow_mut();
+        let prints = self
+            .m
+            .output
+            .prints
+            .borrow_mut()
+            .split_off(pass.prints_before);
+        let mut diagnostic = self.m.output.init_diagnostic.borrow_mut();
         if let Some(caught) = caught {
             match diagnostic.as_mut() {
                 Some(InitDiagnostic::Predicate { stack, .. }) => {
@@ -602,7 +613,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         first: usize,
         tableau_prints: Vec<Range<usize>>,
     ) -> R<()> {
-        let mut prints = self.m.prints.borrow_mut();
+        let mut prints = self.m.output.prints.borrow_mut();
         let mut repeated = 0;
         let mut start = first;
         for span in tableau_prints

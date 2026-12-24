@@ -1,5 +1,9 @@
 //! Whether an effect may run where it is evaluated, and what defers it
 
+use std::cell::Cell;
+
+use crate::eval::Machine;
+
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
 /// `TLCGet`, `RandomElement`, `JavaTime`) may run
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +52,83 @@ impl Deferral {
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
+        }
+    }
+}
+
+/// Restores the setting it replaced on every way out, including `?`
+#[must_use = "the setting holds only as long as the scope"]
+pub(crate) struct EffectScope<'m> {
+    cell: &'m Cell<Effects>,
+    was: Effects,
+}
+
+impl<'m> EffectScope<'m> {
+    fn enter(cell: &'m Cell<Effects>, effects: Effects) -> Self {
+        Self {
+            cell,
+            was: cell.replace(effects),
+        }
+    }
+}
+
+impl Drop for EffectScope<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.was);
+    }
+}
+
+impl Machine<'_> {
+    /// Whether an effect may run now
+    pub(crate) fn effects(&self) -> Effects {
+        self.effects.get()
+    }
+
+    /// Defers effects for `why` where they would run. An outer deferral keeps its own,
+    /// stricter reason
+    pub(crate) fn defer(&self, why: Deferral) -> EffectScope<'_> {
+        let effects = match self.effects.get() {
+            Effects::Run => Effects::Deferred(why),
+            outer @ Effects::Deferred(_) => outer,
+        };
+        EffectScope::enter(&self.effects, effects)
+    }
+
+    /// Defers effects for `why`, over an outer deferral's reason: a phase of the check says
+    /// what it is itself, whatever it runs in
+    pub(crate) fn defer_as(&self, why: Deferral) -> EffectScope<'_> {
+        EffectScope::enter(&self.effects, Effects::Deferred(why))
+    }
+
+    /// Runs effects again inside a phase that defers them
+    pub(crate) fn run_effects(&self) -> EffectScope<'_> {
+        EffectScope::enter(&self.effects, Effects::Run)
+    }
+
+    /// Moves the rest of the run to `effects`, which no scope puts back
+    pub(crate) fn set_effects(&self, effects: Effects) {
+        self.effects.set(effects);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Fault, R};
+
+    #[test]
+    fn a_scope_restores_the_effects_when_an_error_leaves_it() {
+        fn fails(cell: &Cell<Effects>) -> R<()> {
+            let _scope = EffectScope::enter(cell, Effects::Deferred(Deferral::FilterPredicate));
+            assert_eq!(cell.get(), Effects::Deferred(Deferral::FilterPredicate));
+            Err(Fault::unsupported("a predicate that raises"))?;
+            unreachable!("the error left the scope")
+        }
+
+        for outer in [Effects::Run, Effects::Deferred(Deferral::Liveness)] {
+            let cell = Cell::new(outer);
+            assert!(fails(&cell).is_err());
+            assert_eq!(cell.get(), outer);
         }
     }
 }

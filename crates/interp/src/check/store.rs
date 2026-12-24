@@ -225,11 +225,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 .saturating_mul(std::mem::size_of::<Value>())
                 .saturating_add(64) as u64;
             self.m
+                .limits
                 .memory
                 .admit(bytes, || "PickSuccessor seen-state set".into())?;
             let vals: Vec<Value> = self.nodes[id as usize].state.iter().cloned().collect();
             self.m.seen_states.borrow_mut().insert(vals);
-            self.m.memory.record_growth(bytes);
+            self.m.limits.memory.record_growth(bytes);
         }
         Ok(Admitted::New(id))
     }
@@ -262,9 +263,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.nodes.push_within_capacity(node);
         self.stats.distinct = self.nodes.len() as u64;
         if self.checks == Checks::All {
-            self.m.distinct.set(Some(self.stats.distinct));
-            let d = self.m.diameter.get().unwrap_or(1).max(node_level);
-            self.m.diameter.set(Some(d));
+            self.m.search.distinct.set(Some(self.stats.distinct));
+            let d = self.m.search.diameter.get().unwrap_or(1).max(node_level);
+            self.m.search.diameter.set(Some(d));
         }
         Ok(id)
     }
@@ -308,6 +309,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if growth > 0 || self.since_measured >= MEASURE_EVERY {
             self.since_measured = 0;
             self.m
+                .limits
                 .memory
                 .admit(growth, || format!("{kept} distinct states kept"))?;
         }
@@ -319,7 +321,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             ..
         } = self;
         let Seen { table, keys } = seen;
-        let gate = &m.memory;
+        let gate = &m.limits.memory;
         if nodes.try_reserve_admitted(1, gate).is_err()
             || table
                 .try_reserve_admitted(1, |&j| Seen::hash_of(keys, nodes, j), gate)

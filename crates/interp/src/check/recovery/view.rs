@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Deferral, Effects};
+use crate::eval::Deferral;
 use crate::list::List;
 use crate::live;
 use crate::memory::{BudgetedTable, BudgetedVec};
@@ -35,12 +35,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         level: u64,
     ) -> R<Option<(Label, List<Value>)>> {
         let m = self.m;
-        let (prints, regs) = (m.prints.borrow().len(), m.regs.borrow().clone());
-        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = m.with_levels(level, None, || self.first_of_view_in(from, to, level));
-        m.effects.set(was);
-        m.prints.borrow_mut().truncate(prints);
-        *m.regs.borrow_mut() = regs;
+        let (prints, regs) = (
+            m.output.prints.borrow().len(),
+            m.registers.values.borrow().clone(),
+        );
+        let r = {
+            let _deferred = m.defer_as(Deferral::Liveness);
+            m.with_levels(level, None, || self.first_of_view_in(from, to, level))
+        };
+        m.output.prints.borrow_mut().truncate(prints);
+        *m.registers.values.borrow_mut() = regs;
         r
     }
 
@@ -52,16 +56,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     fn first_initial_of_view(&self, to: u32) -> R<List<Value>> {
         let m = self.m;
         let (prints, regs, level) = (
-            m.prints.borrow().len(),
-            m.regs.borrow().clone(),
-            m.level.get(),
+            m.output.prints.borrow().len(),
+            m.registers.values.borrow().clone(),
+            m.search.level.get(),
         );
-        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = self.first_initial_of_view_in(to);
-        m.effects.set(was);
-        m.level.set(level);
-        m.prints.borrow_mut().truncate(prints);
-        *m.regs.borrow_mut() = regs;
+        let r = {
+            let _deferred = m.defer_as(Deferral::Liveness);
+            self.first_initial_of_view_in(to)
+        };
+        m.search.level.set(level);
+        m.output.prints.borrow_mut().truncate(prints);
+        *m.registers.values.borrow_mut() = regs;
         r
     }
 
@@ -71,7 +76,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let want = self.replay_key(to);
         let mut buf = vec![None; prog.hir.vars.len()];
         let mut found: Option<List<Value>> = None;
-        m.level.set(0);
+        m.search.level.set(0);
         let res = {
             let found = &mut found;
             let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
@@ -82,7 +87,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let t = t.to_list();
                 let (key, norm_t) = self.key_and_state(&t, 1)?;
                 let t = norm_t.unwrap_or(t);
-                m.level.set(0);
+                m.search.level.set(0);
                 if key == want {
                     *found = Some(t);
                 }
@@ -122,7 +127,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut matched: Option<(u64, Label, List<Value>)> = None;
         let mut action: Option<(u64, u64)> = None;
         let mut problem: Option<&'static str> = None;
-        m.level.set(level);
+        m.search.level.set(level);
         // set once an action matched or passed the cap: TLC finishes that action and enters
         // no other
         let done = std::cell::Cell::new(false);
@@ -160,7 +165,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 let (key, norm_t) = key_res?;
                 let t = norm_t.unwrap_or(t);
-                m.level.set(level);
+                m.search.level.set(level);
                 if key == want {
                     *matched = Some((split, act.label(), t));
                     done.set(true);
@@ -206,18 +211,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     fn successors_by_view(&self, from: &List<Value>) -> Option<ViewSuccs> {
         let m = self.m;
         let (prints, regs, level, rng) = (
-            m.prints.borrow().len(),
-            m.regs.borrow().clone(),
-            m.level.get(),
+            m.output.prints.borrow().len(),
+            m.registers.values.borrow().clone(),
+            m.search.level.get(),
             m.rng_state(),
         );
-        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = self.successors_by_view_in(from);
-        m.effects.set(was);
-        m.level.set(level);
+        let r = {
+            let _deferred = m.defer_as(Deferral::Liveness);
+            self.successors_by_view_in(from)
+        };
+        m.search.level.set(level);
         m.set_rng_state(rng);
-        m.prints.borrow_mut().truncate(prints);
-        *m.regs.borrow_mut() = regs;
+        m.output.prints.borrow_mut().truncate(prints);
+        *m.registers.values.borrow_mut() = regs;
         r
     }
 
@@ -229,7 +235,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut out: ViewSuccs = Vec::new();
         let mut run: Option<(u64, u64)> = None;
         let mut over = false;
-        m.level.set(1);
+        m.search.level.set(1);
         let res = {
             let (out, run, over) = (&mut out, &mut run, &mut over);
             let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
@@ -256,7 +262,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 let (key, norm_t) = key_res?;
                 let t = norm_t.unwrap_or(t);
-                m.level.set(1);
+                m.search.level.set(1);
                 out.push((split, act.label(), t, self.node_of(&key)));
                 Ok(true)
             };
@@ -394,7 +400,7 @@ impl<E: Evidence> live::Replay for ViewReplay<'_, '_, '_, E> {
 
     fn number(&self, s: &List<Value>) -> R<u32> {
         let h = Value::seq_hash(s.iter());
-        let gate = &self.search.m.memory;
+        let gate = &self.search.m.limits.memory;
         let states = &mut *self.states.borrow_mut();
         let mut numbers = self.numbers.borrow_mut();
         if let Some(&n) = numbers.find(h, |&n| states[n as usize] == *s) {

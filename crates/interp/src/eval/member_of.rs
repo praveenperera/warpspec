@@ -42,9 +42,8 @@ impl<'p> Machine<'p> {
         if let ExprKind::Call(id, _) = &set.kind {
             self.settle(*id)?;
         }
-        if let Some((filter, fenv)) = self.fresh_filter(set, env) {
-            let none = None;
-            return self.filter_member(x, filter, fenv.unwrap_or(&none), cx);
+        if let Some(filter) = self.fresh_filter(set, env, cx) {
+            return filter.member(self, x);
         }
         let budget = self.budget();
         // TLC keeps `A \ B` (when `A` is not Reducible), `A \cap B` (when neither is
@@ -102,13 +101,16 @@ impl<'p> Machine<'p> {
         };
         // an effect that ran evaluating a set TLC keeps, but which is kept here only once it
         // sorts, would run again at the next use
-        let before = keeps
-            .is_some()
-            .then(|| (self.prints.borrow().len(), self.regs.borrow().clone()));
+        let before = keeps.is_some().then(|| {
+            (
+                self.output.prints.borrow().len(),
+                self.registers.values.borrow().clone(),
+            )
+        });
         let ran = |m: &Self| {
-            before
-                .as_ref()
-                .is_some_and(|(p, r)| m.prints.borrow().len() != *p || *m.regs.borrow() != *r)
+            before.as_ref().is_some_and(|(p, r)| {
+                m.output.prints.borrow().len() != *p || *m.registers.values.borrow() != *r
+            })
         };
         let members = xs
             .iter()

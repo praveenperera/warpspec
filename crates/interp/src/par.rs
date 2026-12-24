@@ -2030,7 +2030,7 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
 }
 
 fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
-    if let Some(why) = m.memory.stopped() {
+    if let Some(why) = m.limits.memory.stopped() {
         return SendFault::Memory(why);
     }
     if m.expired() || m.past_deadline() {
@@ -2050,7 +2050,7 @@ fn eval_invariants<'a>(
     t: St<'_>,
     level: u64,
 ) -> R<Option<(usize, Breach)>> {
-    m.level.set(level);
+    m.search.level.set(level);
     crate::check::first_invariant(m, props, t)
 }
 
@@ -2064,7 +2064,7 @@ fn eval_action_props<'a>(
     if props.action_props.is_empty() {
         return Ok(None);
     }
-    m.level.set(level);
+    m.search.level.set(level);
     let cx = Ctx::succ(Some(s), t);
     for (k, prop) in props.action_props.iter().enumerate() {
         let breach = match m.eval(prop.expr, &prop.env, &cx) {
@@ -2104,7 +2104,7 @@ fn worker_judge<'a>(
         Some(Decided::Failed(f)) => return Err((Pruner::Constraint, f.clone())),
         None => {}
     }
-    m.level.set(level);
+    m.search.level.set(level);
     let cx = Ctx::succ(None, t);
     for c in &m.constraints().conjuncts(Asked::All)[known.held..] {
         match early::holds(m, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
@@ -2115,7 +2115,7 @@ fn worker_judge<'a>(
     }
     let mut steps = m.action_constraints(Asked::All).peekable();
     if steps.peek().is_some() {
-        m.level.set(level.saturating_sub(1));
+        m.search.level.set(level.saturating_sub(1));
         let cx = Ctx::succ(Some(s), t);
         for c in steps {
             match m
@@ -2169,9 +2169,9 @@ fn run_expand_job<'p>(
             if idx > job.earliest_stop.load(Ordering::Relaxed) {
                 return;
             }
-            if m.past_deadline() || m.memory.stopped().is_some() {
+            if m.past_deadline() || m.limits.memory.stopped().is_some() {
                 job.earliest_stop.fetch_min(idx, Ordering::Relaxed);
-                let fault = if let Some(why) = m.memory.stopped() {
+                let fault = if let Some(why) = m.limits.memory.stopped() {
                     SendFault::Memory(why)
                 } else {
                     SendFault::Limit
@@ -2267,20 +2267,20 @@ fn expand_one_parent<'p>(
     let mut fresh = false;
     let mut next_admit_bytes = 1usize << 20;
     let mut next_admit_entries = 4096usize;
-    m.level.set(depth);
+    m.search.level.set(depth);
 
     let res = {
         let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
             count += 1;
             // Enforce memory gate and deadline on high-fanout parents before buffering grows.
             if wbuf.len() >= next_admit_bytes {
-                m.memory.admit(wbuf.len() as u64, || {
+                m.limits.memory.admit(wbuf.len() as u64, || {
                     format!("buffering {} successors of a state", entries.len())
                 })?;
                 next_admit_bytes = wbuf.len().saturating_add(1 << 20);
             }
             if entries.len() >= next_admit_entries {
-                m.memory.admit(
+                m.limits.memory.admit(
                     (entries.len().saturating_mul(size_of::<SuccEntry>())) as u64,
                     || format!("buffering {} successors of a state", entries.len()),
                 )?;
@@ -2393,7 +2393,7 @@ fn expand_one_parent<'p>(
                     act_prop,
                 });
             }
-            m.level.set(depth);
+            m.search.level.set(depth);
             if prog.interner.ranked() > base_ranked {
                 fresh = true;
                 return Ok(false);
@@ -2507,7 +2507,7 @@ fn init_member<'a>(
     let mut next = vec![None; prog.hir.vars.len()];
     let reached = Cell::new(false);
     // TLCGet("level") is 0 while Init is computed
-    m.level.set(0);
+    m.search.level.set(0);
     let walked = {
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
             // an earlier member's failure or deferral leaves this one to a later window, if any
@@ -2528,7 +2528,7 @@ fn init_member<'a>(
             let range = encode_state(&mut buf, &vals, base_ranked, &mut fresh);
             let invariants_hold = check_invs && {
                 let held = matches!(eval_invariants(m, props, St::Full(&vals), 1), Ok(None));
-                m.level.set(0);
+                m.search.level.set(0);
                 held
             };
             // a value the coordinator has not interned has no rank it shares with this worker;

@@ -22,7 +22,6 @@ use warpspec_abi::trace_recovery::{
 
 use crate::action::Label;
 use crate::error::{Fault, R, TlcError};
-use crate::eval::Effects;
 use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
 use crate::list::List;
 use crate::value::Value;
@@ -134,10 +133,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 // the ALIAS prints with a continued violation's trace, before the rest of the
                 // claim is checked. A claim that fails later drops the report with the prints
-                let was = self.m.effects.replace(Effects::Run);
-                let recovered = recover();
-                self.m.effects.set(was);
-                recovered
+                let _run = self.m.run_effects();
+                recover()
             }
         }
     }
@@ -326,10 +323,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             display: tr::TraceDisplayPolicy::Full,
         });
         let m = self.m;
-        let level = m.level.get();
-        let next_level = m.next_level.get();
-        let writes = m.reg_writes.get();
-        let prints = m.prints.borrow().len();
+        let level = m.search.level.get();
+        let next_level = m.search.next_level.get();
+        let writes = m.registers.writes.get();
+        let prints = m.output.prints.borrow().len();
         // each pass fails on the same step, so the last error raised is TLC's
         let notes = RefCell::new(RecoveryNotes::default());
         let pass = |counterexample, printer: Option<&mut Printer<'_, '_>>| {
@@ -341,8 +338,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 printer,
                 &mut notes.borrow_mut(),
             );
-            m.level.set(level);
-            m.next_level.set(next_level);
+            m.search.level.set(level);
+            m.search.next_level.set(next_level);
             result
         };
         let counts = self.stop_counts();
@@ -378,8 +375,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
             RecoveryPasses::Twice(_) => display_pass()?.0,
         };
-        let effects = if writes + made.1 == m.reg_writes.get()
-            && prints + made.0 == m.prints.borrow().len()
+        let effects = if writes + made.1 == m.registers.writes.get()
+            && prints + made.0 == m.output.prints.borrow().len()
         {
             tr::EffectEvidence::NoEffects
         } else {

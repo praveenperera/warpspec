@@ -240,10 +240,10 @@ pub(super) fn possible_registers(m: &Machine<'_>) -> PossibleRegisters {
         }
         Ok(Some(counts))
     };
-    let Ok(explorer) = extract(&m.regs.borrow()) else {
+    let Ok(explorer) = extract(&m.registers.values.borrow()) else {
         return PossibleRegisters::Foreign;
     };
-    let idle = match &*m.init_regs.borrow() {
+    let idle = match &*m.registers.after_init.borrow() {
         Some(regs) => match extract(regs) {
             Ok(m) => m,
             Err(()) => return PossibleRegisters::Foreign,

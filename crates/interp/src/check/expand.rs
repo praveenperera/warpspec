@@ -63,7 +63,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut pool: Option<ParPool> =
             init_pool.filter(|p| par_eligible && p.base_ranked == self.prog.interner.ranked());
 
-        while !level.is_empty() && m.queue.get() == crate::eval::Queue::Running {
+        while !level.is_empty() && m.search.queue.get() == crate::eval::Queue::Running {
             depth += 1;
             self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
@@ -118,7 +118,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 {
                     return Ok(done);
                 }
-                if m.queue.get() == crate::eval::Queue::Finished {
+                if m.search.queue.get() == crate::eval::Queue::Finished {
                     break;
                 }
             }
@@ -128,7 +128,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             level = next_level;
         }
-        if m.queue.get() == crate::eval::Queue::Running {
+        if m.search.queue.get() == crate::eval::Queue::Running {
             self.stats.queue = 0;
         }
         if let Some(cont) = self.cont.take()
@@ -160,12 +160,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
-            *self.m.trace_prefix.borrow_mut() = Some(prefix);
+            *self.m.search.trace_prefix.borrow_mut() = Some(prefix);
         }
         let mut count = 0u64;
         let (m, prog) = (self.m, self.prog);
         // TLCGet("level") expanding a state is its level, the depth it was found at
-        m.level.set(depth);
+        m.search.level.set(depth);
         if prog.uses_random_search {
             m.seed_state_rng(&s);
         }
@@ -199,7 +199,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     m.set_rng_state(r);
                 }
                 *found = succ_res?;
-                m.level.set(depth);
+                m.search.level.set(depth);
                 // and within one state's successors, however many it has
                 if found.is_none() {
                     this.within_limits()?;
@@ -366,7 +366,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let name = self.props.invariants[*k].name.clone();
                 let message = message.clone();
                 if let Some(diagnostic) = replay.1.as_ref() {
-                    self.m.messages.borrow_mut().evaluation = Some(Box::new(diagnostic.clone()));
+                    self.m.output.messages.borrow_mut().evaluation =
+                        Some(Box::new(diagnostic.clone()));
                 }
                 let (_, trace) = self.failed_after(f, replay, decision)?;
                 let mut snap = self.stats.clone();
@@ -494,6 +495,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn record_outdegree(&self, start: usize) {
         if self.checks == Checks::All {
             self.m
+                .output
                 .messages
                 .borrow_mut()
                 .outdegree
@@ -523,13 +525,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if self.prog.uses_trace {
             let vals: Vec<Value> = t.iter().cloned().collect();
             let rec = self.m.state_record(&vals)?;
-            if let Some(p) = self.m.trace_prefix.borrow_mut().as_mut() {
+            if let Some(p) = self.m.search.trace_prefix.borrow_mut().as_mut() {
                 p.push(rec);
             }
         }
         let res = self.successor_inner(i, parent_at, succ_seq, s, t, act, known, depth, next_level);
         if self.prog.uses_trace
-            && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+            && let Some(p) = self.m.search.trace_prefix.borrow_mut().as_mut()
         {
             p.pop();
         }
@@ -719,7 +721,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     // (`CheckMode::Continue.invariant_scan`) and keeps exploring
                     let scan = CheckMode::Continue.invariant_scan(false);
                     for (k, inv) in self.props.invariants.iter().enumerate() {
-                        self.m.level.set(depth);
+                        self.m.search.level.set(depth);
                         let name = &inv.name;
                         match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, eff_st)) {
                             Ok(Value::Bool(true)) => {}
@@ -775,7 +777,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
             }
             let popped = if self.prog.uses_trace && !self.props.action_props.is_empty() {
-                self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
+                self.m
+                    .search
+                    .trace_prefix
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(Vec::pop)
             } else {
                 None
             };
@@ -791,7 +798,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 })
             });
             if let Some(rec) = popped
-                && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+                && let Some(p) = self.m.search.trace_prefix.borrow_mut().as_mut()
             {
                 p.push(rec);
             }

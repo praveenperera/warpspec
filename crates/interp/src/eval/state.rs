@@ -1,10 +1,27 @@
 //! What the machine is computing: TLC's stage, its queue and the evaluation's context
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::{Rc, Weak};
 
+use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_sema::jvm::EnumerableRandom;
+
+use crate::check::{CheckMessages, InitDiagnostic};
 use crate::error::R;
 use crate::eval::Machine;
-use crate::value::{Atom, Value};
+use crate::eval::closures::Closures;
+use crate::eval::env::Frame;
+use crate::eval::filter::LazyFilterEntry;
+use crate::eval::function::LazyFunEntry;
+use crate::eval::registers::{Draws, Register, Shared, StartupDraws, TlcCacheKey};
+use crate::eval::startup::Folding;
+use crate::execution::FinalizerRole;
+use crate::java::PendingWrite;
+use crate::level::Level;
+use crate::memory::{BudgetedVec, Gate};
+use crate::simulate::WalkContext;
+use crate::value::{Atom, Cutoff, LazySet, PendingFunction, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StartupEnd {
@@ -27,8 +44,10 @@ impl StageCell {
 }
 
 /// Whether the BFS checker can accept another dequeue
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Queue {
+    /// No breadth-first checker runs
+    #[default]
     Absent,
     Running,
     Finished,
@@ -48,6 +67,163 @@ pub enum Stage {
     Search,
 }
 
+/// What evaluation may use: time, depth, stack and memory
+pub(crate) struct EvalLimits {
+    /// When evaluation gives up for the caller's time limit, checked every few thousand
+    /// steps, so no one enumeration or closure outlasts the limit by much
+    pub(super) cutoff: Cutoff,
+    pub(crate) ticks: Cell<u32>,
+    /// Whether evaluation gave up at the deadline
+    pub(super) expired: Cell<bool>,
+    pub(super) depth: Cell<u32>,
+    /// Where the stack was when the machine was made, which evaluation's use is measured from
+    pub(super) stack_base: usize,
+    /// The stack evaluation may use from `stack_base`
+    pub(super) stack_budget: usize,
+    /// What the check may hold in memory, which the search's tables and the large values
+    /// evaluation builds are admitted against
+    pub(crate) memory: Rc<Gate>,
+}
+
+/// What the check printed, recorded and wrote, which its report takes
+#[derive(Default)]
+pub(crate) struct Output {
+    /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
+    pub(crate) prints: RefCell<Vec<Vec<String>>>,
+    pub(crate) init_end: Cell<Option<usize>>,
+    pub(crate) liveness_prints: RefCell<Vec<Vec<String>>>,
+    pub(crate) messages: RefCell<CheckMessages>,
+    pub(crate) init_diagnostic: RefCell<Option<InitDiagnostic>>,
+    /// Whether the check wrote a file or started a process, which an evaluation after it
+    /// would read past
+    pub(crate) changed_world: Cell<bool>,
+    /// State writes wait until the checker knows whether TLC would reconstruct a trace
+    pub(crate) pending_writes: RefCell<BudgetedVec<PendingWrite>>,
+}
+
+/// TLC's registers, which TLCSet writes and TLCGet reads
+#[derive(Default)]
+pub(crate) struct Registers {
+    pub(crate) values: RefCell<HashMap<Register, Value>>,
+    /// The registers once Init's states were all checked: TLC computes them on its main
+    /// thread, whose writes land on every worker, so a worker that took no step holds these
+    pub(crate) after_init: RefCell<Option<HashMap<Register, Value>>>,
+    /// Whether the search wrote a named register other than `_POSSIBLE`'s once Init's states
+    /// were checked, which lands on whichever of TLC's workers took that step
+    pub(crate) named_after_init: Cell<bool>,
+    /// The named registers a finalizer (ALIAS or POSTCONDITION) wrote
+    pub(crate) post_named: RefCell<HashMap<Register, Value>>,
+    /// The named registers a finalizer wrote on only the failing worker's copy, with which
+    /// finalizer wrote each
+    pub(crate) post_caller_only: RefCell<HashMap<Register, FinalizerRole>>,
+    /// Count of writes to `values` (`TLCSet` / `TLCGetAndSet`), for O(1) mutation detection
+    pub(crate) writes: Cell<u64>,
+    /// Shared accesses in evaluation order within a liveness row
+    pub(crate) shared_log: RefCell<Option<Vec<Shared>>>,
+}
+
+/// The generators `RandomElement` and `Randomization` draw from, and what they drew
+pub(crate) struct Random {
+    /// The base seed chosen for this run, used to derive deterministic per-state RNG streams
+    /// when `Randomization` runs in `Next` (matching TLC's state-keyed trace recovery)
+    pub(super) run_seed: u64,
+    /// The state of the generator `RandomElement` / `Randomization` draws from, seeded from
+    /// `-seed` when configured or at random otherwise
+    pub(super) rng: Cell<u64>,
+    /// Choices a second evaluation may make differently
+    pub(crate) draws: Cell<Draws>,
+    pub(crate) enumerable: Cell<EnumerableRandom>,
+    pub(super) startup_draws: RefCell<StartupDraws>,
+}
+
+impl Random {
+    pub(super) fn seeded(run_seed: u64) -> Self {
+        Self {
+            run_seed,
+            rng: Cell::new(run_seed),
+            draws: Cell::default(),
+            enumerable: Cell::new(EnumerableRandom::new(run_seed)),
+            startup_draws: RefCell::default(),
+        }
+    }
+}
+
+/// The search as the state being evaluated sees it
+#[derive(Default)]
+pub(crate) struct SearchView {
+    /// The depth of the state being expanded, which `TLCGet("level")` reads
+    pub(crate) level: Cell<u64>,
+    /// Explicit level of the next state (`TLCGet("level")'`), when it differs from `level + 1`
+    /// (inside `ENABLED`, where `s1` is an empty state at level 1, or inside `\cdot`)
+    pub(crate) next_level: Cell<Option<u64>>,
+    /// The count of distinct states kept by the active BFS checker (`theFPSet.size()`),
+    /// `Some(n)` during BFS search and `None` at startup, simulation, or unreduced liveness
+    pub(crate) distinct: Cell<Option<u64>>,
+    /// The maximum state level kept so far by TLC's breadth-first search (`ConcurrentTLCTrace.getLevel`),
+    /// which `TLCGet("diameter")` reads (1 once the model checker exists); None outside BFS
+    pub(crate) diameter: Cell<Option<u64>>,
+    pub(crate) walk: Cell<Option<WalkContext>>,
+    /// A stop finishes the current enumeration before the next dequeue
+    pub(crate) queue: Cell<Queue>,
+    /// The current behavior prefix of state records for `TLCExt!Trace` (`None` outside a state)
+    pub(crate) trace_prefix: RefCell<Option<Vec<Value>>>,
+    /// Whether evaluation read a variable where it has no state since this was last cleared,
+    /// which tells a formula that short-circuits before reading one from one that reads one
+    pub(crate) read_stateless: Cell<bool>,
+    /// The variable whose missing value in a partial successor evaluation read last
+    pub(crate) unassigned: Cell<Option<VarId>>,
+}
+
+/// What TLC's startup is computing, and what it left for the search
+#[derive(Default)]
+pub(crate) struct StartupState {
+    /// The step of TLC's startup being computed ([`warpspec_sema::plan::StartupPlan`]), where a
+    /// definition may make a new string, or `None` outside startup
+    pub(crate) at: Cell<Option<usize>>,
+    /// The definition being computed as TLC computes it at startup, if any ([`Machine::fold`])
+    pub(super) folding: Cell<Option<Folding>>,
+    pub(super) early_domains: RefCell<Vec<(OpId, Vec<Value>)>>,
+    /// The unbuilt unions with a member on both sides that constant definitions computed,
+    /// by definition: TLC shares one such value and builds it in place on the first
+    /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
+    pub(super) shared_cups: RefCell<Vec<(LazySet, String)>>,
+    pub(super) environment_loaded: Cell<bool>,
+    /// Tool.getActions uses TLCState.Empty before any checker owns registers
+    pub(crate) splitting_actions: Cell<bool>,
+    /// The model values `TLCModelValue` made, which CBOR's decoder reads back
+    pub(crate) made_models: RefCell<HashSet<String>>,
+    /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
+    pub(crate) made_models_order: RefCell<Vec<String>>,
+}
+
+/// The functions and filters TLC holds unbuilt, and the lazy evaluation in progress
+#[derive(Default)]
+pub(crate) struct LazyArena<'p> {
+    /// Arena of lazy functions (`FcnLambdaValue`) referenced by [`crate::value::LazyFunId`]
+    pub(crate) funs: RefCell<Closures<PendingFunction<LazyFunEntry<'p>>>>,
+    /// Arena of lazy set filters (`SetPredValue`) referenced by [`crate::value::LazyFilterId`]
+    pub(crate) filters: RefCell<Closures<LazyFilterEntry<'p>>>,
+    /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
+    pub(super) depth: Cell<u32>,
+    /// TLC carries KeepLazy into expressions nested in the target of an application
+    pub(super) keep: Cell<bool>,
+    /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
+    /// lazy evaluation; drained when `depth` unwinds to 0 to break indirect `Rc` cycles
+    pub(super) cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
+}
+
+/// `TLCExt!TLCCache`
+#[derive(Default)]
+pub(crate) struct TlcCache {
+    /// Constant-level memo table keyed by `(expression, closure_val)`
+    #[allow(clippy::mutable_key_type)]
+    pub(crate) values: RefCell<HashMap<TlcCacheKey, Value>>,
+    /// SANY's level of each expression `TLCExt!TLCCache` caches, by its node, which is
+    /// the same wherever it is evaluated, as it reads the definition it is written in as
+    /// written
+    pub(crate) levels: RefCell<HashMap<ExprId, Level>>,
+}
+
 impl<'p> Machine<'p> {
     /// Moves evaluation to `stage`. The first move out of startup marks how many prints
     /// startup made, which TLC prints whatever the check that follows gives
@@ -58,7 +234,7 @@ impl<'p> Machine<'p> {
             && cell.startup_end.get().is_none()
         {
             cell.startup_end.set(Some(StartupEnd {
-                prints: self.prints.borrow().len(),
+                prints: self.output.prints.borrow().len(),
                 interned: self.prog.interner.ranked(),
             }));
         }
@@ -68,7 +244,7 @@ impl<'p> Machine<'p> {
     /// How many of the prints made so far startup made: all of them while evaluation has
     /// not left it
     pub(crate) fn startup_prints(&self) -> usize {
-        let made = self.prints.borrow().len();
+        let made = self.output.prints.borrow().len();
         self.stage
             .startup_end
             .get()
@@ -97,12 +273,12 @@ impl<'p> Machine<'p> {
         if let Some(pos) = self.prog.model_order.iter().position(|m| m == name) {
             return pos;
         }
-        let made = self.made_models_order.borrow();
+        let made = self.startup.made_models_order.borrow();
         if let Some(pos) = made.iter().position(|m| m == name) {
             return self.prog.model_order.len() + pos;
         }
         drop(made);
-        let mut made = self.made_models_order.borrow_mut();
+        let mut made = self.startup.made_models_order.borrow_mut();
         let idx = self.prog.model_order.len() + made.len();
         made.push(name.to_string());
         idx
@@ -111,7 +287,7 @@ impl<'p> Machine<'p> {
     /// All known model value names in 0-based TLC model index order
     pub(crate) fn all_models(&self) -> Vec<String> {
         let mut all = self.prog.model_order.clone();
-        all.extend(self.made_models_order.borrow().iter().cloned());
+        all.extend(self.startup.made_models_order.borrow().iter().cloned());
         all
     }
 

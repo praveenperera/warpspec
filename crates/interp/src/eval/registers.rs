@@ -98,18 +98,19 @@ impl<'p> Machine<'p> {
     /// Level of the next state (`s1`), defaulting to `level + 1` unless overridden by
     /// `ENABLED` or action composition (`\cdot`)
     pub(crate) fn next_state_level(&self) -> u64 {
-        self.next_level
+        self.search
+            .next_level
             .get()
-            .unwrap_or_else(|| self.level.get() + 1)
+            .unwrap_or_else(|| self.search.level.get() + 1)
     }
 
     /// Runs `f` with `(level, next_level)` temporarily set to `(cur, next)` and restores both
     pub(crate) fn with_levels<T>(&self, cur: u64, next: Option<u64>, f: impl FnOnce() -> T) -> T {
-        let prev_cur = self.level.replace(cur);
-        let prev_next = self.next_level.replace(next);
+        let prev_cur = self.search.level.replace(cur);
+        let prev_next = self.search.next_level.replace(next);
         let r = f();
-        self.level.set(prev_cur);
-        self.next_level.set(prev_next);
+        self.search.level.set(prev_cur);
+        self.search.next_level.set(prev_next);
         r
     }
 
@@ -117,23 +118,23 @@ impl<'p> Machine<'p> {
     /// re-expanding the same state during trace recovery yields the exact same random draws
     pub(crate) fn seed_state_rng(&self, state: &[Value]) {
         let h = Value::seq_hash(state.iter());
-        let mut z = self.run_seed ^ h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.random.run_seed ^ h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.rng.set(z ^ (z >> 31));
+        self.random.rng.set(z ^ (z >> 31));
     }
 
     pub(crate) fn rng_state(&self) -> u64 {
-        self.rng.get()
+        self.random.rng.get()
     }
 
     pub(crate) fn set_rng_state(&self, state: u64) {
-        self.rng.set(state);
+        self.random.rng.set(state);
     }
 
     /// Records `access` where a liveness row is recording
     pub(crate) fn log_shared(&self, access: impl FnOnce() -> Shared) {
-        if let Some(log) = self.shared_log.borrow_mut().as_mut() {
+        if let Some(log) = self.registers.shared_log.borrow_mut().as_mut() {
             log.push(access());
         }
     }
@@ -141,17 +142,18 @@ impl<'p> Machine<'p> {
     pub(crate) fn record_draw(&self, call: DrawCall<&Value>, value: Value) -> R<Value> {
         use warpspec_abi::effect_gate::{EffectEvent, Observation};
         // a recording failure belongs to replay, never to the spec's ASSUME
-        let draw = (self.stage.get() == Stage::Startup && self.startup_draws.borrow().recording())
-            .then(|| {
-                call.try_map(|v| Input::new(v, self.budget()))
-                    .and_then(|call| {
-                        value::check_replay_text(&value)?;
-                        value
-                            .to_tla_string(self.budget())
-                            .map(|result| StartupDraw { call, result })
-                    })
-                    .map_err(|e| format!("cannot record startup draw {}: {e}", call.name()))
-            });
+        let draw = (self.stage.get() == Stage::Startup
+            && self.random.startup_draws.borrow().recording())
+        .then(|| {
+            call.try_map(|v| Input::new(v, self.budget()))
+                .and_then(|call| {
+                    value::check_replay_text(&value)?;
+                    value
+                        .to_tla_string(self.budget())
+                        .map(|result| StartupDraw { call, result })
+                })
+                .map_err(|e| format!("cannot record startup draw {}: {e}", call.name()))
+        });
         let observation = match draw {
             Some(Ok(_)) => Observation::RecordedDraw,
             Some(Err(_)) | None => Observation::Nondeterministic,
@@ -159,7 +161,7 @@ impl<'p> Machine<'p> {
         // a refused draw returns no value, so the record never holds it
         self.observe(EffectEvent::Observe(observation))?;
         if let Some(draw) = draw {
-            self.startup_draws.borrow_mut().push(draw);
+            self.random.startup_draws.borrow_mut().push(draw);
         }
         Ok(value)
     }
@@ -167,12 +169,12 @@ impl<'p> Machine<'p> {
     /// Startup's recorded draws: the calls a replay checks by position, including seeded
     /// ones that do not make the run random
     pub(crate) fn draw_position(&self) -> EffectCount {
-        self.startup_draws.borrow().position
+        self.random.startup_draws.borrow().position
     }
 
     pub(crate) fn take_replay_inputs(&self) -> Result<crate::ReplayInputs, String> {
-        let draws = self.startup_draws.take().record?.finish();
-        for (key, v) in self.regs.borrow().iter() {
+        let draws = self.random.startup_draws.take().record?.finish();
+        for (key, v) in self.registers.values.borrow().iter() {
             if matches!(key, Register::Index(_)) {
                 value::check_replay_text(v).map_err(|e| e.to_string())?;
             }
@@ -189,7 +191,7 @@ impl<'p> Machine<'p> {
 
     /// A later search choice must not hide an earlier startup draw
     pub(crate) fn record_choice(&self, choice: Draws) {
-        self.draws.set(self.draws.get().max(choice));
+        self.random.draws.set(self.random.draws.get().max(choice));
     }
 
     /// Next raw 64-bit pseudo-random word from `rng`, recording unseeded draws
@@ -201,8 +203,8 @@ impl<'p> Machine<'p> {
             });
         }
         // SplitMix64, as simulation draws
-        let s = self.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        self.rng.set(s);
+        let s = self.random.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.random.rng.set(s);
         let mut z = s;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

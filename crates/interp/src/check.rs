@@ -89,6 +89,7 @@ pub(crate) fn conclude<T>(
         settle_result(m, limits, r)?;
     // the finalizers' writes follow the trace TLC printed, once each
     let searched = m
+        .output
         .pending_writes
         .borrow()
         .iter()
@@ -100,7 +101,8 @@ pub(crate) fn conclude<T>(
         ));
     }
     let regs = m
-        .regs
+        .registers
+        .values
         .borrow()
         .iter()
         .filter_map(|(k, v)| match k {
@@ -113,20 +115,20 @@ pub(crate) fn conclude<T>(
         })
         .collect();
     let report = Report {
-        messages: m.messages.take(),
+        messages: m.output.messages.take(),
         pending_writes: m.prepare_writes().map_err(|f| after_startup(m, stop(f)))?,
         verdict,
         stats,
         trace,
         startup_prints: m.startup_prints(),
-        init_end: m.init_end.get(),
-        prints: m.prints.take(),
+        init_end: m.output.init_end.get(),
+        prints: m.output.prints.take(),
         notes,
-        changed_world: m.changed_world.get(),
+        changed_world: m.output.changed_world.get(),
         under_symmetry,
-        draws: m.draws.get(),
-        init_diagnostic: m.init_diagnostic.take(),
-        liveness_prints: m.liveness_prints.take(),
+        draws: m.random.draws.get(),
+        init_diagnostic: m.output.init_diagnostic.take(),
+        liveness_prints: m.output.liveness_prints.take(),
         replay_inputs: m.take_replay_inputs(),
         coverage,
         dump,

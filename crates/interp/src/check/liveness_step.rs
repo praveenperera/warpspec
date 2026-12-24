@@ -83,18 +83,16 @@ pub(super) fn unreduced_liveness<'p>(
         evidence: Live,
         dfid: None,
     };
-    let was = m.effects.replace(crate::eval::Effects::Deferred(
-        crate::eval::Deferral::Unreduced,
-    ));
-    let was_distinct = m.distinct.replace(None);
-    let regs = m.regs.borrow().clone();
-    let prev_diameter = m.diameter.replace(None);
-    m.level.set(0);
+    let deferred = m.defer_as(crate::eval::Deferral::Unreduced);
+    let was_distinct = m.search.distinct.replace(None);
+    let regs = m.registers.values.borrow().clone();
+    let prev_diameter = m.search.diameter.replace(None);
+    m.search.level.set(0);
     let r = s.search(&mut |_| {});
-    *m.regs.borrow_mut() = regs;
-    m.distinct.set(was_distinct);
-    m.diameter.set(prev_diameter);
-    m.effects.set(was);
+    *m.registers.values.borrow_mut() = regs;
+    m.search.distinct.set(was_distinct);
+    m.search.diameter.set(prev_diameter);
+    drop(deferred);
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
@@ -201,7 +199,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let counts = self.stop_counts();
         match finalizing {
             Some(f) => {
-                let prints = m.prints.borrow().len();
+                let prints = m.output.prints.borrow().len();
                 let finalized =
                     f.finalizers
                         .print_liveness(m, lasso, (&states, trace), counts, recovery)?;
@@ -269,12 +267,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
-                let before = m.prints.borrow().len();
+                let before = m.output.prints.borrow().len();
                 let expanded = self.liveness_step(from)?;
                 // TLC prints them after the trace and its finalizers, before the call-stack
                 // replay
-                m.liveness_prints
-                    .replace(m.prints.borrow_mut().split_off(before));
+                m.output
+                    .liveness_prints
+                    .replace(m.output.prints.borrow_mut().split_off(before));
                 expanded
             }
         };
@@ -356,7 +355,7 @@ impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
         level: u64,
     ) -> R<Vec<(List<Value>, Label)>> {
         let (m, prog) = (self.search.m, self.search.prog);
-        m.level.set(level);
+        m.search.level.set(level);
         if prog.uses_random_search {
             m.seed_state_rng(s);
         }

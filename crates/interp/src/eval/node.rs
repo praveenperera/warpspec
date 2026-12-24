@@ -10,6 +10,7 @@ use crate::eval::effects::Effects;
 use crate::eval::env::{
     Binding, Closure, Env, LetFrom, destructure_slots, let_frame, lookup, push,
 };
+use crate::eval::filter::FilterSite;
 use crate::eval::function::{FunctionBuild, concrete_function};
 use crate::eval::lazy::Callable;
 use crate::eval::members::Members;
@@ -31,7 +32,58 @@ pub(crate) fn temporal_formula_error(t: Temporal) -> String {
     format!("TLC encountered a temporal formula ({sym}) when evaluating a predicate or action.")
 }
 
+/// Where control flow leads: a branch to follow, or an expression that yields a value itself
+pub(super) enum Branch<'p> {
+    /// `env` is `None` where the caller's still holds, so an `IF` clones nothing
+    Into {
+        expr: &'p Expr,
+        env: Option<Env<'p>>,
+    },
+    Leaf,
+}
+
+impl<'p> Branch<'p> {
+    /// The branch `e` always takes, which evaluates no guard, so a reader that must not run
+    /// one again may ask
+    pub(super) fn unguarded(e: &'p Expr, env: &Env<'p>) -> Self {
+        match &e.kind {
+            ExprKind::Label(x) => Self::Into { expr: x, env: None },
+            ExprKind::Let(g, body) => Self::Into {
+                expr: body,
+                env: Some(let_frame(g, env, LetFrom::Expression)),
+            },
+            _ => Self::Leaf,
+        }
+    }
+}
+
 impl<'p> Machine<'p> {
+    /// Evaluates the guards of `e` up to the branch it takes. The caller follows the branch
+    /// itself, in its own frame and depth
+    pub(super) fn branch(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Branch<'p>> {
+        match &e.kind {
+            ExprKind::If(c, a, b) => Ok(Branch::Into {
+                expr: if self.bool(c, env, cx)? { a } else { b },
+                env: None,
+            }),
+            ExprKind::Case(arms, other) => {
+                for (p, x) in arms {
+                    if self.bool(p, env, cx)? {
+                        return Ok(Branch::Into { expr: x, env: None });
+                    }
+                }
+                match other {
+                    Some(o) => Ok(Branch::Into { expr: o, env: None }),
+                    None => Err(self.evaluator_fault(self.located_error(
+                        e,
+                        "Attempted to evaluate a CASE with no conditions true.".into(),
+                    ))),
+                }
+            }
+            _ => Ok(Branch::unguarded(e, env)),
+        }
+    }
+
     pub(super) fn located_error(&self, e: &Expr, mut reason: String) -> String {
         if let Some(at) = self.prog.locations.get(&e.id()) {
             reason.push('\n');
@@ -129,7 +181,6 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::FALSE)
             }
-            ExprKind::Label(x) => self.eval(x, env, cx),
             ExprKind::Not(x) => Ok(Value::Bool(!self.bool(x, env, cx)?)),
             ExprKind::Implies(a, b) => Ok(Value::Bool(
                 !self.bool(a, env, cx)? || self.bool(b, env, cx)?,
@@ -165,32 +216,20 @@ impl<'p> Machine<'p> {
                 let x = self.eval(a, env, cx)?;
                 self.member_of(&x, b, env, cx).map(|m| Value::Bool(!m))
             }
-            ExprKind::If(c, a, b) => {
-                if self.bool(c, env, cx)? {
-                    self.eval(a, env, cx)
-                } else {
-                    self.eval(b, env, cx)
-                }
-            }
-            ExprKind::Case(arms, other) => {
-                for (p, x) in arms {
-                    if self.bool(p, env, cx)? {
-                        return self.eval(x, env, cx);
+            ExprKind::Label(_) | ExprKind::If(..) | ExprKind::Case(..) | ExprKind::Let(..) => {
+                match self.branch(e, env, cx)? {
+                    Branch::Into { expr, env: None } => self.eval(expr, env, cx),
+                    Branch::Into {
+                        expr,
+                        env: Some(env),
+                    } => {
+                        let _lazy = self.enter_lazy();
+                        let res = self.eval(expr, &env, cx);
+                        clear_frame_cyclic_lambdas(&env);
+                        res
                     }
+                    Branch::Leaf => unreachable!("control flow always takes a branch"),
                 }
-                match other {
-                    Some(o) => self.eval(o, env, cx),
-                    None => Err(self.evaluator_fault(
-                        self.located_error(e, "Attempted to evaluate a CASE with no conditions true.".into()),
-                    )),
-                }
-            }
-            ExprKind::Let(g, body) => {
-                let env = let_frame(g, env, LetFrom::Expression);
-                let _lazy = self.enter_lazy();
-                let res = self.eval(body, &env, cx);
-                clear_frame_cyclic_lambdas(&env);
-                res
             }
             ExprKind::Quant(forall, binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -232,7 +271,13 @@ impl<'p> Machine<'p> {
             }
             ExprKind::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
-                self.filter((b, body), set, env, cx, None)
+                let site = FilterSite {
+                    bind: b,
+                    body,
+                    env,
+                    cx,
+                };
+                site.eval(self, set, None)
             }
             ExprKind::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -252,10 +297,10 @@ impl<'p> Machine<'p> {
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path
-                // lazy_depth also tracks LET frame lifetimes, independently of KeepLazy
+                // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
-                    return self.build_func_cons_eager(binds, &sets, body, env, cx, FunctionBuild::Construct(self.effects.get()));
+                    return self.build_func_cons_eager(binds, &sets, body, env, cx, FunctionBuild::Construct(self.effects()));
                 }
                 self.build_func_cons(binds, &sets, body, env, cx)
             }
@@ -301,7 +346,7 @@ impl<'p> Machine<'p> {
                         _ => None,
                     };
                     if let Some(res) = direct {
-                        if let Effects::Deferred(at) = self.effects.get() {
+                        if let Effects::Deferred(at) = self.effects() {
                             return Err(Fault::unsupported(format!("TlcGet in {}", at.site())));
                         }
                         return res;
@@ -393,7 +438,7 @@ impl<'p> Machine<'p> {
                 }
                 // Tool.java `eval` of `A \cdot B`: enumerate `A` into an empty intermediate state
                 // `t` (at initial level 1), then test `B` from `t` (at level + 1) to `cx.next`
-                let cur_lvl = self.level.get();
+                let cur_lvl = self.search.level.get();
                 let outer_next = self.next_state_level();
                 let iss = self.with_levels(cur_lvl, Some(1), || {
                     crate::action::compose_states(self, a, env, cx.cur)
@@ -424,7 +469,7 @@ impl<'p> Machine<'p> {
                     let base = if cx.primed {
                         self.next_state_level()
                     } else {
-                        self.level.get()
+                        self.search.level.get()
                     };
                     self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
                         .map(Value::Bool)
@@ -437,7 +482,7 @@ impl<'p> Machine<'p> {
                     let base = if cx.primed {
                         self.next_state_level()
                     } else {
-                        self.level.get()
+                        self.search.level.get()
                     };
                     self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
                         .map(Value::Bool)

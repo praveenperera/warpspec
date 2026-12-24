@@ -270,7 +270,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             })
             .collect()
     };
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let mut mask = BudgetedVec::new();
     mask.resize(n * kw, 0u64, Some(gate), || {
         format!("the liveness product of {n} states and {k} tableau nodes")
@@ -298,7 +298,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     for &s in &g.init {
         for (q, node) in nodes.iter().enumerate() {
             if node.init && p.state_ok(q, s) && Pairs::insert(&mut p.mask, kw, s, q) {
-                queue.push_back((s, q), Some(&clock.m.memory), || {
+                queue.push_back((s, q), Some(&clock.m.limits.memory), || {
                     format!("the liveness product BFS queue of {n} states")
                 })?;
             }
@@ -320,7 +320,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
                     })
                 {
                     Pairs::insert(&mut p.mask, kw, t, q2);
-                    queue.push_back((t, q2), Some(&clock.m.memory), || {
+                    queue.push_back((t, q2), Some(&clock.m.limits.memory), || {
                         format!("the liveness product BFS queue of {n} states")
                     })?;
                 }
@@ -329,7 +329,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     }
     drop(queue);
 
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let mut base = BudgetedVec::new();
     base.resize(n + 1, 0u32, Some(gate), || {
         format!("the liveness product of {n} states and {k} tableau nodes")
@@ -374,7 +374,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
 fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
     let g = p.g;
     let kw = p.kw;
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let mut timely: BudgetedVec<u64> = BudgetedVec::new();
     timely.resize(g.states.len() * kw, 0u64, Some(gate), || {
         format!(
@@ -543,7 +543,7 @@ impl Scc {
         work: &mut BudgetedVec<u32>,
         clock: &mut Clock,
     ) -> R<()> {
-        let gate = &clock.m.memory;
+        let gate = &clock.m.limits.memory;
         let n = p.len();
         let mut frames: BudgetedVec<Frame> = BudgetedVec::new();
         let mut stack: BudgetedVec<u32> = BudgetedVec::new();
@@ -704,7 +704,7 @@ impl Scc {
         // strong fairness holds on a cycle that avoids the states where its action is
         // enabled, so what remains without them is searched again; under `Order::First` (VIEW)
         // at once, before the components upstream of it, as TLC does
-        let gate = &clock.m.memory;
+        let gate = &clock.m.limits.memory;
         let n = p.len();
         let mut rest: BudgetedVec<u32> = BudgetedVec::new();
         for &u in members {
@@ -742,7 +742,7 @@ impl Scc {
 /// Tarjan's completion order, as TLC does
 fn search(p: &Product, rules: &Rules, inits: &[u32], order: Order, clock: &mut Clock) -> R<Scc> {
     let n = p.len();
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let mut scc = Scc::new(n, order, gate)?;
     // the first pass searches every node, all labeled 0, from the initial pairs on, so the
     // order components complete in is TLC's under a VIEW; each later one, a component strong
@@ -839,7 +839,7 @@ fn search_product(
         t.accept.iter().map(|set| set.iter().copied()),
         fair.iter().copied(),
     );
-    let inits = p.inits(&clock.m.memory)?;
+    let inits = p.inits(&clock.m.limits.memory)?;
     let scc = search(&p, &rules, &inits, Order::First, &mut clock)?;
     if !scc.found_any {
         return Ok(None);
@@ -855,11 +855,11 @@ fn search_product(
     } = scc;
     let (parent, start) = zero_one(&p, &inits, &found, &mut clock)?;
     let start = start.expect("an initial pair reaches every node of the product");
-    let mut stem = path_back(&parent, start, &clock.m.memory)?;
+    let mut stem = path_back(&parent, start, &clock.m.limits.memory)?;
     // the cycle starts at `start`
     stem.pop();
     let mut stem_states: BudgetedVec<u32> =
-        BudgetedVec::with_capacity(stem.len(), Some(&clock.m.memory), || {
+        BudgetedVec::with_capacity(stem.len(), Some(&clock.m.limits.memory), || {
             "a liveness counterexample stem".to_string()
         })?;
     for &v in &stem {
@@ -873,7 +873,7 @@ fn search_product(
     for v in 0..n {
         if label[v] == cl {
             rindex[v] = comp.len() as u32;
-            comp.push(v as u32, Some(&clock.m.memory), || {
+            comp.push(v as u32, Some(&clock.m.limits.memory), || {
                 format!("the liveness accepting component of {n} product nodes")
             })?;
         }
@@ -916,7 +916,7 @@ fn zero_one(
     clock: &mut Clock,
 ) -> R<(BudgetedVec<u32>, Option<u32>)> {
     let n = p.len();
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let why = || format!("the liveness stem search of {n} product nodes");
     // distances plus 1, 0 for not yet reached
     let mut dist: BudgetedVec<u32> = BudgetedVec::new();
@@ -994,7 +994,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
         );
     };
     let back = steps_to(p, k, start, clock)?;
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let why = || "a liveness counterexample lasso".to_string();
     let mut walk: BudgetedVec<u32> = BudgetedVec::new();
     walk.push(start, Some(gate), why)?;
@@ -1027,7 +1027,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
 /// component's edges
 fn steps_to(p: &Product, k: &Comp, to: u32, clock: &mut Clock) -> R<BudgetedVec<u32>> {
     let len = k.nodes.len();
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let why = || format!("the liveness lasso reverse graph of {len} component nodes");
     // the component's edges reversed, by target. `off[w]` counts up to the end of w's
     // sources, then back down to their start as they are filled, so `off[w + 1]` is their end
@@ -1101,7 +1101,7 @@ fn seek(
 ) -> R<Vec<(u32, usize)>> {
     let rest = |v: u32| back.map_or(0, |b| b[k.at(v)].wrapping_sub(1));
     let len = k.nodes.len();
-    let gate = &clock.m.memory;
+    let gate = &clock.m.limits.memory;
     let why = || format!("the liveness lasso seek of {len} component nodes");
     // distances and predecessors plus 1 by place, 0 for none, and the graph edge into each node
     let mut dist: BudgetedVec<u32> = BudgetedVec::new();

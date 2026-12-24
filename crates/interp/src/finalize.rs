@@ -289,7 +289,7 @@ impl Finalized {
         }
         // what a replay printed after the trace stays after it
         let shown = before + if streamed { taken.len() } else { 0 };
-        m.prints.borrow_mut().splice(before..before, taken);
+        m.output.prints.borrow_mut().splice(before..before, taken);
         if streamed {
             // TLC's stream lists these with the trace it stopped at
             let printed = |e: &&OutputEvent<_>| matches!(e, OutputEvent::Print(_));
@@ -382,7 +382,7 @@ struct Recorder {
 impl Recorder {
     /// Copies the prints made since the last event
     fn sync(&mut self, m: &Machine<'_>) {
-        let prints = m.prints.borrow();
+        let prints = m.output.prints.borrow();
         let (start, synced) = *self.from.get_or_insert((prints.len(), prints.len()));
         let synced = synced.min(prints.len());
         self.events.extend(
@@ -491,7 +491,7 @@ impl Finalizers {
             return Transcript::default();
         };
         output.sync(m);
-        m.prints.borrow_mut().truncate(start);
+        m.output.prints.borrow_mut().truncate(start);
         output.from = None;
         Transcript {
             events: std::mem::take(&mut output.events),
@@ -771,7 +771,7 @@ impl Finalizers {
                 Err(f @ Fault::Internal(_)) => return Err(f),
                 Err(f) if f.is_refusal() && !m.expired() => {
                     out.push(outcome(PostconditionHeld::Refused(f.message().to_string())));
-                    if m.walk.get().is_some_and(|w| w.completed.is_none()) {
+                    if m.search.walk.get().is_some_and(|w| w.completed.is_none()) {
                         self.emit(m, OutputEvent::Checked);
                     }
                     break;
@@ -848,7 +848,7 @@ fn state_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
     };
     let refused =
         |why: String| Fault::unsupported(format!("-view with the VIEW {} {why}", trace.name));
-    let drawn = || (m.rng_state(), m.enumerable.get());
+    let drawn = || (m.rng_state(), m.random.enumerable.get());
     let before = drawn();
     let value = view_value(m, state).map_err(|f| view_fault(&trace.name, f))?;
     let Some(value) = value else {
@@ -1534,7 +1534,7 @@ impl<'f, 'p> Printer<'f, 'p> {
                     if !self.behavior_emitted.replace(true) {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
-                    let before = (m.prints.borrow().len(), m.reg_writes.get());
+                    let before = (m.output.prints.borrow().len(), m.registers.writes.get());
                     let row = self.finalizers.row(
                         m,
                         pending.request(),
@@ -1544,8 +1544,8 @@ impl<'f, 'p> Printer<'f, 'p> {
                     )?;
                     let (prints, writes) = self.made.get();
                     self.made.set((
-                        prints + m.prints.borrow().len() - before.0,
-                        writes + (m.reg_writes.get() - before.1),
+                        prints + m.output.prints.borrow().len() - before.0,
+                        writes + (m.registers.writes.get() - before.1),
                     ));
                     display = pending.shown(row);
                     self.finalizers.emit(m, OutputEvent::Row);
@@ -1811,7 +1811,7 @@ fn finish(
                         | OutputEvent::Checking
                         | OutputEvent::Checked => None,
                     });
-                    m.prints.borrow_mut().extend(printed);
+                    m.output.prints.borrow_mut().extend(printed);
                 }
                 Ok(Finalized {
                     transcript,
@@ -1845,7 +1845,7 @@ pub(crate) fn search_counts(m: &Machine<'_>, stats: &Stats) -> SearchCounts {
         generated: stats.generated,
         distinct: stats.distinct,
         queue: stats.queue,
-        diameter: reporting_diameter(m.diameter.get().unwrap_or(1)),
+        diameter: reporting_diameter(m.search.diameter.get().unwrap_or(1)),
         initial: stats.init.map_or(stats.generated, |i| i.generated),
         duration: stats.seconds.max(0.0) as u64,
     }

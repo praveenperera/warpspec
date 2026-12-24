@@ -189,7 +189,7 @@ impl FrozenSemanticStore {
         if !prog.interner.can_snapshot_order() {
             return Err(CompileDecline::InternOrder);
         }
-        if !m.cache.borrow().is_empty() {
+        if !m.tlc_cache.values.borrow().is_empty() {
             return Err(CompileDecline::CacheFilled);
         }
         let names = prog.interner.names();
@@ -276,7 +276,7 @@ impl FrozenSemanticStore {
                 Ok(ranges)
             })?);
         }
-        let regs = m.regs.borrow();
+        let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
             .iter()
             .map(|(k, v)| {
@@ -295,13 +295,13 @@ impl FrozenSemanticStore {
             }
             registers.push((k, encode(&mut buf, v)?));
         }
-        let had_effects = !m.prints.borrow().is_empty()
-            || !m.pending_writes.borrow().is_empty()
+        let had_effects = !m.output.prints.borrow().is_empty()
+            || !m.output.pending_writes.borrow().is_empty()
             || !regs.is_empty()
-            || m.changed_world.get()
+            || m.output.changed_world.get()
             || m.io_utils_initialized()
             || !m.draw_position().is_zero()
-            || !matches!(m.draws.get(), Draws::None);
+            || !matches!(m.random.draws.get(), Draws::None);
         Ok(FrozenSemanticStore {
             names,
             buf,
@@ -312,9 +312,9 @@ impl FrozenSemanticStore {
             rec_doms,
             shared_cups,
             registers,
-            made_models: m.made_models_order.borrow().clone(),
+            made_models: m.startup.made_models_order.borrow().clone(),
             rng: m.rng_state(),
-            enumerable: m.enumerable.get(),
+            enumerable: m.random.enumerable.get(),
             environment_loaded: m.io_utils_initialized(),
             had_effects,
         })
@@ -418,7 +418,7 @@ impl FrozenSemanticStore {
             }
         }
         {
-            let mut regs = m.regs.borrow_mut();
+            let mut regs = m.registers.values.borrow_mut();
             for (k, range) in &self.registers {
                 let k = match k {
                     StartupRegister::Index(i) => Register::Index(*i),
@@ -428,12 +428,12 @@ impl FrozenSemanticStore {
             }
         }
         for mv in &self.made_models {
-            if m.made_models.borrow_mut().insert(mv.clone()) {
-                m.made_models_order.borrow_mut().push(mv.clone());
+            if m.startup.made_models.borrow_mut().insert(mv.clone()) {
+                m.startup.made_models_order.borrow_mut().push(mv.clone());
             }
         }
         m.set_rng_state(self.rng);
-        m.enumerable.set(self.enumerable);
+        m.random.enumerable.set(self.enumerable);
         m.thaw_io_utils(self.environment_loaded);
         Ok(())
     }
@@ -556,8 +556,8 @@ impl StartupSnapshot {
         output: Arc<StartupOutput>,
     ) -> Result<Self, CompileDecline> {
         // a compiled runner would start a fresh queue and expand states TLC never visits
-        if m.queue.get() != Queue::Running
-            && !(m.walk.get().is_some() && m.queue.get() == Queue::Absent)
+        if m.search.queue.get() != Queue::Running
+            && !(m.search.walk.get().is_some() && m.search.queue.get() == Queue::Absent)
         {
             return Err(CompileDecline::QueueStopped);
         }

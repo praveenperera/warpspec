@@ -205,10 +205,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.hir.vars.len()];
-        let before = m.prints.borrow().len();
+        let before = m.output.prints.borrow().len();
         let mut tableau_prints = Vec::new();
         let mut replay_check = None;
-        m.level.set(0);
+        m.search.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
         // the pool it starts searches Next too unless a worker gave a member up
         let mut init_pool: Option<ParPool> = None;
@@ -298,7 +298,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         InitialContext::Predicate
                     };
                     let fault = fault.clone();
-                    this.m.level.set(0);
+                    this.m.search.level.set(0);
                     let claimed = match checked {
                         Initial::Checked(f) => f,
                         _ => None,
@@ -318,17 +318,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Initial::Checked(f) => f,
                     Initial::Unprintable(message) => {
                         *unprintable = Some(message);
-                        this.m.level.set(0);
+                        this.m.search.level.set(0);
                         return Ok(false);
                     }
                     Initial::LiveError(error) => {
                         *live_init_err = Some(error);
-                        this.m.level.set(0);
+                        this.m.search.level.set(0);
                         return Ok(false);
                     }
                     Initial::Raised(..) => unreachable!("initial error scheduled for replay"),
                 };
-                this.m.level.set(0);
+                this.m.search.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
                 if found.is_none() {
                     this.within_limits()?;
@@ -460,8 +460,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             distinct: self.stats.distinct,
         });
         if self.checks == Checks::All {
-            self.m.init_end.set(Some(self.m.prints.borrow().len()));
-            *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+            self.m
+                .output
+                .init_end
+                .set(Some(self.m.output.prints.borrow().len()));
+            *self.m.registers.after_init.borrow_mut() =
+                Some(self.m.registers.values.borrow().clone());
         }
         if let Some(g) = &mut self.graph {
             let states = level.iter().map(|&id| &*self.nodes[id as usize].state);
@@ -484,11 +488,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Initial> {
         if self.prog.uses_trace {
             let rec = self.m.state_record(&t)?;
-            *self.m.trace_prefix.borrow_mut() = Some(vec![rec]);
+            *self.m.search.trace_prefix.borrow_mut() = Some(vec![rec]);
         }
         let r = self.initial_inner(t, level, invariants_hold, tableau_prints);
         if self.prog.uses_trace {
-            *self.m.trace_prefix.borrow_mut() = None;
+            *self.m.search.trace_prefix.borrow_mut() = None;
         }
         r
     }
@@ -545,6 +549,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         };
                         let state = format!("{} = {shown}", self.prog.hir.vars[0]);
                         self.m
+                            .output
                             .init_diagnostic
                             .replace(Some(InitDiagnostic::Fingerprint {
                                 state,
@@ -595,10 +600,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 };
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
-                    self.m.level.set(1);
-                    let start = self.m.prints.borrow().len();
+                    self.m.search.level.set(1);
+                    let start = self.m.output.prints.borrow().len();
                     let result = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    let end = self.m.prints.borrow().len();
+                    let end = self.m.output.prints.borrow().len();
                     if end > start {
                         tableau_prints.push(start..end);
                     }
@@ -632,7 +637,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             // one (`CheckMode::Continue.invariant_scan`) and keeps going
             let scan = CheckMode::Continue.invariant_scan(true);
             for (k, inv) in self.props.invariants.iter().enumerate() {
-                self.m.level.set(1);
+                self.m.search.level.set(1);
                 let name = &inv.name;
                 match self
                     .m
@@ -681,7 +686,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
             }
         } else if invariants_hold {
-            self.m.level.set(1);
+            self.m.search.level.set(1);
         } else if let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }

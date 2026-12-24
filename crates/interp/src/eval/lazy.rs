@@ -7,12 +7,11 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
-use crate::eval::env::{
-    Binding, Closure, Env, LetFrom, destructure_slots, let_frame, lookup, push,
-};
+use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
+use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Items, Lazy, LazySet, Value};
 
@@ -51,13 +50,15 @@ impl<'p> Machine<'p> {
             .saturating_add((entry.sets.len() * std::mem::size_of::<Value>()) as u64)
             .saturating_add((entry.excepts.len() * std::mem::size_of::<LazyExcept>()) as u64);
         if extra > 0 {
-            self.memory
+            self.limits
+                .memory
                 .admit_value_growth(extra, || "lazy function closure".to_string())?;
         }
-        let id = self
-            .lazy_funs
-            .borrow_mut()
-            .insert(pending, value::LazyFunId, &self.memory)?;
+        let id =
+            self.lazy
+                .funs
+                .borrow_mut()
+                .insert(pending, value::LazyFunId, &self.limits.memory)?;
         Ok(Value::LazyFun(id))
     }
 
@@ -66,13 +67,15 @@ impl<'p> Machine<'p> {
         let extra =
             Self::snap_bytes(&entry.ctx.cur).saturating_add(Self::snap_bytes(&entry.ctx.next));
         if extra > 0 {
-            self.memory
+            self.limits
+                .memory
                 .admit_value_growth(extra, || "lazy filter closure".to_string())?;
         }
-        let id = self
-            .lazy_filters
-            .borrow_mut()
-            .insert(entry, value::LazyFilterId, &self.memory)?;
+        let id = self.lazy.filters.borrow_mut().insert(
+            entry,
+            value::LazyFilterId,
+            &self.limits.memory,
+        )?;
         Ok(Value::Lazy(LazySet::new(Lazy::Filter(id))))
     }
 
@@ -92,16 +95,16 @@ impl<'p> Machine<'p> {
     }
 
     pub(super) fn eval_target(&self, f: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
-        let prev = self.keep_lazy.replace(true);
+        let prev = self.lazy.keep.replace(true);
         let target = self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy);
-        self.keep_lazy.set(prev);
+        self.lazy.keep.set(prev);
         target
     }
 
     /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
-        let mode = if self.keep_lazy.get() {
+        let mode = if self.lazy.keep.get() {
             FunctionTarget::KeepLazy
         } else {
             FunctionTarget::Reduce
@@ -140,6 +143,9 @@ impl<'p> Machine<'p> {
         if let Some(entry) = self.recursive_entry(e, env, cx)? {
             return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
         }
+        if let Branch::Into { expr, env: inner } = self.branch(e, env, cx)? {
+            return self.eval_lazy_mode(expr, inner.as_ref().unwrap_or(env), cx, mode);
+        }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -155,7 +161,7 @@ impl<'p> Machine<'p> {
                             body,
                             env,
                             cx,
-                            FunctionBuild::Construct(self.effects.get()),
+                            FunctionBuild::Construct(self.effects()),
                         )
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
@@ -166,32 +172,6 @@ impl<'p> Machine<'p> {
                     env: env.clone(),
                     state: EntryState::Use,
                 })
-            }
-            ExprKind::Label(x) => self.eval_lazy_mode(x, env, cx, mode),
-            ExprKind::If(c, t, f) => {
-                if self.bool(c, env, cx)? {
-                    self.eval_lazy_mode(t, env, cx, mode)
-                } else {
-                    self.eval_lazy_mode(f, env, cx, mode)
-                }
-            }
-            ExprKind::Case(arms, other) => {
-                for (p, x) in arms {
-                    if self.bool(p, env, cx)? {
-                        return self.eval_lazy_mode(x, env, cx, mode);
-                    }
-                }
-                match other {
-                    Some(o) => self.eval_lazy_mode(o, env, cx, mode),
-                    None => Err(self.evaluator_fault(self.located_error(
-                        e,
-                        "Attempted to evaluate a CASE with no conditions true.".into(),
-                    ))),
-                }
-            }
-            ExprKind::Let(g, body) => {
-                let env = let_frame(g, env, LetFrom::Expression);
-                self.eval_lazy_mode(body, &env, cx, mode)
             }
             ExprKind::App(f, args) => {
                 let target = self.eval_target(f, env, cx)?;
@@ -224,7 +204,7 @@ impl<'p> Machine<'p> {
                             return Ok(c);
                         }
                         let res = self.eval_lazy_mode(x, tenv, cx, mode)?;
-                        memo.put_callable(cx, &res, None, &self.cyclic_frames);
+                        memo.put_callable(cx, &res, None, &self.lazy.cyclic_frames);
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
@@ -235,7 +215,7 @@ impl<'p> Machine<'p> {
                         let fenv = Some(frame.clone());
                         let res = self.eval_lazy_mode(&d.body, &fenv, cx, mode)?;
                         if keep {
-                            memo.put_callable(cx, &res, Some(frame), &self.cyclic_frames);
+                            memo.put_callable(cx, &res, Some(frame), &self.lazy.cyclic_frames);
                         }
                         Ok(res)
                     }
@@ -268,6 +248,11 @@ impl<'p> Machine<'p> {
         let (mut e, mut env, mut cx) = (e, env.clone(), *cx);
         // a chain of definitions longer than this is refused rather than followed
         for _ in 0..32 {
+            if let Branch::Into { expr, env: inner } = Branch::unguarded(e, &env) {
+                e = expr;
+                env = inner.unwrap_or(env);
+                continue;
+            }
             match &e.kind {
                 // fingerprinting a state evaluates with no call-stack tool, which sets none
                 ExprKind::Tuple(_) | ExprKind::Record(_) if self.untraced() => {
@@ -282,11 +267,6 @@ impl<'p> Machine<'p> {
                 ExprKind::Prime(x) if !cx.primed => {
                     e = x;
                     cx = cx.primed();
-                }
-                ExprKind::Label(x) => e = x,
-                ExprKind::Let(g, body) => {
-                    env = let_frame(g, &env, LetFrom::Expression);
-                    e = body;
                 }
                 ExprKind::Local(s) => {
                     let (b, frame) = lookup(&env, *s);
@@ -351,7 +331,7 @@ impl<'p> Machine<'p> {
 impl<'p> value::LazyEval for Machine<'p> {
     fn filter_member(&self, id: value::LazyFilterId, x: &Value) -> R<bool> {
         let _g = self.enter()?;
-        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
+        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
         let budget = self.budget();
         if !value::member(x, &entry.set, budget).map_err(Fault::demote_module)? {
             return Ok(false);
@@ -364,7 +344,7 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_base(&self, id: value::LazyFilterId) -> R<Value> {
-        Ok(self.lazy_filters.borrow()[id.0 as usize].set.clone())
+        Ok(self.lazy.filters.borrow()[id.0 as usize].set.clone())
     }
 
     fn filter_materialize(&self, id: value::LazyFilterId) -> R<Value> {
@@ -379,7 +359,7 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
         let _g = self.enter()?;
-        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
+        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
         let budget = self.budget();
         let non_enum = match &entry.set {
             Value::Set(_) => false,
@@ -409,7 +389,7 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
-        let funs = self.lazy_funs.borrow();
+        let funs = self.lazy.funs.borrow();
         let entry = funs[id.0 as usize].entry();
         if entry.sets.len() == 1 {
             Ok(entry.sets[0].clone())
@@ -424,7 +404,7 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
-        let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a

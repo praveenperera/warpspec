@@ -75,7 +75,7 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
         let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
         let (verdict, states) = w.cycle(self, plan, exit)?;
         self.install_counts();
-        self.m.effects.set(Effects::Run);
+        self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
     }
 }
@@ -285,7 +285,7 @@ impl WireReplay {
                 ) == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
         )?;
         self.confirm_lookups(s)?;
-        s.m.effects.set(Effects::Run);
+        s.m.set_effects(Effects::Run);
         Ok(())
     }
 

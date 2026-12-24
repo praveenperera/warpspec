@@ -74,7 +74,7 @@ impl<'p> Machine<'p> {
                     break;
                 }
                 if let Err(e) = Members::normalized(s, budget) {
-                    if self.expired() || self.memory.stopped().is_some() {
+                    if self.expired() || self.limits.memory.stopped().is_some() {
                         return Err(e);
                     }
                     keep_lazy = true;
@@ -124,18 +124,15 @@ impl<'p> Machine<'p> {
                 // one key a bound name
                 Value::tuple(Items::small(keys.to_vec()))
             };
-            // an outer label or build keeps its own, stricter mode
-            let was = self.effects.get();
-            if was == Effects::Run {
-                self.effects.set(match build {
-                    FunctionBuild::Construct(effects) => effects,
-                    FunctionBuild::Force => Effects::Deferred(Deferral::FunctionEntries),
-                });
-            }
-            let v = self
-                .bound_entry(body, env, &k, sets)
-                .and_then(|(entry, inner)| self.eval(entry, &inner, cx));
-            self.effects.set(was);
+            let v = {
+                let _deferred = match build {
+                    FunctionBuild::Construct(Effects::Run) => None,
+                    FunctionBuild::Construct(Effects::Deferred(why)) => Some(self.defer(why)),
+                    FunctionBuild::Force => Some(self.defer(Deferral::FunctionEntries)),
+                };
+                self.bound_entry(body, env, &k, sets)
+                    .and_then(|(entry, inner)| self.eval(entry, &inner, cx))
+            };
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
             let v = match v {
@@ -146,7 +143,7 @@ impl<'p> Machine<'p> {
                 {
                     let recursive =
                         matches!(self.function_helper(body, env, 0), Some((_, _, true)));
-                    if recursive || self.keep_lazy.get() {
+                    if recursive || self.lazy.keep.get() {
                         return Ok(false);
                     }
                     // an indirect domain can have lost its lazy form during materialization
@@ -379,7 +376,7 @@ impl<'p> Machine<'p> {
             return Ok(new);
         };
         if let Value::LazyFun(id) = v {
-            let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+            let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
             return self.alloc_lazy_fun(pending.update(|entry| {
                 entry.excepts.push(LazyExcept {
                     path: keys.to_vec(),
@@ -452,7 +449,7 @@ impl<'p> Machine<'p> {
         };
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
-            let body = self.lazy_funs.borrow()[id.0 as usize].entry().body;
+            let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
             if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
@@ -462,7 +459,7 @@ impl<'p> Machine<'p> {
             }
         };
         let domain = {
-            let arena = self.lazy_funs.borrow();
+            let arena = self.lazy.funs.borrow();
             let [set] = arena[id.0 as usize].entry().sets.as_slice() else {
                 return rejected();
             };
@@ -579,7 +576,7 @@ impl<'p> Machine<'p> {
 
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     pub(super) fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
-        let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
@@ -597,7 +594,7 @@ impl<'p> Machine<'p> {
 
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.apply`): errors outside domain
     pub(super) fn lazy_fun_apply(&self, id: value::LazyFunId, k: &Value) -> R<Value> {
-        let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {

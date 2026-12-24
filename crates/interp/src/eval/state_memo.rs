@@ -8,6 +8,7 @@ use warpspec_tlc_value::order::OrderStamp;
 use crate::error::R;
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
+use crate::eval::filter::FilterSite;
 use crate::value::{self, Items, Lazy, LazySet, Listed, Origin, Value};
 
 /// The definitions a [`StateMemo`] keeps the value of, by the shape of their body: the load
@@ -181,11 +182,17 @@ impl StateMemo {
                         Origin::Filter(base, Listed::default()),
                     )))));
                 }
+                let site = FilterSite {
+                    bind: b,
+                    body,
+                    env: &None,
+                    cx,
+                };
                 let scope = MemoScope {
                     memo: self,
                     key: &key,
                 };
-                let v = m.filter((b, body), base, &None, cx, Some(scope))?;
+                let v = site.eval(m, base, Some(scope))?;
                 // a lazy filter caches only its completed walk inside filter
                 if !matches!(v, Value::Lazy(_)) {
                     self.put(key, &v);

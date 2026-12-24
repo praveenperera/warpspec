@@ -22,7 +22,7 @@ use warpspec_value::ArithmeticFault;
 use crate::check::{Stop, stop_without_verdict};
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
+    Binding, Closure, Ctx, Defer, Deferral, Env, LetFrom, Machine, let_frame, lookup, push,
 };
 use crate::level::{Level, Outer};
 use crate::load::PropPart;
@@ -189,10 +189,8 @@ impl<'p> ResolvedProps<'p> {
         m: &Machine<'p>,
         range: std::ops::Range<usize>,
     ) -> Result<(), StartupFail> {
-        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let res = resolve_props_inner(m, range, self);
-        m.effects.set(was);
-        res
+        let _deferred = m.defer_as(Deferral::Liveness);
+        resolve_props_inner(m, range, self)
     }
 }
 
@@ -781,10 +779,8 @@ impl<'p> Plan<'p> {
             return Ok(None);
         }
         // constant domains and constant parts are evaluated here, where no effect may run
-        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = Build::new(m).plan(temporal);
-        m.effects.set(was);
-        r
+        let _deferred = m.defer_as(Deferral::Liveness);
+        Build::new(m).plan(temporal)
     }
 
     /// The checks of `temporal` (already resolved by [`resolve_props`]), or None when there
@@ -858,10 +854,8 @@ impl<'m, 'p> Host<'m, 'p> {
     /// Evaluates `e` with no effect allowed and the state unread
     fn eval_quiet(&self, e: &'p Expr, env: &Env<'p>) -> R<Value> {
         let m = self.m;
-        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = m.eval(e, env, &Ctx::CONSTANT);
-        m.effects.set(was);
-        r
+        let _deferred = m.defer_as(Deferral::Liveness);
+        m.eval(e, env, &Ctx::CONSTANT)
     }
 }
 
@@ -1041,9 +1035,9 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     /// any evaluation error) or non-Boolean falls through to keeping both branches
     fn guard(&self, c: &'p Expr, env: &Env<'p>) -> Result<Option<bool>, PlanError> {
         let m = self.m;
-        let read = m.read_stateless.replace(false);
+        let read = m.search.read_stateless.replace(false);
         let r = self.eval_quiet(c, env);
-        if m.read_stateless.replace(read) {
+        if m.search.read_stateless.replace(read) {
             return Ok(None);
         }
         match r {
@@ -1125,9 +1119,9 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         let m = self.m;
         let mut arg_keys = Vec::with_capacity(args.len());
         for arg in args {
-            let prev = m.read_stateless.replace(false);
+            let prev = m.search.read_stateless.replace(false);
             let r = self.eval_quiet(arg, env);
-            let read_state = m.read_stateless.replace(prev);
+            let read_state = m.search.read_stateless.replace(prev);
             if read_state {
                 arg_keys.push(ArgSummary::State(self.level(
                     arg,
