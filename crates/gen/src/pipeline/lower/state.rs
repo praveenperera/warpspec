@@ -14,8 +14,6 @@
 //! is one presence bit per key of its universe then one value slot per key, zero bits where
 //! the key is absent
 
-use std::collections::BTreeMap;
-
 use warpspec_lir::build::state::{Leaf, read, write};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal, TypedVal};
 use warpspec_lir::ir::Int;
@@ -291,6 +289,10 @@ impl Fields<'_> {
 }
 
 /// Whether no two of `xs` are equal
+fn every_pair(xs: &[Field], ys: &[Field], out: &mut Vec<(Leaf, Leaf)>) -> bool {
+    xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.pairs(y, out))
+}
+
 fn distinct<T: PartialEq>(xs: &[T]) -> bool {
     xs.iter().enumerate().all(|(i, x)| !xs[..i].contains(x))
 }
@@ -515,33 +517,105 @@ impl Field {
         self.each_leaf(&mut |l| write(b, place.clone(), l, StagedVal::u64(0)))
     }
 
-    /// Writes this part of `state` into the state at `place` as the bits it is packed in,
-    /// which a value a state holds already fits
-    pub fn copy(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        place: &StagedPlace,
-        state: &StagedVal,
-    ) -> BuildResult<()> {
-        let mut words: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-        self.each_leaf(&mut |l| {
-            words.entry(l.word()).or_insert((l.state_words(), 0)).1 |= l.bits();
-            Ok(())
-        })?;
-        for (word, (state_words, bits)) in words {
-            let whole = Leaf::new(state_words, word, 0, 64)?;
-            let mut value = read(state.clone(), whole)?;
-            if bits != u64::MAX {
-                let kept = place
-                    .clone()
-                    .index(u64v(word))?
-                    .get()
-                    .bit_and(u64v(!bits))?;
-                value = kept.bit_or(value.bit_and(u64v(bits))?)?;
+    /// The parts of a tuple, record or function on a fixed domain in the order of its register
+    /// form `rep`, none where the function lacks the key; none at all for a packed form whose
+    /// parts are not apart
+    pub fn parts(&self, rep: &Rep, u: &Universes) -> Option<Vec<Option<&Field>>> {
+        match (self, rep) {
+            (Field::Tuple(fs), Rep::Tuple(rs)) if fs.len() == rs.len() => {
+                Some(fs.iter().map(Some).collect())
             }
-            write(b, place.clone(), whole, value)?;
+            (Field::Record(fs), Rep::Record(rs)) => rs
+                .iter()
+                .map(|(n, _)| fs.iter().find(|(m, _)| m == n).map(|(_, f)| Some(f)))
+                .collect(),
+            (Field::Fun { keys, range }, Rep::Fun(k, _)) => {
+                let mut parts = vec![None; u.keys(*k).len()];
+                for (key, f) in keys.iter().zip(range) {
+                    parts[u.key_index(*k, key)?] = Some(f);
+                }
+                Some(parts)
+            }
+            _ => None,
         }
-        Ok(())
+    }
+
+    /// Collects each leaf of this part with the leaf of `to` its bits mean the same in, or
+    /// answers that the two parts encode values differently
+    pub fn pairs(&self, to: &Field, out: &mut Vec<(Leaf, Leaf)>) -> bool {
+        let mut leaf = |a: &Option<Leaf>, b: &Option<Leaf>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) if a.width() == b.width() => {
+                out.push((*a, *b));
+                true
+            }
+            _ => false,
+        };
+        match (self, to) {
+            (Field::Handle(a), Field::Handle(b)) | (Field::Bool(a), Field::Bool(b)) => {
+                leaf(&Some(*a), &Some(*b))
+            }
+            (
+                Field::Int { leaf: a, min, max },
+                Field::Int {
+                    leaf: b,
+                    min: lo,
+                    max: hi,
+                },
+            ) => (min, max) == (lo, hi) && leaf(a, b),
+            (
+                Field::Enum {
+                    leaf: a,
+                    values: xs,
+                },
+                Field::Enum {
+                    leaf: b,
+                    values: ys,
+                },
+            ) => xs.all().eq(ys.all()) && leaf(a, b),
+            (
+                Field::BitSet {
+                    leaf: a,
+                    universe: xs,
+                },
+                Field::BitSet {
+                    leaf: b,
+                    universe: ys,
+                },
+            ) => xs == ys && leaf(a, b),
+            (Field::Tuple(xs), Field::Tuple(ys)) => every_pair(xs, ys, out),
+            (Field::Record(xs), Field::Record(ys)) => {
+                xs.len() == ys.len()
+                    && (xs.iter().zip(ys)).all(|((n, x), (m, y))| n == m && x.pairs(y, out))
+            }
+            (Field::Fun { keys: k, range: xs }, Field::Fun { keys: l, range: ys }) => {
+                k == l && every_pair(xs, ys, out)
+            }
+            (
+                Field::Map {
+                    present: a,
+                    universe: k,
+                    range: xs,
+                },
+                Field::Map {
+                    present: b,
+                    universe: l,
+                    range: ys,
+                },
+            ) => k == l && leaf(a, b) && every_pair(xs, ys, out),
+            (Field::Seq { len: a, elems: xs }, Field::Seq { len: b, elems: ys })
+            | (
+                Field::Sparse {
+                    count: a,
+                    elems: xs,
+                },
+                Field::Sparse {
+                    count: b,
+                    elems: ys,
+                },
+            ) => leaf(a, b) && every_pair(xs, ys, out),
+            _ => false,
+        }
     }
 
     /// The value of this part of `state` in the register form `rep`
@@ -574,19 +648,8 @@ impl Field {
                 }
                 acc
             }
-            (Field::BitSet { leaf, universe }, Rep::Set(_)) => {
-                let bits = b.share("bits", raw(leaf)?)?;
-                let mut mask = StagedVal::u64(0);
-                for (i, v) in universe.iter().enumerate() {
-                    let g = position(u, v)?;
-                    let bit = bits
-                        .clone()
-                        .shift_right(StagedVal::u64(i as u64))?
-                        .bit_and(StagedVal::u64(1))?
-                        .shift_left(StagedVal::u64(g as u64))?;
-                    mask = mask.bit_or(bit)?;
-                }
-                mask
+            (Field::BitSet { .. }, Rep::Set(_) | Rep::Members(..)) => {
+                return self.read_set(b, state, rep, u, Ok);
             }
             (Field::Tuple(fs), Rep::Tuple(rs)) if fs.len() == rs.len() => StagedVal::tuple(
                 fs.iter()
@@ -646,9 +709,6 @@ impl Field {
                     .collect::<BuildResult<Vec<_>>>()?;
                 StagedVal::tuple(vec![mask, StagedVal::array(r.ty(u), elems)?])
             }
-            (Field::BitSet { leaf, universe }, Rep::Members(..)) => {
-                expand_mask(b, raw(leaf)?, universe, rep, u)?
-            }
             (Field::Sparse { count: len, elems }, Rep::Members(e, cap))
             | (Field::Seq { len, elems }, Rep::Seq(e, cap)) => {
                 let n = b.share("len", raw(len)?)?;
@@ -668,6 +728,42 @@ impl Field {
             }
             _ => return unmatched(),
         })
+    }
+
+    /// The set this part of `state` holds with `change` made to its bits, one per member of its
+    /// universe, in the register form `rep`
+    pub fn read_set(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        state: &StagedVal,
+        rep: &Rep,
+        u: &Universes,
+        change: impl FnOnce(StagedVal) -> BuildResult<StagedVal>,
+    ) -> LR<StagedVal> {
+        let Field::BitSet { leaf, universe } = self else {
+            return bug("a set read from a place of another form");
+        };
+        let bits = change(match leaf {
+            Some(l) => read(state.clone(), *l)?,
+            None => StagedVal::u64(0),
+        })?;
+        match rep {
+            Rep::Set(_) => {
+                let bits = b.share("bits", bits)?;
+                let mut mask = StagedVal::u64(0);
+                for (i, v) in universe.iter().enumerate() {
+                    let g = position(u, v)?;
+                    let bit = bits
+                        .clone()
+                        .shift_right(StagedVal::u64(i as u64))?
+                        .bit_and(StagedVal::u64(1))?
+                        .shift_left(StagedVal::u64(g as u64))?;
+                    mask = mask.bit_or(bit)?;
+                }
+                Ok(mask)
+            }
+            _ => expand_mask(b, bits, universe, rep, u),
+        }
     }
 
     /// Whether the register value `v` (a pure expression) has this part's packed form

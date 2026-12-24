@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 
 use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
-use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
+use warpspec_lir::budget::BudgetExceeded;
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_lir::{ProbeModule, VerifiedModule};
@@ -173,8 +173,8 @@ impl fmt::Display for DeclineReason {
         match self {
             Self::Expansion(e) => write!(
                 f,
-                "expansion needs {} nodes, exceeding the limit of {NODE_LIMIT}",
-                e.size
+                "expansion needs {} nodes, exceeding the limit of {}",
+                e.size, e.limit
             ),
             Self::Budget { what, size, limit } => {
                 let what = match what {

@@ -35,11 +35,13 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+mod domains;
 mod verify;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use warpspec_abi::FaultKind;
 use warpspec_sema::hir::ExprId;
@@ -51,6 +53,7 @@ pub use super::types::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr, SetOp,
     SetSource, Sort, TempId,
 };
+pub use domains::{Domains, KnownDomains};
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
 /// Where an effect runs, which decides how the runtime numbers it
@@ -660,6 +663,7 @@ pub struct CoreBuilder {
     scopes: Vec<Scope>,
     /// The number of the last successor effect written
     effects: u64,
+    domains: KnownDomains,
 }
 
 impl Default for CoreBuilder {
@@ -671,12 +675,28 @@ impl Default for CoreBuilder {
 impl CoreBuilder {
     /// A builder with one open root scope and no temporaries
     pub fn new() -> Self {
+        Self::with_domains(KnownDomains::default())
+    }
+
+    /// An empty builder of a program whose variables have the domains `domains` gives
+    pub fn with_domains(domains: KnownDomains) -> Self {
         CoreBuilder {
             temps: Vec::new(),
             sites: Vec::new(),
             scopes: vec![Scope::default()],
             effects: 0,
+            domains,
         }
+    }
+
+    /// Every member the set `v` may hold when the layout lists them
+    pub fn known_members(&self, v: &CoreVal) -> Option<&Rc<[CanonValue]>> {
+        self.domains.members(v)
+    }
+
+    /// The keys of the function `v` when every state fixes them
+    pub fn known_keys(&self, v: &CoreVal) -> Option<&Rc<[CanonValue]>> {
+        self.domains.keys(v)
     }
 
     /// A temporary of `sort` no statement has bound yet
@@ -737,6 +757,7 @@ impl CoreBuilder {
         if matches!(&expr, CoreExpr::Set(s) if matches!(s.source, SetSource::Comprehension { .. }))
         {
             let dst = self.fresh_temp(sort.clone());
+            self.domains.bind(dst, &expr);
             self.push(Stmt::Let {
                 dst,
                 sort: sort.clone(),
@@ -754,6 +775,7 @@ impl CoreBuilder {
             return CoreVal::Dynamic(t, sort);
         }
         let dst = self.fresh_temp(sort.clone());
+        self.domains.bind(dst, &expr);
         self.push(Stmt::Let {
             dst,
             sort: sort.clone(),

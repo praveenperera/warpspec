@@ -25,6 +25,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
@@ -32,12 +33,15 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
 use warpspec_lir::ir::{ArenaFn, Int};
-use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 mod effect;
+mod parts;
 
 pub use effect::write_text;
+pub use parts::Uses;
+
+use parts::Part;
 
 use super::rep::{Keys, Kind, Rep, Universes, ints};
 use super::state::{Field, eq, expand_mask, scalar_rep};
@@ -71,6 +75,10 @@ pub struct Lowering<'m> {
     pub symmetry: Option<&'m Group>,
     /// The temporaries read only as the set of a membership test
     pub tested: &'m HashSet<TempId>,
+    /// The temporaries whose value some use needs in a register
+    pub uses: &'m Uses,
+    /// The words a state is packed in
+    pub words: usize,
 }
 
 /// A bound's domain as its loop reads it
@@ -340,6 +348,13 @@ impl PrunedChecks {
 /// it yields it
 type Then<'k, 'm> = &'k dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>, &CoreVal) -> LR<()>;
 
+/// What a bound temporary holds: its value in a register, its parts, or both
+struct Held<'m> {
+    rep: Rep,
+    local: Option<StagedLocal>,
+    part: Option<Part<'m>>,
+}
+
 /// One walk's view of the function it lowers into
 #[derive(Clone)]
 pub struct Ctx<'m> {
@@ -354,9 +369,7 @@ pub struct Ctx<'m> {
     generated: bool,
     /// Whether the innermost ENABLED being searched found a step, past which TLC looks no further
     found: Option<TypedLocal<bool>>,
-    temps: HashMap<TempId, (StagedLocal, Rep)>,
-    /// The temporaries that hold a variable of the current state as it is
-    reads: HashMap<TempId, VarId>,
+    temps: HashMap<TempId, Rc<Held<'m>>>,
     /// The function or sequence each unlisted domain is of, which its membership tests read
     /// instead of a list of its keys
     domains: HashMap<TempId, CoreVal>,
@@ -364,6 +377,10 @@ pub struct Ctx<'m> {
 
 pub(super) fn u64v(v: u64) -> StagedVal {
     StagedVal::u64(v)
+}
+
+pub(super) fn u32v(v: u32) -> StagedVal {
+    StagedVal::u32(v)
 }
 
 impl<'m> Ctx<'m> {
@@ -384,7 +401,6 @@ impl<'m> Ctx<'m> {
             generated: false,
             found: None,
             temps: HashMap::new(),
-            reads: HashMap::new(),
             domains: HashMap::new(),
         }
     }
@@ -418,18 +434,34 @@ impl<'m> Ctx<'m> {
                     return Ok(());
                 }
                 let rep = Rep::of(sort, self.u())?;
-                let v = match def {
-                    Def::Expr(e) => self.expr(b, e, &rep)?,
-                    Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
+                let (v, part) = match def {
+                    Def::Expr(e) => {
+                        let part = self.parted(e, &rep)?;
+                        if let Some(part) = &part
+                            && self.stays_parted(*dst, part, &rep)
+                        {
+                            return self.hold(*dst, None, rep, Some(part.clone()));
+                        }
+                        let v = match (e, &part) {
+                            // decode only the selected part of a value no register holds
+                            (
+                                CoreExpr::Binary(CoreBinOp::Apply, base, _)
+                                | CoreExpr::Unary(CoreUnOp::Head, base),
+                                Some(part),
+                            ) if !self.in_register(base) => self.register(b, part, &rep)?,
+                            _ => match self.asked(e)? {
+                                Some(v) => v,
+                                None => self.loaded(b, e)?.expr(b, e, &rep)?,
+                            },
+                        };
+                        (v, part)
+                    }
+                    Def::ReadRegister { key, site } => {
+                        (self.read_register(b, key, site, &rep)?, None)
+                    }
                 };
                 let local = b.let_val(&format!("v{}", dst.0), v)?;
-                match def {
-                    Def::Expr(CoreExpr::ReadVar(x)) => {
-                        self.reads.insert(*dst, *x);
-                    }
-                    Def::Expr(_) | Def::ReadRegister { .. } => {}
-                }
-                self.bind(*dst, local, rep)
+                self.hold(*dst, Some(local), rep, part)
             }
             Stmt::Check { cond, site } => {
                 let c = self.boolean(cond)?;
@@ -457,7 +489,7 @@ impl<'m> Ctx<'m> {
                 // arm that assigned it, as one that raises leaves the function
                 let local = b.let_val(&format!("v{}", join.0), rep.zero(self.u())?)?;
                 let assign = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-                    let x = cx.operand(v, &rep)?;
+                    let x = cx.kept(b, v, &rep)?;
                     Ok(b.assign_local(&local, x)?)
                 };
                 let (mut x, mut y) = (self.clone(), self.clone());
@@ -475,7 +507,7 @@ impl<'m> Ctx<'m> {
                     FoldPlan::Quantifier { forall, .. } => (Rep::Bool, StagedVal::bool(*forall)),
                     FoldPlan::Value { sort, seed, .. } => {
                         let rep = Rep::of(sort, self.u())?;
-                        let init = self.operand(seed, &rep)?;
+                        let init = self.kept(b, seed, &rep)?;
                         (rep, init)
                     }
                 };
@@ -522,15 +554,35 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
     ) -> LR<()> {
         self.clone().block_then(b, body, &|cx, b, v| {
-            Ok(b.assign_local(local, cx.operand(v, rep)?)?)
+            let x = cx.kept(b, v, rep)?;
+            Ok(b.assign_local(local, x)?)
         })
     }
 
     /// Records the local holding temporary `dst`, which no statement bound before
     fn bind(&mut self, dst: TempId, local: StagedLocal, rep: Rep) -> LR<()> {
-        match self.temps.insert(dst, (local, rep)) {
+        self.hold(dst, Some(local), rep, None)
+    }
+
+    /// Records what temporary `dst` holds, which no statement bound before
+    fn hold(
+        &mut self,
+        dst: TempId,
+        local: Option<StagedLocal>,
+        rep: Rep,
+        part: Option<Part<'m>>,
+    ) -> LR<()> {
+        match self.temps.insert(dst, Rc::new(Held { rep, local, part })) {
             None => Ok(()),
             Some(_) => bug(format!("temporary {} bound twice", dst.0)),
+        }
+    }
+
+    /// Whether `v` is a constant or a temporary a register holds
+    fn in_register(&self, v: &CoreVal) -> bool {
+        match v {
+            CoreVal::Static(_) => true,
+            CoreVal::Dynamic(t, _) => self.temps.get(t).is_some_and(|x| x.local.is_some()),
         }
     }
 
@@ -762,31 +814,10 @@ impl<'m> Ctx<'m> {
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
     /// counts it as generated
     fn complete(&mut self, b: &mut BlockBuilder<'_, '_>, state: &[CoreVal]) -> LR<()> {
-        let Some(t) = self.t.clone() else {
-            return bug("a successor outside a slot walk");
-        };
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
         }
-        for (i, ((v, field), rep)) in state
-            .iter()
-            .zip(self.l.fields)
-            .zip(self.l.var_reps)
-            .enumerate()
-        {
-            // a variable left as it is keeps its bits, and needs no check that they fit
-            if let CoreVal::Dynamic(id, _) = v
-                && self.reads.get(id).is_some_and(|x| x.index() == i)
-            {
-                field.copy(b, &t.place(), &self.s.get())?;
-                continue;
-            }
-            let x = self.operand(v, rep)?;
-            let x = b.let_val(&format!("x{i}"), x)?;
-            let fits = field.fits(b, &x.get(), rep, self.u())?;
-            self.guard_fail(b, fits, None)?;
-            field.store(b, &t.place(), x.get(), rep, self.u())?;
-        }
+        self.assemble(b, state)?;
         self.count_generated(b)?;
         self.generated = true;
         Ok(())
@@ -926,7 +957,6 @@ impl<'m> Ctx<'m> {
         let mut cx = self.clone();
         cx.generated = true;
         cx.temps.clear();
-        cx.reads.clear();
         carry(|k| {
             b.block(|b| {
                 cx.s = self.l.keyed(b, t.clone())?;
@@ -1106,7 +1136,7 @@ impl<'m> Ctx<'m> {
     fn rep_of(&self, v: &CoreVal) -> LR<Rep> {
         match v {
             CoreVal::Dynamic(t, _) => match self.temps.get(t) {
-                Some((_, r)) => Ok(r.clone()),
+                Some(x) => Ok(x.rep.clone()),
                 None => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => Ok(Rep::of(&sorts::of_value(c), self.u())?),
@@ -1116,45 +1146,208 @@ impl<'m> Ctx<'m> {
     /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
     fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         match v {
-            CoreVal::Dynamic(t, _) => match (self.temps.get(t), rep) {
-                (Some((l, r)), _) if r == rep => Ok(l.get()),
-                (Some((l, r @ Rep::Record(_))), Rep::Variants(rows)) => {
-                    let Some(i) = rows.iter().position(|row| row == r) else {
-                        return self.l.no("unknown record shape");
-                    };
-                    Ok(Rep::variant(rows, i, l.get(), self.u())?)
-                }
-                (Some((l, Rep::Tuple(rs))), Rep::Seq(e, cap))
-                    if rs.len() <= *cap as usize && rs.iter().all(|r| r == &**e) =>
-                {
-                    let parts = (0..rs.len())
-                        .map(|i| l.get().field(i as u32))
-                        .collect::<BuildResult<_>>()?;
-                    Ok(Rep::seq(e, *cap, parts, self.u())?)
-                }
-                // a tuple or record is the function on its positions or names, which a
-                // function whose domain changes may be
-                (Some((l, Rep::Tuple(rs))), Rep::Fun(k @ Keys::Scalar(Kind::Int), e))
-                    if rs.iter().all(|r| r == &**e) =>
-                {
-                    let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
-                    self.graph(&l.get(), keys, *k, e)
-                }
-                (Some((l, Rep::Record(fs))), Rep::Fun(k @ Keys::Scalar(Kind::Str), e))
-                    if fs.iter().all(|(_, r)| r == &**e) =>
-                {
-                    let names = self.l.tree.names();
-                    let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
-                    self.graph(&l.get(), keys, *k, e)
-                }
-                (Some(_), _) => self.l.no("an operand whose form differs from its use"),
-                (None, _) => bug("a temporary read before it is bound"),
-            },
+            CoreVal::Dynamic(t, _) => {
+                let Some(held) = self.temps.get(t) else {
+                    return bug("a temporary read before it is bound");
+                };
+                let Some(l) = &held.local else {
+                    return bug("a value held by its parts read as a register");
+                };
+                self.reform(l.get(), &held.rep, rep)
+            }
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
                 Some(x) => Ok(x),
                 None => self.l.no(format!("the constant {c} in its use's form")),
             },
         }
+    }
+
+    /// The register `x` of form `held` in the form `rep`, where every value has one there
+    fn reform(&self, x: StagedVal, held: &Rep, rep: &Rep) -> LR<StagedVal> {
+        let field = |i: usize| x.clone().field(super::rep::index(i)?);
+        match (held, rep) {
+            _ if held == rep => Ok(x),
+            (Rep::Record(_), Rep::Variants(rows)) => self.variant(held, rows, x),
+            (Rep::Tuple(rs), Rep::Tuple(to)) if rs.len() == to.len() => {
+                let parts = rs.iter().zip(to).enumerate();
+                let parts = parts.map(|(i, (r, to))| self.reform(field(i)?, r, to));
+                Ok(StagedVal::tuple(parts.collect::<LR<_>>()?))
+            }
+            (Rep::Record(rs), Rep::Record(to)) if same_names(rs, to) => {
+                let parts = rs.iter().zip(to).enumerate();
+                let parts = parts.map(|(i, ((_, r), (_, to)))| self.reform(field(i)?, r, to));
+                Ok(StagedVal::tuple(parts.collect::<LR<_>>()?))
+            }
+            (Rep::Tuple(rs), Rep::Seq(e, cap))
+                if rs.len() <= *cap as usize && rs.iter().all(|r| r == &**e) =>
+            {
+                let parts = (0..rs.len()).map(field).collect::<BuildResult<_>>()?;
+                Ok(Rep::seq(e, *cap, parts, self.u())?)
+            }
+            // a tuple or record is the function on its positions or names, which a function
+            // whose domain changes may be
+            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e))
+                if rs.iter().all(|r| r == &**e) =>
+            {
+                let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
+                self.graph(&x, keys, *k, e)
+            }
+            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e))
+                if fs.iter().all(|(_, r)| r == &**e) =>
+            {
+                let names = self.l.tree.names();
+                let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
+                self.graph(&x, keys, *k, e)
+            }
+            (Rep::Seq(r, cap), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) if r == e => {
+                self.positions(&x, *cap, *k, e)
+            }
+            _ => self.l.no("an operand whose form differs from its use"),
+        }
+    }
+
+    /// `v` as the value of a place of the form `rep`, which every value the analysis gives it
+    /// has. A function computed on a set of integers has no sequence form of its own, so one
+    /// kept where only sequences go is checked to be on `1..n` and stored as the sequence
+    fn kept(&self, b: &mut BlockBuilder<'_, '_>, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+        if let CoreVal::Static(_) = v {
+            return self.operand(v, rep);
+        }
+        let held = self.rep_of(v)?;
+        if !checked_form(&held, rep) {
+            return self.operand(v, rep);
+        }
+        let x = self.operand(v, &held)?;
+        self.checked(b, x, &held, rep)
+    }
+
+    /// The register `x` of form `held` in the form `rep`, stopping where it has none there
+    fn checked(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        held: &Rep,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        if !checked_form(held, rep) {
+            return self.reform(x, held, rep);
+        }
+        let forms: Vec<(&Rep, &Rep)> = match (held, rep) {
+            (Rep::Fun(k, _), Rep::Seq(e, cap)) => return self.sequence(b, x, *k, e, *cap),
+            (Rep::Tuple(rs), Rep::Tuple(to)) => rs.iter().zip(to).collect(),
+            (Rep::Record(rs), Rep::Record(to)) => {
+                rs.iter().zip(to).map(|((_, r), (_, to))| (r, to)).collect()
+            }
+            _ => return bug("a checked change of form between other forms"),
+        };
+        let mut parts = Vec::with_capacity(forms.len());
+        for (i, (r, to)) in forms.into_iter().enumerate() {
+            let part = x.clone().field(super::rep::index(i)?)?;
+            parts.push(self.checked(b, part, r, to)?);
+        }
+        Ok(StagedVal::tuple(parts))
+    }
+
+    /// The function `x` on integers as a sequence of up to `cap` values, stopping where its
+    /// keys are not `1..n`
+    fn sequence(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        k: Keys,
+        e: &Rep,
+        cap: u32,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        let f = b.share("graph", x)?;
+        let present = f.clone().field(0)?;
+        let mut run = StagedVal::bool(true);
+        let mut len = u64v(0);
+        let mut elems = Vec::with_capacity(cap as usize);
+        for i in (1i32..).take(cap as usize) {
+            // no function the model holds is on this position, nor on any after it
+            let Some(j) = u.key_index(k, &self.l.tree.int(i)) else {
+                break;
+            };
+            let bit = present
+                .clone()
+                .shift_right(u64v(j as u64))?
+                .bit_and(u64v(1))?;
+            run = b.share("run", run.and(bit.ne(u64v(0))?)?)?;
+            len = StagedVal::select(run.clone(), u64v(elems.len() as u64 + 1), len)?;
+            elems.push(f.clone().field(1)?.index(u64v(j as u64))?);
+        }
+        let len = b.share("positions", len)?;
+        let keys = TypedVal::<u64>::from_val(present)?
+            .count_ones()
+            .cast::<u64>()
+            .into_val();
+        self.guard_fail(b, len.clone().eq(keys)?, None)?;
+        while elems.len() < cap as usize {
+            elems.push(e.zero(u)?);
+        }
+        Ok(StagedVal::tuple(vec![
+            len,
+            StagedVal::array(e.ty(u), elems)?,
+        ]))
+    }
+
+    /// The register `x` of a sequence of up to `cap` values as the function on its positions
+    fn positions(&self, x: &StagedVal, cap: u32, k: Keys, e: &Rep) -> LR<StagedVal> {
+        let u = self.u();
+        let mut mask = u64v(0);
+        let mut vals = vec![None; u.keys(k).len()];
+        for (at, i) in (0u64..).zip((1i32..).take(cap as usize)) {
+            let Some(j) = u.key_index(k, &self.l.tree.int(i)) else {
+                return self
+                    .l
+                    .no("a function on a key no function the model holds has");
+            };
+            let there = u64v(at).lt(x.clone().field(0)?)?;
+            mask = mask.bit_or(StagedVal::select(there, u64v(1 << j), u64v(0))?)?;
+            // a slot past the length holds the zero an absent key does
+            vals[j] = Some(x.clone().field(1)?.index(u64v(at))?);
+        }
+        let vals = vals
+            .into_iter()
+            .map(|v| v.map_or_else(|| e.zero(u), Ok))
+            .collect::<BuildResult<Vec<_>>>()?;
+        Ok(StagedVal::tuple(vec![
+            mask,
+            StagedVal::array(e.ty(u), vals)?,
+        ]))
+    }
+
+    /// The register `x` of the record form `r` as the alternative it is of `rows`
+    fn variant(&self, r: &Rep, rows: &[Rep], x: StagedVal) -> LR<StagedVal> {
+        let Some(i) = rows.iter().position(|row| row == r) else {
+            return self.l.no("unknown record shape");
+        };
+        Ok(Rep::variant(rows, i, x, self.u())?)
+    }
+
+    /// The set `v` in the set form `rep`, whose members may be records of more shapes than
+    /// the ones `v` holds
+    fn members(&self, b: &mut BlockBuilder<'_, '_>, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+        let (Rep::Members(e, _), CoreVal::Dynamic(..)) = (rep, v) else {
+            return self.operand(v, rep);
+        };
+        let held = self.rep_of(v)?;
+        let (Rep::Variants(rows), Rep::Members(r, _)) = (&**e, &held) else {
+            return self.operand(v, rep);
+        };
+        if !matches!(**r, Rep::Record(_)) {
+            return self.operand(v, rep);
+        }
+        let set = b.let_val("one_shape", self.operand(v, &held)?)?;
+        let out = b.let_val("widened", rep.zero(self.u())?)?;
+        carry(|k| {
+            b.for_range_val("i", u64v(0), set.get().field(0)?, |b, i| {
+                let item = set.get().field(1)?.index(i)?;
+                k.hold((|| self.insert(b, &out, rep, self.variant(r, rows, item)?))())
+            })
+        })?;
+        Ok(out.get())
     }
 
     /// The function form over `k` of the register `x`, whose fields are the values at `keys`
@@ -1195,6 +1388,11 @@ impl<'m> Ctx<'m> {
             (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
                 match (self.rep_of(a)?, self.rep_of(b)?) {
                     (Rep::Record(_), rb @ Rep::Variants(_)) => Ok(rb),
+                    // a function computed on integers may be no sequence, and every sequence
+                    // is the function on its positions
+                    (Rep::Seq(..) | Rep::Tuple(_), rb @ Rep::Fun(Keys::Scalar(Kind::Int), _)) => {
+                        Ok(rb)
+                    }
                     (ra, _) => Ok(ra),
                 }
             }
@@ -1361,7 +1559,7 @@ impl<'m> Ctx<'m> {
     fn expr(&self, b: &mut BlockBuilder<'_, '_>, e: &CoreExpr, rep: &Rep) -> LR<StagedVal> {
         let u = self.u();
         match e {
-            CoreExpr::Val(v) => self.operand(v, rep),
+            CoreExpr::Val(v) => self.kept(b, v, rep),
             CoreExpr::ReadVar(x) | CoreExpr::ReadPrime(x) => {
                 let state = match (e, &self.t) {
                     (CoreExpr::ReadPrime(_), Some(t)) => t.get(),
@@ -1521,30 +1719,8 @@ impl<'m> Ctx<'m> {
                 }
                 CoreUnOp::Tail => {
                     let r = self.seq_rep(v)?;
-                    let Rep::Seq(e, cap) = &r else {
-                        return bug("a sequence form that is no sequence");
-                    };
-                    let s = b.let_val("tail_of", self.operand(v, &r)?)?;
-                    let n = b.share("len", s.get().field(0)?)?;
-                    let mut parts = Vec::with_capacity(*cap as usize);
-                    for j in 0..u64::from(*cap) {
-                        parts.push(if j + 1 < u64::from(*cap) {
-                            s.get().field(1)?.index(u64v(j + 1))?
-                        } else {
-                            e.zero(u)?
-                        });
-                    }
-                    // the check before it rules out the empty sequence, and the length never
-                    // wraps whatever it proved
-                    let len = StagedVal::select(
-                        n.clone().eq(u64v(0))?,
-                        u64v(0),
-                        n.wrapping_sub(u64v(1))?,
-                    )?;
-                    Ok(StagedVal::tuple(vec![
-                        len,
-                        StagedVal::array(e.ty(u), parts)?,
-                    ]))
+                    let s = self.operand(v, &r)?;
+                    self.tail(b, s, &r)
                 }
             },
             CoreExpr::Binary(op @ (CoreBinOp::Append | CoreBinOp::Concat), x, y)
@@ -1573,6 +1749,17 @@ impl<'m> Ctx<'m> {
             CoreExpr::Set(s) => self.set(b, &s.source, rep),
             CoreExpr::First(domain) => {
                 let r = self.rep_of(domain)?;
+                if let Rep::Set(k) = r {
+                    if *rep != scalar_rep(k) {
+                        return bug("CHOOSE member sort");
+                    }
+                    let set = TypedVal::<u64>::from_val(self.operand(domain, &r)?)?;
+                    let first = set.trailing_zeros().into_val();
+                    return match k {
+                        Kind::Bool => Ok(first.ne(StagedVal::u32(0))?),
+                        Kind::Int | Kind::Str | Kind::Model => Ok(first),
+                    };
+                }
                 let Rep::Members(e, _) = &r else {
                     return bug("CHOOSE over an unplaced set");
                 };
@@ -1586,11 +1773,11 @@ impl<'m> Ctx<'m> {
                 Rep::Tuple(rs) if rs.len() == vs.len() => Ok(StagedVal::tuple(
                     vs.iter()
                         .zip(rs)
-                        .map(|(v, r)| self.operand(v, r))
+                        .map(|(v, r)| self.kept(b, v, r))
                         .collect::<LR<_>>()?,
                 )),
                 Rep::Seq(e, cap) if vs.len() <= *cap as usize => {
-                    let parts = vs.iter().map(|v| self.operand(v, e)).collect::<LR<_>>()?;
+                    let parts = vs.iter().map(|v| self.kept(b, v, e)).collect::<LR<_>>()?;
                     Ok(Rep::seq(e, *cap, parts, u)?)
                 }
                 Rep::Handle
@@ -1612,7 +1799,7 @@ impl<'m> Ctx<'m> {
                         let Some((_, v)) = fs.iter().find(|(m, _)| m == n) else {
                             return self.l.no("a record built with other fields");
                         };
-                        parts.push(self.operand(v, r)?);
+                        parts.push(self.kept(b, v, r)?);
                     }
                     Ok(StagedVal::tuple(parts))
                 }
@@ -1639,7 +1826,8 @@ impl<'m> Ctx<'m> {
                 let j = j as u64;
                 let f = b.let_val("put", self.operand(base, rep)?)?;
                 let keys = f.get().field(0)?.bit_or(u64v(1 << j))?;
-                b.assign(f.place().field(1)?.index(u64v(j))?, self.operand(value, r)?)?;
+                let value = self.kept(b, value, r)?;
+                b.assign(f.place().field(1)?.index(u64v(j))?, value)?;
                 b.assign(f.place().field(0)?, keys)?;
                 Ok(f.get())
             }
@@ -1674,6 +1862,10 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
         value: StagedVal,
     ) -> LR<()> {
+        if let Rep::Set(_) = rep {
+            let bit = u64v(1).shift_left(value.cast(Int::U64)?)?;
+            return Ok(b.assign_local(out, out.get().bit_or(bit)?)?);
+        }
         let Rep::Members(e, cap) = rep else {
             return bug("insert into a non-set");
         };
@@ -1719,6 +1911,9 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
         src: StagedVal,
     ) -> LR<()> {
+        if let Rep::Set(_) = rep {
+            return Ok(b.assign_local(out, out.get().bit_or(src)?)?);
+        }
         carry(|held| {
             b.for_range_val("i", u64v(0), src.clone().field(0)?, |b, i| {
                 let item = src.field(1)?.index(i)?;
@@ -1728,20 +1923,46 @@ impl<'m> Ctx<'m> {
     }
 
     fn set(&self, b: &mut BlockBuilder<'_, '_>, source: &SetSource, rep: &Rep) -> LR<StagedVal> {
-        let Rep::Members(e, _) = rep else {
-            return bug("a set producer without member storage");
-        };
         let u = self.u();
+        let atom;
+        let e = match rep {
+            Rep::Members(e, _) => &**e,
+            Rep::Set(k) => {
+                atom = scalar_rep(*k);
+                &atom
+            }
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Seq(..) => return bug("a set producer without member storage"),
+        };
         let out = b.let_val("set", rep.zero(u)?)?;
         match source {
             SetSource::Listed(xs) => {
                 for x in xs {
-                    self.insert(b, &out, rep, self.operand(x, e)?)?;
+                    let x = self.kept(b, x, e)?;
+                    self.insert(b, &out, rep, x)?;
                 }
             }
+            SetSource::Combine(op, x, y) if matches!(rep, Rep::Set(_)) => {
+                let (x, y) = (self.operand(x, rep)?, self.operand(y, rep)?);
+                let both = match op {
+                    SetOp::Union => x.bit_or(y)?,
+                    SetOp::Intersect => x.bit_and(y)?,
+                    SetOp::Difference => x.bit_and(y.bit_not()?)?,
+                };
+                b.assign_local(&out, both)?;
+            }
             SetSource::Combine(op, x, y) => {
-                let left = b.let_val("left", self.operand(x, rep)?)?;
-                let right = b.let_val("right", self.operand(y, rep)?)?;
+                let left = self.members(b, x, rep)?;
+                let left = b.let_val("left", left)?;
+                let right = self.members(b, y, rep)?;
+                let right = b.let_val("right", right)?;
                 match op {
                     SetOp::Union => {
                         b.assign_local(&out, left.get())?;
@@ -1773,6 +1994,21 @@ impl<'m> Ctx<'m> {
                     })
                 })?;
             }
+            SetSource::Power(v) if matches!(e, Rep::Set(_)) => {
+                let set = b.share("base", self.operand(v, e)?)?;
+                let n = TypedVal::<u64>::from_val(set.clone())?.count_ones();
+                let n = b.share("size", n.into_val().cast(Int::U64)?)?;
+                self.guard_fail(b, n.clone().le(u64v(12))?, None)?;
+                let part = b.let_val("subset", u64v(0))?;
+                carry(|held| {
+                    b.for_range_val("mask", u64v(0), u64v(1).shift_left(n)?, |b, _| {
+                        held.hold(self.insert(b, &out, rep, part.get()))?;
+                        // the next larger subset of the members, whose borrows skip the rest
+                        let next = part.get().wrapping_sub(set.clone())?;
+                        b.assign_local(&part, next.bit_and(set)?)
+                    })
+                })?;
+            }
             SetSource::Power(v) => {
                 let set = b.let_val("base", self.operand(v, e)?)?;
                 let n = set.get().field(0)?;
@@ -1801,7 +2037,10 @@ impl<'m> Ctx<'m> {
                 let mut cx = self.clone();
                 cx.plan(b, &plan.bounds, None, &|cx, b| {
                     cx.block_then(b, body, &|cx, b, v| match kind {
-                        Collect::Map => cx.insert(b, &out, rep, cx.operand(v, e)?),
+                        Collect::Map => {
+                            let x = cx.kept(b, v, e)?;
+                            cx.insert(b, &out, rep, x)
+                        }
                         Collect::Filter => {
                             let bound = &plan.bounds[0];
                             let x =
@@ -1829,6 +2068,17 @@ impl<'m> Ctx<'m> {
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
                 let r = self.pair_rep(x, y)?;
+                if let (CoreVal::Static(c), v) | (v, CoreVal::Static(c)) = (x, y)
+                    && empty(c)
+                    && matches!(r, Rep::Seq(..) | Rep::Members(..))
+                {
+                    let none = self.operand(v, &r)?.field(0)?.eq(u64v(0))?;
+                    return Ok(if op == O::Eq {
+                        none
+                    } else {
+                        none.logical_not()?
+                    });
+                }
                 let r_eq = eq(
                     b,
                     &r,
@@ -2151,7 +2401,7 @@ impl<'m> Ctx<'m> {
                         .bit_and(u64v(1))?
                         .ne(u64v(0))?,
                 )?;
-                let v = self.operand(value, r)?;
+                let v = self.kept(b, value, r)?;
                 b.if_then(present, |b| b.assign(f.place().field(1)?.index(idx)?, v))?;
                 Ok(f.get())
             }
@@ -2159,7 +2409,7 @@ impl<'m> Ctx<'m> {
                 CoreVal::Static(c) => match c.node() {
                     Node::Int(i) if i >= 1 && (i as usize) <= rs.len() => {
                         let j = i as usize - 1;
-                        let v = self.operand(value, &rs[j])?;
+                        let v = self.kept(b, value, &rs[j])?;
                         let parts = (0..rs.len())
                             .map(|n| {
                                 if n == j {
@@ -2189,7 +2439,8 @@ impl<'m> Ctx<'m> {
                         let v = match replacements.entry(r) {
                             Entry::Occupied(slot) => slot.into_mut(),
                             Entry::Vacant(slot) => {
-                                slot.insert(b.share("replacement", self.operand(value, r)?)?)
+                                let value = self.kept(b, value, r)?;
+                                slot.insert(b.share("replacement", value)?)
                             }
                         };
                         parts.push(StagedVal::select(
@@ -2208,7 +2459,7 @@ impl<'m> Ctx<'m> {
                 let n = s.get().field(0)?.cast(Int::I64)?;
                 let inside = i.clone().ge(StagedVal::i64(1))?.and(i.clone().le(n)?)?;
                 let inside = b.share("inside", inside)?;
-                let v = self.operand(value, e)?;
+                let v = self.kept(b, value, e)?;
                 if *cap > 0 {
                     let idx = StagedVal::select(
                         inside.clone(),
@@ -2223,7 +2474,7 @@ impl<'m> Ctx<'m> {
             Rep::Record(fs) => match key {
                 CoreVal::Static(c) => match field_index(fs, c) {
                     Some(j) => {
-                        let v = self.operand(value, &fs[j].1)?;
+                        let v = self.kept(b, value, &fs[j].1)?;
                         let parts = (0..fs.len())
                             .map(|n| {
                                 if n == j {
@@ -2248,7 +2499,8 @@ impl<'m> Ctx<'m> {
                         let v = match replacements.entry(r) {
                             Entry::Occupied(slot) => slot.into_mut(),
                             Entry::Vacant(slot) => {
-                                slot.insert(b.share("replacement", self.operand(value, r)?)?)
+                                let value = self.kept(b, value, r)?;
+                                slot.insert(b.share("replacement", value)?)
                             }
                         };
                         let hit = key.clone().eq(self.field_rank(name)?)?;
@@ -2292,6 +2544,31 @@ impl Ctx<'_> {
         }
     }
 
+    /// `Tail(s)` of a sequence in the form `rep`
+    fn tail(&self, b: &mut BlockBuilder<'_, '_>, s: StagedVal, rep: &Rep) -> LR<StagedVal> {
+        let u = self.u();
+        let Rep::Seq(e, cap) = rep else {
+            return bug("a sequence form that is no sequence");
+        };
+        let s = b.let_val("tail_of", s)?;
+        let n = b.share("len", s.get().field(0)?)?;
+        let mut parts = Vec::with_capacity(*cap as usize);
+        for j in 0..u64::from(*cap) {
+            parts.push(if j + 1 < u64::from(*cap) {
+                s.get().field(1)?.index(u64v(j + 1))?
+            } else {
+                e.zero(u)?
+            });
+        }
+        // the check before it rules out the empty sequence, and the length never
+        // wraps whatever it proved
+        let len = StagedVal::select(n.clone().eq(u64v(0))?, u64v(0), n.wrapping_sub(u64v(1))?)?;
+        Ok(StagedVal::tuple(vec![
+            len,
+            StagedVal::array(e.ty(u), parts)?,
+        ]))
+    }
+
     /// `Append(x, y)`: a sequence one longer, which stops with an encoding error past the
     /// longest a register holds
     fn append(
@@ -2301,13 +2578,27 @@ impl Ctx<'_> {
         y: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
-        let Rep::Seq(e, cap) = rep else {
+        let Rep::Seq(e, _) = rep else {
             return self.l.no("Append in another form");
         };
-        let s = b.let_val("app", self.operand(x, rep)?)?;
+        let (s, v) = (self.operand(x, rep)?, self.operand(y, e)?);
+        self.append_to(b, s, v, rep)
+    }
+
+    fn append_to(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: StagedVal,
+        v: StagedVal,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let Rep::Seq(_, cap) = rep else {
+            return bug("a sequence form that is no sequence");
+        };
+        let s = b.let_val("app", s)?;
         let n = b.share("len", s.get().field(0)?)?;
         self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None)?;
-        let v = b.share("element", self.operand(y, e)?)?;
+        let v = b.share("element", v)?;
         for j in 0..u64::from(*cap) {
             b.if_then(n.clone().eq(u64v(j))?, |b| {
                 b.assign(s.place().field(1)?.index(u64v(j))?, v.clone())
@@ -2357,6 +2648,11 @@ impl Ctx<'_> {
     }
 }
 
+/// Whether `c` is the empty sequence or set
+fn empty(c: &CanonValue) -> bool {
+    matches!(c.node(), Node::Seq(xs) | Node::Set(xs) if xs.is_empty())
+}
+
 /// The position of the field a static string names among `fs`
 fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
     match c.node() {
@@ -2387,4 +2683,25 @@ fn bitmask_less(x: StagedVal, y: StagedVal) -> LR<StagedVal> {
         x.bit_and(first)?.ne(u64v(0))?,
         a.lt(c)?,
     )?)
+}
+
+/// Whether a value held as `held` takes the form `rep` only once a check passes: a function
+/// on integers is a sequence only when they are `1..n`, at any depth of tuples and records
+fn checked_form(held: &Rep, rep: &Rep) -> bool {
+    match (held, rep) {
+        (Rep::Fun(Keys::Scalar(Kind::Int), r), Rep::Seq(e, _)) => r == e,
+        (Rep::Tuple(rs), Rep::Tuple(to)) if rs.len() == to.len() => {
+            rs.iter().zip(to).any(|(r, to)| checked_form(r, to))
+        }
+        (Rep::Record(rs), Rep::Record(to)) if same_names(rs, to) => {
+            let mut pairs = rs.iter().zip(to);
+            pairs.any(|((_, r), (_, to))| checked_form(r, to))
+        }
+        _ => false,
+    }
+}
+
+/// Whether two record forms have the same fields in the same places
+fn same_names<N: PartialEq>(x: &[(N, Rep)], y: &[(N, Rep)]) -> bool {
+    x.len() == y.len() && x.iter().zip(y).all(|((m, _), (n, _))| m == n)
 }

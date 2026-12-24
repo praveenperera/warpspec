@@ -13,7 +13,10 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use crate::pipeline::analysis::{Application, ConstructorScope, Cover, OperatorCall, Selection};
+use crate::pipeline::analysis::fixed::{self, Setting};
+use crate::pipeline::analysis::{
+    Application, ConstructorScope, Cover, OperatorCall, Selection, TABLE_LIMIT, Table,
+};
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
@@ -50,6 +53,19 @@ pub(super) enum Demand {
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
+}
+
+/// What each group of calls gives, tested in turn, and what the rest give
+type Grouped<T> = (Vec<(CoreVal, T)>, T);
+
+/// One way a call goes, told apart by the values of its arguments
+pub(super) struct KnownCall<'a> {
+    /// The arguments known only at run time and the values they have here
+    when: Vec<(CoreVal, CanonValue)>,
+    /// Every argument's value, for a definition that reads no state
+    constant: Option<Vec<CanonValue>>,
+    pub(super) body: &'a Expr,
+    pub(super) env: Env<'a>,
 }
 
 /// A predicate may have already emitted a raise at its own site
@@ -169,10 +185,10 @@ impl<'a> Spec<'a> {
                     self.select_sequence(seq, *operand, test, env, st, id)?
                 }
                 Application::LazyOperator(OperatorCall::Global(op, args)) => {
-                    return self.call(Callable::Global(*op), args, env, st, d);
+                    return self.call(e.id(), Callable::Global(*op), args, env, st, d);
                 }
                 Application::LazyOperator(OperatorCall::Local(slot, args)) => {
-                    return self.call_local(*slot, args, env, st, d);
+                    return self.call_local(e.id(), *slot, args, env, st, d);
                 }
                 Application::EagerOperands(b, args) => self.builtin(*b, args, env, st, e)?,
                 Application::LazyDomain(operand) => {
@@ -218,8 +234,11 @@ impl<'a> Spec<'a> {
                 self.short(false, na, |s| s.truth(b, env, st, "an implication"))?
             }
             ExprKind::Equiv(a, b) => {
-                let a = self.truth(a, env, st, "an equivalence")?;
-                let b = self.truth(b, env, st, "an equivalence")?;
+                // TLC evaluates both sides before it checks either is a Boolean
+                let a = self.value(a, env, st)?;
+                let b = self.value(b, env, st)?;
+                let a = self.boolean(a, "an equivalence", id)?;
+                let b = self.boolean(b, "an equivalence", id)?;
                 self.eq(a, b, id)?
             }
             ExprKind::Eq(a, b) => {
@@ -271,6 +290,13 @@ impl<'a> Spec<'a> {
                 self.make_record(vs, id)?
             }
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e)?,
+            ExprKind::Field(r, n) if let Some(v) = fixed::setting(self.input, r, *n) => {
+                CoreVal::Static(match v {
+                    Setting::Text(text) => self.text(text)?,
+                    Setting::Bool(b) => self.tree.bool(b),
+                    Setting::Int(i) => self.tree.int(i),
+                })
+            }
             ExprKind::Field(r, n) => {
                 let r = self.value(r, env, st)?;
                 let k = CoreVal::Static(self.string(*n)?);
@@ -342,7 +368,12 @@ impl<'a> Spec<'a> {
 
     /// The canonical string of a name the program states, ranked as startup interned it
     pub(super) fn string(&self, n: Name) -> R<CanonValue> {
-        let name = self.ranked_name(self.input.program.names.text(n))?;
+        self.text(self.input.program.names.text(n))
+    }
+
+    /// The canonical string `text`, ranked as startup interned it
+    pub(super) fn text(&self, text: &str) -> R<CanonValue> {
+        let name = self.ranked_name(text)?;
         self.tree
             .str(name)
             .map_err(|d| Halt::Decline(decline(d, None)))
@@ -388,6 +419,7 @@ impl<'a> Spec<'a> {
 
     fn call_local(
         &mut self,
+        at: ExprId,
         slot: LocalSlot,
         args: &'a [Expr],
         env: &Env<'a>,
@@ -395,15 +427,15 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<CoreVal> {
         match lookup(env, slot) {
-            Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
+            Some((Bound::Let(def), frame)) if def.params.is_empty() && args.is_empty() => {
                 self.no_let_effects(def)?;
-                self.unfold(|s| s.value_by(&def.body, &at, st, d))
+                self.unfold(|s| s.value_by(&def.body, &frame, st, d))
             }
-            Some((Bound::Let(def), at)) => {
+            Some((Bound::Let(def), frame)) => {
                 self.no_let_effects(def)?;
-                self.call(Callable::Let(def, at), args, env, st, d)
+                self.call(at, Callable::Let(def, frame), args, env, st, d)
             }
-            Some((Bound::Op(c), _)) => self.call(c, args, env, st, d),
+            Some((Bound::Op(c), _)) => self.call(at, c, args, env, st, d),
             Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => self.value_by(x, &xenv, st, d),
             Some((Bound::Val(v), _)) if args.is_empty() => self.demand(v, d, None),
             Some((Bound::Lazy(..) | Bound::Val(_), _)) => {
@@ -438,7 +470,7 @@ impl<'a> Spec<'a> {
         match st.mode {
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
-            Mode::Next if self.current.contains_key(&v) => {
+            Mode::Next | Mode::State if self.current.contains_key(&v) => {
                 Ok(CoreVal::Static(self.current[&v].clone()))
             }
             Mode::Next | Mode::State | Mode::Step | Mode::Atom | Mode::Edge => {
@@ -507,12 +539,14 @@ impl<'a> Spec<'a> {
         r
     }
 
-    /// The environment of `c`'s body applied to `args`, which are written in `env`
+    /// The environment of `c`'s body applied to `args`, which are written in `env`, where the
+    /// arguments with a value in `known` have it
     pub(super) fn call_frame(
         &mut self,
         c: &Callable<'a>,
         args: &'a [Expr],
         env: &Env<'a>,
+        known: &[Option<CanonValue>],
     ) -> R<(&'a Expr, Env<'a>)> {
         let (params, body, outer): (&[u32], &'a Expr, Env<'a>) = match c {
             Callable::Global(id) => {
@@ -533,7 +567,12 @@ impl<'a> Spec<'a> {
         if params.len() != args.len() {
             return unsupported("an operator applied to the wrong number of arguments");
         }
-        let slots = self.arg_slots(params, args, env)?;
+        let mut slots = self.arg_slots(params, args, env)?;
+        for (slot, known) in slots.iter_mut().zip(known) {
+            if let Some(v) = known {
+                *slot = Bound::Val(CoreVal::Static(v.clone()));
+            }
+        }
         Ok((body, push(&outer, slots)))
     }
 
@@ -574,17 +613,217 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The value of `c` applied to `args`
+    /// The value of `c` applied to `args` at the call `at`
     fn call(
         &mut self,
+        at: ExprId,
         c: Callable<'a>,
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
         d: Demand,
     ) -> R<CoreVal> {
-        let (body, fenv) = self.call_frame(&c, args, env)?;
-        self.unfold(|s| s.value_by(body, &fenv, st, d))
+        let calls = self.known_calls(at, &c, args, env, st)?;
+        match self.looked_up(&calls, st, d)? {
+            Some(v) => Ok(v),
+            None => self.first_call(&calls, st, d),
+        }
+    }
+
+    /// The value of a constant definition whose one argument known only at run time picks a
+    /// known value: that of the argument values that give it, none where some way of `calls`
+    /// raises, acts or gives a value known only at run time
+    fn looked_up(&mut self, calls: &[KnownCall<'a>], st: &St, d: Demand) -> R<Option<CoreVal>> {
+        self.grouped(calls, |s, call| {
+            s.b.open();
+            let known = s.known_call(call, st, d);
+            let stmts = s.b.close();
+            match (stmts.is_empty(), known) {
+                (true, Ok(CoreVal::Static(v))) => Some(v),
+                (true | false, _) => None,
+            }
+        })?
+        .map(|(groups, last)| {
+            groups
+                .into_iter()
+                .rev()
+                .try_fold(CoreVal::Static(last), |out, (on, v)| {
+                    self.select(on, CoreVal::Static(v), out)
+                })
+        })
+        .transpose()
+    }
+
+    /// The ways `calls` go by what `outcome` makes of each, where all are of a constant
+    /// definition with one argument known only at run time and have an outcome: a test of the
+    /// argument for each outcome but the last, which needs none
+    pub(super) fn grouped<T: PartialEq>(
+        &mut self,
+        calls: &[KnownCall<'a>],
+        mut outcome: impl FnMut(&mut Self, &KnownCall<'a>) -> Option<T>,
+    ) -> R<Option<Grouped<T>>> {
+        let mut groups: Vec<(T, Vec<CanonValue>)> = Vec::new();
+        let mut arg = None;
+        for call in calls {
+            let ([(x, given)], Some(_)) = (call.when.as_slice(), &call.constant) else {
+                return Ok(None);
+            };
+            arg = Some(x);
+            let Some(out) = outcome(self, call) else {
+                return Ok(None);
+            };
+            match groups.iter_mut().find(|(o, _)| *o == out) {
+                Some((_, from)) => from.push(given.clone()),
+                None => groups.push((out, vec![given.clone()])),
+            }
+        }
+        // the outcome of the most arguments needs no test
+        groups.sort_by_key(|(_, from)| from.len());
+        let (Some(x), Some((last, _))) = (arg, groups.pop()) else {
+            return Ok(None);
+        };
+        let mut tested = Vec::new();
+        for (out, from) in groups {
+            tested.push((self.one_of(x, from)?, out));
+        }
+        Ok(Some((tested, last)))
+    }
+
+    /// Whether `x` is one of `values`, told apart by canonical identity
+    fn one_of(&mut self, x: &CoreVal, values: Vec<CanonValue>) -> R<CoreVal> {
+        if matches!(sorts::of(x), Sort::Int | Sort::Str | Sort::Model) {
+            let set = self.op(self.tree.set(values), FaultCause::EvalError, None)?;
+            let on = CoreExpr::Binary(CoreBinOp::In, x.clone(), CoreVal::Static(set));
+            return Ok(self.b.bind(on, Sort::Bool));
+        }
+        let mut on = self.bool(false);
+        for value in values {
+            let same = CoreExpr::Binary(CoreBinOp::Eq, x.clone(), CoreVal::Static(value));
+            let same = self.b.bind(same, Sort::Bool);
+            on = self.connect(false, on, same);
+        }
+        Ok(on)
+    }
+
+    /// The value of the first way of `calls` whose arguments are taken, the last untested
+    fn first_call(&mut self, calls: &[KnownCall<'a>], st: &St, d: Demand) -> R<CoreVal> {
+        let Some((call, rest)) = calls.split_first() else {
+            return unsupported("a call no arguments reach");
+        };
+        if rest.is_empty() {
+            return self.known_call(call, st, d);
+        }
+        let on = self.taken(call);
+        self.cond(
+            on,
+            |s| s.known_call(call, st, d),
+            |s| s.first_call(rest, st, d),
+        )
+    }
+
+    /// The value of one way a call goes. A constant definition applied to known values gives
+    /// one known value wherever it is called, where it raises and performs nothing
+    fn known_call(&mut self, call: &KnownCall<'a>, st: &St, d: Demand) -> R<CoreVal> {
+        let run = |s: &mut Self| s.unfold(|s| s.value_by(call.body, &call.env, st, d));
+        // Init's walk knows the registers, which a definition that reads no state may read
+        let (Some(args), None) = (&call.constant, &self.regs) else {
+            return run(self);
+        };
+        let truth = match d {
+            Demand::Value => false,
+            Demand::Truth(_) => true,
+            Demand::Domain | Demand::Assignment => return run(self),
+        };
+        let key = (call.body.id(), args.clone());
+        if let Some(v) = self.constant_calls.get(&key)
+            && (!truth || matches!(v.node(), Node::Bool(_)))
+        {
+            return Ok(CoreVal::Static(v.clone()));
+        }
+        self.b.open();
+        let v = run(self);
+        let stmts = self.b.close();
+        if let Ok(CoreVal::Static(v)) = &v
+            && stmts.is_empty()
+        {
+            self.constant_calls.insert(key, v.clone());
+        }
+        for stmt in stmts {
+            self.b.push(stmt);
+        }
+        v
+    }
+
+    /// Whether the arguments of a call have the values `call` binds
+    pub(super) fn taken(&mut self, call: &KnownCall<'a>) -> CoreVal {
+        let mut on = self.bool(true);
+        for (x, value) in &call.when {
+            // told apart by canonical identity, as the analysis listed them
+            let value = CoreVal::Static(value.clone());
+            let same = CoreExpr::Binary(CoreBinOp::Eq, x.clone(), value);
+            let same = self.b.bind(same, Sort::Bool);
+            on = self.connect(true, on, same);
+        }
+        on
+    }
+
+    /// The bodies the call `at` of `c` on `args` runs, of which the last needs no test. A call
+    /// that may recurse has one for each combination of values the analysis listed for its
+    /// arguments, any other call one
+    pub(super) fn known_calls(
+        &mut self,
+        at: ExprId,
+        c: &Callable<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Vec<KnownCall<'a>>> {
+        let table: Option<&Table> = self.applications.table(at);
+        let Some(table) = table else {
+            let (body, env) = self.call_frame(c, args, env, &[])?;
+            return Ok(vec![KnownCall {
+                when: Vec::new(),
+                constant: None,
+                body,
+                env,
+            }]);
+        };
+        let constant = table.known.iter().all(|known| *known)
+            && matches!(c, Callable::Global(id) if self.input.program.ops[*id].constant);
+        let mut given = Vec::new();
+        for (a, _) in args.iter().zip(&table.known).filter(|(_, known)| **known) {
+            given.push(self.value(a, env, st)?);
+        }
+        let mut out = Vec::new();
+        for row in &table.rows {
+            let mut when = Vec::new();
+            let reached = given.iter().zip(row).all(|(x, value)| match x {
+                CoreVal::Static(x) => x == value,
+                CoreVal::Dynamic(..) => {
+                    when.push((x.clone(), value.clone()));
+                    true
+                }
+            });
+            if !reached {
+                continue;
+            }
+            let constant = constant.then(|| row.clone());
+            let mut row = row.iter();
+            let known: Vec<_> = (table.known.iter())
+                .map(|known| known.then(|| row.next().cloned()).flatten())
+                .collect();
+            if out.len() == TABLE_LIMIT {
+                return unsupported("a recursive call on more argument values than its table");
+            }
+            let (body, env) = self.call_frame(c, args, env, &known)?;
+            out.push(KnownCall {
+                when,
+                constant,
+                body,
+                env,
+            });
+        }
+        Ok(out)
     }
 
     /// Whether evaluating the global operator `op` may perform an effect during the search,
@@ -1168,6 +1407,20 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// `DOMAIN f` for a test of the key `k`, which needs no search where both are known
+    fn key_domain(&mut self, f: &CoreVal, k: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        if let (CoreVal::Static(_), Sort::Function { dom, .. }) = (k, sorts::of(f))
+            && comparable(&sorts::of(k), &dom, self.typed_models)
+            && let Some(keys) = self.b.known_keys(f)
+        {
+            let keys = self.tree.set(keys.to_vec());
+            return self
+                .op(keys, FaultCause::EvalError, id)
+                .map(CoreVal::Static);
+        }
+        self.domain(f.clone(), id)
+    }
+
     /// `f[k]`, TLC's error outside `DOMAIN f`
     pub(super) fn apply(&mut self, f: CoreVal, k: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(x)) = (&f, &k) {
@@ -1178,7 +1431,7 @@ impl<'a> Spec<'a> {
         if !fs.is_function() {
             return unsupported("an application of a value whose sort is no function");
         }
-        let dom = self.domain(f.clone(), id)?;
+        let dom = self.key_domain(&f, &k, id)?;
         self.check_domain(k.clone(), dom, id)?;
         let sort = match (&fs, &k) {
             (Sort::Variants(rows), CoreVal::Static(n)) => {
@@ -1472,7 +1725,7 @@ impl<'a> Spec<'a> {
                 why: "an EXCEPT whose key's kind TLC answers by the function's form".into(),
             }));
         }
-        let dom = self.domain(f.clone(), id)?;
+        let dom = self.key_domain(f, k, id)?;
         self.contains(k.clone(), dom, id)
     }
 
@@ -1671,29 +1924,72 @@ impl<'a> Spec<'a> {
         let sets = self.bind_sets(binds, env, st, id)?;
         let Some(statics) = all_static(&sets) else {
             if crate::pipeline::analysis::first_member(b, body) {
-                let domain = sets[0].clone();
-                let elem = sorts::elem(&sorts::of(&domain));
-                let card = self
-                    .b
-                    .bind(CoreExpr::Unary(CoreUnOp::Card, domain.clone()), Sort::Int);
-                let zero = CoreVal::Static(self.tree.int(0));
-                let found = self
-                    .b
-                    .bind(CoreExpr::Binary(CoreBinOp::Gt, card, zero), Sort::Bool);
-                self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
-                return Ok(self.b.bind(CoreExpr::First(domain), elem));
+                return self.first_of(sets[0].clone(), id);
             }
-            return unsupported("a dynamic CHOOSE predicate");
+            if let Some(contexts) = self.listed_contexts(&sets, super::MIXED_CONTEXTS) {
+                return self.choose_first(b, &sets, contexts, body, env, st, id);
+            }
+            // where testing a member can neither fail nor perform an effect, the members after
+            // the first that satisfies the predicate may be tested too
+            self.b.open();
+            let from = Some(b.set.id());
+            let kept = self.collect_set(Collect::Filter, (binds, sets), body, env, st, from);
+            let stmts = self.b.close();
+            return match kept {
+                Ok(kept) if !fails_or_acts(&stmts) => {
+                    for s in stmts {
+                        self.b.push(s);
+                    }
+                    self.first_of(kept, id)
+                }
+                Ok(_) | Err(Halt::Fails(_)) => unsupported("a dynamic CHOOSE predicate"),
+                Err(h @ (Halt::Unreached(_) | Halt::Decline(_))) => Err(h),
+            };
         };
+        let contexts = self.contexts(&statics)?;
+        self.choose_first(b, &sets, contexts, body, env, st, id)
+    }
+
+    /// The first member of `set` in TLC's order, or TLC's error where it is empty
+    fn first_of(&mut self, set: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let elem = sorts::elem(&sorts::of(&set));
+        let card = self
+            .b
+            .bind(CoreExpr::Unary(CoreUnOp::Card, set.clone()), Sort::Int);
+        let zero = CoreVal::Static(self.tree.int(0));
+        let found = self
+            .b
+            .bind(CoreExpr::Binary(CoreBinOp::Gt, card, zero), Sort::Bool);
+        self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
+        Ok(self.b.bind(CoreExpr::First(set), elem))
+    }
+
+    /// The first of `contexts` the set `sets` binds holds that satisfies `body`, or TLC's
+    /// error where none does
+    #[allow(clippy::too_many_arguments)]
+    fn choose_first(
+        &mut self,
+        b: &'a Bind,
+        sets: &[CoreVal],
+        contexts: Vec<Vec<CanonValue>>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let binds = std::slice::from_ref(b);
         let mut found = self.bool(false);
         let mut res: Option<CoreVal> = None;
-        for ctx in self.contexts(&statics)? {
+        for ctx in contexts {
             let x = CoreVal::Static(ctx[0].clone());
             let before = found.clone();
             found = self.short(false, before.clone(), |s| {
-                let frames = s.bind_frames(binds, &ctx, id)?;
-                let benv = push_frames(env, frames);
-                s.truth(body, &benv, st, "a CHOOSE predicate")
+                let held = s.holds_context(sets, &ctx);
+                s.short(true, held, |s| {
+                    let frames = s.bind_frames(binds, &ctx, id)?;
+                    let benv = push_frames(env, frames);
+                    s.truth(body, &benv, st, "a CHOOSE predicate")
+                })
             })?;
             // the value matters only once found; until then this member is as good as any
             res = Some(match res {
@@ -1728,20 +2024,8 @@ impl<'a> Spec<'a> {
         self.b.open();
         let r = self.filter(b, p, env, st, e, true);
         let stmts = self.b.close();
-        let mut checks = false;
-        each_stmt(&stmts, &mut |s| {
-            checks |= matches!(
-                s,
-                Stmt::Check { .. }
-                    | Stmt::Effect { .. }
-                    | Stmt::Let {
-                        def: Def::ReadRegister { .. },
-                        ..
-                    }
-            );
-        });
         match r {
-            Ok(v) if !checks => {
+            Ok(v) if !fails_or_acts(&stmts) => {
                 for s in stmts {
                     self.b.push(s);
                 }
@@ -2096,6 +2380,23 @@ fn contains_model(s: &Sort) -> bool {
         Sort::Record(fs) => fs.values().any(contains_model),
         Sort::Function { dom, range } => contains_model(dom) || contains_model(range),
     }
+}
+
+/// Whether running `stmts` may raise an error or perform or read an effect
+pub(super) fn fails_or_acts(stmts: &[Stmt]) -> bool {
+    let mut found = false;
+    each_stmt(stmts, &mut |s| {
+        found |= matches!(
+            s,
+            Stmt::Check { .. }
+                | Stmt::Effect { .. }
+                | Stmt::Let {
+                    def: Def::ReadRegister { .. },
+                    ..
+                }
+        );
+    });
+    found
 }
 
 /// The values of `vs` when every one is known at compile time

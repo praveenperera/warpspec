@@ -104,7 +104,7 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
         ))
         .into());
     }
-    let mut budget = core.budget;
+    let mut budget = core.budget.for_code();
     let (raw, decoder) = build_raw(&core, &mut budget)?;
     let m = match raw {
         CompiledArtifact::Verdict(m) => m.into_module(),
@@ -312,7 +312,7 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
 pub fn lower_raw(
     core: &VerifiedCore<'_, '_>,
 ) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
-    let mut budget = core.budget;
+    let mut budget = core.budget.for_code();
     build_raw(core, &mut budget)
 }
 
@@ -337,6 +337,7 @@ fn build_raw(
         view_key(program, input, layout, &u, core.layout().solved().view())?
     };
     let tested = rep::tested_sets(program);
+    let uses = walk::Uses::of(program);
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -346,6 +347,8 @@ fn build_raw(
         view,
         symmetry: core.layout().solved().symmetry(),
         tested: &tested,
+        uses: &uses,
+        words: words as usize,
     };
     if l.view.is_some() {
         initial_views(budget, &l, &mut init, words)?;

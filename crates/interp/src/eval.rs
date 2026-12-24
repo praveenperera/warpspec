@@ -2,12 +2,14 @@
 //! `/\`, `\/`, `=>`, IF and CASE short-circuiting, and TLC's errors
 
 mod closures;
+mod unbuilt;
 
 use closures::Closures;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use unbuilt::ActionForm;
 use warpspec_abi::effect_gate::EffectCount;
 pub(crate) use warpspec_sema::evaluation::Defer;
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
@@ -513,6 +515,8 @@ pub(crate) struct OpCache {
     pub(crate) state_memo: Option<StateMemo>,
     /// The domain sets of a recursive function definition TLC computes at startup
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
+    /// The definition as the target of an application in an action reads it
+    pub(crate) action_form: RefCell<ActionForm>,
 }
 
 /// A definition's entry in TLC's root table (`defns`), which the cfg's fields read by name. The
@@ -552,6 +556,7 @@ impl OpCache {
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
             rec_dom: RefCell::default(),
+            action_form: RefCell::default(),
         }
     }
 }
@@ -1213,6 +1218,11 @@ pub(crate) struct Machine<'p> {
     folding: Cell<Option<Folding>>,
     /// TLC carries KeepLazy into expressions nested in the target of an application
     keep_lazy: Cell<bool>,
+    /// Whether the function target of an application in an action is being evaluated, in which
+    /// a function TLC leaves unbuilt has to stay so ([`unbuilt`])
+    unbuilt: Cell<bool>,
+    /// Whether the entries of each function target an action applied may fork
+    forking: RefCell<HashMap<warpspec_sema::hir::ExprId, bool>>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
     /// lazy evaluation; drained when `lazy_depth` unwinds to 0 to break indirect `Rc` cycles
     cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
@@ -1466,6 +1476,8 @@ impl<'p> Machine<'p> {
             lazy_depth: Cell::new(0),
             folding: Cell::new(None),
             keep_lazy: Cell::new(false),
+            unbuilt: Cell::new(false),
+            forking: RefCell::default(),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::default(),
             lazy_filters: RefCell::default(),
@@ -1868,6 +1880,9 @@ impl<'p> Machine<'p> {
                 }
                 let pcx = cx.primed();
                 self.eval(x, env, &pcx)
+            }
+            ExprKind::Call(id, _) if self.computes_body(e) => {
+                self.eval(&self.prog.hir.ops[*id].body, &None, cx)
             }
             ExprKind::Call(id, args) => self.call_global(*id, args, env, cx),
             ExprKind::CallLocal(s, args) => {
@@ -2963,7 +2978,18 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        if !sets.iter().all(value::is_reducible) {
+        let reducible = sets.iter().all(value::is_reducible);
+        if self.unbuilt.get() && (self.keep_lazy.get() || !reducible) {
+            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+                binds,
+                sets: sets.to_vec(),
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }));
+        }
+        if !reducible {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
@@ -3045,8 +3071,9 @@ impl<'p> Machine<'p> {
                         && matches!(build, FunctionBuild::Construct(_))
                         && TlcError::of(&f).is_some() =>
                 {
-                    let recursive =
-                        matches!(self.function_helper(body, env, 0), Some((_, _, true)));
+                    let recursive = self
+                        .function_helper(body, env, 0)
+                        .is_some_and(|helper| helper.recursive);
                     if recursive || self.keep_lazy.get() {
                         return Ok(false);
                     }
@@ -3203,10 +3230,9 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
-                let recursive = matches!(
-                    self.function_helper(body, env, binds.len()),
-                    Some((_, _, true))
-                );
+                let recursive = self
+                    .function_helper(body, env, binds.len())
+                    .is_some_and(|helper| helper.recursive);
                 if Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(mode) {
                     return self
                         .build_func_cons_eager(
@@ -3256,6 +3282,9 @@ impl<'p> Machine<'p> {
             ExprKind::App(f, args) => {
                 let target = self.eval_target(f, env, cx)?;
                 self.apply_callable(target, args, env, cx, Some(mode))
+            }
+            ExprKind::Call(id, _) if self.computes_body(e) => {
+                self.eval_lazy_mode(&self.prog.hir.ops[*id].body, &None, cx, mode)
             }
             ExprKind::Call(id, args) => self.call_global_lazy(*id, args, env, cx, mode),
             ExprKind::CallLocal(s, args) => {
@@ -3469,6 +3498,21 @@ impl<'p> Machine<'p> {
             .is_none_or(|at| self.prog.plan.startup.storage.keeps(id, at))
     }
 
+    /// Whether the call `e` of a constant definition computes its body again rather than reading
+    /// the value kept for it. TLC does so at every call that reads the definition as written
+    /// ([`warpspec_sema::plan::WrittenReads`]), which shows where the body has effects or where
+    /// an action applies a function it leaves unbuilt
+    fn computes_body(&self, e: &Expr) -> bool {
+        let written = &self.prog.hir.as_written;
+        written.repeats_effects(e.id()) || (self.unbuilt.get() && written.holds(e.id()))
+    }
+
+    /// Whether the call `e` of `id` stands for a value TLC computed at startup, so an action
+    /// tests that value and never walks the body
+    pub(crate) fn reads_kept(&self, e: &Expr, id: OpId) -> R<bool> {
+        Ok(self.kept(id)? && !self.prog.hir.as_written.holds(e.id()))
+    }
+
     /// Whether a use of `id` may read a value TLC computed at startup rather than the body.
     /// It settles a definition that reads the state ([`Self::settle`]) first, as its body
     /// means something else at each use
@@ -3652,6 +3696,7 @@ impl<'p> Machine<'p> {
         if op.params.is_empty() {
             // a definition SpecProcessor failed to compute is left to the caller's EvalControl
             if let Some(v) = self.folded(id)? {
+                let v = self.held_form(id, v)?;
                 return Ok(Callable::Val(v, ValueSource::Unsourced));
             }
             if op.rec_fn
@@ -4027,7 +4072,7 @@ impl<'p> Machine<'p> {
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             if let Some(v) = self.folded(id)? {
-                return Ok(v);
+                return self.held_form(id, v);
             }
             if op.rec_fn
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
@@ -4098,7 +4143,7 @@ impl<'p> Machine<'p> {
         };
         let key = self.eval(arg, env, cx)?;
         self.check_function_key(&key, &sets)?;
-        let (body, env) = function_entry(&op.body, None, key, None)?;
+        let (body, env) = function_entry(&op.body, None, Vec::new(), key, None)?;
         Ok(RecursiveEntry { body, env, state })
     }
 
@@ -4343,7 +4388,7 @@ impl<'p> Machine<'p> {
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                _ => self.eval(&b.set, env, cx)?,
+                _ => self.beside_target(|| self.eval(&b.set, env, cx))?,
             };
             sets.push(s);
         }
@@ -5087,7 +5132,7 @@ impl<'p> Machine<'p> {
         body: &'p Expr,
         env: &Env<'p>,
         unbound: usize,
-    ) -> Option<(&'p Expr, Env<'p>, bool)> {
+    ) -> Option<EntryHelper<'p>> {
         let suffix = warpspec_syntax::lower::FUNCTION_APP;
         match &body.kind {
             ExprKind::CallLocal(slot, _) => {
@@ -5100,15 +5145,21 @@ impl<'p> Machine<'p> {
                 ) else {
                     return None;
                 };
-                def.name
-                    .ends_with(suffix)
-                    .then(|| (&def.body, Some(frame.clone()), def.recursive))
+                def.name.ends_with(suffix).then(|| EntryHelper {
+                    body: &def.body,
+                    params: &def.params,
+                    scope: Some(frame.clone()),
+                    recursive: def.recursive,
+                })
             }
             ExprKind::Call(id, _) => {
                 let def = &self.prog.hir.ops[*id];
-                def.name
-                    .ends_with(suffix)
-                    .then_some((&def.body, None, def.rec_dom_owner.is_some()))
+                def.name.ends_with(suffix).then(|| EntryHelper {
+                    body: &def.body,
+                    params: &def.params,
+                    scope: None,
+                    recursive: def.rec_dom_owner.is_some(),
+                })
             }
             _ => None,
         }
@@ -5123,9 +5174,9 @@ impl<'p> Machine<'p> {
         key: &Value,
         sets: &[Value],
     ) -> R<(&'p Expr, Env<'p>)> {
-        if let Some((helper, scope, recursive)) = self.function_helper(body, inner, 0) {
+        if let Some(helper) = self.function_helper(body, inner, 0) {
             let owns = |expr: &Expr| matches!(&expr.kind, ExprKind::FuncCons(_, entry) if std::ptr::eq(entry.as_ref(), body));
-            let own = match &scope {
+            let own = match &helper.scope {
                 Some(frame) => frame
                     .slots
                     .iter()
@@ -5133,13 +5184,14 @@ impl<'p> Machine<'p> {
                 None => self.prog.hir.ops.iter().any(|(_, owner)| owns(&owner.body)),
             };
             if own {
-                let domain = recursive.then(|| {
+                let (leading, _) = self.instance_args(&helper, body, inner)?;
+                let domain = helper.recursive.then(|| {
                     Rc::new(Activation {
-                        helper,
+                        helper: helper.body,
                         sets: sets.to_vec(),
                     })
                 });
-                return function_entry(helper, scope, key.clone(), domain);
+                return function_entry(helper.body, helper.scope, leading, key.clone(), domain);
             }
         }
         Ok((body, inner.clone()))
@@ -5152,26 +5204,23 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Option<RecursiveEntry<'p>>> {
-        let args = match &e.kind {
-            ExprKind::CallLocal(_, args) | ExprKind::Call(_, args) => args,
-            _ => return Ok(None),
-        };
-        let Some((helper, scope, true)) = self.function_helper(e, env, 0) else {
+        let Some(helper) = self
+            .function_helper(e, env, 0)
+            .filter(|helper| helper.recursive)
+        else {
             return Ok(None);
         };
         let mut at = env;
         while let Some(frame) = at {
             if let Some(domain) = &frame.activation
-                && std::ptr::eq(domain.helper, helper)
-                && match (&frame.next, &scope) {
+                && std::ptr::eq(domain.helper, helper.body)
+                && match (&frame.next, &helper.scope) {
                     (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                     (None, None) => true,
                     _ => false,
                 }
             {
-                let [arg] = args.as_slice() else {
-                    return Err(Fault::unsupported("unexpected recursive function arity"));
-                };
+                let (leading, arg) = self.instance_args(&helper, e, env)?;
                 let key = self.eval(arg, env, cx)?;
                 self.check_function_key(&key, &domain.sets)?;
                 let state = match &e.kind {
@@ -5183,13 +5232,71 @@ impl<'p> Machine<'p> {
                         .map_or(EntryState::Use, |owner| self.entry_state(owner)),
                     _ => EntryState::Use,
                 };
-                let (body, env) = function_entry(helper, scope, key, Some(domain.clone()))?;
+                let (body, env) = function_entry(
+                    helper.body,
+                    helper.scope,
+                    leading,
+                    key,
+                    Some(domain.clone()),
+                )?;
                 return Ok(Some(RecursiveEntry { body, env, state }));
             }
             at = &frame.next;
         }
         Ok(None)
     }
+
+    /// The parameters of the INSTANCE a function belongs to, which its helper takes before the
+    /// key, as the entry in `env` holds them, with the key's own expression
+    fn instance_args(
+        &self,
+        helper: &EntryHelper<'p>,
+        call: &'p Expr,
+        env: &Env<'p>,
+    ) -> R<(Vec<Binding<'p>>, &'p Expr)> {
+        let (ExprKind::CallLocal(_, args) | ExprKind::Call(_, args)) = &call.kind else {
+            return Err(Fault::unsupported("unexpected function entry"));
+        };
+        let Some((key, leading)) = args
+            .split_last()
+            .filter(|_| args.len() == helper.params.len())
+        else {
+            return Err(Fault::unsupported("unexpected recursive function arity"));
+        };
+        let leading = leading
+            .iter()
+            .zip(helper.params)
+            .map(|(a, &arity)| {
+                if arity > 0 {
+                    return self.operator_argument(a, env).map(Binding::Op);
+                }
+                let ExprKind::Local(slot) = a.kind else {
+                    return Ok(Binding::Arg(a, env.clone(), Memo::default()));
+                };
+                Ok(match &lookup(env, slot).0 {
+                    Binding::Val(v) => Binding::Val(v.clone()),
+                    Binding::Thunk(x, at) => Binding::Thunk(x, at.clone()),
+                    // each entry passes the parameter on to the next, so naming the one it was
+                    // passed keeps a deep recursion from reading it through every entry
+                    Binding::Arg(x, at, _) if matches!(x.kind, ExprKind::Local(_)) => {
+                        Binding::Arg(x, at.clone(), Memo::default())
+                    }
+                    _ => Binding::Arg(a, env.clone(), Memo::default()),
+                })
+            })
+            .collect::<R<_>>()?;
+        Ok((leading, key))
+    }
+}
+
+/// The private operator holding one entry of a function definition (`f!app`)
+struct EntryHelper<'p> {
+    body: &'p Expr,
+    /// The arity of each parameter: those of the INSTANCE the function belongs to, then the key
+    params: &'p [u32],
+    /// The frame of the LET that defines it, or none for a definition of a module
+    scope: Env<'p>,
+    recursive: bool,
 }
 
 struct Activation<'p> {
@@ -5200,13 +5307,16 @@ struct Activation<'p> {
 fn function_entry<'p>(
     helper: &'p Expr,
     scope: Env<'p>,
+    leading: Vec<Binding<'p>>,
     key: Value,
     activation: Option<Rc<Activation<'p>>>,
 ) -> R<(&'p Expr, Env<'p>)> {
     let result = helper
         .function_result()
         .ok_or_else(|| Fault::unsupported("unexpected function guard"))?;
-    let mut frame = Frame::new(vec![Binding::Val(key)], scope);
+    let mut slots = leading;
+    slots.push(Binding::Val(key));
+    let mut frame = Frame::new(slots, scope);
     frame.activation = activation;
     Ok((result, Some(Rc::new(frame))))
 }
@@ -5220,7 +5330,7 @@ pub(crate) enum ActionApplication<'p> {
 impl<'p> Machine<'p> {
     /// Function keys are eager, in order, unlike operator arguments
     fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match args {
+        self.beside_target(|| match args {
             [a] => self.eval(a, env, cx),
             _ => Value::seq(
                 args.iter()
@@ -5228,7 +5338,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<_>>()?,
                 self.budget(),
             ),
-        }
+        })
     }
 
     /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys
@@ -5283,31 +5393,47 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<ActionApplication<'p>> {
         let _lazy = self.enter_lazy();
-        let target = match control {
-            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
-            FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
-        };
-        let Callable::Lambda {
-            binds,
-            sets,
-            body,
-            env: fenv,
+        let target = self.action_target(f, env, || match control {
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control),
+            FunctionTarget::KeepLazy => self.eval_target(f, env, cx),
+        })?;
+        let (binds, sets, body, fenv) = match target {
             // an action walks the entry on the step being built, not on the function's state
-            state: _,
-        } = target
-        else {
-            if matches!(
-                target,
-                Callable::Val(ref v, _) if v.runtime_class() == RuntimeClass::FcnLambda
-            ) {
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state: _,
+            } => (binds, sets, body, env),
+            Callable::Val(Value::LazyFun(id), _)
+                if self.lazy_funs.borrow()[id.0 as usize]
+                    .entry()
+                    .excepts
+                    .is_empty() =>
+            {
+                let LazyFunEntry {
+                    binds,
+                    sets,
+                    body,
+                    env,
+                    ..
+                } = self.lazy_funs.borrow()[id.0 as usize].entry().clone();
+                (binds, sets, body, env)
+            }
+            Callable::Val(ref v, _)
+                if v.runtime_class() == RuntimeClass::FcnLambda && self.target_forks(f, env) =>
+            {
                 return Err(Fault::unsupported(
                     "an action through a stored unbuilt function",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
-                unreachable!("a built function returns a value")
-            };
-            return Ok(ActionApplication::Value(v));
+            Callable::Val(..) => {
+                let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+                    unreachable!("a built function returns a value")
+                };
+                return Ok(ActionApplication::Value(v));
+            }
         };
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {

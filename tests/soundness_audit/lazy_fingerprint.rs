@@ -8,7 +8,10 @@
 //! overflowing the generator's stack and growing its memory a thousandfold
 
 use crate::harness::counts;
-use crate::support::{BACKENDS, check, modes, stopped_counts, tier0_stops, write_spec};
+use crate::support::{
+    BACKENDS, Tlc, assert_report, check, left_to_interpreter, modes, stopped_counts, write_spec,
+};
+use serde_json::Value;
 
 /// A spec over `x` and `y` with the definitions `defs`
 fn spec(name: &str, defs: &str) -> String {
@@ -19,16 +22,24 @@ fn spec(name: &str, defs: &str) -> String {
 const CAP: &str = "((SUBSET {0}) \\cap ({0} \\X {0}))";
 const DIFF: &str = "((SUBSET {0}) \\ ({0} \\X {0}))";
 
+/// Whether a run needs a compiled search, which no compiler makes of a lazy set whose
+/// evaluation raises: it names the decline and carries no part of an answer. The default check
+/// answers with the interpreter
+fn declines(at: &str, backend: &str, mode: &[String], code: Option<i32>, v: &Value) -> bool {
+    let flags: Vec<&str> = mode.iter().map(String::as_str).collect();
+    left_to_interpreter(at, (backend, &flags), true, code, v)
+}
+
 /// What TLC 2026.11.28 answers for a case
 enum Want {
     /// It passes with these (distinct, generated) counts
     Passes(u64, u64),
     /// It stops with an evaluation error (exit 75) warpspec reports as this kind
     Raises(&'static str),
-    /// The constraint raises before admission and the successor cannot be displayed
-    ConstraintError,
-    /// The invariant `Inv` is violated (exit 12) in a successor whose `y` cannot be printed
-    Violated,
+    /// It stops on a successor whose `y` cannot be printed (exit 75 for an error, 12 for a
+    /// violation), then raises again as it recovers that state from its fingerprint. The
+    /// interpreter follows no recovery that raises, so it stops with no answer
+    Unrecovered,
 }
 
 /// TLC's verdict and counts on both CPU backends under exact, `--compact` and `--spill`
@@ -97,7 +108,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             next(CAP),
             "CONSTRAINT Keep",
             "Keep == y = {} /\\ x = 0",
-            Want::ConstraintError,
+            Want::Unrecovered,
         ),
         (
             "KeptInitCap",
@@ -112,7 +123,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             next(CAP),
             "CONSTRAINT Keep\nINVARIANT Inv",
             "Keep == x = 0\nInv == x = 0",
-            Want::Violated,
+            Want::Unrecovered,
         ),
     ];
     for (name, defs, cfg, extra, want) in cases {
@@ -126,7 +137,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if tier0_stops(backend, code, &v) {
+                if declines(&what, backend, mode, code, &v) {
                     continue;
                 }
                 match want {
@@ -139,19 +150,8 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                         assert_eq!(code, Some(75), "{what}");
                         assert_eq!(v["error"]["kind"], kind, "{what}");
                     }
-                    Want::ConstraintError => {
-                        assert_eq!(code, Some(75), "{what}");
-                        assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
-                        assert_eq!(stopped_counts(&v), (1, 2, 1), "{what}");
-                        if !v["runner"].is_null() {
-                            assert_eq!(v["runner"]["trace_unprintable"], true, "{what}");
-                            assert!(v["trace"].is_null(), "{what}");
-                        }
-                    }
-                    Want::Violated => {
-                        assert_eq!(code, Some(12), "{what}");
-                        assert_eq!(v["violation"]["property"], "Inv", "{what}");
-                        assert!(v["trace"].is_null(), "{what}");
+                    Want::Unrecovered => {
+                        assert_report(&what, code, v, &Tlc::Unsupported);
                     }
                 }
             }
@@ -163,9 +163,8 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
 /// set assigned beside it, however Next guards it. The generator once packed every variable
 /// before the bound's check, building the set and stopping with an evaluation error (exit 75)
 /// where TLC 2026.11.28 passes. An invariant that reads the set raises TLC's error on the
-/// pruned successor (exit 75); warpspec cannot print the set to tell that error from one the
-/// invariant raises later, as a read that does not enumerate the set raises nothing, so it
-/// stops with an error rather than guess TLC's exit code
+/// pruned successor (exit 75), and TLC raises again as it recovers that state from its
+/// fingerprint, which the interpreter does not follow, so it stops with no answer
 #[test]
 fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -207,7 +206,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             for (i, mode) in runs.iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if tier0_stops(backend, code, &v) {
+                if declines(&what, backend, mode, code, &v) {
                     continue;
                 }
                 match passes {
@@ -217,12 +216,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
                         assert_eq!((d, g), want, "{what}");
                     }
                     None => {
-                        assert_eq!(code, Some(1), "{what}");
-                        assert_eq!(v["error"]["kind"], "generation", "{what}");
-                        let message = v["error"]["message"].as_str().unwrap_or_default();
-                        assert!(message.contains("invariant TypeOK"), "{what}");
-                        assert!(message.contains("y could not be printed"), "{what}");
-                        assert!(v["trace"].is_null(), "{what}");
+                        assert_report(&what, code, v, &Tlc::Unsupported);
                     }
                 }
             }
@@ -230,11 +224,9 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     }
 }
 
-/// Under the VIEW `x`, TLC 2026.11.28 never evaluates `y'` and passes with 2 distinct states;
-/// the rustc runner, the one that checks a VIEW, stops as unable to pack it rather than raise
-/// TLC's error or pass with a set it never evaluated
+/// Under the VIEW `x`, TLC 2026.11.28 never evaluates `y'` and passes with 2 distinct states
 #[test]
-fn a_lazy_set_under_a_view_is_one_warpspec_cannot_pack() {
+fn a_lazy_set_under_a_view_is_never_evaluated() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let name = "ViewLazyCap";
     let (tla, cfg) = write_spec(
@@ -248,9 +240,14 @@ fn a_lazy_set_under_a_view_is_one_warpspec_cannot_pack() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Vis\n",
     );
-    let (code, v) = check(&tla, &cfg, "rustc", &[]);
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        let what = format!("{name} {backend}: {v}");
+        if !declines(&what, backend, &[], code, &v) {
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (2, 2, 2), "{what}");
+        }
+    }
 }
 
 /// `\A i \in 1..60000` walks its instances in constant stack: TLC 2026.11.28 run with
@@ -267,14 +264,17 @@ fn a_wide_universal_quantifier_walks_in_constant_stack() {
     );
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend, &[]);
+        if declines(backend, backend, &[], code, &v) {
+            continue;
+        }
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
     }
 }
 
 /// A pruned initial state holding a deferred lazy set must still assign every state variable
-/// before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) stops cleanly rather than
-/// passing, while assigning `z` allows the pruned lazy branch to pass as in TLC
+/// before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) is an error (exit 255),
+/// while assigning `z` allows the pruned lazy branch to pass as in TLC
 #[test]
 fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -298,19 +298,16 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         for (i, mode) in modes(dir.path(), "IncompleteInit").iter().enumerate() {
             let (code, v) = check(&inc_tla, &inc_cfg, backend, mode);
             let what = format!("IncompleteInit mode {i} {backend}: {v}");
-            assert_eq!(code, Some(1), "{what}");
-            assert_eq!(v["error"]["kind"], "generation", "{what}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("Init leaves z unassigned")),
-                "{what}"
-            );
+            if declines(&what, backend, mode, code, &v) {
+                continue;
+            }
+            assert_eq!(code, Some(255), "{what}");
+            assert_eq!(v["error"]["kind"], "init_evaluation", "{what}");
         }
         for (i, mode) in modes(dir.path(), "CompletePrunedInit").iter().enumerate() {
             let (code, v) = check(&ok_tla, &ok_cfg, backend, mode);
             let what = format!("CompletePrunedInit mode {i} {backend}: {v}");
-            if tier0_stops(backend, code, &v) {
+            if declines(&what, backend, mode, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -347,7 +344,7 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if tier0_stops(backend, code, &v) {
+                if declines(&what, backend, mode, code, &v) {
                     continue;
                 }
                 assert_eq!(code, Some(0), "{what}");
@@ -386,7 +383,7 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
         for (i, mode) in dn_modes.iter().enumerate() {
             let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
             let what = format!("DelayedNested mode {i} {backend}: {v}");
-            if tier0_stops(backend, code, &v) {
+            if declines(&what, backend, mode, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -396,8 +393,8 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
 }
 
 /// A runtime `CONSTRAINT` (reading a TLC register) must run on the successor before deferred
-/// lazy-set fingerprint checks fire, and must refuse cleanly when it reads a variable whose lazy
-/// value could not be packed
+/// lazy-set fingerprint checks fire, and one that prunes the successor before it reads the lazy
+/// variable raises nothing
 #[test]
 fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -426,7 +423,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
     );
-    // Runtime CONSTRAINT reads y, whose lazy value cannot be packed into t: must refuse cleanly
+    // Runtime CONSTRAINT names y after a conjunct that prunes the successor: TLC exits 0
     let (reads_tla, reads_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintReadsLazy",
@@ -442,7 +439,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         for (i, mode) in modes(dir.path(), "RuntimeConstraint").iter().enumerate() {
             let (code, v) = check(&pruned_tla, &pruned_cfg, backend, mode);
             let what = format!("RuntimeConstraint mode {i} {backend}: {v}");
-            if tier0_stops(backend, code, &v) {
+            if declines(&what, backend, mode, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -454,7 +451,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         {
             let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
             let what = format!("RuntimeConstraintKept mode {i} {backend}: {v}");
-            if tier0_stops(backend, code, &v) {
+            if declines(&what, backend, mode, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(75), "{what}");
@@ -462,11 +459,12 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         }
         let (code, v) = check(&reads_tla, &reads_cfg, backend, &[]);
         let what = format!("RuntimeConstraintReadsLazy {backend}: {v}");
-        assert_eq!(code, Some(1), "{what}");
-        assert_eq!(v["error"]["kind"], "generation", "{what}");
+        if !declines(&what, backend, &[], code, &v) {
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, 2, 1), "{what}");
+        }
     }
-    // Under a VIEW with runtime CONSTRAINT: pruned passes (exit 0), kept stops with
-    // encoding_overflow (exit 1) on rustc
+    // Under a VIEW, TLC fingerprints `x` alone: pruned and kept both pass
     let (vp_tla, vp_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewPruned",
@@ -478,10 +476,6 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
     );
-    let (code, v) = check(&vp_tla, &vp_cfg, "rustc", &[]);
-    assert_eq!(code, Some(0), "RuntimeConstraintViewPruned: {v}");
-    assert_eq!(counts(&v), (1, 2, 1), "RuntimeConstraintViewPruned: {v}");
-
     let (vk_tla, vk_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewKept",
@@ -493,12 +487,16 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
     );
-    let (code, v) = check(&vk_tla, &vk_cfg, "rustc", &[]);
-    assert_eq!(code, Some(1), "RuntimeConstraintViewKept: {v}");
-    assert_eq!(
-        v["error"]["kind"], "encoding_overflow",
-        "RuntimeConstraintViewKept: {v}"
-    );
+    for backend in BACKENDS {
+        for (tla, cfg, want) in [(&vp_tla, &vp_cfg, (1, 2, 1)), (&vk_tla, &vk_cfg, (2, 2, 2))] {
+            let (code, v) = check(tla, cfg, backend, &[]);
+            let what = format!("{} {backend}: {v}", tla.display());
+            if !declines(&what, backend, &[], code, &v) {
+                assert_eq!(code, Some(0), "{what}");
+                assert_eq!(counts(&v), want, "{what}");
+            }
+        }
+    }
 }
 
 const UNION_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
@@ -548,7 +546,7 @@ fn check_union((set, expr): (&str, String)) {
         for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
             let (code, v) = check(&tla, &cfg, backend, mode);
             let what = format!("{name} mode {i} {backend}: {v}");
-            if tier0_stops(backend, code, &v) {
+            if declines(&what, backend, mode, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -557,6 +555,9 @@ fn check_union((set, expr): (&str, String)) {
         for (i, mode) in modes(dir.path(), &kname).iter().enumerate() {
             let (code, v) = check(&ktla, &kcfg, backend, mode);
             let what = format!("{kname} mode {i} {backend}: {v}");
+            if declines(&what, backend, mode, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(75), "{what}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
             let trace = v["trace"].as_array().expect("a trace");
@@ -586,7 +587,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
             for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if tier0_stops(backend, code, &v) {
+                if declines(&what, backend, mode, code, &v) {
                     continue;
                 }
                 assert_eq!(code, Some(0), "{what}");
@@ -597,6 +598,9 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
             for (i, mode) in modes(dir.path(), &kname).iter().enumerate() {
                 let (code, v) = check(&ktla, &kcfg, backend, mode);
                 let what = format!("{kname} mode {i} {backend}: {v}");
+                if declines(&what, backend, mode, code, &v) {
+                    continue;
+                }
                 assert_eq!(code, Some(75), "{what}");
                 assert_eq!(v["error"]["kind"], "init_evaluation", "{what}");
             }
@@ -621,7 +625,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_membership() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if tier0_stops(backend, code, &v) {
+                if declines(&what, backend, mode, code, &v) {
                     continue;
                 }
                 match want {
@@ -717,6 +721,10 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                     .collect();
                 let (code, v) = check(&tla, &cfg, backend, &mode);
                 let what = format!("{name} {backend} {mode:?}: {v}");
+                // the compiled host gives no answer for a constraint that raises
+                if name != "BuildError" && declines(&what, backend, &mode, code, &v) {
+                    continue;
+                }
                 assert_eq!(code, Some(75), "{what}");
                 assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
                 assert_eq!(stopped_counts(&v), want, "{what}");

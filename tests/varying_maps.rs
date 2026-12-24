@@ -215,10 +215,10 @@ fn bags_whose_keys_come_from_next_match_tlc_in_every_store() {
     }
 }
 
-/// `(+)`, `(-)`, `BagIn` and `CopiesIn` run in Java on operands whose checks the compiler has
-/// no proven order for
+/// TLC compares `<<>>` with a record as it was built, which the values the compiled engines keep
+/// do not say, so a set of an empty bag beside bags of names is declined
 #[test]
-fn bag_operators_without_a_proven_operand_order_decline() {
+fn a_set_of_an_empty_bag_and_bags_of_names_declines() {
     Model::regress("MapBag").declines(&Answer::pass((85, 277, 7)));
 }
 
@@ -572,9 +572,9 @@ V == f"#,
     .compiles(&Answer::pass((4, 9, 3)));
 }
 
-/// `SYMMETRY` over a map and a `VIEW` of one stay with the interpreter
+/// `SYMMETRY` over a map compiles, and a `VIEW` of one stays with the interpreter
 #[test]
-fn symmetry_and_view_over_a_map_decline() {
+fn a_map_compiles_under_symmetry_and_declines_as_a_view() {
     let step = r"\/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]
            \/ DOMAIN f = {5, 7} /\ f' = [i \in {5} |-> 0]";
     Model::new(
@@ -589,7 +589,7 @@ Sym == Permutations(P)"
         ),
         "CONSTANT P = {p1, p2, p3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\n",
     )
-    .declines(&Answer::pass((2, 3, 2)));
+    .compiles(&Answer::pass((2, 3, 2)));
     Model::new(
         "ViewMap",
         &format!(

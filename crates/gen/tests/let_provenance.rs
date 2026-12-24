@@ -304,7 +304,7 @@ fn a_captured_register_read_is_found() {
         ),
         r"LET f == IF Run(Pure, 0) = 0 /\ Run(Read, 0) = 0 THEN [i \in {0} |-> 0] ELSE [i \in {0} |-> 1] IN f[0] = 0 /\ TLCSet(1, 1) /\ f[0] = 0",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Recursion);
+    .declines(End::Pass, (1, 2, 1), Decline::Effect);
 }
 
 /// The same shapes with nothing volatile in them stay supported

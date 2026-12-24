@@ -48,6 +48,20 @@ fn answer_or_declined(
     }
 }
 
+/// Whether `run` asks for a compiled search by name, which may decline a model
+fn forced(run: Run) -> bool {
+    match run {
+        Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => true,
+        Run::Interp | Run::AutoCold | Run::AutoWarm => false,
+    }
+}
+
+/// Asserts the default check reaches `want`, TLC's verdict, on a model whose answer turns on
+/// how TLC holds a value, which a compiled search never says and so declines
+fn assert_left_to_interpreter(what: &str, tla: &str, cfg: &str, want: Verdict) {
+    assert_verdict_past(what, tla, cfg, &[], Verdict::Refused, want);
+}
+
 /// Asserts as [`verify`] does, where the forced compiled backends decline for `why`
 fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
     let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC, {body}\n====\n");
@@ -228,6 +242,10 @@ Inv == x = <<>>
 ===="#;
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
     for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        if forced(run) {
+            assert_report(&format!("{run:?}"), code, v, &Tlc::Unsupported);
+            continue;
+        }
         let trace = [json!({"x":{"0":1,"1":2}})];
         let report = assert_report(&format!("{run:?}"), code, v, &Tlc::Violated("Inv", &trace));
         assert_eq!(
@@ -293,14 +311,15 @@ Inv == {inv}
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for lookup in [
-        "(IF x = 0 THEN Bad ELSE Good)[<<1>>]",
-        "(IF x = 0 THEN <<Bad>> ELSE <<Good>>)[1][<<1>>]",
-        r"[i \in {0, 1} |-> IF i = 0 THEN Bad ELSE Good][x][<<1>>]",
+        "(IF x = 1 THEN Bad ELSE Good)[<<1>>]",
+        "(IF x = 1 THEN <<Bad>> ELSE <<Good>>)[1][<<1>>]",
+        r"[i \in {0, 1} |-> IF i = 1 THEN Bad ELSE Good][x][<<1>>]",
     ] {
-        // only the state that selects Bad fails
-        for (skip, verdict) in [(0, Verdict::Ok(2, 4)), (1, Verdict::Error(75))] {
+        // only the state that selects Bad fails, which Init gives last: after one it gave
+        // earlier, TLC's totals turn on where it built the function
+        for (skip, verdict) in [(1, Verdict::Ok(2, 4)), (0, Verdict::Error(75))] {
             let inv = format!("x = {skip} \\/ {lookup} = 0");
-            assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+            assert_left_to_interpreter(&inv, &module(&inv), cfg, verdict);
         }
     }
 }
@@ -325,7 +344,11 @@ fn a_set_sort_follows_the_order_it_holds_members_in() {
         ("{<<0, 0>>, [a |-> 0], <<1, 1>>} # {}", Verdict::Error(75)),
         ("{[a |-> 0], <<0, 0>>, <<1, 1>>} # {}", Verdict::Ok(1, 2)),
     ] {
-        assert_verdict(inv, &module("x = 0", inv), cfg, &[], verdict);
+        let tla = module("x = 0", inv);
+        match verdict {
+            Verdict::Ok(..) => assert_verdict(inv, &tla, cfg, &[], verdict),
+            _ => assert_left_to_interpreter(inv, &tla, cfg, verdict),
+        }
     }
     for (inv, tier0) in [
         ("{[a |-> x], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
@@ -336,11 +359,10 @@ fn a_set_sort_follows_the_order_it_holds_members_in() {
         assert_verdict_past(inv, &tla, cfg, &[], Verdict::Refused, tier0);
     }
     let inv = "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}";
-    assert_verdict(
+    assert_left_to_interpreter(
         inv,
-        &module(r"x \in {0, 1}", inv),
+        &module("x = 0", inv),
         cfg,
-        &[],
         Verdict::ErrorTrace(75, "x", &["0"]),
     );
 }
@@ -366,15 +388,15 @@ Inv == {inv}
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let pick = r"(CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {Good}) : TRUE)[<<1>>] = 0";
-    let every = r"\A f \in (IF x = 0 THEN {Bad} ELSE {Good}) : f[<<1>>] = 0";
+    let pick = r"(CHOOSE f \in (IF x = 1 THEN {Bad} ELSE {Good}) : TRUE)[<<1>>] = 0";
+    let every = r"\A f \in (IF x = 1 THEN {Bad} ELSE {Good}) : f[<<1>>] = 0";
     for (inv, verdict) in [
-        (format!("x = 1 => {pick}"), Verdict::Ok(2, 4)),
-        (format!("x = 0 => {pick}"), Verdict::Error(75)),
-        (format!("x = 1 => {every}"), Verdict::Ok(2, 4)),
-        (format!("x = 0 => {every}"), Verdict::Error(75)),
+        (format!("x = 0 => {pick}"), Verdict::Ok(2, 4)),
+        (format!("x = 1 => {pick}"), Verdict::Error(75)),
+        (format!("x = 0 => {every}"), Verdict::Ok(2, 4)),
+        (format!("x = 1 => {every}"), Verdict::Error(75)),
     ] {
-        assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+        assert_left_to_interpreter(&inv, &module(&inv), cfg, verdict);
     }
 }
 
@@ -401,37 +423,45 @@ Inv == {inv}
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for (inv, verdict) in [
         (
-            r"x = 0 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
+            r"x = 1 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
             Verdict::Error(75),
         ),
         (
-            r"x = 0 => \A f \in {Bad} : f[<<1>>] = z",
+            r"x = 1 => \A f \in {Bad} : f[<<1>>] = z",
             Verdict::Error(75),
         ),
         (
-            r"x = 1 \/ (CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
+            r"x = 0 \/ (CHOOSE f \in (IF x = 1 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
             Verdict::Error(75),
         ),
         (r"x = 0 => Good[<<1>>] = z", Verdict::Ok(2, 4)),
     ] {
-        assert_verdict(inv, &module(inv), cfg, &[], verdict);
+        assert_left_to_interpreter(inv, &module(inv), cfg, verdict);
     }
     // the arms differ in how TLC holds them, so the generator selects between whole values,
     // which it cannot list here
-    for inv in [
-        r"Append(<<0>>, IF x = 0 THEN Good ELSE Bad)[2][<<1>>] = 0",
-        r"Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0",
-        r"[<<0, 0>> EXCEPT ![2] = IF x = 0 THEN Good ELSE Bad][2][<<1>>] = 0",
-        r"(<<0>> \o <<IF x = 0 THEN Good ELSE Bad>>)[2][<<1>>] = 0",
-    ] {
-        assert_verdict_past(
-            inv,
-            &module(inv),
-            cfg,
-            &[],
+    let raises = Verdict::Error(75);
+    for (inv, tier0) in [
+        (
+            r"Append(<<0>>, IF x = 0 THEN Good ELSE Bad)[2][<<1>>] = 0",
+            raises,
+        ),
+        // Init gives another state after the one that fails, and whether TLC counts it turns
+        // on where TLC built the function
+        (
+            r"Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0",
             Verdict::Refused,
-            Verdict::Error(75),
-        );
+        ),
+        (
+            r"[<<0, 0>> EXCEPT ![2] = IF x = 0 THEN Good ELSE Bad][2][<<1>>] = 0",
+            raises,
+        ),
+        (
+            r"(<<0>> \o <<IF x = 0 THEN Good ELSE Bad>>)[2][<<1>>] = 0",
+            raises,
+        ),
+    ] {
+        assert_left_to_interpreter(inv, &module(inv), cfg, tier0);
     }
 }
 
@@ -515,11 +545,16 @@ Inv == {inv}
     };
     let cases = [
         // a union the value core declines
-        (spec(3, "(n :> 1)", "Cardinality(s) >= 0"), (4, 4, 4)),
+        (
+            spec(3, "(n :> 1)", "Cardinality(s) >= 0"),
+            (4, 4, 4),
+            "runner",
+        ),
         // an equality the value core declines
         (
             spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>"),
             (2, 2, 2),
+            "runner",
         ),
         // a resource stop: the arena lists no SUBSET past 20 members
         (
@@ -529,19 +564,22 @@ Inv == {inv}
                 r"LET p == SUBSET s IN \E q \in {p} : q # {}",
             ),
             (22, 22, 22),
+            "capacity",
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for (tla, counts) in &cases {
+    for (tla, counts, stop) in &cases {
         for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
             let at = format!("{run:?} {tla}");
             let want = match run {
                 Run::Interp | Run::AutoCold | Run::AutoWarm => Tlc::Passed(*counts),
-                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => Tlc::Stopped("runner"),
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => Tlc::Stopped(stop),
             };
             let report = assert_report(&at, code, v, &want);
             if matches!(want, Tlc::Stopped(_)) {
-                assert_eq!(report["error"]["reason"], "unsettled", "{at}");
+                if *stop == "runner" {
+                    assert_eq!(report["error"]["reason"], "unsupported", "{at}");
+                }
                 assert!(
                     report["stats"].is_null()
                         && report["trace"].is_null()
@@ -556,7 +594,8 @@ Inv == {inv}
 /// The generated code may meet an arena comparison TLC never makes: on a key whose domain bit
 /// it then masks, or on the placeholder a failed operation leaves before that failure is
 /// raised. Such a comparison must leave TLC's verdict alone, and a comparison of kinds TLC
-/// never compares, such as a function against a string, is TLC's error on every backend.
+/// never compares, such as a function against a string, is TLC's error. A compiled search that
+/// cannot rule the comparison out declines.
 /// Each case holds TLC 2026.11.28's answer (`-workers 1`)
 #[test]
 fn a_comparison_tlc_never_makes_keeps_its_verdict() {
@@ -600,6 +639,7 @@ Inv == \A f \in s : f # "a"
     ];
     for (tla, want) in &cases {
         for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+            let want = if forced(run) { &Tlc::Unsupported } else { want };
             assert_report(&format!("{run:?} {tla}"), code, v, want);
         }
     }

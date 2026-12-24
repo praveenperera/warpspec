@@ -43,6 +43,7 @@
 mod callgraph;
 mod domain;
 mod facts;
+pub(super) mod fixed;
 mod proof;
 mod recursion;
 mod rules;
@@ -422,6 +423,9 @@ pub(super) enum FoldWalk {
 #[derive(Default)]
 pub(super) struct Applications<'p> {
     pub(super) folds: HashMap<ExprId, FoldProof>,
+    /// Whether the operands of each Bags operator pass the checks of its Java method wherever
+    /// it was evaluated, or fail them everywhere, none where some uses pass and others fail
+    pub(super) bags: HashMap<ExprId, Option<bool>>,
     /// Maximum number of elements reached by each eager sequence walk
     pub(super) sequence_walks: HashMap<ExprId, u32>,
     /// The least and the greatest member each `lo..hi` may have, joined over every evaluation:
@@ -448,12 +452,62 @@ pub(super) struct Applications<'p> {
     pub(super) domain_reads: HashMap<ExprId, BTreeSet<VarId>>,
     /// Variables whose current values a successor action reads
     pub(super) value_reads: HashMap<ExprId, BTreeSet<VarId>>,
+    /// The arguments of each call into a recursive definition, none where some evaluation could
+    /// not list them
+    tables: HashMap<ExprId, Tabulated>,
     sites: HashMap<(ExprId, Entry), Application<'p>>,
     domains: HashMap<OpId, CanonValue>,
     pub(super) operators: HashMap<ExprId, OperatorSource<'p>>,
 }
 
+/// How many ways one evaluation of a call into a recursive definition may be told apart by its
+/// arguments, each followed with those values known, which is what bounds the recursion
+pub(super) const TABLE_LIMIT: usize = 64;
+
+/// How many rows every evaluation of one call may give together. The specializer follows those
+/// its known arguments leave, up to [`TABLE_LIMIT`] of them
+const ROW_LIMIT: usize = 4096;
+
+/// Every combination of values the arguments known before the call bind may take
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Table {
+    /// Which arguments the rows give, each evaluated without an error or effect
+    pub known: Vec<bool>,
+    /// The values of the known arguments, all distinct, in the order the analysis met them
+    pub rows: Vec<Vec<CanonValue>>,
+}
+
+/// The rows of every evaluation of one call, none where one of them had no table or they are
+/// too many
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tabulated {
+    table: Option<Table>,
+    seen: HashSet<Vec<CanonValue>>,
+}
+
 impl<'p> Applications<'p> {
+    /// Joins the rows one evaluation of the call `id` gave its known arguments
+    fn tabulate(&mut self, id: ExprId, new: Option<Table>) {
+        let first = !self.tables.contains_key(&id);
+        let Tabulated { table, seen } = self.tables.entry(id).or_default();
+        let joined = match (table.take(), new) {
+            (None, Some(new)) if first => Some((new.known, Vec::new(), new.rows)),
+            (Some(old), Some(new)) if old.known == new.known => {
+                Some((old.known, old.rows, new.rows))
+            }
+            (None | Some(_), _) => None,
+        };
+        *table = joined.and_then(|(known, mut rows, new)| {
+            rows.extend(new.into_iter().filter(|row| seen.insert(row.clone())));
+            (rows.len() <= ROW_LIMIT).then_some(Table { known, rows })
+        });
+    }
+
+    /// The rows of the call `id`, where every evaluation of it had some
+    pub(super) fn table(&self, id: ExprId) -> Option<&Table> {
+        self.tables.get(&id)?.table.as_ref()
+    }
+
     /// An argument never entered in any mode can have no deferred effects
     pub(super) fn demanded(&self, id: ExprId) -> bool {
         Entry::ALL.iter().any(|&entry| self.entered(id, entry))
@@ -561,18 +615,6 @@ fn saved<'p>(
     }))
 }
 
-/// The operator of the Java method that makes `check` before its definition is evaluated
-fn bag_method(check: BagCheck) -> JavaOverride {
-    match check {
-        BagCheck::Image => JavaOverride::BagOfAll,
-        BagCheck::Difference => JavaOverride::BagDiff,
-        BagCheck::Subset => JavaOverride::SubBagEq,
-        BagCheck::Union => JavaOverride::BagUnion,
-        BagCheck::Set => JavaOverride::SetToBag,
-        BagCheck::Function => JavaOverride::BagToSet,
-    }
-}
-
 /// Why a Java method whose operand order and checks are not proven has no application
 fn unplanned(java: JavaOverride) -> String {
     let op = java.operator();
@@ -598,10 +640,25 @@ fn application<'p>(
     match &e.kind {
         ExprKind::Call(id, args) => {
             let op = &ops[*id];
-            if args.is_empty() {
+            let as_written = &input.program.as_written;
+            if as_written.repeats_effects(e.id()) {
+                return gap(e, "a definition whose effects TLC repeats at each use");
+            }
+            if args.is_empty() && (entry.evaluates_value() || !as_written.holds(e.id())) {
                 match input.startup.memos.get(id.index()) {
                     Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
                     Some(Some(Err(_))) => return gap(e, "a definition startup did not admit"),
+                    // TLC replaces a definition startup computes with its value before it
+                    // walks any action, so a use tests that value and never forks, even where
+                    // startup left the computation to the first use. A body that reads the
+                    // state has been tried already and has none
+                    Some(None) | None
+                        if !entry.evaluates_value()
+                            && op.startup.keeps_value()
+                            && !op.startup_reads_state =>
+                    {
+                        return Ok(Application::Predicate);
+                    }
                     Some(None) | None => {}
                 }
             }
@@ -642,10 +699,21 @@ fn application<'p>(
         }
         ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
         // the operand's checks precede the source body, which gives the result
-        ExprKind::Builtin(b @ BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function), args) => {
-            Ok(Application::EagerOperands(*b, args))
-        }
-        ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(e, unplanned(bag_method(*check))),
+        ExprKind::Builtin(
+            b @ BuiltinId::BagMethod(
+                BagCheck::Set
+                | BagCheck::Function
+                | BagCheck::Sum
+                | BagCheck::Difference
+                | BagCheck::Member
+                | BagCheck::Copies,
+            ),
+            args,
+        ) => Ok(Application::EagerOperands(*b, args)),
+        ExprKind::Builtin(
+            BuiltinId::BagMethod(check @ (BagCheck::Image | BagCheck::Subset | BagCheck::Union)),
+            _,
+        ) => gap(e, unplanned(check.method())),
         ExprKind::Builtin(BuiltinId::Java(j), _) => gap(e, unplanned(j.id())),
         ExprKind::Builtin(
             BuiltinId::SelectSeq
@@ -955,7 +1023,7 @@ impl<'a> SearchPlan<'a> {
         {
             for frame in frames {
                 if let Capture::Definitions(group) = frame {
-                    nonrecursive(group, None)?;
+                    nonrecursive(group)?;
                 }
             }
         }
@@ -1225,7 +1293,8 @@ pub(super) fn survey<'i, 's>(
                 | Halt::Identity { .. }
                 | Halt::Resource { .. }
                 | Halt::Unproven { .. }
-                | Halt::Symmetry(_) => None,
+                | Halt::Symmetry(_)
+                | Halt::Recursion { .. } => None,
             };
             runtime.unwrap_or_else(|| halted(input, h).into())
         }
@@ -1311,7 +1380,13 @@ fn solve_check<'i, 's>(
         for id in scc {
             op_recursion[id.index()] = kind;
         }
+        // an operator's calls are followed argument by argument, while nothing follows a
+        // recursive function's
         if kind == RecursionKind::Unsupported
+            && scc.iter().any(|id| {
+                let op = &input.program.ops[*id];
+                op.rec_fn || op.rec_dom_owner.is_some()
+            })
             && unbounded.is_none()
             && scc.iter().any(|id| graph.reachable[id.index()])
         {
@@ -1323,16 +1398,9 @@ fn solve_check<'i, 's>(
             .iter()
             .map(|id| input.program.ops[*id].name.as_str())
             .collect();
-        return Err(DeclineReason::UnboundedRecursion {
-            why: format!(
-                "{} recurse with no proven measure that decreases on every recursive call",
-                names.join(", ")
-            ),
-            scc,
-        }
-        .into());
+        return Err(unbounded_recursion(scc, &names.join(", ")).into());
     }
-    recursive_lets(input, &graph, &search)?;
+    recursive_methods(input, &graph, &search)?;
 
     let reach = solve::solve(input, &search, symmetry.as_ref()).map_err(Unsolved::Halted)?;
     if let (Some(group), Some(view)) = (&symmetry, &plan.view) {
@@ -1448,6 +1516,11 @@ fn halted(input: &CompilerInput<'_>, h: Halt) -> DeclineReason {
         },
         Halt::Unproven { expr, why } => unproven(input, Some(expr), why),
         Halt::Symmetry(why) => why,
+        Halt::Recursion { name } => {
+            let ops = input.program.ops.iter();
+            let scc = ops.filter(|(_, op)| op.recursive && op.name == name);
+            unbounded_recursion(scc.map(|(id, _)| id).collect(), &name)
+        }
     }
 }
 
@@ -1595,43 +1668,45 @@ fn admission(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decline
     Ok(())
 }
 
-/// Declines a recursive definition of `group`, a LET of the operator `within`
-fn nonrecursive(group: &LetGroup, within: Option<&str>) -> Result<(), DeclineReason> {
-    if let Some(d) = group.defs.iter().find(|d| d.recursive) {
-        let of = within.map_or(String::new(), |op| format!(" of {op}"));
-        return Err(DeclineReason::UnboundedRecursion {
-            scc: Vec::new(),
-            why: format!("LET definition {}{of} is recursive", d.name),
-        });
+fn unbounded_recursion(scc: Vec<OpId>, names: &str) -> DeclineReason {
+    DeclineReason::UnboundedRecursion {
+        scc,
+        why: format!(
+            "{names} recurse with no proven measure that decreases on every recursive call"
+        ),
     }
-    Ok(())
 }
 
-fn recursive_lets(
+/// Declines a recursive definition of `group`
+fn nonrecursive(group: &LetGroup) -> Result<(), DeclineReason> {
+    match group.defs.iter().find(|d| d.recursive) {
+        Some(d) => Err(unbounded_recursion(Vec::new(), &d.name)),
+        None => Ok(()),
+    }
+}
+
+/// Declines a Bags operator TLC computes in Java, whose definition recurses in helpers it never
+/// evaluates: the operator is what the model uses, so the decline names it
+fn recursive_methods(
     input: &CompilerInput<'_>,
     graph: &CallGraph,
     search: &SearchPlan<'_>,
 ) -> Result<(), DeclineReason> {
     search.check_nonrecursive_captures()?;
-    let mut result = Ok(());
-    // a Bags operator TLC computes in Java, whose definition recurses in helpers it never
-    // evaluates: the operator is what the model uses, so the decline names it
+    let mut recursive = false;
     let mut method = None;
-    each_reached(input, graph, &mut |owner, e| match &e.kind {
-        ExprKind::Let(g, _) if result.is_ok() => {
-            let within = owner.map(|id| input.program.ops[id].name.as_str());
-            result = nonrecursive(g, within);
-        }
+    each_reached(input, graph, &mut |_, e| match &e.kind {
+        ExprKind::Let(g, _) => recursive |= nonrecursive(g).is_err(),
         ExprKind::Builtin(BuiltinId::BagMethod(check @ (BagCheck::Image | BagCheck::Union)), _)
             if method.is_none() =>
         {
-            method = Some(unplanned(bag_method(*check)));
+            method = Some(unplanned(check.method()));
         }
         _ => {}
     });
-    match (result, method) {
-        (Err(_), Some(why)) => Err(DeclineReason::UnsupportedFeature { why }),
-        (result, _) => result,
+    match method {
+        Some(why) if recursive => Err(DeclineReason::UnsupportedFeature { why }),
+        Some(_) | None => Ok(()),
     }
 }
 

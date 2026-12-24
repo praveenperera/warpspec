@@ -17,10 +17,11 @@ pub(crate) struct CallGraph<'p> {
     pub reachable: Vec<bool>,
 }
 
-/// Whether startup kept the value of a parameterless operator, so the search reads that value
-/// and never evaluates its body
+/// Whether startup kept the value of a parameterless operator and every use reads that value, so
+/// the search never evaluates its body
 pub(crate) fn kept(input: &CompilerInput<'_>, id: OpId) -> bool {
     input.program.ops[id].params.is_empty()
+        && !input.program.as_written.reads(id)
         && matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_))))
 }
 

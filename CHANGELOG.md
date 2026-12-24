@@ -32,6 +32,15 @@
 - `--cpu-backend jit` and `--cpu-backend rustc` check `PROPERTIES` again with the new compiler: initial, `[][A]_v` and temporal properties, `WF_` and `SF_` fairness and `ENABLED`. The state graph can move to disk with `--spill` or `WARPSPEC_LIVE_SPILL_RAM`. A property they cannot compile goes to the interpreter under automatic selection.
 - Metal and CUDA check temporal `PROPERTIES` again. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and the liveness pass runs direct PTX kernels. Checks the GPU cannot order or hold go to the CPU, and `--gpu` stops with the reason.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
+- `(+)`, `(-)`, `BagIn` and `CopiesIn` from `Bags` run on `--cpu-backend jit` and `--cpu-backend rustc`, with the checks and error classes of TLC's Java.
+- An action that applies a function on a powerset or on `Nat`, such as `F[{}]` with `F == [S \in SUBSET {1} |-> TRUE \/ TRUE]`, generates one successor for each true disjunct, as in TLC. The interpreter generated one. It stops as unsupported where another expression shares the function, as TLC's count then depends on which use came first.
+- A constant definition such as `Write == TRUE \/ TRUE` generates one successor on the compiled backends, as in TLC, not one for each disjunct.
+- A module that an `INSTANCE` instantiates reads its own constant definitions, and what the instance substitutes with `WITH`, as written, as in TLC: `C <- TRUE \/ TRUE` generates two successors where the module uses `C` in an action, and a definition that prints does so at each use. Every CPU backend counted or printed once in some of these cases.
+- A recursive function of a module instantiated with parameters, such as `P(5)!f[2]` for `P(a) == INSTANCE M`, evaluates as in TLC. The interpreter stopped with an internal error, and the JIT and rustc backends still decline such a function.
+- A lazy `\cap`, `\cup` or `\` whose members TLC cannot order stays unlisted in the interpreter until something lists it. A state a constraint drops no longer stops the check, and a set a kept state holds raises TLC's error.
+- `"a" \in Int` exits 255 and a composite set such as `Nat \cup {1}` exits 75 on every CPU backend, as in TLC.
+- A local copy of a module TLC backs with Java, such as `Bitwise.tla`, is read as written when it defines none of the operators that Java replaces.
+- Recursive definitions, sets of records of several shapes and `TLCGet` keys no search changes, such as `TLCGet("config").mode`, compile. Models with long bounded sequences compile to less code, and the limit on that code is 500,000 units.
 
 ## [0.5.0] - 2026-12-13
 

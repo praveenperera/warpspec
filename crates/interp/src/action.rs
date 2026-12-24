@@ -263,6 +263,16 @@ enum Cont<'c, 'p> {
     },
 }
 
+/// What one instance of a `\A` over actions comes to
+enum Instance<'p> {
+    /// A guard that holds, so the next instance follows
+    Holds,
+    /// A guard that fails, so no successor follows
+    Fails,
+    /// An action to walk, past the IFs already decided
+    Walks(&'p Expr),
+}
+
 struct Enum<'m, 'p, 's, 'k> {
     m: &'m Machine<'p>,
     /// The state unprimed variables read: the state Next steps from, or the initial state
@@ -753,7 +763,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         match &e.kind {
             ExprKind::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.hir.ops[*id];
-                if op.params.is_empty() && !self.m.kept(*id)? {
+                if op.params.is_empty() && !self.m.reads_kept(e, *id)? {
                     return self.resolve_alias(&op.body, None);
                 }
             }
@@ -907,6 +917,43 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         }
     }
 
+    /// Decides the instance `x` of a `\A` where that takes a guard alone, so a quantifier over
+    /// many instances walks them in constant stack
+    fn instance(&mut self, mut x: &'p Expr, env: &Env<'p>, act: &Act) -> R<Instance<'p>> {
+        // a call stack names every instance before the one that failed, and Init has its own
+        // words for a guard that is no Boolean
+        if self.walk == Walk::Init
+            || matches!(self.sink, Sink::Recovery(..))
+            || self.m.traces_calls()
+        {
+            return Ok(Instance::Walks(x));
+        }
+        let guard = |this: &Self, x: &'p Expr| this.m.eval(x, env, &this.cx())?.as_bool();
+        let r = loop {
+            break match &x.kind {
+                ExprKind::If(c, a, b) => match self.m.bool(c, env, &self.cx()) {
+                    Ok(c) => {
+                        x = if c { a } else { b };
+                        continue;
+                    }
+                    Err(f) => Err(f),
+                },
+                ExprKind::Eq(lhs, _) => match self.target(lhs, env) {
+                    Ok(Some(_)) => return Ok(Instance::Walks(x)),
+                    Ok(None) => guard(self, x),
+                    Err(f) => Err(f),
+                },
+                ExprKind::Neq(..) => guard(self, x),
+                _ => return Ok(Instance::Walks(x)),
+            };
+        };
+        if r.is_err() && self.failed_in.is_none() {
+            self.failed_in = Some(act.name.clone());
+            self.failed_split = Some(act.split);
+        }
+        Ok(if r? { Instance::Holds } else { Instance::Fails })
+    }
+
     fn proceed(&mut self, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         match k {
             None => self.emit(act),
@@ -921,16 +968,21 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.go(x, env, Some(&node), act)
                 }
             },
-            Some(Cont::Pairs { items, next }) => match items.split_first() {
-                None => self.proceed(*next, act),
-                Some(((x, env), rest)) => {
+            Some(Cont::Pairs { items, next }) => {
+                for (i, (x, env)) in items.iter().enumerate() {
+                    let x = match self.instance(x, env, act)? {
+                        Instance::Holds => continue,
+                        Instance::Fails => return Ok(true),
+                        Instance::Walks(x) => x,
+                    };
                     let node = Cont::Pairs {
-                        items: rest,
+                        items: &items[i + 1..],
                         next: *next,
                     };
-                    self.go(x, env, Some(&node), act)
+                    return self.go(x, env, Some(&node), act);
                 }
-            },
+                self.proceed(*next, act)
+            }
             Some(Cont::Changed {
                 sub,
                 env,
@@ -1142,7 +1194,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             // TLC replaces a constant definition with the value it computed at startup, so
             // in an action it is that value, and what it prints is printed once
-            ExprKind::Call(id, args) if args.is_empty() && self.m.kept(*id)? => {
+            ExprKind::Call(id, args) if args.is_empty() && self.m.reads_kept(e, *id)? => {
                 self.guard(e, env, k, act)
             }
             ExprKind::Call(id, args) => self.call(*id, args, env, k, act),

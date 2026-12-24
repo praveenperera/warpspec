@@ -344,6 +344,11 @@ impl Machine<'_> {
         result
     }
 
+    /// Whether evaluation keeps the call stack an error prints
+    pub(crate) fn traces_calls(&self) -> bool {
+        self.calls.pass.get().is_some()
+    }
+
     pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
         if self.calls.pass.get().is_none() || self.untraced() {
             return run();

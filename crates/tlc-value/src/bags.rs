@@ -215,7 +215,7 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
         return Ok(first.clone());
     }
     let snapshot = |x: &Value| {
-        x.fcn_entries(b)?.ok_or_else(|| match set.to_tla_string(b) {
+        x.fcn_entries(b)?.ok_or_else(|| match set.to_message_string(b) {
             Ok(text) => Fault::module(format!("Attempted to apply BagUnion to the following set, whose\nelement is not a bag:\n{}",crate::formats::ppr(&text))),
             Err(f) => f,
         })
@@ -296,8 +296,8 @@ pub fn fold_bag(
         .ok_or_else(|| argument(Position::Third, "FoldBag", "bag", bag, b))?;
     for (k, n) in entries {
         if !matches!(n, Value::Int(i) if i > 0) {
-            let count = crate::formats::ppr(&n.to_tla_string(b)?);
-            let key = crate::formats::ppr(&k.to_tla_string(b)?);
+            let count = crate::formats::ppr(&n.to_message_string(b)?);
+            let key = crate::formats::ppr(&k.to_message_string(b)?);
             return Err(Fault::module(format!(
                 "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{count} (in: {key}:>{count})"
             )));

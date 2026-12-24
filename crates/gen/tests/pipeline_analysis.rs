@@ -712,7 +712,7 @@ fn recursion_compiles_only_in_the_shapes_that_end_where_tlc_ends() {
     let unbounded = module(
         "Unbounded",
         "EXTENDS Naturals\nVARIABLE x\nRECURSIVE G(_)\nG(n) == IF n = 0 THEN 0 ELSE 1 + G(n - 1)\n\
-         Init == x = 0\nNext == x' = (G(x) + 1) % 4",
+         Init == x = 0\nNext == x' = (G(x - 1) + 1) % 4",
     );
     with_input(&unbounded, PLAIN, |input| {
         let g = op(input, "G");
