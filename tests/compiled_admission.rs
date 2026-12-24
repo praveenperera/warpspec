@@ -54,6 +54,22 @@ fn holds_on(engines: &[&str], name: &str, body: &str, cfg: &str, expected: (u64,
     }
 }
 
+/// Each compiled backend stops on `module` before it gives any part of an answer
+fn refused(name: &str, body: &str, cfg: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join(format!("{name}.tla"));
+    std::fs::write(&spec, format!("---- MODULE {name} ----\n{body}\n====\n")).unwrap();
+    std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    let spec = spec.to_str().unwrap();
+    for backend in COMPILED {
+        let args = ["check", spec, "--cpu", "--json", "--cpu-backend", backend];
+        let v = json(&run(&args));
+        assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{name} {backend}: {v}");
+        assert!(v["stats"].is_null() && v["violation"].is_null(), "{name}");
+    }
+}
+
 /// An interval equals, orders and hashes as the enumeration of its members, whether a
 /// definition or the configuration names it, and an empty one equals the empty set
 #[test]
@@ -188,6 +204,34 @@ G == [a \in {i + 1 : i \in 1..2} |-> [b \in 1..2 |-> TRUE \/ TRUE]]
 Init == x = 0
 Next == F[1, 2] /\ G[2][1] /\ UNCHANGED x";
     holds("Built", body, QUIET, (1, 2, 1));
+}
+
+/// TLC computes a constant definition at startup, which builds the functions its entries hold,
+/// so an action steps once through one, whatever entry it reads and inside a record too. A
+/// definition that reads the state, or one entry of which fails, it leaves uncomputed: it walks
+/// the function it reads from that one as an action, once for each way its body holds
+#[test]
+fn an_action_walks_an_entry_only_where_startup_did_not_compute_its_definition() {
+    let body = |def: &str, step: &str| {
+        format!(
+            "EXTENDS Naturals\nVARIABLE x\nF(b) == [i \\in 1..2 |-> b \\/ b]\n\
+             G == [a \\in {{0, 2}} |-> {def}]\nInit == x = 1\nNext == {step} /\\ UNCHANGED x"
+        )
+    };
+    let computed = [
+        ("F(TRUE)", "G[2][1]"),
+        ("F(TRUE)", "G[x + 1][1]"),
+        ("[f |-> F(TRUE)]", "G[2].f[1]"),
+    ];
+    for (def, step) in computed {
+        holds_on(COMPILED, "Computed", &body(def, step), QUIET, (1, 2, 1));
+    }
+    let left = ["IF a = 0 THEN F(1 \\div a = 1) ELSE F(TRUE)", "F(x = 1)"];
+    for def in left {
+        let body = body(def, "G[2][1]");
+        holds_on(&["interp"], "Left", &body, QUIET, (1, 3, 1));
+        refused("Left", &body, QUIET);
+    }
 }
 
 /// A record, tuple or function TLC built gives its one value whatever unbuilt functions it
@@ -678,24 +722,7 @@ Init == {init}
 Next == x.n < 300 /\ x.f[{{}}] /\ {step}
 V == x.n"
         );
-        let dir = tempfile::tempdir().unwrap();
-        let spec = dir.path().join(format!("{name}.tla"));
-        std::fs::write(&spec, format!("---- MODULE {name} ----\n{body}\n====\n")).unwrap();
-        std::fs::write(spec.with_extension("cfg"), &cfg).unwrap();
-        for backend in COMPILED {
-            let spec = spec.to_str().unwrap();
-            let v = json(&run(&[
-                "check",
-                spec,
-                "--cpu",
-                "--json",
-                "--cpu-backend",
-                backend,
-            ]));
-            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{name} {backend}: {v}");
-            assert!(v["stats"].is_null() && v["violation"].is_null(), "{name}");
-        }
+        refused(name, &body, &cfg);
         // a read for its value steps once whether or not TLC has built the function
         let read = body.replace("x.f[{}] /", "x.f[{}] = TRUE /");
         holds(name, &read, &cfg, (301, 301, 301));

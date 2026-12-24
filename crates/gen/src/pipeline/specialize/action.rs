@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use crate::pipeline::analysis::{Application, OperatorCall};
 use warpspec_abi::{FaultCause, FaultStage};
-use warpspec_sema::evaluation::Walk;
+use warpspec_sema::evaluation::{AfterAssigned, Walk};
 use warpspec_sema::hir::{Bind, Expr, ExprKind, VarId};
 use warpspec_value::canon::CanonValue;
 
@@ -29,8 +29,8 @@ use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::{Stream, push_frames};
 use super::{Cover, Fails, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, EffectPhase, Generated, IterPlan,
-    Judge, Sort,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, Generated,
+    IterPlan, Judge, Sort,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -52,8 +52,14 @@ fn choose(mut alts: Vec<Action>) -> Action {
 
 /// The conjuncts a path still has to evaluate, innermost first
 enum Cont<'a> {
+    /// The successor is generated
     Done,
+    /// The path is a witness of the ENABLED it searches
+    Found,
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
+    /// The part of `<<A>>_v` after A: v has another value in the successor, as far as the path
+    /// has assigned it, than in the current state
+    Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
 }
 
 impl<'a> Spec<'a> {
@@ -64,6 +70,35 @@ impl<'a> Spec<'a> {
 
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
+        self.rooted(e, env, Rc::new(Cont::Done), st)
+    }
+
+    /// The search for a witness of `ENABLED act`, or `ENABLED <<act>>_sub`, from the current
+    /// state, as `Tool.enabled` walks it: the alternatives in order, still enumerated after
+    /// the last assignment
+    pub(super) fn witnesses(&mut self, act: &'a Expr, sub: Option<&'a Expr>, env: &Env<'a>) -> A {
+        let found = Rc::new(Cont::Found);
+        let k = match sub {
+            Some(v) => Rc::new(Cont::Changed(v, env.clone(), found)),
+            None => found,
+        };
+        let st = St {
+            mode: Mode::Next,
+            primed: vec![None; self.vars()],
+        };
+        let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
+        let searching = std::mem::replace(&mut self.searching, true);
+        let changing = std::mem::replace(&mut self.changing, false);
+        let search = self.rooted(act, env, k, st);
+        self.after_assigned = after;
+        self.searching = searching;
+        self.changing = changing;
+        search
+    }
+
+    /// The region of the action `e` followed by `k`, split over the current states its static
+    /// enumeration reads
+    fn rooted(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
         let mut cases = Vec::new();
         if st.mode == Mode::Next {
             let mut count = 1usize;
@@ -92,7 +127,7 @@ impl<'a> Spec<'a> {
                 }
             }
         }
-        self.region(|s| s.split_current(&cases, e, env, st))
+        self.region(|s| s.split_current(&cases, e, env, &k, st))
     }
 
     /// Branch on the pre-state, not on the name of a LET. A primed use of that
@@ -102,14 +137,15 @@ impl<'a> Spec<'a> {
         cases: &[(VarId, &[CanonValue])],
         e: &'a Expr,
         env: &Env<'a>,
+        k: &Rc<Cont<'a>>,
         st: St,
     ) -> A {
         let Some((&(v, values), rest)) = cases.split_first() else {
-            return self.act(e, env, Rc::new(Cont::Done), st);
+            return self.act(e, env, k.clone(), st);
         };
         let branch = |s: &mut Self, value: &CanonValue| {
             s.current.insert(v, value.clone());
-            let result = s.region(|s| s.split_current(rest, e, env, st.clone()));
+            let result = s.region(|s| s.split_current(rest, e, env, k, st.clone()));
             s.current.remove(&v);
             result
         };
@@ -166,6 +202,19 @@ impl<'a> Spec<'a> {
     fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> A {
         match &*k {
             Cont::Done => self.candidate(st),
+            Cont::Found => Ok(Action::Found),
+            Cont::Changed(v, env, rest) => {
+                let changing = std::mem::replace(&mut self.changing, self.searching);
+                let same = self.unchanged_value(v, env, &st);
+                self.changing = changing;
+                match same {
+                    Ok(same) => {
+                        let changed = self.not(same);
+                        self.guarded(changed, rest.clone(), st)
+                    }
+                    Err(h) => self.halted(h),
+                }
+            }
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
         }
     }
@@ -176,8 +225,14 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let walk = match st.mode {
             Mode::Init => Walk::Init,
-            Mode::Next => Walk::Next(self.input.config.after_assigned),
-            Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
+            Mode::Next => Walk::Next(self.after_assigned),
+            Mode::State
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => {
                 return unsupported("action outside a state walk");
             }
         };
@@ -388,10 +443,12 @@ impl<'a> Spec<'a> {
                 let second = self.region(|s| s.unchanged(vars, k, st, e))?;
                 Ok(Action::Choose(vec![first, second]))
             }
-            ExprKind::Temporal(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..) => unsupported("a temporal or ENABLED form in an action"),
+            ExprKind::AngleAct(a, v) => {
+                self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
+            }
+            ExprKind::Temporal(..) | ExprKind::Enabled(_) | ExprKind::Compose(..) => {
+                unsupported("a temporal or ENABLED form in an action")
+            }
             ExprKind::Lit(_)
             | ExprKind::Const(_)
             | ExprKind::EvalError(_)
@@ -593,7 +650,7 @@ impl<'a> Spec<'a> {
                         bounds: vec![PlanBound {
                             elem,
                             sort: es,
-                            domain: set,
+                            domain: Domain::Set(set),
                         }],
                     },
                     body: Box::new(body?),
@@ -641,7 +698,7 @@ impl<'a> Spec<'a> {
                 if binds.iter().any(|b| b.tuple) {
                     return unsupported("a tuple bound over a set known only at run time");
                 }
-                let (plan, benv) = self.plan(binds, sets, env);
+                let (plan, benv) = self.plan(sets.into_iter().map(Domain::Set).collect(), env);
                 self.loops += 1;
                 let r = self.region(|s| s.act(body, &benv, k, st));
                 self.loops -= 1;
@@ -806,7 +863,14 @@ impl<'a> Spec<'a> {
                     );
                     self.halted(h)
                 }
-                Mode::Next | Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
+                Mode::Next
+                | Mode::State
+                | Mode::Candidate
+                | Mode::Step
+                | Mode::Primed
+                | Mode::Atom
+                | Mode::Edge
+                | Mode::Post => {
                     let site = self.site(
                         FaultCause::EvalError,
                         format!(
@@ -831,7 +895,14 @@ impl<'a> Spec<'a> {
             .collect();
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
-            Mode::Next | Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
+            Mode::Next
+            | Mode::State
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => {
                 cs.extend(
                     checks
                         .action_constraints

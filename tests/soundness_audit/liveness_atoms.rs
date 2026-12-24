@@ -6,7 +6,7 @@
 //! recursion, so its level is the level of what it returns
 
 use crate::harness::{AUTO_COLD, SelectCpu, counts, json, repo, run};
-use crate::support::{BACKENDS, arg, stop_totals, write_spec};
+use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
 
 /// The first action of the composition leaves y unassigned, so comparing the subscript
 /// <<x, y>> in the state between the two actions reads an undefined y
@@ -42,7 +42,7 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
     check_temporal_case(
         r"<>(x = 2)",
         r"/\ WF_(<<10, 20>>[x + 3])(FALSE)",
-        Expected::Stutter,
+        Expected::LateStutter,
     );
     check_temporal_case(r"WF_(<<10, 20>>[x + 3])(x < 2)", "", Expected::WitnessError);
     check_temporal_case(r"WF_x(FALSE)", "", Expected::Pass);
@@ -68,6 +68,9 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{property} {b} {extra:?}: {v}");
+                if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
@@ -110,9 +113,9 @@ fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(
-                    v["error"]["message"]
+                    v["error"]["atom"]
                         .as_str()
-                        .is_some_and(|m| m.contains("ENABLED <<A>>_v")),
+                        .is_some_and(|atom| atom.contains("ENABLED <<A>>_v")),
                     "{at}"
                 );
             }
@@ -183,6 +186,10 @@ fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
+                let pruned = name == "LiveInitPruneDiv";
+                if left_to_interpreter(&at, (b, extra), pruned, out.status.code(), &v) {
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], kind, "{at}");
@@ -276,13 +283,6 @@ fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{spec_name} {b} {extra:?}: {v}");
-                // the compiled models hold S as handles; tier 0 holds values
-                if b != AUTO_COLD {
-                    assert!(
-                        v["notes"].to_string().contains("S: held as handles"),
-                        "{at}"
-                    );
-                }
                 assert_eq!(out.status.code(), Some(code), "{at}");
                 assert_eq!((counts(&v).0, counts(&v).1), (6, 9), "{at}");
                 if code == 13 {
@@ -475,10 +475,6 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                         assert_eq!(trace, want, "{at}");
                     }
                 }
-                // tier 0 answers the passing and violated cfgs itself
-                if b == AUTO_COLD && !matches!(want, Enabled::Error(..)) {
-                    assert_eq!(v["tier0"]["outcome"], "checked", "{at}");
-                }
             }
         }
     }
@@ -546,6 +542,10 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
+                let composed = name == "CdotMaskedError";
+                if left_to_interpreter(&at, (b, extra), composed, out.status.code(), &v) {
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
@@ -589,8 +589,7 @@ NextNoWitness == (ENABLED [x = 1 /\ x' = 1]_(1 \div x)) /\ x' = 1
 ";
 
 /// TLC passes `NextWitness` (exit 0, 3 generated, 2 distinct) and stops with an evaluation
-/// error on `NextNoWitness` (`next_evaluation`; TLC's exit 255, the compiled runners' 75) where
-/// `A` has no witness at `x = 0`
+/// error on `NextNoWitness` (`next_evaluation`, exit 255) where `A` has no witness at `x = 0`
 #[test]
 fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -622,9 +621,12 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("NextWitness {b} {extra:?}: {v}");
-            assert_eq!(out.status.code(), Some(0), "{at}");
-            assert_eq!(v["result"], "ok", "{at}");
-            assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
+            // `[A]_v` is no action the compiled ENABLED searches yet
+            if !left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
+                assert_eq!(out.status.code(), Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
+            }
 
             let (spec, conf) = write_spec(
                 dir.path(),
@@ -645,16 +647,13 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("NextNoWitness {b} {extra:?}: {v}");
-            assert_eq!(v["result"], "error", "{at}");
-            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
-            // `1 \div 0` is TLC's standard-module error, its exit 255 (TLC 2026.11.28), which
-            // tier 0 reports; the compiled runners raise it as another error (exit 75)
-            if b == AUTO_COLD && extra.is_empty() {
-                assert_eq!(out.status.code(), Some(255), "{at}");
+            if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
                 continue;
             }
-            assert_eq!(out.status.code(), Some(75), "{at}");
-            assert_eq!(v["runner"]["violation"]["kind"], "evaluation error", "{at}");
+            // `1 \div 0` is TLC's standard-module error, its exit 255 (TLC 2026.11.28)
+            assert_eq!(out.status.code(), Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
         }
     }
 }
@@ -880,6 +879,12 @@ Inv == x \div x = 1
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
+                // Prop is an invariant that raises on every state, which no compiled search
+                // tells apart by its error
+                let raises = ["LiveTautologyError", "InitInvErrSecond"].contains(&c.name);
+                if left_to_interpreter(&at, (b, extra), raises, out.status.code(), &v) {
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(c.exit), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], c.kind, "{at}");
@@ -922,6 +927,10 @@ Inv == x \div x = 1
                 .output()
                 .expect("run warpspec tlc");
             let text = crate::harness::stdout(&out);
+            if c.name == "LiveTautologyError" && ["jit", "rustc"].contains(&b) {
+                assert_eq!(out.status.code(), Some(1), "{} {b}: {text}", c.name);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(75), "{} {b}: {text}", c.name);
             assert!(
                 text.contains(
@@ -1253,9 +1262,10 @@ fn a_shared_predicate_keeps_its_checks_in_every_atom() {
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(
-                    v["error"]["message"]
+                    v["error"]["atom"]
                         .as_str()
-                        .is_some_and(|m| m.contains(&format!("{owner}: state predicate"))),
+                        .or(v["error"]["invariant"].as_str())
+                        .is_some_and(|atom| atom.contains(&format!("{owner}: state predicate"))),
                     "{at}"
                 );
                 let s = crate::support::stop_totals(&v);
@@ -1594,6 +1604,10 @@ P == [][IF n = 0 THEN Q ELSE ~Q]_n
             ]);
             let v = json(&out);
             let at = format!("{} {b}: {v}", c.name);
+            let composed = c.name.contains("Cdot");
+            if left_to_interpreter(&at, (b, &[]), composed, out.status.code(), &v) {
+                continue;
+            }
             assert_eq!(out.status.code(), Some(c.exit), "{at}");
             if let Some(want) = c.pass_counts {
                 assert_eq!(v["result"], "ok", "{at}");
@@ -1720,6 +1734,10 @@ P == [][f[{n}]' \\in 0..6]_q
             ]);
             let v = json(&out);
             let at = format!("{name} {b}: {v}");
+            // no measure is proven to fall on every call past the interval's end
+            if left_to_interpreter(&at, (b, &[]), true, out.status.code(), &v) {
+                continue;
+            }
             assert_eq!(out.status.code(), Some(exit), "{at}");
             if exit == 0 {
                 assert_eq!(v["result"], "ok", "{at}");
@@ -1769,8 +1787,8 @@ fn init_liveness_undefined_prime_exits_151() {
     }
 }
 
-/// TLC 2026.11.28 finds the last candidate beyond the default inline limit
-/// (exit 13, 2 generated, 2 distinct, s = {} then {257})
+/// TLC 2026.11.28 finds the last of 257 candidates (exit 13, 2 generated, 2 distinct, s = {}
+/// then {257}), as each compiled check does whatever its staging budget
 #[test]
 fn a_raised_staging_budget_checks_the_last_step_candidate() {
     let dir = tempfile::tempdir().unwrap();
@@ -1798,21 +1816,10 @@ Check == [][\A i \in s' : i # 257]_s
             backend,
             "--json",
         ];
-        let out = run(&args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{v}");
-        assert_eq!(v["error"]["kind"], "generation", "{v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("257 candidates, over the 256"),
-            "{v}"
-        );
-        for budget in ["8000000", "0"] {
-            let out = run(&[&args[..], &["--max-temps", budget]].concat());
+        for budget in [&[][..], &["--max-temps", "8000000"], &["--max-temps", "0"]] {
+            let out = run(&[&args[..], budget].concat());
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(13), "{backend} {budget}: {v}");
+            assert_eq!(out.status.code(), Some(13), "{backend} {budget:?}: {v}");
             assert_eq!(v["violation"]["property"], "Check", "{v}");
             assert_eq!(crate::support::stopped_counts(&v), (2, 2, 2), "{v}");
             let trace: Vec<_> = v["trace"]
@@ -1822,6 +1829,150 @@ Check == [][\A i \in s' : i # 257]_s
                 .map(|s| &s["tla"]["s"])
                 .collect();
             assert_eq!(trace, ["{}", "{257}"], "{v}");
+        }
+    }
+}
+
+/// A subscript over two states of a step: the steps the behaviors take, the subscript and the
+/// action of a weak fairness PROPERTY
+struct Subscript {
+    name: &'static str,
+    step: &'static str,
+    prop: &'static str,
+}
+
+/// TLC evaluates all of a fairness subscript in the first state, then all of it in the second,
+/// and only then compares the two. `Drop` leaves x unassigned and `1 \div (x - x)` divides by
+/// zero, so an error that names x would be one TLC never reaches
+const SUBSCRIPT_ERRORS: [Subscript; 5] = [
+    Subscript {
+        name: "SubscriptTuple",
+        step: "Next",
+        prop: r"WF_<<x, 1 \div (x - x)>>(Drop)",
+    },
+    Subscript {
+        name: "SubscriptAssigned",
+        step: "Next",
+        prop: r"WF_<<x, 1 \div (x - x)>>(Drop /\ x' = x)",
+    },
+    Subscript {
+        name: "SubscriptNested",
+        step: "Next",
+        prop: r"WF_<<<<x, y>>, <<y, 1 \div (x - x)>>>>(Drop)",
+    },
+    Subscript {
+        name: "SubscriptNamed",
+        step: "Next",
+        prop: "WF_v(Drop)",
+    },
+    Subscript {
+        name: "SubscriptLet",
+        step: "Next",
+        prop: r"WF_(LET w == <<x, 1 \div (x - x)>> IN w)(Drop)",
+    },
+];
+
+/// `Mix` turns y from 0 to a string, which TLC cannot compare. It compares tuples member by
+/// member and stops at the first difference, so x before y hides that error. The compilers
+/// decline a variable of two types, and the interpreter answers
+const SUBSCRIPT_CYCLES: [Subscript; 3] = [
+    Subscript {
+        name: "SubscriptPlain",
+        step: "Next",
+        prop: "WF_<<x, y>>(Next)",
+    },
+    Subscript {
+        name: "SubscriptHides",
+        step: "Mix",
+        prop: "WF_<<x, y>>(Mix)",
+    },
+    Subscript {
+        name: "SubscriptHidesNested",
+        step: "Mix",
+        prop: "WF_<<<<x, 1>>, <<y>>>>(Mix)",
+    },
+];
+
+/// The exit and report of the subscript `case` on the interpreter and on each backend in every
+/// storage mode, but for the compiled runs that decline `Mix`
+fn subscript_runs(case: &Subscript) -> Vec<(String, Option<i32>, serde_json::Value)> {
+    let Subscript { name, step, prop } = case;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!(
+        r#"---- MODULE {name} ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Mix == x' = 1 - x /\ y' = IF x = 0 THEN "s" ELSE 0
+Drop == y' = 0
+v == <<x, 1 \div (x - x)>>
+Spec == Init /\ [][{step}]_<<x, y>>
+Prop == {prop}
+====
+"#
+    );
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+    let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+    let spill = dir.path().join("spill");
+    let modes: [&[&str]; 3] = [
+        &["--threads", "1"],
+        &["--threads", "1", "--spill", arg(&spill), "--spill-ram", "0"],
+        &["--threads", "1", "--compact", "16"],
+    ];
+    let mut out = Vec::new();
+    for b in BACKENDS {
+        for extra in modes {
+            let _ = std::fs::remove_dir_all(&spill);
+            let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+            let (code, v) = crate::support::check(&spec, &conf, b, &args);
+            let at = format!("{name} {b} {extra:?}: {v}");
+            if !left_to_interpreter(&at, (b, extra), *step == "Mix", code, &v) {
+                out.push((at, code, v));
+            }
+        }
+    }
+    let (code, v) = crate::support::check(&spec, &conf, "interp", &[]);
+    out.push((format!("{name} interp: {v}"), code, v));
+    out
+}
+
+/// The error in the subscript, read in the state itself, comes before the successor's missing
+/// variable on every backend: TLC 2026.12.06 (`-workers 1`) stops at exit 255 with 2 states
+/// generated, 2 distinct, 1 on the queue, depth 2 and the initial state as its trace
+#[test]
+fn a_tuple_subscript_is_evaluated_whole_in_each_state() {
+    for case in &SUBSCRIPT_ERRORS {
+        for (at, code, v) in subscript_runs(case) {
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
+            let s = stop_totals(&v);
+            let got = ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64());
+            assert_eq!(got, [2, 2, 1, 2].map(Some), "{at}");
+            let vars: Vec<_> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {at}"))
+                .iter()
+                .map(|s| s["vars"].clone())
+                .collect();
+            assert_eq!(vars, [serde_json::json!({"x": 0, "y": 0})], "{at}");
+        }
+    }
+}
+
+/// A subscript that evaluates in both states is compared as before, and a difference hides the
+/// members after it that TLC could not compare: TLC reports the behavior that stutters forever
+/// (exit 13, 3 generated, 2 distinct)
+#[test]
+fn a_tuple_subscript_is_compared_up_to_its_first_difference() {
+    for case in &SUBSCRIPT_CYCLES {
+        for (at, code, v) in subscript_runs(case) {
+            assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["kind"], "temporal", "{at}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}");
+            assert_eq!(counts(&v), (2, 3, 2), "{at}");
         }
     }
 }

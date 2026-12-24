@@ -7,7 +7,7 @@ use warpspec_lir::{
     gpu::{Blocker, Kind},
     ir::{ArenaFn, Expr, ExprKind, HostFn, Int, Pass, Stmt, Ty},
     lower_module, lower_module_skipping_pruned_checks,
-    meta::{ChecksRefusal, check_model_checks},
+    meta::{ChecksRefusal, Fair, LiveMeta, Liveness, ModelMeta, check_model_checks},
     verify, verify_probe,
 };
 
@@ -215,4 +215,42 @@ fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check(
         check_model_checks(&meta),
         Err(ChecksRefusal::SymmetryLiveness)
     );
+}
+
+/// TLC stops its search where a finite behavior violates a PROPERTY, which no pass over the
+/// finished graph reports, unless the model has fairness and so only cycles violate it
+#[test]
+fn a_property_a_finite_behavior_violates_is_refused_without_fairness() {
+    let mut meta = lower_module(fixtures::live_increment(), "finite", Dialect::Msl)
+        .unwrap()
+        .meta()
+        .clone();
+    let edit = |meta: &mut ModelMeta, edit: &dyn Fn(&mut LiveMeta)| {
+        let Some(Liveness::Lowered(live)) = &mut meta.liveness else {
+            panic!("a liveness pass");
+        };
+        edit(live);
+    };
+    edit(&mut meta, &|live| {
+        live.fair.clear();
+        live.safety_sinks = vec![u32::MAX];
+    });
+    assert_eq!(check_model_checks(&meta), Ok(None));
+    edit(&mut meta, &|live| live.safety_sinks[0] = 0);
+    assert_eq!(
+        check_model_checks(&meta),
+        Err(ChecksRefusal::SafetyTemporal)
+    );
+    for target in TARGETS {
+        let blocker = ChecksRefusal::SafetyTemporal.into_blocker(target.backend());
+        assert_eq!(blocker.kind, Kind::Liveness);
+    }
+    edit(&mut meta, &|live| {
+        live.fair = vec![Fair {
+            strong: false,
+            enabled: 0,
+            step: 0,
+        }];
+    });
+    assert_eq!(check_model_checks(&meta), Ok(None));
 }

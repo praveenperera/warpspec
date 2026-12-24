@@ -718,6 +718,11 @@ pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
     if let Some(v) = &p.view {
         visit_block(v, f);
     }
+    if let Some(live) = &p.live {
+        for body in live.blocks() {
+            visit_block(body, f);
+        }
+    }
 }
 
 /// The temporaries of `p` read only as the set of a membership test
@@ -737,14 +742,12 @@ pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
 }
 
 fn visit_plan(plan: &IterPlan, f: &mut impl FnMut(Seen<'_>)) {
-    plan.bounds
-        .iter()
-        .for_each(|b| f(Seen::Val(&b.domain, false)));
+    (plan.bounds.iter().flat_map(|b| b.domain.operands())).for_each(|v| f(Seen::Val(v, false)));
 }
 
 fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
     match a {
-        Action::Disabled | Action::Raise(_) => {}
+        Action::Disabled | Action::Raise(_) | Action::Found => {}
         Action::Do(stmts, rest) => {
             visit_stmts(stmts, f);
             visit_action(rest, f);
@@ -841,6 +844,7 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
                 }
                 visit_block(body, f);
             }
+            Stmt::Enabled { search, .. } => visit_action(search, f),
         }
     }
 }

@@ -10,6 +10,8 @@ pub mod fixtures;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
+use warpspec_gen::pipeline::lower::LowerError;
+use warpspec_gen::pipeline::{CompileRequest, DeclineReason, ProbePlatform};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Block, Expr, ExprKind, Int, Liveness, Module, Stmt};
 use warpspec_lir::opt::{optimize, simplify};
@@ -18,7 +20,8 @@ fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-fn models() -> Vec<(String, Module)> {
+/// The checked-in models whose names `keep` takes
+fn models(keep: impl Fn(&str) -> bool) -> Vec<(String, Module)> {
     let mut paths: Vec<_> = std::fs::read_dir(root().join("model/gen"))
         .expect("model/gen")
         .map(|e| e.expect("an entry").path())
@@ -26,15 +29,12 @@ fn models() -> Vec<(String, Module)> {
     paths.sort();
     paths
         .iter()
-        .map(|p| {
-            let name = p
-                .file_stem()
-                .expect("a name")
-                .to_string_lossy()
-                .into_owned();
+        .map(|p| p.file_stem().expect("a name").to_string_lossy())
+        .filter(|name| keep(name))
+        .map(|name| {
             // its trace walks too, which the backends optimize with the rest
             let m = fixtures::probe(&name).into_executable();
-            (name, m)
+            (name.into_owned(), m)
         })
         .collect()
 }
@@ -219,7 +219,7 @@ fn optimization_preserves_the_three_initial_steps() {
 #[test]
 fn every_model_means_the_same_optimized() {
     let (mut failed, mut states, mut shrunk, mut grew) = (Vec::new(), 0, 0, Vec::new());
-    let all = models();
+    let all = models(|_| true);
     assert!(all.len() >= 30, "{} models", all.len());
     for (name, m) in &all {
         let o = optimize(m);
@@ -276,15 +276,26 @@ fn zeros(n: u64) -> Value {
     Value::Array((0..n).map(|_| Value::Int(Int::U64, 0)).collect())
 }
 
+/// A model the analysis declines: following it takes more steps than the analysis allows
+const UNFOLLOWED: &str = "live_aba_asyn_byz";
+
 /// Every liveness atom of a model gives the same bits and errors optimized or not: each state
 /// atom on reachable states (initial or not) and each step atom on a step to each successor
-/// and to it with a bit flipped, real or not, as the masked tests rewrite them most
+/// and to it with each bit flipped, real or not, as the masked tests rewrite them most
 #[test]
 fn every_models_liveness_atoms_mean_the_same_optimized() {
+    let request = CompileRequest::probe(ProbePlatform::Cpu);
+    assert!(matches!(
+        fixtures::try_compile(UNFOLLOWED, request),
+        Err(LowerError::Declined(
+            DeclineReason::UnsupportedFeature { .. }
+        ))
+    ));
     let (mut failed, mut steps, mut lively) = (Vec::new(), 0, 0);
-    for (name, m) in &models() {
+    let lowered = |name: &str| name.starts_with("live_") && name != UNFOLLOWED;
+    for (name, m) in &models(lowered) {
         let Liveness::Lowered(live) = &m.live else {
-            continue;
+            panic!("{name} has no liveness atoms");
         };
         lively += 1;
         let mut with = m.clone();
@@ -309,10 +320,6 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
             }
             let mut rec = Rec::default();
             let _ = a.call("successors", &mut [state(&s)], Some(&mut rec));
-            let mut x = s
-                .iter()
-                .fold(0x9e37_79b9_7f4a_7c15u64, |h, &w| h.rotate_left(7) ^ w)
-                | 1;
             let succ: Vec<Vec<u64>> = rec
                 .0
                 .into_iter()
@@ -327,13 +334,12 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
                 .take(6)
                 .collect();
             for t in succ {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                let mut flipped = t.clone();
-                let bit = x % (64 * t.len() as u64);
-                flipped[(bit / 64) as usize] ^= 1 << (bit % 64);
-                for t in [t, flipped, s.clone()] {
+                let flips = (0..64 * t.len()).map(|bit| {
+                    let mut flipped = t.clone();
+                    flipped[bit / 64] ^= 1 << (bit % 64);
+                    flipped
+                });
+                for t in [t.clone(), s.clone()].into_iter().chain(flips) {
                     steps += 1;
                     for real in [false, true] {
                         let args = || vec![state(&s), state(&t), Value::Bool(real), zeros(ew)];

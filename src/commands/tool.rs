@@ -27,7 +27,8 @@ use warpspec_interp::{
     PostconditionOutcome, PropertyKind, Stats, Trace, Verdict, print_text,
 };
 use warpspec_interp::{
-    CheckMessages, CoverageReport, InitCount, InitStep, InvariantErrorAt, Replay, TableauError,
+    CheckMessages, CoverageReport, InitCount, InitReported, InitStep, InvariantErrorAt, Replay,
+    TableauError,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
@@ -1216,10 +1217,23 @@ impl<'a> PreparedTranscript<'a> {
             | Verdict::InitPropertyError { message, .. } => {
                 self.init_error(message, init, "");
             }
-            Verdict::InitTemporalError { error, .. } => match error {
-                TlcError::Undefined(_) => self.emit(fault_code(error), 1, error),
-                _ => self.nested(1000, "", fault_code(error), error),
-            },
+            Verdict::InitTemporalError {
+                error, reported, ..
+            } => {
+                match error {
+                    TlcError::Undefined(_) => self.emit(fault_code(error), 1, error),
+                    _ => self.nested(1000, "", fault_code(error), error),
+                }
+                match reported {
+                    Some(InitReported::Invariant(name)) => {
+                        self.initial(2107, "Invariant", name, row)?;
+                    }
+                    Some(InitReported::Property(name)) => {
+                        self.initial(2108, "Property", name, row)?;
+                    }
+                    None => {}
+                }
+            }
             Verdict::LivenessError { error, stacked, .. } => {
                 if *stacked {
                     self.emit(

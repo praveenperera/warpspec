@@ -1405,11 +1405,41 @@ pub fn reconstruct_ordered<X: Expand>(
     walk(x, limit, &mut Recording::default())
 }
 
+/// Every checked occurrence of a search that meets no stop
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedGraph {
+    /// Every Init occurrence, indexed by ordinal
+    pub roots: Vec<Initial>,
+    /// Every state's emissions, indexed by discovery number, then by parent-local occurrence
+    pub rows: Vec<Vec<Edge>>,
+    /// The search's closing counts, None where no state was expanded
+    pub counts: Option<WorkerStop>,
+}
+
+/// The whole search in serial order, retaining every checked occurrence of up to `limit`
+/// states, or None where a check stops it
+pub fn reconstruct_graph<X: Expand>(
+    x: &mut X,
+    limit: u64,
+) -> Result<Option<OrderedGraph>, Error<X::Error>> {
+    let mut recording = Recording::default();
+    match walk(x, limit, &mut recording) {
+        Ok(_) => Ok(None),
+        Err(Error::Unreached(_)) => Ok(Some(OrderedGraph {
+            roots: recording.roots,
+            rows: recording.rows,
+            counts: recording.counts,
+        })),
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Default)]
 struct Recording {
     roots: Vec<Initial>,
     rows: Vec<Vec<Edge>>,
     bfs: Option<BreadthFirst>,
+    counts: Option<WorkerStop>,
     stop: Option<(Origin, OrderedEnd, WorkerStop)>,
 }
 
@@ -1637,6 +1667,7 @@ impl<X: Expand> Visit<X> for Recording {
                 .as_mut()
                 .and_then(|b| b.expand(delta))
                 .ok_or(Error::Evidence("invalid BFS prefix"))?;
+            self.counts = Some(counts);
             if let Some((origin, kind)) = stop {
                 self.stop = Some((origin, kind, counts));
                 break;

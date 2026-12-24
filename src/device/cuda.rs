@@ -6,7 +6,8 @@
 //! kernel for NVRTC ([`DeviceRequest::for_runnable`]) or a sealed module for direct PTX
 //! ([`DeviceRequest::for_module`]), and the `warpspec_cuda::Model` sealed from that very
 //! artifact, and refuses anything else before a kernel compiles. It compiles with exactly the
-//! compiler the request admitted, runs `warpspec_cuda::search::verdict` and hands the result to
+//! compiler the request admitted, runs `warpspec_cuda::search::verdict`, then
+//! `warpspec_cuda::live` for a model with PROPERTIES, and hands the results to
 //! [`super::settle_with`], which loads the ordered tracer only for an end the trace walk settles
 //!
 //! [`DeviceRequest`]: super::DeviceRequest
@@ -14,13 +15,14 @@
 //! [`DeviceRequest::for_module`]: super::DeviceRequest::for_module
 
 use super::{
-    Artifact, Backend, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Metadata, Mismatch,
-    Module, Runner, WalkRequest, settle_walks, settle_with,
+    Artifact, Backend, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, GraphSize, Metadata,
+    Mismatch, Module, PassEnd, Runner, WalkRequest, live_stop, settle_walks, settle_with,
 };
 use std::cell::Cell;
 use warpspec_cuda::{
     self as cuda, CacheDir, Kernels, Model, ModelRefusal, Program,
     driver::Driver,
+    live::{self, LiveKernels},
     nvrtc::Nvrtc,
     search::{self, Options},
     sim::Simulator,
@@ -86,13 +88,68 @@ pub fn run(
         opts,
         cache.as_ref().map(KernelCache::directory),
     )?;
+    // a pass that cannot compile leaves the model to the CPU before the search runs
+    let live = request
+        .meta()
+        .live()
+        .then(|| {
+            build_live(
+                model,
+                opts.device,
+                cache.as_ref().map(KernelCache::directory),
+            )
+        })
+        .transpose()?;
     if let Some(cache) = cache
-        && kernels.cache_written()
+        && (kernels.cache_written() || live.as_ref().is_some_and(LiveKernels::cache_written))
     {
         cache.written();
     }
-    settle_with(request, search::verdict(&kernels, opts), || {
-        Tracer::open(&kernels, opts.device).map(Box::new)
+    settle_with(
+        request,
+        search::verdict(&kernels, opts),
+        || Tracer::open(&kernels, opts.device).map(Box::new),
+        |size| match &live {
+            Some(live) => properties(live, size, opts),
+            None => Err(DeviceStop::Request(Mismatch::Liveness)),
+        },
+    )
+}
+
+/// The liveness kernels of `model`, which are the PTX written from its sealed module whichever
+/// compiler builds the search's
+fn build_live(
+    model: &Model,
+    device: usize,
+    cache: Option<&CacheDir>,
+) -> Result<LiveKernels, DeviceStop> {
+    let device = Driver::load()
+        .and_then(|driver| driver.device(device))
+        .map_err(|e| DeviceStop::Device(e.to_string()))?;
+    live::compile_direct_live(model, &device.arch(), cache)
+        .map_err(|e| DeviceStop::Load(e.to_string()))
+}
+
+/// Runs the liveness pass over the graph the model's search found
+fn properties(
+    kernels: &LiveKernels,
+    size: GraphSize,
+    opts: &Options,
+) -> Result<PassEnd, DeviceStop> {
+    let sized = live::Options {
+        states: size.states,
+        edges: size.edges,
+        deadlock: opts.deadlock,
+        device: opts.device,
+    };
+    let ran = live::run_cuda(kernels, &sized).map_err(live_stop)?;
+    Ok(match ran.verdict {
+        live::Verdict::Holds => PassEnd::Holds,
+        live::Verdict::Temporal { check, walk, .. } => PassEnd::Cycle { check, walk },
+        live::Verdict::AtomError(e) => PassEnd::atom_error(&e.atom),
+        live::Verdict::InitialViolated(property) => PassEnd::initial(&property),
+        live::Verdict::Unordered(why) => PassEnd::unordered(&why),
+        live::Verdict::Stopped(_) => PassEnd::Contradicted,
     })
 }
 

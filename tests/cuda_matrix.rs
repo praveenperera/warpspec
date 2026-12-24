@@ -284,6 +284,102 @@ Safe == d < 12
     }
 }
 
+/// The regression specs the liveness pass checks: the spec, its cfg, and the PROPERTY that
+/// fails, if any
+const LIVE: [(&str, &str, Option<&str>); 7] = [
+    ("LiveCounter", "LiveCounter", None),
+    ("LiveStrong", "LiveStrong", None),
+    ("LiveStrong", "LiveWeak", Some("EventuallyHit")),
+    ("LiveCounter", "LiveCounterStaysLow", Some("StaysLow")),
+    ("LiveLoop", "LiveLoop", Some("BackHome")),
+    ("LiveIdle", "LiveIdle", Some("ReachesTwo")),
+    ("LiveTerm", "LiveTermEachDone", Some("EachDone")),
+];
+
+/// The GPU gives a temporal PROPERTY the verdict, counts and closed trace the interpreter
+/// does, which admits the cycle the GPU found by its own rules, and leaves a PROPERTY that
+/// fails on a step to the CPU
+fn liveness(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let regress = Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/regress");
+    let command = |spec: &str, cfg: &str| {
+        let spec = regress.join(spec).with_extension("tla");
+        let mut cmd = cli(&spec, dir.path(), Some(backend));
+        cmd.arg(regress.join(cfg).with_extension("cfg"));
+        cmd
+    };
+    for (spec, cfg, violated) in LIVE {
+        let v = report(
+            &mut command(spec, cfg),
+            if violated.is_some() { 13 } else { 0 },
+        );
+        let mut cpu = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cpu.arg("check")
+            .arg(regress.join(spec).with_extension("tla"))
+            .arg(regress.join(cfg).with_extension("cfg"))
+            .args(["--cpu-backend", "interp", "--json"]);
+        let want: Value = serde_json::from_slice(&cpu.output().unwrap().stdout).unwrap();
+        assert_eq!(want["backend"], "cpu", "{want}");
+        assert_eq!(counts(&v), counts(&want), "{cfg}: {v}");
+        assert_eq!(v["exit_code"], want["exit_code"], "{cfg}");
+        let Some(property) = violated else {
+            assert!(v["violation"].is_null(), "{cfg}: {v}");
+            continue;
+        };
+        for r in [&v, &want] {
+            assert_eq!(r["violation"]["kind"], "temporal", "{cfg}: {r}");
+            assert_eq!(r["violation"]["property"], property, "{cfg}: {r}");
+        }
+        // either cycle is a counterexample, and the interpreter admits only one it checked
+        let cycle = v["lasso_trace"]["cycle"].as_array().unwrap();
+        assert!(!cycle.is_empty(), "{cfg}: {v}");
+        assert_eq!(v["violation"]["lasso"]["cycle"], cycle.len(), "{cfg}: {v}");
+        assert!(v["lasso_trace"]["back_to"]["state"].is_u64(), "{cfg}: {v}");
+    }
+    let v = report(&mut command("LiveCounter", "LiveCounterAction"), 1);
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+    assert_eq!(
+        v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+        "{v}"
+    );
+}
+
+/// `--gpu` gives no answer for a PROPERTY a finite behavior violates, which TLC reports from its
+/// search at (2, 2) with the trace `x = 0`, and still checks the PROPERTIES only a cycle violates
+fn finite_failure(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |name: &str, prop: &str, exit: i32| {
+        let spec = dir.path().join(name).with_extension("tla");
+        let text = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        fs::write(&spec, text).unwrap();
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        report(&mut cli(&spec, dir.path(), Some(backend)), exit)
+    };
+    let v = check("FiniteFails", "~<>(x = 0)", 1);
+    assert_eq!(v["result"], "stopped", "{v}");
+    for part in ["stats", "trace", "lasso_trace", "violation"] {
+        assert!(v[part].is_null(), "{part}: {v}");
+    }
+    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+    assert_eq!(
+        v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+        "{v}"
+    );
+    let v = check("CycleHolds", "<>(x = 0)", 0);
+    assert!(v["violation"].is_null(), "{v}");
+    assert_eq!(counts(&v), json!([4, 4, 4, 0]), "{v}");
+    let v = check("CycleFails", "[]<>(x = 0)", 13);
+    assert_eq!(v["violation"]["kind"], "temporal", "{v}");
+    assert_eq!(v["violation"]["property"], "Prop", "{v}");
+    assert_eq!(counts(&v), json!([4, 4, 4, 0]), "{v}");
+}
+
 macro_rules! matrix {
     ($name:ident, $backend:expr) => {
         mod $name {
@@ -319,6 +415,16 @@ macro_rules! matrix {
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn wide_trace() {
                 wide(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn temporal_properties() {
+                liveness(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn finite_property_failure() {
+                finite_failure(stringify!($name));
             }
         }
     };

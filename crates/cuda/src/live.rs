@@ -13,8 +13,8 @@ use warpspec_gpu::ChecksRefusal;
 use warpspec_gpu::abi::{NONE, P_FOUND, P_WORDS};
 use warpspec_gpu::distinct_init;
 use warpspec_gpu::live::{
-    LiveDevice, RecCtl, RunParams, Sweep as SharedSweep, SweepArgs, Verdict as SharedVerdict,
-    graph_sizes, run as run_shared,
+    LiveDevice, ProductWalk, RecCtl, RunParams, Sweep as SharedSweep, SweepArgs,
+    Verdict as SharedVerdict, graph_sizes, run as run_shared,
 };
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::meta::{AtomError, Check, LiveMeta};
@@ -205,7 +205,8 @@ fn compile_direct_live_parts(
         | ChecksRefusal::DroppedChecks
         | ChecksRefusal::MissingLiveness(_)
         | ChecksRefusal::PrunedLiveness
-        | ChecksRefusal::SymmetryLiveness => {
+        | ChecksRefusal::SymmetryLiveness
+        | ChecksRefusal::SafetyTemporal => {
             CompileError::Direct(refusal.into_blocker(warpspec_ptx::BACKEND))
         }
     })?;
@@ -458,6 +459,8 @@ pub enum Verdict {
         property: String,
         check: usize,
         lasso: Lasso,
+        /// The product cells the lasso walks, stuttering steps kept
+        walk: ProductWalk,
     },
     /// At this depth several steps or states fail differently, and which one TLC names
     /// depends on the order a one-worker search meets them, which the GPU does not keep
@@ -475,10 +478,12 @@ impl From<SharedVerdict> for Verdict {
                 property,
                 check,
                 lasso,
+                walk,
             } => Self::Temporal {
                 property,
                 check,
                 lasso,
+                walk,
             },
             SharedVerdict::Unordered(why) => Self::Unordered(why),
         }

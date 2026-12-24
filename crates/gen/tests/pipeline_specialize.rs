@@ -18,13 +18,12 @@ use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout, lower};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
+    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     DeclineReason, EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
     VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
-    FinalReport, Limits, Options, PropertyKind, Recorded, RunConfig, StartupOutcome, Stop, Verdict,
-    startup,
+    FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
 use warpspec_lir::interp::{Error as LirError, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
@@ -67,11 +66,8 @@ enum Declined {
     Feature,
     /// A limit of the engine, with its typed cause
     Resource(ResourceStop),
-    /// An active check the compiled search does not make, by its set and name
-    Uncompiled {
-        kind: CheckKind,
-        name: String,
-    },
+    /// A temporal PROPERTY the compiled search does not check
+    Uncompiled(String),
     Other(String),
     /// A defect the compiler reports, which no case expects
     Internal(String),
@@ -87,10 +83,7 @@ impl From<&DeclineReason> for Declined {
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             DeclineReason::ResourceLimit { stop, .. } => Declined::Resource(stop.clone()),
-            DeclineReason::UncompiledCheck { kind, name } => Declined::Uncompiled {
-                kind: *kind,
-                name: name.clone(),
-            },
+            DeclineReason::UncompiledTemporal { name } => Declined::Uncompiled(name.clone()),
             other => Declined::Other(format!("{other:?}")),
         }
     }
@@ -136,7 +129,8 @@ fn shape(core: &CoreProgram) -> Shape {
             | Action::Raise(_)
             | Action::Generate(_)
             | Action::If { .. }
-            | Action::ForEach { .. } => 1,
+            | Action::ForEach { .. }
+            | Action::Found => 1,
         }
     }
     Shape {
@@ -2977,6 +2971,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         }],
         invariants: vec![],
         view: None,
+        live: None,
         sites: vec![site.clone()],
         temps,
     };
@@ -3755,18 +3750,21 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
 }
 
 const WATCHED: &str = r#"---- MODULE Watched ----
-EXTENDS Naturals
+EXTENDS Naturals, TLC
+CONSTANTS a, b
 VARIABLE x
 Init == x = 0
 Next == x' = (x + 1) % 3
 Never == [](x # 2)
-NeverStep == [][x' # 2]_x
+Two == <>[](x = 2)
+Key == x
+Sym == Permutations({a, b})
 ====
 "#;
 
 #[test]
 fn a_promoted_property_stays_in_the_compiled_invariants() {
-    let cfg = "INIT Init\nNEXT Next\nPROPERTY Never\n";
+    let cfg = "CONSTANTS a = a b = b\nINIT Init\nNEXT Next\nPROPERTY Never\n";
     let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
     let probe = run("watched_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
     assert_eq!(
@@ -3789,21 +3787,22 @@ fn a_promoted_property_stays_in_the_compiled_invariants() {
     assert_eq!(both(&ran).stop.as_deref(), Some("invariant 1"));
 }
 
-/// A probe may leave out a PROPERTY the compiled search does not make, and its module says so:
+/// A probe may leave out a PROPERTY the compiled search does not check, and its module says so:
 /// unwrapped and verified again for a verdict, it is refused, and a verdict's compile declines
 /// the check rather than leave it out
 #[test]
 fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
-    let cfg = "INIT Init\nNEXT Next\nPROPERTY NeverStep\n";
+    let cfg = "CONSTANTS a = a b = b\nINIT Init\nNEXT Next\nPROPERTY Two\nVIEW Key\nSYMMETRY Sym\n";
     let vars: Vars = |_| vec![(Sort::Int, int(0, 2))];
-    let probe = run("dropped_probe", WATCHED, cfg, vars, ModelPurpose::Probe);
-    assert_eq!(
-        reference(&probe).report.verdict,
-        Verdict::PropertyViolated {
-            kind: PropertyKind::Action,
-            property: "NeverStep".into(),
-        }
-    );
+    let run = |name, purpose| {
+        let extra = Extra {
+            view: Some(|_| vec![(Sort::Int, int(0, 2))]),
+            adjust: Some(|plan| plan.has_symmetry = true),
+            ..Extra::default()
+        };
+        run_with(name, WATCHED, cfg, vars, extra, purpose)
+    };
+    let probe = run("dropped_probe", ModelPurpose::Probe);
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
@@ -3814,20 +3813,8 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
         warpspec_lir::verify(p.clone().into_module()).err(),
         Some(warpspec_lir::VerifyError::DroppedChecks)
     );
-    let verdict = run(
-        "dropped_verdict",
-        WATCHED,
-        cfg,
-        vars,
-        ModelPurpose::VerdictReady,
-    );
-    assert_eq!(
-        verdict.core.err(),
-        Some(Declined::Uncompiled {
-            kind: CheckKind::Action,
-            name: "NeverStep".into()
-        })
-    );
+    let verdict = run("dropped_verdict", ModelPurpose::VerdictReady);
+    assert_eq!(verdict.core.err(), Some(Declined::Uncompiled("Two".into())));
 }
 
 const LARGE_SUBSET: &str = r#"---- MODULE LargeSubset ----

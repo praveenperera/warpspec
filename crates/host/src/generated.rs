@@ -960,6 +960,12 @@ pub fn node_reaches(node: &[u32], atom: u32, bit: &impl Fn(u32) -> bool) -> bool
 }
 
 impl LiveMeta {
+    /// Whether the PROPERTIES need TLC's liveness checker, not only checks on the initial
+    /// states and on each step. A request's `liveness` states the same of its model
+    pub fn checks_temporal(&self) -> bool {
+        self.on && (!self.checks.is_empty() || !self.solutions.is_empty() || !self.fair.is_empty())
+    }
+
     /// Whether this model has any safety-temporal check (`fair` empty and at least one check
     /// has an accepting sink node) that TLC checks mid-BFS in `LiveCheck.addNextState`
     pub fn has_safety_temporal(&self) -> bool {
@@ -6789,13 +6795,13 @@ pub mod gpu {
 }
 
 pub(crate) fn claim_refusal(
-    why: &'static str,
+    why: impl Into<String>,
     progress: warpspec_abi::wire::claim::Progress,
 ) -> warpspec_abi::wire::claim::SearchExit {
     use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop};
     SearchExit::Stopped(EngineStop {
         reason: Stop::Refusal {
-            reason: why.to_owned().try_into().expect("nonempty refusal"),
+            reason: why.into().try_into().expect("nonempty refusal"),
         },
         progress,
     })
@@ -6825,14 +6831,10 @@ impl WithModel for ClaimSearch<'_> {
         }
         let mut seen = Discoveries::<P>::new();
         // `prints` declares the search's prints alone, so Init's come from the model's start
-        let outcome = if request.liveness
-            || meta.runtime.is_some_and(|rt| rt.prints || crate::rt::start_prints(rt.start))
+        let outcome = if meta.runtime.is_some_and(|rt| rt.prints || crate::rt::start_prints(rt.start))
             || matches!(meta.init_replay, InitReplay::AllBeforeFirstCheck)
         {
-            claim_refusal(
-                "missing temporal, print or Init order evidence",
-                Progress::BeforeInit,
-            )
+            claim_refusal("missing print or Init order evidence", Progress::BeforeInit)
         } else {
             crate::check_order::original_search::<P>(&mut seen, request, self.storage)?
         };
@@ -6854,6 +6856,7 @@ impl WithModel for ClaimSearch<'_> {
             Registers::Unchanged {}
         };
         let index = seen.index;
+        let liveness = seen.liveness.take();
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else {
@@ -6867,7 +6870,8 @@ impl WithModel for ClaimSearch<'_> {
         }
         Ok(HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
-            .with_index(index))
+            .with_index(index)
+            .with_liveness(liveness))
     }
 }
 

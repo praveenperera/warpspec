@@ -785,12 +785,7 @@ fn lasso_recovery_and_view_successors_follow_tlc() {
         for backend in ["interp", "jit", "rustc", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{} on {backend}", case.name);
-            // the compiled searches check no temporal property
-            let Some(want) = case
-                .answer
-                .as_ref()
-                .filter(|_| !matches!(backend, "jit" | "rustc"))
-            else {
+            let Some(want) = case.answer.as_ref() else {
                 super::tableau_constants::refused(code, &v, &at);
                 continue;
             };

@@ -7,7 +7,7 @@
 #![allow(dead_code, reason = "each suite uses its own part of the harness")]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -20,8 +20,8 @@ use warpspec_gen::pipeline::lower::{LowerError, lower_raw};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    self, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
-    CompiledPackage, DeclineReason, EffectGrant,
+    self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
+    DeclineReason, EffectGrant,
 };
 use warpspec_interp::{
     InitStep, InitTotals, InvariantErrorAt, Limits, Options, Report, RunConfig, StartupOutcome,
@@ -29,6 +29,7 @@ use warpspec_interp::{
 };
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{ArenaFn, HostFn, Int, Ty};
+use warpspec_lir::meta::Liveness;
 use warpspec_lir::{Dialect, RunnerSource, VerifiedModule, emit_runner};
 
 /// The CPU verdict request every case compiles for, with the checker's runtime granted
@@ -54,7 +55,8 @@ pub enum Decline {
     Integer,
     Encoding(String),
     Interned,
-    Uncompiled(CheckKind, String),
+    DeviceLiveness,
+    Uncompiled(String),
 }
 
 impl From<&DeclineReason> for Decline {
@@ -74,7 +76,8 @@ impl From<&DeclineReason> for Decline {
             DeclineReason::ResourceLimit { .. } => Self::Resource,
             DeclineReason::UnboundedSet { .. } => Self::Set,
             DeclineReason::UnsupportedFeature { .. } => Self::Feature,
-            DeclineReason::UncompiledCheck { kind, name } => Self::Uncompiled(*kind, name.clone()),
+            DeclineReason::DeviceLiveness(_) => Self::DeviceLiveness,
+            DeclineReason::UncompiledTemporal { name } => Self::Uncompiled(name.clone()),
         }
     }
 }
@@ -521,6 +524,29 @@ impl Compiled {
                 assert_eq!(Some(counts), reference.counts, "{name}");
                 continue;
             }
+            // the PROPERTIES are the module's liveness tables', which this search never reads
+            let unseen = match &reference.end {
+                End::LivenessViolated(name) | End::PropertyViolated(name) => Some(Some(name)),
+                End::LivenessError | End::InitTemporalError => Some(None),
+                _ => None,
+            };
+            if let Some(property) = unseen {
+                // past where TLC stops this search may meet a later failure, except where the
+                // PROPERTIES are only read once it is done
+                if matches!(reference.end, End::LivenessViolated(_)) {
+                    assert_eq!(found.stop, None, "{name}");
+                }
+                let properties = self.properties();
+                assert!(!properties.is_empty(), "{name}: no PROPERTY is compiled");
+                if let Some(property) = property {
+                    assert!(properties.contains(property), "{name}: {properties:?}");
+                }
+                if matches!(reference.end, End::LivenessViolated(_)) {
+                    let counts = (found.distinct, found.generated, found.depth);
+                    assert_eq!(Some(counts), reference.counts, "{name}");
+                }
+                continue;
+            }
             let end = match found.stop {
                 None => End::Pass,
                 Some(FirstStop::Deadlock) => End::Deadlock,
@@ -549,6 +575,18 @@ impl Compiled {
                 );
             }
         }
+    }
+
+    /// Every PROPERTY the module's liveness tables check
+    pub fn properties(&self) -> BTreeSet<String> {
+        let Some(Liveness::Lowered(live)) = Liveness::of_module(&self.lir().live) else {
+            return BTreeSet::new();
+        };
+        let checked = live.init.into_iter().chain(live.action);
+        checked
+            .map(|(name, _)| name)
+            .chain(live.checks.into_iter().map(|c| c.property))
+            .collect()
     }
 
     /// The reachable states in the search's order, as the layout decodes them, on every module

@@ -1557,6 +1557,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                             fate: Fate::Kept,
                             predicate: Predicate::Violated {},
                         }),
+                        step: None,
                     }))
                 },
             );
@@ -1852,6 +1853,7 @@ Show == [n |-> x]"#,
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,
                         failure,
+                        step: None,
                     }))
                 },
             );
@@ -2033,6 +2035,7 @@ Show == [n |-> x]"#,
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,
                         failure,
+                        step: None,
                     }))
                 },
             );
@@ -2087,6 +2090,7 @@ Show == [n |-> x]"#,
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,
                         failure: ExpansionFault::Deadlock,
+                        step: None,
                     }))
                 },
             );

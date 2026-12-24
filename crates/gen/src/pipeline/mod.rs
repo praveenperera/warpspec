@@ -38,7 +38,7 @@ pub mod types;
 
 pub use survey::{GpuRefusal, Survey};
 pub use types::{
-    Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
+    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
     EffectSummary, ExprClass, FaultSite, FaultSiteId, LayoutPlan, ModelPurpose, OpFacts,
     ProbePlatform, RecursionKind, Sort, StateSchema, TempId, VarLayout, VarRepr, Width,
@@ -87,14 +87,15 @@ impl CompiledPackage {
         }
     }
 
-    /// Whether a run of the package checks temporal properties: its PROPERTIES need a liveness
-    /// pass, or its verdict module carries one, lowered or not. Every runner admits a claim
-    /// request's `liveness` against this alone
+    /// Whether a run of the package checks temporal properties: a PROPERTY needs TLC's
+    /// liveness checker, or the verdict module lost its liveness lowering. PROPERTIES that are
+    /// only state predicates on the initial states and `[][A]_v` conjuncts are checked by the
+    /// search itself. Every runner admits a claim request's `liveness` against this alone
     pub fn checks_liveness(&self) -> bool {
         self.plan().has_liveness
             || self
                 .lir()
-                .is_some_and(|m| !matches!(m.live, warpspec_lir::ir::Liveness::Off))
+                .is_some_and(|m| matches!(m.live, warpspec_lir::ir::Liveness::Unsupported(_)))
     }
 
     /// The verdict module sealed for the GPU emitters, when the package was compiled for a

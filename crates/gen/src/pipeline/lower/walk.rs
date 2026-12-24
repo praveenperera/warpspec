@@ -44,8 +44,8 @@ use super::state::{Field, eq, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::core_ir::{
-    Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite,
-    FaultSiteId, FoldPlan, FoldSource, Generated, Judge, SetOp, SetSource, Stmt, TempId,
+    Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
+    FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, Judge, SetOp, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
@@ -71,6 +71,21 @@ pub struct Lowering<'m> {
     pub symmetry: Option<&'m Group>,
     /// The temporaries read only as the set of a membership test
     pub tested: &'m HashSet<TempId>,
+}
+
+/// A bound's domain as its loop reads it
+enum Walked {
+    /// A set in its register form
+    Set(Rep, StagedLocal),
+    /// The integers from `lo` through `hi`
+    Interval { lo: StagedLocal, hi: StagedLocal },
+}
+
+/// The accumulator of a quantifier and the value that lets its loops go on
+#[derive(Clone, Copy)]
+struct Undecided<'a> {
+    acc: &'a StagedLocal,
+    open: bool,
 }
 
 /// The VIEW's block and the packed key its value is stored in
@@ -259,8 +274,11 @@ pub enum Role {
     Fault,
     /// The projection check on a kept initial state, before the runner owns an arena
     InitialView,
-    /// Invariant `code` of `invariants_hold`: a failing check answers its error code
-    Invariant(u32),
+    /// The check `code` stands for, an invariant or a PROPERTY of a pruned state: an error
+    /// answers the code flagged with what kind it is
+    Check(u32),
+    /// The liveness atom an error's code names: `live_atom_fault` answers which error it was
+    Atom(u32),
     /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
     /// passed the VIEW's checks when it was generated, and each initial state when lowered
     Fingerprint,
@@ -279,8 +297,43 @@ pub struct Cursor {
 #[derive(Clone)]
 pub struct SinkWalk {
     pub count: TypedLocal<u32>,
-    /// Whether a pruned successor is checked against the invariants, as TLC does
-    pub checking: bool,
+    /// The checks TLC makes on a pruned successor, none where the module leaves them out
+    pub pruned: Option<PrunedChecks>,
+}
+
+/// The checks TLC makes on a successor a CONSTRAINT prunes, in the order it makes them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrunedChecks {
+    /// Whether the edge of a successor that breaks no invariant answers to action properties
+    pub properties: bool,
+}
+
+/// The function answering the first action property a pruned edge breaks
+pub const PRUNED_PROPERTIES: &str = "pruned_properties";
+
+impl PrunedChecks {
+    /// The code of the first check the pruned edge from `s` to `t` breaks, 0 when none
+    pub fn code(
+        self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        t: &StagedLocal,
+    ) -> BuildResult<StagedVal> {
+        let code = b.let_val(
+            "check",
+            b.call("invariants_hold", vec![StagedArg::local_ref(t)])?,
+        )?;
+        if self.properties {
+            b.if_then(code.get().eq(StagedVal::u32(0))?, |b| {
+                let edge = b.call(
+                    PRUNED_PROPERTIES,
+                    vec![StagedArg::local_ref(s), StagedArg::local_ref(t)],
+                )?;
+                b.assign_local(&code, edge)
+            })?;
+        }
+        Ok(code.get())
+    }
 }
 
 /// A continuation of a value block: what the walk does with the value a block yields, where
@@ -299,6 +352,8 @@ pub struct Ctx<'m> {
     /// Whether the walk is past the point its successor was generated (its constraints and
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
+    /// Whether the innermost ENABLED being searched found a step, past which TLC looks no further
+    found: Option<TypedLocal<bool>>,
     temps: HashMap<TempId, (StagedLocal, Rep)>,
     /// The temporaries that hold a variable of the current state as it is
     reads: HashMap<TempId, VarId>,
@@ -327,6 +382,7 @@ impl<'m> Ctx<'m> {
             cursor,
             sink: None,
             generated: false,
+            found: None,
             temps: HashMap::new(),
             reads: HashMap::new(),
             domains: HashMap::new(),
@@ -380,6 +436,14 @@ impl<'m> Ctx<'m> {
                 self.guard_fail(b, c, Some(*site))
             }
             Stmt::Effect { effect, site } => self.effect(b, effect, site),
+            Stmt::Enabled { dst, search } => {
+                let found = b.let_typed(&format!("v{}", dst.0), TypedVal::lit(false))?;
+                let mut cx = self.clone();
+                cx.found = Some(found.clone());
+                carry(|k| b.block(|b| k.hold(cx.action(b, search))))?;
+                let local = b.let_val("enabled", found.get().into_val())?;
+                self.bind(*dst, local, Rep::Bool)
+            }
             Stmt::If {
                 cond,
                 join,
@@ -419,7 +483,11 @@ impl<'m> Ctx<'m> {
                 self.bind(*acc, local.clone(), rep.clone())?;
                 match plan {
                     FoldPlan::Quantifier { forall, plan } => {
-                        self.plan(b, &plan.bounds, &|cx, b| {
+                        let until = Undecided {
+                            acc: &local,
+                            open: *forall,
+                        };
+                        self.plan(b, &plan.bounds, Some(until), &|cx, b| {
                             let open = local.get().eq(StagedVal::bool(*forall))?;
                             carry(|k| {
                                 b.if_then(open, |b| k.hold(cx.fold_step(b, body, &local, &rep)))
@@ -427,7 +495,7 @@ impl<'m> Ctx<'m> {
                         })
                     }
                     FoldPlan::Value { source, .. } => match source {
-                        FoldSource::Members(plan) => self.plan(b, &plan.bounds, &|cx, b| {
+                        FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
                             cx.fold_step(b, body, &local, &rep)
                         }),
                         FoldSource::Copies { count, invalid } => {
@@ -496,31 +564,68 @@ impl<'m> Ctx<'m> {
     }
 
     /// Runs `body` once per context of `bounds`, the first bound varying fastest, each domain
-    /// read before any loop runs
+    /// read before any loop runs. A quantifier's `until` ends an interval's loop, which no
+    /// universe bounds, as soon as it is decided
     fn plan(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         bounds: &[Bound],
+        until: Option<Undecided<'_>>,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
         let mut doms = Vec::with_capacity(bounds.len());
         for bound in bounds {
-            let rep = self.rep_of(&bound.domain)?;
-            let domain = self.operand(&bound.domain, &rep)?;
-            doms.push((bound.elem, rep, b.let_val("dom", domain)?));
+            let walked = match &bound.domain {
+                Domain::Set(set) => {
+                    let rep = self.rep_of(set)?;
+                    let domain = self.operand(set, &rep)?;
+                    Walked::Set(rep, b.let_val("dom", domain)?)
+                }
+                Domain::Interval { lo, hi } => {
+                    let lo = b.let_val("lo", self.int(lo)?)?;
+                    let hi = b.let_val("hi", self.int(hi)?)?;
+                    Walked::Interval { lo, hi }
+                }
+            };
+            doms.push((bound.elem, walked));
         }
-        self.nest(b, &doms, body)
+        self.nest(b, &doms, until, body)
     }
 
     /// The loops over `doms`, the last outermost
     fn nest(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
-        doms: &[(TempId, Rep, StagedLocal)],
+        doms: &[(TempId, Walked)],
+        until: Option<Undecided<'_>>,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
-        let Some(((elem, set, mask), inner)) = doms.split_last() else {
+        let Some(((elem, walked), inner)) = doms.split_last() else {
             return body(self, b);
+        };
+        let (set, mask) = match walked {
+            Walked::Set(rep, value) => (rep, value),
+            Walked::Interval { lo, hi } => {
+                let mut x = self.clone();
+                return carry(|held| {
+                    // the cursor stops on `hi` itself, as one past it may be no integer
+                    let more = b.let_val("more", lo.get().le(hi.get())?)?;
+                    let next = b.let_val("next", lo.get())?;
+                    let go = match until {
+                        Some(Undecided { acc, open }) => {
+                            more.get().and(acc.get().eq(StagedVal::bool(open))?)?
+                        }
+                        None => more.get(),
+                    };
+                    b.while_loop(go, |b| {
+                        let i = b.let_val(&format!("v{}", elem.0), next.get())?;
+                        b.assign_local(&more, i.get().lt(hi.get())?)?;
+                        b.assign_local(&next, i.get().wrapping_add(StagedVal::i64(1))?)?;
+                        held.hold(x.bind(*elem, i, Rep::Int))?;
+                        held.hold(x.nest(b, inner, until, body))
+                    })
+                });
+            }
         };
         if let Rep::Members(member, _) = set {
             let mut x = self.clone();
@@ -529,7 +634,7 @@ impl<'m> Ctx<'m> {
                     let v = mask.get().field(1)?.index(i)?;
                     let local = b.let_val(&format!("v{}", elem.0), v)?;
                     held.hold(x.bind(*elem, local, (**member).clone()))?;
-                    held.hold(x.nest(b, inner, body))
+                    held.hold(x.nest(b, inner, until, body))
                 })
             });
         }
@@ -551,7 +656,7 @@ impl<'m> Ctx<'m> {
                     let v = x.member(*k, &i)?;
                     let local = b.let_val(&format!("v{}", elem.0), v)?;
                     held.hold(x.bind(*elem, local, rep))?;
-                    held.hold(x.nest(b, inner, body))
+                    held.hold(x.nest(b, inner, until, body))
                 })
             })
         })
@@ -608,7 +713,7 @@ impl<'m> Ctx<'m> {
                 // each alternative starts from the same point, and sees nothing another bound
                 for x in xs {
                     let mut cx = self.clone();
-                    carry(|k| b.block(|b| k.hold(cx.action(b, x))))?;
+                    self.searching(b, &mut |b| carry(|k| b.block(|b| k.hold(cx.action(b, x)))))?;
                 }
                 Ok(())
             }
@@ -623,8 +728,15 @@ impl<'m> Ctx<'m> {
                     )
                 })
             }
-            Action::ForEach { plan, body } => {
-                self.plan(b, &plan.bounds, &|cx, b| cx.action(b, body))
+            Action::ForEach { plan, body } => self.plan(b, &plan.bounds, None, &|cx, b| {
+                let mut inner = cx.clone();
+                cx.searching(b, &mut |b| inner.action(b, body))
+            }),
+            Action::Found => {
+                let Some(found) = &self.found else {
+                    return bug("a witness outside an ENABLED");
+                };
+                Ok(b.assign_typed(found, TypedVal::lit(true))?)
             }
             Action::Generate(Generated::Incomplete { .. }) => self.incomplete(b),
             Action::Generate(Generated::Complete { state, judge }) => {
@@ -632,6 +744,19 @@ impl<'m> Ctx<'m> {
                 self.judge(b, judge)
             }
         }
+    }
+
+    /// Runs `body` unless the ENABLED being searched found its step already
+    fn searching(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>) -> LR<()>,
+    ) -> LR<()> {
+        let Some(found) = &self.found else {
+            return body(b);
+        };
+        let open = found.get().into_val().logical_not()?;
+        carry(|k| b.if_then(open, |b| k.hold(body(b))))
     }
 
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
@@ -720,18 +845,15 @@ impl<'m> Ctx<'m> {
                     self.view_checks(b)?;
                     return Ok(b.sink_emit(t.get())?);
                 }
-                if !sink.checking {
+                let Some(checks) = sink.pruned else {
                     return Ok(());
-                }
+                };
                 // TLC checks the invariants on a successor the constraints prune, and stops
                 // at the first it breaks
-                let code = b.let_val(
-                    "pruned_code",
-                    b.call("invariants_hold", vec![StagedArg::local_ref(t)])?,
-                )?;
+                let code = checks.code(b, &self.s, t)?;
                 carry(|k| {
-                    b.if_then(code.get().ne(StagedVal::u32(0))?, |b| {
-                        b.sink_pruned(code.get())?;
+                    b.if_then(code.clone().ne(StagedVal::u32(0))?, |b| {
+                        b.sink_pruned(code)?;
                         k.hold(self.leave_search(b))
                     })
                 })
@@ -761,7 +883,7 @@ impl<'m> Ctx<'m> {
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
-            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+            Role::InitialView | Role::Check(_) | Role::Atom(_) | Role::Fingerprint => {
                 bug("a successor outside a slot walk")
             }
         }
@@ -790,7 +912,7 @@ impl<'m> Ctx<'m> {
             // the host reads an incomplete successor from its site, as an encoding check
             // whose error is TLC's
             Role::Fault => Ok(b.ret(StagedVal::u32(warpspec_abi::FAULT_OVERFLOW))?),
-            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+            Role::InitialView | Role::Check(_) | Role::Atom(_) | Role::Fingerprint => {
                 bug("a successor outside a slot walk")
             }
         }
@@ -871,10 +993,12 @@ impl<'m> Ctx<'m> {
         self.block_then(b, view.body, &fits)
     }
 
-    /// Fails invariant `code`'s walk where the Boolean the block yields is false
-    pub fn invariant(
+    /// Fails check `code`'s walk where the Boolean the block yields is false: an invariant's on
+    /// `s`, or a PROPERTY's on the step from `s` to `t`
+    pub fn check(
         l: &'m Lowering<'m>,
         s: StagedLocal,
+        t: Option<StagedLocal>,
         b: &mut BlockBuilder<'_, '_>,
         body: &Block,
         code: u32,
@@ -883,7 +1007,18 @@ impl<'m> Ctx<'m> {
             let x = cx.boolean(v)?;
             Ok(b.guard(x, |b| b.ret(StagedVal::u32(code)))?)
         };
-        Self::new(l, Role::Invariant(code), s, None, None).block_then(b, body, &holds)
+        Self::new(l, Role::Check(code), s, t, None).block_then(b, body, &holds)
+    }
+
+    /// Lowers `body`, one of a property's or a temporal atom's, handing its truth value to
+    /// `then`
+    pub fn truth(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        body: &Block,
+        then: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
+    ) -> LR<()> {
+        self.block_then(b, body, &|cx, b, v| Ok(then(b, cx.boolean(v)?)?))
     }
 
     /// Fails the walk at `site` where `ok` does not hold
@@ -936,7 +1071,8 @@ impl<'m> Ctx<'m> {
             }
             Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
-            Role::Invariant(code) => {
+            Role::Atom(code) => Ok(b.ret(StagedVal::u32(code))?),
+            Role::Check(code) => {
                 let flag = if kind.is_encoding_limit() {
                     warpspec_abi::INV_OVERFLOW
                 } else {
@@ -1226,11 +1362,15 @@ impl<'m> Ctx<'m> {
         let u = self.u();
         match e {
             CoreExpr::Val(v) => self.operand(v, rep),
-            // the verifier refuses a primed read: a successor's values are the operands its
-            // generation names
-            CoreExpr::ReadPrime(_) => bug("a primed read in verified Core"),
-            CoreExpr::ReadVar(x) => {
-                let state = self.s.get();
+            CoreExpr::ReadVar(x) | CoreExpr::ReadPrime(x) => {
+                let state = match (e, &self.t) {
+                    (CoreExpr::ReadPrime(_), Some(t)) => t.get(),
+                    // the verifier allows a primed read only over an edge, whose end is `t`
+                    (CoreExpr::ReadPrime(_), None) => {
+                        return bug("a primed read outside an edge");
+                    }
+                    _ => self.s.get(),
+                };
                 let (Some(f), Some(r)) =
                     (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
                 else {
@@ -1659,7 +1799,7 @@ impl<'m> Ctx<'m> {
             }
             SetSource::Comprehension { kind, plan, body } => {
                 let mut cx = self.clone();
-                cx.plan(b, &plan.bounds, &|cx, b| {
+                cx.plan(b, &plan.bounds, None, &|cx, b| {
                     cx.block_then(b, body, &|cx, b, v| match kind {
                         Collect::Map => cx.insert(b, &out, rep, cx.operand(v, e)?),
                         Collect::Filter => {

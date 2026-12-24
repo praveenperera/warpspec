@@ -182,13 +182,13 @@ fn execute(
     };
     let uses_intern = package.layout().uses_intern();
     let (init_generated, unsupported_walk) = {
-        let meta = &package
+        let lir = package
             .lir()
-            .ok_or_else(|| Stop::Fault("probe in simulation".into()))?
-            .meta;
+            .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
+        let checks_properties = !matches!(lir.live, warpspec_lir::ir::Liveness::Off);
         (
-            meta.init_generated,
-            package.checks_liveness() || !meta.walkable_init(),
+            lir.meta.init_generated,
+            package.checks_liveness() || checks_properties || !lir.meta.walkable_init(),
         )
     };
     if unsupported_walk {

@@ -395,8 +395,7 @@ fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
             let (p, cfg) = write_spec(dir.path(), "M", &spec(c), CFG);
             let (code, v) = check(&p, &cfg, backend, &["--no-cache".to_string()]);
             let at = format!("{} on {backend}", c.name);
-            // forced compiled runs cannot lower temporal properties yet
-            if matches!(backend, "jit" | "rustc") || matches!(c.outcome, Outcome::Tautology) {
+            if matches!(c.outcome, Outcome::Tautology) {
                 refused(code, &v, &at);
                 continue;
             }
@@ -639,7 +638,7 @@ fn an_action_atom_that_prints_writes_and_raises_once_keeps_tlc_s_answer() {
     for backend in ["interp"].into_iter().chain(BACKENDS) {
         let (code, v) = check(&spec, &cfg, backend, &["--no-cache".into()]);
         let at = backend;
-        // the compiled search checks no temporal property
+        // the compiled search checks no temporal PROPERTY that prints
         if matches!(backend, "jit" | "rustc") {
             refused(code, &v, at);
             continue;
@@ -676,7 +675,7 @@ Prop == [][](ToString(x) = "{2}")
     );
     for backend in ["interp"].into_iter().chain(BACKENDS) {
         let (code, v) = check(&spec, &cfg, backend, &["--no-cache".into()]);
-        // the compiled search checks no temporal property
+        // no compiled search keeps the Java class a set's text depends on
         if matches!(backend, "jit" | "rustc") {
             refused(code, &v, backend);
             continue;

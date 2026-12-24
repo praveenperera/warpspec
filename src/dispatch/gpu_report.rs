@@ -20,7 +20,7 @@ use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::survey::{JavaOverride, OpId, OverrideEffect};
 use warpspec_gen::pipeline::types::{Budget, EncodingLimit};
 use warpspec_gen::pipeline::{
-    CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
 };
 use warpspec_interp::{
     self as interp, CompilerInput, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, Registers,
@@ -305,6 +305,15 @@ impl Report<'_> {
             }
         };
         found.extend(eligibility::view(&input));
+        if self.walks
+            && let Some(why) = eligibility::walk_liveness(&input)
+        {
+            let at = why
+                .subject
+                .as_ref()
+                .and_then(|s| places.definition(&s.name));
+            found.push(why.at(at));
+        }
         let mut constraints = ConstraintNames::default();
         // the `_POSSIBLE` predicates above are what adds constraints with no name and has the
         // finalizers read the registers
@@ -395,15 +404,11 @@ impl Report<'_> {
         };
         let hint = hint(&reason);
         let at = match &reason {
-            DeclineReason::UncompiledCheck { kind, name } => {
-                let blocker = match kind {
-                    CheckKind::Temporal => eligibility::temporal(name),
-                    CheckKind::Init | CheckKind::Invariant | CheckKind::Action => {
-                        eligibility::compile_error(reason.clone())
-                    }
-                };
-                return blocker.at(places.definition(name));
+            DeclineReason::UncompiledTemporal { name } => {
+                return eligibility::compile_error(reason.clone()).at(places.definition(name));
             }
+            // the refusal says what to change itself
+            DeclineReason::DeviceLiveness(_) => return eligibility::compile_error(reason),
             DeclineReason::InternedHandle {
                 variable: Some((_, name)),
             }
@@ -562,7 +567,8 @@ fn hint(reason: &DeclineReason) -> String {
         | DeclineReason::ResourceLimit { .. }
         | DeclineReason::UnboundedSet { .. }
         | DeclineReason::UnsupportedFeature { .. }
-        | DeclineReason::UncompiledCheck { .. } => String::new(),
+        | DeclineReason::DeviceLiveness(_)
+        | DeclineReason::UncompiledTemporal { .. } => String::new(),
     }
 }
 

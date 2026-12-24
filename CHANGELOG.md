@@ -29,6 +29,9 @@
 - A definition that uses another module's `LOCAL` definition named like a state variable is no longer computed at startup, as in TLC, so its `PrintT` prints only where it is used.
 - `--gpu-report` works again with the new compiler. It lists every PROPERTY, variable and runtime operator the GPU cannot check, with its place in the spec, and never writes a file or starts a process.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU instead of stopping with a fault. `--gpu` stops with the reason.
+- `--cpu-backend jit` and `--cpu-backend rustc` check `PROPERTIES` again with the new compiler: initial, `[][A]_v` and temporal properties, `WF_` and `SF_` fairness and `ENABLED`. The state graph can move to disk with `--spill` or `WARPSPEC_LIVE_SPILL_RAM`. A property they cannot compile goes to the interpreter under automatic selection.
+- Metal and CUDA check temporal `PROPERTIES` again. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and the liveness pass runs direct PTX kernels. Checks the GPU cannot order or hold go to the CPU, and `--gpu` stops with the reason.
+- `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
 
 ## [0.5.0] - 2026-12-13
 

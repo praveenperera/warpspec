@@ -8,31 +8,34 @@
 //! stream gives. A full buffer is a stop with no answer. Anything the device, its metadata or
 //! its trace cannot establish is a typed [`DeviceStop`], never a guessed field
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::DerefMut;
 
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{ClosingTotals, InitPrefix, WorkerStop};
+use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{
-    Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, ClaimError, Emission,
-    EngineStop, ExitClaim, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit,
-    InitFault, InitTail, InitialCheck, PartialState, Predicate, Progress, SearchExit,
-    Stop as ClaimStop, SuccessorCheck, Visit,
+    Acceptance, Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, Check,
+    ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
+    ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
+    Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop, SuccessorCheck,
+    TemporalStatus, Visit,
 };
 use warpspec_abi::{
     DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, classify_site,
 };
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
+use warpspec_gpu::live::{ProductWalk, Verdict as LiveVerdict};
 use warpspec_gpu::trace::OrderedRecordError;
-use warpspec_gpu::{Inconsistency, SearchError, Totals};
-use warpspec_lir::meta::{ERR_INIT_VIEW, InitCutoff, Stop};
+use warpspec_gpu::{Inconsistency, LiveError, SearchError, Totals};
+use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
-    Admission, BeforeInsertion, Candidate, Edge, Expand, OrderedEnd, OrderedPath,
-    reconstruct_ordered,
+    Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, OrderedEnd, OrderedPath,
+    reconstruct_graph, reconstruct_ordered,
 };
 
 use super::sim::{WalkDecline, WalkMismatch};
@@ -107,6 +110,9 @@ pub enum DeviceStop {
     Evidence(Evidence),
     /// A walk ended on evidence the GPU's kernels cannot give
     Walk(WalkDecline),
+    /// A model with PROPERTIES met a failure whose place in TLC's order the liveness pass
+    /// keeps no record of
+    Liveness(String),
     /// Claim admission rejected the evidence
     Claim(ClaimError),
 }
@@ -216,9 +222,6 @@ impl DeviceStop {
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
             Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(cpu_blocker(Kind::Capacity, e)),
-            Self::Request(Mismatch::Liveness) => {
-                Some(cpu_blocker(Kind::Liveness, Mismatch::Liveness))
-            }
             Self::Metadata(Metadata::Checks(checks)) => Some(checks.blocker("GPU")),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no
             // effects, so automatic mode can fall back to the CPU safely
@@ -232,6 +235,8 @@ impl DeviceStop {
             }
             // walks have no effects, so the CPU can walk the same behaviors again
             Self::Walk(why) => Some(cpu_blocker(Kind::UnsupportedConstruct, why)),
+            // the pass reads and writes only the device, so the CPU can check the model again
+            Self::Liveness(why) => Some(cpu_blocker(Kind::Liveness, why)),
             Self::Driver(_)
             | Self::Claim(_)
             | Self::Evidence(
@@ -249,6 +254,7 @@ impl DeviceStop {
                 | Evidence::UnnamedActionConstraint(_)
                 | Evidence::Index
                 | Evidence::Site(_)
+                | Evidence::Lasso(_)
                 | Evidence::UnknownRaised,
             )
             | Self::Metadata(
@@ -258,6 +264,7 @@ impl DeviceStop {
                 Mismatch::Search(_)
                 | Mismatch::Words { .. }
                 | Mismatch::Deadlock { .. }
+                | Mismatch::Liveness
                 | Mismatch::Storage
                 | Mismatch::Backend { .. }
                 | Mismatch::Package
@@ -292,6 +299,7 @@ impl fmt::Display for DeviceStop {
             Self::Request(m) => write!(f, "{m}"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Walk(w) => write!(f, "{w}"),
+            Self::Liveness(why) => f.write_str(why),
             Self::Claim(e) => write!(f, "{e}"),
         }
     }
@@ -338,6 +346,8 @@ pub enum Evidence {
     Index,
     /// An overflow site no encoding stop can name
     Site(u64),
+    /// The liveness pass's cycle is not one of the ordered search, for the reason given
+    Lasso(&'static str),
     /// A failure whose raised kind is unknown
     UnknownRaised,
 }
@@ -385,6 +395,7 @@ impl fmt::Display for Evidence {
             Self::UnnamedActionConstraint(i) => write!(f, "no ACTION_CONSTRAINT {}", i + 1),
             Self::Index => f.write_str("a check index past the claim's range"),
             Self::Site(s) => write!(f, "overflow site {s:#x} names no encoding stop"),
+            Self::Lasso(why) => write!(f, "checker error: the GPU's temporal counterexample {why}"),
             Self::UnknownRaised => f.write_str("an evaluation error of unknown kind"),
         }
     }
@@ -474,9 +485,77 @@ impl From<Disagreement> for DeviceStop {
     }
 }
 
+/// The size of the state graph a drained search found, which the liveness pass records
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphSize {
+    /// Distinct states
+    pub states: u64,
+    /// Steps Next generated that the constraints kept
+    pub edges: u64,
+}
+
+/// How the liveness pass over a drained search ended
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PassEnd {
+    /// Every PROPERTY holds
+    Holds,
+    /// This check fails on a fair accepting cycle
+    Cycle { check: usize, walk: ProductWalk },
+    /// A PROPERTY fails or raises on a state or step, in a place among TLC's checks the pass
+    /// keeps no record of
+    Unordered(String),
+    /// The recording met a failure the search it repeats did not
+    Contradicted,
+}
+
+impl From<LiveVerdict> for PassEnd {
+    fn from(verdict: LiveVerdict) -> Self {
+        match verdict {
+            LiveVerdict::Holds => Self::Holds,
+            LiveVerdict::Temporal { check, walk, .. } => Self::Cycle { check, walk },
+            LiveVerdict::AtomError(e) => Self::atom_error(&e.atom),
+            LiveVerdict::InitialViolated { property, .. } => Self::initial(&property),
+            LiveVerdict::Unordered(why) => Self::unordered(&why),
+            LiveVerdict::Stopped(_) => Self::Contradicted,
+        }
+    }
+}
+
+impl PassEnd {
+    pub(super) fn atom_error(atom: &str) -> Self {
+        Self::Unordered(format!(
+            "evaluating the liveness atom {atom} raised an error, whose kind and place the GPU liveness pass does not record"
+        ))
+    }
+
+    pub(super) fn unordered(why: &str) -> Self {
+        Self::Unordered(format!(
+            "the GPU liveness pass cannot tell which failure TLC reports first: {why}"
+        ))
+    }
+
+    pub(super) fn initial(property: &str) -> Self {
+        Self::Unordered(format!(
+            "property {property} fails on an initial state, which the GPU liveness pass does not claim"
+        ))
+    }
+}
+
+/// How a liveness pass that gave no verdict settles
+pub fn live_stop(error: LiveError) -> DeviceStop {
+    match error {
+        LiveError::Device(m) => DeviceStop::Device(m),
+        LiveError::Load(m) => DeviceStop::Load(m),
+        LiveError::TooLarge(m) => DeviceStop::Memory(m),
+        e @ LiveError::TableFull { .. } => DeviceStop::Memory(e.to_string()),
+        LiveError::Failed(m) => DeviceStop::Driver(m),
+    }
+}
+
 /// Settles a run on its admitted request: the device's search result, and the tracer that
 /// shows or walks its trace, which is called only when the claim needs it. The one owner of
-/// how a device's report becomes a claim
+/// how a device's report becomes a claim. A model with PROPERTIES settles only with its
+/// liveness pass, through [`settle_with`]
 pub fn settle<X: Expand>(
     request: &DeviceRequest<'_>,
     search: Result<PlainOutcome, SearchError>,
@@ -485,16 +564,23 @@ pub fn settle<X: Expand>(
 where
     X::Error: TraceExpandError,
 {
-    settle_with(request, search, || Ok(tracer))
+    settle_with(
+        request,
+        search,
+        || Ok(tracer),
+        |_| Err(DeviceStop::Request(Mismatch::Liveness)),
+    )
 }
 
 /// `settle`, opening the tracer only for an end the ordered walk settles, after every check
 /// that needs none: a run whose kernels have no tracer compiled yet calls `open` at most
-/// once, and its failure settles as the search's own would
+/// once, and its failure settles as the search's own would. `pass` checks the PROPERTIES of a
+/// model that has them over the graph of a drained search
 pub fn settle_with<T, O>(
     request: &DeviceRequest<'_>,
     search: Result<PlainOutcome, SearchError>,
     open: O,
+    pass: impl FnOnce(GraphSize) -> Result<PassEnd, DeviceStop>,
 ) -> Result<DeviceExit, DeviceStop>
 where
     T: DerefMut,
@@ -541,8 +627,27 @@ where
             {
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             }
-            let roots = ordered_roots(request, &mut *open()?, totals.initial, seeded)?;
-            finished(request, totals, roots)
+            let pass = if meta.live() {
+                pass(GraphSize {
+                    states: totals.distinct,
+                    edges: outcome.totals.gen_in.saturating_sub(kept),
+                })?
+            } else {
+                PassEnd::Holds
+            };
+            match pass {
+                PassEnd::Holds => {
+                    let roots = ordered_roots(request, &mut *open()?, totals.initial, seeded)?;
+                    finished(request, totals, roots)
+                }
+                PassEnd::Cycle { check, walk } => {
+                    lasso(request, totals, check, &walk, &mut *open()?)
+                }
+                PassEnd::Unordered(why) => return Err(DeviceStop::Liveness(why)),
+                PassEnd::Contradicted => {
+                    return Err(Evidence::Lasso("met a check the drained search passed").into());
+                }
+            }
         }
         PlainEnd::Capacity { kind, partial } => stopped(
             request,
@@ -578,6 +683,13 @@ where
             }
             if stop.err & ERR_INIT_VIEW != 0 {
                 return Err(Evidence::InitView.into());
+            }
+            // a PROPERTY may fail before this check, and TLC's liveness step after it decides
+            // how TLC reports it
+            if meta.live() {
+                return Err(DeviceStop::Liveness(
+                    "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own".into(),
+                ));
             }
             let mut tracer = open()?;
             if tracer.action_ids().is_empty() {
@@ -711,6 +823,178 @@ where
     Ok(roots)
 }
 
+/// The claim of a fair accepting cycle, over the whole search in TLC's order
+fn lasso<X: Expand>(
+    request: &DeviceRequest<'_>,
+    totals: WorkerStop,
+    check: usize,
+    walk: &ProductWalk,
+    tracer: &mut X,
+) -> Result<DeviceExit, DeviceStop>
+where
+    X::Error: TraceExpandError,
+{
+    if tracer.action_ids().is_empty() {
+        return Err(Evidence::DisplayOnly.into());
+    }
+    // admission refuses such a model already, and a cycle of the finished graph is never the
+    // finite behavior TLC reports, so no request that got past it may settle as one either
+    if request
+        .meta()
+        .live_meta()
+        .is_some_and(|live| live.has_safety_temporal())
+    {
+        return Err(DeviceStop::Metadata(Metadata::Checks(
+            ChecksRefusal::SafetyTemporal,
+        )));
+    }
+    let graph = reconstruct_graph(tracer, request.trace_limit().get())
+        .map_err(trace_error)?
+        .ok_or(Disagreement::EarlyFailure)?;
+    let ordered = graph
+        .counts
+        .ok_or(Evidence::Lasso("leaves an empty graph"))?;
+    if ordered != totals {
+        return Err(Disagreement::Counts {
+            claimed: ClosingTotals::Bfs(totals),
+            ordered,
+        }
+        .into());
+    }
+    let property = request
+        .meta()
+        .live_meta()
+        .and_then(|live| live.checks.get(check))
+        .and_then(|c| NonEmpty::try_from(c.property.clone()).ok())
+        .ok_or(Evidence::Lasso("names no temporal check"))?;
+    let lasso = product_lasso(
+        Check {
+            index: u32::try_from(check).map_err(|_| Evidence::Index)?,
+            name: property,
+        },
+        walk,
+        &graph.roots,
+        &graph.rows,
+    )
+    .map_err(Evidence::Lasso)?;
+    let roots = passed_roots(&graph.roots)?;
+    let rows = passed_rows(&graph.rows)?;
+    let claim = ExitClaim::new(
+        request.claim().clone(),
+        SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+            history: History { roots, rows },
+            lasso,
+            status: TemporalStatus::Complete,
+        })),
+    )
+    .map_err(DeviceStop::Claim)?;
+    Ok(DeviceExit {
+        device: None,
+        claim,
+        progress: None,
+    })
+}
+
+/// The walk with the build of Next that makes each step, or why the search holds no such
+/// walk. A step from a state to itself is claimed as stuttering, which every behavior may do
+/// whether or not Next makes it
+fn product_lasso(
+    property: Check,
+    walk: &ProductWalk,
+    roots: &[Initial],
+    rows: &[Vec<Edge>],
+) -> Result<Lasso, &'static str> {
+    fn found(c: &Candidate<Admission>) -> Option<&[u64]> {
+        match c {
+            Candidate::Kept {
+                state,
+                key: Admission::New,
+                ..
+            } => Some(state),
+            _ => None,
+        }
+    }
+    // discoveries number the new initial states, then each row's new successors
+    let discovered: HashMap<&[u64], usize> = roots
+        .iter()
+        .map(|r| &r.result)
+        .chain(rows.iter().flatten().map(|e| &e.result))
+        .filter_map(found)
+        .enumerate()
+        .map(|(id, state)| (state, id))
+        .collect();
+    let (first, _) = walk.nodes.first().ok_or("has no state")?;
+    if walk.close >= walk.nodes.len() {
+        return Err("has no cycle");
+    }
+    let initial = roots
+        .iter()
+        .find(|r| found(&r.result) == Some(first))
+        .ok_or("starts at no initial state")?
+        .ordinal;
+    let nodes = walk
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (state, tableau))| {
+            let (to, _) = walk.nodes.get(i + 1).unwrap_or(&walk.nodes[walk.close]);
+            let edge = if to == state {
+                ClaimEdge::Stutter {}
+            } else {
+                let row = discovered
+                    .get(state.as_slice())
+                    .and_then(|&id| rows.get(id))
+                    .ok_or("passes a state the search never expanded")?;
+                let build = row
+                    .iter()
+                    .find(|e| matches!(&e.result, Candidate::Kept { state, .. } if state == to))
+                    .ok_or("takes a step Next does not make")?;
+                ClaimEdge::Real {
+                    occurrence: build.claim_occurrence(),
+                }
+            };
+            Ok(Node {
+                state: state.clone(),
+                tableau: *tableau,
+                edge,
+            })
+        })
+        .collect::<Result<_, &'static str>>()?;
+    let witnesses: Vec<u64> = walk.witnesses.iter().map(|&i| i as u64).collect();
+    Ok(Lasso {
+        property,
+        initial,
+        nodes,
+        close_to: walk.close as u64,
+        acceptance: if witnesses.is_empty() {
+            Acceptance::Unconditional {}
+        } else {
+            Acceptance::Sets { witnesses }
+        },
+    })
+}
+
+fn passed_roots(roots: &[Initial]) -> Result<Vec<ClaimCandidate>, DeviceStop> {
+    roots.iter().map(|r| passed(&r.result)).collect()
+}
+
+/// Complete rows, every one of whose builds passed
+fn passed_rows(rows: &[Vec<Edge>]) -> Result<Vec<Expansion>, DeviceStop> {
+    rows.iter()
+        .enumerate()
+        .map(|(parent, row)| {
+            Ok(Expansion {
+                parent: parent as u64,
+                visit: Visit::Dequeue,
+                emissions: row
+                    .iter()
+                    .map(|e| Ok(emission(e, passed(&e.result)?)))
+                    .collect::<Result<_, DeviceStop>>()?,
+            })
+        })
+        .collect()
+}
+
 /// What the first serial failure is: a check the claim names, or a value outside the encoding
 pub(super) enum Failure<T> {
     Check { check: T, bits: u64 },
@@ -834,7 +1118,7 @@ fn ordered(
         .into());
     }
     let exit = match outcome {
-        Settled::Answer(exit) => exit,
+        Settled::Answer(exit) => *exit,
         Settled::Encoding(site) => {
             let site = NonZeroU64::new(site)
                 .filter(|s| {
@@ -875,7 +1159,7 @@ fn ordered(
 }
 
 enum Settled {
-    Answer(BfsExit),
+    Answer(Box<BfsExit>),
     Encoding(u64),
 }
 
@@ -884,7 +1168,7 @@ fn settled<T>(
     answer: impl FnOnce(T) -> BfsExit,
 ) -> Result<(Settled, u64), DeviceStop> {
     Ok(match failure {
-        Failure::Check { check, bits } => (Settled::Answer(answer(check)), bits),
+        Failure::Check { check, bits } => (Settled::Answer(Box::new(answer(check))), bits),
         Failure::Encoding { site, bits } => (Settled::Encoding(site), bits),
     })
 }
@@ -1007,26 +1291,12 @@ fn expansion_failure(
     request: &DeviceRequest<'_>,
     path: &OrderedPath,
 ) -> Result<(Settled, u64), DeviceStop> {
-    let roots = path
-        .roots()
-        .iter()
-        .map(|r| passed(&r.result))
-        .collect::<Result<Vec<_>, _>>()?;
+    let roots = passed_roots(path.roots())?;
     let (last, before) = path
         .rows()
         .split_last()
         .ok_or(Evidence::Ordered("a successor failure with no expansion"))?;
-    let mut rows = Vec::with_capacity(path.rows().len());
-    for (parent, row) in before.iter().enumerate() {
-        rows.push(Expansion {
-            parent: parent as u64,
-            visit: Visit::Dequeue,
-            emissions: row
-                .iter()
-                .map(|e| Ok(emission(e, passed(&e.result)?)))
-                .collect::<Result<_, DeviceStop>>()?,
-        });
-    }
+    let mut rows = passed_rows(before)?;
     let parent = before.len() as u64;
     let failure = match path.end {
         OrderedEnd::Deadlock => {
@@ -1067,6 +1337,7 @@ fn expansion_failure(
         BfsExit::ExpansionFailure(ExpansionExit {
             history: History { roots, rows },
             failure,
+            step: None,
         })
     })
 }

@@ -12,7 +12,8 @@
 //! every other, every enumeration nonempty and without repeats, every record field ranked in
 //! the startup name table, which the lowering only reads. Values live in registers in the
 //! forms `rep` gives each sort, and state variables in the bits their layout gives
-//! (`state`). A VIEW keys each state the search keeps through its own packed key, and a
+//! (`state`). The PROPERTIES lower into the module's liveness functions and tables (`live`).
+//! A VIEW keys each state the search keeps through its own packed key, and a
 //! SYMMETRY keys each by its least image (`symmetry`), which a VIEW is evaluated on. Print,
 //! PrintT and integer registers call the checker's runtime: Next's effects where the walk
 //! meets them, each by the number Core gave it, so the runtime does it once per state
@@ -25,6 +26,7 @@
 mod arena;
 mod decode;
 pub mod init;
+mod live;
 pub(crate) mod rep;
 mod state;
 mod stop;
@@ -51,8 +53,11 @@ use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
-use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, ViewShape, one, write_text};
-use super::analysis::uncompiled_checks;
+use self::walk::{
+    Ctx, Cursor, Lowering, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role, SinkWalk, ViewKey,
+    ViewShape, one, write_text,
+};
+use super::analysis::{temporal_plan, uncompiled_checks};
 use super::core_ir::{
     Action, CoreProgram, CoreVal, Effect, End, InitAction, Slot, Stmt, VerifiedCore,
     each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
@@ -154,23 +159,38 @@ fn gpu_admitted(artifact: &CompiledArtifact) -> Result<(), DeclineReason> {
     match artifact {
         CompiledArtifact::Verdict(m) => {
             let m = warpspec_lir::GpuModule::try_from(m.clone()).map_err(blocker)?;
-            gpu_checks::<warpspec_lir::VerdictReady>(&m).map_err(refused)
+            gpu_checks::<warpspec_lir::VerdictReady>(&m)
         }
         CompiledArtifact::Probe(m) => {
             let m = warpspec_lir::GpuModule::try_from(m.clone()).map_err(blocker)?;
-            gpu_checks::<warpspec_lir::Probe>(&m).map_err(refused)
+            gpu_checks::<warpspec_lir::Probe>(&m)
         }
     }
 }
 
 /// The checks a GPU host makes on `m`'s metadata before it runs or emits a kernel, each of
 /// which parses Init's evidence against the states Init generated
-fn gpu_checks<P: warpspec_lir::Purpose>(m: &warpspec_lir::GpuModule<P>) -> Result<(), String> {
-    let meta = warpspec_lir::ModelMeta::new("model", m, None);
+fn gpu_checks<P: warpspec_lir::Purpose>(
+    m: &warpspec_lir::GpuModule<P>,
+) -> Result<(), DeclineReason> {
+    use warpspec_lir::meta::ChecksRefusal;
+    let refused = |why: String| DeclineReason::UnsupportedFeature {
+        why: format!("a GPU target: {why}"),
+    };
+    let live = warpspec_lir::meta::Liveness::of_module(&m.live);
+    let meta = warpspec_lir::ModelMeta::new("model", m, live);
     if P::VERDICT {
-        warpspec_lir::meta::check_model_checks(&meta).map_err(|e| e.to_string())?;
+        warpspec_lir::meta::check_model_checks(&meta).map_err(|refusal| match refusal {
+            ChecksRefusal::MissingLiveness(_)
+            | ChecksRefusal::PrunedLiveness
+            | ChecksRefusal::SymmetryLiveness
+            | ChecksRefusal::SafetyTemporal => DeclineReason::DeviceLiveness(refusal),
+            ChecksRefusal::Init(_)
+            | ChecksRefusal::SkippedPruned
+            | ChecksRefusal::DroppedChecks => refused(refusal.to_string()),
+        })?;
     } else {
-        meta.init_evidence().map_err(|e| e.to_string())?;
+        meta.init_evidence().map_err(|e| refused(e.to_string()))?;
     }
     Ok(())
 }
@@ -212,10 +232,6 @@ fn prepare_layout(
             "a layout that disagrees with the check on its SYMMETRY".into(),
         ));
     }
-    if layout.has_liveness {
-        return Err(unsupported("a liveness PROPERTY").into());
-    }
-
     let words = layout.schema.state_words;
     if words == 0 {
         return Err(LowerError::Internal(
@@ -352,7 +368,14 @@ fn build_raw(
         .into());
     }
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
-    let unchecked = program.invariants.is_empty() || !any_pruned;
+    // TLC checks the invariants and the initial-state and `[][A]_v` PROPERTIES on a state
+    // before a CONSTRAINT drops it
+    let live = program.live.as_ref();
+    let checks = !program.invariants.is_empty()
+        || live.is_some_and(|l| {
+            l.init_properties().next().is_some() || l.action_properties().next().is_some()
+        });
+    let unchecked = !checks || !any_pruned;
     let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let pruned = if unchecked {
         PrunedChecks::None
@@ -643,7 +666,7 @@ fn ran(what: &str, e: impl std::fmt::Display) -> LowerError {
 /// The checks TLC makes on the successors a CONSTRAINT or ACTION_CONSTRAINT prunes
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PrunedChecks {
-    /// No invariant, or no state pruned
+    /// No check, or no state pruned
     None,
     /// Left out of a probe, which reports no verdict
     Dropped,
@@ -651,20 +674,20 @@ enum PrunedChecks {
     Kept { init: Vec<FailingInit> },
 }
 
-/// A pruned initial state that fails an invariant
+/// A pruned initial state that fails an invariant or an initial-state PROPERTY
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FailingInit {
     /// Its place in Init's order
     at: u32,
-    /// The code of the invariant it fails
+    /// The code of the check it fails
     code: u32,
     /// Its position among `InitStates::pruned`
     pruned: usize,
 }
 
-/// Each initial state the CONSTRAINT prunes that fails an invariant, which TLC still checks
-/// there, evaluated on the LIR interpreter through the `invariants_hold` the search runs. A
-/// pruned state the layout cannot hold is declined
+/// Each initial state the CONSTRAINT prunes that fails an invariant or an initial-state
+/// PROPERTY, which TLC still checks there in that order, evaluated on the LIR interpreter
+/// through the same lowering the search runs. A pruned state the layout cannot hold is declined
 fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -685,26 +708,33 @@ fn initial_pruned(
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     invariants_fn(&mut out, l, program, words)?;
+    let properties = program.live.iter().flat_map(|l| l.init_properties());
+    live::pruned_properties(&mut out, l, properties, false, words)?;
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
-    let it = Interp::new(&m).map_err(|e| ran("the invariants", e))?;
+    let it = Interp::new(&m).map_err(|e| ran("the initial checks", e))?;
     let mut failing = Vec::new();
     for (j, p) in init.pruned.iter().enumerate() {
         let Some(s) = &p.words else {
             return Err(DeclineReason::LayoutLimit {
                 var: None,
-                why: "an initial state the CONSTRAINT prunes, whose invariants TLC checks, does \
-                      not fit the layout"
+                why: "an initial state the CONSTRAINT prunes, which TLC still checks, does not \
+                      fit the layout"
                     .into(),
             }
             .into());
         };
-        let code = it
-            .call("invariants_hold", &mut [packed(s)], None)
-            .map_err(|e| ran("the invariants", e))?
-            .bits()
-            .and_then(|c| u32::try_from(c).ok())
-            .ok_or_else(|| LowerError::Internal("an invariant code out of range".into()))?;
+        let check = |name: &str| {
+            it.call(name, &mut [packed(s)], None)
+                .map_err(|e| ran("the initial checks", e))?
+                .bits()
+                .and_then(|c| u32::try_from(c).ok())
+                .ok_or_else(|| LowerError::Internal("a check's code out of range".into()))
+        };
+        let code = match check("invariants_hold")? {
+            0 => check(PRUNED_PROPERTIES)?,
+            code => code,
+        };
         if code != 0 {
             failing.push(FailingInit {
                 at: p.at,
@@ -872,6 +902,13 @@ fn module(
         f.body()
             .ret(it.get().index(StagedVal::u64(0))?.eq(StagedVal::u64(0))?)
     })?;
+    let action_properties = program.live.iter().flat_map(|l| l.action_properties());
+    let edge_checks = EdgeChecks {
+        properties: checking && action_properties.clone().next().is_some(),
+    };
+    if edge_checks.properties {
+        live::pruned_properties(&mut out, l, action_properties, true, words)?;
+    }
     slot_fn(&mut out, l, &actions, words, Role::Build, "build")?;
     slot_fn(&mut out, l, &actions, words, Role::Fault, "fault")?;
     if checking {
@@ -881,7 +918,7 @@ fn module(
             let from = f.param("it", words_ty(1), Pass::Ref)?;
             let mut b = f.body();
             // the pruned successor is rebuilt from the cursor it was built at, and TLC still
-            // checks the invariants on it; a rebuild that prunes nothing is no pass
+            // checks it; a rebuild that prunes nothing is no pass
             let t = b.let_val("t", s.get())?;
             let it = b.let_val("cur", from.get())?;
             let r = b.call(
@@ -898,12 +935,17 @@ fn module(
                 outcome.eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
                 |b| b.ret(StagedVal::u32(WRONG_REBUILD)),
             )?;
-            let code = b.call("invariants_hold", vec![StagedArg::local_ref(&t)])?;
+            let code = edge_checks.code(&mut b, &s, &t)?;
             b.ret(code)
         })?;
     }
-    successors_fn(&mut out, l, &actions, words, checking, rt.is_some())?;
+    let sink = checking.then_some(edge_checks);
+    successors_fn(&mut out, l, &actions, words, sink, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
+    if let Some(program) = &program.live {
+        let schedule = temporal_plan(input).map(|p| p.schedule);
+        live::build(&mut out, l, program, schedule, words)?;
+    }
     if let Some(seed) = &l.u.seed {
         let mut spec = seed.borrow().descriptor();
         use warpspec_value::canon::{Node, Read, Reader};
@@ -1009,7 +1051,7 @@ fn invariants_fn(
             out.func(&name, U32, false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let mut b = f.body();
-                held.hold(Ctx::invariant(l, s, &mut b, &inv.body, code))?;
+                held.hold(Ctx::check(l, s, None, &mut b, &inv.body, code))?;
                 b.ret(StagedVal::u32(0))
             })
         })?;
@@ -1047,7 +1089,7 @@ fn successors_fn(
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
     words: u64,
-    checking: bool,
+    pruned: Option<EdgeChecks>,
     runtime: bool,
 ) -> LR<()> {
     carry(|held| {
@@ -1064,7 +1106,7 @@ fn successors_fn(
                 let count = count.clone();
                 b.block(|b| {
                     let t = b.let_val("t", s.get())?;
-                    let sink = SinkWalk { count, checking };
+                    let sink = SinkWalk { count, pruned };
                     let mut cx = Ctx::search(l, s, t, sink);
                     held.hold(cx.slot(b, &slot.prefix, slot.body))
                 })?;

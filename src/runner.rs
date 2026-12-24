@@ -98,6 +98,7 @@ fn object<'de, D: Deserializer<'de>, T: Wire<'de>>(d: D) -> std::result::Result<
 #[serde(deny_unknown_fields)]
 struct Envelope {
     index: Option<warpspec_abi::wire::VisitedIndex>,
+    liveness: Option<warpspec_abi::wire::LivenessStats>,
     version: u64,
     claim: String,
     #[serde(deserialize_with = "object")]
@@ -120,7 +121,8 @@ pub fn receive(expected: &Request, bytes: &[u8]) -> Result<HostExit> {
     Ok(
         HostExit::admit(claim, envelope.registers, envelope.seen_states)?
             .with_state(envelope.arena, envelope.checkpoint)
-            .with_index(envelope.index),
+            .with_index(envelope.index)
+            .with_liveness(envelope.liveness),
     )
 }
 

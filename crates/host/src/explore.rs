@@ -1643,7 +1643,7 @@ mod tests {
             for spill in [None, Some((PathBuf::from("spill files"), 0))] {
                 let storage = Storage {
                     checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true,
+                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true, live_dir: Some("live files".into()),
                 };
                 let mut cmd = Command::new("runner");
                 storage.configure(&mut cmd);
@@ -2065,6 +2065,9 @@ pub struct Storage {
     pub spill: Option<(PathBuf, u64)>,
     /// Return the whole state graph with a finished search, for a state dump or action coverage
     pub graph: bool,
+    /// Where the liveness pass spills when no spill directory is set, the default cache's
+    /// spill directory when None
+    pub live_dir: Option<PathBuf>,
 }
 
 impl Storage {
@@ -2092,6 +2095,18 @@ impl Storage {
             cmd.arg("--spill").arg(dir).arg("--spill-ram").arg(ram.to_string());
         }
         if self.graph { cmd.arg("--graph"); }
+        if let Some(d) = &self.live_dir { cmd.arg("--live-spill-dir").arg(d); }
+    }
+
+    /// Where and within how much memory the search records the liveness graph: the spill
+    /// directory and budget, unless they are the compact set's, else the pass's own
+    pub(crate) fn live_spill(&self) -> Result<crate::liveness::LiveSpill> {
+        match (&self.table, &self.spill) {
+            (Table::Automatic | Table::Exact | Table::Wide, Some((dir, ram))) => {
+                Ok(crate::liveness::LiveSpill { dir: dir.clone(), ram: *ram })
+            }
+            (Table::Compact(_), Some(_)) | (_, None) => crate::liveness::LiveSpill::auto(self.live_dir.clone()),
+        }
     }
 
     pub(crate) fn child(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self> {
@@ -2119,6 +2134,8 @@ impl Storage {
             spill_ram: Option<u64>,
             #[arg(long)]
             graph: bool,
+            #[arg(long)]
+            live_spill_dir: Option<PathBuf>,
         }
         let args = Args::try_parse_from(args)?;
         let table = if let Some(n) = args.compact { Table::Compact(n) }
@@ -2126,7 +2143,7 @@ impl Storage {
             else if args.no_dense_bitmap { Table::Exact }
             else { Table::Automatic };
         Ok(Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
-            spill: args.spill.zip(args.spill_ram), graph: args.graph })
+            spill: args.spill.zip(args.spill_ram), graph: args.graph, live_dir: args.live_spill_dir })
     }
 }
 

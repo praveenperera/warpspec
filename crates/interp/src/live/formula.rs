@@ -168,6 +168,13 @@ pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, St
 }
 
 impl<'p> ResolvedProps<'p> {
+    /// Whether a fixed fingerprint table (`--slots`) bounds the search. It does not when an
+    /// initial-state or `[][A]_v` PROPERTY is checked: a full table would stop the run before
+    /// the step that fails
+    pub(crate) fn bounded_by_slots(&self) -> bool {
+        self.init_props.is_empty() && self.action_props.is_empty()
+    }
+
     pub(crate) fn invariant(&mut self, name: &str, expr: &'p Expr) {
         self.invariants.push(ScopedProp {
             name: name.into(),
@@ -758,6 +765,12 @@ impl<'p> ResolvedProps<'p> {
 }
 
 impl<'p> Plan<'p> {
+    /// Whether the PROPERTIES simplified to TRUE, so no behavior can violate them and a
+    /// compiled search records no graph (`TemporalSchedule::is_vacuous`)
+    pub(crate) fn is_vacuous(&self) -> bool {
+        self.checks.is_empty() && self.schedule.solutions.is_empty() && self.fair.is_empty()
+    }
+
     /// Builds TLC's solutions before assumptions. Simulation accepts an empty set of
     /// solutions when the whole negated property simplifies to FALSE
     pub(crate) fn build(

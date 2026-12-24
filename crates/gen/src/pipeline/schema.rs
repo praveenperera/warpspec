@@ -228,7 +228,8 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         has_constraints,
         has_action_constraints,
         has_pruned_checks: has_constraints || has_action_constraints,
-        has_liveness: !input.checks.temporal.is_empty(),
+        has_liveness: super::analysis::temporal_plan(input)
+            .is_some_and(|plan| !plan.schedule.is_vacuous()),
     };
     Ok(Layout { solved, plan })
 }

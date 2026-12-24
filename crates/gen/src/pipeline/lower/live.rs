@@ -1,0 +1,595 @@
+//! Lowering the PROPERTIES into the module's liveness functions and tables
+//!
+//! Each atom is a block that yields a Boolean. `live_state` and `live_step` set the bits of
+//! the atoms that hold and return the 1-based number of the first whose evaluation fails, so
+//! the order they evaluate atoms in is the one a run with several failing atoms shows. Atoms
+//! that cannot fail go first, where their place is not observable. The rest follow TLC's
+//! schedule: its tableau nodes test literals until one is false, so an atom past that literal
+//! is never evaluated and must not fail there
+//!
+//! An initial-state PROPERTY is an atom TLC evaluates on initial states alone, and a
+//! `[][A]_v` PROPERTY one it evaluates on the steps Next generates and never on the
+//! stuttering step the liveness pass adds. The fault functions replay one atom and answer its
+//! fault code
+
+use std::collections::BTreeMap;
+
+use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
+use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
+use warpspec_lir::ir::{Pass, Ty};
+use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
+
+use super::stop::{LR, bug, carry};
+use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
+use super::{U32, words_ty};
+use crate::pipeline::core_ir::{Block, LiveProgram, StateValue, block_raises};
+
+/// One evaluation of `live_state` that can stop it
+enum Step<'a> {
+    /// An atom TLC reaches whatever the others hold
+    Atom(usize),
+    /// A tableau node's literals, tested while they hold, up to the last that can stop
+    Node(&'a [u32]),
+}
+
+/// The atom a literal `atom << 1 | positive` tests
+fn atom_of(lit: u32) -> usize {
+    (lit >> 1) as usize
+}
+
+fn code(k: usize) -> LR<u32> {
+    match u32::try_from(k + 1) {
+        Ok(k) => Ok(k),
+        Err(_) => bug("a liveness atom past the verified bound"),
+    }
+}
+
+/// What the liveness functions share
+struct Atoms<'m> {
+    l: &'m Lowering<'m>,
+    live: &'m LiveProgram,
+    /// The temporal checks' order, none where the PROPERTIES are all initial or action ones
+    schedule: Option<&'m TemporalSchedule>,
+    /// Whether evaluating each state atom can stop
+    stops: Vec<bool>,
+}
+
+impl<'m> Atoms<'m> {
+    fn new(
+        l: &'m Lowering<'m>,
+        live: &'m LiveProgram,
+        schedule: Option<&'m TemporalSchedule>,
+    ) -> Self {
+        let mut stops: Vec<bool> = Vec::with_capacity(live.state.len());
+        for atom in &live.state {
+            stops.push(match &atom.value {
+                StateValue::Eval(e) => can_stop(l, &e.body),
+                StateValue::Compound(c) => c.parts.iter().any(|p| stops[atom_of(*p)]),
+            });
+        }
+        Atoms {
+            l,
+            live,
+            schedule,
+            stops,
+        }
+    }
+
+    fn solutions(&self) -> &'m [TemporalSolution] {
+        self.schedule.map_or(&[], |s| &s.solutions)
+    }
+
+    /// Adds `node`'s test, unless none of its literals can stop
+    fn node(&self, steps: &mut Vec<Step<'m>>, node: &'m [u32]) {
+        match node.iter().rposition(|&lit| self.stops[atom_of(lit)]) {
+            None => {}
+            Some(0) => steps.push(Step::Atom(atom_of(node[0]))),
+            Some(last) => steps.push(Step::Node(&node[..=last])),
+        }
+    }
+
+    /// What `solution` tests when TLC expands a state it kept
+    fn expanded(&self, steps: &mut Vec<Step<'m>>, solution: &TemporalSolution) {
+        let action = solution.action.iter().filter(|a| *a & 1 == 0);
+        let atoms = action
+            .map(|a| atom_of(*a))
+            .chain(solution.state.iter().map(|a| *a as usize));
+        steps.extend(atoms.filter(|&k| self.stops[k]).map(Step::Atom));
+    }
+
+    /// The tests on an initial state: the initial tableau nodes, the initial-state PROPERTIES,
+    /// then, once it is expanded, each solution's own tests and its other nodes
+    fn initial(&self) -> Vec<Step<'m>> {
+        let mut steps = Vec::new();
+        for s in self.solutions() {
+            for node in &s.nodes[..s.init_nodes] {
+                self.node(&mut steps, node);
+            }
+        }
+        let properties = self.live.first_init..self.live.state.len();
+        steps.extend(properties.filter(|&k| self.stops[k]).map(Step::Atom));
+        for s in self.solutions() {
+            self.expanded(&mut steps, s);
+            for node in &s.nodes[s.init_nodes..] {
+                self.node(&mut steps, node);
+            }
+        }
+        steps
+    }
+
+    /// The tests on any other state: every tableau node as Next generates it, then each
+    /// solution's own as it is expanded
+    fn later(&self) -> Vec<Step<'m>> {
+        let mut steps = Vec::new();
+        for s in self.solutions() {
+            for node in &s.nodes {
+                self.node(&mut steps, node);
+            }
+        }
+        for s in self.solutions() {
+            self.expanded(&mut steps, s);
+        }
+        steps
+    }
+
+    /// The step atoms in the order TLC evaluates them: the `[][A]_v` PROPERTIES as Next
+    /// generates the step, then each solution's
+    fn step_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (self.live.first_action..self.live.step.len()).collect();
+        let entries = self.solutions().iter().flat_map(|s| &s.action);
+        let scheduled = entries.filter(|a| *a & 1 != 0).map(|a| atom_of(*a));
+        for k in scheduled.chain(0..self.live.first_action) {
+            if !order.contains(&k) {
+                order.push(k);
+            }
+        }
+        order
+    }
+
+    /// Sets state atom `k`'s bit where it holds
+    fn set(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        bits: &StagedLocal,
+        k: usize,
+    ) -> LR<()> {
+        match &self.live.state[k].value {
+            StateValue::Eval(e) => {
+                let mut cx = Ctx::new(self.l, Role::Atom(code(k)?), s.clone(), None, None);
+                carry(|held| {
+                    b.block(|b| held.hold(cx.truth(b, &e.body, &|b, x| set_bit(b, bits, k, x))))
+                })
+            }
+            StateValue::Compound(Compound { and, parts }) => {
+                let [first, second] = *parts;
+                self.part(b, s, bits, first)?;
+                let holds = b.let_val("holds", literal(bits, first)?)?;
+                let open = holds.get().eq(StagedVal::bool(*and))?;
+                carry(|held| {
+                    b.if_then(open, |b| {
+                        held.hold(self.part(b, s, bits, second))?;
+                        b.assign_local(&holds, literal(bits, second)?)
+                    })
+                })?;
+                Ok(set_bit(b, bits, k, holds.get())?)
+            }
+        }
+    }
+
+    /// Evaluates the atom of a literal some test reaches, unless its bit is set already
+    fn part(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        bits: &StagedLocal,
+        lit: u32,
+    ) -> LR<()> {
+        let k = atom_of(lit);
+        match self.stops[k] {
+            true => self.set(b, s, bits, k),
+            false => Ok(()),
+        }
+    }
+
+    /// Runs `steps`, which read only the state, so testing an atom twice changes nothing
+    fn run(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        bits: &StagedLocal,
+        steps: &[Step<'_>],
+    ) -> LR<()> {
+        for step in steps {
+            match *step {
+                Step::Atom(k) => self.set(b, s, bits, k)?,
+                Step::Node(node) => {
+                    let reached = b.let_val("reached", StagedVal::bool(true))?;
+                    for (j, &lit) in node.iter().enumerate() {
+                        carry(|held| {
+                            b.if_then(reached.get(), |b| {
+                                held.hold(self.part(b, s, bits, lit))?;
+                                match j + 1 < node.len() {
+                                    true => b.assign_local(&reached, literal(bits, lit)?),
+                                    false => Ok(()),
+                                }
+                            })
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The atoms among `roots` and those their compounds read, parts first
+    fn closed(&self, roots: &[usize]) -> Vec<usize> {
+        let mut found = vec![false; self.live.state.len()];
+        for &k in roots {
+            found[k] = true;
+        }
+        // a compound's parts are numbered below it
+        for k in (0..found.len()).rev() {
+            if let (true, StateValue::Compound(c)) = (found[k], &self.live.state[k].value) {
+                for &p in &c.parts {
+                    found[atom_of(p)] = true;
+                }
+            }
+        }
+        (0..found.len()).filter(|&k| found[k]).collect()
+    }
+
+    /// Every atom TLC evaluates on a state it keeps, `init` telling an initial one
+    fn state(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        init: &StagedLocal,
+        bits: &StagedLocal,
+    ) -> LR<()> {
+        let silent = |ks: std::ops::Range<usize>| ks.filter(|&k| !self.stops[k]);
+        for k in silent(0..self.live.first_init) {
+            self.set(b, s, bits, k)?;
+        }
+        let properties: Vec<_> = silent(self.live.first_init..self.live.state.len()).collect();
+        if !properties.is_empty() {
+            carry(|held| {
+                b.if_then(init.get(), |b| {
+                    properties
+                        .iter()
+                        .try_for_each(|&k| held.hold(self.set(b, s, bits, k)))
+                })
+            })?;
+        }
+        let (initial, later) = (self.initial(), self.later());
+        if initial.is_empty() && later.is_empty() {
+            return Ok(());
+        }
+        carry(|held| {
+            b.if_else(
+                init.get(),
+                |b| held.hold(self.run(b, s, bits, &initial)),
+                |b| held.hold(self.run(b, s, bits, &later)),
+            )
+        })
+    }
+
+    /// The initial-state PROPERTIES alone, in cfg order
+    fn properties(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        bits: &StagedLocal,
+    ) -> LR<()> {
+        (self.live.first_init..self.live.state.len()).try_for_each(|k| self.set(b, s, bits, k))
+    }
+
+    /// The atoms the tableaux read alone, which under a VIEW TLC tests on each successor even
+    /// where the VIEW's key is known already
+    fn tableau(&self, b: &mut BlockBuilder<'_, '_>, s: &StagedLocal, bits: &StagedLocal) -> LR<()> {
+        let Some(schedule) = self.schedule else {
+            return Ok(());
+        };
+        for k in self.closed(&schedule.tableau_atoms) {
+            if !self.stops[k] {
+                self.set(b, s, bits, k)?;
+            }
+        }
+        let mut steps = Vec::new();
+        for s in &schedule.solutions {
+            for node in &s.nodes {
+                self.node(&mut steps, node);
+            }
+        }
+        self.run(b, s, bits, &steps)
+    }
+
+    /// Whether step atom `k`'s guard holds on the step's source, true for one without a guard.
+    /// The guard is a state atom the source passed already, so stopping there again names `k`
+    fn guarded(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        role: Role,
+        k: usize,
+    ) -> LR<Option<StagedLocal>> {
+        let Some(guard) = self.live.step[k].guard else {
+            return Ok(None);
+        };
+        let Some(StateValue::Eval(e)) = self.live.state.get(guard).map(|a| &a.value) else {
+            return bug("a step atom guarded by no ENABLED");
+        };
+        let holds = b.let_val("holds", StagedVal::bool(false))?;
+        let mut cx = Ctx::new(self.l, role, s.clone(), None, None);
+        carry(|held| {
+            b.block(|b| held.hold(cx.truth(b, &e.body, &|b, x| b.assign_local(&holds, x))))
+        })?;
+        Ok(Some(holds))
+    }
+
+    /// Evaluates step atom `k` where its guard holds, handing its value to `then`
+    fn step(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        edge: &Edge,
+        role: Role,
+        k: usize,
+        then: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
+    ) -> LR<()> {
+        let run = |b: &mut BlockBuilder<'_, '_>| {
+            let t = Some(edge.t.clone());
+            let mut cx = Ctx::new(self.l, role, edge.s.clone(), t, None);
+            cx.truth(b, &self.live.step[k].eval.body, then)
+        };
+        let guard = self.guarded(b, &edge.s, role, k)?;
+        carry(|held| match guard {
+            Some(holds) => b.if_then(holds.get(), |b| held.hold(run(b))),
+            None => b.block(|b| held.hold(run(b))),
+        })
+    }
+
+    /// The atoms' tables, as the liveness pass's hosts read them
+    fn tables(&self, view: bool) -> BTreeMap<String, Table> {
+        let live = self.live;
+        let named = |from: usize, names: Vec<&String>| {
+            let pair = |(i, n): (usize, &String)| List(vec![Str(n.clone()), num(from + i)]);
+            List(names.into_iter().enumerate().map(pair).collect())
+        };
+        let names = live
+            .state
+            .iter()
+            .map(|a| &a.name)
+            .chain(live.step.iter().map(|a| &a.name));
+        let init = live.state[live.first_init..].iter().map(|a| &a.name);
+        let action = live.step[live.first_action..].iter().map(|a| &a.name);
+        let mut tables = BTreeMap::from([
+            (
+                "atom_names".to_owned(),
+                List(names.cloned().map(Str).collect()),
+            ),
+            ("init".to_owned(), named(live.first_init, init.collect())),
+            (
+                "action".to_owned(),
+                named(live.first_action, action.collect()),
+            ),
+        ]);
+        let fair = self.schedule.map_or(&[][..], |s| &s.fair);
+        let fair = fair
+            .iter()
+            .map(|f| List(vec![Bool(f.strong), num(f.enabled), num(f.step)]));
+        let solutions = self.solutions().iter().map(|s| {
+            List(vec![
+                List(s.action.iter().map(|&x| Int(x.into())).collect()),
+                List(s.state.iter().map(|&x| Int(x.into())).collect()),
+                num(s.init_nodes),
+                List(s.nodes.iter().map(|n| literals(n)).collect()),
+            ])
+        });
+        let checks = self.schedule.map_or(&[][..], |s| &s.checks);
+        let tableaux = checks.iter().map(|c| {
+            let nodes = c
+                .nodes
+                .iter()
+                .map(|n| List(vec![Bool(n.init), literals(&n.lits), indices(&n.succ)]));
+            List(vec![
+                Str(c.property.clone()),
+                List(nodes.collect()),
+                List(c.accept.iter().map(|a| indices(a)).collect()),
+            ])
+        });
+        let sinks = match checks.iter().any(|c| c.safety_sink.is_some()) {
+            true => checks
+                .iter()
+                .map(|c| c.safety_sink.map_or(Int(u32::MAX.into()), num))
+                .collect(),
+            false => Vec::new(),
+        };
+        tables.insert("fair".to_owned(), List(fair.collect()));
+        tables.insert("solutions".to_owned(), List(solutions.collect()));
+        tables.insert("checks".to_owned(), List(tableaux.collect()));
+        tables.insert("safety_sinks".to_owned(), List(sinks));
+        if view {
+            let atoms = self.schedule.map_or(&[][..], |s| &s.tableau_atoms);
+            tables.insert("tableau_atoms".to_owned(), indices(atoms));
+        }
+        tables
+    }
+}
+
+/// A step's two states
+struct Edge {
+    s: StagedLocal,
+    t: StagedLocal,
+}
+
+/// Whether evaluating `body` can stop: at a check, or where an interned value's arena is full
+fn can_stop(l: &Lowering<'_>, body: &Block) -> bool {
+    l.u.seed.is_some() || block_raises(body)
+}
+
+fn num(x: usize) -> Table {
+    Int(x as u64)
+}
+
+fn indices(xs: &[usize]) -> Table {
+    List(xs.iter().map(|&x| num(x)).collect())
+}
+
+fn literals(xs: &[u32]) -> Table {
+    List(xs.iter().map(|&x| Int(x.into())).collect())
+}
+
+/// Whether the literal `lit` holds, its atom's bit already decided
+fn literal(bits: &StagedLocal, lit: u32) -> BuildResult<StagedVal> {
+    let k = u64::from(lit >> 1);
+    bits.get()
+        .index(StagedVal::u64(k / 64))?
+        .shift_right(StagedVal::u64(k % 64))?
+        .bit_and(StagedVal::u64(1))?
+        .eq(StagedVal::u64(u64::from(lit & 1)))
+}
+
+fn set_bit(
+    b: &mut BlockBuilder<'_, '_>,
+    bits: &StagedLocal,
+    k: usize,
+    holds: StagedVal,
+) -> BuildResult<()> {
+    let word = bits.place().index(StagedVal::u64(k as u64 / 64))?;
+    b.if_then(holds, |b| {
+        b.assign(
+            word.clone(),
+            word.get().bit_or(StagedVal::u64(1 << (k % 64)))?,
+        )
+    })
+}
+
+/// Defines the liveness functions and tables of `live` in `out`
+pub fn build(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    live: &LiveProgram,
+    schedule: Option<&TemporalSchedule>,
+    words: u64,
+) -> LR<()> {
+    let atoms = Atoms::new(l, live, schedule);
+    let (ns, ne) = (live.state.len(), live.step.len());
+    let view = l.view.is_some();
+    let bit_words = |n: usize| words_ty((n as u64).div_ceil(64).max(1));
+    carry(|held| {
+        let tables = atoms.tables(view);
+        out.build_live(ns as u64, ne as u64, tables, |live| {
+            live.func("live_state", U32, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let init = f.param("init", Ty::Bool, Pass::Value)?;
+                let bits = f.param("out", bit_words(ns), Pass::RefMut)?;
+                let mut b = f.body();
+                held.hold(atoms.state(&mut b, &s, &init, &bits))?;
+                b.ret(StagedVal::u32(0))
+            })?;
+            live.func("live_init", U32, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let bits = f.param("out", bit_words(ns), Pass::RefMut)?;
+                let mut b = f.body();
+                held.hold(atoms.properties(&mut b, &s, &bits))?;
+                b.ret(StagedVal::u32(0))
+            })?;
+            if view {
+                live.func("live_tableau", U32, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Ref)?;
+                    let bits = f.param("out", bit_words(ns), Pass::RefMut)?;
+                    let mut b = f.body();
+                    held.hold(atoms.tableau(&mut b, &s, &bits))?;
+                    b.ret(StagedVal::u32(0))
+                })?;
+            }
+            live.func("live_step", U32, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let t = f.param("t", words_ty(words), Pass::Ref)?;
+                let real = f.param("real", Ty::Bool, Pass::Value)?;
+                let bits = f.param("out", bit_words(ne), Pass::RefMut)?;
+                let mut b = f.body();
+                let edge = Edge { s, t };
+                for k in atoms.step_order() {
+                    let role = Role::Atom(held.hold(code(k))?);
+                    let run = |b: &mut BlockBuilder<'_, '_>| {
+                        held.hold(atoms.step(b, &edge, role, k, &|b, x| set_bit(b, &bits, k, x)))
+                    };
+                    match k >= atoms.live.first_action {
+                        true => b.if_then(real.get(), run)?,
+                        false => run(&mut b)?,
+                    }
+                }
+                b.ret(StagedVal::u32(0))
+            })?;
+            live.func("live_step_fault", U32, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let t = f.param("t", words_ty(words), Pass::Ref)?;
+                let mut b = f.body();
+                let edge = Edge { s, t };
+                for k in atoms.live.first_action..ne {
+                    if can_stop(l, &atoms.live.step[k].eval.body) {
+                        held.hold(atoms.step(&mut b, &edge, Role::Fault, k, &|_, _| Ok(())))?;
+                    }
+                }
+                b.ret(StagedVal::u32(0))
+            })?;
+            live.func("live_atom_fault", U32, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let t = f.param("t", words_ty(words), Pass::Ref)?;
+                let k = f.param("k", U32, Pass::Value)?;
+                let mut b = f.body();
+                let edge = Edge { s, t };
+                let at = |i: usize| BuildResult::Ok(StagedVal::u32(held.hold(code(i))? - 1));
+                for (i, atom) in atoms.live.state.iter().enumerate() {
+                    // a compound's error is one of its parts'
+                    let StateValue::Eval(e) = &atom.value else {
+                        continue;
+                    };
+                    if !atoms.stops[i] {
+                        continue;
+                    }
+                    b.if_then(k.get().eq(at(i)?)?, |b| {
+                        let mut cx = Ctx::new(l, Role::Fault, edge.s.clone(), None, None);
+                        held.hold(cx.truth(b, &e.body, &|_, _| Ok(())))
+                    })?;
+                }
+                for (i, atom) in atoms.live.step.iter().enumerate() {
+                    if !can_stop(l, &atom.eval.body) {
+                        continue;
+                    }
+                    b.if_then(k.get().eq(at(ns + i)?)?, |b| {
+                        held.hold(atoms.step(b, &edge, Role::Fault, i, &|_, _| Ok(())))
+                    })?;
+                }
+                b.ret(StagedVal::u32(0))
+            })
+        })
+    })
+}
+
+/// Defines the function answering the code of the first PROPERTY among `bodies` that fails on
+/// a state, or where `edge` on a step: its 1-based place there, flagged as a PROPERTY's
+pub fn pruned_properties<'a>(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    bodies: impl Iterator<Item = &'a Block>,
+    edge: bool,
+    words: u64,
+) -> LR<()> {
+    carry(|held| {
+        out.func(PRUNED_PROPERTIES, U32, false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let t = match edge {
+                true => Some(f.param("t", words_ty(words), Pass::Ref)?),
+                false => None,
+            };
+            let mut b = f.body();
+            for (i, body) in bodies.enumerate() {
+                let code = warpspec_abi::PRUNED_PROPERTY | held.hold(code(i))?;
+                b.block(|b| held.hold(Ctx::check(l, s.clone(), t.clone(), b, body, code)))?;
+            }
+            b.ret(StagedVal::u32(0))
+        })
+    })
+}

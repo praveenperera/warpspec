@@ -2062,7 +2062,10 @@ pub(super) enum Expected {
     InitialInvariant,
     LaterInvariant,
     InitialProperty,
+    /// The run stutters at x = 0
     Stutter,
+    /// The run steps to x = 1 and stutters there
+    LateStutter,
     Config,
     TemporalError,
     WitnessError,
@@ -2074,7 +2077,7 @@ pub(super) fn check_temporal_case(prop: &str, fair: &str, expected: Expected) {
         Pass => (0, "ok", ""),
         InitialInvariant => (12, "violation", "x = 1"),
         LaterInvariant => (12, "violation", "x < 2"),
-        InitialProperty | Stutter => (13, "violation", ""),
+        InitialProperty | Stutter | LateStutter => (13, "violation", ""),
         Config => (151, "stopped", ""),
         TemporalError | WitnessError => (255, "error", ""),
     };
@@ -2137,6 +2140,17 @@ Prop == {prop}
                 assert_eq!(lasso["cycle"].as_array().map(Vec::len), Some(1), "{at}");
                 assert_eq!(lasso["cycle"][0]["vars"]["x"], 0, "{at}");
                 assert_eq!(lasso["back_to"]["state"], 1, "{at}");
+            }
+            LateStutter => {
+                assert_eq!(counts(&v), (3, 3, 3), "{at}");
+                assert_eq!(v["violation"]["property"], "Prop", "{at}");
+                let lasso = &v["lasso_trace"];
+                let xs = ["stem", "cycle"].map(|part| {
+                    let states = lasso[part].as_array().into_iter().flatten();
+                    states.map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()
+                });
+                assert_eq!(xs, [[json!(0)], [json!(1)]], "{at}");
+                assert_eq!(lasso["back_to"]["state"], 2, "{at}");
             }
             InitialInvariant | LaterInvariant | InitialProperty => {
                 let (name, states) = match expected {
@@ -2218,6 +2232,8 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
         let (p, c) = write_spec(dir.path(), "M", &tla, &cfg);
         for backend in ["interp"].into_iter().chain(BACKENDS) {
             let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".into()]);
+            // no compiled value holds a set of an integer and a string, and no compiled search
+            // checks a safety-temporal PROPERTY under a VIEW
             let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;
@@ -2229,6 +2245,62 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
             assert_eq!(v["trace"].as_array().unwrap().len(), 1);
             assert_eq!(v["trace"][0]["vars"]["x"], 0);
             assert_eq!(v["prints"], json!([]));
+        }
+    }
+}
+
+/// `~<>(x = 0)` fails on the initial state, so TLC stops as it generates x = 1 with a finite
+/// trace (exit 12, 2 generated, 2 distinct, 1 on the queue, depth 2), while `<>(x = 0)` and
+/// `[]<>(x = 0)` are decided on the whole graph of 4 states
+#[test]
+fn a_finite_failure_stops_the_search_and_cycle_checks_finish_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16"],
+        &["--spill", arg(&spill), "--spill-ram", "0"],
+    ];
+    for (name, prop, exit) in [
+        ("FiniteFails", "~<>(x = 0)", 12),
+        ("CycleHolds", "<>(x = 0)", 0),
+        ("CycleFails", "[]<>(x = 0)", 13),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for extra in modes {
+                if b == "interp" && !extra.is_empty() {
+                    continue;
+                }
+                let _ = std::fs::remove_dir_all(&spill);
+                let mut args = vec!["--threads".to_owned(), "1".to_owned()];
+                args.extend(extra.iter().map(|s| s.to_string()));
+                let (code, v) = crate::support::check(&spec, &conf, b, &args);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                if exit != 12 {
+                    assert_eq!(counts(&v), (4, 4, 4), "{at}");
+                    assert_eq!(v["lasso_trace"].is_null(), exit == 0, "{at}");
+                    continue;
+                }
+                assert_eq!(v["violation"]["property"], "Prop", "{at}");
+                assert!(v["lasso_trace"].is_null(), "{at}");
+                let s = crate::support::stop_totals(&v);
+                let got = ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64());
+                assert_eq!(got, [2, 2, 1, 2].map(Some), "{at}");
+                let xs: Vec<_> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a trace: {at}"))
+                    .iter()
+                    .map(|s| s["vars"]["x"].as_i64())
+                    .collect();
+                assert_eq!(xs, [Some(0)], "{at}");
+            }
         }
     }
 }

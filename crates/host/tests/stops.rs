@@ -229,6 +229,12 @@ use warpspec_abi::wire::claim::{
 };
 
 fn both(model: &str, search: Search) -> ExitClaim {
+    claimed(model, search, false)
+}
+
+/// The claim the library and the runner binary both give for `model`, with temporal checks where
+/// `liveness` says it has some
+fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
     let request = Request {
         startup: warpspec_abi::wire::claim::StartupId::fresh(),
         execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
@@ -236,7 +242,7 @@ fn both(model: &str, search: Search) -> ExitClaim {
         model: model.to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
         deadlock: true,
-        liveness: false,
+        liveness,
         search,
     };
     let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &Default::default())
@@ -253,10 +259,12 @@ fn both(model: &str, search: Search) -> ExitClaim {
     assert_eq!(child.stdout, bytes);
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-    assert_eq!(envelope.as_object().unwrap().len(), 7);
+    assert_eq!(envelope.as_object().unwrap().len(), 8);
     assert!(envelope.get("index").is_some());
     assert!(envelope.get("arena").is_some());
     assert!(envelope.get("checkpoint").is_some());
+    // no model here finishes a search with temporal checks
+    assert_eq!(envelope["liveness"], Value::Null);
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
     if matches!(claim.outcome(), SearchExit::Stopped(_)) {
@@ -473,7 +481,7 @@ fn continued_history_preserves_checks_and_seen_discovery() {
 #[test]
 fn missing_pruned_words_stop_at_the_original_init_position() {
     use warpspec_abi::search_counts::{InitPrefix, Progress};
-    let claim = both("init_prop_error_pruned", Search::Bfs);
+    let claim = claimed("init_prop_error_pruned", Search::Bfs, true);
     let SearchExit::Stopped(stop) = claim.outcome() else {
         panic!("{claim:?}")
     };

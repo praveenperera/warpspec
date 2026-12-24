@@ -2586,6 +2586,8 @@ where
 /// Record admissions in generation order, not in fingerprint table order
 pub(crate) struct Discoveries<P: Spec> {
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
+    /// What the liveness pass used, where the search recorded a graph for one
+    pub(crate) liveness: Option<warpspec_abi::wire::LivenessStats>,
     states: Vec<P::St>,
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
 }
@@ -2595,6 +2597,7 @@ impl<P: Spec> Discoveries<P> {
         Self {
             states: vec![],
             index: None,
+            liveness: None,
             checkpoint: None,
         }
     }
@@ -2692,6 +2695,137 @@ impl RowStop {
     }
 }
 
+/// How evaluating a PROPERTY's predicate failed, as a claim states it: `None` where the value
+/// left the compiled encoding, which is no answer of TLC's
+fn raised_predicate(fault: Option<Fault>) -> Result<Option<warpspec_abi::wire::claim::Predicate>, &'static str> {
+    use warpspec_abi::wire::claim::{Fault as ClaimFault, Predicate};
+    match fault {
+        Some(Fault::Overflow) => Ok(None),
+        fault => match raised_name(fault) {
+            Some(raised) if raised != RaisedKind::Unknown => {
+                Ok(Some(Predicate::Raised { fault: ClaimFault { site: 0, raised } }))
+            }
+            _ => Err("missing property fault evidence"),
+        },
+    }
+}
+
+/// The check a claim names by its place in a model's list
+fn named_check(index: usize, name: &str) -> Option<warpspec_abi::wire::claim::Check> {
+    Some(warpspec_abi::wire::claim::Check {
+        index: u32::try_from(index).ok()?,
+        name: name.to_owned().try_into().ok()?,
+    })
+}
+
+/// The stop a step makes that fails a PROPERTY's `[][A]_v` conjunct, to a successor of `fate`
+fn failed_step<P: Spec>(
+    fail: ActionFail,
+    fate: warpspec_abi::check_order::Fate,
+    fault: impl FnOnce() -> Option<Fault>,
+) -> RowStop {
+    use warpspec_abi::wire::claim::{ExpansionFault, Predicate, SuccessorCheck};
+    let (k, predicate) = match fail {
+        ActionFail::Violated(k) => (k, Predicate::Violated {}),
+        ActionFail::Error(k) => match raised_predicate(fault()) {
+            Ok(Some(p)) => (k, p),
+            Ok(None) => return RowStop::encoding(warpspec_abi::NO_SITE),
+            Err(why) => return RowStop::Refusal(why),
+        },
+    };
+    let which = P::meta().live.action.get(k).and_then(|(name, _)| named_check(k, name));
+    match which {
+        Some(which) => RowStop::Fault(ExpansionFault::Check(SuccessorCheck::ActionProperty { which, fate, predicate })),
+        None => RowStop::Damaged("missing action property"),
+    }
+}
+
+/// The initial-state PROPERTY an initial state fails first, `None` where they all hold
+fn initial_property<P: Spec>(
+    state: &P::St,
+    fate: warpspec_abi::check_order::Fate,
+    bits: &mut [u64],
+) -> Result<Option<warpspec_abi::wire::claim::InitialCheck>, RowStop> {
+    use warpspec_abi::wire::claim::{InitialCheck, Predicate};
+    let live = &P::meta().live;
+    if live.init.is_empty() {
+        return Ok(None);
+    }
+    let (k, predicate) = match eval_init_props::<P>(state, bits) {
+        InitPropCheck::Holds => return Ok(None),
+        InitPropCheck::Violated(k) => (k, Predicate::Violated {}),
+        InitPropCheck::Error(code) => {
+            let Some(k) = live.init.iter().position(|&(_, a)| a + 1 == code) else {
+                return Err(RowStop::Damaged("invalid initial property code"));
+            };
+            match raised_predicate(Fault::from_code(P::atom_fault(state, state, code - 1))) {
+                Ok(Some(p)) => (k, p),
+                Ok(None) => return Err(RowStop::encoding(warpspec_abi::NO_SITE)),
+                Err(why) => return Err(RowStop::Refusal(why)),
+            }
+        }
+    };
+    let which = named_check(k, live.init[k].0).ok_or(RowStop::Damaged("missing initial property"))?;
+    Ok(Some(InitialCheck::Property { which, fate, predicate }))
+}
+
+/// The temporal atom that raised and how, as a claim states them
+fn raised_atom<P: Spec>(
+    raised: &AtomRaised<P::St>,
+) -> Result<(warpspec_abi::wire::claim::Check, warpspec_abi::wire::claim::Fault), RowStop> {
+    use warpspec_abi::wire::claim::Predicate;
+    let index = raised.base::<P>() + raised.code as usize - 1;
+    let which = named_check(index, atom_name::<P>(raised.base::<P>(), raised.code))
+        .ok_or(RowStop::Damaged("missing temporal atom"))?;
+    match raised_predicate(raised.fault::<P>()) {
+        Ok(Some(Predicate::Raised { fault })) => Ok((which, fault)),
+        Ok(None) => Err(RowStop::encoding(warpspec_abi::NO_SITE)),
+        Ok(Some(_)) => Err(RowStop::Damaged("invalid temporal atom fault")),
+        Err(why) => Err(RowStop::Refusal(why)),
+    }
+}
+
+/// The temporal step from discovery `source` to a state of `words`: the first successor
+/// generated with them, else the stuttering step. `None` where neither reaches them
+fn edge_to(
+    history: &warpspec_abi::wire::claim::History,
+    source: usize,
+    from: &[u64],
+    words: &[u64],
+) -> Option<warpspec_abi::wire::claim::Edge> {
+    use warpspec_abi::wire::claim::{Admission, Edge};
+    let real = history.rows.get(source)?.emissions.iter().find(|e| {
+        matches!(e.candidate.admission, Admission::New | Admission::Seen { .. }) && e.candidate.state == words
+    });
+    match real {
+        Some(e) => Some(Edge::Real { occurrence: e.occurrence.clone() }),
+        None => (from == words).then_some(Edge::Stutter {}),
+    }
+}
+
+/// The Init occurrence that found discovery `id`, an initial state
+fn root_of(history: &warpspec_abi::wire::claim::History, id: usize) -> Option<u64> {
+    use warpspec_abi::wire::claim::Admission;
+    let mut found = history.roots.iter().enumerate().filter(|(_, r)| r.admission == Admission::New);
+    found.nth(id).map(|(at, _)| at as u64)
+}
+
+/// A stop the host itself makes on a model it cannot check, as the claim's refusal; any
+/// other error stays one
+fn refused(e: Report) -> Result<warpspec_abi::wire::claim::SearchExit> {
+    use warpspec_abi::StopReason;
+    match e.downcast::<crate::HostStop>() {
+        Ok(stop) => match stop.reason {
+            StopReason::Unsupported | StopReason::NeedSkipLiveness => Ok(crate::generated::claim_refusal(
+                stop.message,
+                warpspec_abi::wire::claim::Progress::Unavailable,
+            )),
+            _ => Err(stop.into()),
+        },
+        Err(e) => Err(e),
+    }
+}
+
 /// The stop a pruned successor's failing check `code` makes, as the device boundary settles
 /// it: a violated invariant is TLC's answer, a sequence cut short or an invariant outside the
 /// encoding an encoding limit, and anything else evidence the claim does not carry
@@ -2704,8 +2838,9 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
     };
     let code = match check {
         PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE),
-        PrunedCheck::Property { .. } => {
-            return RowStop::Refusal("missing pruned property evidence");
+        PrunedCheck::Property { index, error } => {
+            let fail = if error.is_some() { ActionFail::Error(index) } else { ActionFail::Violated(index) };
+            return failed_step::<P>(fail, Fate::Pruned, || error.map(pruned_fault));
         }
         PrunedCheck::Invariant { code, .. } => code,
     };
@@ -2789,6 +2924,89 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
     }
 }
 
+/// Where TLC's liveness step on discovery `source`, a state `from`, raised, as a claim states it
+fn raised_step<P: Spec>(
+    history: &warpspec_abi::wire::claim::History,
+    source: usize,
+    from: &P::St,
+    raised: &AtomRaised<P::St>,
+) -> Result<warpspec_abi::wire::claim::RaisedStep, RowStop> {
+    let (atom, fault) = raised_atom::<P>(raised)?;
+    let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
+    let on = match raised.on {
+        AtomOn::State(t) | AtomOn::Step(_, t) => words(&t),
+    };
+    let edge = edge_to(history, source, &words(from), &on)
+        .ok_or(RowStop::Damaged("a temporal atom raised on no successor"))?;
+    Ok(warpspec_abi::wire::claim::RaisedStep { edge, atom, fault })
+}
+
+/// TLC's liveness step on discovery `source`, a state `from`, over `kept`, the successors the
+/// constraints kept, of which `found` are new
+fn liveness_step<P: Spec>(
+    recorder: &mut crate::liveness::claim::Recorder<P>,
+    found: &[P::St],
+    source: usize,
+    from: &P::St,
+    initial: bool,
+    kept: &[(u32, P::St)],
+) -> Result<crate::liveness::claim::Next<P::St>> {
+    for state in found {
+        // a raised atom of a later state waits for TLC's step on the state that found it
+        recorder.admit(state, false)?;
+    }
+    for (id, t) in kept {
+        recorder.alias(*id, t)?;
+    }
+    recorder.expanded(u32::try_from(source)?, from, initial, kept)
+}
+
+/// The path through discoveries `ids`, from an initial state, by the first successors that
+/// reach them
+fn finite_path(
+    history: &warpspec_abi::wire::claim::History,
+    ids: &[u32],
+    words: impl Fn(usize) -> Vec<u64>,
+) -> Option<warpspec_abi::wire::claim::Path> {
+    use warpspec_abi::wire::claim::{Edge, Initial, Path, Step};
+    let first = *ids.first()? as usize;
+    let mut steps = Vec::with_capacity(ids.len() - 1);
+    for step in ids.windows(2) {
+        let (from, to) = (step[0] as usize, words(step[1] as usize));
+        let Edge::Real { occurrence } = edge_to(history, from, &words(from), &to)? else {
+            return None;
+        };
+        steps.push(Step { occurrence, state: to });
+    }
+    Some(Path { initial: Initial { ordinal: root_of(history, first)?, state: words(first) }, steps })
+}
+
+/// The product walk of a fair accepting cycle. A step from a state to itself is claimed as
+/// stuttering, which every behavior may do whether or not Next makes it
+fn lasso_claim(
+    history: &warpspec_abi::wire::claim::History,
+    property: &str,
+    cycle: &crate::liveness::claim::Cycle,
+    words: impl Fn(u32) -> Vec<u64>,
+) -> Option<warpspec_abi::wire::claim::Lasso> {
+    use warpspec_abi::wire::claim::{Acceptance, Edge, Lasso, Node};
+    let next = |i: usize| cycle.nodes[if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 }].0;
+    let mut nodes = Vec::with_capacity(cycle.nodes.len());
+    for (i, &(id, tableau)) in cycle.nodes.iter().enumerate() {
+        let (state, to) = (words(id), next(i));
+        let edge = if to == id { Edge::Stutter {} } else { edge_to(history, id as usize, &state, &words(to))? };
+        nodes.push(Node { state, tableau, edge });
+    }
+    let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
+    Some(Lasso {
+        property: named_check(cycle.check, property)?,
+        initial: root_of(history, cycle.nodes.first()?.0 as usize)?,
+        nodes,
+        close_to: cycle.close as u64,
+        acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
+    })
+}
+
 /// Rows an ordered search expands between two progress counts
 const PROGRESS_ROWS: usize = 256;
 
@@ -2819,9 +3037,11 @@ fn search_indexed<P: Spec>(
         Admission, BfsExit, Candidate, ContinueExit, DfidExit, Emission, EngineStop, Event,
         Expansion, ExpansionExit, ExpansionFault, FatalEvent, FinishedCounts, History, InitExit,
         InitFault, InitTail, Initial, InitialCheck, Predicate, Progress, Search, SearchExit,
-        SimulationExit, Stop, SuccessorCheck, Visit, WalkEnd, WalkInit,
+        FiniteTemporalExit, LassoExit, SimulationExit, Stop, StoppedStep, SuccessorCheck, TemporalNextExit,
+        TemporalStatus, Visit, WalkEnd, WalkInit,
     };
     use crate::generated::{BuildOutcome, OrderedWalk};
+    use crate::liveness::claim::{Generated, Next, Recorder};
     let mode = request.search.mode();
     let meta = P::meta();
     seen.checkpoint = crate::checkpoint::Session::claim::<P>(&storage.checkpoint, request)?;
@@ -2846,6 +3066,30 @@ fn search_indexed<P: Spec>(
     });
     let batch = mode.init_batch() == InitBatch::Whole;
     use crate::generated::claim_refusal as refusal;
+    if request.liveness != meta.live.checks_temporal() {
+        return Err(eyre!("the request and the model disagree about temporal checks"));
+    }
+    if meta.live.on {
+        let why = match request.search {
+            Search::Continue => Some("PROPERTIES under --continue"),
+            Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),
+            Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
+            // a recovered search would hold no graph of the levels before it
+            Search::Bfs if request.liveness && storage.checkpoint.active() => {
+                Some("temporal PROPERTIES of a checkpointed search")
+            }
+            Search::Bfs | Search::Dfid { .. } => None,
+        };
+        if let Some(why) = why {
+            return Ok(refusal(why, Progress::BeforeInit));
+        }
+    }
+    let mut live = match request.liveness.then(|| storage.live_spill().and_then(|s| Recorder::<P>::new(&s))) {
+        None => None,
+        Some(Ok(recorder)) => Some(recorder),
+        Some(Err(e)) => return refused(e),
+    };
+    let mut property_bits = vec![0u64; meta.live.state_atoms.max(meta.live.step_atoms).div_ceil(64).max(1)];
     if batch && meta.init_error.is_some() {
         return Ok(refusal("incomplete Init batch", Progress::Unavailable));
     }
@@ -2873,6 +3117,30 @@ fn search_indexed<P: Spec>(
     let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
     use crate::init_order::ClaimRoot;
     use warpspec_abi::wire::claim::UnkeyedInit;
+    let init_failure = |checked: Vec<Candidate>, ordinal: u64, failure: InitialCheck| -> Result<SearchExit> {
+        let tail = if batch {
+            InitTail::Batch {
+                remaining: meta
+                    .init_generated
+                    .checked_sub(ordinal + 1)
+                    .ok_or_else(|| eyre!("invalid Init batch"))?,
+            }
+        } else {
+            InitTail::Immediate
+        };
+        let exit = InitExit { checked, tail, failure: InitFault::Check(failure) };
+        Ok(if batch {
+            SearchExit::Dfid(DfidExit::InitFailure(exit))
+        } else {
+            SearchExit::Bfs(BfsExit::InitFailure(exit))
+        })
+    };
+    let stopped = |stop: RowStop, progress: Progress| match stop {
+        RowStop::Encoding(site) => Ok(SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site }, progress })),
+        RowStop::Damaged(why) => Ok(damaged(why)),
+        RowStop::Refusal(why) => Ok(refusal(why, progress)),
+        RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Unchecked => Err(eyre!("invalid property stop")),
+    };
     for (position, (at, item)) in crate::init_order::claim_roots::<P>(mode).enumerate() {
         let ordinal = u64::from(at);
         // histories require every root, but a walk names the failing state by its
@@ -2918,10 +3186,24 @@ fn search_indexed<P: Spec>(
                 Ok(root) => root,
                 Err(stop) => return capacity(stop),
             };
-            let new = root.admission == Admission::New;
+            let known = match root.admission {
+                Admission::Seen { discovery } => Some(discovery),
+                Admission::New | Admission::Pruned | Admission::BeforeInsertion => None,
+            };
             history.roots.push(root);
-            if !new {
+            if let Some(discovery) = known {
+                if let Some(recorder) = &mut live {
+                    recorder.alias(u32::try_from(discovery)?, &state)?;
+                }
                 continue;
+            }
+            if let Some(recorder) = &mut live
+                && let Some(raised) = recorder.admit(&state, true)?
+            {
+                return match raised_atom::<P>(&raised) {
+                    Ok((which, fault)) => init_failure(history.roots, ordinal, InitialCheck::Atom { which, fault }),
+                    Err(stop) => stopped(stop, crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
+                };
             }
         }
         let Ok(checks) = violations::<P>(mode, true, &state) else {
@@ -2940,28 +3222,7 @@ fn search_indexed<P: Spec>(
                     return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
                 }
                 Search::Continue => events.push(Event::Initial { ordinal, failure }),
-                Search::Bfs | Search::Dfid { .. } => {
-                    let tail = if batch {
-                        InitTail::Batch {
-                            remaining: meta
-                                .init_generated
-                                .checked_sub(ordinal + 1)
-                                .ok_or_else(|| eyre!("invalid Init batch"))?,
-                        }
-                    } else {
-                        InitTail::Immediate
-                    };
-                    let exit = InitExit {
-                        checked: history.roots,
-                        tail,
-                        failure: InitFault::Check(failure),
-                    };
-                    return Ok(if batch {
-                        SearchExit::Dfid(DfidExit::InitFailure(exit))
-                    } else {
-                        SearchExit::Bfs(BfsExit::InitFailure(exit))
-                    });
-                }
+                Search::Bfs | Search::Dfid { .. } => return init_failure(history.roots, ordinal, failure),
                 Search::Generate(_) | Search::Simulate(_) => {
                     return Ok(SearchExit::Simulate(SimulationExit {
                         stats: WalkStats {
@@ -2982,10 +3243,18 @@ fn search_indexed<P: Spec>(
                 }
             }
         }
+        match initial_property::<P>(&state, fate, &mut property_bits) {
+            Ok(None) => {}
+            Ok(Some(failure)) => return init_failure(history.roots, ordinal, failure),
+            Err(stop) => return stopped(stop, crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
+        }
     }
     if meta.runtime.is_some() {
         crate::rt::start_rest();
         crate::rt::started();
+    }
+    if let Some(recorder) = &mut live {
+        recorder.start()?;
     }
     if batch && walk && meta.init_generated == 0 {
         return Ok(SearchExit::Simulate(SimulationExit {
@@ -3196,6 +3465,8 @@ fn search_indexed<P: Spec>(
         let mut failed_action = None;
         let mut action_state: Option<(u32, u64)> = None;
         let mut replay = EmissionCounter::default();
+        // the kept successors, for the liveness graph
+        let mut kept: Vec<(u32, P::St)> = Vec::new();
         if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
         let walk = rows.walk::<P>(&state, &mut |b| {
             if b.copies == 0 {
@@ -3264,16 +3535,26 @@ fn search_indexed<P: Spec>(
                                 return true;
                             }
                         };
-                        let new = candidate.admission == Admission::New;
+                        let (new, discovery) = match candidate.admission {
+                            Admission::Seen { discovery } => (false, discovery),
+                            Admission::New | Admission::Pruned | Admission::BeforeInsertion => {
+                                (true, seen.states.len() as u64 - 1)
+                            }
+                        };
                         let emission = row.emissions.len() as u64;
                         row.emissions.push(Emission {
                             occurrence,
                             candidate,
                         });
-                        if !new {
-                            continue;
+                        if request.liveness {
+                            let Ok(id) = u32::try_from(discovery) else {
+                                stop = Some(RowStop::Refusal("a liveness graph of over 2^32 states"));
+                                return true;
+                            };
+                            kept.push((id, *b.state));
                         }
-                        let Ok(checks) = violations::<P>(mode, false, b.state) else {
+                        let checks = if new { violations::<P>(mode, false, b.state) } else { Ok(vec![]) };
+                        let Ok(checks) = checks else {
                             stop = Some(RowStop::Unchecked);
                             return true;
                         };
@@ -3304,6 +3585,19 @@ fn search_indexed<P: Spec>(
                                 }
                                 return true;
                             }
+                        }
+                        // TLC checks a `[][A]_v` PROPERTY on every step, to a new state after
+                        // its invariants
+                        if let Some(fail) = eval_action_props::<P>(&state, b.state, &mut property_bits) {
+                            stop = Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
+                                Fault::from_code(P::step_fault(&state, b.state))
+                            }));
+                            if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                                *unchecked = u64::from(b.copies - copy - 1);
+                                failed_action = Some(action);
+                                return false;
+                            }
+                            return true;
                         }
                     }
                     false
@@ -3411,7 +3705,30 @@ fn search_indexed<P: Spec>(
                         return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
                     }
                 }
-                let exit = ExpansionExit { history, failure };
+                let step = match &mut live {
+                    None => None,
+                    Some(recorder) => {
+                        let next = match liveness_step(recorder, &seen.states[before..], index, &state, (index as u64) < prefix.inserted, &kept) {
+                            Ok(next) => next,
+                            Err(e) => return refused(e),
+                        };
+                        seen.liveness = Some(recorder.stats());
+                        Some(match next {
+                            Next::Passed => StoppedStep::Passed,
+                            Next::Atom(raised) => match raised_step::<P>(&history, index, &state, &raised) {
+                                Ok(raised) => StoppedStep::Raised(raised),
+                                Err(stop) => return stopped(stop, Progress::Unavailable),
+                            },
+                            Next::Safety { .. } => {
+                                return Ok(refusal(
+                                    "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
+                                    Progress::Unavailable,
+                                ));
+                            }
+                        })
+                    }
+                };
+                let exit = ExpansionExit { history, failure, step };
                 return Ok(if dfid.is_some() {
                     SearchExit::Dfid(DfidExit::ExpansionFailure(exit))
                 } else if mode == CheckMode::Continue {
@@ -3445,6 +3762,38 @@ fn search_indexed<P: Spec>(
             Some(RowStop::Damaged(why)) => return Ok(damaged(why)),
             Some(RowStop::Refusal(why)) => return Ok(refusal(why, Progress::Unavailable)),
         }
+        if let Some(recorder) = &mut live {
+            let next = match liveness_step(recorder, &seen.states[before..], index, &state, (index as u64) < prefix.inserted, &kept) {
+                Ok(next) => next,
+                Err(e) => return refused(e),
+            };
+            match next {
+                Next::Passed => {}
+                Next::Atom(raised) => {
+                    let raised = match raised_step::<P>(&history, index, &state, &raised) {
+                        Ok(raised) => raised,
+                        Err(stop) => return stopped(stop, Progress::Unavailable),
+                    };
+                    seen.liveness = Some(recorder.stats());
+                    return Ok(SearchExit::Bfs(BfsExit::TemporalNext(TemporalNextExit { history, raised })));
+                }
+                Next::Safety { check, path } => {
+                    let property = named_check(check, meta.live.checks[check].0)
+                        .ok_or_else(|| eyre!("missing temporal property"))?;
+                    let status = if history.rows.len() < seen.states.len() {
+                        TemporalStatus::Partial
+                    } else {
+                        TemporalStatus::Complete
+                    };
+                    let words = |id: usize| seen.states[id].as_ref()[..P::words()].to_vec();
+                    let path = finite_path(&history, &path, words)
+                        .ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
+                    seen.liveness = Some(recorder.stats());
+                    let exit = FiniteTemporalExit { history, property, path, status };
+                    return Ok(SearchExit::Bfs(BfsExit::SafetyTemporal(exit)));
+                }
+            }
+        }
         if let Some(iterations) = &mut dfid {
             iterations.expanded(index, history.rows.last().expect("just pushed"))?;
             continue;
@@ -3455,6 +3804,25 @@ fn search_indexed<P: Spec>(
             .as_mut()
             .and_then(|f| f.expand(delta))
             .ok_or_else(|| eyre!("invalid BFS counts"))?;
+    }
+    if let Some(recorder) = live {
+        let candidates = || history.roots.iter().chain(history.rows.iter().flat_map(|r| r.emissions.iter().map(|e| &e.candidate)));
+        let generated = Generated {
+            all: candidates().count() as u64,
+            kept: candidates().filter(|c| c.admission != Admission::Pruned).count() as u64,
+        };
+        let threads = storage.workers.map_or(1, std::num::NonZeroUsize::get);
+        let (cycle, stats) = match recorder.finish(threads, generated) {
+            Ok(finished) => finished,
+            Err(e) => return refused(e),
+        };
+        seen.liveness = Some(stats);
+        if let Some(cycle) = cycle {
+            let words = |id: u32| seen.states[id as usize].as_ref()[..P::words()].to_vec();
+            let lasso = lasso_claim(&history, meta.live.checks[cycle.check].0, &cycle, words)
+                .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+            return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit { history, lasso, status: TemporalStatus::Complete })));
+        }
     }
     Ok(if let Some(iterations) = dfid {
         SearchExit::Dfid(iterations.finish())
@@ -4808,7 +5176,7 @@ mod tests {
             );
             assert_eq!(e.history.rows[0].emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });
             assert_eq!(refusal(&pruned(1 | INV_EVAL)), "missing pruned invariant fault evidence");
-            assert_eq!(refusal(&pruned(PRUNED_PROP | 1)), "missing pruned property evidence");
+            assert_eq!(damage(&pruned(PRUNED_PROP | 1)), "missing action property");
             assert_eq!(damage(&pruned(PRUNED_PROP)), "invalid pruned check code");
             assert_eq!(damage(&pruned(2)), "missing invariant");
             // a pruned successor reports its first violation for every copy

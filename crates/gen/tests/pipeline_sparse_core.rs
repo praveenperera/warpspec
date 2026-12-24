@@ -6,7 +6,7 @@ use pipeline::Fixture;
 use warpspec_cranelift::{CompiledModel, StateBuf};
 use warpspec_gen::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal,
-    CoreVerifyError, Def, End, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, TempId,
+    CoreVerifyError, Def, Domain, End, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, TempId,
     verify_program,
 };
 use warpspec_gen::pipeline::{
@@ -213,6 +213,7 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
         init: Action::Disabled,
         next: vec![],
         invariants: vec![],
+        live: None,
         sites: vec![],
         temps: vec![sort.clone()],
         view: Some(Block {
@@ -287,7 +288,7 @@ fn comprehension_binders_are_local_and_predicates_are_boolean() {
                 bounds: vec![Bound {
                     elem,
                     sort: Sort::Int,
-                    domain: domain.clone(),
+                    domain: Domain::Set(domain.clone()),
                 }],
             },
             body: Block {

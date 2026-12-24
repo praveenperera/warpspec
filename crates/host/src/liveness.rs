@@ -22,6 +22,7 @@
 //! queues partly in files (`store.rs`). The steps are the same either way, so a spilled run
 //! reports the verdict, counts and counterexample of one in memory
 
+pub(crate) mod claim;
 mod index;
 mod product;
 mod store;
@@ -423,6 +424,8 @@ struct Replayed<St> {
 /// Tracks one safety-temporal check's product with the explored state graph during BFS,
 /// matching TLC's `TableauLiveChecker` accepting-sink detection (`LiveCheck.java:638-980`).
 struct SafetyTracker {
+    /// The check in `live.checks` the tableau is of
+    check: usize,
     property: &'static str,
     solution: usize,
     sink: usize,
@@ -436,6 +439,7 @@ struct SafetyTracker {
 
 impl SafetyTracker {
     fn new(
+        check: usize,
         property: &'static str,
         solution: usize,
         nodes: &'static [(bool, &'static [u32], &'static [u32])],
@@ -452,6 +456,7 @@ impl SafetyTracker {
             succs.push(ss);
         }
         Self {
+            check,
             property,
             solution,
             sink,
@@ -677,7 +682,7 @@ impl SafetyCheckers {
                     .or_else(|| (0..next_sol).find(|&si| subset(si)))
                     .unwrap_or_else(|| live.solutions.len().saturating_sub(1));
                 next_sol = (sol_idx + 1).min(live.solutions.len());
-                trackers.push(SafetyTracker::new(property, sol_idx, nodes, sink as usize));
+                trackers.push(SafetyTracker::new(k, property, sol_idx, nodes, sink as usize));
             }
         }
         let mut this = Self { trackers, gen_adj: Vec::new() };
@@ -724,14 +729,25 @@ impl SafetyCheckers {
 
     /// Advances trackers attached to solution `sol_idx` for completed parent `src`.
     fn step_solution(&mut self, g: &Rec, src: u32, sol_idx: usize) -> Result<Option<(&'static str, Vec<u32>)>> {
+        let hit = self.step_checks(g, src, sol_idx)?;
+        Ok(hit.map(|(check, trace)| (self.property(check), trace)))
+    }
+
+    /// As [`Self::step_solution`], naming the violated check by its place in `live.checks`
+    fn step_checks(&mut self, g: &Rec, src: u32, sol_idx: usize) -> Result<Option<(usize, Vec<u32>)>> {
         for tr in &mut self.trackers {
             if tr.solution == sol_idx
                 && let Some(trace) = tr.add_next(src, &self.gen_adj, |s, a| Self::sb_bit(g, s, a))?
             {
-                return Ok(Some((tr.property, trace)));
+                return Ok(Some((tr.check, trace)));
             }
         }
         Ok(None)
+    }
+
+    /// The PROPERTY of the tracked check `check`
+    fn property(&self, check: usize) -> &'static str {
+        self.trackers.iter().find(|tr| tr.check == check).map_or("?", |tr| tr.property)
     }
 
     /// Advances every tracker for completed parent `src` in solution order (used when no atom
@@ -1403,7 +1419,7 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
     let graph_ram = (sb.len() + eb.len() + off.len() * 8 + dst.len() * 4) as u64;
     let mem = Mem::new(spill);
     for (check, c) in live.checks.iter().enumerate() {
-        if let Some((stem, cycle)) = product::check(&g, c, live.fair, graph_ram, &mem)?.lasso {
+        if let Some((stem, cycle)) = product::check(&g, c, live.fair, graph_ram, &mem)?.states() {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| states[i as usize]).collect();
             return Ok(Some(BehaviorViolation { check, lasso: Lasso::new(at(stem), at(cycle))? }));
         }
@@ -2135,7 +2151,7 @@ fn explore<P: Spec>(
     for ((k, c), r) in temporal.iter().enumerate().zip(outcomes) {
         let r = r?;
         product_nodes = product_nodes.max(r.nodes as u64);
-        if let Some((stem, cycle)) = r.lasso {
+        if let Some((stem, cycle)) = r.states() {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.state::<P>(i)).collect();
             let lasso = if P::meta().view {
                 // TLC's replay walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, so

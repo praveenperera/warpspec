@@ -30,16 +30,16 @@ use warpspec_value::canon::{
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::value::Demand;
 use super::{
-    Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, too_large,
-    unsupported,
+    Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, static_int,
+    too_large, unsupported,
 };
 use crate::pipeline::analysis::{
     Application, Count, LazyForm, Listing, MemberShape, OperatorCall, SetClass, ShapeFrames,
     UnionOrder, member_shape,
 };
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, End, IterPlan, SetExpr,
-    SetOp, SetSource, Sort, Stmt,
+    Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, End, IterPlan,
+    SetExpr, SetOp, SetSource, Sort, Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -148,6 +148,54 @@ impl<'a> Spec<'a> {
         Ok(sets)
     }
 
+    /// The domains a quantifier's bounds range over, evaluated as [`Self::bind_sets`] does.
+    /// An interval written as `lo..hi` whose bounds are known only at run time, or which is
+    /// too long to unroll, is walked without ever being a set, as TLC walks it
+    pub(super) fn bind_domains(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Vec<Domain>> {
+        let mut domains: Vec<Domain> = Vec::with_capacity(binds.len());
+        for b in binds {
+            let domain = match (domains.last(), &b.set.kind) {
+                (Some(prev), _) if b.shares_set => prev.clone(),
+                (_, ExprKind::Builtin(BuiltinId::Range, args)) if args.len() == 2 => {
+                    self.charge(1)?;
+                    let at = Some(b.set.id());
+                    let lo = self.value(&args[0], env, st)?;
+                    let hi = self.value(&args[1], env, st)?;
+                    self.walked_interval(lo, hi, at)?
+                }
+                _ => {
+                    let v = self.value(&b.set, env, st)?;
+                    Domain::Set(self.enumerable(v, id)?)
+                }
+            };
+            domains.push(domain);
+        }
+        Ok(domains)
+    }
+
+    /// `lo..hi`, a set where both bounds are known and few enough members lie between them
+    fn walked_interval(&mut self, lo: CoreVal, hi: CoreVal, id: Option<ExprId>) -> R<Domain> {
+        let lo = self.integer(lo, FaultCause::EvalError, id)?;
+        let hi = self.integer(hi, FaultCause::EvalError, id)?;
+        let (Some(l), Some(h)) = (static_int(&lo), static_int(&hi)) else {
+            return Ok(Domain::Interval { lo, hi });
+        };
+        // an empty interval has no members
+        let len = (i64::from(h) - i64::from(l) + 1).max(0);
+        if usize::try_from(len).map_or(true, |n| n > MAX_UNROLL) {
+            return Ok(Domain::Interval { lo, hi });
+        }
+        let xs = (l..=h).map(|i| self.tree.int(i)).collect();
+        self.op(self.tree.set(xs), FaultCause::EvalError, id)
+            .map(|set| Domain::Set(CoreVal::Static(set)))
+    }
+
     /// `v` as a domain TLC can enumerate, its error for one it cannot
     pub(super) fn enumerable(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match &v {
@@ -236,26 +284,20 @@ impl<'a> Spec<'a> {
 
     /// The plan of a loop over `sets`, none a tuple bound, with the environment its body
     /// reads each member in
-    pub(super) fn plan(
-        &mut self,
-        binds: &'a [Bind],
-        sets: Vec<CoreVal>,
-        env: &Env<'a>,
-    ) -> (IterPlan, Env<'a>) {
-        let mut bounds = Vec::with_capacity(binds.len());
+    pub(super) fn plan(&mut self, domains: Vec<Domain>, env: &Env<'a>) -> (IterPlan, Env<'a>) {
+        let mut bounds = Vec::with_capacity(domains.len());
         let mut benv = env.clone();
-        for set in sets {
-            let sort = sorts::elem(&sorts::of(&set));
+        for domain in domains {
+            let sort = match &domain {
+                Domain::Set(set) => sorts::elem(&sorts::of(set)),
+                Domain::Interval { .. } => Sort::Int,
+            };
             let elem = self.b.fresh_temp(sort.clone());
             benv = push(
                 &benv,
                 vec![Bound::Val(CoreVal::Dynamic(elem, sort.clone()))],
             );
-            bounds.push(PlanBound {
-                elem,
-                sort,
-                domain: set,
-            });
+            bounds.push(PlanBound { elem, sort, domain });
         }
         (IterPlan { bounds }, benv)
     }
@@ -839,7 +881,7 @@ impl<'a> Spec<'a> {
         if binds.iter().any(|b| b.tuple) {
             return unsupported("a tuple bound in a set comprehension");
         }
-        let (plan, inner) = self.plan(binds, sets, env);
+        let (plan, inner) = self.plan(sets.into_iter().map(Domain::Set).collect(), env);
         self.loops += 1;
         let result = self.block(|s| match kind {
             Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
@@ -994,7 +1036,11 @@ impl<'a> Spec<'a> {
                 let elem = self.b.fresh_temp(sort.clone());
                 let x = CoreVal::Dynamic(elem, sort.clone());
                 let plan = IterPlan {
-                    bounds: vec![PlanBound { elem, sort, domain }],
+                    bounds: vec![PlanBound {
+                        elem,
+                        sort,
+                        domain: Domain::Set(domain),
+                    }],
                 };
                 let acc = self.b.fresh_temp(Sort::Bool);
                 self.loops += 1;
@@ -1403,7 +1449,7 @@ impl<'a> Spec<'a> {
                     bounds: vec![PlanBound {
                         elem,
                         sort: Sort::Int,
-                        domain,
+                        domain: Domain::Set(domain),
                     }],
                 };
                 let acc = self.b.fresh_temp(Sort::Bool);

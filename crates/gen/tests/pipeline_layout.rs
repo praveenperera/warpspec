@@ -154,13 +154,16 @@ fn optimized_probe_never_becomes_a_verdict() {
     let p = Fixture::load(
         "Watched",
         r"---- MODULE Watched ----
-EXTENDS Naturals
+EXTENDS Naturals, TLC
+CONSTANTS a, b
 VARIABLE x
 Init == x = 0
 Next == x' = (x + 1) % 3
-NeverStep == [][x' # 2]_x
+Back == []<>(x = 0)
+Key == x
+Sym == Permutations({a, b})
 ====",
-        "INIT Init\nNEXT Next\nPROPERTY NeverStep\n",
+        "CONSTANTS a = a b = b\nINIT Init\nNEXT Next\nPROPERTY Back\nVIEW Key\nSYMMETRY Sym\n",
     )
     .unwrap()
     .compile(request, Default::default())

@@ -681,6 +681,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.phase.started.plan.is_some()
     }
 
+    /// Whether a fixed fingerprint table (`--slots`) bounds this run's search
+    pub fn bounded_by_slots(&self) -> bool {
+        self.phase.started.props.bounded_by_slots()
+    }
+
     /// Whether the continued search needs checks or effects absent from the wire history
     pub fn continue_needs_interpreter(&self) -> bool {
         self.prog.continue_search.is_some()
@@ -996,7 +1001,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .map_err(|_| self.rejected())?,
             words: NonZeroU64::new(words).ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
-            liveness: self.phase.started.plan.is_some(),
+            liveness: (self.phase.started.plan.as_ref()).is_some_and(|plan| !plan.is_vacuous()),
             search: if let Some(depth) = self.prog.dfid {
                 claim::Search::Dfid {
                     bound: depth.into(),
@@ -1487,6 +1492,7 @@ mod tests {
                                 terminal: Box::new(FatalEvent::Expansion(ExpansionExit {
                                     history,
                                     failure: ExpansionFault::Deadlock,
+                                    step: None,
                                 })),
                             }
                         } else {
@@ -1662,7 +1668,11 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                             roots: 1,
                         }
                     } else {
-                        BfsExit::ExpansionFailure(ExpansionExit { history, failure })
+                        BfsExit::ExpansionFailure(ExpansionExit {
+                            history,
+                            failure,
+                            step: None,
+                        })
                     };
                     let claim = ExitClaim::new(request, SearchExit::Bfs(outcome))
                         .map_err(|e| Stop::Fault(e.to_string()))?;

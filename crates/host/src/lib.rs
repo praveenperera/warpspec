@@ -1409,6 +1409,7 @@ pub enum SeenStates {
 #[derive(Debug, PartialEq)]
 pub struct HostExit {
     index: Option<warpspec_abi::wire::VisitedIndex>,
+    liveness: Option<warpspec_abi::wire::LivenessStats>,
     /// Search facts admitted by the shared ABI
     claim: warpspec_abi::wire::claim::ExitClaim,
     /// Original register contents
@@ -1460,6 +1461,15 @@ impl HostExit {
         self.index = index;
         self
     }
+
+    /// Attach what the liveness pass used without changing the admitted search facts
+    pub fn with_liveness(mut self, liveness: Option<warpspec_abi::wire::LivenessStats>) -> Self {
+        self.liveness = liveness;
+        self
+    }
+
+    /// What the liveness pass used, when the search recorded a graph for one
+    pub fn liveness(&self) -> Option<&warpspec_abi::wire::LivenessStats> { self.liveness.as_ref() }
 
     /// Last visited index, when the host completed a search
     pub fn index(&self) -> Option<warpspec_abi::wire::VisitedIndex> { self.index }
@@ -1528,6 +1538,7 @@ impl HostExit {
         }
         Ok(Self {
             index: None,
+            liveness: None,
             claim,
             registers,
             seen_states,
@@ -1570,7 +1581,7 @@ impl HostExit {
             SeenStates::Unavailable {} => json!({"kind":"unavailable"}),
         };
         Ok(serde_json::to_vec(
-            &json!({"version":HOST_VERSION,"index":self.index,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint}),
+            &json!({"version":HOST_VERSION,"index":self.index,"liveness":self.liveness,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint}),
         )?)
     }
 }

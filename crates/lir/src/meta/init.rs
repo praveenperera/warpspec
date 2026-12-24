@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use warpspec_abi::{self as abi, DecodedPrunedCode, PrunedCodes};
 
 /// Incomplete or invalid evidence from a model or its seed kernel
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitError {
     /// A table must have exactly one entry per state it describes
     Length {

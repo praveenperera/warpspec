@@ -2,9 +2,8 @@
 \* Each \A over the processes splits into a check per process, so one property is many
 \* checks of one graph, some of which fail
 EXTENDS Naturals
-CONSTANTS N, M
+CONSTANTS P, M
 VARIABLE x
-P == 1..N
 Init == x = [i \in P |-> 0]
 Inc(i) == x' = [x EXCEPT ![i] = (x[i] + 1) % M]
 Next == \E i \in P : Inc(i)

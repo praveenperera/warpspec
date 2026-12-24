@@ -16,6 +16,10 @@
 //! - A generated successor is complete or not ([`Generated`]); a complete one is judged by
 //!   the constraints in order ([`Judge`]), the first false one pruning it with no constraint
 //!   after it evaluated, an error in one raising on the candidate.
+//! - `ENABLED` is a statement ([`Stmt::Enabled`]) over an action region whose paths end in
+//!   [`Action::Found`] instead of a successor: the first witness ends the search.
+//! - What the liveness pass reads are Booleans of their own ([`LiveProgram`]): a block over one
+//!   state or over a step, whose checks stop the pass at that atom.
 //!
 //! Every effect carries its phase and, where the runtime counts it, its number in walk order
 //! ([`EffectSite`]), so lowering reads the numbering and never recounts it.
@@ -39,7 +43,7 @@ use std::ops::ControlFlow;
 
 use warpspec_abi::FaultKind;
 use warpspec_sema::hir::ExprId;
-use warpspec_sema::startup::{ActionArgs, CapturedScope, StartupRegister};
+use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::types::DeclineReason;
@@ -118,6 +122,9 @@ pub enum Stmt {
         plan: FoldPlan,
         body: Block,
     },
+    /// Binds whether the action region `search` has a witness from the current state: its
+    /// paths run in order until one ends in [`Action::Found`]
+    Enabled { dst: TempId, search: Box<Action> },
 }
 
 impl Stmt {
@@ -181,7 +188,27 @@ pub enum End {
 pub struct Bound {
     pub elem: TempId,
     pub sort: Sort,
-    pub domain: CoreVal,
+    pub domain: Domain,
+}
+
+/// What a bound ranges over
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Domain {
+    /// The members of a set value
+    Set(CoreVal),
+    /// The integers `lo..hi` upward, none where `hi` is below `lo`, never held as a set
+    Interval { lo: CoreVal, hi: CoreVal },
+}
+
+impl Domain {
+    /// The domain's operands, in the order they were evaluated
+    pub fn operands(&self) -> impl Iterator<Item = &CoreVal> {
+        let (first, second) = match self {
+            Self::Set(set) => (set, None),
+            Self::Interval { lo, hi } => (lo, Some(hi)),
+        };
+        std::iter::once(first).chain(second)
+    }
 }
 
 /// Iteration over the product of run-time domains in TLC's `ContextEnumerator` order: the
@@ -211,6 +238,8 @@ pub enum Action {
     ForEach { plan: IterPlan, body: Box<Action> },
     /// One generated successor, which ends the path
     Generate(Generated),
+    /// A witness of the [`Stmt::Enabled`] this region searches, which ends the search
+    Found,
 }
 
 /// A generated successor
@@ -306,7 +335,8 @@ fn init_stmts(
                 def: Def::Expr(_), ..
             }
             | Stmt::If { .. }
-            | Stmt::Fold { .. } => {
+            | Stmt::Fold { .. }
+            | Stmt::Enabled { .. } => {
                 return Err(dynamic_init());
             }
             Stmt::Let {
@@ -400,7 +430,7 @@ fn walk_init(
         Action::If { cond, then, els } => {
             return walk_init(if truth(&p, cond)? { then } else { els }, p, emit);
         }
-        Action::ForEach { .. } => return Err(dynamic_init()),
+        Action::ForEach { .. } | Action::Found => return Err(dynamic_init()),
         Action::Generate(Generated::Complete { state, judge }) => {
             let values = state
                 .iter()
@@ -483,6 +513,90 @@ pub struct Invariant {
     pub body: Block,
 }
 
+/// Where startup states what a liveness atom evaluates
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomSource {
+    /// An atom of the prepared temporal checks
+    Test(TemporalTest<ExprId>),
+    /// A PROPERTY conjunct checked on initial states or on every step
+    Property(ExprId),
+}
+
+/// One evaluation whose Boolean the liveness pass reads
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomEval {
+    pub source: AtomSource,
+    /// The block that yields the Boolean on one state, or on a step
+    pub body: Block,
+}
+
+/// How a state atom gets its value
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateValue {
+    /// From the state
+    Eval(AtomEval),
+    /// From two earlier state atoms, the second read only where the first leaves it undecided
+    Compound(Compound),
+}
+
+/// An atom over one state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateAtom {
+    /// The name an error evaluating it is reported by
+    pub name: String,
+    pub value: StateValue,
+}
+
+/// An atom over a step
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepAtom {
+    /// The name an error evaluating it is reported by
+    pub name: String,
+    pub eval: AtomEval,
+    /// The state atom of the step's source without which the atom is false, unevaluated
+    pub guard: Option<usize>,
+}
+
+/// The PROPERTIES' atoms, numbered as the liveness tables name them
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveProgram {
+    /// The temporal checks' state atoms and compounds, then one per initial-state PROPERTY
+    pub state: Vec<StateAtom>,
+    /// The temporal checks' step atoms, then one per `[][A]_v` PROPERTY, which TLC evaluates
+    /// only on the steps Next generates
+    pub step: Vec<StepAtom>,
+    /// The first initial-state PROPERTY's atom
+    pub first_init: usize,
+    /// The first `[][A]_v` PROPERTY's atom
+    pub first_action: usize,
+}
+
+impl LiveProgram {
+    /// Every block an atom evaluates, the state atoms' first
+    pub fn blocks(&self) -> impl Iterator<Item = &Block> {
+        let state = self.state.iter().filter_map(|a| match &a.value {
+            StateValue::Eval(e) => Some(&e.body),
+            StateValue::Compound(_) => None,
+        });
+        state.chain(self.step.iter().map(|s| &s.eval.body))
+    }
+
+    /// The initial-state PROPERTIES' blocks in cfg order
+    pub fn init_properties(&self) -> impl Iterator<Item = &Block> {
+        self.state[self.first_init..]
+            .iter()
+            .filter_map(|a| match &a.value {
+                StateValue::Eval(e) => Some(&e.body),
+                StateValue::Compound(_) => None,
+            })
+    }
+
+    /// The `[][A]_v` PROPERTIES' blocks in cfg order
+    pub fn action_properties(&self) -> impl Iterator<Item = &Block> + Clone {
+        self.step[self.first_action..].iter().map(|s| &s.eval.body)
+    }
+}
+
 /// The whole specialized check
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreProgram {
@@ -495,6 +609,8 @@ pub struct CoreProgram {
     pub invariants: Vec<Invariant>,
     /// The VIEW, yielding one value on a state
     pub view: Option<Block>,
+    /// What the PROPERTIES need, none where the check has none
+    pub live: Option<LiveProgram>,
     pub sites: Vec<FaultSite>,
     /// The sort of each temporary, by id
     pub temps: Vec<Sort>,
@@ -692,6 +808,7 @@ impl CoreBuilder {
             next: parts.next,
             invariants: parts.invariants,
             view: parts.view,
+            live: parts.live,
             sites: self.sites,
             temps: self.temps,
         }
@@ -705,6 +822,7 @@ pub struct CoreParts {
     pub next: Vec<Slot>,
     pub invariants: Vec<Invariant>,
     pub view: Option<Block>,
+    pub live: Option<LiveProgram>,
 }
 
 /// Calls `f` on each operand of `expr`, in order
@@ -733,7 +851,9 @@ pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
                 f(y);
             }
             SetSource::Power(x) | SetSource::Flatten(x) => f(x),
-            SetSource::Comprehension { plan, .. } => plan.bounds.iter().for_each(|b| f(&b.domain)),
+            SetSource::Comprehension { plan, .. } => {
+                (plan.bounds.iter().flat_map(|b| b.domain.operands())).for_each(f);
+            }
         },
         CoreExpr::MakeSeq(xs) => xs.iter().for_each(f),
         CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(v)),
@@ -764,6 +884,7 @@ pub fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
                 each_block_stmt(els, f);
             }
             Stmt::Fold { body, .. } => each_block_stmt(body, f),
+            Stmt::Enabled { search, .. } => each_action_stmt(search, f),
             Stmt::Let {
                 def: Def::Expr(CoreExpr::Set(set)),
                 ..
@@ -792,7 +913,7 @@ pub fn each_block_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
 /// Calls `f` on every statement of an action, its judges included, in walk order
 pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
     match a {
-        Action::Disabled | Action::Raise(_) => {}
+        Action::Disabled | Action::Raise(_) | Action::Found => {}
         Action::Do(stmts, rest) => {
             each_stmt(stmts, f);
             each_action_stmt(rest, f);
@@ -834,7 +955,7 @@ pub fn prunes(a: &Action) -> bool {
         }
     }
     match a {
-        Action::Disabled | Action::Raise(_) => false,
+        Action::Disabled | Action::Raise(_) | Action::Found => false,
         Action::Do(_, rest) => prunes(rest),
         Action::Choose(xs) => xs.iter().any(prunes),
         Action::If { then, els, .. } => prunes(then) || prunes(els),
@@ -855,6 +976,66 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
     if let Some(v) = &p.view {
         each_block_stmt(v, f);
     }
+    if let Some(live) = &p.live {
+        for body in live.blocks() {
+            each_block_stmt(body, f);
+        }
+    }
+}
+
+/// Whether evaluating a block stops at a check on some path, which decides whether TLC's
+/// order among the atoms shows
+pub(super) fn block_raises(b: &Block) -> bool {
+    fn stmts(xs: &[Stmt]) -> bool {
+        let mut found = false;
+        each_stmt(xs, &mut |s| {
+            found |= match s {
+                Stmt::Check { .. } => true,
+                Stmt::Enabled { search, .. } => action(search),
+                Stmt::If { then, els, .. } => end(&then.end) || end(&els.end),
+                Stmt::Fold { plan, body, .. } => {
+                    end(&body.end)
+                        || matches!(
+                            plan,
+                            FoldPlan::Value {
+                                source: FoldSource::Copies { .. },
+                                ..
+                            }
+                        )
+                }
+                Stmt::Let {
+                    def: Def::Expr(CoreExpr::Set(set)),
+                    ..
+                } => match &set.source {
+                    SetSource::Comprehension { body, .. } => end(&body.end),
+                    SetSource::Listed(_)
+                    | SetSource::Combine(..)
+                    | SetSource::Power(_)
+                    | SetSource::Flatten(_) => false,
+                },
+                Stmt::Let { .. } | Stmt::Effect { .. } => false,
+            }
+        });
+        found
+    }
+    fn end(e: &End) -> bool {
+        match e {
+            End::Yield(_) => false,
+            End::Raise(_) => true,
+            End::If { then, els, .. } => block_raises(then) || block_raises(els),
+        }
+    }
+    fn action(a: &Action) -> bool {
+        match a {
+            Action::Raise(_) => true,
+            Action::Disabled | Action::Found | Action::Generate(_) => false,
+            Action::Do(xs, rest) => stmts(xs) || action(rest),
+            Action::Choose(xs) => xs.iter().any(action),
+            Action::If { then, els, .. } => action(then) || action(els),
+            Action::ForEach { body, .. } => action(body),
+        }
+    }
+    stmts(&b.stmts) || end(&b.end)
 }
 
 fn calls_runtime(stmt: &Stmt) -> bool {

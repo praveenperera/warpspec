@@ -1185,6 +1185,8 @@ pub(crate) struct Machine<'p> {
     /// Whether evaluation read a variable where it has no state since this was last cleared,
     /// which tells a formula that short-circuits before reading one from one that reads one
     pub read_stateless: Cell<bool>,
+    /// The variable whose missing value in a partial successor evaluation read last
+    pub unassigned: Cell<Option<VarId>>,
     /// Whether the check wrote a file or started a process, which an evaluation after it
     /// would read past
     pub changed_world: Cell<bool>,
@@ -1448,6 +1450,7 @@ impl<'p> Machine<'p> {
             trace_prefix: RefCell::new(None),
             context: RefCell::new(crate::execution::Context::Running),
             read_stateless: Cell::new(false),
+            unassigned: Cell::new(None),
             changed_world: Cell::new(false),
             pending_writes: RefCell::new(BudgetedVec::new()),
             run_seed,
@@ -1768,6 +1771,7 @@ impl<'p> Machine<'p> {
         match st {
             St::Full(s) => Ok(s[i].clone()),
             St::Partial(s) => s[i].clone().ok_or_else(|| {
+                self.unassigned.set(Some(v));
                 Fault::undefined(format!(
                     "In evaluation, the identifier {} is either undefined or not an operator",
                     name()

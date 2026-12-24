@@ -15,25 +15,28 @@ use std::num::NonZeroU64;
 
 use device::{
     Backend, ConstraintNames, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Disagreement,
-    Evidence, LevelProgress, Metadata, Mismatch, settle, settle_with,
+    Evidence, GraphSize, LevelProgress, Metadata, Mismatch, PassEnd, settle, settle_with,
 };
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Candidate as Checked, Check, ClaimError, Emission, EngineStop, Expansion,
-    ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck,
-    Occurrence, Predicate, Progress, Request, Search, SearchExit, Stop as ClaimStop,
-    SuccessorCheck, Visit,
+    Acceptance, Admission, BfsExit, Candidate as Checked, Check, ClaimError, Edge, Emission,
+    EngineStop, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault,
+    InitTail, InitialCheck, Lasso, Node, Occurrence, Predicate, Progress, Request, Search,
+    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, Visit,
 };
 use warpspec_abi::{CapacityKind, RaisedKind};
 use warpspec_gpu::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL,
 };
 use warpspec_gpu::bfs::PlainOutcome;
+use warpspec_gpu::live::ProductWalk;
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
 use warpspec_gpu::{SearchError, Totals, init_pruned_stop, resolve_init_stop};
+use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{
-    ChecksRefusal, InitCutoff, InitError, ModelMeta, Pruned, PrunedCodes, Stop, first_failure,
+    self as lir_meta, ChecksRefusal, InitCutoff, InitError, LiveMeta, Liveness, ModelMeta, Pruned,
+    PrunedCodes, Stop, first_failure,
 };
 use warpspec_trace::twopass::{Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
 use warpspec_trace::{
@@ -242,6 +245,32 @@ fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
         dense_key_bits: 0,
         int_bits: 64,
     }
+}
+
+/// `meta`, with the one temporal check `Live`, whose tableau accepts every behavior
+fn live_meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
+    let mut m = meta(init, deadlock);
+    m.liveness = Some(Liveness::Lowered(LiveMeta {
+        state_atoms: 0,
+        step_atoms: 0,
+        atom_names: Vec::new(),
+        fair: Vec::new(),
+        init: Vec::new(),
+        action: Vec::new(),
+        checks: vec![lir_meta::Check {
+            property: "Live".into(),
+            nodes: vec![lir_meta::Node {
+                init: true,
+                lits: Vec::new(),
+                succ: vec![0],
+            }],
+            accept: Vec::new(),
+        }],
+        solutions: Vec::new(),
+        tableau_atoms: Vec::new(),
+        safety_sinks: Vec::new(),
+    }));
+    m
 }
 
 fn with_pruned_init(
@@ -656,6 +685,7 @@ fn a_kept_successor_failure_keeps_equal_children_and_pruned_siblings() {
                 ],
             },
             failure: ExpansionFault::Check(violated(Fate::Kept)),
+            step: None,
         }))
     );
     assert_eq!(
@@ -701,6 +731,7 @@ fn a_pruned_successor_failure_comes_first_in_serial_order() {
                 )],
             },
             failure: ExpansionFault::Check(violated(Fate::Pruned)),
+            step: None,
         }))
     );
 }
@@ -738,6 +769,7 @@ fn a_fault_and_a_deadlock_resolve_by_dequeue_order() {
                 rows: vec![row(0, Vec::new())],
             },
             failure: ExpansionFault::Deadlock,
+            step: None,
         }))
     );
     let m = meta(vec![1, 0], true);
@@ -761,6 +793,7 @@ fn a_fault_and_a_deadlock_resolve_by_dequeue_order() {
                     raised: RaisedKind::Core,
                 },
             },
+            step: None,
         }))
     );
 }
@@ -1008,12 +1041,11 @@ fn incomplete_or_corrupted_metadata_is_refused() {
     }
 }
 
-/// A model of another name, one with a liveness pass the request did not ask about, and one
+/// A model of another name, one with temporal checks the request did not ask about, and one
 /// mapping no slot to a TLC action are refused at admission, on every backend alike, so no
 /// runner reaches a kernel with them
 #[test]
 fn every_backend_refuses_another_model_a_liveness_pass_and_no_slots() {
-    use warpspec_lir::meta::{LiveMeta, Liveness};
     let backends = [
         Backend::Metal,
         Backend::Cuda(CudaCompiler::Nvrtc),
@@ -1031,19 +1063,7 @@ fn every_backend_refuses_another_model_a_liveness_pass_and_no_slots() {
     };
     let mut other = meta(vec![0], true);
     other.name = "other".into();
-    let mut live = meta(vec![0], true);
-    live.liveness = Some(Liveness::Lowered(LiveMeta {
-        state_atoms: 0,
-        step_atoms: 0,
-        atom_names: Vec::new(),
-        fair: Vec::new(),
-        init: Vec::new(),
-        action: Vec::new(),
-        checks: Vec::new(),
-        solutions: Vec::new(),
-        tableau_atoms: Vec::new(),
-        safety_sinks: Vec::new(),
-    }));
+    let live = live_meta(vec![0], true);
     let mut unmapped = meta(vec![0], true);
     unmapped.tlc_action_ids.clear();
     for backend in backends {
@@ -1109,6 +1129,9 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
     fn never() -> Result<&'static mut DisplayOnly, SearchError> {
         panic!("no tracer opens for this end")
     }
+    fn no_pass(_: GraphSize) -> Result<PassEnd, DeviceStop> {
+        panic!("a model with no PROPERTIES runs no liveness pass")
+    }
     fn refused() -> Result<&'static mut DisplayOnly, SearchError> {
         Err(SearchError::Load("the trace kernels would not load".into()))
     }
@@ -1126,7 +1149,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         })),
     );
     assert!(matches!(
-        settle_with(&request(&m), Ok(view), never),
+        settle_with(&request(&m), Ok(view), never, no_pass),
         Err(DeviceStop::Evidence(Evidence::InitView))
     ));
     let full = Stop::new(ERR_FRONTIER_FULL, 0);
@@ -1134,6 +1157,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         &request(&m),
         Ok(outcome(Totals::default(), Some(full))),
         never,
+        no_pass,
     )
     .unwrap();
     assert!(matches!(
@@ -1150,6 +1174,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         &request(&empty),
         Ok(outcome(Totals::default(), None)),
         never,
+        no_pass,
     )
     .unwrap();
     assert!(matches!(
@@ -1157,7 +1182,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         SearchExit::Bfs(BfsExit::Finished { roots: 0, .. })
     ));
     assert!(matches!(
-        settle_with(&request(&m), Err(SearchError::Device("no GPU".into())), never),
+        settle_with(&request(&m), Err(SearchError::Device("no GPU".into())), never, no_pass),
         Err(DeviceStop::Device(ref e)) if e == "no GPU"
     ));
 
@@ -1172,7 +1197,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         Some(Stop::invariant(1)),
     );
     assert!(matches!(
-        settle_with(&request(&m), Ok(failed), refused),
+        settle_with(&request(&m), Ok(failed), refused, no_pass),
         Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
     ));
     let drained = outcome(
@@ -1186,7 +1211,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         None,
     );
     assert!(matches!(
-        settle_with(&request(&m), Ok(drained), refused),
+        settle_with(&request(&m), Ok(drained), refused, no_pass),
         Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
     ));
 }
@@ -1463,6 +1488,7 @@ fn a_raising_constraint_names_its_check() {
                     raised: RaisedKind::Module,
                 },
             }),
+            step: None,
         }))
     );
     // with no names, the same failure cannot be reported
@@ -1862,4 +1888,261 @@ fn symmetric_init_failure_with_unupdated_frontier_count_settles() {
             tail: InitTail::Immediate,
         }))
     );
+}
+
+/// Settles the search of `m` over `dev` with a liveness pass that ends as `pass`, under a
+/// request for the temporal checks
+fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, DeviceStop> {
+    let search = level_search(m, &dev, None);
+    let size = GraphSize {
+        states: search.totals.distinct,
+        edges: search.totals.gen_in,
+    };
+    let mut tracer = Tracer::new(dev, m, 2).unwrap();
+    let claim = Request {
+        liveness: true,
+        ..claim_request(m.check_deadlock)
+    };
+    let request = DeviceRequest::new(
+        Backend::Cuda(CudaCompiler::Nvrtc),
+        claim,
+        m,
+        ConstraintNames::default(),
+        NonZeroU64::new(1000).unwrap(),
+    )?;
+    settle_with(
+        &request,
+        Ok(search),
+        || Ok(&mut tracer),
+        |got| {
+            assert_eq!(got.states, size.states);
+            Ok(pass)
+        },
+    )
+}
+
+/// 0 -> 1 -> 2 -> 1, with 2 stepping to itself too
+fn ring(s: u64) -> Vec<Build> {
+    match s {
+        0 => vec![kept(0, 1, 0)],
+        1 => vec![kept(1, 2, 0)],
+        _ => vec![kept(0, 1, 0), kept(2, 2, 0)],
+    }
+}
+
+fn ring_device() -> Device {
+    Device {
+        stream: None,
+        next: ring,
+        inv: no_inv,
+    }
+}
+
+fn cycle(nodes: &[(u64, u32)], close: usize) -> PassEnd {
+    PassEnd::Cycle {
+        check: 0,
+        walk: ProductWalk {
+            nodes: nodes.iter().map(|&(s, t)| (vec![s], t)).collect(),
+            close,
+            witnesses: Vec::new(),
+        },
+    }
+}
+
+/// A pass that finds no failure leaves the search's own claim, and one that finds a cycle
+/// claims it over the whole search in TLC's order, each step by the build of Next that makes it
+#[test]
+fn a_liveness_pass_settles_as_the_search_or_as_its_lasso() {
+    let m = live_meta(vec![0], true);
+    let totals = WorkerStop {
+        initial: 1,
+        generated: 5,
+        distinct: 3,
+        queue: 0,
+        diameter: 3,
+    };
+    let held = checked(&m, ring_device(), PassEnd::Holds).unwrap();
+    assert_eq!(
+        held.claim().outcome(),
+        &SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 })
+    );
+
+    let walk = cycle(&[(0, 0), (1, 0), (2, 0), (2, 0)], 1);
+    let exit = checked(&m, ring_device(), walk).unwrap();
+    let SearchExit::Bfs(BfsExit::Lasso(exit)) = exit.claim().outcome() else {
+        panic!("{:?}", exit.claim().outcome());
+    };
+    let seen = |discovery| Admission::Seen { discovery };
+    let back = at(0, 0, 1, seen(1));
+    assert_eq!(
+        exit.history,
+        History {
+            roots: vec![new(0)],
+            rows: vec![
+                row(0, vec![at(0, 0, 1, Admission::New)]),
+                row(1, vec![at(1, 0, 2, Admission::New)]),
+                row(2, vec![back.clone(), at(2, 0, 2, seen(2))]),
+            ],
+        }
+    );
+    assert_eq!(exit.status, TemporalStatus::Complete);
+    let node = |s, edge| Node {
+        state: vec![s],
+        tableau: 0,
+        edge,
+    };
+    let real = |e: Emission| Edge::Real {
+        occurrence: e.occurrence,
+    };
+    assert_eq!(
+        exit.lasso,
+        Lasso {
+            property: Check {
+                index: 0,
+                name: "Live".to_owned().try_into().unwrap(),
+            },
+            initial: 0,
+            nodes: vec![
+                node(0, real(at(0, 0, 1, Admission::New))),
+                node(1, real(at(1, 0, 2, Admission::New))),
+                node(2, Edge::Stutter {}),
+                node(2, real(back)),
+            ],
+            close_to: 1,
+            acceptance: Acceptance::Unconditional {},
+        }
+    );
+}
+
+/// A cycle the search's own graph does not hold, a check the model lacks and a failure in a
+/// graph the search drained are damaged evidence, never a verdict
+#[test]
+fn a_lasso_the_search_does_not_hold_is_refused() {
+    let m = live_meta(vec![0], true);
+    for (pass, why) in [
+        (cycle(&[], 0), "has no state"),
+        (cycle(&[(0, 0)], 1), "has no cycle"),
+        (cycle(&[(1, 0), (2, 0)], 0), "starts at no initial state"),
+        (
+            cycle(&[(0, 0), (2, 0)], 1),
+            "takes a step Next does not make",
+        ),
+        (
+            cycle(&[(0, 0), (1, 0), (7, 0), (1, 0)], 1),
+            "takes a step Next does not make",
+        ),
+        (
+            PassEnd::Cycle {
+                check: 1,
+                walk: ProductWalk {
+                    nodes: vec![(vec![0], 0)],
+                    close: 0,
+                    witnesses: Vec::new(),
+                },
+            },
+            "names no temporal check",
+        ),
+        (
+            PassEnd::Contradicted,
+            "met a check the drained search passed",
+        ),
+    ] {
+        let stop = checked(&m, ring_device(), pass).unwrap_err();
+        assert!(stop.decline_blocker().is_none());
+        match stop {
+            DeviceStop::Evidence(Evidence::Lasso(got)) => assert_eq!(got, why),
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+}
+
+/// A PROPERTY a finite behavior violates never reaches a pass that could settle it as a cycle:
+/// no backend's request and no tracer takes the model, until fairness leaves it only cycles
+#[test]
+fn a_finite_failure_never_reaches_a_liveness_pass() {
+    let edited = |edit: &dyn Fn(&mut LiveMeta)| {
+        let mut m = live_meta(vec![0], true);
+        let Some(Liveness::Lowered(live)) = &mut m.liveness else {
+            unreachable!()
+        };
+        edit(live);
+        m
+    };
+    let finite = edited(&|live| live.safety_sinks = vec![0]);
+    let cycles = edited(&|live| live.safety_sinks = vec![u32::MAX]);
+    let fair = edited(&|live| {
+        live.safety_sinks = vec![0];
+        live.fair = vec![lir_meta::Fair {
+            strong: false,
+            enabled: 0,
+            step: 0,
+        }];
+    });
+    for backend in [
+        Backend::Metal,
+        Backend::Cuda(CudaCompiler::Nvrtc),
+        Backend::Cuda(CudaCompiler::DirectPtx),
+    ] {
+        let admit = |m: &ModelMeta| {
+            let claim = Request {
+                liveness: true,
+                ..claim_request(true)
+            };
+            let limit = NonZeroU64::new(10).unwrap();
+            DeviceRequest::new(backend, claim, m, ConstraintNames::default(), limit).map(|_| ())
+        };
+        let stop = admit(&finite).unwrap_err();
+        assert_eq!(stop.decline_blocker().unwrap().kind, Kind::Liveness);
+        assert!(
+            matches!(
+                stop,
+                DeviceStop::Metadata(Metadata::Checks(ChecksRefusal::SafetyTemporal))
+            ),
+            "{backend:?}: {stop:?}"
+        );
+        assert!(admit(&cycles).is_ok(), "{backend:?}");
+        assert!(admit(&fair).is_ok(), "{backend:?}");
+    }
+    assert!(Tracer::new(ring_device(), &finite, 2).is_err());
+    assert!(Tracer::new(ring_device(), &cycles, 2).is_ok());
+}
+
+/// What the pass keeps no order for goes to the CPU: a PROPERTY that fails on a state or step,
+/// and a check that fails in the search of a model with PROPERTIES. A runner that has no pass
+/// for them answers nothing
+#[test]
+fn a_failure_the_liveness_pass_cannot_order_is_declined() {
+    let m = live_meta(vec![0], true);
+    let why = "Live fails on a step".to_owned();
+    let stop = checked(&m, ring_device(), PassEnd::Unordered(why.clone())).unwrap_err();
+    assert_eq!(stop.decline_blocker().unwrap().kind, Kind::Liveness);
+    assert!(matches!(stop, DeviceStop::Liveness(got) if got == why));
+
+    // state 3 has the deadlock, before any liveness pass
+    let deadlocked = Device {
+        next: |s| {
+            if s < 3 {
+                vec![kept(0, s + 1, 0)]
+            } else {
+                Vec::new()
+            }
+        },
+        ..ring_device()
+    };
+    let stop = checked(&m, deadlocked, PassEnd::Holds).unwrap_err();
+    assert!(matches!(stop, DeviceStop::Liveness(_)), "{stop:?}");
+
+    // PROPERTIES checked on states and steps alone need the pass, not a temporal request
+    let mut steps = live_meta(vec![0], true);
+    let Some(Liveness::Lowered(live)) = &mut steps.liveness else {
+        unreachable!()
+    };
+    live.checks.clear();
+    live.step_atoms = 1;
+    live.atom_names = vec!["Step".into()];
+    live.action = vec![("Step".into(), 0)];
+    assert!(matches!(
+        run(&steps, ring_device(), None),
+        Err(DeviceStop::Request(Mismatch::Liveness))
+    ));
 }

@@ -1,7 +1,9 @@
 //! The Cranelift build of the liveness atoms against rustc's build of the same model's `live`
 //! module: on every reachable state and on those states with random bits flipped, under both
 //! values of `init`, and on every step Next generates and every stutter and random pair of
-//! states, both compute the same atom bits and the same error code
+//! states, both compute the same atom bits and the same error code. The checked-in modules
+//! keep the wider fields and the atom numbers they were generated with, so states are
+//! widened, and atoms matched by name, before the two are compared
 
 #[path = "support/source.rs"]
 pub mod source;
@@ -10,6 +12,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use warpspec_cranelift::bfs::Model;
 use warpspec_cranelift::{CompiledModel, LiveModel, StateBuf};
+use warpspec_lir::VerifiedModule;
+use warpspec_lir::ir::{Liveness, Table};
 
 #[rustfmt::skip]
 #[path = "../../../model/gen/live_anglestutter.rs"]
@@ -57,6 +61,7 @@ type Bits = (u32, Vec<u64>);
 
 /// rustc's build of a model's atoms, `None` where its debug build panics
 struct Rustc {
+    names: &'static [&'static str],
     state: fn(&[u64], bool, usize) -> Option<Bits>,
     step: fn(&[u64], &[u64], bool, usize) -> Option<Bits>,
 }
@@ -64,6 +69,7 @@ struct Rustc {
 macro_rules! rustc_live {
     ($m:ident) => {
         Rustc {
+            names: $m::live::ATOM_NAMES,
             state: |s, init, n| {
                 let st: $m::State = s.try_into().expect("a state");
                 catch_unwind(AssertUnwindSafe(|| {
@@ -87,6 +93,106 @@ macro_rules! rustc_live {
             },
         }
     };
+}
+
+/// Where the module numbers each atom of the checked-in model. A model's state atoms come
+/// first in both, but the order within them follows the plan the module was compiled from,
+/// so atoms correspond by name
+struct Numbering {
+    states: usize,
+    to: Vec<usize>,
+}
+
+impl Numbering {
+    fn new(name: &str, module: &VerifiedModule, rustc: &Rustc) -> Self {
+        let Liveness::Lowered(live) = &module.live else {
+            panic!("{name}: a model with liveness")
+        };
+        let Some(Table::List(names)) = live.tables.get("atom_names") else {
+            panic!("{name}: no atom names")
+        };
+        assert_eq!(names.len(), rustc.names.len(), "{name}: atoms");
+        let to: Vec<usize> = rustc
+            .names
+            .iter()
+            .map(|want| {
+                let mut found = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| matches!(n, Table::Str(n) if n == want));
+                let (Some((at, _)), None) = (found.next(), found.next()) else {
+                    panic!("{name}: {want:?} is not one of {names:?}")
+                };
+                at
+            })
+            .collect();
+        let states = usize::try_from(live.state_atoms).expect("a count");
+        for (from, &at) in to.iter().enumerate() {
+            assert_eq!(from < states, at < states, "{name}: atom {from}'s kind");
+        }
+        Numbering { states, to }
+    }
+
+    /// The code and bits of the state atoms, as the module numbers them
+    fn state(&self, got: Bits) -> Bits {
+        Self::renumbered(&self.to[..self.states], 0, got)
+    }
+
+    /// The code and bits of the step atoms, as the module numbers them
+    fn step(&self, got: Bits) -> Bits {
+        Self::renumbered(&self.to[self.states..], self.states, got)
+    }
+
+    fn renumbered(to: &[usize], first: usize, (code, bits): Bits) -> Bits {
+        let mut out = vec![0; bits.len()];
+        for (from, &at) in to.iter().enumerate() {
+            if bits[from / 64] >> (from % 64) & 1 != 0 {
+                let at = at - first;
+                out[at / 64] |= 1 << (at % 64);
+            }
+        }
+        let code = match (code as usize).checked_sub(1) {
+            None => 0,
+            Some(from) => u32::try_from(to[from] + 1 - first).expect("an atom"),
+        };
+        (code, out)
+    }
+}
+
+/// The fields of a model's one packed word, lowest first: the largest value each holds, and
+/// the bits it has in the checked-in model. The module gives it only the bits that value needs
+#[derive(Clone, Copy)]
+struct Fields(&'static [(u64, u32)]);
+
+impl Fields {
+    fn width(hi: u64) -> u32 {
+        64 - hi.leading_zeros()
+    }
+
+    /// The bits the module packs a state in
+    fn bits(self) -> u32 {
+        self.0.iter().map(|&(hi, _)| Self::width(hi)).sum()
+    }
+
+    /// `s` as the checked-in model packs it, none where a field is past its largest value
+    fn widened(self, s: &[u64]) -> Option<Vec<u64>> {
+        let [word] = s else {
+            panic!("a state of one word: {s:?}")
+        };
+        let (mut from, mut to, mut out) = (0, 0, 0);
+        for &(hi, wide) in self.0 {
+            let width = Self::width(hi);
+            let value = (word >> from) & ((1 << width) - 1);
+            if value > hi {
+                return None;
+            }
+            out |= value << to;
+            from += width;
+            to += wide;
+        }
+        assert_eq!(word >> from, 0, "a bit past the fields");
+        Some(vec![out])
+    }
 }
 
 /// A small deterministic generator, so a failure reproduces
@@ -129,20 +235,22 @@ fn reachable(m: &CompiledModel, limit: usize) -> Vec<(Vec<u64>, Vec<Vec<u64>>)> 
 }
 
 /// Compares the two builds on `name`; the states, steps and calls that set a bit compared
-fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
+fn compare(name: &str, rustc: Rustc, fields: Fields) -> (u32, u32, u32) {
     let module = source::module(name);
     let m = CompiledModel::compile(&module).unwrap_or_else(|e| panic!("{name}: {e}"));
     let live = LiveModel::compile(&module)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
         .unwrap_or_else(|| panic!("{name}: a model with liveness PROPERTIES"));
+    let atoms = Numbering::new(name, &module, &rustc);
     let (sw, ew) = (live.state_words(), live.step_words());
     let edges = reachable(&m, 2000);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let flip = |rng: &mut Rng, s: &[u64], flips: u32| {
         let mut t = s.to_vec();
         for _ in 0..flips {
-            let bit = rng.next() as usize % (64 * t.len());
-            t[bit / 64] ^= 1 << (bit % 64);
+            if let Some(bit) = rng.next().checked_rem(fields.bits().into()) {
+                t[0] ^= 1 << bit;
+            }
         }
         t
     };
@@ -150,17 +258,23 @@ fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let fail = |what: String| -> ! {
-        std::panic::set_hook(Box::new(|_| {}));
+        // the default hook again, so the failure is shown
+        drop(std::panic::take_hook());
         panic!("{name}: {what}")
     };
     for (s, succ) in &edges {
         for k in 0..16 {
             let t = flip(&mut rng, s, k % 4);
+            let Some(wide) = fields.widened(&t) else {
+                skipped += 1;
+                continue;
+            };
             for init in [true, false] {
-                let Some(want) = (rustc.state)(&t, init, sw) else {
+                let Some(want) = (rustc.state)(&wide, init, sw) else {
                     skipped += 1;
                     continue;
                 };
+                let want = atoms.state(want);
                 let mut out = vec![0u64; sw];
                 let got = (live.live_state(&t, init, &mut out), out);
                 if got != want {
@@ -181,11 +295,16 @@ fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
             .map(|t| (t.clone(), true))
             .chain([(s.clone(), false), (s.clone(), true)])
             .chain(others);
+        let from = fields.widened(s).expect("a reachable state");
         for (t, real) in pairs {
-            let Some(want) = (rustc.step)(s, &t, real, ew) else {
+            let Some(want) = fields
+                .widened(&t)
+                .and_then(|t| (rustc.step)(&from, &t, real, ew))
+            else {
                 skipped += 1;
                 continue;
             };
+            let want = atoms.step(want);
             let mut out = vec![0u64; ew];
             let got = (live.live_step(s, &t, real, &mut out), out);
             if got != want {
@@ -208,16 +327,44 @@ fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
 #[test]
 fn live_atoms_agree_with_rustc() {
     let all = [
-        compare("live_anglestutter", rustc_live!(live_anglestutter)),
-        compare("live_eachdone", rustc_live!(live_eachdone)),
-        compare("live_idle", rustc_live!(live_idle)),
-        compare("live_loop", rustc_live!(live_loop)),
-        compare("live_source_atom", rustc_live!(live_source_atom)),
-        compare("live_square_order", rustc_live!(live_square_order)),
-        compare("live_stayslow", rustc_live!(live_stayslow)),
-        compare("live_strong", rustc_live!(live_strong)),
-        compare("live_unfair", rustc_live!(live_unfair)),
-        compare("live_weak", rustc_live!(live_weak)),
+        compare(
+            "live_anglestutter",
+            rustc_live!(live_anglestutter),
+            Fields(&[(0, 5)]),
+        ),
+        compare(
+            "live_eachdone",
+            rustc_live!(live_eachdone),
+            Fields(&[(2, 5), (1, 1), (1, 1), (1, 1)]),
+        ),
+        compare("live_idle", rustc_live!(live_idle), Fields(&[(1, 5)])),
+        compare("live_loop", rustc_live!(live_loop), Fields(&[(2, 2)])),
+        compare(
+            "live_source_atom",
+            rustc_live!(live_source_atom),
+            Fields(&[(3, 5)]),
+        ),
+        compare(
+            "live_square_order",
+            rustc_live!(live_square_order),
+            Fields(&[(1, 5), (0, 5)]),
+        ),
+        compare(
+            "live_stayslow",
+            rustc_live!(live_stayslow),
+            Fields(&[(3, 5)]),
+        ),
+        compare(
+            "live_strong",
+            rustc_live!(live_strong),
+            Fields(&[(1, 5), (1, 1)]),
+        ),
+        compare("live_unfair", rustc_live!(live_unfair), Fields(&[(3, 5)])),
+        compare(
+            "live_weak",
+            rustc_live!(live_weak),
+            Fields(&[(1, 5), (1, 1)]),
+        ),
     ];
     let (states, steps, set) = all
         .iter()
@@ -240,7 +387,7 @@ fn a_square_atom_evaluates_its_action_before_its_subscript() {
         .expect("the atoms compile")
         .expect("a model with liveness PROPERTIES");
     let mut out = vec![0u64; live.step_words()];
-    // x in the low five bits, y in the next five
+    // x has the one bit its two values need, and y, always 0, none
     assert_eq!(live.live_step(&[1], &[1], true, &mut out), 1);
     out.fill(0);
     assert_eq!(live.live_step(&[0], &[1], true, &mut out), 0);

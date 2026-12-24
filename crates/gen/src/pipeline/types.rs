@@ -12,6 +12,7 @@ use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::ir::LayoutId;
+use warpspec_lir::meta::ChecksRefusal;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
 use warpspec_sema::startup::{PackedModel, StartupIdentity};
@@ -23,7 +24,7 @@ use warpspec_value::error::ResourceStop;
 use super::lower::LowerError;
 
 pub use warpspec_sema::startup::{
-    CheckKind, CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform,
+    CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform,
 };
 
 /// Knobs governing schema selection and integer widths. What the model is for and where it
@@ -153,9 +154,12 @@ pub enum DeclineReason {
     },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
     UnsupportedFeature { why: String },
-    /// A verdict-bearing compile meets an active check the compiled search does not make, so
-    /// its verdict could differ from TLC's. The name is the check as TLC reports it
-    UncompiledCheck { kind: CheckKind, name: String },
+    /// A GPU's liveness pass cannot make the temporal checks of a module the CPU searches run
+    DeviceLiveness(ChecksRefusal),
+    /// A temporal PROPERTY under both a VIEW and a SYMMETRY, which no compiled search checks,
+    /// so a verdict without it could differ from TLC's. The name is the PROPERTY as TLC
+    /// reports it
+    UncompiledTemporal { name: String },
 }
 
 impl From<BudgetExceeded> for DeclineReason {
@@ -217,15 +221,11 @@ impl fmt::Display for DeclineReason {
                 )
             }
             Self::UnsupportedFeature { why } => write!(f, "unsupported feature: {why}"),
-            Self::UncompiledCheck { kind, name } => {
-                let kind = match kind {
-                    CheckKind::Invariant => "invariant",
-                    CheckKind::Init => "initial-state property",
-                    CheckKind::Action => "action property",
-                    CheckKind::Temporal => "temporal property",
-                };
-                write!(f, "the compiled search does not check the {kind} {name}")
-            }
+            Self::DeviceLiveness(refusal) => write!(f, "{refusal}"),
+            Self::UncompiledTemporal { name } => write!(
+                f,
+                "the compiled search does not check the temporal property {name} under both a VIEW and a SYMMETRY"
+            ),
         }
     }
 }
