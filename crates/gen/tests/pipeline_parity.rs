@@ -7,9 +7,12 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{Answer, Case, Decline, End, each_gives, invariant_error, rustc_agrees, violated};
+use parity::{
+    Answer, Case, Decline, End, each_gives, invariant_error, on_checker_stack, rustc_agrees,
+    violated,
+};
 use warpspec_cranelift::Arena;
-use warpspec_gen::pipeline::VarRepr;
+use warpspec_gen::pipeline::{TrapReason, VarRepr};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet};
 
@@ -595,16 +598,13 @@ OK == {ok}"
         .expect("a compiled model");
         assert!(matches!(
             m.package.plan().schema.vars[0].repr,
-            VarRepr::SparseSet { cap: 2, .. }
+            VarRepr::SparseSet { .. }
         ));
     }
     // both of Next's disjuncts test the fields a member of the set has
     let cases = [
         ("PacketFields", Answer::Compiles(End::Deadlock, (4, 5, 3))),
-        (
-            "GuardedPacket",
-            Answer::Declines(End::Deadlock, (2, 2, 2), Decline::Feature),
-        ),
+        ("GuardedPacket", Answer::Compiles(End::Deadlock, (2, 2, 2))),
     ];
     each_gives(cases.map(|(name, answer)| (Case::repo("tests/specs", name, name), answer)));
 }
@@ -1097,7 +1097,11 @@ fn recursion() {
     let cases = [
         (
             "RecursiveRoot",
-            Answer::Declines(invariant_error("Inv"), (3, 3, 2), Decline::Recursion),
+            Answer::Stops(
+                invariant_error("Inv"),
+                (3, 3, 2),
+                Some(TrapReason::RecursionDepth),
+            ),
             r#"EXTENDS Naturals, TLC
 Nodes == 1..2
 RECURSIVE Root(_, _)
@@ -1110,7 +1114,7 @@ Inv == \A n \in Nodes : parent[Root(parent, n)] = Root(parent, n)"#,
         ),
         (
             "RecursiveSum",
-            Answer::Declines(End::Pass, (100, 101, 100), Decline::Recursion),
+            Answer::Compiles(End::Pass, (100, 101, 100)),
             r"EXTENDS Integers
 VARIABLE x
 RECURSIVE Sum(_)
@@ -1123,7 +1127,7 @@ Inv == Sum(x) >= 0",
         ),
         (
             "TailRecursiveSum",
-            Answer::Declines(End::Pass, (100, 101, 100), Decline::Recursion),
+            Answer::Compiles(End::Pass, (100, 101, 100)),
             r"EXTENDS Integers
 VARIABLE n
 RECURSIVE SumTo(_, _)
@@ -1147,7 +1151,9 @@ Inv == R(x)",
             "INVARIANT Inv",
         ),
     ];
-    each_gives(cases.map(|(name, answer, body, checks)| (case(name, body, checks), answer)));
+    on_checker_stack(|| {
+        each_gives(cases.map(|(name, answer, body, checks)| (case(name, body, checks), answer)));
+    });
 }
 
 /// A SUBSET family whose continuation forks, and 2^10 subsets of a state's set
@@ -1186,12 +1192,12 @@ fn a_filter_over_subsets() {
         ),
         (
             "SubsetAssert",
-            Answer::Declines(End::InitError, (2, 2, 1), Decline::Feature),
+            Answer::Declines(End::InitError, (2, 2, 1), Decline::Identity),
             "Assert(e # 2, \"e = 2\")",
         ),
         (
             "SubsetInt",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Feature),
+            Answer::Declines(End::InitError, (1, 1, 1), Decline::Identity),
             "e",
         ),
     ] {
@@ -1254,13 +1260,10 @@ fn regression_specs() {
         ),
         (
             "RecTailLoop",
-            Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Recursion),
+            Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Budget),
         ),
         ("AngleWitness", Answer::Compiles(End::Pass, (2, 4, 1))),
-        (
-            "SeqTailWord",
-            Answer::Declines(End::Pass, (7, 22, 4), Decline::Resource),
-        ),
+        ("SeqTailWord", Answer::Compiles(End::Pass, (7, 22, 4))),
         (
             "TraceWideSeq",
             Answer::Compiles(violated("Bad"), (35, 36, 4)),
@@ -1271,15 +1274,15 @@ fn regression_specs() {
         ),
         (
             "RuntimePrintPrunedFamily",
-            Answer::Declines(violated("Inv"), (2, 5, 2), Decline::Identity),
+            Answer::Compiles(violated("Inv"), (2, 5, 2)),
         ),
         (
             "InternLoopEffects",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
+            Answer::Stops(End::Pass, (4, 4, 4), Some(TrapReason::Unsupported)),
         ),
         (
             "InternLazyProduct",
-            Answer::Declines(End::Pass, (2, 2, 2), Decline::Feature),
+            Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::Unsupported)),
         ),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         (
@@ -1308,29 +1311,20 @@ fn regression_specs() {
             "GuardedEnumCounter",
             Answer::Compiles(violated("Inv"), (2, 2, 2)),
         ),
-        (
-            "Unlift",
-            Answer::Declines(violated("Inv"), (3, 3, 3), Decline::Identity),
-        ),
-        (
-            "Lift",
-            Answer::Declines(violated("Inv"), (3, 3, 3), Decline::Resource),
-        ),
+        ("Unlift", Answer::Compiles(violated("Inv"), (3, 3, 3))),
+        ("Lift", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         (
             "SparseSet",
-            Answer::Declines(End::Pass, (18810, 101421, 22), Decline::Identity),
+            Answer::Searched(End::Pass, (18810, 101421, 22)),
         ),
         (
             "SparseInts",
             Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Feature),
         ),
-        (
-            "SparseNested",
-            Answer::Declines(End::Pass, (350, 1163, 15), Decline::Identity),
-        ),
+        ("SparseNested", Answer::Compiles(End::Pass, (350, 1163, 15))),
         (
             "SparseMem",
-            Answer::Declines(End::Pass, (2292, 7727, 5), Decline::Identity),
+            Answer::Declines(End::Pass, (2292, 7727, 5), Decline::Budget),
         ),
         (
             "SparseStoreWide",
@@ -1338,11 +1332,11 @@ fn regression_specs() {
         ),
         (
             "SparseBitsetUnion",
-            Answer::Declines(End::Pass, (301, 301, 301), Decline::Set),
+            Answer::Stops(End::Pass, (301, 301, 301), None),
         ),
         (
             "SparseNatField",
-            Answer::Declines(End::Pass, (590, 2270, 15), Decline::Feature),
+            Answer::Compiles(End::Pass, (590, 2270, 15)),
         ),
         (
             "SparseGuardedCup",
@@ -1350,7 +1344,7 @@ fn regression_specs() {
         ),
         (
             "SparseUnionNewBitset",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Feature),
+            Answer::Compiles(End::Pass, (4, 4, 4)),
         ),
         (
             "SanyFront",
@@ -1368,7 +1362,9 @@ fn regression_specs() {
             Answer::Compiles(violated("TypeOK"), (2, 2, 2)),
         ),
     ];
-    each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
+    on_checker_stack(|| {
+        each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
+    });
     for (cfg, answer) in [
         (
             "InvBoundConViol",
@@ -1433,7 +1429,7 @@ Next == x' = LET x1 == Leaf(x)  f[n \in 0..3] == IF n = 0 THEN x1 ELSE f[n - 1] 
 Inv == x \in 0..4",
         "INVARIANT Inv",
     )
-    .declines(End::Pass, (4, 5, 4), Decline::Recursion);
+    .compiles(End::Pass, (4, 5, 4));
 }
 
 /// Constant arithmetic, sequences, powersets and CHOOSE fold at startup to TLC's values

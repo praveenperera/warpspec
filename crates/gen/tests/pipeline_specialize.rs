@@ -10,17 +10,16 @@ use std::path::PathBuf;
 use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_cranelift::bfs::{self, ProbeEnd, Stop as CStop};
 use warpspec_cranelift::{CompiledModel, CompiledProbe};
-use warpspec_gen::pipeline::analysis::analyze;
 use warpspec_gen::pipeline::core_ir::{
     Action, CoreProgram, VerifiedCore, verify_core, verify_program,
 };
-use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout, lower};
+use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
+use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
-use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
-    DeclineReason, EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
-    VarLayout, VarRepr, Width,
+    Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
+    EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema, VarLayout, VarRepr,
+    Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -30,7 +29,6 @@ use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 use warpspec_lir::meta::ModelMeta;
 use warpspec_lir::pruned::Decoder;
 use warpspec_sema::hir::VarId;
-use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Tree};
 use warpspec_value::error::ResourceStop;
 
@@ -52,9 +50,6 @@ struct Extra {
     /// A text whose presence in the startup name table the case reads before and after
     /// lowering
     probe_name: Option<&'static str>,
-    /// Skip semantic analysis and pass an empty `Analysis` into `Layout::from_parts` so a
-    /// test can exercise specializer and lowering paths that analysis still declines
-    bypass_analysis: bool,
 }
 
 /// Which kind of decline a stage answered, as the test tells them apart
@@ -190,12 +185,6 @@ fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>, view: Option<StateSchema
     }
 }
 
-/// The analysis of `input`, whose proofs the specializer reads as the only evidence of what
-/// an expression may do, or the decline the pipeline gives before specializing anything
-fn analysis(input: &CompilerInput<'_>) -> Result<Analysis, DeclineReason> {
-    analyze(input, CompileOptions::default()).map(|solved| solved.analysis().clone())
-}
-
 /// A CPU compile for `purpose`: a verdict model granted the runtime's effects, or a probe,
 /// which is granted none
 fn request(purpose: ModelPurpose) -> CompileRequest {
@@ -267,32 +256,16 @@ fn run_with(
                 if let Some(adjust) = extra.adjust {
                     adjust(&mut plan);
                 }
-                let layout_out = if extra.bypass_analysis {
-                    Layout::from_parts_unsolved(
-                        &input,
-                        CompileOptions::default(),
-                        Analysis {
-                            op_facts: Vec::new(),
-                            op_recursion: Vec::new(),
-                            sccs: Vec::new(),
-                            expr_classes: BTreeMap::new(),
-                            uses_runtime_effects: false,
-                            gpu_eligible: false,
-                        },
-                        plan,
-                    )
-                } else {
-                    analysis(&input).and_then(|a| {
-                        Layout::from_parts(&input, CompileOptions::default(), a, plan)
-                    })
-                };
-                let core: Result<VerifiedCore, Declined> = layout_out
-                    .and_then(specialize)
-                    .map_err(|d| Declined::from(&d))
-                    .and_then(|p| {
-                        verify_core(p)
-                            .map_err(|e| Declined::Internal(format!("Core does not verify: {e:?}")))
-                    });
+                let core: Result<VerifiedCore, Declined> =
+                    Layout::from_parts(&input, CompileOptions::default(), plan)
+                        .map_err(LowerError::from)
+                        .and_then(specialize)
+                        .map_err(|d| Declined::from(&d))
+                        .and_then(|p| {
+                            verify_core(p).map_err(|e| {
+                                Declined::Internal(format!("Core does not verify: {e:?}"))
+                            })
+                        });
                 let held = || {
                     extra
                         .probe_name
@@ -1281,8 +1254,7 @@ Next == {next}
             assert_eq!(RT.with_borrow(|rt| rt.regs.get(&1).copied()), Some(last));
             assert_eq!(prints, expected_prints);
         }
-        // TLC prints the register Init wrote last, but the analysis follows no TLCGet, so a
-        // search that reads one declines to the interpreter
+        // TLC prints the register Init wrote last
         let ran = run(
             "tlcget_read",
             &format!(
@@ -1294,11 +1266,11 @@ Next == {next}
             ModelPurpose::VerdictReady,
         );
         assert_eq!(passed(&ran), (1, generated));
-        assert_eq!(
-            reference(&ran).report.prints.values(),
-            vec![vec![last.to_string()]]
-        );
-        assert_eq!(ran.core, Err(Declined::Effect));
+        let read = vec![vec![last.to_string()]];
+        assert_eq!(reference(&ran).report.prints.values(), read);
+        let (found, prints) = both_printing(&ran);
+        assert_eq!((found.distinct, found.generated), (1, generated));
+        assert_eq!((found.stop, prints), (None, read));
     }
 }
 
@@ -1374,9 +1346,9 @@ fn except_with_a_model_value_key_declines_to_the_interpreter() {
         );
         // TLC fails on both ("Attempted to access tuple at a non integral index: mv", and
         // "... record by a non-string argument: mv", 0 states generated; TLC 2026.11.28); the
-        // analysis declines an EXCEPT at a key outside the domain, so no compiled path can
+        // walk declines a key whose kind differs from the domain's, so no compiled path can
         // pass them
-        assert_eq!(ran.core, Err(Declined::Feature), "{case}");
+        assert_eq!(ran.core, Err(Declined::Identity), "{case}");
         assert!(ran.compiled.is_none(), "{case}: nothing lowers");
         assert!(
             !ran.reference
@@ -1950,20 +1922,9 @@ const INVARIANT_READS: [(&str, &str); 2] = [
 
 #[test]
 fn an_invariant_reads_the_registers_afresh_on_each_check() {
-    let direct = Extra {
-        bypass_analysis: true,
-        ..Extra::default()
-    };
+    let direct = Extra { ..Extra::default() };
     for (name, spec) in INVARIANT_READS {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-        let full = run(
-            &format!("invariant_reads_full_{name}"),
-            spec,
-            cfg,
-            |_| vec![(Sort::Int, int(0, 3))],
-            ModelPurpose::VerdictReady,
-        );
-        assert_eq!(full.core, Err(Declined::Effect), "{name}");
         let ran = run_with(
             &format!("invariant_reads_{name}"),
             spec,
@@ -2170,7 +2131,8 @@ Next == /\ Twice(Show) = TRUE
 #[test]
 fn a_global_operator_with_effects_passed_through_a_formal_declines() {
     // as a value, TLC evaluates the LET definition once, printing once, then fails on the
-    // division; a specializer that took the passed operator for pure would print twice
+    // division and prints once more as it runs the step again for its report; a specializer
+    // that took the passed operator for pure would print twice each time
     let ran = run(
         "formal_effect",
         FORMAL_EFFECT,
@@ -2257,8 +2219,8 @@ fn an_assert_whose_message_is_known_only_at_run_time_declines() {
         reference(&ran).report.verdict,
         Verdict::NextError { .. }
     ));
-    // the message is a tuple, whose text TLC builds from its Java class
-    assert_eq!(ran.core.err(), Some(Declined::Identity));
+    // no check label can hold a message the state decides
+    assert_eq!(ran.core.err(), Some(Declined::Feature));
 }
 
 #[test]
@@ -2628,8 +2590,7 @@ fn searches_stop_where_and_as_tlc_does() {
             pin.name
         );
     }
-    // a typed model value tested against Nat: TLC's evaluation error (exit 75), 1/1, which
-    // the analysis does not follow into an infinite set, so the interpreter answers
+    // a typed model value tested against Nat: TLC's evaluation error (exit 75), 1/1
     let ran = run(
         "pin_ModelTyped",
         &module(
@@ -2644,7 +2605,8 @@ fn searches_stop_where_and_as_tlc_does() {
         reference(&ran).report.verdict,
         Verdict::NextError { .. }
     ));
-    assert_eq!(ran.core, Err(Declined::Feature));
+    let found = both(&ran);
+    assert_eq!((found.distinct, found.stop.as_deref()), (1, Some("fault")));
 }
 
 #[test]
@@ -2783,8 +2745,7 @@ fn effects_and_model_values_run_as_tlc() {
             c.name
         );
     }
-    // an untyped model value is in neither Nat nor Int, which TLC answers and the analysis
-    // does not follow into an infinite set
+    // an untyped model value is in neither Nat nor Int
     for set in ["Nat", "Int"] {
         let ran = run(
             &format!("pin_Model{set}"),
@@ -2797,10 +2758,14 @@ fn effects_and_model_values_run_as_tlc() {
             ModelPurpose::VerdictReady,
         );
         assert_eq!(passed(&ran), (1, 2), "{set}");
-        assert_eq!(ran.core, Err(Declined::Feature), "{set}");
+        let found = both(&ran);
+        assert_eq!(
+            (found.distinct, found.generated, found.stop),
+            (1, 2, None),
+            "{set}"
+        );
     }
-    // the register Init wrote, read in the arm taken: x' = 0, so one distinct state, but the
-    // analysis follows no TLCGet
+    // the register Init wrote, read in the arm taken: x' = 0, so one distinct state
     let ran = run(
         "pin_CondRead",
         "---- MODULE CondRead ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == TLCSet(0, 0) /\\ x = 0\nNext == x' = IF x = 0 THEN TLCGet(0) ELSE 1\n====\n",
@@ -2809,7 +2774,8 @@ fn effects_and_model_values_run_as_tlc() {
         ModelPurpose::VerdictReady,
     );
     assert_eq!(passed(&ran), (1, 2));
-    assert_eq!(ran.core, Err(Declined::Effect));
+    let found = both(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
     // TLC reads the register only where the taken arm uses the LET's definition (2/1, the
     // same states as above); an effectful definition is declined, not evaluated eagerly
     let ran = run(
@@ -2844,12 +2810,12 @@ fn forms_tlc_answers_by_representation_decline() {
             Declined::Identity,
         ),
         // TLC fails (exit 75) applying a function with an integer domain to a model value,
-        // an EXCEPT at a key outside the domain the analysis does not follow
+        // an EXCEPT at a key of another kind than the domain
         (
             "ExModel",
             "CONSTANT mv\nVARIABLE x\nInit == x = [i \\in 1..2 |-> 0]\nNext == x' = [x EXCEPT ![mv] = 1]",
             "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
-            Declined::Feature,
+            Declined::Identity,
         ),
     ];
     for (name, body, cfg, declined) in cases {
@@ -2942,7 +2908,7 @@ Next == UNCHANGED <<r, y>>
 fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     use warpspec_gen::pipeline::core_ir::{
         Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect, EffectPhase, EffectSite,
-        End, FaultSite, FaultSiteId, Generated, Judge, Slot, Stmt, TempId,
+        End, FaultSite, FaultSiteId, Generated, Judge, SiteCause, Slot, Stmt, TempId,
     };
     let tree = Tree::new(warpspec_value::canon::NameTable::new(std::iter::empty()));
     let one = CoreVal::Static(tree.int(1));
@@ -2957,7 +2923,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     };
     let site = FaultSite {
         id: FaultSiteId(0),
-        fault: FaultKind::ModuleError,
+        cause: SiteCause::Fault(FaultKind::ModuleError),
         label: "The second argument of \\div is 0.".into(),
         expr: None,
     };
@@ -3291,10 +3257,9 @@ fn an_applied_function_assigns_in_next_but_not_in_init() {
 }
 
 #[test]
-fn a_lazy_left_union_keeps_left_to_right_evaluation_and_declines_unknown_filters() {
+fn a_lazy_left_union_keeps_left_to_right_evaluation() {
     // 1. A lazy left operand that faults evaluates before the reducible right operand's Print,
-    // so TLC prints nothing. The solve never finishes the union, so nothing proves how TLC
-    // holds it and the assignment from it declines to the interpreter, which answers as TLC
+    // so TLC prints nothing
     let fault_left = run(
         "cup_lazy_left_fault",
         r#"---- MODULE CupLazyLeftFault ----
@@ -3320,12 +3285,12 @@ Next == x' \in ({1 \div 0} \X {1}) \cup {Print(2, <<3, 3>>)}
         r.report.prints
     );
     assert!(matches!(r.report.verdict, Verdict::NextError { .. }));
-    assert_eq!(fault_left.core, Err(Declined::Identity));
-    assert!(fault_left.compiled.is_none(), "nothing lowers");
+    let (found, prints) = both_printing(&fault_left);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+    assert!(prints.is_empty(), "{prints:?}");
 
-    // 2. A SetFilter over a state variable unioned with a reducible set: the analysis proves
-    // how TLC holds each operand from the states the search reaches, so the union compiles
-    // with TLC's counts (4 distinct, 13 generated; TLC 2026.11.28)
+    // 2. A SetFilter over a state variable unioned with a reducible set compiles with TLC's
+    // counts (4 distinct, 13 generated; TLC 2026.11.28)
     let filter_unknown = run(
         "cup_filter_unknown",
         r#"---- MODULE CupFilterUnknown ----
@@ -3363,8 +3328,8 @@ Next == UNCHANGED s /\ x' \in {i \in s : i > 0} \cup {3}
 
 #[test]
 fn review_regressions_match_tlc_or_decline() {
-    // 1. A SetFilter whose predicate faults on another member declines rather than testing
-    // only x: the analysis does not follow a filter whose predicate has no single value
+    // 1. A SetFilter whose predicate faults on another member raises (exit 75, no initial
+    // state) rather than testing only x
     let const_filter = run(
         "filter_unknown_const",
         r#"---- MODULE FilterUnknownConst ----
@@ -3379,11 +3344,11 @@ Next == UNCHANGED x
         |_| vec![(Sort::Bool, VarRepr::Bool)],
         ModelPurpose::VerdictReady,
     );
-    assert!(
-        matches!(const_filter.core, Err(Declined::Feature)),
-        "constant-base filter must decline: {:?}",
-        const_filter.core
-    );
+    // an Init with no state but its error is left to the interpreter
+    assert!(matches!(
+        const_filter.compiled,
+        Some(Err(Declined::Feature))
+    ));
 
     let var_filter = run(
         "filter_unknown_var",
@@ -3409,11 +3374,7 @@ Next == UNCHANGED s /\ x' = (1 \in {y \in s : 1 \div y = 1})
         },
         ModelPurpose::VerdictReady,
     );
-    assert!(
-        matches!(var_filter.core, Err(Declined::Feature)),
-        "state-var-base filter must decline: {:?}",
-        var_filter.core
-    );
+    assert_eq!(both(&var_filter).stop.as_deref(), Some("fault"));
 
     // 2. Print checks printability of its second argument too (1..2 prints differently in TLC)
     let print_range = run(
@@ -3652,12 +3613,12 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
     assert_eq!(found.stop, None);
     assert_eq!((found.distinct, found.generated), (2, 3));
 
-    // 7. Empty-domain Rep::Fun Apply lowers cleanly without indexing a length-0 array, and
-    // an EXCEPT at an integer key leaves the empty function as it is
+    // 7. An EXCEPT at an integer key leaves an empty function as it is, and applying one lowers
+    // cleanly without indexing a length-0 array
     for (name, next_body) in [
         (
             "empty_fun_apply",
-            "UNCHANGED f /\\ x' = IF x \\in DOMAIN f THEN f[x] ELSE 0",
+            "UNCHANGED f /\\ x' = IF 0 \\in 1..x THEN f[x] ELSE 0",
         ),
         (
             "empty_fun_except",
@@ -3724,9 +3685,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
     );
 
     // 8. SetOfTuplesValue.member on static functions: all-integer domains return FALSE,
-    // non-integer keys raise EvalError (TLC jar verified). The analysis declines comparing a
-    // function with a set of tuples, whose answer depends on which TLC makes the receiver,
-    // so the interpreter answers both
+    // non-integer keys raise EvalError (TLC jar verified)
     let int_key_product = run(
         "int_key_product_member",
         r#"---- MODULE IntKeyProduct ----
@@ -3741,7 +3700,8 @@ Next == x' = IF ((2 :> 1) \in ({1, 2} \X {1})) \/ ([i \in 2..3 |-> 0] \in ({1} \
         ModelPurpose::VerdictReady,
     );
     assert_eq!(passed(&int_key_product), (1, 2));
-    assert_eq!(int_key_product.core.err(), Some(Declined::Identity));
+    let found = both(&int_key_product);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
 
     let str_key_product = run(
         "str_key_product_member",
@@ -3763,7 +3723,7 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
         ),
         "expected EvalError on non-integer function key"
     );
-    assert_eq!(str_key_product.core.err(), Some(Declined::Identity));
+    assert_eq!(both(&str_key_product).stop.as_deref(), Some("fault"));
 }
 
 const WATCHED: &str = r#"---- MODULE Watched ----
@@ -3927,18 +3887,7 @@ Keep == x = 1
 "#;
     let cfg = "INIT Init NEXT Next INVARIANT Inv";
     let vars: Vars = |_| vec![(Sort::Int, int(0, 1))];
-    let direct = Extra {
-        bypass_analysis: true,
-        ..Extra::default()
-    };
-    let full = run(
-        "unset_before_write_full",
-        spec,
-        cfg,
-        vars,
-        ModelPurpose::VerdictReady,
-    );
-    assert_eq!(full.core, Err(Declined::Effect));
+    let direct = Extra { ..Extra::default() };
     let check = |name, text: &str, config: &str| {
         run_with(name, text, config, vars, direct, ModelPurpose::VerdictReady)
     };

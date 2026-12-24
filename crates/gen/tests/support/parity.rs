@@ -14,14 +14,14 @@ use std::sync::Arc;
 
 use warpspec_cranelift::bfs::{self, Stop as FirstStop};
 use warpspec_cranelift::{Arena, CompiledModel, Hosts, StateBuf, TracedModel};
-use warpspec_gen::pipeline::analysis::analyze;
+use warpspec_gen::pipeline::control::{CompileControl, ControlledError};
 use warpspec_gen::pipeline::core_ir::verify_core;
 use warpspec_gen::pipeline::lower::{LowerError, lower_raw};
+use warpspec_gen::pipeline::passes::{analyze, finish, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    DeclineReason, EffectGrant,
+    DeclineReason, EffectGrant, TrapReason,
 };
 use warpspec_interp::{
     InitStep, InitTotals, InvariantErrorAt, Limits, Options, Report, RunConfig, StartupOutcome,
@@ -31,6 +31,9 @@ use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{ArenaFn, HostFn, Int, Ty};
 use warpspec_lir::meta::Liveness;
 use warpspec_lir::{Dialect, RunnerSource, VerifiedModule, emit_runner};
+use warpspec_sema::IntegerPolicy;
+use warpspec_sema::hir::IdSpace;
+use warpspec_sema::startup::CompilerInput;
 
 /// The CPU verdict request every case compiles for, with the checker's runtime granted
 pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
@@ -137,6 +140,12 @@ pub enum Answer {
     /// As `Declines`, where the interpreter generates more initial states than TLC does before
     /// it stops on the same error, so only the error is TLC's
     DeclinesUncounted(End, Decline),
+    /// As `Compiles`, over more states than the LIR interpreter walks here, so Cranelift's search
+    /// alone answers
+    Searched(End, Counts),
+    /// The reference answers, and the model stops without an answer: at a trap of this reason,
+    /// or with none at a value past its stored form
+    Stops(End, Counts, Option<TrapReason>),
     Refused(Decline),
     RefusedAtStartup,
 }
@@ -211,9 +220,33 @@ impl Case {
         self
     }
 
+    /// TLC's own 32-bit integers
+    pub fn tlc_ints(mut self) -> Self {
+        self.options.integers = IntegerPolicy::Tlc32;
+        self
+    }
+
+    /// Runs startup alone and calls `f` on the compiler input it freezes for `request`
+    pub fn with_input<T: Send>(
+        &self,
+        request: CompileRequest,
+        f: impl FnOnce(&CompilerInput<'_>) -> T + Send,
+    ) -> T {
+        let snapshot = self.snapshot();
+        let input = snapshot
+            .compiler_input(request)
+            .unwrap_or_else(|e| panic!("{}: no compiler input: {e}", self.name));
+        f(&input)
+    }
+
     /// Compiles the startup alone, for a check that never ends on the interpreter
     pub fn compile_only(&self) -> Result<Compiled, Decline> {
-        let snapshot = startup(
+        compile(&self.name, &self.snapshot(), self.compile)
+    }
+
+    /// What startup freezes, with nothing searched
+    fn snapshot(&self) -> Arc<StartupSnapshot> {
+        startup(
             &self.spec,
             &self.cfg,
             RunConfig::recorded(self.options.clone(), Limits::default()),
@@ -224,8 +257,40 @@ impl Case {
                 Ok(Arc::clone(ready.snapshot().expect("a snapshot")))
             },
         )
-        .unwrap_or_else(|e| panic!("{}: {e:?}", self.name));
-        compile(&self.name, &snapshot, self.compile)
+        .unwrap_or_else(|e| panic!("{}: {e:?}", self.name))
+    }
+
+    /// What compiling the check under `control` gives
+    pub fn compile_under(
+        &self,
+        control: &dyn CompileControl,
+    ) -> Result<CompiledPackage, ControlledError> {
+        let snapshot = self.snapshot();
+        pipeline::compile_under(
+            &compiler_input(&self.name, &snapshot),
+            self.compile,
+            control,
+        )
+    }
+
+    /// How the check compiled from hints `seed` made wrong compares with `reference`
+    pub fn misguessed(&self, reference: &Reference, seed: u64) -> Outcome {
+        let snapshot = self.snapshot();
+        let input = compiler_input(&self.name, &snapshot);
+        let facts = analyze(&input, self.compile).expect("an analysis");
+        let package = match finish(facts.misguess(seed)) {
+            Ok(package) => package,
+            Err(LowerError::Declined(why)) => return Outcome::Declined(Decline::from(&why)),
+            Err(other) => return Outcome::Wrong(format!("{other}")),
+        };
+        let model = Compiled {
+            name: self.name.clone(),
+            raw: package.lir().expect("a verdict module").clone(),
+            package,
+            snapshot: Arc::clone(&snapshot),
+            options: self.compile,
+        };
+        model.outcome(reference)
     }
 
     /// Runs the check on the reference interpreter and compiles its startup
@@ -294,6 +359,30 @@ impl Case {
         ran.declined(&decline);
     }
 
+    /// The reference gives `end` with `counts`, and the model stops without an answer, at a trap
+    /// for `trap` or with none at a value past its stored form
+    #[track_caller]
+    pub fn stops(&self, end: End, counts: Option<Counts>, trap: Option<TrapReason>) {
+        let ran = self.run();
+        ran.reference.expect(&self.name, &end, counts);
+        let model = match ran.compiled {
+            Some(Ok(model)) => model,
+            other => panic!("{}: not compiled: {:?}", self.name, other.map(|r| r.err())),
+        };
+        let traps = model.package.traps();
+        assert!(
+            trap.map_or(traps.is_empty(), |t| traps.iter().any(|at| at.reason == t)),
+            "{}: {traps:?}",
+            self.name
+        );
+        assert!(
+            model.stopped(&ran.reference),
+            "{}: {}",
+            self.name,
+            model.against(&ran.reference)
+        );
+    }
+
     /// Startup refuses the check, so there is nothing to compile
     #[track_caller]
     pub fn refused_at_startup(&self) {
@@ -315,6 +404,17 @@ impl Case {
                 assert_eq!(ran.reference.end, end, "{}", self.name);
                 ran.declined(&decline);
             }
+            Answer::Searched(end, counts) => {
+                let ran = self.run();
+                ran.reference.expect(&self.name, &end, Some(counts));
+                let Some(Ok(model)) = ran.compiled else {
+                    panic!("{}: not compiled", self.name);
+                };
+                let found = model.found();
+                assert!(found.stop.is_none(), "{}: {found:?}", self.name);
+                assert_eq!((found.distinct, found.generated, found.depth), counts);
+            }
+            Answer::Stops(end, counts, trap) => self.stops(end, Some(counts), trap),
             Answer::Refused(decline) => self.refused(decline),
             Answer::RefusedAtStartup => self.refused_at_startup(),
         }
@@ -365,7 +465,7 @@ impl From<Result<Report, Stop>> for Reference {
                 prints: r.prints.into_values(),
             },
             Err(Stop::Startup { stop, .. }) => Self::from(Err(*stop)),
-            Err(Stop::Unsupported(_)) => Self {
+            Err(Stop::Unsupported(_) | Stop::MaybeEval(_)) => Self {
                 end: End::Refused,
                 counts: None,
                 prints: Vec::new(),
@@ -411,15 +511,45 @@ pub struct Ran {
     pub compiled: Option<Result<Compiled, Decline>>,
 }
 
+/// How a compiled run compares with the reference
+#[derive(Debug)]
+pub enum Outcome {
+    /// The reference's answer, or none to compile since startup settled the check
+    Agrees,
+    Declined(Decline),
+    /// The search stopped with no answer
+    Stopped,
+    Wrong(String),
+}
+
 impl Ran {
+    /// How the compiled run compares with the reference
+    pub fn outcome(&self) -> Outcome {
+        match &self.compiled {
+            None => Outcome::Agrees,
+            Some(Err(why)) => Outcome::Declined(why.clone()),
+            Some(Ok(model)) => model.outcome(&self.reference),
+        }
+    }
+
     #[track_caller]
     fn declined(&self, decline: &Decline) {
         match &self.compiled {
             Some(Err(d)) => assert_eq!(d, decline, "{}", self.name),
-            Some(Ok(_)) => panic!("{}: compiled, not declined with {decline:?}", self.name),
+            Some(Ok(model)) => panic!(
+                "{}: compiled, not declined with {decline:?}: {}",
+                self.name,
+                model.against(&self.reference)
+            ),
             None => panic!("{}: startup gave no snapshot to compile", self.name),
         }
     }
+}
+
+fn compiler_input<'s>(name: &str, snapshot: &'s StartupSnapshot) -> CompilerInput<'s> {
+    snapshot
+        .compiler_input(CPU)
+        .unwrap_or_else(|e| panic!("{name}: no compiler input: {e}"))
 }
 
 fn compile(
@@ -427,9 +557,7 @@ fn compile(
     snapshot: &Arc<StartupSnapshot>,
     options: CompileOptions,
 ) -> Result<Compiled, Decline> {
-    let input = snapshot
-        .compiler_input(CPU)
-        .unwrap_or_else(|e| panic!("{name}: no compiler input: {e}"));
+    let input = compiler_input(name, snapshot);
     let declined = |e: LowerError| match e {
         LowerError::Declined(d) => Decline::from(&d),
         LowerError::Internal(why) => panic!("{name}: a compiler defect: {why}"),
@@ -482,14 +610,20 @@ impl Compiled {
     /// Walks the four engines, which must give the same states, checks and prints
     #[track_caller]
     pub fn engines_agree(&self) {
+        self.engines_agree_over(STATE_LIMIT);
+    }
+
+    /// [`Self::engines_agree`] for a model of up to `limit` states
+    #[track_caller]
+    pub fn engines_agree_over(&self, limit: usize) {
         let name = &self.name;
-        let raw = walk(&self.raw, Engine::Interp);
+        let raw = walk_within(&self.raw, Engine::Interp, limit);
         for (m, engine) in [
             (&self.raw, Engine::Cranelift),
             (self.lir(), Engine::Interp),
             (self.lir(), Engine::Cranelift),
         ] {
-            let other = walk(m, engine);
+            let other = walk_within(m, engine, limit);
             assert_eq!(raw.steps.len(), other.steps.len(), "{name} {engine:?}");
             for (a, b) in raw.steps.iter().zip(&other.steps) {
                 assert_eq!(a, b, "{name} {engine:?}");
@@ -512,6 +646,12 @@ impl Compiled {
     #[track_caller]
     fn agree(&self, reference: &Reference) {
         self.engines_agree();
+        self.answers(reference);
+    }
+
+    /// Cranelift's search of each module gives the reference's counts and verdict
+    #[track_caller]
+    fn answers(&self, reference: &Reference) {
         let name = &self.name;
         for m in self.modules() {
             let ((found, stopped_init), _) = with_runtime(m, |hosts| {
@@ -574,6 +714,63 @@ impl Compiled {
                     "{name}"
                 );
             }
+        }
+    }
+
+    /// How the model compares with `reference`. The engines are compared state by state only
+    /// where the reference reached every state and the walk is short
+    fn outcome(&self, reference: &Reference) -> Outcome {
+        if self.stopped(reference) {
+            return Outcome::Stopped;
+        }
+        let short = reference.end == End::Pass
+            && (reference.counts).is_some_and(|(n, ..)| n <= STATE_LIMIT as u64);
+        let agrees = std::panic::AssertUnwindSafe(|| {
+            if short {
+                self.engines_agree();
+            }
+            self.answers(reference);
+        });
+        match std::panic::catch_unwind(agrees) {
+            Ok(()) => Outcome::Agrees,
+            Err(_) => Outcome::Wrong(format!("{:?}, not {reference:?}", self.found())),
+        }
+    }
+
+    /// What the model's own search on Cranelift finds
+    pub fn found(&self) -> bfs::Counts {
+        let m = self.lir();
+        let (found, _) = with_runtime(m, |hosts| {
+            bfs::search(&CompiledModel::compile_in(m, hosts).expect("Cranelift compiles"))
+        });
+        found
+    }
+
+    /// Whether the model's own search stops where `reference` goes on, with no answer
+    fn stopped(&self, reference: &Reference) -> bool {
+        let m = self.lir();
+        match self.found().stop {
+            Some(FirstStop::Encoding) => reference.end != End::NextError,
+            Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
+                code & m.meta.inv_overflow != 0
+            }
+            None | Some(FirstStop::Deadlock) => false,
+        }
+    }
+
+    /// How the model's own search compares with `reference`: the same answer, a stop without
+    /// one, or a wrong one
+    fn against(&self, reference: &Reference) -> String {
+        if self.stopped(reference) {
+            return format!("a stop without an answer, traps {:?}", self.package.traps());
+        }
+        let agrees = std::panic::AssertUnwindSafe(|| self.agree(reference));
+        match std::panic::catch_unwind(agrees) {
+            Ok(()) => "the reference's answer".into(),
+            Err(_) => format!(
+                "a WRONG answer {:?}, where the reference gives {reference:?}",
+                self.found()
+            ),
         }
     }
 
@@ -700,6 +897,10 @@ struct Walk {
 /// Expands every state `m` reaches on `engine`, past failures too, so each engine shows
 /// every state and check
 fn walk(m: &VerifiedModule, engine: Engine) -> Walk {
+    walk_within(m, engine, STATE_LIMIT)
+}
+
+fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
     let (steps, prints) = with_runtime(m, |hosts| match engine {
         Engine::Interp => {
             let it = Interp::new(m)
@@ -711,7 +912,7 @@ fn walk(m: &VerifiedModule, engine: Engine) -> Walk {
                     .bits()
                     .expect("a scalar")
             };
-            expand(m, |s| {
+            expand(m, limit, |s| {
                 let mut sink = Collect::new(hosts);
                 let fingerprint = (
                     call("fingerprint", s, &mut sink) as u64,
@@ -734,7 +935,7 @@ fn walk(m: &VerifiedModule, engine: Engine) -> Walk {
         Engine::Cranelift => {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles the module");
             let traced = TracedModel::compile_with(m, hosts).expect("the trace walks compile");
-            expand(m, |s| {
+            expand(m, limit, |s| {
                 let mut buf = StateBuf::new(jit.words());
                 let fingerprint = (
                     jit.fingerprint(s),
@@ -796,7 +997,7 @@ fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
     Some((keys.len() as u64, m.meta.init_generated, 1))
 }
 
-fn expand(m: &VerifiedModule, mut step: impl FnMut(&[u64]) -> Step) -> Vec<Step> {
+fn expand(m: &VerifiedModule, limit: usize, mut step: impl FnMut(&[u64]) -> Step) -> Vec<Step> {
     let mut queue: VecDeque<Vec<u64>> = m
         .meta
         .init
@@ -814,7 +1015,7 @@ fn expand(m: &VerifiedModule, mut step: impl FnMut(&[u64]) -> Step) -> Vec<Step>
         if !seen.insert(out.fingerprint) {
             continue;
         }
-        assert!(seen.len() <= STATE_LIMIT, "a case of too many states");
+        assert!(seen.len() <= limit, "a case of too many states");
         queue.extend(out.kept.iter().cloned());
         steps.push(out);
     }
@@ -1114,4 +1315,17 @@ fn main() {{
         assert_eq!(a, b, "{}: distinct, generated, failed, overflow", c.name);
     }
     assert_eq!(found.lines().count(), models.len());
+}
+
+/// Runs `test` on a stack of the size the checker's own thread compiles on
+pub fn on_checker_stack(test: impl FnOnce() + Send) {
+    let space = IdSpace::current();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, move || space.enter(test))
+            .expect("a thread for the test")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
 }

@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use warpspec_gen::pipeline::analysis::{Proof, analyze};
+use warpspec_gen::pipeline::analysis::PipelineFacts;
 use warpspec_gen::pipeline::core_ir::{
     Action, CoreVal, CoreVerifyError, Generated, Judge, VerifiedCore, verify_core, verify_program,
 };
-use warpspec_gen::pipeline::lower::lower;
+use warpspec_gen::pipeline::lower::LowerError;
+use warpspec_gen::pipeline::passes::{self, lower, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
     ProbePlatform,
@@ -18,7 +18,6 @@ use warpspec_interp::{
 };
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_sema::hir::ExprKind;
 use warpspec_sema::startup::{ActionArgs, CapturedBinding, CapturedScope, DeferredBinding};
 
 const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -45,6 +44,17 @@ fn frozen(body: &str, checks: &str) -> Arc<StartupSnapshot> {
         },
     )
     .unwrap()
+}
+
+/// The analysis of `input`, or why it declines
+fn analyze<'i, 's>(
+    input: &'i CompilerInput<'s>,
+    options: CompileOptions,
+) -> Result<PipelineFacts<'i, 's>, DeclineReason> {
+    passes::analyze(input, options).map_err(|e| match e {
+        LowerError::Declined(why) => why,
+        other => panic!("the analysis failed: {other}"),
+    })
 }
 
 fn core<'a, 's>(input: &'a CompilerInput<'s>) -> VerifiedCore<'a, 's> {
@@ -74,15 +84,6 @@ Next == Step(Print(2,2)) \/ Step(1)",
             open_high: false
         }
     );
-    // the print in the first argument ran at startup, never in a successor
-    let next = input.program.op_named("Next").unwrap();
-    let ExprKind::Or(calls) = &input.program.ops[next].body.kind else {
-        panic!("two calls")
-    };
-    let ExprKind::Call(_, args) = &calls[0].kind else {
-        panic!("Step")
-    };
-    assert_eq!(layout.solved().proof(args[0].id()), Proof::Unreached);
     let p = verified.program();
     assert_eq!(p.next.len(), 2);
     assert_eq!(p.next[0].source, p.next[1].source);
@@ -212,13 +213,6 @@ Range == \A k \in {1,3} : [](x <= k)",
         assert_eq!(check.index, i);
         assert_eq!(check.source, active.expr.id());
         assert_eq!(check.scope, active.scope);
-        assert!(matches!(
-            verified.layout().solved().proof(check.source),
-            Proof::Proven {
-                may_fault: false,
-                ..
-            }
-        ));
     }
     let mut bad = p.clone();
     bad.invariants.swap(0, 1);

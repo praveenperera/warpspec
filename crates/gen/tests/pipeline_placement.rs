@@ -1,6 +1,7 @@
 //! Scalar positions, packed words and trace decoding for compact layouts
 
 use std::collections::BTreeMap;
+use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::{Placement, placement};
 use warpspec_gen::pipeline::{DeclineReason, VarRepr, Width};
 use warpspec_trace::Val;
@@ -335,11 +336,9 @@ fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
 
 #[test]
 fn stored_placement_detects_mutated_repr_in_lowering() {
-    use warpspec_gen::pipeline::analysis::analyze;
     use warpspec_gen::pipeline::core_ir::verify_core;
     use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
     use warpspec_gen::pipeline::schema::infer_schema;
-    use warpspec_gen::pipeline::specialize::specialize;
     use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
@@ -386,11 +385,9 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
 
 #[test]
 fn constant_end_span_shift_is_rejected_in_lowering_and_decoder() {
-    use warpspec_gen::pipeline::analysis::analyze;
     use warpspec_gen::pipeline::core_ir::verify_core;
     use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
     use warpspec_gen::pipeline::schema::infer_schema;
-    use warpspec_gen::pipeline::specialize::specialize;
     use warpspec_gen::pipeline::{
         CompileOptions, CompileRequest, CompileTarget, EffectGrant, VarLayout,
     };

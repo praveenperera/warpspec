@@ -82,8 +82,8 @@ fn packed_verdict_and_first_failure() {
             let r = run("", cfg, backend, 12);
             assert_answered_by(&r, backend);
             assert_eq!(r["violation"]["property"], name);
-            assert_eq!(r["stats"]["generated"], 3);
-            assert_eq!(r["stats"]["distinct"], distinct);
+            assert_eq!(search_counts(&r)["generated"], 3);
+            assert_eq!(search_counts(&r)["distinct"], distinct);
             let rows = r["trace"].as_array().unwrap();
             assert_eq!(
                 rows.iter().map(|s| &s["vars"]["x"]).collect::<Vec<_>>(),
@@ -399,7 +399,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_answered_by(&r, backend);
         assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
-        assert_eq!(r["stats"]["distinct"], 2, "{backend}: {r}");
+        assert_eq!(search_counts(&r)["distinct"], 2, "{backend}: {r}");
         let trace = r["trace"].clone();
         assert_eq!(
             trace.as_array().map(Vec::len),
@@ -442,7 +442,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_answered_by(&r, backend);
         assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
-        assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
+        assert_eq!(search_counts(&r)["distinct"], 1, "{backend}: {r}");
         let trace = r["trace"].clone();
         assert_eq!(
             trace.as_array().map(Vec::len),
@@ -464,9 +464,8 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
 fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("InvOverflow.tla");
-    // x exceeds the exact-value limit and the remainder never falls below 2, which the
-    // analysis cannot tell, so Next widens q's sequence length while keeping seq_cap at 6; on
-    // the pruned 3-element successor, q \o q \o q (length 9) overflows at runtime
+    // no stored form bounds the join by the 64 elements a register may hold: 24 copies of q
+    // fit where it has 2 elements, and overflow on the pruned successor where it has 3
     std::fs::write(
         &spec,
         "---- MODULE InvOverflow ----\n\
@@ -476,7 +475,8 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
          Next == x' = x /\\ q' = IF x = 99 THEN Append(q, x * 1000000)\n\
          ELSE IF (Len(q) * x * 501) % 1000 < 2 THEN Append(q, x) ELSE q\n\
          Constraint == q[Len(q)] <= 2\n\
-         Inv == Len(q \\o q \\o q) >= 6\n\
+         Six(s) == s \\o s \\o s \\o s \\o s \\o s\n\
+         Inv == Len(Six(q) \\o Six(q) \\o Six(q) \\o Six(q)) >= 48\n\
          ====\n",
     )
     .unwrap();
@@ -532,8 +532,21 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
     }
 }
 
+/// The counts of the search a report describes. A search that failed has no totals: its counts
+/// stand under the engine that ran it
+fn search_counts(report: &Value) -> &Value {
+    if report["exit_code"] == 0 {
+        return &report["stats"];
+    }
+    assert_eq!(report["stats"], Value::Null, "{report}");
+    match report["cpu_backend"].as_str() {
+        Some("interp") => &report["stopped_bfs"],
+        _ => &report["compiled_bfs"],
+    }
+}
+
 fn assert_counts(report: &Value, generated: u64, distinct: u64, depth: u64) {
-    let stats = &report["stats"];
+    let stats = search_counts(report);
     assert_eq!(stats["generated"], generated);
     assert_eq!(stats["distinct"], distinct);
     assert_eq!(stats["depth"], depth);
@@ -732,11 +745,10 @@ fn ordered_folds_decline_ambiguous_bag_order_and_intermediate_overflow() {
 fn cut_before_and_after_optimization() {
     use warpspec_gen::pipeline::{
         CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
-        analysis::analyze,
         core_ir::verify_core,
-        lower::{lower, lower_raw},
+        lower::lower_raw,
+        passes::{analyze, lower, specialize},
         schema::infer_schema,
-        specialize::specialize,
     };
     use warpspec_interp::{RunConfig, StartupOutcome, startup};
     use warpspec_lir::{

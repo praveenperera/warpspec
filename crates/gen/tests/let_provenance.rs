@@ -9,6 +9,7 @@
 mod parity;
 
 use parity::{Answer, Case, Decline, End, invariant_error, rustc_agrees};
+use warpspec_gen::pipeline::TrapReason;
 
 const TYPED: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
 const CHECKED: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
@@ -83,7 +84,7 @@ TypeOK == y \in {0, 1}",
 }
 
 #[test]
-fn a_lazy_function_some_branch_normalizes_is_declined() {
+fn a_lazy_function_some_branch_normalizes_stops() {
     Case::new(
         "AmbiguousLazyLet",
         r"EXTENDS Integers, Sequences
@@ -96,7 +97,7 @@ Inv == IF v = 0 THEN TRUE ELSE
   IN (\E n \in {f, m, <<1>>} : TRUE) /\ f[<<{}, 1, 2>>] = 0",
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n",
     )
-    .refused(Decline::Identity);
+    .stops(End::Refused, None, Some(TrapReason::SetOrder));
 }
 
 /// TLC evaluates only the key applied, so the key that divides by zero is never reached
@@ -304,7 +305,7 @@ fn a_captured_register_read_is_found() {
         ),
         r"LET f == IF Run(Pure, 0) = 0 /\ Run(Read, 0) = 0 THEN [i \in {0} |-> 0] ELSE [i \in {0} |-> 1] IN f[0] = 0 /\ TLCSet(1, 1) /\ f[0] = 0",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Recursion);
+    .declines(End::Pass, (1, 2, 1), Decline::Effect);
 }
 
 /// The same shapes with nothing volatile in them stay supported

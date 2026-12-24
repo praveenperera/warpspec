@@ -10,14 +10,13 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect};
-use warpspec_gen::pipeline::analysis::analyze;
 use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
 use warpspec_gen::pipeline::lower::init::{
     InitEmission, InitEnd, InitEntry, InitStage, InitStates,
 };
 use warpspec_gen::pipeline::lower::{LowerError, init_states};
-use warpspec_gen::pipeline::schema::{StateShape, infer_schema, state_shape};
-use warpspec_gen::pipeline::specialize::specialize;
+use warpspec_gen::pipeline::passes::{analyze, specialize};
+use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
     compile,
@@ -141,18 +140,16 @@ fn request(target: CompileTarget) -> CompileRequest {
     CompileRequest::verdict(target)
 }
 
-/// The state shape and Init evidence of `c` for `target`
-fn evidence(c: &Case, target: CompileTarget) -> (StateShape, Result<InitStates, LowerError>) {
+/// The Init evidence of `c` for `target`
+fn evidence(c: &Case, target: CompileTarget) -> Result<InitStates, LowerError> {
     let snap = frozen(c);
     let input = snap.compiler_input(request(target)).unwrap();
     let solved = analyze(&input, CompileOptions::default()).unwrap();
-    let shape = state_shape(&solved);
-    let init = infer_schema(solved)
+    infer_schema(solved)
         .map_err(LowerError::from)
-        .and_then(|l| specialize(l).map_err(LowerError::from))
+        .and_then(specialize)
         .and_then(|s| verify_core(s).map_err(|e| LowerError::Internal(format!("{e:?}"))))
-        .and_then(|core| init_states(&core));
-    (shape, init)
+        .and_then(|core| init_states(&core))
 }
 
 fn package(c: &Case, target: CompileTarget) -> Result<CompiledPackage, LowerError> {
@@ -194,21 +191,12 @@ fn meta(pkg: &CompiledPackage) -> ModelMeta {
 #[test]
 fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
     for target in TARGETS {
-        let (shape, init) = evidence(&NO_VARIABLES, target);
-        assert_eq!(shape, StateShape::NoVariables, "{target:?}");
+        let init = evidence(&NO_VARIABLES, target);
         assert_eq!(
             decline(init),
             "a check of no variables, from which TLC generates no initial state"
         );
-        let (shape, init) = evidence(&EMPTY_INIT, target);
-        assert_eq!(
-            shape,
-            StateShape::Unassigned {
-                vars: 1.try_into().unwrap(),
-                var: "x".into()
-            },
-            "{target:?}"
-        );
+        let init = evidence(&EMPTY_INIT, target);
         assert_eq!(
             decline(init),
             "no state the search generates gives variable x a value"
@@ -247,13 +235,7 @@ fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
 #[test]
 fn repeated_initial_states_are_generated_twice_and_counted_once() {
     for target in TARGETS {
-        let (shape, init) = evidence(&REPEATED, target);
-        assert_eq!(
-            shape,
-            StateShape::Assigned {
-                vars: 1.try_into().unwrap()
-            }
-        );
+        let init = evidence(&REPEATED, target);
         let init = init.unwrap();
         assert_eq!(init.end, InitEnd::Complete);
         assert_eq!(init.generated, 2);
@@ -296,7 +278,7 @@ Next == UNCHANGED x",
         cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
     };
     let target = CompileTarget::Cpu(EffectGrant::Runtime);
-    let init = evidence(&case, target).1.unwrap();
+    let init = evidence(&case, target).unwrap();
     assert_eq!(init.end, InitEnd::Complete);
     assert_eq!(init.generated, 2);
     assert_eq!(init.at, [0, 1]);
@@ -336,7 +318,7 @@ Next == UNCHANGED x",
 #[test]
 fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
     for target in TARGETS {
-        let (_, init) = evidence(&LATE_FAULT, target);
+        let init = evidence(&LATE_FAULT, target);
         let init = init.unwrap();
         let InitEnd::Fault(fault) = &init.end else {
             panic!("{target:?}: expected a fault, got {:?}", init.end)
@@ -364,7 +346,7 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
         );
 
         // an error on the first state is a fault after none, not an Init of no states
-        let (_, init) = evidence(&FIRST_FAULT, target);
+        let init = evidence(&FIRST_FAULT, target);
         let init = init.unwrap();
         assert_eq!(init.emission(), InitEmission::Empty);
         assert!(init.order().is_empty());
@@ -379,7 +361,7 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
 #[test]
 fn a_constraint_fault_counts_its_candidate_before_raising() {
     for target in TARGETS {
-        let (_, init) = evidence(&CONSTRAINT_FAULT, target);
+        let init = evidence(&CONSTRAINT_FAULT, target);
         let init = init.unwrap();
         let InitEnd::Fault(fault) = &init.end else {
             panic!("{target:?}: expected a fault, got {:?}", init.end)
@@ -409,7 +391,7 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
         );
     }
 
-    let (_, printed) = evidence(
+    let printed = evidence(
         &CONSTRAINT_PRINT_FAULT,
         CompileTarget::Cpu(EffectGrant::Runtime),
     );
@@ -441,7 +423,7 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
 #[test]
 fn pruned_initial_states_keep_their_places_between_kept_ones() {
     for target in TARGETS {
-        let (_, init) = evidence(&PRUNED_FAILS, target);
+        let init = evidence(&PRUNED_FAILS, target);
         let init = init.unwrap();
         assert_eq!(init.end, InitEnd::Complete);
         assert_eq!(init.generated, 5);
@@ -555,8 +537,14 @@ fn the_cli_gives_tlcs_answer_on_every_init_case() {
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         match counts {
             Some((generated, distinct)) => {
-                assert_eq!(r["stats"]["generated"], generated, "{}: {r}", c.name);
-                assert_eq!(r["stats"]["distinct"], distinct, "{}: {r}", c.name);
+                // a search that failed has no totals, only the counts it reached
+                let bfs = match (exit, r["cpu_backend"].as_str()) {
+                    (0, _) => &r["stats"],
+                    (_, Some("interp")) => &r["stopped_bfs"],
+                    _ => &r["compiled_bfs"],
+                };
+                assert_eq!(bfs["generated"], generated, "{}: {r}", c.name);
+                assert_eq!(bfs["distinct"], distinct, "{}: {r}", c.name);
             }
             None => {
                 assert_eq!(r["violation"]["property"], "Inv", "{}: {r}", c.name);

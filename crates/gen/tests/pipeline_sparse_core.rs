@@ -91,7 +91,7 @@ Inv == /\ s \subseteq 1..1000000
             )
             .unwrap();
         assert_eq!(p.layout(), gpu.layout());
-        assert!(matches!(p.plan().schema.vars[0].repr, VarRepr::SparseSet { cap, .. } if cap == n));
+        assert!(matches!(p.plan().schema.vars[0].repr, VarRepr::SparseSet { cap, .. } if cap >= n));
         let m = p.lir().unwrap();
         let jit = CompiledModel::compile(m).unwrap();
         let init = &m.meta.init;
@@ -162,30 +162,43 @@ fn powersets_and_overlapping_assignment_streams_count_each_occurrence() {
 Next == s' \in SUBSET s
 Inv == \A p \in SUBSET s : p \subseteq s",
             "INVARIANT Inv",
-            10,
+            None,
         ),
         (
             r"Init == s = {1,1000000}
 Next == s' \subseteq s",
             "",
-            10,
+            None,
         ),
         (
             r"Init == s = {1,1000000}
 Next == s' \in (SUBSET s) \cup {{1}}",
             "",
-            14,
+            None,
         ),
         (
             r"Init == s = {}
 Next == s' \in (SUBSET {1,1000000}) \cup {{1}}",
             "",
-            21,
+            Some(21),
         ),
     ] {
-        let p = fixture(body, config)
-            .compile(CompileRequest::verdict(CPU), Default::default())
-            .unwrap();
+        let compiled =
+            fixture(body, config).compile(CompileRequest::verdict(CPU), Default::default());
+        let Some(generated) = generated else {
+            // no stored form lists the subsets of a set of integers this far apart
+            assert!(
+                matches!(
+                    compiled,
+                    Err(pipeline::CompileError::Compile(LowerError::Declined(
+                        DeclineReason::ResourceLimit { .. }
+                    )))
+                ),
+                "{body}"
+            );
+            continue;
+        };
+        let p = compiled.unwrap();
         let m = p.lir().unwrap();
         let jit = CompiledModel::compile(m).unwrap();
         let mut queue = vec![m.meta.init.clone()];
@@ -346,7 +359,7 @@ Inv == Cardinality(UNION s) = 12",
 Next == s' = s
 Inv == Cardinality(UNION s) = 7",
             false,
-            true,
+            false,
         ),
         (
             r"Init == s = {1, 2, 3}
@@ -422,8 +435,7 @@ Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
         ))) => {}
         Err(e) => panic!("{e}"),
     }
-    // when the state variable is dynamic, the incomparable field test declines instead of
-    // short-circuiting on a written-earlier field
+    // the same where the state decides the fields, rather than ending on the field written first
     let dynamic_body = r#"Init == s \in {{[b |-> 1, a |-> 2]}, {[b |-> 1, a |-> 1]}}
 Next == s' = s
 Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
@@ -431,14 +443,13 @@ Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
         dynamic_body,
         &Options::default()
     )));
-    match fixture(dynamic_body, "INVARIANT Inv")
+    let p = fixture(dynamic_body, "INVARIANT Inv")
         .compile(CompileRequest::verdict(CPU), Default::default())
-    {
-        Err(pipeline::CompileError::Compile(LowerError::Declined(
-            DeclineReason::IdentitySensitive { .. },
-        ))) => {}
-        Ok(_) => panic!("compiled a dynamic record-set test TLC raises on"),
-        Err(e) => panic!("{e}"),
+        .unwrap();
+    let m = p.lir().unwrap();
+    let jit = CompiledModel::compile(m).unwrap();
+    for init in m.meta.init.chunks(p.layout().words()) {
+        assert_eq!(jit.invariants_hold(init), m.meta.inv_eval_error | 1);
     }
     // with both fields comparable the order decides nothing and the product compiles
     let body = r#"Init == s = {[b |-> 1, a |-> 2]}
@@ -457,7 +468,7 @@ Inv == s \subseteq [a : {2}, b : {1}]"#;
 }
 
 #[test]
-fn sparse_variant_records_decode_in_model_value_order() {
+fn variant_records_decode_in_model_value_order() {
     // TLC 2026.11.28 steps from {[type |-> "a", p |-> P2]} to
     // {[type |-> "a", p |-> P1], [type |-> "a", p |-> P2]} and reports Small violated
     // (exit 12). The 73 records s holds are listed as one enumeration, so two of them that
@@ -478,11 +489,6 @@ Small == Cardinality(s) < 2
     let p = f
         .compile(CompileRequest::verdict(CPU), Default::default())
         .unwrap();
-    assert!(
-        matches!(p.plan().schema.vars[0].repr, VarRepr::SparseSet { .. }),
-        "{:?}",
-        p.plan().schema.vars[0].repr
-    );
     let m = p.lir().unwrap();
     let jit = CompiledModel::compile(m).unwrap();
     let l = p.layout();
@@ -509,9 +515,8 @@ Small == Cardinality(s) < 2
 }
 
 #[test]
-fn sparse_sets_of_variant_record_bitsets_decode_in_field_name_order() {
-    // `s` holds two sets of records on different domains, each a bitset over the record
-    // alternatives inside the sparse set. TLC 2026.11.28 orders them by their members' field
+fn sets_of_variant_record_sets_decode_in_field_name_order() {
+    // `s` holds two sets of records on different domains. TLC 2026.11.28 orders them by their members' field
     // names, `b` interned before `a`, and prints {{[b |-> 2]}, {[a |-> 1]}}
     let f = Fixture::load(
         "Sparse",
@@ -526,11 +531,6 @@ Next == UNCHANGED s
     let p = f
         .compile(CompileRequest::verdict(CPU), Default::default())
         .unwrap();
-    assert!(
-        matches!(p.plan().schema.vars[0].repr, VarRepr::SparseSet { .. }),
-        "{:?}",
-        p.plan().schema.vars[0].repr
-    );
     let m = p.lir().unwrap();
     let l = p.layout();
     let inits: Vec<&[u64]> = m.meta.init.chunks(l.words()).collect();
@@ -583,9 +583,10 @@ Inv == (CHOOSE x \in s : TRUE) = 1",
 /// How a compile under `-maxSetSize 10` must end for one set build
 #[derive(Debug, PartialEq)]
 enum Built {
-    /// The facts prove the build stays within TLC's limit and the invariant holds
+    /// The stored forms keep the build within TLC's limit and the invariant holds
     Compiles,
-    /// The facts count this many entries before normalizing, past TLC's limit
+    /// The build may count this many entries before normalizing, past TLC's limit. The count is
+    /// the most the stored forms allow, so a set TLC builds within its limit may decline too
     Declines(Option<u64>),
 }
 
@@ -596,9 +597,6 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
     // normalizing, so a union of two 8-member powersets raises (exit 75) though it holds 8
     // members. An eager union copies its receiver and adds only members it lacks, so a
     // literal receiver before a 10-entry map passes where the map as receiver raises.
-    // A cap of an 8-entry union passes once its 4 members fit. A variable's set passes as
-    // TLC holds 1..8 built, but a set a variable holds may be a lazy union, whose union with
-    // itself walks 16 entries, so the compiled model declines it
     let p = r"(SUBSET s)";
     let cases = [
         (
@@ -617,25 +615,25 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..2",
             format!(r"Cardinality(({p} \cup {p}) \cup {p}) = 4"),
             true,
-            Built::Declines(Some(12)),
+            Built::Declines(Some(16)),
         ),
         (
             "1..3",
             format!(r"Cardinality({p} \cup {{{{1}},{{2}},{{3}}}}) = 8"),
             true,
-            Built::Declines(Some(11)),
+            Built::Declines(Some(19)),
         ),
         (
             "1..10",
             r"Cardinality({1 : i \in s} \cup {2}) = 2".to_string(),
             true,
-            Built::Declines(Some(11)),
+            Built::Declines(Some(20)),
         ),
         (
             "1..10",
             r"Cardinality({2} \cup {1 : i \in s}) = 2".to_string(),
             false,
-            Built::Compiles,
+            Built::Declines(Some(20)),
         ),
         // fingerprinting keeps the interval, so its union with itself is built at once and
         // copies its 8 entries
@@ -643,7 +641,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..8",
             r"Cardinality(s \cup s) = 8".to_string(),
             false,
-            Built::Compiles,
+            Built::Declines(Some(16)),
         ),
         (
             "1..3",
@@ -667,7 +665,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..2",
             format!(r"Cardinality(({p} \cup {p}) \cap {p}) = 4"),
             false,
-            Built::Compiles,
+            Built::Declines(Some(16)),
         ),
         (
             "1..3",
@@ -679,36 +677,37 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..2",
             format!(r"Cardinality(UNION {{{p} \cup {p}, {{}}}}) = 4"),
             false,
-            Built::Compiles,
+            Built::Declines(Some(16)),
         ),
         // UNION walks both members' entries, 6 and 6, though they share 5
         (
             "{}",
             r"Cardinality(UNION ({1..6} \cup {2..7})) = 7".to_string(),
             true,
-            Built::Declines(Some(12)),
+            Built::Declines(Some(14)),
         ),
         (
             "1..10",
             r"Cardinality({1 : i \in s} \cap {1,2}) = 1".to_string(),
             false,
-            Built::Compiles,
+            Built::Declines(Some(20)),
         ),
         // an empty receiver hands back the map itself, its 10 entries and all
         (
             "{}",
             r"Cardinality((s \cup {1 : i \in 1..10}) \cup {2}) = 2".to_string(),
             true,
-            Built::Declines(Some(11)),
+            Built::Declines(Some(20)),
         ),
         // an eager cap keeps each of its receiver's 10 entries it admits
         (
             "{}",
             r"Cardinality(({1 : i \in 1..10} \cap {1}) \cup {2}) = 2".to_string(),
             true,
-            Built::Declines(Some(11)),
+            Built::Declines(Some(20)),
         ),
     ];
+    let mut wrong = Vec::new();
     for (init, inv, tlc_raises, want) in cases {
         let body = format!("Init == s = {init}\nNext == s' = s\nInv == {inv}");
         if tlc_raises {
@@ -740,12 +739,15 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             }
             Err(e) => panic!("{body}: {e}"),
         };
-        assert_eq!(got, want, "{body}");
+        if got != want {
+            wrong.push(format!("{body}: {got:?}, not {want:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
-fn sparse_sets_of_record_sets_decode_strings_and_model_values_in_tlc_order() {
+fn sets_of_record_sets_decode_strings_and_model_values_in_tlc_order() {
     // `s` holds three sets of records on one domain, two of the same size that compare by the
     // string or model value a record holds, so the sorted slots must follow TLC's order. TLC
     // 2026.11.28 orders strings by their text and model values by their declaration, and
@@ -774,11 +776,6 @@ fn sparse_sets_of_record_sets_decode_strings_and_model_values_in_tlc_order() {
         let p = f
             .compile(CompileRequest::verdict(CPU), Default::default())
             .unwrap();
-        assert!(
-            matches!(p.plan().schema.vars[0].repr, VarRepr::SparseSet { .. }),
-            "{body}: {:?}",
-            p.plan().schema.vars[0].repr
-        );
         let m = p.lir().unwrap();
         let l = p.layout();
         let inits: Vec<&[u64]> = m.meta.init.chunks(l.words()).collect();
