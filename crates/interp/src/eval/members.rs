@@ -1,0 +1,680 @@
+//! The members of a set in TLC's enumeration orders, and the walks that bind them
+
+use warpspec_sema::hir::{Bind, Expr};
+
+use crate::error::{Fault, R};
+use crate::eval::Machine;
+use crate::eval::context::Ctx;
+use crate::eval::env::{Env, bind_slots, destructure_slots, push};
+use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
+
+/// The members of a set value in one of TLC's enumeration orders, an interval kept as its
+/// ends. [`Members::of`] is TLC's `elements()`, which a membership assignment `x' \in S`
+/// walks; [`Members::normalized`] is TLC's `Ordering.NORMALIZED`, which `CHOOSE` and every
+/// bounded quantifier walk
+pub(crate) enum Members {
+    Interval(i64, u128),
+    /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
+    /// at a limit never lists them all
+    Subset(Items<Value>, u128),
+    /// `[D -> R]` with non-empty sorted `dom` and non-empty `rng`, enumerated lazily without
+    /// materializing all `|R|^|D|` functions (last domain key changes fastest). Preserves
+    /// repeats and element order when `rng` is an unreduced union (`!rng.sorted()`).
+    FunSet {
+        dom: Items<Value>,
+        dom_form: Dom,
+        rng: Box<Members>,
+        len: u128,
+    },
+    /// `[f1 : S1, ...]` with fields sorted by `Atom`, enumerated lazily without materializing
+    /// all records (last field changes fastest). Preserves repeats when any field set is
+    /// unsorted (`!s.sorted()`).
+    RecSet {
+        fields: Vec<Atom>,
+        sets: Vec<Members>,
+        len: u128,
+    },
+    /// `S1 \X S2 \X ...` enumerated lazily without materializing all tuples (last factor
+    /// changes fastest). Preserves raw repeats and order when any factor is unsorted
+    /// (`!s.sorted()`), and computes raw length in O(k) time before `-maxSetSize` checks.
+    Product {
+        sets: Vec<Members>,
+        len: u128,
+    },
+    /// A lazy union `a \cup b` whose sides are enumerated in order without deduplicating, as
+    /// TLC's `SetCupValue.Enumerator` does
+    Pair(Box<Members>, Box<Members>),
+    Listed(Items<Value>),
+    /// Members in TLC's `elements()` order, unsorted and with repeats, as a filter,
+    /// intersection or difference built over a lazy union meets them
+    Walk(Items<Value>),
+    /// A lazy filter's prefix of passing members before the element whose predicate raised
+    /// `fault`: yields `passed` on demand and raises `fault` only if walked past `passed`
+    PrefixFault(value::FilterPrefix),
+}
+
+/// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup`/`Diff`
+/// leaf sets to [`value::tlc_is_empty`] so interval bounds, unreduced sets, and failed
+/// filters stay owned in one place, while checking `Cup` via `Members::of` + element `0`
+/// (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`).
+fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
+    if let Value::Lazy(l) = v {
+        match &**l {
+            Lazy::FunSet(d, r) => {
+                return Ok(!value_is_empty(d, budget)? && value_is_empty(r, budget)?);
+            }
+            Lazy::RecSet(fs) => {
+                // TLC's `SetOfRcdsValue` sorts fields by `UniqueString` intern order (`Atom::cmp`)
+                // on construction, so `isEmpty()` inspects fields in interned order, not written order.
+                let mut order: Vec<usize> = (0..fs.len()).collect();
+                order.sort_by(|&i, &j| fs[i].0.cmp(&fs[j].0));
+                for i in order {
+                    if value_is_empty(&fs[i].1, budget)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            Lazy::Product(ss) => {
+                for s in ss {
+                    if value_is_empty(s, budget)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            Lazy::Cup(..) => {
+                let m = Members::of(v, budget)?;
+                if m.len() == 0 {
+                    return Ok(true);
+                }
+                let _ = m.get(0, budget)?;
+                return Ok(false);
+            }
+            Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Filter(_) => {
+                return Ok(v.members_for_enum(budget)?.is_empty());
+            }
+            _ => {}
+        }
+    }
+    value::tlc_is_empty(v, budget)
+}
+
+impl Members {
+    /// The members in TLC's `elements()` order: a lazy union's sides one after the other,
+    /// a member of both met twice, and huge `SUBSET` / `[D -> R]` / `[f : S]` / `S \X T`
+    /// walked lazily without materializing all members
+    pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+        Self::walk(set, budget, false)
+    }
+
+    pub(super) fn walk(set: &Value, budget: value::Budget<'_>, fresh_unions: bool) -> R<Self> {
+        if let Value::Lazy(l) = set {
+            match &**l {
+                Lazy::Interval(a, z) => {
+                    let len = if z < a {
+                        0
+                    } else {
+                        (*z as i128 - *a as i128 + 1) as u128
+                    };
+                    return Ok(Self::Interval(*a, len));
+                }
+                Lazy::Subset(s) => {
+                    // `SubsetValue.elementsNormalized` lists its base with `toSetEnum`, whose
+                    // growing vector -maxSetSize bounds
+                    let base = s.normalized_members(budget).map_err(|f| l.caught(f))?;
+                    if base.len() < 63 {
+                        let len = 1u128 << base.len();
+                        return Ok(Self::Subset(base, len));
+                    }
+                }
+                Lazy::FunSet(d, r) => {
+                    // Check `isEmpty()` first (`SetOfFcnsValue.elements()` checks domain then range,
+                    // handling `[Nat -> {}]` and `[F -> {}]` without enumerating domain while
+                    // raising errors on invalid domains such as `[[1 -> {0}] -> {}]`).
+                    if value_is_empty(set, budget)? {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
+                    // `SetOfFcnsValue$Enumerator` lists its domain with `toSetEnum`, whose growing
+                    // vector -maxSetSize bounds, and walks its range raw
+                    let dom = d.normalized_members(budget)?;
+                    if dom.is_empty() {
+                        return Ok(Self::Listed(Items::small(vec![value::fun_sorted(
+                            Vec::new(),
+                            Dom::of(d),
+                            budget,
+                        )?])));
+                    }
+                    let rng = Self::of(r, budget)?;
+                    if rng.len() == 0 {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
+                    if rng.has_prefix_fault() {
+                        return Err(Fault::unsupported(
+                            "enumerating a function set whose range is a lazy filtered set whose \
+                             predicate fails, whose lookahead order depends on TLC's enumerator",
+                        ));
+                    }
+                    if let Ok(exp) = u32::try_from(dom.len())
+                        && let Some(len) = rng.len().checked_pow(exp)
+                    {
+                        return Ok(Self::FunSet {
+                            dom,
+                            dom_form: Dom::of(d),
+                            rng: Box::new(rng),
+                            len,
+                        });
+                    }
+                }
+                Lazy::RecSet(fs) => {
+                    if value_is_empty(set, budget)? {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
+                    // Sort fields by `UniqueString` intern order before calling `Members::of`,
+                    // matching `SetOfRcdsValue$Enumerator.<init>()`.
+                    let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+                    ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    let mut pairs: Vec<(Atom, Members)> = Vec::with_capacity(ordered.len());
+                    for (a, s) in ordered {
+                        let m = Self::of(s, budget)?;
+                        if m.len() == 0 {
+                            return Ok(Self::Listed(Items::small(Vec::new())));
+                        }
+                        if m.has_prefix_fault() {
+                            return Err(Fault::unsupported(
+                                "enumerating a record set containing a lazy filtered set whose \
+                                 predicate fails, whose lookahead order depends on TLC's enumerator",
+                            ));
+                        }
+                        pairs.push((a.clone(), m));
+                    }
+                    let len = pairs
+                        .iter()
+                        .try_fold(1u128, |acc, (_, s)| acc.checked_mul(s.len()));
+                    if let Some(len) = len {
+                        let (fields, sets) = pairs.into_iter().unzip();
+                        return Ok(Self::RecSet { fields, sets, len });
+                    }
+                }
+                Lazy::Cup(a, b, listed) => {
+                    if listed.known() {
+                        return Ok(Self::Listed(set.members(budget)?));
+                    }
+                    let ma = Self::walk(a, budget, fresh_unions)?;
+                    let mb = Self::walk(b, budget, fresh_unions)?;
+                    return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
+                }
+                Lazy::Product(ss) => {
+                    let product = Self::product(l, ss, budget)?;
+                    if product.has_prefix_fault() {
+                        return Err(Fault::unsupported(
+                            "enumerating a Cartesian product containing a lazy filtered set \
+                                 whose predicate fails, whose lookahead order depends on TLC's \
+                                 enumerator",
+                        ));
+                    }
+                    return Ok(product);
+                }
+                Lazy::Union(s) => {
+                    return Self::of_union(set, s, budget, fresh_unions);
+                }
+                // TLC sorts an unsorted set enumeration to walk it
+                Lazy::Unreduced(_, _, value::Origin::Enum) => {}
+                Lazy::Unreduced(xs, value::Walk::Elements, _) => {
+                    return Ok(Self::Walk(xs.clone()));
+                }
+                Lazy::Held(xs, Value::Lazy(hl)) => match &**hl {
+                    Lazy::Union(s) => {
+                        let raw = Self::of_union(set, s, budget, false)?;
+                        if raw.len() != xs.len() as u128 {
+                            return Err(value::union_walk_refused(set));
+                        }
+                        for j in 0..raw.len() {
+                            if raw.get(j, budget)? != xs[j as usize] {
+                                return Err(value::union_walk_refused(set));
+                            }
+                        }
+                    }
+                    Lazy::Cup(a, b, listed) => {
+                        if listed.known() {
+                            return Ok(Self::Listed(xs.clone()));
+                        }
+                        let ma = Self::of(a, budget)?;
+                        let mb = Self::of(b, budget)?;
+                        let total = ma.len().saturating_add(mb.len());
+                        let mut same = total == xs.len() as u128;
+                        if same {
+                            let mut idx = 0usize;
+                            for side in [&ma, &mb] {
+                                for j in 0..side.len() {
+                                    if side.get(j, budget)? != xs[idx] {
+                                        same = false;
+                                        break;
+                                    }
+                                    idx += 1;
+                                }
+                                if !same {
+                                    break;
+                                }
+                            }
+                        }
+                        if !same {
+                            return Err(Fault::unsupported(format!(
+                                "the union {set} kept inside a value or state, which TLC \
+                                 walks as written and with repeats until it converts it \
+                                 in place"
+                            )));
+                        }
+                    }
+                    _ => {}
+                },
+                Lazy::FailedFilter(_, passed, err) => {
+                    return Ok(Self::PrefixFault(value::FilterPrefix::new(
+                        passed.clone(),
+                        err.clone(),
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// SetOfTuplesValue.elements catches errors opening the factors, including
+    /// the first lookup for isEmpty, before nextElement walks them outside the catch
+    pub(super) fn product(product: &LazySet, ss: &[Value], budget: value::Budget<'_>) -> R<Self> {
+        if value_is_empty(&Value::Lazy(product.clone()), budget).map_err(|f| product.caught(f))? {
+            return Ok(Self::Listed(Items::small(Vec::new())));
+        }
+        let mut sets = Vec::with_capacity(ss.len());
+        for s in ss {
+            let m = Self::of(s, budget).map_err(|f| product.caught(f))?;
+            if m.len() == 0 {
+                return Ok(Self::Listed(Items::small(Vec::new())));
+            }
+            sets.push(m);
+        }
+        let len = sets
+            .iter()
+            .try_fold(1u128, |n, m| n.checked_mul(m.len()))
+            .ok_or_else(|| {
+                Fault::unsupported("enumerating a Cartesian product larger than u128")
+            })?;
+        Ok(Self::Product { sets, len })
+    }
+
+    /// Walks `UNION s` in TLC's `UnionValue.elements()` order, accepting a strictly sorted
+    /// duplicate-free walk unconditionally, a raw walk when `allow_unsorted` is set (freshly
+    /// constructed `UNION`), and refusing otherwise because TLC's walk order changes once it
+    /// converts the `UnionValue` in place
+    pub(super) fn of_union(
+        set: &Value,
+        s: &Value,
+        budget: value::Budget<'_>,
+        allow_unsorted: bool,
+    ) -> R<Self> {
+        if !value::walkable(s) {
+            return Err(Fault::Sourced(format!(
+                "Attempted to enumerate the non-enumerable set {set}"
+            )));
+        }
+        let ms = Self::of(s, budget)?;
+        if ms.has_prefix_fault() {
+            return Err(Fault::unsupported(
+                "enumerating UNION over a lazy filtered set whose predicate fails, whose \
+                 lookahead order depends on TLC's enumerator",
+            ));
+        }
+        let mut xs = Vec::new();
+        for i in 0..ms.len() {
+            budget.tick()?;
+            let m = ms.get(i, budget)?;
+            if !value::walkable(&m) {
+                return Err(Fault::Sourced(format!(
+                    "Attempted to enumerate {set}, but member {m} is non-enumerable"
+                )));
+            }
+            let mm = Self::of(&m, budget)?;
+            if mm.has_prefix_fault() {
+                return Err(Fault::unsupported(
+                    "enumerating UNION containing a lazy filtered set whose predicate fails, \
+                     whose lookahead order depends on TLC's enumerator",
+                ));
+            }
+            let next_total = (xs.len() as u128).saturating_add(mm.len());
+            if next_total > value::LIST_LIMIT as u128 {
+                return Err(Fault::unsupported(format!(
+                    "listing a set of {next_total} members, more than the interpreter lists"
+                )));
+            }
+            for j in 0..mm.len() {
+                budget.tick()?;
+                budget.push(&mut xs, mm.get(j, budget)?)?;
+            }
+        }
+        if ms.sorted() && value::strictly_sorted(&xs, budget)? {
+            return Ok(Self::Listed(budget.items(xs)?));
+        }
+        if allow_unsorted && ms.sorted() {
+            return Ok(Self::Walk(budget.items(xs)?));
+        }
+        Err(value::union_walk_refused(set))
+    }
+
+    /// The members in TLC's `Ordering.NORMALIZED`, sorted and without repeats, as
+    /// `CHOOSE`, `\E`, `\A` and `{e : x \in S}` walk them. TLC's `SubsetValue` walks its
+    /// subsets in that order and an interval is in it already; any other set it lists with
+    /// `toSetEnum`, whose `ValueVec` enforces `-maxSetSize`
+    pub(crate) fn normalized(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+        if let Value::Lazy(l) = set {
+            match &**l {
+                Lazy::Interval(..) | Lazy::Subset(_) => return Self::of(set, budget),
+                Lazy::Product(ss) => {
+                    // toSetEnum walks every tuple before sorting. Asking a union for
+                    // its size here would wrap a later predicate error too early
+                    let m = Self::product(l, ss, budget)?;
+                    if m.has_prefix_fault() {
+                        for i in 0..m.len() {
+                            budget.tick()?;
+                            m.get(i, budget)?;
+                            budget.check_set_size((i + 1).min(u64::MAX as u128) as u64)?;
+                        }
+                    }
+                    budget.check_set_size(m.len().min(u64::MAX as u128) as u64)?;
+                    if m.sorted() {
+                        return Ok(m);
+                    }
+                }
+                Lazy::FunSet(..) | Lazy::RecSet(..) => {
+                    // TLC's `toSetEnum` appends raw elements into a `ValueVec` before sorting
+                    // and deduplicating, so `-maxSetSize` bounds the raw element count (`m.len()`),
+                    // not only the deduplicated `lazy_len`.
+                    if let Some(n) = value::lazy_len(l, budget)? {
+                        budget.check_set_size(n)?;
+                        let m = Self::of(set, budget)?;
+                        budget.check_set_size(m.len().min(u64::MAX as u128) as u64)?;
+                        if m.sorted() {
+                            return Ok(m);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self::Listed(set.normalized_members(budget)?))
+    }
+
+    /// The set of `picked`, members taken from these in order: sorted as they are, unless
+    /// a union's sides left them unsorted or repeated
+    pub(crate) fn subset(&self, picked: Vec<Value>, budget: value::Budget<'_>) -> R<Value> {
+        if self.sorted() {
+            return Ok(Value::set_sorted(budget.items(picked)?));
+        }
+        Value::set_unsized(picked, budget, false)
+    }
+
+    /// The set TLC keeps lazy of `picked`, members taken from these in order, built from
+    /// `origin`, which keeps the order these were met in where they are unsorted
+    pub(crate) fn unreduced(
+        &self,
+        picked: Vec<Value>,
+        origin: Origin,
+        budget: value::Budget<'_>,
+    ) -> R<Value> {
+        Ok(Value::unreduced_walk(
+            budget.items(picked)?,
+            self.sorted(),
+            origin,
+        ))
+    }
+
+    /// Whether this enumeration wraps a lazy failed filter (`PrefixFault`) whose lookahead
+    /// advance order inside compound enumerators (`FunSet`, `RecSet`, `Product`) differs from
+    /// on-demand single-element indexing
+    fn has_prefix_fault(&self) -> bool {
+        match self {
+            Self::PrefixFault(_) => true,
+            Self::Pair(a, b) => a.has_prefix_fault() || b.has_prefix_fault(),
+            Self::FunSet { rng, .. } => rng.has_prefix_fault(),
+            Self::RecSet { sets, .. } | Self::Product { sets, .. } => {
+                sets.iter().any(Self::has_prefix_fault)
+            }
+            Self::Listed(_) | Self::Walk(_) | Self::Interval(_, _) | Self::Subset(_, _) => false,
+        }
+    }
+
+    /// Whether the members are in TLC's order without repeats
+    pub(super) fn sorted(&self) -> bool {
+        match self {
+            Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
+            Self::FunSet { rng, .. } => rng.sorted(),
+            Self::RecSet { sets, .. } | Self::Product { sets, .. } => sets.iter().all(Self::sorted),
+            Self::Pair(..) | Self::Walk(_) | Self::PrefixFault(_) => false,
+        }
+    }
+
+    pub(crate) fn len(&self) -> u128 {
+        match self {
+            Self::Interval(_, n)
+            | Self::Subset(_, n)
+            | Self::FunSet { len: n, .. }
+            | Self::RecSet { len: n, .. }
+            | Self::Product { len: n, .. } => *n,
+            Self::Pair(a, b) => a.len().saturating_add(b.len()),
+            Self::Listed(xs) | Self::Walk(xs) => xs.len() as u128,
+            Self::PrefixFault(passed) => passed.len() as u128 + 1,
+        }
+    }
+
+    pub(crate) fn get(&self, i: u128, budget: value::Budget<'_>) -> R<Value> {
+        Ok(match self {
+            Self::Interval(a, _) => Value::Int(a + i as i64),
+            Self::Subset(base, _) => value::subset_at(base, i as u64),
+            Self::FunSet {
+                dom, dom_form, rng, ..
+            } => {
+                let dlen = dom.len();
+                let rlen = rng.len();
+                let mut rem = i;
+                let mut indices = vec![0u128; dlen];
+                for j in (0..dlen).rev() {
+                    indices[j] = rem % rlen;
+                    rem /= rlen;
+                }
+                let mut kv = budget.vec(dlen)?;
+                for (k, ri) in dom.iter().zip(indices) {
+                    let v = rng.get(ri, budget)?.normalized(budget)?;
+                    kv.push((k.clone(), v));
+                }
+                value::fun_sorted(kv, *dom_form, budget)?
+            }
+            Self::RecSet { fields, sets, .. } => {
+                let flen = fields.len();
+                let mut rem = i;
+                let mut indices = vec![0u128; flen];
+                for j in (0..flen).rev() {
+                    let slen = sets[j].len();
+                    indices[j] = rem % slen;
+                    rem /= slen;
+                }
+                let mut rec = budget.vec(flen)?;
+                for ((a, s), si) in fields.iter().zip(sets).zip(indices) {
+                    let v = s.get(si, budget)?.normalized(budget)?;
+                    rec.push((a.clone(), v));
+                }
+                Value::Rec(budget.items(rec)?, warpspec_tlc_value::RecordForm::Record)
+            }
+            Self::Product { sets, .. } => {
+                let plen = sets.len();
+                let mut rem = i;
+                let mut indices = vec![0u128; plen];
+                for j in (0..plen).rev() {
+                    let slen = sets[j].len();
+                    indices[j] = rem % slen;
+                    rem /= slen;
+                }
+                let mut vals = budget.vec(plen)?;
+                for (s, si) in sets.iter().zip(indices) {
+                    let v = s.get(si, budget)?.normalized(budget)?;
+                    vals.push(v);
+                }
+                Value::tuple(budget.items(vals)?)
+            }
+            Self::Pair(a, b) => {
+                let n = a.len();
+                if i < n {
+                    a.get(i, budget)?
+                } else {
+                    b.get(i - n, budget)?
+                }
+            }
+            Self::Listed(xs) | Self::Walk(xs) => xs[i as usize].clone(),
+            Self::PrefixFault(prefix) => prefix.get(i as usize)?,
+        })
+    }
+}
+
+impl<'p> Machine<'p> {
+    /// Assignment walks a fresh UNION before TLC can convert it to a set enumeration
+    pub(crate) fn assignment_members(&self, expr: &Expr, set: &Value) -> R<Members> {
+        self.walk_shared(set)?;
+        Members::walk(set, self.budget(), self.fresh_unions(expr, 32))
+    }
+
+    /// The sets of each bound, evaluated in the scope around the binder once per set written:
+    /// a bound sharing the set of the one before it (`x, y \in S`) reuses its value, as TLC
+    /// evaluates `S` once
+    pub(crate) fn bind_sets(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
+        let mut sets: Vec<Value> = Vec::with_capacity(binds.len());
+        for b in binds {
+            let s = match sets.last() {
+                Some(prev) if b.shares_set => prev.clone(),
+                _ => self.eval(&b.set, env, cx)?,
+            };
+            sets.push(s);
+        }
+        Ok(sets)
+    }
+
+    /// Calls `f` with the environment of each binding of `binds` to members of `sets` until it
+    /// returns false, in the order of TLC's `ContextEnumerator`, which varies the first bound
+    /// fastest and walks each set normalized, so a quantifier over two bounds meets an error
+    /// or a witness when TLC does
+    pub(crate) fn each_binding(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        env: &Env<'p>,
+        f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
+    ) -> R<bool> {
+        let budget = self.budget();
+        let dims: Vec<Members> = sets
+            .iter()
+            // a set lists its own members, `elements()`, so its failure is raised through it
+            .map(|s| Members::normalized(s, budget).inspect_err(|f| self.raised_on(s, f)))
+            .collect::<R<_>>()?;
+        if dims.iter().any(|d| d.len() == 0) {
+            return Ok(true);
+        }
+        let mut at = vec![0u128; dims.len()];
+        loop {
+            budget.tick()?;
+            let mut inner = env.clone();
+            for ((b, d), &i) in binds.iter().zip(&dims).zip(&at) {
+                let x = d.get(i, budget)?;
+                inner = push(&inner, bind_slots(b, &x)?);
+            }
+            if !f(&inner)? {
+                return Ok(false);
+            }
+            // advance the first bound, carrying into the next as each wraps
+            let mut k = 0;
+            loop {
+                let Some(i) = at.get_mut(k) else {
+                    return Ok(true);
+                };
+                *i += 1;
+                if *i < dims[k].len() {
+                    break;
+                }
+                *i = 0;
+                k += 1;
+            }
+        }
+    }
+
+    /// Calls `f` with the environment and keys of each binding of `binds` to members of
+    /// `sets`, the first bound slowest, as a function's domain is ordered, until it returns
+    /// false
+    pub(crate) fn each_binding_keys(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        env: &Env<'p>,
+        keys: &mut Vec<Value>,
+        f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
+    ) -> R<bool> {
+        // FcnParams creates every enumerator before inspecting the first key.
+        // Even a domain past an empty one must sort, and must sort only once
+        let domains = sets
+            .iter()
+            .map(|s| Members::normalized(s, self.budget()))
+            .collect::<R<Vec<_>>>()?;
+        self.each_domain_key(binds, &domains, env, keys, f)
+    }
+
+    fn each_domain_key(
+        &self,
+        binds: &'p [Bind],
+        domains: &[Members],
+        env: &Env<'p>,
+        keys: &mut Vec<Value>,
+        f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
+    ) -> R<bool> {
+        let Some((b, rest)) = binds.split_first() else {
+            return f(env, keys);
+        };
+        let members = &domains[0];
+        let go = |x: &Value,
+                  keys: &mut Vec<Value>,
+                  f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
+         -> R<bool> {
+            let env2 = push(env, destructure_slots(b, x)?);
+            keys.push(x.clone());
+            let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
+            keys.pop();
+            Ok(more)
+        };
+        let budget = self.budget();
+        for i in 0..members.len() {
+            budget.tick()?;
+            let x = members.get(i, budget)?;
+            if !go(&x, keys, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::TlcError;
+
+    #[test]
+    fn normalized_union_walk_keeps_the_predicate_exception() {
+        let budget = value::Budget::TLC32_TEST;
+        let fault = TlcError::Assert("predicate".into());
+        let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
+            Value::Lazy(LazySet::new(Lazy::Interval(1, 2))),
+            Items::small(vec![Value::Int(1)]),
+            fault.clone(),
+        )));
+        let union = Value::Lazy(LazySet::new(Lazy::cup(filter, Value::empty_set())));
+        let walk = Members::of(&union, budget).unwrap();
+        assert_eq!(walk.get(0, budget).unwrap(), Value::Int(1));
+        assert_eq!(walk.get(1, budget).unwrap_err(), fault.to_fault());
+        assert!(matches!(Members::normalized(&union, budget), Err(f) if f == fault.to_fault()));
+    }
+}

@@ -1,9 +1,11 @@
 //! Trace values across evaluation boundaries, including cycles through LET memos
 
-use super::{
-    Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt, StateResult,
-};
 use crate::error::{Fault, R};
+use crate::eval::Machine;
+use crate::eval::context::{SnapCtx, SnapSt};
+use crate::eval::env::{Binding, Closure, Env};
+use crate::eval::memo::{Cached, CachedEnv, Memo};
+use crate::eval::state_memo::StateResult;
 use crate::live::ResolvedProps;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
