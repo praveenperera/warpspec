@@ -1,0 +1,742 @@
+//! `cargo xtask bench cli` and `bench jit-coverage`: the report parser against reports the two
+//! versions printed, the comparison and gate rules, and whole runs with fake binaries whose
+//! reports carry the clocks under test
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::num::NonZeroU32;
+use std::ops::ControlFlow;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+use xtask::bench::cli::{
+    Bytes, CaseSet, CheckReport, CliRun, Comparison, Coverage, CpuEngine, EngineOutcome, Exited,
+    GateFailure, Limits, Metric, Observed, Pair, Ratios, SearchTotals, Spread, Stop, Totals,
+    TraceDigest, Verdict, Violation, WalkTotals, WarmRuns, coverage, judge, settle,
+};
+
+fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+}
+
+/// A report `warpspec check --json` printed, with its trace cut to two states
+fn fixture(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/bench/{name}"));
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn exited(report: &Value) -> Exited {
+    Exited {
+        code: i32::try_from(report["exit_code"].as_i64().unwrap()).unwrap(),
+        stdout: format!("{report}\n"),
+        wall: Duration::from_millis(900),
+        peak_rss: Bytes(7 << 20),
+    }
+}
+
+fn ran(report: &Value) -> CliRun {
+    match CheckReport::parse(&exited(report)).unwrap() {
+        CheckReport::Ran(run) => *run,
+        other => panic!("not a run: {other:?}"),
+    }
+}
+
+#[test]
+fn both_versions_passing_reports_parse_to_one_answer() {
+    let old = ran(&fixture("v0.4.0-pass.json"));
+    let new = ran(&fixture("master-pass.json"));
+    assert_eq!(
+        (old.version.as_str(), old.engine),
+        ("0.4.0", CpuEngine::Jit)
+    );
+    assert_eq!(
+        (new.version.as_str(), new.engine),
+        ("0.5.0", CpuEngine::Jit)
+    );
+    assert_eq!(old.answer, new.answer);
+    assert_eq!(old.answer.result, Verdict::Ok);
+    assert_eq!(
+        old.answer.totals,
+        Some(Totals::Search(SearchTotals {
+            distinct: 226_981,
+            generated: 896_762,
+            depth: 181,
+        }))
+    );
+    assert_eq!(old.threads.get(), 2);
+    assert_eq!(old.wall, Duration::from_millis(900));
+    assert_eq!(old.peak_rss, Bytes(7 << 20));
+}
+
+#[test]
+fn a_stopped_searchs_totals_and_trace_match_across_versions() {
+    let raw = fixture("v0.4.0-violation.json");
+    // v0.4.0 leaves stats null here, so its totals come from compiled_bfs
+    assert!(raw["stats"].is_null());
+    let (old, new) = (ran(&raw), ran(&fixture("master-violation.json")));
+    assert_eq!(old.answer, new.answer);
+    assert_eq!(
+        old.answer.violation,
+        Some(Violation {
+            property: "NotReached".into(),
+            kind: None,
+        })
+    );
+    assert_eq!(
+        old.answer.totals,
+        Some(Totals::Search(SearchTotals {
+            distinct: 192_016,
+            generated: 192_016,
+            depth: 3001,
+        }))
+    );
+    assert_eq!(old.answer.trace, Some(failure_trace(1)));
+
+    // one changed value in the trace is a different answer
+    let mut wrong = raw;
+    wrong["trace"][1]["tla"]["lane"] = json!("17");
+    assert_ne!(ran(&wrong).answer, new.answer);
+}
+
+#[test]
+fn walks_parse_without_the_count_the_versions_define_apart() {
+    let (old, new) = (fixture("v0.4.0-walks.json"), fixture("master-walks.json"));
+    assert_ne!(
+        old["simulation"]["states_generated"],
+        new["simulation"]["states_generated"]
+    );
+    let old = ran(&old);
+    assert_eq!(old.answer, ran(&new).answer);
+    assert_eq!(
+        old.answer.totals,
+        Some(Totals::Walks(WalkTotals {
+            traces_completed: 200,
+            max_depth_reached: 100,
+        }))
+    );
+}
+
+#[test]
+fn the_compile_clock_is_the_time_outside_the_run() {
+    let mut report = fixture("master-pass.json");
+    // search_s also covers compilation on this version, so it must not be read as the search
+    report["timings"] =
+        json!({"generate_s": 0, "build_s": 0, "run_s": 0.25, "search_s": 1.9, "total_s": 2.0});
+    let run = ran(&report);
+    assert_eq!(run.search, Duration::from_millis(250));
+    assert_eq!(run.compile, Duration::from_millis(1750));
+
+    report["timings"]["total_s"] = json!(0.1);
+    assert!(CheckReport::parse(&exited(&report)).is_err());
+}
+
+#[test]
+fn a_missing_field_is_an_error_and_never_a_zero() {
+    let report = fixture("master-pass.json");
+    let drops: [&[&str]; 11] = [
+        &["version"],
+        &["result"],
+        &["exit_code"],
+        &["cpu_backend"],
+        &["threads"],
+        &["stats"],
+        &["stats", "distinct"],
+        &["stats", "generated"],
+        &["stats", "depth"],
+        &["timings", "run_s"],
+        &["timings", "total_s"],
+    ];
+    for path in drops {
+        let mut process = exited(&report);
+        let mut cut = report.clone();
+        let (field, parents) = path.split_last().unwrap();
+        let mut at = &mut cut;
+        for parent in parents {
+            at = &mut at[parent];
+        }
+
+        assert!(at.as_object_mut().unwrap().remove(*field).is_some());
+        process.stdout = cut.to_string();
+        assert!(CheckReport::parse(&process).is_err(), "{path:?}");
+    }
+
+    let mut process = exited(&report);
+    process.code = 12;
+    assert!(
+        CheckReport::parse(&process).is_err(),
+        "the exit codes disagree"
+    );
+}
+
+#[test]
+fn other_engines_and_stops_are_not_jit_runs() {
+    assert_eq!(
+        ran(&fixture("v0.4.0-interp.json")).engine,
+        CpuEngine::Interp
+    );
+    assert_eq!(
+        ran(&fixture("master-interp.json")).engine,
+        CpuEngine::Interp
+    );
+    // an adopted interpreter probe answered, whatever backend the report names
+    let mut probe = fixture("master-pass.json");
+    probe["speculative"] = json!("tier0");
+    assert_eq!(ran(&probe).engine, CpuEngine::Interp);
+
+    let mut settled = fixture("master-pass.json");
+    settled["cpu_backend"] = Value::Null;
+    assert!(matches!(
+        CheckReport::parse(&exited(&settled)).unwrap(),
+        CheckReport::Settled(_)
+    ));
+    match CheckReport::parse(&exited(&fixture("master-stopped.json"))).unwrap() {
+        CheckReport::Stopped(stop) => {
+            assert_eq!(stop.kind, "runner");
+            assert!(!stop.message.is_empty());
+        }
+        other => panic!("not a stop: {other:?}"),
+    }
+}
+
+/// The one behavior of DeepFailure that ends at `last`, from the spec's own rule: `lane` moves
+/// on by one each step and reaches 7 at step 3000
+fn failure_trace(last: u32) -> TraceDigest {
+    let states: Vec<(&str, BTreeMap<String, String>)> = (0..=last)
+        .map(|step| {
+            let action = if step == 0 {
+                "Initial predicate"
+            } else {
+                "Next"
+            };
+            let lane = (7 + 64 * 47 - 3000 + step) % 64;
+            let vars = [("lane", lane), ("step", step)];
+            (
+                action,
+                vars.map(|(k, v)| (k.to_owned(), v.to_string())).into(),
+            )
+        })
+        .collect();
+    TraceDigest::of(states.iter().map(|(action, vars)| (*action, vars)))
+}
+
+fn cases() -> CaseSet {
+    CaseSet::load(repo(), &repo().join("specs/bench/cases.toml")).unwrap()
+}
+
+#[test]
+fn the_checked_in_cases_load_and_hold_the_deep_trace() {
+    let set = cases();
+    let names: Vec<&str> = set.cases.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "grid",
+            "paxos-commit",
+            "ewd998",
+            "lamport-mutex",
+            "view",
+            "symmetry",
+            "compact",
+            "spill",
+            "liveness",
+            "simulation",
+            "deep-failure",
+            "wide-row",
+            "tiny-levels",
+        ]
+    );
+    let deep = set.cases.iter().find(|c| c.name.as_str() == "deep-failure");
+    assert_eq!(deep.unwrap().expect.trace, Some(failure_trace(3000)));
+}
+
+const ONE_CASE: &str = r#"
+[[case]]
+name = "grid"
+spec = "Grid.tla"
+cfg = "Grid.cfg"
+quick = true
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 226981, generated = 896762, depth = 181 }
+"#;
+
+#[test]
+fn bad_case_files_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("cases.toml");
+    let load = |text: &str| {
+        fs::write(&file, text).unwrap();
+        CaseSet::load(dir.path(), &file).map_err(|e| format!("{e:#}"))
+    };
+    let missing = load(ONE_CASE).unwrap_err();
+    assert!(missing.contains("Grid.tla, which is missing"), "{missing}");
+    fs::write(dir.path().join("Grid.tla"), "").unwrap();
+    fs::write(dir.path().join("Grid.cfg"), "").unwrap();
+    assert_eq!(load(ONE_CASE).unwrap().cases.len(), 1);
+
+    let twice = load(&format!("{ONE_CASE}{ONE_CASE}")).unwrap_err();
+    assert!(twice.contains("two cases are named grid"), "{twice}");
+    assert!(load(&ONE_CASE.replace("depth = 181", "deep = 181")).is_err());
+    let silent = format!("{ONE_CASE}[[jit_exception]]\ncfg = \"Grid.cfg\"\nreason = \" \"\n");
+    let silent = load(&silent).unwrap_err();
+    assert!(silent.contains("needs a reason"), "{silent}");
+}
+
+fn jit(report: &Value) -> Observed {
+    Observed::Jit(Box::new(ran(report)))
+}
+
+fn stop() -> EngineOutcome {
+    EngineOutcome::Stopped(Stop {
+        kind: "runner".into(),
+        message: "unsupported".into(),
+    })
+}
+
+#[test]
+fn a_round_is_timed_only_when_both_give_the_expected_answer_on_the_jit() {
+    let (old, new) = (fixture("v0.4.0-pass.json"), fixture("master-pass.json"));
+    let expect = ran(&old).answer;
+    let round = |candidate| Pair {
+        baseline: jit(&old),
+        candidate,
+    };
+    assert!(matches!(
+        settle(&expect, round(jit(&new))).unwrap(),
+        ControlFlow::Continue(_)
+    ));
+
+    let mut off = new.clone();
+    off["stats"]["generated"] = json!(896_763);
+    match settle(&expect, round(jit(&off))).unwrap() {
+        ControlFlow::Break(Comparison::AnswerDiffers {
+            baseline,
+            candidate,
+        }) => {
+            assert_eq!(baseline, expect);
+            assert_eq!(candidate, ran(&off).answer);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // two binaries that agree are still wrong when the case expects something else
+    let mut wrong = expect.clone();
+    wrong.totals = Some(Totals::Search(SearchTotals {
+        distinct: 1,
+        generated: 896_762,
+        depth: 181,
+    }));
+    assert!(matches!(
+        settle(&wrong, round(jit(&new))).unwrap(),
+        ControlFlow::Break(Comparison::AnswerDiffers { .. })
+    ));
+
+    let interp = EngineOutcome::Ran(CpuEngine::Interp);
+    match settle(&expect, round(Observed::Other(interp.clone()))).unwrap() {
+        ControlFlow::Break(Comparison::EngineLost { was, now }) => {
+            assert_eq!((was, now), (CpuEngine::Jit, interp));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let no_baseline = Pair {
+        baseline: Observed::Other(stop()),
+        candidate: jit(&new),
+    };
+    assert!(settle(&expect, no_baseline).is_err());
+}
+
+const LIMITS: Limits = Limits {
+    max_search_ratio: 1.10,
+    max_rss_ratio: 1.10,
+    max_compile_ratio: 1.25,
+};
+
+fn ms(samples: &[u64]) -> Spread<Duration> {
+    Spread::of(samples.iter().copied().map(Duration::from_millis).collect()).unwrap()
+}
+
+fn same<T: Copy>(both: T) -> Pair<T> {
+    Pair {
+        baseline: both,
+        candidate: both,
+    }
+}
+
+fn warm(threads: u32, baseline: &[u64], candidate: &[u64]) -> WarmRuns {
+    let search = Pair {
+        baseline: ms(baseline),
+        candidate: ms(candidate),
+    };
+    WarmRuns {
+        threads: NonZeroU32::new(threads).unwrap(),
+        search,
+        wall: search,
+        peak_rss: same(Spread::of(vec![Bytes(100)]).unwrap()),
+    }
+}
+
+fn failures(ratios: Ratios) -> Vec<GateFailure> {
+    judge(&cases().cases[0], &Comparison::Measured(ratios), &LIMITS)
+}
+
+fn over(failures: &[GateFailure]) -> Vec<(Metric, Option<u32>)> {
+    failures
+        .iter()
+        .filter_map(|f| match f {
+            GateFailure::OverLimit {
+                metric, threads, ..
+            } => Some((*metric, threads.map(NonZeroU32::get))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn spreads_take_the_median_and_range() {
+    let odd = ms(&[30, 10, 20]);
+    assert_eq!(odd, ms(&[10, 20, 30]));
+    assert_eq!(odd.median, Duration::from_millis(20));
+    assert_eq!(ms(&[10, 20, 40, 50]).median, Duration::from_millis(30));
+    assert_eq!(Spread::<Duration>::of(Vec::new()), None);
+}
+
+#[test]
+fn a_time_over_its_limit_fails_only_outside_the_spread() {
+    let one = |baseline: &[u64], candidate: &[u64]| {
+        over(&failures(Ratios {
+            compile: same(ms(&[100])),
+            warm: vec![warm(1, baseline, candidate)],
+        }))
+    };
+    let both = [(Metric::Search, Some(1)), (Metric::Wall, Some(1))];
+    assert_eq!(one(&[98, 100, 102], &[118, 120, 122]), both);
+    // the medians are 1.20x apart, but each lies in the other's range
+    assert_eq!(one(&[90, 100, 125], &[95, 120, 130]), []);
+    // outside the spread, but inside the limit
+    assert_eq!(one(&[99, 100, 101], &[107, 108, 109]), []);
+    // twice as long, but only 2 ms
+    assert_eq!(one(&[2, 2, 2], &[4, 4, 4]), []);
+}
+
+#[test]
+fn memory_and_cold_compile_have_their_own_limits() {
+    let mut runs = warm(8, &[100], &[100]);
+    let ratios = |runs: &WarmRuns, compile: u64| Ratios {
+        compile: Pair {
+            baseline: ms(&[100]),
+            candidate: ms(&[compile]),
+        },
+        warm: vec![runs.clone()],
+    };
+    assert_eq!(over(&failures(ratios(&runs, 125))), []);
+    assert_eq!(
+        over(&failures(ratios(&runs, 126))),
+        [(Metric::ColdCompile, None)]
+    );
+    runs.peak_rss.candidate = Spread::of(vec![Bytes(110)]).unwrap();
+    assert_eq!(over(&failures(ratios(&runs, 100))), []);
+    runs.peak_rss.candidate = Spread::of(vec![Bytes(111)]).unwrap();
+    assert_eq!(
+        over(&failures(ratios(&runs, 100))),
+        [(Metric::PeakRss, Some(8))]
+    );
+}
+
+#[test]
+fn more_threads_may_not_slow_a_search_over_50_ms() {
+    let scaling = |one: &[u64], eight: &[u64]| {
+        let ratios = Ratios {
+            compile: same(ms(&[100])),
+            // the baseline is as slow, so only the scaling rule can fail
+            warm: vec![warm(1, one, one), warm(8, eight, eight)],
+        };
+        failures(ratios)
+    };
+    match scaling(&[370], &[1300]).as_slice() {
+        [
+            GateFailure::Scaling {
+                few,
+                many,
+                few_s,
+                many_s,
+            },
+        ] => {
+            assert_eq!((few.get(), many.get()), (1, 8));
+            assert_eq!((*few_s, *many_s), (0.37, 1.3));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(scaling(&[130], &[40]), []);
+    // slower, but the search is too short to matter
+    assert_eq!(scaling(&[10], &[49]), []);
+    // short alone, long with more threads
+    assert_eq!(scaling(&[40], &[400]).len(), 1);
+}
+
+#[test]
+fn an_exception_covers_a_refusal_but_no_crash_timeout_or_wrong_answer() {
+    let mut case = cases().cases.remove(0);
+    let lost = |now: EngineOutcome| Comparison::EngineLost {
+        was: CpuEngine::Jit,
+        now,
+    };
+    let interp = EngineOutcome::Ran(CpuEngine::Interp);
+    assert_eq!(judge(&case, &lost(interp.clone()), &LIMITS).len(), 1);
+    assert_eq!(judge(&case, &lost(stop()), &LIMITS).len(), 1);
+
+    case.jit_exception = Some("no JIT support yet".into());
+    assert_eq!(judge(&case, &lost(interp), &LIMITS), []);
+    assert_eq!(judge(&case, &lost(stop()), &LIMITS), []);
+    assert_eq!(
+        judge(&case, &lost(EngineOutcome::TimedOut), &LIMITS).len(),
+        1
+    );
+    let fault = EngineOutcome::Faulted("killed".into());
+    assert_eq!(judge(&case, &lost(fault), &LIMITS).len(), 1);
+    let wrong = Comparison::AnswerDiffers {
+        baseline: case.expect.clone(),
+        candidate: ran(&fixture("master-pass.json")).answer,
+    };
+    assert!(matches!(
+        judge(&case, &wrong, &LIMITS).as_slice(),
+        [GateFailure::WrongAnswer { .. }]
+    ));
+}
+
+#[test]
+fn coverage_tells_a_lost_engine_from_one_never_had() {
+    let on = || jit(&fixture("master-pass.json"));
+    let off = || Observed::Other(stop());
+    let of = |baseline, candidate, why| {
+        coverage(
+            &Pair {
+                baseline,
+                candidate,
+            },
+            why,
+        )
+    };
+    assert_eq!(of(on(), on(), None), Coverage::Kept);
+    assert_eq!(of(off(), on(), None), Coverage::Gained);
+    assert_eq!(of(off(), off(), None), Coverage::Never);
+    assert_eq!(of(on(), off(), None), Coverage::Lost(stop()));
+    assert_eq!(
+        of(on(), off(), Some("known")),
+        Coverage::Excused("known".into())
+    );
+    assert_eq!(
+        of(
+            Observed::Other(EngineOutcome::TimedOut),
+            off(),
+            Some("known")
+        ),
+        Coverage::Unknown(EngineOutcome::TimedOut)
+    );
+}
+
+/// A scratch checkout with one case and two fake warpspec binaries
+struct Bench {
+    dir: TempDir,
+}
+
+/// Prints the report saved for the thread count it is called with
+const FAKE: &str = r#"#!/bin/sh
+echo "$*" >> "$0.calls"
+for arg; do
+    [ "$last" = --threads ] && threads=$arg
+    last=$arg
+done
+cat "$0.$threads.json"
+exit "$(cat "$0.exit")"
+"#;
+
+impl Bench {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        for file in ["Grid.tla", "Grid.cfg"] {
+            fs::write(dir.path().join(file), "").unwrap();
+        }
+
+        fs::create_dir_all(dir.path().join("specs/bench")).unwrap();
+        fs::write(dir.path().join("specs/bench/cases.toml"), ONE_CASE).unwrap();
+        Self { dir }
+    }
+
+    /// A binary answering with `report` and the given search time at each thread count
+    fn binary(&self, name: &str, report: &Value, runs: &[(u32, f64)]) -> PathBuf {
+        let bin = self.dir.path().join(name);
+        fs::write(&bin, FAKE).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            self.dir.path().join(format!("{name}.exit")),
+            report["exit_code"].to_string(),
+        )
+        .unwrap();
+        for (threads, run_s) in runs {
+            let mut report = report.clone();
+            report["threads"] = json!(threads);
+            report["timings"]["run_s"] = json!(run_s);
+            report["timings"]["total_s"] = json!(run_s + 0.1);
+            let file = self.dir.path().join(format!("{name}.{threads}.json"));
+            fs::write(file, report.to_string()).unwrap();
+        }
+
+        bin
+    }
+
+    fn run(&self, baseline: &Path, candidate: &Path, extra: &[&str]) -> Output {
+        let sha = format!("{:x}", Sha256::digest(fs::read(baseline).unwrap()));
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .env_remove("XTASK_REPO_ROOT")
+            .arg("--root")
+            .arg(self.dir.path())
+            .args(["bench", "cli", "--rounds", "2", "--cold-rounds", "1"])
+            // both fakes are the same script, so only the clocks in their reports may count
+            .args(["--idle-wait", "0", "--max-rss-ratio", "100"])
+            .arg("--baseline")
+            .arg(baseline)
+            .args(["--baseline-sha256", &sha])
+            .arg("--candidate")
+            .arg(candidate)
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    fn report(&self) -> Value {
+        let file = self.dir.path().join("target/bench-cli/report.json");
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn the_gate_passes_an_equal_candidate_and_fails_one_that_threads_slow_down() {
+    let bench = Bench::new();
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), &[(1, 0.13), (8, 0.04)]);
+    let new = fixture("master-pass.json");
+    let good = bench.binary("good", &new, &[(1, 0.13), (8, 0.04)]);
+    // a busy test machine can stretch one fake's process time, so allow for it
+    let out = bench.run(&old, &good, &["--gate", "--max-search-ratio", "20"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(bench.report()["gate_passed"], true);
+
+    // one cold round, then two warm ones that alternate which binary goes first
+    let calls = fs::read_to_string(bench.dir.path().join("good.calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1 + 2 * 2);
+    for call in calls.lines() {
+        assert!(call.starts_with("check "), "{call}");
+        assert!(call.contains("--json --cpu --cpu-backend jit --threads "));
+        assert!(call.contains("--cache-dir "));
+    }
+
+    let slow = bench.binary("slow", &new, &[(1, 0.37), (8, 1.3)]);
+    let out = bench.run(&old, &slow, &["--gate"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let shown = text(&out);
+    assert!(shown.contains("8 threads are slower than 1"), "{shown}");
+    assert!(shown.contains("search time with 8 thread(s)"), "{shown}");
+    let report = bench.report();
+    assert_eq!(report["gate_passed"], false);
+    let measured = &report["cases"][0]["outcome"]["measured"]["warm"][1];
+    assert_eq!(measured["threads"], 8);
+    assert_eq!(measured["search_s"]["baseline"]["median"], 0.04);
+    assert_eq!(measured["search_s"]["candidate"]["median"], 1.3);
+
+    // without --gate the same failures are only listed
+    let out = bench.run(&old, &slow, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("would fail"), "{}", text(&out));
+}
+
+#[test]
+fn the_gate_fails_a_wrong_expected_count() {
+    let bench = Bench::new();
+    let runs = [(1, 0.13), (8, 0.04)];
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), &runs);
+    let new = bench.binary("new", &fixture("master-pass.json"), &runs);
+    fs::write(
+        bench.dir.path().join("specs/bench/cases.toml"),
+        ONE_CASE.replace("226981", "226982"),
+    )
+    .unwrap();
+    let out = bench.run(&old, &new, &["--gate"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("wrong answer: expected Ok (exit 0), 226982/896762/181"));
+}
+
+#[test]
+fn the_gate_fails_an_interpreter_run() {
+    let bench = Bench::new();
+    let runs = [(1, 0.13), (8, 0.04)];
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), &runs);
+    let mut interp = fixture("master-pass.json");
+    interp["cpu_backend"] = json!("interp");
+    let new = bench.binary("new", &interp, &runs);
+    let out = bench.run(&old, &new, &["--gate"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("the baseline ran on Jit, but the candidate gave Interp"));
+    // nothing else of the case runs once its engine is lost
+    let calls = fs::read_to_string(bench.dir.path().join("new.calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+}
+
+#[test]
+fn an_unpinned_or_mislabeled_baseline_is_refused() {
+    let bench = Bench::new();
+    let runs = [(1, 0.13), (8, 0.04)];
+    let new = bench.binary("new", &fixture("master-pass.json"), &runs);
+    let zeros = "0".repeat(64);
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), &runs);
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .env_remove("XTASK_REPO_ROOT")
+        .arg("--root")
+        .arg(bench.dir.path())
+        .args(["bench", "cli", "--baseline-sha256", &zeros, "--baseline"])
+        .arg(&old)
+        .arg("--candidate")
+        .arg(&new)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).contains("is not the pinned v0.4.0 binary"));
+    assert!(!bench.dir.path().join("old.calls").exists());
+
+    // the pinned bytes must also say they are that release
+    let out = bench.run(&new, &new, &[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("the baseline reports version 0.5.0, not v0.4.0"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn a_check_past_its_limit_is_killed_and_fails() {
+    let bench = Bench::new();
+    let runs = [(1, 0.13), (8, 0.04)];
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), &runs);
+    let hung = bench.dir.path().join("hung");
+    fs::write(&hung, "#!/bin/sh\nsleep 600\n").unwrap();
+    fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
+    let start = std::time::Instant::now();
+    let out = bench.run(&old, &hung, &["--gate", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("the candidate gave a timeout"));
+    assert!(start.elapsed() < Duration::from_secs(300));
+}

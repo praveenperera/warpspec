@@ -52,6 +52,22 @@ revision, models, `rustc -vV` output, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`.
 Otherwise the collector refuses it. Capture it again, or leave out `--reuse-corpus` to
 run the comparison during assembly.
 
+Time the release build against v0.4.0 on idle, fixed hardware, and against the previous
+release as well so that small losses cannot add up. Keep both reports with the other
+release inputs. [Benchmarks](benchmarks.md#the-cli-against-v040) describes the cases and limits.
+Set `previous` to the preceding release tag and `previous_sha256` to the SHA-256 of its binary.
+
+```bash
+cargo build --release --bin warpspec
+cargo xtask bench cli --baseline v0.4.0/warpspec --json-out "$inputs/bench-v0.4.0.json"
+cargo xtask bench cli --baseline previous/warpspec --baseline-tag "$previous" \
+  --baseline-sha256 "$previous_sha256" --json-out "$inputs/bench-previous.json"
+cargo xtask bench jit-coverage --baseline v0.4.0/warpspec
+```
+
+These commands only report for now. Add `--gate` to make them fail when the candidate is
+over a limit. The release record does not read these reports, so check them by hand.
+
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
 

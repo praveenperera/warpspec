@@ -1,0 +1,95 @@
+{
+  "tool": "warpspec",
+  "schema_version": 1,
+  "version": "0.4.0",
+  "result": "ok",
+  "exit_code": 0,
+  "mode": "exhaustive",
+  "spec": "specs/bench/GridView.tla",
+  "cfg": "specs/bench/GridView.cfg",
+  "backend": "cpu",
+  "cpu_backend": "jit",
+  "threads": 2,
+  "device": null,
+  "stats": {
+    "distinct": 226981,
+    "generated": 896762,
+    "depth": 181,
+    "init": 1,
+    "widest_level": 2791,
+    "seconds": 0.085889474,
+    "distinct_per_s": 2642710.327926796,
+    "generated_per_s": 10440883.594187573
+  },
+  "stopped_bfs": null,
+  "compiled_bfs": null,
+  "simulation": null,
+  "violation": null,
+  "trace": null,
+  "lasso_trace": null,
+  "error": null,
+  "notes": [
+    "a: Next steps past the invariant's 0..60; encoded as 0..61 so the violation is checked",
+    "b: Next steps past the invariant's 0..60; encoded as 0..61 so the violation is checked",
+    "c: Next steps past the invariant's 0..60; encoded as 0..61 so the violation is checked",
+    "VIEW Position: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's on the CPU (including across multiple threads in exact storage) but not on the GPU, which fixes no order"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": "1 words, 4 slots, 1 initial states, deadlock check true, 0 liveness checks",
+  "cache": {
+    "key": "5a4978cbcd62cb9bbbc0",
+    "inputs_hit": false,
+    "hit": false,
+    "dir": null
+  },
+  "timings": {
+    "generate_s": 0.029709893,
+    "build_s": 0.002440185,
+    "run_s": 0.088597965,
+    "search_s": 0.085889474,
+    "total_s": 0.12488562
+  },
+  "checkpoint": null,
+  "runner_log": [
+    "fingerprint table grown to 2^13 slots (64 KiB) at depth 22 with 2048 states",
+    "fingerprint table grown to 2^14 slots (128 KiB) at depth 28 with 4096 states",
+    "fingerprint table grown to 2^15 slots (256 KiB) at depth 35 with 8192 states",
+    "fingerprint table grown to 2^16 slots (512 KiB) at depth 45 with 16384 states",
+    "fingerprint table grown to 2^17 slots (1 MiB) at depth 57 with 32768 states",
+    "fingerprint table grown to 2^18 slots (2 MiB) at depth 72 with 65536 states",
+    "fingerprint table grown to 2^19 slots (4 MiB) at depth 96 with 131072 states"
+  ],
+  "runner": {
+    "spec": "model",
+    "mode": "cpu",
+    "generated_model": true,
+    "state_bytes": 8,
+    "init": 1,
+    "init_generated": 1,
+    "distinct": 226981,
+    "generated_all": 896762,
+    "generated_in_model": 896762,
+    "depth": 181,
+    "widest_level": 2791,
+    "seconds": 0.085889474,
+    "distinct_per_s": 2642710.327926796,
+    "generated_per_s": 10440883.594187573,
+    "extra": {
+      "threads": 2,
+      "alloc_s": 0.000003066,
+      "inline": false,
+      "peak_rss": 37011456,
+      "slots": 524288,
+      "auto": {
+        "start_slots": 4096,
+        "grows": 7,
+        "grow_s": 0.00659208,
+        "ram_budget": 14107265024,
+        "spilled": false,
+        "frontier_peak_bytes": 8615
+      }
+    }
+  },
+  "auto_widen": null
+}

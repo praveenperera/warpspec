@@ -1,0 +1,96 @@
+# Time the `warpspec check` command against the pinned v0.4.0 release (docs/benchmarks.md)
+#
+# Pull requests that touch the CPU search or its code generation run the small case set, with
+# both binaries on the same runner and a wide time limit, since shared runners are noisy. A
+# manual run takes every case and also lists the regression models that left the JIT. The job
+# reports and never blocks a merge: the limits it lists as failed do not fail it
+
+name: CLI benchmark
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - crates/host/**
+      - crates/store/**
+      - crates/cranelift/**
+      - crates/lir/**
+      - specs/bench/**
+      - xtask/src/bench/**
+      - .github/workflows/cli-benchmark.yml
+  workflow_dispatch:
+
+concurrency:
+  group: cli-benchmark-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: cli-benchmark
+
+      - name: Build the candidate and the benchmark
+        run: |
+          cargo build --locked --release --bin warpspec
+          cargo build --locked --manifest-path xtask/Cargo.toml
+
+      # the benchmark refuses a binary whose SHA-256 is not the pinned one
+      - name: Download v0.4.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/v0.4.0"
+          gh release download v0.4.0 -R praveenperera/warpspec \
+            -p warpspec-v0.4.0-x86_64-unknown-linux-gnu.tar.gz -D "$RUNNER_TEMP/v0.4.0"
+          tar -xzf "$RUNNER_TEMP/v0.4.0/warpspec-v0.4.0-x86_64-unknown-linux-gnu.tar.gz" \
+            -C "$RUNNER_TEMP/v0.4.0"
+
+      - name: Compare the small case set
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
+            --baseline "$RUNNER_TEMP/v0.4.0/warpspec" \
+            --quick --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 60
+
+      - name: Compare every case
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
+            --baseline "$RUNNER_TEMP/v0.4.0/warpspec" \
+            --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 60
+
+      - name: List the models that left the JIT
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench jit-coverage \
+            --baseline "$RUNNER_TEMP/v0.4.0/warpspec"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cli-benchmark
+          path: target/bench-cli/report.json
+          if-no-files-found: ignore

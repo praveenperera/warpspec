@@ -1,10 +1,12 @@
+use crate::bench::cli;
 use crate::util::{self, run_checked};
 use color_eyre::eyre::{Result, ensure, eyre};
 use std::{
     env, fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 fn profile(out: &Path, name: &str, cmd: &Command) -> Result<()> {
@@ -36,14 +38,12 @@ fn profile(out: &Path, name: &str, cmd: &Command) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(root: &Path, out: Option<PathBuf>, host: Option<PathBuf>) -> Result<()> {
+pub(crate) fn run(root: &Path, out: Option<PathBuf>, warpspec: Option<PathBuf>) -> Result<()> {
     let home = util::home()?;
     let out = out.unwrap_or_else(|| root.join("_scratch/paxos-profile"));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
-    let host = host
-        .unwrap_or_else(|| home.join(crate::bench::COMPACT_HOST))
-        .canonicalize()?;
+    let warpspec = cli::candidate_bin(root, warpspec)?;
     run_checked(Command::new(env::current_exe()?).current_dir(root).args([
         "bench",
         "tlamc",
@@ -99,24 +99,28 @@ pub(crate) fn run(root: &Path, out: Option<PathBuf>, host: Option<PathBuf>) -> R
         }
     }
     let spec = root.join("specs/paxos_commit");
-    let mut generated = Command::new(host);
-    generated.current_dir(&spec).args([
-        "gen-cpu-bfs",
-        "--model",
-        "pc_r2",
-        "--threads",
-        "1",
-        "--slots",
-        "4194304",
-    ]);
+    // the first run compiles the model into the cache, so the second and the profiled one
+    // show a warm check
+    let cache = work.path().join("cache");
+    let mut warm = None;
     for n in 1..=2 {
-        let start = Instant::now();
-        let result = util::capture_now(&mut generated)?;
-        ensure!(result.status.success(), "{}", result.stderr);
-        println!("generated {:?} {}", start.elapsed(), result.stdout);
-        fs::write(out.join(format!("gen-r{n}.json")), result.stdout)?;
+        let (mut check, run) = cli::jit_command(
+            &warpspec,
+            &spec.join("PaxosCommit.tla"),
+            &spec.join("PaxosCommit.cfg"),
+            NonZeroU32::MIN,
+            &cache,
+            Duration::from_secs(600),
+        )?;
+        println!(
+            "warpspec run {n}: {:?} in all, {:?} searching: {}",
+            run.wall, run.search, run.answer
+        );
+        check.current_dir(&spec);
+        warm = Some(check);
     }
-    profile(&out, "gen", &generated)?;
+    let check = warm.ok_or_else(|| eyre!("no warpspec run"))?;
+    profile(&out, "warpspec", &check)?;
     let mut checker = Command::new(exe.ok_or_else(|| eyre!("missing checker executable"))?);
     checker
         .current_dir(spec)

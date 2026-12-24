@@ -1,0 +1,43 @@
+{
+  "tool": "warpspec",
+  "version": "0.5.0",
+  "schema_version": 1,
+  "result": "stopped",
+  "exit_code": 1,
+  "mode": "exhaustive",
+  "spec": "specs/paxos_commit/PaxosCommit.tla",
+  "cfg": "specs/paxos_commit/PaxosCommit.cfg",
+  "backend": null,
+  "cpu_backend": null,
+  "threads": null,
+  "device": null,
+  "stats": null,
+  "simulation": null,
+  "violation": null,
+  "trace": null,
+  "lasso_trace": null,
+  "error": {
+    "kind": "runner",
+    "message": "unbounded recursion: LET definition Max!app of Maximum is recursive",
+    "hint": null,
+    "reason": "unsupported"
+  },
+  "notes": [
+    "Requested backend: CPU (jit)"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": null,
+  "cache": null,
+  "checkpoint": null,
+  "runner_log": [],
+  "runner": null,
+  "auto_widen": null,
+  "timings": {
+    "generate_s": 0,
+    "build_s": 0,
+    "run_s": 0,
+    "search_s": 0,
+    "total_s": 0.009477394
+  }
+}
