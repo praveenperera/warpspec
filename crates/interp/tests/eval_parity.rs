@@ -21,6 +21,8 @@ enum End {
     Eval,
     /// A module override's error, which exits 255
     Module,
+    /// A false `Assert`, which exits 14
+    Assert,
 }
 
 /// A model beside the local modules it extends
@@ -73,6 +75,7 @@ impl Model {
             Verdict::NextError { message, .. } | Verdict::InvariantError { message, .. } => {
                 match message {
                     CheckError::Raised(TlcError::Module(_)) => End::Module,
+                    CheckError::Raised(TlcError::Assert(_)) => End::Assert,
                     _ => End::Eval,
                 }
             }
@@ -436,4 +439,76 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
         model(inv).ends(End::Pass, 2, 1);
         model(&format!("~({inv})")).ends(End::Violated, 1, 1);
     }
+}
+
+/// An entry of a recursive function reads the parameters of the INSTANCE it belongs to, each
+/// passed once however deep the recursion goes
+#[test]
+fn a_recursive_function_reads_the_parameters_of_its_instance() {
+    let model = |name: &str, uses: &str| {
+        Model::new(
+            name,
+            "Integers, TLC",
+            &format!(
+                "VARIABLE x\nP(a) == INSTANCE Rec\nD(n) == n * 2\nO(f(_), b) == INSTANCE RecOp\n\
+                 Init == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => {uses})"
+            ),
+            "",
+        )
+        .beside(
+            "Rec",
+            "CONSTANT a\n\
+             f[i \\in 0..3] == IF i = 0 THEN a ELSE f[i - 1] + 1\n\
+             g[i \\in 0..3, j \\in 0..1] == IF i = 0 THEN a + j ELSE g[i - 1, j] + 1\n\
+             upto[i \\in 0..a] == IF i = 0 THEN {i} ELSE upto[i - 1] \\cup {i}\n\
+             unread[i \\in 0..3] == IF i = 0 THEN 0 ELSE unread[i - 1] + 1\n\
+             fails[i \\in BOOLEAN] == IF i THEN Assert(FALSE, \"boom\") ELSE fails[~i]",
+        )
+        .beside(
+            "RecOp",
+            "CONSTANTS f(_), b\n\
+             h[i \\in 0..3] == IF i = 0 THEN f(b) ELSE f(h[i - 1]) + 1",
+        )
+    };
+    let whole = "(0 :> 5 @@ 1 :> 6 @@ 2 :> 7 @@ 3 :> 8)";
+    for (name, uses, prints) in [
+        ("entry", "PrintT(P(5)!f[2])", vec!["7"]),
+        ("whole", "PrintT(P(5)!f)", vec![whole]),
+        (
+            "tuple",
+            "PrintT({P(n)!g[n, 1] : n \\in 1..2})",
+            vec!["{3, 5}"],
+        ),
+        (
+            "domain",
+            "PrintT(P(x)!upto)",
+            vec!["(0 :> {0} @@ 1 :> {0, 1})"],
+        ),
+        ("nested", "PrintT(P(P(2)!f[1])!f[P(0)!f[3]])", vec!["6"]),
+        (
+            "once",
+            "PrintT(P(IF PrintT(\"arg\") THEN 5 ELSE 6)!f)",
+            vec!["\"arg\"", whole],
+        ),
+        (
+            "unread",
+            "PrintT(P(1 \\div 0)!unread)",
+            vec!["(0 :> 0 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 3)"],
+        ),
+        (
+            "within_let",
+            "LET Q(a) == INSTANCE Rec IN PrintT(Q(5)!f)",
+            vec![whole],
+        ),
+        (
+            "operator",
+            "PrintT(O(D, x + 1)!h)",
+            vec!["(0 :> 4 @@ 1 :> 9 @@ 2 :> 19 @@ 3 :> 39)"],
+        ),
+    ] {
+        let report = model(name, uses).ends(End::Pass, 4, 4);
+        assert_eq!(report.prints.concat(), prints, "{name}");
+    }
+    let raised = "P(1)!fails = [i \\in {TRUE} |-> TRUE]";
+    model("fails", raised).ends(End::Assert, 2, 2);
 }
