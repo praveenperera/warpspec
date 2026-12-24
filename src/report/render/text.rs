@@ -1,0 +1,318 @@
+//! `warpspec check` for people
+use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, json, print, tlc, totals};
+use crate::dispatch::Path;
+use crate::report::answer::{Answer, Publication, Resolved, has_counterexample};
+use crate::report::continued;
+use crate::report::stop::StopExtras;
+use crate::report::totals::Search;
+use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
+use crate::report::{Output, TraceDisplay};
+use std::process::ExitCode;
+use warpspec_abi::check_order::ContinueExitPolicy;
+use warpspec_interp::{
+    ContinueFailure, ContinueKind, NumeralSite, PostconditionHeld, PostconditionOutcome, Pruner,
+    Simulation, Stats, Verdict,
+};
+
+pub(in crate::report) struct Text<'o>(pub(in crate::report) &'o Output);
+
+impl Render for Text<'_> {
+    fn answer(&self, finished: &Finished<'_>) -> ExitCode {
+        let resolved = finished.resolved;
+        let a = resolved.answer;
+        if let Some(sim) = a.simulation() {
+            self.simulation(sim, resolved.code);
+        }
+        let traced = finished.display == TraceDisplay::Shown
+            && (a.alias().is_some() || has_counterexample(a.verdict()) || a.simulation().is_some());
+        if let Verdict::Continued(_) = a.verdict() {
+            self.kinds(finished);
+        } else if traced {
+            traced_answer(finished);
+        } else {
+            for item in finished.transcript.items() {
+                self.brief(finished, item);
+            }
+        }
+        finished.diagnostics.text();
+        ExitCode::from(resolved.code)
+    }
+
+    fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
+        for p in transcript.prints() {
+            print(p);
+        }
+        let stop = &transcript.stop;
+        let kind = stop.tag.kind();
+        let code = ExitCode::from(kind.exit_code());
+        let omitted = match &transcript.allowed {
+            StopExtras::Overflow(overflow) => {
+                let display = overflow.display(self.0);
+                if display == TraceDisplay::Shown {
+                    eprint!("{}", overflow.path.text);
+                    return code;
+                }
+                display.omitted()
+            }
+            StopExtras::None | StopExtras::Checks(_) | StopExtras::FullTable { .. } => None,
+        };
+        eprintln!("{}: {}", stop.tag.as_wire(), stop.message);
+        if let Some(why) = omitted {
+            eprintln!("No counterexample trace: {why}.");
+        }
+        if let Some(hint) = stop.hint {
+            eprintln!("hint: {hint}");
+        }
+        code
+    }
+
+    fn number_too_big(
+        &self,
+        _site: NumeralSite,
+        _numeral: &str,
+        message: &str,
+        _startup: &[Vec<String>],
+    ) -> ExitCode {
+        eprintln!("Error: {message}");
+        ExitCode::from(NUMBER_TOO_BIG)
+    }
+}
+
+/// An answer with its counterexample, in TLC's plain wording without its startup messages
+fn traced_answer(finished: &Finished<'_>) {
+    let resolved = finished.resolved;
+    let a = resolved.answer;
+    for warning in a.alias().map(json::alias_warnings).unwrap_or_default() {
+        println!("Warning: {warning}");
+    }
+    let plain = tlc::PLAIN;
+    // a simulation's error names no initial state, so the state is listed after it
+    let mut unnamed = false;
+    for item in finished.transcript.items() {
+        match item {
+            Item::Print { values, .. } => print(values),
+            Item::Message(Message::Failed(failure)) => {
+                pruner(resolved);
+                if let Failure::WalkedInitRaised { name, error, .. } = failure {
+                    unnamed = true;
+                    println!("Error: Evaluating invariant {name} failed.\n{error}");
+                } else {
+                    plain.failure(failure);
+                }
+            }
+            Item::Message(Message::Unrecovered(error)) => plain.unrecovered(*error),
+            Item::Message(Message::Unresolved(why)) => plain.unresolved(why),
+            Item::Behavior(behavior) => plain.behavior(*behavior),
+            Item::Row(row) if row.in_header && !unnamed => {}
+            Item::Row(row) => plain.row(&TraceRow {
+                // the check names actions without their place in the spec
+                source: None,
+                ..row.clone()
+            }),
+            Item::Ending(ending) => plain.ending(ending),
+            Item::Check(check) => plain.check(check),
+            Item::Summary(stats) => println!("{}", totals(stats)),
+            Item::InitDone(_)
+            | Item::Coverage(_)
+            | Item::Message(
+                Message::Startup(_)
+                | Message::ComputingInit
+                | Message::SimulationInit(_)
+                | Message::CheckingLiveness(_)
+                | Message::LivenessChecked
+                | Message::Found(_)
+                | Message::Walked(_)
+                | Message::Completed
+                | Message::Stack(_)
+                | Message::Outdegree(..),
+            ) => {}
+        }
+    }
+}
+
+/// Which constraint a simulation's Next error came from, and on which state
+fn pruner(resolved: &Resolved<'_>) {
+    if resolved.answer.simulation().is_some()
+        && let Verdict::NextError {
+            action: Some(action),
+            cause,
+            ..
+        } = resolved.answer.verdict()
+        && let Some(p) = cause.pruner()
+    {
+        let constraint = match p {
+            Pruner::Constraint => "CONSTRAINT",
+            Pruner::ActionConstraint => "ACTION_CONSTRAINT",
+        };
+        let state = resolved.answer.trace_states();
+        println!(
+            "Error: Evaluating the {constraint} failed on the successor of state {state} that action {action} built."
+        );
+    }
+}
+
+impl Text<'_> {
+    /// An item of an answer whose counterexample, if any, is one block of text
+    fn brief(&self, finished: &Finished<'_>, item: &Item<'_>) {
+        let resolved = finished.resolved;
+        match item {
+            Item::Print { values, .. } => print(values),
+            Item::Message(Message::ComputingInit) => self.depth_first(),
+            // what is false beside a temporal property's error is no message of its own
+            Item::Message(Message::Failed(Failure::Initial { .. }))
+                if matches!(resolved.answer.verdict(), Verdict::InitTemporalError { .. }) => {}
+            Item::Message(Message::Failed(_)) => {
+                println!("{}", resolved.message);
+                trace(finished);
+            }
+            Item::Message(Message::Completed) if self.0.dfid.is_none() => {
+                println!("{}", resolved.message);
+            }
+            Item::Message(Message::Walked(_))
+                if matches!(resolved.answer.verdict(), Verdict::Passed)
+                    && matches!(resolved.disposition, Publication::Primary) =>
+            {
+                println!("{}", resolved.message);
+            }
+            Item::Message(Message::Unresolved(why)) => println!("{why}"),
+            Item::Check(check) => brief_check(check),
+            Item::Summary(stats) => self.totals(resolved, stats),
+            Item::InitDone(_)
+            | Item::Behavior(_)
+            | Item::Row(_)
+            | Item::Ending(_)
+            | Item::Coverage(_)
+            | Item::Message(
+                Message::Startup(_)
+                | Message::SimulationInit(_)
+                | Message::CheckingLiveness(_)
+                | Message::LivenessChecked
+                | Message::Found(_)
+                | Message::Unrecovered(_)
+                | Message::Walked(_)
+                | Message::Completed
+                | Message::Stack(_)
+                | Message::Outdegree(..),
+            ) => {}
+        }
+    }
+
+    /// The kinds of failure `--continue` went on past, once with their counts
+    fn kinds(&self, finished: &Finished<'_>) {
+        for item in finished.transcript.items() {
+            if let Item::Message(Message::Found(failures)) = item {
+                self.found(failures, Search::of(finished.resolved.answer.verdict()));
+            } else {
+                self.brief(finished, item);
+            }
+        }
+    }
+
+    fn found(&self, failures: &[ContinueFailure], search: Search) {
+        let status = match search {
+            Search::Stopped => "stopped",
+            Search::Finished => "completed",
+        };
+        println!(
+            "Model checking {status}. Found {} kinds of error:",
+            failures.len()
+        );
+        for f in failures {
+            if let ContinueKind::Invariant(name) = &f.kind {
+                println!(
+                    "  Invariant {name} is violated in {} states; the shortest trace has {} states.",
+                    f.states, f.depth
+                );
+            }
+            let display = self.0.trace_display(f.depth);
+            if let Some(why) = display.omitted() {
+                println!("No counterexample trace: {why}.");
+            } else if display == TraceDisplay::Shown
+                && let Some(t) = &f.trace
+            {
+                println!("{}", t.text);
+            } else if let Some(message) = continued::message(f, ContinueExitPolicy::RankedPrimary) {
+                println!("Error: {message}");
+            }
+        }
+    }
+
+    fn depth_first(&self) {
+        if self.0.dfid.is_some() && !self.0.quiet {
+            println!("Running depth-first search on the CPU (1 thread).");
+        }
+    }
+
+    fn simulation(&self, sim: &Simulation, code: u8) {
+        if self.0.quiet {
+            return;
+        }
+        if let Some(r) = &self.0.request {
+            let file = |s: &str| {
+                std::path::Path::new(s)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            println!(
+                "simulating {} with {} on {}",
+                file(&r.spec),
+                file(&r.cfg),
+                match self.0.path.as_ref().map(|started| &started.path) {
+                    Some(Path::Device(_, name)) => name.as_str(),
+                    Some(Path::Compiled(_) | Path::Interpreter | Path::Fallback(_)) | None =>
+                        "the CPU",
+                }
+            );
+        }
+        if code == 0 {
+            println!(
+                "Simulation completed. No error has been found in {} behaviors of up to {} steps.",
+                sim.stats.traces_completed, sim.depth
+            );
+        }
+        let aril = if sim.aril > 0 {
+            format!(" --aril {}", sim.aril)
+        } else {
+            String::new()
+        };
+        println!(
+            "{} states generated; rerun with --seed {}{aril} to reproduce it.",
+            sim.stats.states_generated, sim.seed
+        );
+    }
+
+    fn totals(&self, resolved: &Resolved<'_>, stats: &Stats) {
+        if let Some(dfid) = self.0.dfid {
+            return dfid.totals(resolved, stats);
+        }
+        println!("{}", totals(stats));
+        if self.0.continued.is_some() {
+            println!("{}", deepest(stats));
+        }
+    }
+}
+
+/// The counterexample as one block, or why there is none
+fn trace(finished: &Finished<'_>) {
+    if let Some(why) = finished.display.omitted() {
+        println!("No counterexample trace: {why}.");
+    } else if finished.display == TraceDisplay::Shown
+        && let Answer::Finished(r) = finished.resolved.answer
+        && let Some(t) = &r.report.trace
+    {
+        println!("{}", t.text);
+    }
+}
+
+fn brief_check(p: &PostconditionOutcome) {
+    match &p.held {
+        PostconditionHeld::True | PostconditionHeld::Refused(_) => {}
+        PostconditionHeld::False => println!("{}", false_check(p)),
+        PostconditionHeld::Failed { message, .. } => println!(
+            "Evaluating postcondition {} at {} failed.\n{message}",
+            p.name, p.at
+        ),
+    }
+}

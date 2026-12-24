@@ -156,33 +156,10 @@ pub(super) fn json(
     }
 }
 
-pub(super) fn text(items: &[ContinueFailure], output: &Output, search: Search) {
-    let status = match search {
-        Search::Stopped => "stopped",
-        Search::Finished => "completed",
-    };
-    println!(
-        "Model checking {status}. Found {} kinds of error:",
-        items.len()
-    );
-    for f in items {
-        if let K::Invariant(name) = &f.kind {
-            println!(
-                "  Invariant {name} is violated in {} states; the shortest trace has {} states.",
-                f.states, f.depth
-            );
-        }
-        let display = output.trace_display(f.depth);
-        if let Some(why) = display.omitted() {
-            println!("No counterexample trace: {why}.");
-        } else if display == TraceDisplay::Shown
-            && let Some(t) = &f.trace
-        {
-            println!("{}", t.text);
-        } else if let VerdictOutcome::Answered { message, .. } =
-            outcome(std::slice::from_ref(f), ContinueExitPolicy::RankedPrimary)
-        {
-            println!("Error: {message}");
-        }
+/// What a failure says on its own, none where its exit is not known
+pub(super) fn message(f: &ContinueFailure, policy: ContinueExitPolicy) -> Option<String> {
+    match outcome(std::slice::from_ref(f), policy) {
+        VerdictOutcome::Answered { message, .. } => Some(message),
+        VerdictOutcome::Stopped(_) => None,
     }
 }

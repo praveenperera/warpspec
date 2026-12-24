@@ -1,5 +1,5 @@
 //! Report the depth bound separately from the deepest state reached
-use super::{Output, Resolved};
+use super::{Output, answer::Resolved};
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
 use warpspec_abi::check_order::CheckMode;

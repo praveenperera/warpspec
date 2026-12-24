@@ -3,27 +3,36 @@ mod answer;
 mod continued;
 mod dfid;
 mod diagnostics;
+mod draft;
 mod dump;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
+mod render;
 mod simulate;
 mod stop;
 mod totals;
+pub(crate) mod transcript;
 use crate::dispatch::{CheckEffects, Engine, Path};
 
 use crate::progress::{self, Human, Reporter, Search};
 use crate::request::{Backend, Cpu, Mode, Request};
-pub(crate) use answer::{Answer, Diff, Resolved, false_check, init_replay};
+pub(crate) use answer::Answer;
+use diagnostics::Diagnostics;
+pub(crate) use render::tlc;
+use render::{Finished, Render, json::Json, text::Text, tlc::Tlc};
 use serde_json::{Value, json};
 use std::{
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
 };
+use stop::StopExtras;
 pub(crate) use stop::{OverflowPath, overflow, uncompiled, usage};
+use transcript::OrderedTranscript;
+use warpspec_abi::finalization::CheckKind;
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
 
 pub(crate) enum Completion {
     Paused,
@@ -54,7 +63,7 @@ pub(crate) enum Unanswered {
     Refused(String),
 }
 
-/// Why a check that gives no answer stopped
+/// Why a check that gives no answer stopped, for what tier 0 did in it
 #[derive(Clone, Copy)]
 enum Halt<'a> {
     /// Neither the compiler nor the interpreter supports the spec, for this reason
@@ -247,6 +256,15 @@ impl Output {
                     by: Answerer::Tier0Probe,
                 }),
                 Some(Halt::Unsupported(stop) | Halt::Other(stop)),
+            )
+            // the check took the probe's answer, which then could not be published
+            | (
+                Some(Started {
+                    path: Path::Fallback(_),
+                    at,
+                    by: Answerer::Tier0Probe,
+                }),
+                Some(Halt::Other(stop)),
             ) => ("declined", Some(stop), at.elapsed().as_secs_f64()),
             // the interpreter's own run stopped the check, so the stop's reason is its own
             (
@@ -261,6 +279,7 @@ impl Output {
             (
                 Some(Started {
                     path: Path::Fallback(_),
+                    by: Answerer::Check,
                     ..
                 }),
                 Some(Halt::Other(_)),
@@ -304,7 +323,9 @@ impl Output {
     /// `--json` or `--quiet`, and among TLC's messages for `tlc`
     pub(crate) fn report_progress(&mut self, ready: &ReadyRun<'_, LiveEffects>) {
         let (render, cadence) = match &self.tlc {
-            Some(tlc) => Arc::clone(tlc).live(ready.startup_prints(), ready.startup_messages()),
+            Some(tlc) => {
+                crate::tlc::tool::live(tlc, ready.startup_prints(), ready.startup_messages())
+            }
             None if self.json || self.quiet => return,
             None => Human::for_stderr(),
         };
@@ -419,7 +440,7 @@ impl Output {
 
     /// Stops before startup has an effect owner
     pub(crate) fn stop(self, why: Stop) -> ExitCode {
-        stop::show(&self, why, Vec::new(), None)
+        stop::show(&self, &why, &[], StopExtras::None)
     }
 
     /// Only a resolved answer with a complete transcript can commit the check's writes
@@ -434,140 +455,100 @@ impl Output {
         let state_dump = self.state_dump.take();
         match run {
             Ok(Completion::Paused) => {
-                let out = self.envelope("paused", 3, &startup);
                 if self.json {
-                    println!("{out}");
+                    println!("{}", draft::paused(&self, 3, &startup));
                 } else if let Some(c) = &self.checkpoint {
                     println!("Search paused. Checkpoint saved in {}", c.dir.as_str());
                 }
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
-            Ok(Completion::Answer(answer)) => answer.settle(&self, startup, effects, state_dump),
-            Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
+            Ok(Completion::Answer(answer)) => self.settle(answer, &startup, effects, state_dump),
+            Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
             Ok(Completion::Encoding { name, limit }) => {
-                stop::encoding(&self, &startup, name, limit)
+                stop::encoding(&self, &startup, &name, limit)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
-            Err(stop) => stop::show(&self, stop, startup, None),
+            Err(stop) => stop::show(&self, &stop, &startup, StopExtras::None),
         }
     }
 
-    /// The cache entry an answer's code came from; a stopped check reports none
-    fn cache_entry(&self) -> Value {
-        self.cache.as_ref().map_or(Value::Null, |c| {
-            // the pipeline compiles the model on every check, so only its code is ever cached
-            json!({"key":c.key.to_string(),"inputs_hit":false,"hit":c.hit,"dir":c.dir})
-        })
-    }
-
-    fn envelope<'a>(
+    /// Publishes `answer` once nothing after the search can still stop the check: its transcript
+    /// is whole and its files are written
+    fn settle(
         &self,
-        result: &str,
-        code: u8,
-        prints: impl IntoIterator<Item = &'a Vec<String>>,
-    ) -> Value {
-        let mut out = json!({
-            "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
-            "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
-            "backend":null,"cpu_backend":null,"threads":null,"device":null,
-            "stats":null,"stopped_bfs":null,"compiled_bfs":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
-            "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":self.decline,"model":null,
-            "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":null,
-            "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
-            "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
-        });
-        if result != "stopped" {
-            if let Some(tier0) = self.tier0(None) {
-                out["tier0"] = tier0;
-            }
-            out["checkpoint"] = json!(self.checkpoint);
-            if let Some(index) = self.index {
-                out["runner"] = json!({"index":index});
-            }
-            if let Some(liveness) = &self.liveness {
-                out["runner"]["extra"] = json!({"liveness":liveness});
-            }
+        mut answer: Answer,
+        startup: &[Vec<String>],
+        effects: &CheckEffects,
+        state_dump: Option<Staged>,
+    ) -> ExitCode {
+        let held = match answer.prepare(self.json && !self.no_trace) {
+            Ok(held) => held,
+            Err(stop) => return stop::show(self, &stop, startup, StopExtras::None),
+        };
+        // TLC reports a counterexample file it cannot write as a failed POSTCONDITION, which
+        // only its own message stream shows
+        if self.tlc.is_none()
+            && let Some(file) = answer
+                .checks()
+                .iter()
+                .find(|p| p.kind == CheckKind::TraceDump)
+        {
+            let why = match &file.held {
+                PostconditionHeld::Failed { message } => message.to_string(),
+                PostconditionHeld::True
+                | PostconditionHeld::False
+                | PostconditionHeld::Refused(_) => "its TLA+ module could not be written".into(),
+            };
+            let why = why.lines().last().unwrap_or_default();
+            let why = format!("cannot write the counterexample: {why}");
+            return stop::fault(self, why, startup);
         }
-        if let Some(mode) = self.usage_mode {
-            out["mode"] = json!(mode);
-        }
-        if let Some(r) = &self.request {
-            out["spec"] = json!(r.spec);
-            out["cfg"] = json!(r.cfg);
-            out["mode"] = json!(r.mode);
-            out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
-            if self.handles {
-                out["notes"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("Interned values are held as handles"));
+        let resolved = match answer.resolve(self) {
+            Ok(resolved) => resolved,
+            Err(why) => {
+                let checks = StopExtras::Checks(answer.final_checks());
+                return stop::show(self, &Stop::Unsupported(why), startup, checks);
             }
-            if let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback()) {
-                out["notes"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!(decline.note()));
-            }
-            if let Some(Started { path, at, by }) = &self.path {
-                out["timings"]["run_s"] = json!(at.elapsed().as_secs_f64());
-                match by {
-                    Answerer::Check => {}
-                    // a stopped report takes no answer, the probe's included
-                    Answerer::Tier0Probe if result == "stopped" => {}
-                    Answerer::Tier0Probe => out["speculative"] = json!("tier0"),
-                }
-                if matches!(path, Path::Device(..) | Path::Compiled(_))
-                    && let Some(model) = &self.model
-                {
-                    out["model"] = json!(model.summary);
-                    out["timings"]["generate_s"] = json!(model.generate.as_secs_f64());
-                    out["timings"]["build_s"] = json!(model.build.as_secs_f64());
-                }
-                let cpu = match path {
-                    Path::Device(backend, name) => {
-                        out["backend"] = json!(match backend {
-                            crate::device::Backend::Metal => "metal",
-                            crate::device::Backend::Cuda(_) => "gpu",
-                        });
-                        out["device"] = json!(name);
-                        return out;
-                    }
-                    Path::Compiled(Engine::Jit) => "jit",
-                    Path::Compiled(Engine::Rustc) => "rustc",
-                    Path::Interpreter => "interp",
-                    Path::Fallback(why) => {
-                        out["notes"].as_array_mut().unwrap().push(json!(why));
-                        "interp"
-                    }
-                };
-                out["backend"] = json!("cpu");
-                out["cpu_backend"] = json!(cpu);
-                if self.dfid.is_some() {
-                    out["threads"] = json!(1);
-                    if r.workers > 1 {
-                        out["notes"].as_array_mut().unwrap().push(json!(
-                            "--threads is ignored for DFID, which uses one worker"
-                        ));
-                    }
-                } else {
-                    out["threads"] = json!(r.workers);
-                }
-            }
-        }
-        out
-    }
-}
-fn lines<'a>(prints: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<String> {
-    prints
-        .into_iter()
-        .flat_map(|p| {
-            warpspec_interp::print_text(p)
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+        };
+        let transcript = match OrderedTranscript::of(&resolved) {
+            Ok(transcript) => transcript,
+            Err(error) => return stop::fault(self, error, startup),
+        };
+        let commit = || match held {
+            Some((writes, files)) => effects.commit(writes, files).map_err(|e| {
+                std::io::Error::other(format!("cannot commit the check's writes: {e}"))
+            }),
+            None => Ok(()),
+        };
+        let finish = || match &self.tlc {
+            Some(tlc) => tlc.commit_user(&transcript, commit),
+            None => commit(),
+        };
+        let dump = match answer.commit_dump(state_dump, finish) {
+            Ok(dump) => dump,
+            Err(error) => return stop::fault(self, error, startup),
+        };
+        self.renderer().answer(&Finished {
+            transcript: &transcript,
+            display: self.trace_display(answer.trace_states()),
+            diagnostics: Diagnostics {
+                coverage: answer.coverage(),
+                dump,
+                traces: answer.trace_dumps(),
+            },
+            resolved: &resolved,
         })
-        .collect()
+    }
+
+    /// The one renderer of this check's report
+    fn renderer(&self) -> Box<dyn Render + '_> {
+        match &self.tlc {
+            Some(tlc) => Box::new(Tlc(tlc)),
+            None if self.json => Box::new(Json(self)),
+            None => Box::new(Text(self)),
+        }
+    }
 }
 
 impl Completion {
@@ -589,7 +570,6 @@ impl Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::{CodeUse, key::Key};
 
     /// The report `test` publishes on stdout in a process of its own, where `var` is `value`
     fn child_report(test: &str, var: &str, value: &str) -> Value {
@@ -662,7 +642,7 @@ mod tests {
             crate::dispatch::neither("no compiler".into(), stop)
         }
         let both = "no interpreter. Compilation stopped because no compiler";
-        let cases: [(&str, Run, Value, &str, Value); 6] = [
+        let cases: [(&str, Run, Value, &str, Value); 7] = [
             (
                 "declined",
                 || declined(unsupported()),
@@ -705,6 +685,13 @@ mod tests {
                 "out of memory",
                 json!(["promoted", "the probe passed its limit"]),
             ),
+            (
+                "adopted",
+                || Err(Stop::Fault("damaged".into())),
+                json!(["runner", "fault"]),
+                "damaged",
+                json!(["declined", "damaged"]),
+            ),
         ];
         if let Some(name) = std::env::var_os(CHILD) {
             let (_, run, ..) = cases.iter().find(|c| *c.0 == *name).unwrap();
@@ -717,7 +704,15 @@ mod tests {
                 let why = "the probe passed its limit".into();
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
-            output.start(Path::Fallback("no compiler".into()));
+            let path = Path::Fallback("no compiler".into());
+            if name == "adopted" {
+                // stands until the check adopts the probe's answer, and must not outlive that
+                let why = "the check could not adopt the probe's answer".into();
+                output.outrun(Outrun::Declined(why), Instant::now());
+                output.adopt_at(path, Instant::now());
+            } else {
+                output.start(path);
+            }
             let effects = CheckEffects::new().unwrap();
             assert_eq!(output.show(run(), Vec::new(), &effects), ExitCode::FAILURE);
             return;
@@ -735,43 +730,5 @@ mod tests {
             let found = &report["tier0"];
             assert_eq!(json!([found["outcome"], found["reason"]]), tier0, "{name}");
         }
-    }
-
-    /// Every interpreter fallback starts a new path, which drops the entry the JIT recorded,
-    /// and a stopped report names no entry even while the compiled path holds one
-    #[test]
-    fn only_the_answering_path_names_its_cache_entry() {
-        let mut output = Output {
-            json: true,
-            request: Some(Invocation {
-                spec: "S.tla".into(),
-                cfg: "S.cfg".into(),
-                mode: "exhaustive",
-                workers: 1,
-                requested: "CPU (auto)".into(),
-                started: Instant::now(),
-            }),
-            ..Default::default()
-        };
-        let key = "a".repeat(64);
-        output.start(Path::Compiled(Engine::Jit));
-        output.cached(Some(CodeUse {
-            key: Key::parse(&key).unwrap(),
-            hit: true,
-            dir: "/cache/v1/code".into(),
-        }));
-        assert_eq!(
-            output.cache_entry(),
-            json!({"key":key,"inputs_hit":false,"hit":true,"dir":"/cache/v1/code"})
-        );
-        let stopped = output.envelope("stopped", 1, &[]);
-        assert_eq!(stopped["cpu_backend"], "jit");
-        assert!(stopped["cache"].is_null(), "{stopped}");
-
-        output.start(Path::Fallback("the JIT runner stopped".into()));
-        assert!(output.cache_entry().is_null());
-        let answered = output.envelope("ok", 0, &[]);
-        assert_eq!(answered["cpu_backend"], "interp");
-        assert!(answered["cache"].is_null(), "{answered}");
     }
 }
