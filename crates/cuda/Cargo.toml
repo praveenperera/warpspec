@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 # NVRTC and the CUDA driver are loaded at run time, so the crate builds on every platform
 # and links nothing of CUDA
 [dependencies]

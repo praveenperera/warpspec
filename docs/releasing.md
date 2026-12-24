@@ -68,6 +68,10 @@ cargo xtask bench jit-coverage --baseline v0.4.0/warpspec
 These commands only report for now. Add `--gate` to make them fail when the candidate is
 over a limit. The release record does not read these reports, so check them by hand.
 
+The release workflow builds with `[profile.release]` in the root `Cargo.toml` and sets no
+profile overrides, so this local build has the same settings as the archives. It has no
+symbols or debug info. Build with `--profile profiling` when you need them.
+
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
 

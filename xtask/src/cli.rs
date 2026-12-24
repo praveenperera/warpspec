@@ -90,7 +90,8 @@ pub enum Cmd {
         /// Where the reports go [default: _scratch/paxos-profile]
         #[arg(long)]
         out: Option<PathBuf>,
-        /// The warpspec binary [default: this checkout's target/release/warpspec]
+        /// The warpspec binary, with its symbols kept [default: build this checkout's
+        /// target/profiling/warpspec]
         #[arg(long)]
         warpspec: Option<PathBuf>,
     },
