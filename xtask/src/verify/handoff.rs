@@ -95,16 +95,13 @@ pub enum Owner {
 pub enum Tool {
     /// Test input fetcher
     FetchCorpus,
-    /// Client for GPU verification on Modal
-    Modal,
 }
 
 impl Tool {
-    const ALL: [Self; 2] = [Self::FetchCorpus, Self::Modal];
+    const ALL: [Self; 1] = [Self::FetchCorpus];
     fn dir(self) -> &'static str {
         match self {
             Self::FetchCorpus => "xtask/fetch-corpus",
-            Self::Modal => "xtask/modal",
         }
     }
 }
@@ -1153,16 +1150,13 @@ mod tests {
 
     #[test]
     fn nested_tools_have_independent_checks() {
-        for dir in ["xtask/fetch-corpus", "xtask/modal"] {
-            let path = format!("{dir}/src/main.rs");
-            let steps = commands(&map().group([path.as_str()]), &opts());
-            let manifest = format!("{dir}/Cargo.toml");
-            assert!(steps.contains(&format!(
-                "check: CARGO_BUILD_JOBS=2 cargo fmt --manifest-path {manifest} --check"
-            )));
-            assert!(steps.contains(&format!("check: CARGO_BUILD_JOBS=2 cargo clippy --locked --manifest-path {manifest} --all-targets -- -D warnings")));
-            assert!(!steps.iter().any(|s| s.contains("xtask/Cargo.toml")));
-        }
+        let steps = commands(&map().group(["xtask/fetch-corpus/src/main.rs"]), &opts());
+        let manifest = "xtask/fetch-corpus/Cargo.toml";
+        assert!(steps.contains(&format!(
+            "check: CARGO_BUILD_JOBS=2 cargo fmt --manifest-path {manifest} --check"
+        )));
+        assert!(steps.contains(&format!("check: CARGO_BUILD_JOBS=2 cargo clippy --locked --manifest-path {manifest} --all-targets -- -D warnings")));
+        assert!(!steps.iter().any(|s| s.contains("xtask/Cargo.toml")));
     }
 
     #[test]

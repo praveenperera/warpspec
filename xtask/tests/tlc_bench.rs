@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
-use uuid::{Uuid, Version};
 
 /// Variables the commands read, cleared so the caller's environment can't leak into a test
-const ENV_INPUTS: [&str; 19] = [
+const ENV_INPUTS: [&str; 16] = [
     "WARPSPEC_TLC_CACHE_DIR",
     "WARPSPEC_TLC_NO_CACHE",
     "JAVA_TOOL_OPTIONS",
@@ -27,9 +26,6 @@ const ENV_INPUTS: [&str; 19] = [
     "CPU_CMD",
     "HOST_BIN",
     "TLAMC_MODE",
-    "GPU_TIMEOUT",
-    "GPU_MEDIUM",
-    "GPU_LOW",
     "XTASK_REPO_ROOT",
 ];
 
@@ -490,74 +486,6 @@ fn bench_cpu_tees_the_host_json() {
     let (uptime, rest) = text.split_once('\n').unwrap();
     assert!(uptime.contains("load average"), "{uptime}");
     assert_eq!(rest, json);
-}
-
-#[test]
-fn submit_gpu_writes_the_job_spec_and_submits_it() {
-    let sb = Sandbox::new();
-    let calls = sb.dir.path().join("homebased.calls");
-    sb.fake(
-        "homebased",
-        &format!(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {}\necho job-id-from-homebased\n",
-            calls.display()
-        ),
-    );
-    let out = run(sb
-        .xtask(&["submit", "gpu", "lm big", "gencheck,genbench"])
-        .env("GPU_TIMEOUT", "2h")
-        .env("GPU_MEDIUM", "blocks it's merge"));
-    assert_success(&out);
-    assert_eq!(stdout(&out), "job-id-from-homebased\n");
-
-    let args: Vec<String> = read(&calls).lines().map(str::to_owned).collect();
-    assert_eq!(
-        args[..5],
-        ["resource", "job", "submit", "--job-id", args[4].as_str()]
-    );
-    let id = &args[4];
-    let uuid = Uuid::parse_str(id).unwrap();
-    assert_eq!(uuid.get_version(), Some(Version::Random));
-    assert_eq!(uuid.to_string(), *id);
-    let jobs = sb.root().join("jobs");
-    let spec_path = jobs.join(format!("lm big-{}.json", &id[..8]));
-    let log = jobs.join(format!("lm big-{}.log", &id[..8]));
-    assert_eq!(
-        args[5..],
-        ["--spec", &spec_path.display().to_string(), "--quiet"]
-    );
-    assert_eq!(
-        stderr(&out),
-        format!("log: {} (priority medium, timeout 2h)\n", log.display())
-    );
-
-    let root = sb.root().display().to_string();
-    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
-    let command = format!(
-        "{xtask_bin} verify gpu-suite 'lm big' gencheck,genbench > '{}' 2>&1",
-        log.display()
-    );
-    let expected = serde_json::json!({
-        "api_version": 1,
-        "name": "tla-gpu lm big (medium: blocks it's merge)",
-        "cwd": root,
-        "timeout": "2h",
-        "priority": "medium",
-        "preempt": {"mode": "wait"},
-        "resource": "gpu0",
-        "steps": [{"type": "task", "command": ["bash", "-c", command]}],
-    });
-    let spec: serde_json::Value = serde_json::from_str(&read(&spec_path)).unwrap();
-    assert_eq!(spec, expected);
-    // key order and indentation as json.dump(indent=2) wrote them
-    assert!(read(&spec_path).starts_with("{\n  \"api_version\": 1,\n  \"name\": "));
-
-    // a build phase is refused before anything is written or submitted
-    fs::remove_file(&calls).unwrap();
-    let out = run(&mut sb.xtask(&["submit", "gpu", "t", "check,build"]));
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("build is not a GPU phase"));
-    assert!(!calls.exists());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use crate::bench::cli;
+use crate::bench::{cli, host};
 use crate::util::{self, run_checked};
 use color_eyre::eyre::{Result, ensure, eyre};
 use std::{
@@ -38,11 +38,31 @@ fn profile(out: &Path, name: &str, cmd: &Command) -> Result<()> {
     Ok(())
 }
 
+/// `warpspec` built from this checkout with the `profiling` profile, whose symbols Callgrind
+/// names functions by: the release profile strips them
+fn profiling_bin(root: &Path) -> Result<PathBuf> {
+    let target =
+        host::env_nonempty("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let target = util::absolute(&target)?;
+    run_checked(
+        util::cargo()
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", &target)
+            .args(["build", "--locked", "--profile", "profiling"])
+            .args(["--bin", "warpspec"]),
+    )?;
+    Ok(target.join("profiling/warpspec"))
+}
+
 pub(crate) fn run(root: &Path, out: Option<PathBuf>, warpspec: Option<PathBuf>) -> Result<()> {
     let home = util::home()?;
     let out = out.unwrap_or_else(|| root.join("_scratch/paxos-profile"));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
+    let warpspec = match warpspec {
+        Some(_) => warpspec,
+        None => Some(profiling_bin(root)?),
+    };
     let warpspec = cli::candidate_bin(root, warpspec)?;
     run_checked(Command::new(env::current_exe()?).current_dir(root).args([
         "bench",

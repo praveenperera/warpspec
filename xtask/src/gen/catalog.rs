@@ -386,8 +386,7 @@ pub const GEN_MODELS: &[GenModel] = &[
         "LiveSourceAtom.cfg",
         &[],
     ),
-    // the coloring pass's fixtures (host/src/fair.rs) besides the ones above, all with GPU
-    // kernels in kernels/src/lib.rs
+    // the coloring pass's fixtures (host/src/fair.rs) besides the ones above
     m(
         "live_counter",
         "regress",

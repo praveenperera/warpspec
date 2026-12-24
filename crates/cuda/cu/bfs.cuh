@@ -7,9 +7,8 @@
 // and `successors` calls sink.generated(), sink.emit(t) and sink.overflow(), the Sink of the
 // Rust models, and sink.pruned(code) for a successor CONSTRAINT or ACTION_CONSTRAINT pruned
 // that fails a check TLC still makes on it (the model's PRUNED_PROPERTY and PRUNED_TRUNCATED
-// read the code). One thread expands one frontier state. These are the kernels of
-// kernels/src/lib.rs (`gen_kernels!`) in CUDA C++, with the same parameters, counters and
-// error bits, so the host drives either the same way
+// read the code). One thread expands one frontier state. The direct PTX kernels take the same
+// parameters, counters and error bits, so the host drives either the same way
 //
 // stats words: [generated, generated in model, added, error bits, u32::MAX - lowest failed
 // invariant code], all only ever touched atomically

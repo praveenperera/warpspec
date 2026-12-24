@@ -138,6 +138,9 @@ struct Visit {
     level: u64,
 }
 
+/// The atoms evaluated on each step of the expansion under way, in one buffer every expansion
+/// reuses
+#[derive(Default)]
 struct EdgeRows {
     width: usize,
     values: BudgetedVec<u64>,
@@ -145,19 +148,16 @@ struct EdgeRows {
 }
 
 impl EdgeRows {
-    fn new(m: &Machine<'_>, edges: usize, width: usize) -> R<Self> {
-        let allocate = || {
-            let mut bits = BudgetedVec::new();
+    /// Starts an expansion of `edges` steps, with `width` words of untested atoms each
+    fn start(&mut self, m: &Machine<'_>, edges: usize, width: usize) -> R<()> {
+        self.width = width;
+        for bits in [&mut self.values, &mut self.seen] {
+            bits.clear();
             bits.resize(edges.saturating_mul(width), 0, Some(&m.memory), || {
                 "liveness edge rows".into()
             })?;
-            Ok::<_, Fault>(bits)
-        };
-        Ok(Self {
-            width,
-            values: allocate()?,
-            seen: allocate()?,
-        })
+        }
+        Ok(())
     }
 
     fn row(&self, edge: usize) -> &[u64] {
@@ -217,6 +217,8 @@ pub(crate) struct Recorder<'p> {
     /// Outgoing steps, with the concrete target under VIEW or when its representation
     /// differs from the stored state's
     pending: BudgetedVec<(u32, Option<Label>, Option<List<Value>>)>,
+    /// The atoms evaluated on each step of the expansion under way
+    rows: EdgeRows,
     /// TLC's tableau graph of each solution of the plan's schedule, in its order
     tlc: Vec<TlcGraph>,
 }
@@ -320,7 +322,7 @@ impl<'p> Expand for Revisits<'_, 'p> {
     fn grow(&mut self) -> Result<(), Stop> {
         self.pairs += 1;
         let pairs = self.pairs;
-        self.m.memory.admit(PAIR_BYTES, || {
+        self.m.memory.charge(PAIR_BYTES, || {
             format!("TLC's tableau graph of {pairs} pairs")
         })?;
         Ok(())
@@ -601,6 +603,7 @@ impl<'p> Recorder<'p> {
             dw,
             own: BudgetedVec::new(),
             pending: BudgetedVec::new(),
+            rows: EdgeRows::default(),
             tlc,
             counters,
         }
@@ -641,7 +644,7 @@ impl<'p> Recorder<'p> {
         let kept = self.states.len();
         if growth > 0 {
             m.memory
-                .admit(growth, || format!("the liveness graph of {kept} states"))?;
+                .admit_batched(growth, || format!("the liveness graph of {kept} states"))?;
         }
         let gate = &m.memory;
         if self.states.try_reserve_admitted(states, gate).is_err()
@@ -822,7 +825,8 @@ impl<'p> Recorder<'p> {
         } else {
             self.pending.dedup_by_key(|e| e.0);
         }
-        let mut rows = EdgeRows::new(m, self.pending.len(), self.ew + self.dw)?;
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.start(m, self.pending.len(), self.ew + self.dw)?;
         let restore = m.level.get();
         let mut result = Ok(Expansion::Complete);
         for si in 0..self.tlc.len() {
@@ -851,6 +855,7 @@ impl<'p> Recorder<'p> {
         }
         m.level.set(restore);
         self.store_edges(m, &rows)?;
+        self.rows = rows;
         result
     }
 
@@ -1273,7 +1278,7 @@ impl<'p> Recorder<'p> {
         debug_assert!(!self.view);
         let kept_states = self.states.len();
         // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
-        // re-read `/proc/self/status` on every expanded state.
+        // ask the memory gate again on every expanded state
         self.pending.push((from, None, None), Some(&m.memory), || {
             format!("the liveness graph of {kept_states} states")
         })?;
@@ -1611,4 +1616,155 @@ fn fresh_frame<'p>(f: &Rc<Frame<'p>>) -> Rc<Frame<'p>> {
         })
         .collect();
     Rc::new(Frame::new(slots, fresh(&f.next)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::eval::stack_for;
+    use crate::live::resolve_props;
+    use crate::load::{LoadMode, Options, Program, load};
+    use crate::memory::{Gate, MemoryLimit};
+
+    /// The grid's side, for 10,201 states
+    const SIDE: i64 = 101;
+
+    /// Two counters that each step to `SIDE - 1`, under a property and a fairness condition
+    fn grid(tag: &str) -> Program {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-interp-graph-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let (spec, cfg) = (dir.join("Grid.tla"), dir.join("Grid.cfg"));
+        let top = SIDE - 1;
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y\n\
+                 Init == x = 0 /\\ y = 0\n\
+                 IncX == x < {top} /\\ x' = x + 1 /\\ y' = y\n\
+                 IncY == y < {top} /\\ y' = y + 1 /\\ x' = x\n\
+                 Next == IncX \\/ IncY\n\
+                 Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\n\
+                 Done == <>(x = {top} /\\ y = {top})\n====\n"
+            ),
+        )
+        .expect("write spec");
+        std::fs::write(
+            &cfg,
+            "SPECIFICATION Spec\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write cfg");
+        let prog = load(&spec, &cfg, &Options::default(), LoadMode::Bfs).expect("load the grid");
+        let _ = std::fs::remove_dir_all(&dir);
+        prog
+    }
+
+    /// What recording the grid's liveness graph held as it ended
+    struct Recorded {
+        result: R<()>,
+        states: usize,
+        pairs: usize,
+        gate: Rc<Gate>,
+    }
+
+    /// Records the grid's liveness graph breadth first, as the search does, under `gate`
+    fn record(tag: &str, gate: Gate) -> Recorded {
+        let prog = grid(tag);
+        let mut m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        m.memory = gate.into();
+        let props = resolve_props(&m).unwrap_or_else(|_| panic!("the grid's props resolve"));
+        let plan = Plan::new(&m, &props.temporal)
+            .unwrap_or_else(|_| panic!("the grid's plan"))
+            .expect("a temporal property");
+        let mut graph = Recorder::new(plan, false, Vec::new());
+        let result = walk(&m, &mut graph);
+        Recorded {
+            result,
+            states: graph.states.len(),
+            pairs: graph.tlc.iter().map(TlcGraph::len).sum(),
+            gate: m.memory.clone(),
+        }
+    }
+
+    fn walk<'p>(m: &Machine<'p>, graph: &mut Recorder<'p>) -> R<()> {
+        let state = |(x, y): (i64, i64)| -> List<Value> {
+            [Value::Int(x), Value::Int(y)].as_slice().into()
+        };
+        let mut order = vec![(0, 0)];
+        let mut ids = HashMap::from([((0, 0), 0u32)]);
+        m.level.set(1);
+        assert!(graph.init_state(m, 0, &state((0, 0)))?.is_none());
+        let mut from = 0;
+        while let Some(&(x, y)) = order.get(from) {
+            for (split, (name, to)) in (0..).zip([("IncX", (x + 1, y)), ("IncY", (x, y + 1))]) {
+                if to.0 == SIDE || to.1 == SIDE {
+                    continue;
+                }
+                let next = order.len() as u32;
+                let id = *ids.entry(to).or_insert(next);
+                if id == next {
+                    order.push(to);
+                    graph.admit_state(m, id, &state(to), false)?;
+                }
+                let label = Label {
+                    name: name.into(),
+                    args: None,
+                    split,
+                };
+                graph.edge(m, from as u32, id, label, None)?;
+            }
+            let level = (x + y + 1) as u64;
+            let end = graph.expanded_schedule(m, from as u32, level, &mut NoRevisits)?;
+            assert!(matches!(end, Expansion::Complete), "{end:?}");
+            from += 1;
+        }
+        Ok(())
+    }
+
+    /// Limits a test process never comes near, so that every reading happens and none stops it
+    const AMPLE: MemoryLimit = MemoryLimit {
+        address_space: None,
+        resident_growth: Some(1 << 40),
+    };
+
+    #[test]
+    fn a_liveness_graph_reads_the_process_memory_far_less_than_once_a_pair() {
+        let run = record("readings", Gate::with_byte_cap(AMPLE, 1 << 40));
+        run.result.expect("the grid's graph fits");
+        // every state but the corner that satisfies the property has its pair
+        assert_eq!((run.states, run.pairs), (10_201, 10_200));
+        let readings = run.gate.readings();
+        assert!((1..100).contains(&readings), "{readings} readings");
+        // the byte cap counts every pair beside the graph's own vectors
+        let pairs = run.pairs as u64 * PAIR_BYTES;
+        let states = run.states as u64 * size_of::<List<Value>>() as u64;
+        assert!(run.gate.tracked_bytes() > pairs + states);
+    }
+
+    #[test]
+    fn a_liveness_graph_stops_at_a_byte_cap_between_readings() {
+        let cap = 512 << 10;
+        let run = record("cap", Gate::with_byte_cap(AMPLE, cap));
+        let fault = run.result.expect_err("the grid's graph passes the cap");
+        assert!(
+            fault
+                .message()
+                .contains("would exceed the 524288 byte budget"),
+            "{fault}"
+        );
+        assert!((1..10_201).contains(&run.states), "{} states", run.states);
+        assert!(run.gate.tracked_bytes() <= cap);
+        assert!(run.gate.stopped().is_some());
+    }
 }

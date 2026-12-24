@@ -115,12 +115,10 @@ struct File {
     contents: &'static str,
 }
 
-/// The embedded files a CPU runner builds from: all of them but the cuda-oxide kernel crate,
-/// each path parsed into plain relative components
+/// The embedded files a CPU runner builds from, each path parsed into plain relative components
 fn files() -> Result<Vec<File>> {
     embedded::FILES
         .iter()
-        .filter(|(rel, _)| !rel.starts_with("kernels/"))
         .map(|&(rel, contents)| {
             let path = Path::new(rel);
             ensure!(

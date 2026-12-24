@@ -72,7 +72,7 @@ pub fn community_modules(root: &Path) -> PathBuf {
 }
 
 /// A `cargo` command without the toolchain overrides `cargo xtask` itself runs under, so
-/// that each crate's own `rust-toolchain.toml` or `+toolchain` decides
+/// that the default toolchain or a `+toolchain` decides
 pub fn cargo() -> Command {
     let mut cmd = Command::new("cargo");
     scrub_toolchain_env(&mut cmd);

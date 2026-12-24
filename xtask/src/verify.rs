@@ -1,7 +1,6 @@
 //! Checking generated models against TLC: the outcomes TLC and the generated checkers
 //! report, how they are compared, and the `cargo xtask verify` passes built on that
 
-pub mod bundle;
 pub mod compact;
 pub mod conformance;
 pub mod expected;
@@ -275,7 +274,7 @@ pub fn counts_of(v: &Value) -> Result<Counts> {
     })
 }
 
-/// Parses a host run (`gen-cpu-bfs` or `gen-gpu-bfs`): its JSON summary (including liveness
+/// Parses a host run (`gen-cpu-bfs`): its JSON summary (including liveness
 /// and property violations, which exit nonzero), else its checker error, else a crash with
 /// the last `crash_chars` of its output
 pub fn parse_run(

@@ -6,19 +6,11 @@ replaced an environment variable of the old scripts still reads that variable.
 
 | Old script | Command |
 | --- | --- |
-| `scripts/env.sh` | `eval "$(cargo xtask build env)"`; `--check` reports missing toolchain pieces |
-| `scripts/install-oxide.sh` | `cargo xtask build install-oxide` |
-| `scripts/oxide-setup.sh` | `cargo xtask build oxide-setup` |
-| `scripts/build-ptx.sh [ARCH]` | `cargo xtask build ptx [ARCH]` |
-| `scripts/build-gpu.sh` | `cargo xtask build gpu` |
-| `scripts/gen_models.sh` | `cargo xtask gen models --check` verifies the built-in kernel snapshots |
+| `scripts/gen_models.sh` | `cargo xtask gen models --check` verifies the built-in model snapshots |
 | `scripts/gen_sweep.py` | `cargo xtask gen sweep` |
 | `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--jobs`, ...) |
 | `scripts/trace_check.py` | `cargo xtask verify traces` (`TRACE_CFGS`, `TRACE_TSV`) |
-| `scripts/compact_check.py` | `cargo xtask verify compact [--gpu] [--wide] [--load L] HOST MODEL[:SLOTS[:FRONTIER]]...` |
-| `scripts/gpu_verify.py build` | `cargo xtask verify gpu-build` |
-| `scripts/gpu_verify.py run` | `./xtask verify gpu-run` inside the unpacked bundle |
-| `scripts/gpu-run.sh TAG [PHASES]` | `cargo xtask verify gpu-suite TAG [PHASES] [--sanitizers memcheck,racecheck,synccheck]` (add `initcheck` by name) |
+| `scripts/compact_check.py` | `cargo xtask verify compact [--wide] [--load L] HOST MODEL[:SLOTS]...` |
 | `scripts/tlc.sh` | `cargo xtask tlc run` |
 | `scripts/tlc_bench.sh` | `cargo xtask tlc bench` |
 | `scripts/tlc_profile.sh` | `cargo xtask tlc profile` (runs `scripts/JfrSplit.java`) |
@@ -32,7 +24,6 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/tlamc_bench.sh` | `cargo xtask bench tlamc` |
 | `scripts/scan_features.py` | `cargo xtask scan-features examples\|industrial` |
 | `scripts/cpu-submit.sh` | `cargo xtask submit cpu` |
-| `scripts/gpu-submit.sh` | `cargo xtask submit gpu` |
 
 ## Repository tools
 
@@ -57,7 +48,7 @@ Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar
 
 ## Checking a change before handoff
 
-Changes to `xtask/modal` and `xtask/fetch-corpus` run formatting and Clippy with each tool’s own manifest.
+Changes to `xtask/fetch-corpus` run formatting and Clippy with that tool’s own manifest.
 
 `cargo xtask verify handoff` maps each file changed since `--base` (default `origin/master`,
 else `HEAD~1`) to the package that owns it, from `cargo metadata`, and runs that change's
@@ -455,8 +446,6 @@ Run `cargo fetch-corpus` to fetch the pinned Examples checkout and its
 submodules. Install Java, `tla2tools.jar`, `CommunityModules-deps.jar` and the GitHub CLI. Use a new input directory for each commit. Run long jobs and
 all GPU checks through the hardware queue.
 
-`cargo xtask submit gpu` generates a random UUID on the submitting host. The job specification and log filenames use the first eight digits of that ID.
-
 Collect these inputs in `$inputs` on the candidate commit.
 
 - `metadata.json` contains `tlc_version` and `workflows`. Each workflow object has
@@ -605,36 +594,7 @@ host's unit tests and its chaos and forced-spill suites, whose host runs are ins
 too; `--threads` (default `1,4,8`) keeps the instrumented chaos matrix small. It needs a
 nightly toolchain with `rust-src` and says how to install whichever is missing.
 
-`cargo xtask verify gpu-suite` runs every sanitizer gate under compute-sanitizer's
-`memcheck`, `racecheck` and `synccheck`, each into `<gate>-<tool>-....txt` (such as
-`gen-racecheck-lm_c6-mask.txt`), echoing `<tool> clean (...)` or `<tool> failed (...)`.
-`--sanitizers memcheck` (`GPU_SANITIZERS`, which `verify gpu-run` reads too) runs a subset.
-`initcheck`, which reports reads of device global memory nothing wrote, is opt-in: no gate runs it
-by default, since a buffer that a kernel fills only partway can give a finding that is no defect.
-Name it to run it, as `--sanitizers memcheck,racecheck,synccheck,initcheck` or alone. A finding
-fails the gate as any other tool's does.
-The suite's dry pass checks each tool's flags on `/usr/bin/true` before the suite runs anything
-on the GPU, and `verify gpu-run` refuses a bad `GPU_SANITIZERS` before its corpus pass.
-`cargo xtask verify gpu-modal --sanitizers` (or `GPU_SANITIZERS`) passes the list to the Modal
-container’s `verify gpu-run`. The Rust client uses the active profile in `~/.modal.toml` or the Modal token environment variables. It runs one L40S sandbox for up to 20 minutes. Upload and verification share 17 minutes. The client saves `run.log` and the result directories under `--out`.
-
-## The sharded GPU verification bundle
-
-`verify gpu-build` packs the corpus models that passed on the CPU first-fit-decreasing
-into PTX shards of at most `--shard-max-bytes` (4 MB) of generated Rust, so no single
-cargo-oxide build stalls on one huge LLVM module, and builds `--jobs` (4) shards at a time
-beside the base PTX and the host binary. A shard compiles only its own models' seed,
-expand, filter and insert kernels (the kernels crate without `builtin-models`, its models in
-`src/models.rs`); the base PTX holds the hand-written kernels and `model/gen`. `--max-bytes` (`GPU_VERIFY_MAX_BYTES`, default
-1000000, or `unlimited`) skips the largest models; a model larger than a shard still builds
-alone, and the largest generated models (10 MB and up) take hours in LLVM by themselves.
-
-The bundle holds the host, `ptx/verify_shard_<k>.ptx`, `expected.tsv` (with each model's
-shard), `shards.tsv`, the source tree and this xtask binary, so the GPU box needs no Rust
-toolchain: `gpu-run` loads each model's shard through the host's `TLAGPU_PTX` variable,
-then runs the suite's gencheck, kvs, sym and genpc phases on the embedded base PTX.
-
-## Built-in kernel models
+## Built-in models
 
 `cargo xtask gen models` and `cargo xtask gen models --check` verify the files in
 `model/gen` against `model/builtins.sha256`. Each digest covers the catalog options,

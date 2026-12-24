@@ -509,7 +509,6 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/interp/src/value", VALUES),
     ("crates/interp/tests/specs/", VALUES),
-    ("crates/kernels/", ENGINE_TESTS),
     ("crates/lir/", ENGINE_TESTS),
     ("crates/metal/", ENGINE_TESTS),
     (

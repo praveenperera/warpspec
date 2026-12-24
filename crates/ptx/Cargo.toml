@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 # pure Rust over the IR: no CUDA library, compiler or external crate is needed to write PTX
 [dependencies]
 warpspec-abi = { workspace = true }

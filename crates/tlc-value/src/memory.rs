@@ -8,6 +8,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::{ErrorKind, Read};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 
 use warpspec_value::error::{Fault, R};
@@ -31,7 +35,7 @@ where
         // adds `old_cap + 1` slots (at least 4 from empty)
         let worst_delta = old_cap.saturating_add(1).max(4);
         let delta = worst_delta.saturating_mul(entry_bytes) as u64;
-        memory.admit(delta, what)?;
+        memory.admit_batched(delta, what)?;
     }
     map.try_reserve(1)
         .map_err(|_| Fault::unsupported("hash table allocation failed"))?;
@@ -45,7 +49,8 @@ where
 }
 
 /// Growth below which value-construction admissions trust the eighth of each limit kept free
-/// rather than re-reading `/proc/self/status`.
+/// rather than read what the process holds, and the most growth [`Gate::admit_batched`] admits
+/// between two such readings
 pub const ADMIT_FROM: u64 = 1 << 20;
 
 /// The memory a search may hold, checked against what the process holds as the search keeps
@@ -67,6 +72,16 @@ impl MemoryLimit {
             resident_growth: None,
         }
     }
+
+    /// The growth at which a batch of small admissions takes a reading: [`ADMIT_FROM`], or
+    /// less where that would pass the eighth of a limit kept free, so what no reading has seen
+    /// yet always fits in that eighth
+    fn batch(&self) -> u64 {
+        [self.address_space, self.resident_growth]
+            .into_iter()
+            .flatten()
+            .fold(ADMIT_FROM, |batch, max| batch.min(max / 8))
+    }
 }
 
 #[cfg(unix)]
@@ -87,6 +102,15 @@ fn address_space_limit() -> Option<u64> {
     None
 }
 
+/// When an admission reads what the process holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    /// At once
+    Now,
+    /// Once the growth admitted since the last reading comes to a whole batch
+    Batched,
+}
+
 /// The one owner of a check's memory admission: what the check may hold, and why it stopped
 /// short of it, which every later admission repeats so evaluation that swallows the fault still
 /// unwinds and the check reports `Stop::Memory`.
@@ -99,6 +123,12 @@ pub struct Gate {
     /// testing and explicit container accounting).
     byte_cap: Option<u64>,
     tracked_bytes: Cell<u64>,
+    /// The growth at which batched admissions take a reading, as [`MemoryLimit::batch`] sets it
+    batch: u64,
+    /// Growth admitted since the last reading, always less than `batch`
+    unread: Cell<u64>,
+    /// How many admissions read what the process holds
+    readings: Cell<u64>,
     stopped: RefCell<Option<String>>,
 }
 
@@ -113,6 +143,9 @@ impl Gate {
             resident_base,
             byte_cap: None,
             tracked_bytes: Cell::new(0),
+            batch: limit.batch(),
+            unread: Cell::new(0),
+            readings: Cell::new(0),
             stopped: RefCell::new(None),
         }
     }
@@ -136,7 +169,13 @@ impl Gate {
         self.stopped.borrow().clone()
     }
 
-    /// Bytes currently accounted for via [`Gate::record_alloc`].
+    /// How many admissions so far read what the process holds, each a system call
+    #[inline]
+    pub fn readings(&self) -> u64 {
+        self.readings.get()
+    }
+
+    /// Bytes currently accounted for via [`Gate::record_growth`].
     #[inline]
     pub fn tracked_bytes(&self) -> u64 {
         self.tracked_bytes.get()
@@ -145,7 +184,37 @@ impl Gate {
     /// Admits `growth` more bytes, or stops where the process, holding them too, would come
     /// within an eighth of the memory the check may hold (or exceed an explicit `byte_cap`).
     /// `held_by` describes what holds the memory for the stop message.
+    ///
+    /// This reads what the process holds on every call, so it also bounds memory nothing
+    /// admitted. A caller admitting small growths often wants [`Gate::admit_batched`]
     pub fn admit(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
+        self.admit_reading(Reading::Now, growth, held_by)
+    }
+
+    /// Admits `growth` more bytes as [`Gate::admit`] does, but reads what the process holds only
+    /// once the growth admitted since the last reading reaches [`ADMIT_FROM`], or an eighth of
+    /// the smallest limit where that is less. An explicit `byte_cap` is still checked on every
+    /// call
+    #[inline]
+    pub fn admit_batched(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
+        self.admit_reading(Reading::Batched, growth, held_by)
+    }
+
+    /// Admits `growth` bytes as [`Gate::admit_batched`] does and records them against an
+    /// explicit `byte_cap`, for memory held outside the budgeted containers
+    #[inline]
+    pub fn charge(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
+        self.admit_batched(growth, held_by)?;
+        self.record_growth(growth);
+        Ok(())
+    }
+
+    fn admit_reading(
+        &self,
+        reading: Reading,
+        growth: u64,
+        held_by: impl FnOnce() -> String,
+    ) -> R<()> {
         if let Some(why) = &*self.stopped.borrow() {
             return Err(Fault::Unsupported(why.clone()));
         }
@@ -162,6 +231,13 @@ impl Gate {
         if self.limit == MemoryLimit::default() {
             return Ok(());
         }
+        let unread = self.unread.get().saturating_add(growth);
+        if reading == Reading::Batched && unread < self.batch {
+            self.unread.set(unread);
+            return Ok(());
+        }
+        self.unread.set(0);
+        self.readings.set(self.readings.get() + 1);
         let Some(held) = held() else {
             return Ok(());
         };
@@ -193,11 +269,13 @@ impl Gate {
     }
 
     /// Admits `growth` bytes only when either `growth >= ADMIT_FROM` or an explicit `byte_cap`
-    /// is configured, avoiding `/proc/self/status` reads on tiny transient value allocations.
+    /// is configured, so tiny transient value allocations read nothing from the system.
     #[inline]
     pub fn admit_value_growth(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
         if growth >= ADMIT_FROM || self.byte_cap.is_some() || self.stopped.borrow().is_some() {
-            self.admit(growth, held_by)
+            // a batch is never past `ADMIT_FROM`, so growth that large is still read at once,
+            // while a byte cap alone asks for no reading
+            self.admit_batched(growth, held_by)
         } else {
             Ok(())
         }
@@ -229,19 +307,40 @@ pub struct Held {
     pub resident: u64,
 }
 
-/// What the process holds now, from `/proc/self/status`.
+#[cfg(target_os = "linux")]
+impl Held {
+    /// What a whole `/proc/<pid>/statm` line says, in pages of `page` bytes: its first two
+    /// fields, `size` and `resident`, are the kernel counters `/proc/<pid>/status` prints as
+    /// `VmSize` and `VmRSS`
+    fn from_statm(line: &[u8], page: u64) -> Option<Self> {
+        let line = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
+        let mut fields = line.split_ascii_whitespace();
+        let mut bytes = || fields.next()?.parse::<u64>().ok()?.checked_mul(page);
+        Some(Held {
+            address_space: bytes()?,
+            resident: bytes()?,
+        })
+    }
+}
+
+/// What the process holds now, from `/proc/self/statm`, read without allocating
 #[cfg(target_os = "linux")]
 pub fn held() -> Option<Held> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let bytes = |key: &str| -> Option<u64> {
-        let line = status.lines().find(|l| l.starts_with(key))?;
-        let kb: u64 = line[key.len()..].split_whitespace().next()?.parse().ok()?;
-        kb.checked_mul(1024)
-    };
-    Some(Held {
-        address_space: bytes("VmSize:")?,
-        resident: bytes("VmRSS:")?,
-    })
+    // SAFETY: sysconf only reads a system constant
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let mut file = File::open("/proc/self/statm").ok()?;
+    // seven numbers of at most 20 digits, each with a separator, always fit
+    let mut buf = [0u8; 256];
+    let mut len = 0;
+    while !buf[..len].ends_with(b"\n") {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => return None,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Held::from_statm(&buf[..len], page)
 }
 
 /// Unknown on other systems, where a search runs with no OS memory bound.
@@ -309,7 +408,7 @@ impl<T> BudgetedVec<T> {
         }
         let bytes = (n as u64).saturating_mul(size_of::<T>() as u64);
         if let Some(g) = gate {
-            g.admit(bytes, label)?;
+            g.admit_batched(bytes, label)?;
         }
         let mut inner = Vec::new();
         inner.try_reserve_exact(n).map_err(|_| {
@@ -364,7 +463,7 @@ impl<T> BudgetedVec<T> {
         let want = old_cap.saturating_mul(2).max(needed).max(8);
         let growth = (want as u64).saturating_mul(size_of::<T>() as u64);
         if let Some(g) = gate {
-            g.admit(growth, label)?;
+            g.admit_batched(growth, label)?;
         }
         self.inner.try_reserve(additional).map_err(|_| {
             let why = format!("allocating {} MiB for a container failed", growth >> 20);
@@ -720,7 +819,7 @@ impl<T> BudgetedDeque<T> {
         let want = old_cap.saturating_mul(2).max(8);
         let growth = (want as u64).saturating_mul(size_of::<T>() as u64);
         if let Some(g) = gate {
-            g.admit(growth, label)?;
+            g.admit_batched(growth, label)?;
         }
         self.inner.try_reserve(1).map_err(|_| {
             let why = format!("allocating {} MiB for a queue failed", growth >> 20);
@@ -884,7 +983,77 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_process_reads_what_it_holds() {
-        let before = held().expect("/proc/self/status names VmSize and VmRSS");
+        let before = held().expect("/proc/self/statm gives the size and resident set");
         assert!(before.resident > 0 && before.address_space >= before.resident);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statm_gives_the_bytes_status_prints() {
+        // a process whose /proc status read `VmSize: 17652 kB` and `VmRSS: 8180 kB`
+        let held = Held::from_statm(b"4413 2045 1729 1232 0 106 0\n", 4096).unwrap();
+        assert_eq!(
+            (held.address_space, held.resident),
+            (17652 * 1024, 8180 * 1024)
+        );
+        for line in [&b"4413 20"[..], b"4413\n", b"4413 x 1729\n", b"\n"] {
+            assert!(Held::from_statm(line, 4096).is_none(), "{line:?}");
+        }
+    }
+
+    /// A limit no test process comes near
+    const AMPLE: MemoryLimit = MemoryLimit {
+        address_space: None,
+        resident_growth: Some(1 << 40),
+    };
+
+    #[test]
+    fn small_growths_share_a_reading_per_batch() {
+        let gate = Gate::new(AMPLE);
+        // 100,000 growths of 64 bytes are 6.1 MiB
+        for _ in 0..100_000 {
+            gate.admit_batched(64, || "pairs".into()).unwrap();
+        }
+        assert_eq!(gate.readings(), 6);
+        // a growth of a whole batch is read at once, as is every plain admission
+        gate.admit_batched(ADMIT_FROM, || "a table".into()).unwrap();
+        assert_eq!(gate.readings(), 7);
+        gate.admit(0, || "a state being evaluated".into()).unwrap();
+        assert_eq!(gate.readings(), 8);
+        gate.admit_value_growth(ADMIT_FROM, || "a value".into())
+            .unwrap();
+        assert_eq!(gate.readings(), 9);
+    }
+
+    #[test]
+    fn a_batch_never_hides_growth_past_a_byte_cap() {
+        let gate = Gate::with_byte_cap(AMPLE, 64 * 1000);
+        for _ in 0..1000 {
+            gate.charge(64, || "pairs".into()).unwrap();
+        }
+        assert_eq!((gate.tracked_bytes(), gate.readings()), (64_000, 0));
+        assert!(gate.charge(1, || "pairs".into()).is_err());
+        assert_eq!(gate.tracked_bytes(), 64_000);
+        assert!(gate.stopped().is_some());
+        // a value's growth is checked against the cap too, without a reading of its own
+        let gate = Gate::with_byte_cap(AMPLE, 64);
+        gate.admit_value_growth(64, || "a value".into()).unwrap();
+        assert!(gate.admit_value_growth(65, || "a value".into()).is_err());
+        assert_eq!(gate.readings(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_batch_fits_in_the_eighth_a_small_limit_keeps_free() {
+        // the process holds far more than 64 KiB, so the first reading stops it
+        let gate = Gate::new(MemoryLimit {
+            address_space: Some(64 << 10),
+            resident_growth: None,
+        });
+        let admitted = (0..1000)
+            .take_while(|_| gate.admit_batched(64, || "pairs".into()).is_ok())
+            .count();
+        assert_eq!((admitted, gate.readings()), (127, 1));
+        assert!(gate.stopped().unwrap().contains("address space"));
     }
 }

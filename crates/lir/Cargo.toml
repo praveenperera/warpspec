@@ -9,6 +9,9 @@ repository.workspace = true
 links = "warpspec_lir"
 build = "build.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 warpspec-abi = { workspace = true, features = ["wire"] }
 # the state layout a generated runner decodes its counterexample states by
@@ -27,6 +30,3 @@ runner = ["dep:warpspec-trace"]
 warpspec-interp.workspace = true
 warpspec-gen = { path = "../gen", features = ["fixtures"] }
 tempfile = "3"
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 warpspec-abi = { workspace = true }
 warpspec-lir = { workspace = true }
@@ -27,10 +30,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
-
-# the checked-in models its tests compile mark pruned-state code for the GPU build's cfg
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(warpspec_gpu_pruned_checks)"] }
 
 [dev-dependencies]
 warpspec-interp.workspace = true

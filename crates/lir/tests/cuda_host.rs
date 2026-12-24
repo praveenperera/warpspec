@@ -248,8 +248,7 @@ fn swapped_record_values_search_to_tlc_counts() {
 #[test]
 fn cuda_searches_to_tlc_counts_on_the_host() {
     // TLC's distinct/generated/depth: results/tlc/ewd998-n3-w8.log, ewd998big-n2-w8.log, the
-    // tlaplus/Examples manifest's MCLamportMutex.cfg and PaxosCommit.cfg, and xtask's
-    // gen-gpu-bfs table (xtask/src/gpu_run.rs) for lm_n4c3
+    // tlaplus/Examples manifest's MCLamportMutex.cfg and PaxosCommit.cfg
     for (name, (d, g, depth)) in [
         ("ewd998big_n2", (16354, 83308, 35)),
         ("lm_c6", (724274, 2729079, 61)),

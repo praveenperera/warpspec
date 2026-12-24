@@ -4808,7 +4808,7 @@ impl<'a> Loader<'a> {
                 let action = next.as_ref().map(|(p, _)| closed(p)).transpose()?;
                 if let Some((p, reached)) = next {
                     spec_action = Some(p.ast);
-                    spec_split = reached.as_ref().map(&resolve).transpose()?;
+                    spec_split = reached.as_ref().map(resolve).transpose()?;
                 }
 
                 Ok((init, action))
@@ -7506,6 +7506,16 @@ impl Program {
     }
 }
 
+/// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FinalizerOwner {
+    /// The check, on its own machine, in TLC's order
+    #[default]
+    Interpreter,
+    /// The caller, which orders them after finalizers of its own (`_POSSIBLE`, `-dumpTrace`)
+    Caller,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8053,14 +8063,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FinalizerOwner {
-    /// The check, on its own machine, in TLC's order
-    #[default]
-    Interpreter,
-    /// The caller, which orders them after finalizers of its own (`_POSSIBLE`, `-dumpTrace`)
-    Caller,
 }

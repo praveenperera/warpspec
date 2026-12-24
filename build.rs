@@ -1,8 +1,7 @@
 //! Embeds the sources `warpspec check` builds each generated model against: the host driver
-//! crate, the interned-value arena and the visited-set storage it depends on, the kernel crate
-//! for cuda-oxide GPU runs and the generator's bundled modules. Walking the directories, not
-//! listing files, keeps a new file under host/src or kernels/src embedded without touching
-//! this script
+//! crate, the interned-value arena and the visited-set storage it depends on, and the
+//! generator's bundled modules. Walking the directories, not listing files, keeps a new file
+//! under host/src embedded without touching this script
 //!
 //! The runtime packages (warpspec-host, warpspec-intern, warpspec-value, warpspec-store,
 //! warpspec-trace, warpspec-tableau and warpspec-modules) are direct dependencies whose build
@@ -11,8 +10,7 @@
 //! repository and from packaged crates, as `cargo install warpspec` builds them. A packaged
 //! crate's original manifest, with its path dependencies, is its `Cargo.toml.orig`, and
 //! `cargo package` rewrites host's Cargo.lock to name the sibling crates from the registry, so
-//! the embedded lock file names them by path again. The cuda-oxide kernel crate is never
-//! published: only a build in the repository embeds it
+//! the embedded lock file names them by path again
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -22,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 /// Where this crate is being built from
 enum Layout {
-    /// The warpspec repository, whose root holds crates/kernels and the code build's sources
+    /// The warpspec repository, whose root holds the crates and the code build's sources
     Repository { root: PathBuf },
     /// A packaged crate on its own; its dependencies come pinned by Cargo.lock
     Packaged { manifest: PathBuf },
@@ -31,7 +29,7 @@ enum Layout {
 impl Layout {
     fn detect(manifest: PathBuf) -> Self {
         if manifest.join("crates/host/Cargo.toml").is_file()
-            && manifest.join("crates/kernels/Cargo.toml").is_file()
+            && manifest.join("crates/gen/Cargo.toml").is_file()
         {
             Self::Repository { root: manifest }
         } else {
@@ -152,8 +150,8 @@ impl Runtime {
         })
     }
 
-    /// Every file of the tree but the kernels, with host's Cargo.lock naming the sibling
-    /// packages by path, written under `out_dir` when it had to change
+    /// Every file of the tree, with host's Cargo.lock naming the sibling packages by path,
+    /// written under `out_dir` when it had to change
     fn entries(&self, out_dir: &Path) -> Vec<Entry> {
         let mut files = self.host.entries(&["build.rs"]);
         files.push(Entry {
@@ -263,30 +261,6 @@ fn path_locked(lock: &Path, by_path: &[String], out_dir: &Path) -> PathBuf {
     out
 }
 
-/// The cuda-oxide kernel crate, which only the repository has
-fn kernel_entries(root: &Path) -> Vec<Entry> {
-    let crates_root = root.join("crates");
-    let mut rels: Vec<PathBuf> = [
-        "kernels/Cargo.toml",
-        "kernels/Cargo.lock",
-        "kernels/rust-toolchain.toml",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
-    rels.extend(walk(&crates_root, "kernels/src", true, "rs"));
-    println!(
-        "cargo::rerun-if-changed={}",
-        crates_root.join("kernels/src").display()
-    );
-    rels.into_iter()
-        .map(|rel| Entry {
-            rel: slashed(&rel),
-            source: crates_root.join(rel),
-        })
-        .collect()
-}
-
 fn write_if_changed(path: impl AsRef<Path>, contents: String) -> std::io::Result<()> {
     let path = path.as_ref();
     if std::fs::read(path).is_ok_and(|old| old == contents.as_bytes()) {
@@ -304,13 +278,7 @@ fn main() {
     let layout = Layout::detect(manifest);
     let runtime = Runtime::from_dependencies(matches!(layout, Layout::Packaged { .. }));
     match runtime {
-        Ok(runtime) => {
-            let mut files = runtime.entries(&out_dir);
-            if let Layout::Repository { root } = &layout {
-                files.extend(kernel_entries(root));
-            }
-            runtime_files(files, &out_dir);
-        }
+        Ok(runtime) => runtime_files(runtime.entries(&out_dir), &out_dir),
         Err(why) => {
             println!(
                 "cargo::warning=no runtime sources are embedded, so this warpspec cannot check specs: {why}"

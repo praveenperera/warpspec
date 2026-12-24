@@ -1,13 +1,12 @@
-//! Manifest parsing, TLC oracles and the verdicts sweep-check and gpu-run give
+//! Manifest parsing, TLC oracles and the verdicts sweep-check gives
 
 use std::fs;
 
 use xtask::util::{
     Catalog, Counts, ManifestModel, load_manifest, py_round, py_splitlines, slug, tail_lines,
 };
-use xtask::verify::bundle::{ExpectedRow, gpu_expectation, strip_source};
 use xtask::verify::expected::Expected;
-use xtask::verify::sweep::{CheckRow, SweepAnswer, expected, expected_unrun, judge};
+use xtask::verify::sweep::{SweepAnswer, expected, expected_unrun, judge};
 use xtask::verify::{Agreement, Got, Oracle, Outcome, Source, parse_run, tlc_log_outcome};
 
 fn counts(d: u64, g: u64, depth: u64) -> Counts {
@@ -359,37 +358,6 @@ fn host_runs_parse_into_counts_or_errors() {
     let (got, _) = parse_run(false, "", "thread main panicked\nat line 4\n", 10).unwrap();
     assert_eq!(got.to_string(), "crash:  at line 4");
     assert!(parse_run(true, "not json", "", 120).is_err());
-}
-
-#[test]
-fn gpu_expectations_drop_the_source_and_fill_unknown_counts() {
-    assert_eq!(strip_source("success 1/2/3 [a-w1.log]"), "success 1/2/3");
-    assert_eq!(strip_source("safety failure: X"), "safety failure: X");
-    let row = |exp: &str, got: &str| CheckRow {
-        cfg: "c".into(),
-        model: "m".into(),
-        expected: exp.into(),
-        got: got.into(),
-        verdict: "PASS".into(),
-    };
-    assert_eq!(
-        gpu_expectation(&row("success ?/?/? [k.log]", "success 4/5/6")),
-        "success 4/5/6"
-    );
-    assert_eq!(
-        gpu_expectation(&row("evaluation error", "encoding overflow")),
-        "evaluation error"
-    );
-    let line = ExpectedRow {
-        model: "s_x".into(),
-        cfg: "specifications/x/X.cfg".into(),
-        expected: "success 4/5/6".into(),
-        shard: 2,
-    }
-    .line();
-    assert_eq!(line, "s_x\tspecifications/x/X.cfg\tsuccess 4/5/6\t2");
-    let fields: Vec<String> = line.split('\t').map(String::from).collect();
-    assert_eq!(ExpectedRow::parse(&fields).unwrap().shard, 2);
 }
 
 #[test]

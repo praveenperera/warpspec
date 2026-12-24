@@ -300,7 +300,7 @@ fn only_entry(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// The runtime tree the check built its runner from, named by the `hash` the doctor reports,
-/// holds the published crates' sources, with no kernel crate
+/// holds the published crates' sources
 fn runtime_tree(cache: &Path, hash: &str) -> Result<()> {
     // each runtime's runners build in a target directory of their own, which holds the tree
     let work = only_entry(&cache.join("v1/targets"), hash)?;
@@ -324,9 +324,11 @@ fn runtime_tree(cache: &Path, hash: &str) -> Result<()> {
         ensure!(tree.join(file).is_file(), "{} lacks {file}", tree.display());
     }
     // runners build on the value core alone, never on the TLC object model
-    for dir in ["kernels", "tlc-value"] {
-        ensure!(!tree.join(dir).exists(), "{} holds {dir}", tree.display());
-    }
+    ensure!(
+        !tree.join("tlc-value").exists(),
+        "{} holds tlc-value",
+        tree.display()
+    );
     let manifest: toml::Table =
         toml::from_str(&std::fs::read_to_string(tree.join("host/Cargo.toml"))?)?;
     for (dep, path) in [

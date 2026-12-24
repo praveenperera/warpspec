@@ -5,21 +5,18 @@ fmt:
     cargo fmt --all
     cargo fmt --manifest-path xtask/Cargo.toml
     cargo fmt --manifest-path xtask/fetch-corpus/Cargo.toml
-    cargo fmt --manifest-path xtask/modal/Cargo.toml
 
 # Verify formatting matches CI
 fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path xtask/Cargo.toml -- --check
     cargo fmt --manifest-path xtask/fetch-corpus/Cargo.toml -- --check
-    cargo fmt --manifest-path xtask/modal/Cargo.toml -- --check
 
 # Run workspace and xtask clippy with warnings denied
 clippy:
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
     cargo clippy --locked --manifest-path xtask/fetch-corpus/Cargo.toml --all-targets -- -D warnings
-    cargo clippy --locked --manifest-path xtask/modal/Cargo.toml --all-targets -- -D warnings
 
 # Run fast static and script gates (mirrors CI lint job)
 gates base="origin/master":
@@ -64,10 +61,6 @@ touched-crates base="origin/master":
       name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
       if [ "$name" = warpspec-host ]; then
         cargo test --locked --manifest-path "$toml" --features dynamic,lean --lib
-        continue
-      fi
-      if [ "$name" = warpspec-kernels ]; then
-        echo "skipping excluded nightly GPU crate warpspec-kernels (build with cargo xtask build ptx)" >&2
         continue
       fi
       [ -n "$name" ] && pkgs+=("-p" "$name")

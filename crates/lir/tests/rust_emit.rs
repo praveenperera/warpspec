@@ -1999,10 +1999,9 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A sink that skips pruned checks (`Sink::PRUNED` false, as cuda-oxide's kernels have without
-/// `warpspec_gpu_pruned_checks`) runs none of them, so a wide fork whose representative the
-/// CONSTRAINT prunes still stops the run as an overflow, while a sink that checks them gets the
-/// pruned state's failure in its place, as the interpreter does
+/// A sink that skips pruned checks (`Sink::PRUNED` false) runs none of them, so a wide fork
+/// whose representative the CONSTRAINT prunes still stops the run as an overflow, while a sink
+/// that checks them gets the pruned state's failure in its place, as the interpreter does
 #[test]
 fn a_sink_without_pruned_checks_keeps_the_wide_fork_overflow() {
     let dir = scratch("wide_fork_unpruned");

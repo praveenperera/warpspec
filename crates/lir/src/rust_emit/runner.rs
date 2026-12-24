@@ -1,6 +1,5 @@
 //! The generated model file a `--cpu-backend rustc` runner compiles and `--out` writes: a
-//! verdict module emitted as Rust under the API the host's `models!` macro and the cuda-oxide
-//! kernels compile against
+//! verdict module emitted as Rust under the API the host's `models!` macro compiles against
 //!
 //! The module's own items sit in a private `lir` module, emitted as [`super::emit_rust_with`]
 //! emits any module, and are re-exported whole. Beside them the file adds what the runner

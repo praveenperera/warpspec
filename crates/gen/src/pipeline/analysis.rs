@@ -1649,7 +1649,7 @@ fn effects(
             .program
             .ops
             .iter()
-            .find(|(id, _)| op_facts[id.index()].effects().is_some_and(&bad))
+            .find(|(id, _)| op_facts[id.index()].effects().is_some_and(bad))
             .map(|(id, _)| id)
     };
     if reached.any() && target.is_gpu() {

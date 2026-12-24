@@ -7,9 +7,9 @@
 # counterexample decoder, the `warpspec-cranelift` CPU JIT, the `warpspec-ptx` direct PTX
 # emitter, the `warpspec-pcal` PlusCal translator, the `warpspec-interp` tier-0 interpreter
 # and the `warpspec-tableau` property and liveness front end the generator and interpreter share.
-# crates/host stays standalone because `warpspec check` builds it against each generated model,
-# and crates/kernels needs cuda-oxide's pinned nightly toolchain. Every crate here but
-# crates/kernels and xtask/ is published to crates.io; `cargo xtask publish-order` prints the order
+# crates/host stays standalone because `warpspec check` builds it against each generated model.
+# Every crate here but xtask/ is published to crates.io; `cargo xtask publish-order` prints the
+# order
 [workspace]
 resolver = "3"
 members = [
@@ -57,7 +57,7 @@ default-members = [
     "crates/trace",
     "crates/value",
 ]
-exclude = ["crates/host", "crates/kernels"]
+exclude = ["crates/host"]
 
 [workspace.package]
 version = "0.5.0"
@@ -93,6 +93,27 @@ warpspec-tlc-value = { path = "crates/tlc-value", version = "=0.5.0" }
 warpspec-trace = { path = "crates/trace", version = "=0.5.0" }
 warpspec-value = { path = "crates/value", version = "=0.5.0" }
 
+# The custom cfgs the workspace's code tests: `kani` marks proofs, and the committed model
+# snapshots and fixtures carry attributes under `warpspec_gpu_pruned_checks`, which no build
+# sets. warpspec-abi, warpspec-store, warpspec-trace and warpspec-value keep a copy instead:
+# `warpspec check` builds them from their manifests as written, outside this workspace
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(kani)",
+    "cfg(warpspec_gpu_pruned_checks)",
+] }
+
+# What the release archives ship: no symbols and no line tables
+[profile.release]
+debug = false
+strip = "symbols"
+
+# The release build with its symbols and debug info, for profilers and backtraces
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
+
 [package]
 name = "warpspec"
 description = "Check a TLA+ spec with one command: generate, compile and run the GPU or CPU model checker"
@@ -124,6 +145,9 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.zip"
 pkg-fmt = "zip"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "warpspec"

@@ -1615,17 +1615,9 @@ pub fn overflow_stop<P: Spec>(threads: usize, checks: PrunedChecks, deadlock: bo
 pub enum PrunedChecks {
     /// It checked them as TLC does, so its failure may be on one
     Checked,
-    /// It never did (a GPU build without `--cfg warpspec_gpu_pruned_checks`), so its failure
-    /// is on a kept state, even where a pruned one fails first
+    /// It never did, so its failure is on a kept state, even where a pruned one fails first
     Unchecked,
 }
-
-impl PrunedChecks {
-    /// The GPU kernels': they check pruned states only when built with
-    /// `--cfg warpspec_gpu_pruned_checks`, with the PTX built the same way
-    pub const GPU: Self = if cfg!(warpspec_gpu_pruned_checks) { Self::Checked } else { Self::Unchecked };
-}
-
 
 /// The first state, in TLC's order, that fails any invariant, found frontier-only
 #[derive(Debug)]
@@ -3118,7 +3110,7 @@ pub(crate) mod tests {
     fn trace_ends_where_its_run_stopped() {
         let _runtime = crate::rt::test_support::runtime_alone();
         // Inv fails first on the pruned x = 3, which TLC reports, then on the kept x = 2, where
-        // a GPU run that skips pruned states stops instead
+        // a run that skips pruned states stops instead
         type P = pruned_kept_trace::Params;
         let x = |s: &<P as Spec>::St| match P::decode_var(s, 0).unwrap() {
             Val::Int(x) => x,

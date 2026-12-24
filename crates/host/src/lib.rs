@@ -1,9 +1,7 @@
-//! The host driver as a library: drivers for the hand-compiled EWD998 checker (a
-//! multi-threaded CPU BFS and a GPU BFS that share one successor function, src/shared/ewd998.rs)
-//! and a GPU fingerprint-set insert benchmark; `lm-*` commands run hand-compiled
-//! LamportMutex (src/lamport.rs) the same way, and `gen-*` commands run models warpspec-gen
-//! wrote (src/generated.rs). Each prints one JSON object; a run paused at a checkpoint
-//! (`--checkpoint`) exits 3.
+//! The host driver as a library: a multi-threaded CPU BFS for the hand-compiled EWD998 checker
+//! (src/shared/ewd998.rs); `lm-cpu-bfs` runs hand-compiled LamportMutex (src/lamport.rs) the
+//! same way, and `gen-*` commands run models warpspec-gen wrote (src/generated.rs). Each prints
+//! one JSON object; a run paused at a checkpoint (`--checkpoint`) exits 3.
 //!
 //! A runner is a binary that lists its generated models with [`models!`] and calls
 //! [`main`] with the registry that writes. The drivers are generic over the model, so a
@@ -56,9 +54,7 @@ pub use color_eyre::eyre::Result as ModelResult;
 pub use color_eyre::eyre::Report as ModelError;
 pub use generated::{Registry, WithModel};
 
-// the GPU liveness pass's steps, which the kernels run too; some items serve only them, or
-// only the gpu feature
-#[allow(dead_code)]
+// the coloring liveness pass's steps
 #[path = "shared/fair.rs"]
 mod fairstep;
 
@@ -106,19 +102,6 @@ enum Cmd {
         #[arg(long, default_value_t = 1 << 29)]
         slots: u64,
     },
-    /// Breadth-first search on GPU 0
-    GpuBfs {
-        #[command(flatten)]
-        model: ModelArgs,
-        #[arg(long, default_value_t = 1 << 29)]
-        slots: u64,
-        /// Capacity of each of the two frontier buffers, in states
-        #[arg(long, default_value_t = 1 << 27)]
-        frontier: u64,
-        /// Print one line per level to stderr
-        #[arg(long)]
-        levels: bool,
-    },
     /// LamportMutex breadth-first search on the CPU with std threads
     LmCpuBfs {
         #[command(flatten)]
@@ -128,19 +111,6 @@ enum Cmd {
         /// Fingerprint-set slots (8 bytes each)
         #[arg(long, default_value_t = 1 << 27)]
         slots: u64,
-    },
-    /// LamportMutex breadth-first search on GPU 0
-    LmGpuBfs {
-        #[command(flatten)]
-        model: lamport::LmArgs,
-        #[arg(long, default_value_t = 1 << 27)]
-        slots: u64,
-        /// Capacity of each of the two frontier buffers, in states (64 bytes each)
-        #[arg(long, default_value_t = 1 << 24)]
-        frontier: u64,
-        /// Print one line per level to stderr
-        #[arg(long)]
-        levels: bool,
     },
     /// Breadth-first search of a generated model (model/gen) on the CPU with std threads
     GenCpuBfs {
@@ -208,65 +178,16 @@ enum Cmd {
         #[command(flatten)]
         conform: conform::ConformArgs,
     },
-    /// Breadth-first search of a generated model on GPU 0
-    GenGpuBfs {
-        #[command(flatten)]
-        model: generated::GenArgs,
-        /// Fingerprint-set slots (8 bytes each); with --compact, the per-level table's
-        #[arg(long, default_value_t = 1 << 27)]
-        slots: u64,
-        /// Keep the visited set in a compact table of this many 64-byte buckets, in device
-        /// memory, instead of 8-byte slots
-        #[arg(long)]
-        compact: Option<u64>,
-        /// Capacity of each of the two frontier buffers, in states
-        #[arg(long, default_value_t = 1 << 24)]
-        frontier: u64,
-        /// With --compact, capacity of the buffer that holds a level's candidates before the
-        /// filter, in states; --frontier when not given. Candidates outnumber a level's new
-        /// states, so this can be larger while the frontier buffers stay small
-        #[arg(long)]
-        candidates: Option<u64>,
-        /// Print one line per level to stderr
-        #[arg(long)]
-        levels: bool,
-        #[command(flatten)]
-        spill: spill::SpillArgs,
-    },
-    /// Insert pseudo-random keys into a GPU set in batches until a load factor
-    FpBench {
-        #[arg(long, default_value_t = 1 << 31)]
-        slots: u64,
-        #[arg(long, default_value_t = 1 << 27)]
-        batch: u64,
-        #[arg(long, default_value_t = 0.9)]
-        max_load: f64,
-        /// Put the table in pinned host memory mapped into the device (zero-copy over
-        /// PCIe) instead of device memory
-        #[arg(long)]
-        host: bool,
-    },
-    /// Time host-device copies: pinned with and without device mapping, pageable, split
-    /// over several streams, and both directions at once
-    PcieBench {
-        /// Bytes in each host and device buffer
-        #[arg(long, default_value_t = 1 << 30)]
-        bytes: usize,
-        /// Timed repetitions of each case; the best is reported with the mean
-        #[arg(long, default_value_t = 5)]
-        reps: usize,
-    },
 }
 
 impl Cmd {
-    /// Checks the arguments without touching the GPU, a checker or a file, so that
-    /// `TLAGPU_ARGS_ONLY` (cargo xtask verify gpu-suite's dry pass) refuses exactly what a real run refuses
+    /// Checks the arguments without touching a checker or a file
     fn validate<M: Registry>(&self) -> Result<()> {
         match self {
-            Cmd::CpuBfs { model, .. } | Cmd::GpuBfs { model, .. } => {
+            Cmd::CpuBfs { model, .. } => {
                 model.params()?;
             }
-            Cmd::LmCpuBfs { model, .. } | Cmd::LmGpuBfs { model, .. } => {
+            Cmd::LmCpuBfs { model, .. } => {
                 model.params()?;
             }
             Cmd::GenCpuBfs { model, slots, compact, spill, continue_search, checkpoint, auto, diag, .. } => {
@@ -309,23 +230,6 @@ impl Cmd {
             Cmd::GenCpuConform { model, .. } if model.fp128 => return Err(generated::fp128_refused("trace conformance")),
             Cmd::GenCpuSimulate { model, .. } => check_gen::<M>(model, None, &spill::SpillArgs::default())?,
             Cmd::GenCpuConform { model, .. } => check_model::<M>(model)?,
-            Cmd::GenGpuBfs { model, compact, candidates, spill, slots, .. } => {
-                // the GPU tables hold 64-bit keys only
-                if model.fp128 {
-                    return Err(generated::fp128_refused("the GPU driver"));
-                }
-                check_gen::<M>(model, *compact, spill)?;
-                M::with(model.compiled("gen-gpu-bfs")?, generated::GpuLiveness { args: model, compact: *compact, slots: *slots, checks: trace::PrunedChecks::GPU })??;
-                if candidates.is_some() && compact.is_none() {
-                    bail!("--candidates sizes the compact run's candidate buffer; it needs --compact");
-                }
-            }
-            Cmd::FpBench { .. } | Cmd::PcieBench { .. } => {}
-        }
-
-        #[cfg(not(feature = "gpu"))]
-        if matches!(self, Cmd::GpuBfs { .. } | Cmd::FpBench { .. } | Cmd::LmGpuBfs { .. } | Cmd::GenGpuBfs { .. } | Cmd::PcieBench { .. }) {
-            bail!("built without the gpu feature");
         }
 
         Ok(())
@@ -370,18 +274,6 @@ const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
 const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 const TAG: u64 = 1 << 63;
 const MAX_PROBE: u32 = 1 << 16;
-
-/// Length in words of a device buffer of `n` entries of `words` words each. The kernels
-/// take `n` as their capacity, so a product that wraps would leave them writing past a
-/// short allocation; this fails instead, and leaves room for the driver's byte count
-#[cfg(feature = "gpu")]
-fn buf_len(n: u64, words: usize) -> Result<usize> {
-    usize::try_from(n)
-        .ok()
-        .and_then(|n| n.checked_mul(words))
-        .filter(|len| len.checked_mul(size_of::<u64>()).is_some())
-        .ok_or_else(|| color_eyre::eyre::eyre!("buffer of {n} entries of {words} words doesn't fit in memory"))
-}
 
 /// Typed runner stop error carrying a [`warpspec_abi::StopReason`] alongside its exact human
 /// message (so stderr remains unchanged while `run_cli` emits structured JSON on stdout).
@@ -557,7 +449,7 @@ fn err_message(err: u64, inv: &str) -> Option<String> {
     (!hit.is_empty()).then(|| format!("checker error: {}", hit.join(", ")))
 }
 
-/// Open-addressing set of tagged u64 keys, the CPU twin of the kernel's set
+/// Open-addressing set of tagged u64 keys
 struct Table(Box<[AtomicU64]>);
 
 impl Table {
@@ -718,308 +610,6 @@ fn cpu_bfs(p: Params, threads: usize, slots: u64) -> Result<Value> {
 
     let secs = start.elapsed().as_secs_f64();
     Ok(summary("cpu", &p, &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s})))
-}
-
-#[cfg(feature = "gpu")]
-mod gpu {
-    use super::*;
-    use cudarc::driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg};
-    use cudarc::nvrtc::Ptx;
-
-    // the cuda-oxide kernels' PTX beside this crate, which build.rs finds
-    const PTX: &str = include_str!(env!("WARPSPEC_KERNELS_PTX"));
-    const BLOCK: u32 = 256;
-
-    fn cfg(threads: u64) -> LaunchConfig {
-        LaunchConfig { grid_dim: (threads.div_ceil(BLOCK as u64).max(1) as u32, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
-    }
-
-    pub fn bfs(p: Params, slots: u64, frontier: u64, levels: bool) -> Result<Value> {
-        let t_setup = Instant::now();
-        let ctx = CudaContext::new(0)?;
-        let stream = ctx.default_stream();
-        let module = ctx.load_module(Ptx::from_src(PTX))?;
-        let seed_fn = module.load_function("ewd998_seed")?;
-        let expand_fn = module.load_function("ewd998_expand")?;
-        let mut table = stream.alloc_zeros::<u64>(crate::buf_len(slots, 1)?)?;
-        let mut cur = stream.alloc_zeros::<u64>(crate::buf_len(frontier, 1)?)?;
-        let mut next = stream.alloc_zeros::<u64>(crate::buf_len(frontier, 1)?)?;
-        let mut next_len = stream.alloc_zeros::<u64>(1)?;
-        let mut stats = stream.alloc_zeros::<u64>(4)?;
-        stream.synchronize()?;
-        let setup_s = t_setup.elapsed().as_secs_f64();
-
-        let start = Instant::now();
-        let n_init = ewd998::init_count(&p);
-        {
-            let mut l = stream.launch_builder(&seed_fn);
-            l.arg(&n_init).arg(&mut next).arg(&mut next_len).arg(&frontier).arg(&mut table).arg(&slots).arg(&mut stats);
-            l.arg(&p.n).arg(&p.cmax).arg(&p.pmax).arg(&p.qmax);
-            // SAFETY: argument list matches ewd998_seed; buffers hold the lengths passed
-            unsafe { l.launch(cfg(n_init)) }?;
-        }
-
-        let mut tot = Totals::default();
-        let mut per_level = Vec::new();
-        loop {
-            let n_cur = stream.clone_dtoh(&next_len)?[0];
-            let st = stream.clone_dtoh(&stats)?;
-            check_err(st[3])?;
-            if n_cur > frontier {
-                return Err(color_eyre::Report::new(HostStop::capacity(
-                    warpspec_abi::CapacityKind::FrontierOverflow,
-                    format!("frontier overflow: {n_cur} > {frontier}"),
-                )));
-            }
-
-            if n_cur == 0 {
-                tot.gen_all = st[0];
-                tot.gen_in = st[1];
-                tot.distinct = st[2];
-                break;
-            }
-
-            tot.depth += 1;
-            tot.widest = tot.widest.max(n_cur);
-            std::mem::swap(&mut cur, &mut next);
-            stream.memset_zeros(&mut next_len)?;
-            let t_level = Instant::now();
-            let mut l = stream.launch_builder(&expand_fn);
-            l.arg(&cur).arg(&n_cur).arg(&mut next).arg(&mut next_len).arg(&frontier).arg(&mut table).arg(&slots).arg(&mut stats);
-            l.arg(&p.n).arg(&p.cmax).arg(&p.pmax).arg(&p.qmax);
-            // SAFETY: argument list matches ewd998_expand; cur holds n_cur states
-            unsafe { l.launch(cfg(n_cur)) }?;
-            if levels {
-                stream.synchronize()?;
-                let ms = t_level.elapsed().as_secs_f64() * 1e3;
-                eprintln!("level {} states {} ms {:.3}", tot.depth, n_cur, ms);
-                per_level.push(json!([tot.depth, n_cur, ms]));
-            }
-        }
-
-        let secs = start.elapsed().as_secs_f64();
-        let dev = ctx.name()?;
-        Ok(summary("gpu", &p, &tot, secs, json!({"device": dev, "slots": slots, "frontier": frontier, "setup_s": setup_s, "levels": per_level})))
-    }
-
-    /// Copy bandwidth between host and device, one JSON row per case
-    pub fn pcie_bench(bytes: usize, reps: usize) -> Result<Value> {
-        use cudarc::driver::{result, sys};
-
-        let ctx = CudaContext::new(0)?;
-        let streams: Vec<_> = (0..4).map(|_| ctx.new_stream()).collect::<Result<_, _>>()?;
-        let words = bytes / 8;
-        let dev: Vec<_> = (0..2).map(|_| streams[0].alloc_zeros::<u64>(words)).collect::<Result<_, _>>()?;
-        let dptr: Vec<u64> = dev
-            .iter()
-            .map(|d| {
-                let (p, _guard) = d.device_ptr(&streams[0]);
-                p
-            })
-            .collect();
-        streams[0].synchronize()?;
-
-        // two pinned buffers per flavour, so the bidirectional case has one per direction
-        let flavours = [("pinned", 0u32), ("pinned-mapped", sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE)];
-        let mut pinned = Vec::new();
-        for (name, flags) in flavours {
-            let mut pair = Vec::new();
-            for _ in 0..2 {
-                // SAFETY: a fresh pinned allocation, filled before any copy reads it and freed
-                // after the last synchronize below
-                let h = unsafe { result::malloc_host(bytes, flags)? };
-                unsafe { std::ptr::write_bytes(h as *mut u8, 1, bytes) };
-                pair.push(h as *mut u64);
-            }
-            pinned.push((name, pair));
-        }
-        let mut pageable = vec![1u64; words];
-
-        let sync = || -> Result<()> {
-            for st in &streams {
-                st.synchronize()?;
-            }
-            Ok(())
-        };
-        // each case queues its copies and returns the bytes it moved
-        let time = |rows: &mut Vec<Value>, case: &str, f: &dyn Fn() -> Result<usize>| -> Result<()> {
-            let mut secs = Vec::new();
-            let mut moved = 0;
-            f()?;
-            sync()?;
-            for _ in 0..reps {
-                let t = Instant::now();
-                moved = f()?;
-                sync()?;
-                secs.push(t.elapsed().as_secs_f64());
-            }
-            let best = secs.iter().cloned().fold(f64::MAX, f64::min);
-            let mean = secs.iter().sum::<f64>() / secs.len() as f64;
-            rows.push(json!({"case": case, "bytes": moved, "best_gb_per_s": moved as f64 / best / 1e9, "mean_gb_per_s": moved as f64 / mean / 1e9}));
-            Ok(())
-        };
-
-        let mut rows = Vec::new();
-        for (name, pair) in &pinned {
-            // SAFETY: each host buffer holds `words` u64s and outlives every copy, which the
-            // case's synchronize ends before the next case starts
-            let h0 = unsafe { std::slice::from_raw_parts_mut(pair[0], words) };
-            let h1 = unsafe { std::slice::from_raw_parts_mut(pair[1], words) };
-            let (h0p, h1p) = (h0.as_mut_ptr(), h1.as_mut_ptr());
-            let up = |n: usize| -> Result<usize> {
-                let chunk = words / n;
-                for (i, st) in streams.iter().take(n).enumerate() {
-                    let src = unsafe { std::slice::from_raw_parts(h0p.add(i * chunk), chunk) };
-                    unsafe { result::memcpy_htod_async(dptr[0] + (i * chunk * 8) as u64, src, st.cu_stream())? };
-                }
-                Ok(chunk * n * 8)
-            };
-            let down = |n: usize| -> Result<usize> {
-                let chunk = words / n;
-                for (i, st) in streams.iter().take(n).enumerate() {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(h1p.add(i * chunk), chunk) };
-                    unsafe { result::memcpy_dtoh_async(dst, dptr[1] + (i * chunk * 8) as u64, st.cu_stream())? };
-                }
-                Ok(chunk * n * 8)
-            };
-            for n in [1, 4] {
-                time(&mut rows, &format!("{name} htod {n} stream"), &|| up(n))?;
-                time(&mut rows, &format!("{name} dtoh {n} stream"), &|| down(n))?;
-            }
-            // up on streams 0-1 and down on streams 2-3 at the same time
-            time(&mut rows, &format!("{name} both directions"), &|| {
-                let half = words / 2;
-                for i in 0..2 {
-                    let src = unsafe { std::slice::from_raw_parts(h0p.add(i * half), half) };
-                    unsafe { result::memcpy_htod_async(dptr[0] + (i * half * 8) as u64, src, streams[i].cu_stream())? };
-                    let dst = unsafe { std::slice::from_raw_parts_mut(h1p.add(i * half), half) };
-                    unsafe { result::memcpy_dtoh_async(dst, dptr[1] + (i * half * 8) as u64, streams[2 + i].cu_stream())? };
-                }
-                Ok(half * 2 * 16)
-            })?;
-        }
-        let pp = pageable.as_mut_ptr();
-        time(&mut rows, "pageable htod", &|| {
-            let src = unsafe { std::slice::from_raw_parts(pp, words) };
-            unsafe { result::memcpy_htod_async(dptr[0], src, streams[0].cu_stream())? };
-            Ok(words * 8)
-        })?;
-        time(&mut rows, "pageable dtoh", &|| {
-            let dst = unsafe { std::slice::from_raw_parts_mut(pp, words) };
-            unsafe { result::memcpy_dtoh_async(dst, dptr[1], streams[0].cu_stream())? };
-            Ok(words * 8)
-        })?;
-        sync()?;
-        for (_, pair) in pinned {
-            for h in pair {
-                // SAFETY: allocated above with malloc_host; every copy using it has finished
-                unsafe { result::free_host(h as *mut std::ffi::c_void)? };
-            }
-        }
-        drop(pageable);
-        Ok(json!({"mode": "pcie-bench", "device": ctx.name()?, "bytes": bytes, "reps": reps, "rows": rows}))
-    }
-
-    pub fn fp_bench(slots: u64, batch: u64, max_load: f64, host: bool) -> Result<Value> {
-        let ctx = CudaContext::new(0)?;
-        let stream = ctx.default_stream();
-        let module = ctx.load_module(Ptx::from_src(PTX))?;
-        let f = module.load_function("fp_insert_random")?;
-        let t_alloc = Instant::now();
-        // the kernel takes a raw table pointer: device memory, or pinned host memory the
-        // device reaches over PCIe through its mapped address
-        let mut dev_table = None;
-        let mut host_table: *mut std::ffi::c_void = std::ptr::null_mut();
-        let table_ptr: u64 = if host {
-            let bytes = crate::buf_len(slots, 1)? * 8;
-            // SAFETY: a fresh pinned allocation of `bytes`, zeroed before any kernel reads it
-            // and freed below after the last synchronize
-            unsafe {
-                host_table = cudarc::driver::result::malloc_host(bytes, cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP | cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE)?;
-                std::ptr::write_bytes(host_table as *mut u8, 0, bytes);
-                let mut d: cudarc::driver::sys::CUdeviceptr = 0;
-                cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, host_table, 0).result()?;
-                d
-            }
-        } else {
-            let t = stream.alloc_zeros::<u64>(crate::buf_len(slots, 1)?)?;
-            // the guard only orders this read of the address against the stream
-            let p = {
-                let (p, _guard) = t.device_ptr(&stream);
-                p
-            };
-            dev_table = Some(t);
-            p
-        };
-        let mut stats = stream.alloc_zeros::<u64>(4)?;
-        stream.synchronize()?;
-        let alloc_s = t_alloc.elapsed().as_secs_f64();
-        let (free, total) = cudarc::driver::result::mem_get_info()?;
-        let mut rows = Vec::new();
-        let mut base = 0u64;
-        let mut added_total = 0u64;
-        let mut run = |base: u64, count: u64| -> Result<(f64, u64, u64)> {
-            stream.memset_zeros(&mut stats)?;
-            stream.synchronize()?;
-            let t = Instant::now();
-            let mut l = stream.launch_builder(&f);
-            l.arg(&table_ptr).arg(&slots).arg(&base).arg(&count).arg(&mut stats);
-            // SAFETY: argument list matches fp_insert_random
-            unsafe { l.launch(cfg(count)) }?;
-            stream.synchronize()?;
-            let s = t.elapsed().as_secs_f64();
-            let st = stream.clone_dtoh(&stats)?;
-            Ok((s, st[2], st[3]))
-        };
-
-        while (added_total as f64) < max_load * slots as f64 {
-            let (s, added, err) = run(base, batch)?;
-            added_total += added;
-            rows.push(json!({"phase": "new", "load_after": added_total as f64 / slots as f64, "keys": batch, "added": added, "seconds": s, "mkeys_per_s": batch as f64 / s / 1e6, "err": err}));
-            base += batch;
-            if err != 0 {
-                break;
-            }
-        }
-
-        // every key in the first batch is present now: pure duplicate hits at final load
-        let (s, added, err) = run(0, batch)?;
-        rows.push(json!({"phase": "duplicates", "load_after": added_total as f64 / slots as f64, "keys": batch, "added": added, "seconds": s, "mkeys_per_s": batch as f64 / s / 1e6, "err": err}));
-        drop(dev_table);
-        // sequential copies between the pinned table and a 4 GB device buffer: the
-        // bandwidth a sorted, streamed host tier would get
-        let mut pcie = Vec::new();
-        if host {
-            let n = (4usize << 30).min(crate::buf_len(slots, 1)? * 8) / 8;
-            let dev = stream.alloc_zeros::<u64>(n)?;
-            let dptr = {
-                let (p, _guard) = dev.device_ptr(&stream);
-                p
-            };
-            // SAFETY: host_table holds slots >= n words, dev holds n, and both outlive the
-            // synchronize that ends each copy
-            let hs = unsafe { std::slice::from_raw_parts_mut(host_table as *mut u64, n) };
-            for dir in ["htod", "dtoh", "htod", "dtoh"] {
-                stream.synchronize()?;
-                let t = Instant::now();
-                unsafe {
-                    if dir == "htod" {
-                        cudarc::driver::result::memcpy_htod_async(dptr, hs, stream.cu_stream())?;
-                    } else {
-                        cudarc::driver::result::memcpy_dtoh_async(hs, dptr, stream.cu_stream())?;
-                    }
-                }
-                stream.synchronize()?;
-                let secs = t.elapsed().as_secs_f64();
-                pcie.push(json!({"dir": dir, "bytes": n * 8, "seconds": secs, "gb_per_s": (n * 8) as f64 / secs / 1e9}));
-            }
-        }
-        if host {
-            // SAFETY: allocated above with malloc_host; every kernel using it has finished
-            unsafe { cudarc::driver::result::free_host(host_table)? };
-        }
-        Ok(json!({"mode": "fp-bench", "pcie": pcie, "table": if host { "host-pinned" } else { "device" }, "device": ctx.name()?, "slots": slots, "table_gb": slots as f64 * 8.0 / 1e9, "alloc_s": alloc_s, "free_after_alloc_gb": free as f64 / 1e9, "total_gb": total as f64 / 1e9, "rows": rows}))
-    }
 }
 
 /// The runner's whole run: parses the command line, runs the command with the generated
@@ -1221,12 +811,8 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
         send(json!({ "runner_stop": runner_stop(&e) }), false)?;
         return Err(e);
     }
-    // cargo xtask verify gpu-suite's dry pass: the command line is fine, and nothing else runs
-    if std::env::var_os("TLAGPU_ARGS_ONLY").is_some() {
-        return Ok(0);
-    }
 
-    let search = matches!(cmd, Cmd::GenCpuBfs { .. } | Cmd::GenCpuDfid { .. } | Cmd::GenCpuSimulate { .. } | Cmd::GenGpuBfs { .. });
+    let search = matches!(cmd, Cmd::GenCpuBfs { .. } | Cmd::GenCpuDfid { .. } | Cmd::GenCpuSimulate { .. });
     let out = match run::<M>(cmd) {
         Ok(out) => out,
         Err(e) => {
@@ -1346,10 +932,6 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
     Ok(match cmd {
         Cmd::CpuBfs { model, threads, slots } => cpu_bfs(model.params()?, threads, slots)?,
         Cmd::LmCpuBfs { model, threads, slots } => lamport::cpu_bfs(model.params()?, model.inline, threads, slots)?,
-        #[cfg(feature = "gpu")]
-        Cmd::LmGpuBfs { model, slots, frontier, levels } => lamport::gpu::bfs(model.params()?, model.inline, slots, frontier, levels)?,
-        #[cfg(feature = "gpu")]
-        Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
         Cmd::GenCpuBfs { model, threads, slots, continue_search: true, auto, .. } => {
             let sizing = match slots {
                 Some(s) => generated::Sizing::Fixed(s),
@@ -1361,14 +943,6 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec_64::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
         Cmd::GenCpuConform { model, conform } => conform::reply(generated::with_spec_64::<M, _>(&model, conform::Conform { args: &model, conform: &conform })?)?,
-        #[cfg(feature = "gpu")]
-        Cmd::GenGpuBfs { model, slots, frontier, candidates, levels, compact, spill } => M::with(model.compiled("the GPU driver")?, generated::gpu::Bfs { args: &model, slots, frontier, cands: candidates.unwrap_or(frontier), levels, compact, spill: &spill })??,
-        #[cfg(feature = "gpu")]
-        Cmd::FpBench { slots, batch, max_load, host } => gpu::fp_bench(slots, batch, max_load, host)?,
-        #[cfg(feature = "gpu")]
-        Cmd::PcieBench { bytes, reps } => gpu::pcie_bench(bytes, reps)?,
-        #[cfg(not(feature = "gpu"))]
-        Cmd::GpuBfs { .. } | Cmd::FpBench { .. } | Cmd::LmGpuBfs { .. } | Cmd::GenGpuBfs { .. } | Cmd::PcieBench { .. } => unreachable!("validate refuses GPU commands without the gpu feature"),
     })
 }
 

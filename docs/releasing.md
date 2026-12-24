@@ -68,6 +68,10 @@ cargo xtask bench jit-coverage --baseline v0.4.0/warpspec
 These commands only report for now. Add `--gate` to make them fail when the candidate is
 over a limit. The release record does not read these reports, so check them by hand.
 
+The release workflow builds with `[profile.release]` in the root `Cargo.toml` and sets no
+profile overrides, so this local build has the same settings as the archives. It has no
+symbols or debug info. Build with `--profile profiling` when you need them.
+
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
 
@@ -115,7 +119,7 @@ Before tagging or publishing by hand, run `cargo test --locked -p warpspec-gen -
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` and the cuda-oxide `crates/kernels/` crate aren't published, so a `warpspec` built from crates.io can't use `WARPSPEC_CUDA_BACKEND=oxide` (`warpspec doctor` says so).
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` isn't published.
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` rewrites every pin together with the versions, both lockfiles and the npm packages.
 

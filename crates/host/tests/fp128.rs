@@ -175,7 +175,6 @@ fn modes_that_keep_64_bit_keys_refuse_wide_keys() {
     refuses(&["gen-cpu-bfs", "--model", "lm_c6", "--skip-liveness", "--fp128", "--compact", "16", "--spill", d], "the spill tier (--compact with --spill)");
     refuses(&["gen-cpu-bfs", "--model", "live_counter", "--fp128", "--liveness-engine", "coloring"], "the coloring liveness pass (--liveness-engine coloring or cross)");
     refuses(&["gen-cpu-bfs", "--model", "live_counter", "--fp128", "--liveness-engine", "cross"], "the coloring liveness pass (--liveness-engine coloring or cross)");
-    refuses(&["gen-gpu-bfs", "--model", "lm_c6", "--fp128"], "the GPU driver");
 
     // an auto-sized table past its budget cannot move to the compact set and the spill tier
     let o = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "4", "--skip-liveness", "--fp128", "--auto-start", "16", "--auto-ram", "2M", "--auto-spill-dir", d]);

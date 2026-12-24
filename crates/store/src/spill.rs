@@ -2,9 +2,9 @@
 //! frontier buffers. The compact set becomes the hot tier of the visited set: when it fills,
 //! its keys move into sorted runs of fingerprints in host memory or in files, and the frontier
 //! lives as chunks in host memory or in files. One level loop (`search`) drives any `Engine`
-//! (the host's CPU twins of the kernels, its cudarc kernels, or the in-process CUDA backend's
-//! kernels), so the CPU tests exercise the loop the GPU runs. docs/architecture.md, "Spilling
-//! to host memory and disk", has the design
+//! (the host's CPU twins of the kernels, or the in-process CUDA backend's kernels), so the CPU
+//! tests exercise the loop the GPU runs. docs/architecture.md, "Spilling to host memory and
+//! disk", has the design
 //!
 //! The module knows no model: a `Shape` gives it the state width, Init's states and how to
 //! turn a level's errors into the run's error, and an engine hands it states as packed words

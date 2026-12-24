@@ -277,13 +277,6 @@ impl Report<'_> {
         if self.plan.live_spill_ram.is_some() && ready.has_liveness() {
             found.push(eligibility::live_spill());
         }
-        let target = match eligibility::target(self.cuda) {
-            Ok(target) => Some(target),
-            Err(why) => {
-                found.push(why);
-                None
-            }
-        };
         let possible = self.possible(&places)?;
         let counted = !possible.is_empty();
         found.extend(possible);
@@ -349,9 +342,9 @@ impl Report<'_> {
                 return Ok(found);
             }
         };
-        let Some(target) = target.filter(|_| found.is_empty()) else {
+        if !found.is_empty() {
             return Ok(found);
-        };
+        }
         if self.walks
             && let Some(why) = eligibility::walk_runtime(ready)
         {
@@ -365,6 +358,7 @@ impl Report<'_> {
         } else {
             ready.packed_request(&bound, &package)
         }?;
+        let target = eligibility::target(self.cuda);
         match crate::device::admit_package(target, &package, request, constraints) {
             Ok(()) => Ok(found),
             Err(stop) => match stop.decline_blocker() {

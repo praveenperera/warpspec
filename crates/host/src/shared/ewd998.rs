@@ -1,7 +1,6 @@
 //! Hand-compiled EWD998 (tlaplus/Examples specifications/ewd998/EWD998.tla)
 //!
-//! One `no_std` source shared by the cuda-oxide kernel crate and the CPU checker, so
-//! both explore with the same successor function. A state packs into one u64:
+//! The successor function the CPU checker explores with. A state packs into one u64:
 //!
 //! | bits   | field                                   |
 //! |--------|-----------------------------------------|
@@ -15,7 +14,6 @@
 //!
 //! Supports N <= 5. The encoding is exact, so the u64 is its own fingerprint and the
 //! distinct count has no collision term (TLC hashes to a 64-bit fingerprint instead)
-#![allow(dead_code)]
 
 pub const MAX_N: u32 = 5;
 const ACT: u32 = 0;
@@ -33,9 +31,6 @@ pub const P_MAX_ENC: u32 = 7;
 pub const Q_MIN: i32 = -64;
 pub const Q_MAX_ENC: i32 = 63;
 
-/// Never a valid state: bit 63 is outside the encoding
-pub const EMPTY: u64 = u64::MAX;
-
 /// The model's constants: N and the bounds of StateConstraint
 #[derive(Clone, Copy)]
 pub struct Params {
@@ -43,13 +38,6 @@ pub struct Params {
     pub cmax: i32,
     pub pmax: u32,
     pub qmax: i32,
-}
-
-impl Params {
-    /// EWD998.cfg's StateConstraint: counter <= 3, pending <= 3, token.q <= 9
-    pub const fn standard(n: u32) -> Self {
-        Self { n, cmax: 3, pmax: 3, qmax: 9 }
-    }
 }
 
 /// Receives what the next-state relation produces from one state

@@ -227,25 +227,19 @@ impl Geo {
     }
 }
 
-/// Whether `want` is among the first `n` entries of `wbits` bits in bucket `w`. Indexing
-/// the bucket by an entry's bit offset `/ 64` puts it in local memory on the GPU, since
-/// that index isn't constant even once the loop is unrolled; walking the words in a fixed
-/// order, with at most PER_WORD entries starting in each, keeps every index constant and
-/// the bucket in registers once the word loop unrolls; each body starts with the including
-/// crate's `unroll_full!` so the whole nest unrolls
+/// Whether `want` is among the first `n` entries of `wbits` bits in bucket `w`. The words are
+/// walked in a fixed order, with at most PER_WORD entries starting in each, so every index is
+/// constant and the bucket stays in registers once the loops unroll
 #[inline(always)]
 fn scan(w: &[u64; WORDS], wbits: u32, n: u32, want: u64) -> bool {
     let m = mask(wbits);
     let (mut i, mut p) = (0, 0);
     let mut k = 0;
     while k < WORDS {
-        // cuda-oxide's O2 pipeline leaves this nest rolled, which puts `w` in local memory
-        unroll_full!();
         let (lo, hi) = (w[k], if k + 1 < WORDS { w[k + 1] } else { 0 });
         let end = (k as u32 + 1) * 64;
         let mut t = 0;
         while t < PER_WORD {
-            unroll_full!();
             if i < n && p < end {
                 let sh = p - k as u32 * 64;
                 let mut v = lo >> sh;

@@ -6,11 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 warpspec-abi = { workspace = true, features = ["wire"] }
 warpspec-syntax = { workspace = true }
 warpspec-modules = { workspace = true }
 warpspec-value = { workspace = true }
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
