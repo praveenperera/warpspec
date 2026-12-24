@@ -50,7 +50,6 @@
 //! }
 //! ```
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -505,7 +504,7 @@ pub(crate) struct FrozenPermutation(Vec<(usize, usize)>);
 
 impl FrozenPermutation {
     pub(crate) fn freeze(
-        moves: &HashMap<Atom, Value>,
+        moves: &[(&Atom, &Atom)],
         names: &[String],
     ) -> Result<Self, CompileDecline> {
         let rank = |a: &Atom| {
@@ -514,24 +513,17 @@ impl FrozenPermutation {
             }
             Ok(a.rank())
         };
-        let mut pairs = Vec::with_capacity(moves.len());
-        for (from, image) in moves {
-            let Value::Model(to) = image else {
-                return Err(CompileDecline::Permutation(Decline::Layout(
-                    "a symmetry image is not a model value".into(),
-                )));
-            };
-            pairs.push((rank(from)?, rank(to)?));
-        }
+        let ranks = |&(from, to): &(&Atom, &Atom)| Ok((rank(from)?, rank(to)?));
+        let mut pairs = moves.iter().map(ranks).collect::<Result<Vec<_>, _>>()?;
         pairs.sort_unstable();
         Ok(Self(pairs))
     }
 
     /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store
-    pub(crate) fn thaw(&self, atoms: &[Atom]) -> HashMap<Atom, Value> {
+    pub(crate) fn thaw(&self, atoms: &[Atom]) -> Vec<(Atom, Atom)> {
         self.0
             .iter()
-            .map(|&(from, to)| (atoms[from].clone(), Value::Model(atoms[to].clone())))
+            .map(|&(from, to)| (atoms[from].clone(), atoms[to].clone()))
             .collect()
     }
 
@@ -574,8 +566,8 @@ impl StartupSnapshot {
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let permutations = started
             .perms
-            .iter()
-            .map(|p| FrozenPermutation::freeze(p, store.names()))
+            .moves()
+            .map(|p| FrozenPermutation::freeze(&p, store.names()))
             .collect::<Result<_, _>>()?;
         Ok(StartupSnapshot {
             identity: StartupIdentity {

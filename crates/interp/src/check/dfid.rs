@@ -1,5 +1,25 @@
 //! Iterative deepening uses the same admission, checks and trace recovery as BFS
-use super::*;
+
+use std::rc::Rc;
+
+use warpspec_abi::wire::claim;
+
+use crate::action::{Sink, Succ, generation_result};
+use crate::early::Known;
+use crate::error::{Fault, R};
+use crate::eval::Machine;
+use crate::memory::BudgetedVec;
+use crate::par::ParPool;
+use crate::value::Value;
+
+use crate::check::failure::{Broken, Failure};
+use crate::check::limits::Progress;
+use crate::check::recovery::RecoverFrom;
+use crate::check::report::{InitCount, Stats, Trace};
+use crate::check::search::Search;
+use crate::check::store::node_id;
+use crate::check::verdict::{CheckError, NextCause, Verdict};
+use crate::check::witness::{Evidence, RowPlan, mismatch, require};
 use warpspec_abi::search_counts::DfidCounts;
 use warpspec_abi::wire::claim::{Admission, DfidExit, SearchExit, Visit};
 
@@ -80,7 +100,7 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
     })
 }
 
-impl Search<'_, '_> {
+impl<E: Evidence> Search<'_, '_, E> {
     pub(super) fn deepen(
         &mut self,
         _: &mut dyn FnMut(Progress),
@@ -143,9 +163,7 @@ impl Search<'_, '_> {
                 Ok(0) => {}
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
-                    if let Some(a) = self.replay.as_deref_mut() {
-                        a.generation(f.split)?;
-                    }
+                    self.evidence.generated(f.split)?;
                     if replay {
                         self.credit(emitted)?;
                     }
@@ -165,9 +183,7 @@ impl Search<'_, '_> {
             self.credit(batch.len() as u64)?;
             for (values, act) in batch {
                 let Some(t) = Succ::complete(&values) else {
-                    if let Some(a) = self.replay.as_deref_mut() {
-                        a.generation(Some(act.split()))?;
-                    }
+                    self.evidence.generated(Some(act.split()))?;
                     let missing: Vec<&str> = values
                         .iter()
                         .enumerate()
@@ -206,8 +222,9 @@ impl Search<'_, '_> {
                     if replay && f.keeps_call_stack() {
                         // the next iteration starts by diagnosing this parent, with a fresh error latch
                         self.claimed_totals()?;
-                        let decision = self.recover_failure(&f, false)?;
-                        let result = self.replay_actions(id, &source, depth, &mut buf)?;
+                        let f = E::accept(self, f)?;
+                        let decision = self.recover(RecoverFrom::Verified(&f))?;
+                        let result = self.replay_actions(id, &source, depth, &mut buf, &f)?;
                         return self.failed_after(f, result, decision).map(Some);
                     }
                     return self.dfid_failure(f);
@@ -239,8 +256,7 @@ impl Search<'_, '_> {
     /// Takes the claimed search's totals at its failure, which the witness's own path cannot
     /// pass
     fn claimed_totals(&mut self) -> R<()> {
-        if let Some(w) = &self.replay {
-            let stats = w.stats();
+        if let RowPlan::Claimed(stats) = self.evidence.row_plan() {
             require(
                 stats.generated >= self.stats.generated
                     && stats.distinct >= self.stats.distinct

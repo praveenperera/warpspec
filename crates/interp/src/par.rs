@@ -12,20 +12,16 @@
 //! are never deserialized, and work is dispatched in bounded windows (`WINDOW`) so peak RSS
 //! stays near single-thread levels while scaling cleanly across CPU cores.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use warpspec_tlc_value::RecordForm;
 
-use crate::action::{
-    FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
-};
-use crate::check::{Breach, CheckError, Limits, NextCause, Pruner};
+use crate::action::{Act, FannedState, Sink, Succ, Window, WindowEnd, enumerate_named};
+use crate::check::{Breach, CheckError, Limits, NextCause, Permutations, Pruner};
 use crate::constraints::{ActiveConstraints, Asked};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
@@ -1297,20 +1293,32 @@ fn skip_value(r: &mut WireReader<'_>) {
 // Compact per-parent result structs
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-pub(crate) struct WireLabel {
-    pub name: String,
-    pub args: Option<LabelArgs<(Range<usize>, usize), String>>,
-    pub split: u64,
+/// One of TLC's actions, by its place among those startup split Next into. Every machine of the
+/// run splits it alike, so the coordinator finds the action's name and arguments in its own
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActionId(u32);
+
+impl ActionId {
+    fn of(split: u64) -> Self {
+        ActionId(u32::try_from(split).expect("the actions of one Next fit in memory"))
+    }
+
+    /// The action, as the coordinator `m` split it
+    pub(crate) fn act<'a>(self, m: &'a Machine<'_>) -> R<&'a Act> {
+        let action = m.actions.get().and_then(|all| all.get(self.0 as usize));
+        action
+            .map(|planned| &planned.act)
+            .ok_or_else(|| Fault::Internal("a worker's action is not one startup split".into()))
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SendBroken {
-    pub action: Option<String>,
+    pub action: Option<ActionId>,
     pub message: CheckError,
     pub cause: NextCause,
-    pub partial_vars: Option<Vec<Option<Range<usize>>>>,
-    pub partial_label: Option<WireLabel>,
+    /// The successor left incomplete, by variable, and its action
+    pub partial: Option<(Vec<Option<Range<usize>>>, ActionId)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1327,7 +1335,7 @@ pub(crate) enum SuccEntry {
         state: Range<usize>,
         derived_key: Option<Range<usize>>,
         hash: u64,
-        action: WireLabel,
+        action: ActionId,
         inv_breach: Option<(usize, Breach)>,
         /// Result of action-property evaluation; stored as `Result` so an action-property
         /// error never preempts an invariant breach on the same newly discovered successor.
@@ -1335,28 +1343,72 @@ pub(crate) enum SuccEntry {
     },
     Pruned {
         state: Range<usize>,
-        action: WireLabel,
+        action: ActionId,
         inv_breach: Option<(usize, Breach)>,
         act_prop: Result<Option<(usize, Breach)>, SendFault>,
     },
     ConstraintBroken {
-        action: String,
+        action: ActionId,
         message: CheckError,
         cause: NextCause,
         vars: Vec<Option<Range<usize>>>,
-        label: WireLabel,
     },
+}
+
+/// What a worker writes of one parent's successors
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Successors {
+    /// The bytes every range in `entries` and in the parent's error is of
+    pub buf: Vec<u8>,
+    pub entries: Vec<SuccEntry>,
+}
+
+impl Successors {
+    fn capacity(&self) -> usize {
+        self.buf.capacity() + self.entries.capacity() * size_of::<SuccEntry>()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParentResult {
-    /// Single flat byte buffer backing every `Range<usize>` in `entries` and `next_error`.
-    pub buf: Vec<u8>,
+    pub out: Successors,
     pub count: u64,
-    pub entries: Vec<SuccEntry>,
     pub next_error: Option<SendBroken>,
     pub fault: Option<SendFault>,
     pub interned_fresh: bool,
+}
+
+impl ParentResult {
+    /// A parent `fault` stopped before its first successor
+    fn stopped(out: Successors, fault: SendFault) -> Self {
+        ParentResult {
+            out,
+            count: 0,
+            next_error: None,
+            fault: Some(fault),
+            interned_fresh: false,
+        }
+    }
+}
+
+/// States as the workers read them: the bytes, and where each state is in them
+#[derive(Default)]
+pub(crate) struct Encoded {
+    pub buf: Vec<u8>,
+    pub ranges: Vec<Range<usize>>,
+}
+
+/// The most bytes of buffers a window leaves the next one, so a few states with many successors
+/// do not hold what they needed for the rest of the search
+const SPARE_BYTES: usize = 8 << 20;
+
+/// The buffers of windows already committed, which later ones write to again
+#[derive(Default)]
+struct Spare {
+    states: Encoded,
+    successors: Vec<Successors>,
+    /// The capacity of `successors`
+    bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1364,46 +1416,6 @@ pub(crate) enum InvResult {
     Ok(Option<(usize, Breach)>),
     Fault(SendFault),
     InternedFresh,
-}
-
-fn encode_label(buf: &mut Vec<u8>, l: &Label, base_ranked: usize, fresh: &mut bool) -> WireLabel {
-    let args = l.args.as_ref().map(|a| match a {
-        LabelArgs::Values(a) => {
-            LabelArgs::Values((encode_state(buf, a, base_ranked, fresh), a.len()))
-        }
-        LabelArgs::WithOperator(s) => LabelArgs::WithOperator(s.to_string()),
-    });
-    WireLabel {
-        name: l.name.to_string(),
-        args,
-        split: l.split,
-    }
-}
-
-pub(crate) fn decode_label(
-    buf: &[u8],
-    l: &WireLabel,
-    atoms: &[Atom],
-    interner: &Interner,
-    budget: Budget<'_>,
-) -> R<Label> {
-    let args = match &l.args {
-        Some(LabelArgs::WithOperator(s)) => Some(LabelArgs::WithOperator(Rc::from(s.as_str()))),
-        Some(LabelArgs::Values((range, n))) => Some(LabelArgs::Values(decode_state(
-            &buf[range.clone()],
-            None,
-            *n,
-            atoms,
-            interner,
-            budget,
-        )?)),
-        None => None,
-    };
-    Ok(Label {
-        name: Rc::from(l.name.as_str()),
-        args,
-        split: l.split,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,19 +1490,24 @@ const INIT_MEMBER_BYTES: usize = 32 << 20;
 /// workers defer the rest, so a window holds little more than the coordinator takes from it
 const INIT_WINDOW_BYTES: usize = 64 << 20;
 
+/// A parent of an [`ExpandJob`]
+enum Parent {
+    /// No worker expanded it, and the one that does writes here
+    Waiting(Successors),
+    Expanded(ParentResult),
+}
+
 struct ExpandJob {
-    parents_buf: Vec<u8>,
-    parent_ranges: Vec<Range<usize>>,
+    parents: Encoded,
     depth: u64,
     check_invs_on_kept: bool,
     cursor: AtomicUsize,
     earliest_stop: AtomicUsize,
-    results: Vec<Mutex<Option<ParentResult>>>,
+    results: Vec<Mutex<Parent>>,
 }
 
 struct InvJob {
-    states_buf: Vec<u8>,
-    state_ranges: Vec<Range<usize>>,
+    states: Encoded,
     depth: u64,
     cursor: AtomicUsize,
     earliest_fail: AtomicUsize,
@@ -1540,13 +1557,14 @@ pub(crate) struct ParPool {
     handles: Vec<JoinHandle<()>>,
     pub(crate) base_atoms: Vec<Atom>,
     pub(crate) base_ranked: usize,
+    spare: RefCell<Spare>,
 }
 
 impl ParPool {
     pub(crate) fn new(
         m: &Machine<'_>,
         prog: &Program,
-        perms: &[HashMap<Atom, Value>],
+        perms: &Permutations,
         limits: &Limits,
         deadline: Option<Instant>,
     ) -> Option<Self> {
@@ -1568,8 +1586,8 @@ impl ParPool {
         // worker
         let store = FrozenSemanticStore::freeze(m).ok()?;
         let permutations = perms
-            .iter()
-            .map(|p| FrozenPermutation::freeze(p, store.names()))
+            .moves()
+            .map(|p| FrozenPermutation::freeze(&p, store.names()))
             .collect::<Result<_, _>>()
             .ok()?;
         let base_atoms: Vec<Atom> = store
@@ -1634,6 +1652,7 @@ impl ParPool {
             handles,
             base_atoms,
             base_ranked,
+            spare: RefCell::default(),
         })
     }
 
@@ -1660,60 +1679,90 @@ impl ParPool {
         Ok(())
     }
 
+    /// Room for a window's states
+    pub(crate) fn encoded(&self) -> Encoded {
+        std::mem::take(&mut self.spare.borrow_mut().states)
+    }
+
+    fn reuse_states(&self, mut states: Encoded) {
+        if states.buf.capacity() <= SPARE_BYTES {
+            states.buf.clear();
+            states.ranges.clear();
+            self.spare.borrow_mut().states = states;
+        }
+    }
+
+    /// Takes back what a worker wrote, now that the search has read it
+    pub(crate) fn reuse(&self, mut out: Successors) {
+        let mut spare = self.spare.borrow_mut();
+        let bytes = spare.bytes + out.capacity();
+        if bytes <= SPARE_BYTES {
+            out.buf.clear();
+            out.entries.clear();
+            spare.bytes = bytes;
+            spare.successors.push(out);
+        }
+    }
+
+    fn successors(&self) -> Successors {
+        let mut spare = self.spare.borrow_mut();
+        let out = spare.successors.pop().unwrap_or_default();
+        spare.bytes -= out.capacity();
+        out
+    }
+
+    /// Runs `job` on every worker, which leave it once they finish
+    fn finish(&self, job: Job) -> R<Job> {
+        let job = Arc::new(job);
+        self.dispatch(Arc::clone(&job))?;
+        Arc::into_inner(job).ok_or_else(|| Fault::Internal("a worker kept its job".into()))
+    }
+
     pub(crate) fn expand_window(
         &self,
-        parents_buf: Vec<u8>,
-        parent_ranges: Vec<Range<usize>>,
+        parents: Encoded,
         depth: u64,
         check_invs_on_kept: bool,
     ) -> R<Vec<Option<ParentResult>>> {
-        let n = parent_ranges.len();
-        let results: Vec<Mutex<Option<ParentResult>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        let job = Arc::new(Job::Expand(ExpandJob {
-            parents_buf,
-            parent_ranges,
+        let waiting = || Mutex::new(Parent::Waiting(self.successors()));
+        let results = parents.ranges.iter().map(|_| waiting()).collect();
+        let Job::Expand(job) = self.finish(Job::Expand(ExpandJob {
+            parents,
             depth,
             check_invs_on_kept,
             cursor: AtomicUsize::new(0),
             earliest_stop: AtomicUsize::new(usize::MAX),
             results,
-        }));
-        self.dispatch(Arc::clone(&job))?;
-        let Job::Expand(ej) = job.as_ref() else {
+        }))?
+        else {
             unreachable!();
         };
-        Ok(ej
-            .results
-            .iter()
-            .map(|m| m.lock().expect("result mutex").take())
-            .collect())
+        self.reuse_states(job.parents);
+        let result = |slot: Mutex<Parent>| match slot.into_inner().expect("result mutex") {
+            Parent::Expanded(result) => Some(result),
+            Parent::Waiting(out) => {
+                self.reuse(out);
+                None
+            }
+        };
+        Ok(job.results.into_iter().map(result).collect())
     }
 
-    pub(crate) fn check_invs(
-        &self,
-        states_buf: Vec<u8>,
-        state_ranges: Vec<Range<usize>>,
-        depth: u64,
-    ) -> R<Vec<Option<InvResult>>> {
-        let n = state_ranges.len();
-        let results: Vec<Mutex<Option<InvResult>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        let job = Arc::new(Job::CheckInvs(InvJob {
-            states_buf,
-            state_ranges,
+    pub(crate) fn check_invs(&self, states: Encoded, depth: u64) -> R<Vec<Option<InvResult>>> {
+        let results = states.ranges.iter().map(|_| Mutex::new(None)).collect();
+        let Job::CheckInvs(job) = self.finish(Job::CheckInvs(InvJob {
+            states,
             depth,
             cursor: AtomicUsize::new(0),
             earliest_fail: AtomicUsize::new(usize::MAX),
             results,
-        }));
-        self.dispatch(Arc::clone(&job))?;
-        let Job::CheckInvs(ij) = job.as_ref() else {
+        }))?
+        else {
             unreachable!();
         };
-        Ok(ij
-            .results
-            .iter()
-            .map(|m| m.lock().expect("result mutex").take())
-            .collect())
+        self.reuse_states(job.states);
+        let result = |slot: Mutex<_>| slot.into_inner().expect("result mutex");
+        Ok(job.results.into_iter().map(result).collect())
     }
 }
 
@@ -1729,21 +1778,20 @@ impl ParPool {
     ) -> R<Window> {
         let n = usize::try_from(members.end - members.start).expect("a window fits in memory");
         let results = (0..n).map(|_| Mutex::new(None)).collect();
-        let job = Arc::new(Job::Init(InitJob {
+        let Job::Init(job) = self.finish(Job::Init(InitJob {
             members,
             check_invs,
             cursor: AtomicUsize::new(0),
             last: AtomicUsize::new(usize::MAX),
             bytes: AtomicUsize::new(0),
             results,
-        }));
-        self.dispatch(Arc::clone(&job))?;
-        let Job::Init(ij) = job.as_ref() else {
+        }))?
+        else {
             unreachable!();
         };
         let mut done = Vec::new();
-        for slot in &ij.results {
-            let (buf, states) = match slot.lock().expect("init result slot").take() {
+        for slot in job.results {
+            let (buf, states) = match slot.into_inner().expect("init result slot") {
                 Some(InitMember::States { buf, states }) => (buf, states),
                 Some(InitMember::GiveUp) => {
                     return Ok(Window {
@@ -1838,7 +1886,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         guard.armed = false;
         return;
     }
-    let perms: Vec<_> = init.permutations.iter().map(|p| p.thaw(&atoms)).collect();
+    let perms = Permutations::thawed(init.permutations.iter().map(|p| p.thaw(&atoms)));
     m.activate_constraints(Arc::clone(&init.constraints));
     let props = match crate::live::resolve_props(&m) {
         Ok(p) => p,
@@ -2096,14 +2144,21 @@ fn run_expand_job<'p>(
     m: &Machine<'p>,
     prog: &'p Program,
     props: &crate::live::ResolvedProps<'p>,
-    perms: &[HashMap<Atom, Value>],
+    perms: &Permutations,
     atoms: &[Atom],
     base_ranked: usize,
     buf: &mut Vec<Option<Value>>,
     job: &ExpandJob,
 ) {
-    let n = job.parent_ranges.len();
+    let n = job.parents.ranges.len();
     let chunk = if n < 64 { 4 } else { 8 };
+    let write_to = |idx: usize| match &mut *job.results[idx].lock().expect("result slot") {
+        Parent::Waiting(out) => std::mem::take(out),
+        Parent::Expanded(_) => unreachable!("one worker expands a parent"),
+    };
+    let finish = |idx: usize, result| {
+        *job.results[idx].lock().expect("result slot") = Parent::Expanded(result);
+    };
     loop {
         let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
         if start >= n {
@@ -2121,14 +2176,7 @@ fn run_expand_job<'p>(
                 } else {
                     SendFault::Limit
                 };
-                *job.results[idx].lock().expect("result slot") = Some(ParentResult {
-                    buf: Vec::new(),
-                    count: 0,
-                    entries: Vec::new(),
-                    next_error: None,
-                    fault: Some(fault),
-                    interned_fresh: false,
-                });
+                finish(idx, ParentResult::stopped(write_to(idx), fault));
                 return;
             }
             let pr = expand_one_parent(
@@ -2139,9 +2187,10 @@ fn run_expand_job<'p>(
                 atoms,
                 base_ranked,
                 buf,
-                &job.parents_buf[job.parent_ranges[idx].clone()],
+                &job.parents.buf[job.parents.ranges[idx].clone()],
                 job.depth,
                 job.check_invs_on_kept,
+                write_to(idx),
             );
             // Only update `earliest_stop` on unskippable stops (not on an un-deduplicated
             // `Kept` invariant failure, which may turn out to be a `Seen` duplicate whose
@@ -2150,7 +2199,7 @@ fn run_expand_job<'p>(
                 || pr.fault.is_some()
                 || pr.interned_fresh
                 || (pr.count == 0 && prog.check_deadlock)
-                || pr.entries.iter().any(|e| match e {
+                || pr.out.entries.iter().any(|e| match e {
                     SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
                     SuccEntry::Pruned {
                         inv_breach,
@@ -2162,7 +2211,7 @@ fn run_expand_job<'p>(
             if stopped {
                 job.earliest_stop.fetch_min(idx, Ordering::Relaxed);
             }
-            *job.results[idx].lock().expect("result slot") = Some(pr);
+            finish(idx, pr);
         }
     }
 }
@@ -2172,13 +2221,14 @@ fn expand_one_parent<'p>(
     m: &Machine<'p>,
     prog: &'p Program,
     props: &crate::live::ResolvedProps<'p>,
-    perms: &[HashMap<Atom, Value>],
+    perms: &Permutations,
     atoms: &[Atom],
     base_ranked: usize,
     buf: &mut Vec<Option<Value>>,
     parent_wire: &[u8],
     depth: u64,
     check_invs_on_kept: bool,
+    out: Successors,
 ) -> ParentResult {
     let s = match decode_state(
         parent_wire,
@@ -2190,14 +2240,7 @@ fn expand_one_parent<'p>(
     ) {
         Ok(s) => s,
         Err(f) => {
-            return ParentResult {
-                buf: Vec::new(),
-                count: 0,
-                entries: Vec::new(),
-                next_error: None,
-                fault: Some(fault_to_send(m, f)),
-                interned_fresh: false,
-            };
+            return ParentResult::stopped(out, fault_to_send(m, f));
         }
     };
     // Restore TLC's `Listed` marker on filters kept inside a state only when no VIEW is in
@@ -2205,9 +2248,8 @@ fn expand_one_parent<'p>(
     // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
     if prog.plan.view.is_some() && s.iter().any(value_holds_filter) {
         return ParentResult {
-            buf: Vec::new(),
+            out,
             count: 0,
-            entries: Vec::new(),
             next_error: None,
             fault: None,
             interned_fresh: true,
@@ -2217,9 +2259,11 @@ fn expand_one_parent<'p>(
         s.iter().for_each(value::fingerprinted);
     }
 
-    let mut wbuf = Vec::with_capacity(256);
+    let Successors {
+        buf: mut wbuf,
+        mut entries,
+    } = out;
     let mut count = 0u64;
-    let mut entries = Vec::new();
     let mut fresh = false;
     let mut next_admit_bytes = 1usize << 20;
     let mut next_admit_entries = 4096usize;
@@ -2245,6 +2289,7 @@ fn expand_one_parent<'p>(
                 }
                 next_admit_entries = entries.len().saturating_add(4096);
             }
+            let action = ActionId::of(act.split());
             let kept = match worker_judge(m, &s, t.st(), depth + 1, known) {
                 Ok(WorkerInModel::Kept) => true,
                 Ok(WorkerInModel::Pruned) => false,
@@ -2257,13 +2302,11 @@ fn expand_one_parent<'p>(
                             Some(st..wbuf.len())
                         })
                         .collect();
-                    let label = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
                     entries.push(SuccEntry::ConstraintBroken {
-                        action: act.name.to_string(),
+                        action,
                         message: CheckError::NonBoolean(why),
                         cause: NextCause::ConstraintNotBoolean(by),
                         vars,
-                        label,
                     });
                     return Ok(false);
                 }
@@ -2277,19 +2320,16 @@ fn expand_one_parent<'p>(
                             Some(st..wbuf.len())
                         })
                         .collect();
-                    let label = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
                     entries.push(SuccEntry::ConstraintBroken {
-                        action: act.name.to_string(),
+                        action,
                         message,
                         cause,
                         vars,
-                        label,
                     });
                     return Ok(false);
                 }
             };
 
-            let action_lbl = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
             let mut stop_now = false;
             if kept {
                 let derived = fingerprint::state_key(m, prog, perms, State::Held(t), depth + 1)?;
@@ -2327,7 +2367,7 @@ fn expand_one_parent<'p>(
                     state,
                     derived_key,
                     hash,
-                    action: action_lbl,
+                    action,
                     inv_breach,
                     act_prop,
                 });
@@ -2348,7 +2388,7 @@ fn expand_one_parent<'p>(
                 };
                 entries.push(SuccEntry::Pruned {
                     state,
-                    action: action_lbl,
+                    action,
                     inv_breach,
                     act_prop,
                 });
@@ -2373,9 +2413,8 @@ fn expand_one_parent<'p>(
         Ok(extra) => {
             count += extra;
             ParentResult {
-                buf: wbuf,
+                out: Successors { buf: wbuf, entries },
                 count,
-                entries,
                 next_error: None,
                 fault: None,
                 interned_fresh: fresh,
@@ -2388,9 +2427,8 @@ fn expand_one_parent<'p>(
             }
             if f.fault.is_refusal() {
                 return ParentResult {
-                    buf: wbuf,
+                    out: Successors { buf: wbuf, entries },
                     count,
-                    entries,
                     next_error: None,
                     fault: Some(fault_to_send(m, f.fault)),
                     interned_fresh: fresh,
@@ -2399,34 +2437,24 @@ fn expand_one_parent<'p>(
             let (message, cause) =
                 CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)
                     .expect("refusals returned above");
-            let (partial_vars, partial_label) = match f.partial {
-                Some(p) => (
-                    Some(
-                        p.vars
-                            .iter()
-                            .map(|opt| {
-                                opt.as_ref().map(|v| {
-                                    let st = wbuf.len();
-                                    encode_value(&mut wbuf, v, base_ranked, &mut fresh);
-                                    st..wbuf.len()
-                                })
-                            })
-                            .collect(),
-                    ),
-                    Some(encode_label(&mut wbuf, &p.label, base_ranked, &mut fresh)),
-                ),
-                None => (None, None),
-            };
+            let partial = f.partial.map(|p| {
+                let vars = p.vars.iter().map(|v| {
+                    v.as_ref().map(|v| {
+                        let st = wbuf.len();
+                        encode_value(&mut wbuf, v, base_ranked, &mut fresh);
+                        st..wbuf.len()
+                    })
+                });
+                (vars.collect(), ActionId::of(p.label.split))
+            });
             ParentResult {
-                buf: wbuf,
+                out: Successors { buf: wbuf, entries },
                 count,
-                entries,
                 next_error: Some(SendBroken {
-                    action: f.action.map(|a| a.to_string()),
+                    action: f.split.map(ActionId::of),
                     message,
                     cause,
-                    partial_vars,
-                    partial_label,
+                    partial,
                 }),
                 fault: None,
                 interned_fresh: fresh,
@@ -2559,7 +2587,7 @@ fn run_inv_job<'a>(
     base_ranked: usize,
     job: &InvJob,
 ) {
-    let n = job.state_ranges.len();
+    let n = job.states.ranges.len();
     let chunk = if n < 64 { 8 } else { 16 };
     loop {
         let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
@@ -2571,7 +2599,7 @@ fn run_inv_job<'a>(
             if idx > job.earliest_fail.load(Ordering::Relaxed) {
                 return;
             }
-            let wire = &job.states_buf[job.state_ranges[idx].clone()];
+            let wire = &job.states.buf[job.states.ranges[idx].clone()];
             let res = match decode_state(
                 wire,
                 None,
@@ -2985,7 +3013,7 @@ mod tests {
             else {
                 panic!("{sy} {extra}: expected a search");
             };
-            assert_eq!(started.perms.len(), group, "{sy} {extra}");
+            assert_eq!(started.perms.moves().count(), group, "{sy} {extra}");
             let pool = ParPool::new(&m, &prog, &started.perms, &Limits::default(), None);
             assert_eq!(pool.map(|p| p.handles.len()), Some(2), "{sy} {extra}");
         }

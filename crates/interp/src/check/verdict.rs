@@ -1,0 +1,589 @@
+//! How a check ended, and the errors TLC raises on the way
+
+use serde_json::Value as Json;
+use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::KeepCallStack;
+use warpspec_abi::wire::claim;
+use warpspec_sema::hir::Expr;
+use warpspec_tableau::frontend::TableauError;
+use warpspec_value::TlcException;
+
+use crate::error::{Fault, R, TlcError};
+use crate::load::Program;
+use crate::{EvaluationDiagnostic, ShownState, SpecLoc};
+
+/// A failure and its original TLC exception, when evaluation raised one
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckError {
+    /// Evaluation raised this exception
+    Raised(TlcError),
+    /// No member of the domain satisfied the CHOOSE predicate
+    NoChoice(String),
+    /// A predicate returned a value other than TRUE or FALSE
+    NonBoolean(String),
+    /// A state was missing one or more assignments
+    Incomplete(String),
+    /// TLC could not print a value it tried to fingerprint
+    Unprintable(String),
+}
+
+impl CheckError {
+    // the call-stack tool can attach the source of a value to the same evaluation error
+    pub(super) fn replayed_as(&self, replay: &Self) -> bool {
+        self == replay
+            || matches!((self, replay), (Self::Raised(TlcError::Eval(a)), Self::Raised(TlcError::Sourced(b))) if a == b)
+    }
+
+    /// The exception TLC catches on replay, absent for an incomplete assignment
+    pub fn exception(&self) -> Option<TlcException> {
+        match self {
+            Self::Raised(error) => error.class().tlc_exception(),
+            Self::NonBoolean(_) | Self::NoChoice(_) => Some(TlcException::Runtime),
+            Self::Incomplete(_) => None,
+            Self::Unprintable(_) => Some(TlcException::Fingerprint),
+        }
+    }
+
+    pub(crate) fn non_boolean(at: &str) -> Self {
+        Self::NonBoolean(format!(
+            "TLC expected a boolean value, but did not find one. {at}"
+        ))
+    }
+
+    pub(super) fn predicate(prog: &Program, expr: &Expr, fallback: &str) -> Self {
+        let location = prog.check_locations.get(&expr.id());
+        Self::non_boolean(location.map_or(fallback, String::as_str))
+    }
+
+    pub(crate) fn raised(f: Fault) -> R<Self> {
+        f.into_deferred()
+            .map(Self::Raised)
+            .map_err(|r| r.into_fault())
+    }
+
+    pub(crate) fn generation(f: Fault, partial: bool, composed: bool) -> R<(Self, NextCause)> {
+        let error = f.into_deferred().map_err(|r| r.into_fault())?;
+        let cause = match error {
+            TlcError::Eval(_)
+            | TlcError::Method(_)
+            | TlcError::Sourced(_)
+            | TlcError::Undefined(_) => {
+                if partial {
+                    return Ok((Self::Incomplete(error.to_string()), NextCause::Incomplete));
+                }
+                NextCause::Eval
+            }
+            TlcError::Module(_) | TlcError::Arithmetic(..) | TlcError::EmptySequence(_)
+                if composed =>
+            {
+                NextCause::Composed
+            }
+            TlcError::Module(_) | TlcError::Arithmetic(..) | TlcError::EmptySequence(_) => {
+                NextCause::Module
+            }
+            TlcError::Overflow(_) => NextCause::Overflow,
+            TlcError::Assert(_) => NextCause::Assert,
+        };
+        Ok((Self::Raised(error), cause))
+    }
+
+    pub(crate) fn constraint(f: Fault, by: Pruner) -> R<(Self, NextCause)> {
+        let error = f.into_deferred().map_err(|r| r.into_fault())?;
+        let cause = match error {
+            TlcError::Eval(_)
+            | TlcError::Method(_)
+            | TlcError::Sourced(_)
+            | TlcError::Undefined(_) => NextCause::ConstraintEval(by),
+            TlcError::Module(_) | TlcError::Arithmetic(..) | TlcError::EmptySequence(_) => {
+                NextCause::ConstraintModule(by)
+            }
+            TlcError::Overflow(_) => NextCause::ConstraintOverflow(by),
+            TlcError::Assert(_) => NextCause::ConstraintAssert(by),
+        };
+        Ok((Self::Raised(error), cause))
+    }
+}
+
+impl std::ops::Deref for CheckError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Raised(error) => error.message(),
+            Self::NoChoice(message)
+            | Self::NonBoolean(message)
+            | Self::Incomplete(message)
+            | Self::Unprintable(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+/// How a search ended
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Passed,
+    /// Init populated the queue but TLC has no action to expand it with
+    NoNextAction,
+    /// A state falsifies an invariant, or a PROPERTY's `[]P`
+    Violated {
+        invariant: String,
+    },
+    /// Evaluating an invariant raised an error TLC raises too, on an initial state or a
+    /// later one, which TLC tells apart by its exit code
+    InvariantError {
+        invariant: String,
+        message: CheckError,
+        at: InvariantErrorAt,
+    },
+    Deadlock,
+    /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
+    PropertyViolated {
+        kind: PropertyKind,
+        property: String,
+    },
+    /// Computing a successor raised an error TLC raises too, in the named action
+    NextError {
+        action: Option<String>,
+        message: CheckError,
+        cause: NextCause,
+        /// Whether TLC's liveness step on the state it was expanding left its replay of the
+        /// state to run, which decides the exit
+        keep_call_stack: KeepCallStack,
+        /// The error came before Next generated any successor of the state, with deadlock
+        /// checking, so TLC checked the state for a deadlock too, which without `-continue`
+        /// prints nothing more but runs the POSTCONDITIONs over the trace to it
+        then_deadlocked: bool,
+    },
+    /// Evaluating the named liveness atom raised an error TLC raises too, as its liveness
+    /// step checked the temporal PROPERTYs and the fairness on a state it expanded: TLC
+    /// stops there, exiting 14 for a false Assert and 255 for another
+    LivenessError {
+        atom: String,
+        error: TlcError,
+        stacked: bool,
+    },
+    /// Computing the initial states raised an error TLC raises too
+    InitError {
+        message: CheckError,
+        /// What raised it, which decides whether the search's totals are TLC's
+        at: InitStep,
+    },
+    /// An ASSUME is false or fails to evaluate, in TLC's words
+    Assumption {
+        message: String,
+        error: Option<(String, CheckError)>,
+    },
+    /// A temporal PROPERTY fails on the behavior the lasso shows
+    LivenessViolated {
+        property: String,
+        lasso: Lasso,
+    },
+    /// Evaluating a PROPERTY's state predicate, the named atom, on an initial state raised an
+    /// error TLC raises too, which stops it inside Init (exit 75) with TLC's totals there, as
+    /// an invariant's error does; TLC prints no state with it
+    InitPropertyError {
+        atom: String,
+        message: CheckError,
+        totals: InitTotals,
+    },
+    /// Evaluating a temporal PROPERTY's state predicate, the named atom, on an initial state
+    /// raised an error (`LiveCheck.addInitState`), and TLC's second pass over Init finished
+    /// without raising another error, exiting 255 and optionally reporting a false check met
+    /// on the second pass
+    InitTemporalError {
+        atom: String,
+        error: TlcError,
+        reported: Option<InitReported>,
+        totals: InitTotals,
+    },
+    /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a step raised an error, which TLC
+    /// reports as that property's failure (exit 13 in simulation; in BFS, exits by `cause`
+    /// unless the liveness step cleared `keep_call_stack`)
+    ActionPropertyError {
+        property: String,
+        message: CheckError,
+        cause: NextCause,
+        keep_call_stack: KeepCallStack,
+    },
+    /// TLC rejected the temporal formula before checking states (exit 255)
+    TemporalError {
+        property: String,
+        failure: TableauError,
+    },
+    /// TLC stopped with a general/stack-overflow error processing the specification before
+    /// computing initial states (exit 255)
+    SpecError {
+        message: String,
+    },
+    /// `--continue` explored every reachable state and recorded one or more failure kinds
+    Continued(Vec<crate::diag::ContinueFailure>),
+}
+
+/// A liveness counterexample: a behavior that runs through `stem` states into a cycle of
+/// `cycle` states it repeats forever, as TLC prints it and as the runner's JSON
+/// (`{"stem", "cycle", "back_to"}`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lasso {
+    pub stem: u64,
+    /// At least 1: a cycle of one state stutters there
+    pub cycle: u64,
+    pub text: String,
+    pub json: Json,
+}
+
+impl Lasso {
+    /// The action TLC shows closing the cycle (`Back to state`): the call with its arguments
+    /// where the step was a parameterized action's, as every trace row shows it
+    pub fn back_action(&self) -> Option<&str> {
+        let back = &self.json["back_to"];
+        back.get("call").unwrap_or(&back["action"]).as_str()
+    }
+}
+
+/// Where evaluating an invariant raised an error, which decides TLC's exit code and totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvariantErrorAt {
+    /// An initial state, which TLC reports as an error computing the initial states (exit
+    /// 75), with TLC's totals there
+    Initial(InitTotals),
+    /// A successor, after which TLC replays the step it came from
+    Successor(Replay),
+}
+
+/// What TLC's replay of a step met. Once an invariant fails to evaluate on a successor, TLC
+/// generates the successors of the state it came from again with its call-stack tool, to
+/// place the error (`ModelChecker.doNext`), with the visited set it has: it checks the
+/// invariants of each successor it has not seen, adding it to the distinct states and
+/// queueing it, and every step's `[][A]_v`, and the first error it raises gives the exit
+pub use warpspec_abi::check_order::ReplayOutcome as Replay;
+
+/// A false check TLC reports during its second pass over Init after a temporal state
+/// predicate raised an error in `LiveCheck.addInitState`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitReported {
+    /// The named invariant
+    Invariant(String),
+    /// The named PROPERTY's initial-state conjunct
+    Property(String),
+}
+
+/// Where computing the initial states raised an error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitStep {
+    /// Evaluating the initial predicate, where TLC stops with its totals so far
+    Predicate,
+    /// An initial state Init left with a variable unassigned, where TLC exits 255 with code
+    /// 2102, the partial state (`null` where unassigned), and no closing totals
+    Incomplete,
+    /// Checking an initial state whose value TLC cannot print (such as an unsorted set
+    /// enumeration whose members do not compare): `ModelChecker.modelCheck` calls
+    /// `errState.toString()`, throwing an uncaught `RuntimeException` with exit 255 and no
+    /// closing totals
+    Unprintable,
+    /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, with TLC's
+    /// totals there
+    State(InitTotals),
+}
+
+/// Where TLC reports a failure during initial state generation
+#[derive(Clone, Debug, PartialEq)]
+pub enum InitialContext {
+    /// The initial predicate or a module exception without a state attachment
+    Predicate,
+    /// TLC reports the error with the initial state it was checking
+    AtState(ShownState),
+}
+
+/// TLC's second pass over a failed initial predicate
+#[derive(Clone, Debug, PartialEq)]
+pub enum InitDiagnostic {
+    /// A non-boolean conjunct, before or after all variables were assigned
+    Predicate {
+        message: String,
+        stack: Vec<SpecLoc>,
+        nested: bool,
+        prints: Vec<Vec<String>>,
+    },
+    /// Output repeated by CallStackTool when evaluating Init raises an exception
+    Evaluation {
+        context: Box<InitialContext>,
+        diagnostic: EvaluationDiagnostic,
+        prints: Vec<Vec<String>>,
+    },
+    /// An initial value failed to fingerprint after Init produced the state
+    Fingerprint {
+        state: String,
+        source: crate::load::FingerprintSource,
+    },
+}
+
+/// The totals TLC closes with after an error checking an initial state. TLC prints the
+/// error, computes the initial states again with the tool that places errors, counting them
+/// from 0, and stops that second pass where the error is raised again. An error a composite
+/// value's operation raises there, on a value the expression built (membership in a set
+/// enumeration written in place), it raises as a `FingerprintException`, which it goes past,
+/// counting every initial state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitTotals {
+    /// The states counted up to the error, the distinct ones kept and queued
+    SoFar,
+    /// Replay counted more generated states after the error. The distinct and queued
+    /// counts still stop at the error
+    Replayed(u64),
+    /// Not ones the interpreter knows: it cannot tell whether TLC raises the error as a
+    /// `FingerprintException`, and the initial states past it change the count
+    Unknown,
+}
+
+/// What kind of error TLC raises checking an initial state, which decides its totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Raised {
+    /// TLC's own error, such as comparing values of different kinds, which TLC may raise as a
+    /// `FingerprintException` where a composite value's operation raises it, which the
+    /// interpreter does not tell apart
+    Tlc,
+    /// A Java method boundary prevents the error from counting later initial states
+    Method,
+    /// TLC's own error raised inside an operation of a composite value the expression built
+    /// ([`Fault::Sourced`]), which TLC's second pass raises as a `FingerprintException`
+    Sourced,
+    /// An undefined identifier or unassigned primed variable (`EC.TLC_EVAL_ID_UNDEFINED`, 2280),
+    /// which TLC exits 151 for on an initial liveness atom
+    Undefined,
+    /// A standard module's error, such as `x \div 0`, which those operations never raise as a
+    /// `FingerprintException`, as their operands are values already
+    Module,
+    /// A standard module's integer overflow (`Fault::Overflow`), a module error on a step
+    Overflow,
+    /// A false `Assert`, which TLC raises with its own code (exit 14), and never as a
+    /// `FingerprintException` either
+    Assert,
+    /// An invariant or an initial state's CONSTRAINT whose value is no Boolean, which TLC
+    /// finds testing the value it got, past any operation that could raise a
+    /// `FingerprintException`
+    NotBoolean,
+    /// [`Raised::Tlc`] that TLC's second pass over Init raises outside any value's source,
+    /// as a `RuntimeException` that stops the pass there; only that pass tells it apart
+    Runtime,
+}
+
+impl Raised {
+    /// The kind of error `f` is, none for a fault TLC does not raise
+    pub(crate) fn of(f: &Fault) -> Option<Raised> {
+        use warpspec_value::FaultClass;
+        let class = f.class();
+        if matches!(f, Fault::Method(_)) {
+            return Some(Self::Method);
+        }
+        Some(match class.tlc_exception()? {
+            TlcException::Fingerprint => Self::Sourced,
+            TlcException::Runtime if class == FaultClass::Undefined => Self::Undefined,
+            TlcException::Runtime => Self::Tlc,
+            TlcException::Eval if class == FaultClass::Overflow => Self::Overflow,
+            TlcException::Eval if class == FaultClass::Assert => Self::Assert,
+            TlcException::Eval => Self::Module,
+        })
+    }
+
+    /// The class of TLC's exception, which gives the exit where TLC's replay raises it; none
+    /// for a value that is no Boolean, which TLC finds past the evaluation
+    pub(crate) fn kind(self) -> Option<RaisedKind> {
+        match self {
+            Raised::Method
+            | Raised::Tlc
+            | Raised::Sourced
+            | Raised::Undefined
+            | Raised::Runtime => Some(RaisedKind::Core),
+            Raised::Module | Raised::Overflow => Some(RaisedKind::Module),
+            Raised::Assert => Some(RaisedKind::Assert),
+            Raised::NotBoolean => None,
+        }
+    }
+
+    /// The class a compiled claim states this error by, which names an undefined identifier
+    /// apart from the core errors [`Raised::kind`] counts it with
+    pub(crate) fn claimed(self) -> Option<RaisedKind> {
+        match self {
+            Raised::Undefined => Some(RaisedKind::Undefined),
+            _ => self.kind(),
+        }
+    }
+
+    /// Whether TLC reports this error checking an initial state with that state, as
+    /// `EC.TLC_INITIAL_STATE` (2102) "While working on the initial state", rather than alone
+    /// (1000): `ModelChecker.modelCheck` prints a standard module's `EvalException` and a
+    /// false `Assert` without it
+    pub(super) fn at_state(self) -> bool {
+        match self {
+            Raised::Method
+            | Raised::Tlc
+            | Raised::Sourced
+            | Raised::Undefined
+            | Raised::Runtime
+            | Raised::NotBoolean => true,
+            Raised::Module | Raised::Overflow | Raised::Assert => false,
+        }
+    }
+
+    /// TLC's totals for this error raised on the `k`th initial state, where Init gives
+    /// `all` initial states, none when the interpreter could not compute them all
+    pub(super) fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
+        match (self, all) {
+            (
+                Raised::Method
+                | Raised::Undefined
+                | Raised::Module
+                | Raised::Overflow
+                | Raised::Assert
+                | Raised::NotBoolean
+                | Raised::Runtime,
+                _,
+            ) => InitTotals::SoFar,
+            // replay changes the reported count only if it visits another state
+            (Raised::Sourced | Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
+            (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
+            (Raised::Sourced | Raised::Tlc, _) => InitTotals::Unknown,
+        }
+    }
+
+    /// Whether TLC's totals for this error may count the initial states past it
+    pub(super) fn counts_past(self) -> bool {
+        !matches!(
+            self,
+            Raised::Method
+                | Raised::Module
+                | Raised::Overflow
+                | Raised::Assert
+                | Raised::NotBoolean
+                | Raised::Runtime
+        )
+    }
+}
+
+/// What raised a [`Verdict::NextError`], which decides TLC's exit code and what its trace
+/// ends with
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NextCause {
+    /// An error evaluating Next (TLC's exit 75), traced up to the state it was expanding
+    Eval,
+    /// A standard-module `EvalException` evaluating Next or VIEW on a successor (TLC's exit
+    /// 255), traced up to the state it was expanding
+    Module,
+    /// A standard-module `EvalException` inside an action composition `A \cdot B` (TLC's exit
+    /// 255), traced up to the state it was expanding
+    Composed,
+    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers (exit 255)
+    Overflow,
+    /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
+    Assert,
+    /// A successor Next left with a variable unassigned (exit 75), traced up to that
+    /// successor, `null` where unassigned
+    Incomplete,
+    /// A CONSTRAINT or ACTION_CONSTRAINT whose value on a successor is not a Boolean (exit 75),
+    /// traced up to that successor
+    ConstraintNotBoolean(Pruner),
+    /// A false Assert evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor (exit 14),
+    /// traced up to that successor
+    ConstraintAssert(Pruner),
+    /// An error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor that TLC raises as
+    /// a `RuntimeException` (exit 75), traced up to that successor
+    ConstraintEval(Pruner),
+    /// A standard-module `EvalException` evaluating a CONSTRAINT or ACTION_CONSTRAINT on a
+    /// successor (exit 255), traced up to that successor
+    ConstraintModule(Pruner),
+    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers (exit 255)
+    ConstraintOverflow(Pruner),
+}
+
+/// Which of the cfg's checks on a successor raised an error, CONSTRAINT or ACTION_CONSTRAINT
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pruner {
+    Constraint,
+    ActionConstraint,
+}
+
+impl Pruner {
+    pub(crate) fn kind(self) -> claim::ConstraintKind {
+        match self {
+            Self::Constraint => claim::ConstraintKind::State,
+            Self::ActionConstraint => claim::ConstraintKind::Action,
+        }
+    }
+}
+
+impl NextCause {
+    /// The exception class TLC records for the step, independent of the encoding width
+    pub fn raised(self) -> RaisedKind {
+        match self {
+            Self::Assert | Self::ConstraintAssert(_) => RaisedKind::Assert,
+            Self::Module
+            | Self::Composed
+            | Self::Overflow
+            | Self::ConstraintModule(_)
+            | Self::ConstraintOverflow(_) => RaisedKind::Module,
+            Self::Eval
+            | Self::Incomplete
+            | Self::ConstraintEval(_)
+            | Self::ConstraintNotBoolean(_) => RaisedKind::Core,
+        }
+    }
+
+    /// Whether TLC raises it computing a successor before Next generated it, so a state that
+    /// generated none before it is one TLC checks for a deadlock too: not a successor Next left
+    /// incomplete, nor a CONSTRAINT's error on one it generated
+    pub(crate) fn raised_before_deadlock(self) -> bool {
+        self != Self::Incomplete && self.pruner().is_none()
+    }
+
+    /// The CONSTRAINT or ACTION_CONSTRAINT that raised it on a successor, which TLC traces up
+    /// to that successor; none for an error computing the successor itself
+    pub fn pruner(self) -> Option<Pruner> {
+        match self {
+            Self::ConstraintNotBoolean(p)
+            | Self::ConstraintAssert(p)
+            | Self::ConstraintEval(p)
+            | Self::ConstraintModule(p)
+            | Self::ConstraintOverflow(p) => Some(p),
+            Self::Eval
+            | Self::Module
+            | Self::Composed
+            | Self::Overflow
+            | Self::Assert
+            | Self::Incomplete => None,
+        }
+    }
+
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT raised it on a successor
+    pub fn constraint(self) -> bool {
+        self.pruner().is_some()
+    }
+}
+
+/// What part of a PROPERTY a [`Verdict::PropertyViolated`] names
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyKind {
+    /// A state predicate the PROPERTY conjoins, false on an initial state
+    Initial,
+    /// A `[][A]_v` the PROPERTY conjoins, false on a step
+    Action,
+    /// A safety-temporal PROPERTY (`L :: []P`, `[]~<>P`, `~<>P`, `[][]P`, `[](P => []Q)`,
+    /// etc.) whose violation TLC detects mid-BFS during `LiveCheck.addNextState` (exit 12
+    /// with a finite trace)
+    SafetyTemporal,
+}
+
+impl PropertyKind {
+    /// The kind as the runner's JSON names it
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Action => "action",
+            Self::SafetyTemporal => "safety_temporal",
+        }
+    }
+}

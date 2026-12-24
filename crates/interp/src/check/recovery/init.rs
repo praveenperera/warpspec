@@ -1,0 +1,753 @@
+//! TLC's second pass over Init, which places the error the first one met
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use warpspec_abi::RaisedKind;
+
+use crate::DiagnosticStack;
+use crate::action::{Act, NextFault, Sink, Succ, enumerate_init};
+use crate::diagnostic::{DiagnosticPass, EvaluationDiagnostic, Thrown};
+use crate::early::Known;
+use crate::error::{Fault, R, TlcError};
+use crate::eval::{Machine, St, Stage};
+use crate::fingerprint::State;
+use crate::list::List;
+use crate::memory::BudgetedVec;
+use crate::value::{self, Value};
+
+use crate::check::dfid;
+use crate::check::failure::recovery;
+use crate::check::initial::{InitAtomError, InitialSite};
+use crate::check::judge::{Breach, Checks, InModel, scan_invariants};
+use crate::check::recovery::render::Head;
+use crate::check::report::Trace;
+use crate::check::search::Search;
+use crate::check::store::Admitted;
+use crate::check::verdict::{
+    CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
+    InvariantErrorAt, PropertyKind, Raised, Verdict,
+};
+use crate::check::witness::{Evidence, mismatch};
+
+pub(in crate::check) enum InitReplay {
+    Evaluation(TlcError),
+    Check {
+        site: InitialSite,
+        /// Whether Pass 1 stored this state in the seen set (not pruned by CONSTRAINT)
+        stored: bool,
+        fault: CheckError,
+        context: Box<InitialContext>,
+    },
+    Live {
+        error: InitAtomError,
+        first: usize,
+        tableau_prints: Vec<Range<usize>>,
+    },
+}
+
+/// How TLC's second pass over Init raises an error, as far as the interpreter can tell
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replayed {
+    /// The pass raises it as this kind
+    Known(Raised),
+    /// An operation on a value whose source the interpreter does not track, which TLC raises
+    /// as a `FingerprintException` (going past it) only when the pass built that value
+    UnknownSource,
+}
+
+/// How a diagnostic pass with TLC's call-stack tool raises an error of kind `raised`, from
+/// where the replay placed it: an operation on a value the pass built raises a
+/// `FingerprintException` (which TLC's second pass over Init goes past, counting every initial
+/// state), and an error raised outside any value's source, the evaluator's own included, is
+/// raised where it is. An error the replay did not place is of unknown source
+fn replayed(raised: Raised, thrown: Option<Thrown>) -> Replayed {
+    match (raised, thrown) {
+        (Raised::Sourced, _) | (Raised::Tlc, Some(Thrown::Fingerprint)) => {
+            Replayed::Known(Raised::Sourced)
+        }
+        (Raised::Tlc, Some(Thrown::UnknownSource) | None) => Replayed::UnknownSource,
+        (Raised::Tlc, Some(Thrown::Nested)) => Replayed::Known(Raised::Runtime),
+        (
+            Raised::Method
+            | Raised::Undefined
+            | Raised::Module
+            | Raised::Overflow
+            | Raised::Assert
+            | Raised::NotBoolean
+            | Raised::Runtime,
+            _,
+        ) => Replayed::Known(raised),
+    }
+}
+
+/// The error that stops the second pass checking an initial state, or that it goes past
+enum Pass2 {
+    Unprintable(String),
+    InitError(CheckError, Raised),
+    AtomError {
+        atom: String,
+        message: CheckError,
+        raised: Raised,
+    },
+    InvError {
+        k: usize,
+        state: List<Value>,
+        pruned: bool,
+        message: CheckError,
+        raised: Raised,
+    },
+    InitPropError {
+        k: usize,
+        message: CheckError,
+        raised: Raised,
+    },
+}
+
+/// How far TLC's second pass over Init got
+struct SecondPass {
+    /// Whether Init gives all its states before any is checked, as under `--dfid`
+    batch: bool,
+    /// The lines printed before the pass
+    prints_before: usize,
+    generated: u64,
+    /// The states counted so far by a pass that went past an error
+    past: Option<u64>,
+    stop: Option<Pass2>,
+    /// Where the pass placed the error of the check it repeats
+    placed: Option<EvaluationDiagnostic>,
+    /// The state the pass found failing a check
+    reported: Option<(InitReported, List<Value>)>,
+    /// Whether the source of an error the pass went past is unknown
+    unknown_source: bool,
+}
+
+impl SecondPass {
+    fn new(batch: bool, prints_before: usize) -> SecondPass {
+        SecondPass {
+            batch,
+            prints_before,
+            generated: 0,
+            past: None,
+            stop: None,
+            placed: None,
+            reported: None,
+            unknown_source: false,
+        }
+    }
+
+    /// [`replayed`] in this pass, which goes past an error of unknown source as if it were a
+    /// `FingerprintException`, noting it so the pass can tell afterwards whether the source
+    /// changed TLC's answer
+    fn replayed(&mut self, m: &Machine<'_>, raised: Raised) -> Raised {
+        match replayed(raised, m.thrown()) {
+            Replayed::Known(r) => r,
+            Replayed::UnknownSource => {
+                self.unknown_source = true;
+                Raised::Sourced
+            }
+        }
+    }
+
+    /// Stops the pass at `stop`. Like the methods below, it returns whether the pass goes on
+    fn stop_at(&mut self, stop: Pass2) -> bool {
+        self.stop = Some(stop);
+        false
+    }
+
+    /// Stops the pass at `stop`, or goes past it where TLC does on an error of kind `raised`
+    fn raise(&mut self, raised: Raised, stop: Pass2) -> bool {
+        self.stop = Some(stop);
+        if raised.counts_past() {
+            self.past = Some(self.generated);
+        }
+        raised.counts_past()
+    }
+
+    /// Raises an error checking whether an initial state is in the model
+    fn init_error(&mut self, m: &Machine<'_>, f: Fault) -> R<bool> {
+        let Some(raised) = Raised::of(&f) else {
+            return Err(f);
+        };
+        let raised = self.replayed(m, raised);
+        Ok(self.raise(raised, Pass2::InitError(CheckError::raised(f)?, raised)))
+    }
+
+    /// Stops the pass at the initial state `t`, which fails `check`
+    fn report(&mut self, check: InitReported, t: &List<Value>) -> bool {
+        self.reported = Some((check, t.clone()));
+        false
+    }
+
+    /// Places the error the pass stopped at, if it did, which must be the `fault` the first
+    /// pass met at `site`
+    fn place(&mut self, m: &Machine<'_>, site: InitialSite, fault: &CheckError) -> R<()> {
+        let Some(stop) = &self.stop else {
+            return Ok(());
+        };
+        let (replayed_site, replayed_fault) = match stop {
+            Pass2::InitError(message, _) => (InitialSite::Admission, message),
+            Pass2::InvError { k, message, .. } => (InitialSite::Invariant(*k), message),
+            Pass2::InitPropError { k, message, .. } => (InitialSite::Property(*k), message),
+            Pass2::Unprintable(_) | Pass2::AtomError { .. } => {
+                return Err(Fault::Internal(
+                    "a different error checking an initial state".into(),
+                ));
+            }
+        };
+        if replayed_site != site || !fault.replayed_as(replayed_fault) {
+            return Err(Fault::Internal(
+                "a different failure replaying initial checks".into(),
+            ));
+        }
+        // a pass that goes past the error keeps pushing onto TLC's frozen stack
+        // an error of unknown source counts as TLC's only if no state follows it,
+        // where TLC stops there with nothing pushed
+        self.placed = Some(match self.past {
+            Some(_) if !self.unknown_source => m.diagnostic_going_on(replayed_fault),
+            Some(_) | None => m.diagnostic_at(replayed_fault),
+        });
+        Ok(())
+    }
+
+    /// TLC goes past an error of unknown source, counting every initial state after it, only
+    /// when the pass built the value it applied to, so its totals are known only where Init
+    /// gives no state after it
+    fn settle_unknown_source(&mut self, failed: bool) -> R<()> {
+        if !self.unknown_source {
+            return Ok(());
+        }
+        if failed || self.past != Some(self.generated) {
+            return Err(Fault::unsupported(
+                "an error checking an initial state, on a value whose source the \
+                 interpreter does not track, where Init gives more initial states after it \
+                 and TLC counts them only when its second pass built that value",
+            ));
+        }
+        self.past = None;
+        match self.stop.as_mut() {
+            Some(
+                Pass2::InitError(_, raised)
+                | Pass2::AtomError { raised, .. }
+                | Pass2::InvError { raised, .. }
+                | Pass2::InitPropError { raised, .. },
+            ) => *raised = Raised::Runtime,
+            Some(Pass2::Unprintable(_)) | None => {}
+        }
+        Ok(())
+    }
+}
+
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    fn replay_initial_invariants(
+        &mut self,
+        t: &List<Value>,
+        pruned: bool,
+    ) -> R<Option<(usize, Breach)>> {
+        self.m.level.set(1);
+        scan_invariants(self.m, self.props, St::Full(t), |name| {
+            let Some(cont) = &mut self.cont else {
+                return Ok(false);
+            };
+            if cont.shows_diagnostics() {
+                let trace =
+                    self.render(&[(t.clone(), None, pruned, None)], Head::Violated(name))?;
+                self.cont
+                    .as_mut()
+                    .expect("continued replay")
+                    .diagnostic(name.to_owned(), trace);
+            }
+            Ok(true)
+        })
+    }
+
+    /// CallStackTool repeats Init with the registers and seen states of the first pass
+    /// CallStackTool repeats Init with the registers and seen states of the first pass
+    /// It forces initial checks even on repeats but adds only new states to LiveCheck
+    pub(in crate::check) fn replay_init(
+        &mut self,
+        cause: InitReplay,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let batch = self.deepens();
+        if batch
+            && matches!(
+                cause,
+                InitReplay::Check {
+                    site: InitialSite::Invariant(_) | InitialSite::Property(_),
+                    stored: true,
+                    ..
+                }
+            )
+        {
+            return Err(Fault::unsupported(
+                "evaluating an initial invariant or property failed on a kept state under --dfid, \
+                 where TLC's second pass skips already-seen initial states and exits 0",
+            ));
+        }
+        let prior_level = level.len() as u64;
+        let m = self.m;
+        let mut pass = SecondPass::new(batch, m.prints.borrow().len());
+        m.start_diagnostic(DiagnosticPass::Init);
+        let res = self.run_second_pass(&mut pass, &cause, level)?;
+        if let Some(d) = pass.placed.as_mut() {
+            m.keep_frozen_pushes(d);
+        }
+        let caught = m.finish_diagnostic();
+        // a limit or the memory gate stopped the second pass, whose counts are then not TLC's
+        let res = match res {
+            Err(f) if self.stopped_short() => return Err(f.fault),
+            res => res,
+        };
+        pass.settle_unknown_source(res.is_err())?;
+        let live = match cause {
+            InitReplay::Check { context, .. } => {
+                if let Err(f) = res {
+                    return Err(f.fault);
+                }
+                let expected = if batch { prior_level } else { self.stats.queue };
+                self.settle_check(&mut pass, context, level.len() as u64 == expected)?;
+                None
+            }
+            InitReplay::Evaluation(fault) => {
+                return self.settle_evaluation(&pass, res, fault, caught);
+            }
+            InitReplay::Live {
+                error,
+                first,
+                tableau_prints,
+            } => {
+                self.drop_repeated_prints(pass.prints_before, first, tableau_prints)?;
+                Some(error)
+            }
+        };
+        self.stats.queue = if batch { 0 } else { level.len() as u64 };
+        if let Some(stop) = pass.stop.take() {
+            self.stats.generated = pass.generated;
+            let all_initial = pass.past.filter(|_| res.is_ok());
+            return self.stopped_verdict(stop, pass.generated, all_initial);
+        }
+        if let Err(f) = res {
+            return self.failed_verdict(f, pass.generated);
+        }
+        // TLC resets numberOfInitialStates before Pass 2 and increments it on every emitted
+        // initial state, including duplicates and CONSTRAINT-pruned states
+        self.stats.generated = pass.generated;
+        let error = live.ok_or_else(|| recovery("initial check did not repeat"))?;
+        self.live_verdict(error, pass.reported)
+    }
+
+    /// Enumerates Init again, rechecking each state it gives, and returns how Init itself ended
+    fn run_second_pass(
+        &mut self,
+        pass: &mut SecondPass,
+        cause: &InitReplay,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<Result<(), NextFault>> {
+        let (m, init) = (self.m, self.init);
+        let mut next = vec![None; self.prog.hir.vars.len()];
+        m.level.set(0);
+        if pass.batch {
+            let mut all = dfid::Batch::default();
+            m.enter_stage(Stage::Init);
+            let built = enumerate_init(
+                m,
+                init,
+                &mut next,
+                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
+                None,
+            );
+            m.enter_stage(Stage::Search);
+            if let Err(f) = built {
+                return Ok(Err(f));
+            }
+            let states = all.states();
+            pass.generated = states.len() as u64;
+            for (values, _) in states {
+                let t = Succ::complete(&values).ok_or_else(mismatch)?;
+                if !self.second_pass_state(pass, cause, t, level)? {
+                    break;
+                }
+            }
+            Ok(Ok(()))
+        } else {
+            let mut emit =
+                |t: Succ<'_>, _: &Act, _: &Known| self.second_pass_state(pass, cause, t, level);
+            let mut sink = Sink::new(&mut emit);
+            m.enter_stage(Stage::Init);
+            let out = enumerate_init(m, init, &mut next, &mut sink, None);
+            m.enter_stage(Stage::Search);
+            Ok(out)
+        }
+    }
+
+    /// Takes one state of the second pass, returning whether the pass goes on
+    fn second_pass_state(
+        &mut self,
+        pass: &mut SecondPass,
+        cause: &InitReplay,
+        t: Succ<'_>,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<bool> {
+        if let Some(n) = &mut pass.past {
+            if pass.batch {
+                return Ok(false);
+            }
+            *n += 1;
+            // a count cut short by a limit is not TLC's, so the limit stops the check
+            self.within_time()?;
+            return Ok(true);
+        }
+        let t = t.to_list();
+        if !pass.batch {
+            pass.generated += 1;
+        }
+        if self.prog.uses_trace {
+            let rec = self.m.state_record(&t)?;
+            *self.m.trace_prefix.borrow_mut() = Some(vec![rec]);
+        }
+        let going_on = self.recheck_initial(pass, &t, level);
+        // a callback stops enumeration with Ok(false), while Init's frames are still active
+        if let InitReplay::Check { site, fault, .. } = cause {
+            pass.place(self.m, *site, fault)?;
+        }
+        if self.prog.uses_trace {
+            *self.m.trace_prefix.borrow_mut() = None;
+        }
+        self.m.level.set(0);
+        going_on
+    }
+
+    /// Repeats the checks of initial state `t`, noting in `pass` what stops it, and returns
+    /// whether it goes on
+    fn recheck_initial(
+        &mut self,
+        pass: &mut SecondPass,
+        t: &List<Value>,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<bool> {
+        let kept = match self.in_model(None, St::Full(t), 1, &Known::NONE) {
+            Ok(InModel::Kept) => true,
+            Ok(InModel::Pruned) => false,
+            Ok(InModel::NotBoolean(_, why)) => {
+                return Ok(pass.stop_at(Pass2::InitError(why, Raised::NotBoolean)));
+            }
+            Err(f) => return pass.init_error(self.m, f),
+        };
+        if kept {
+            for v in t.iter() {
+                if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
+                    return Ok(pass.stop_at(Pass2::Unprintable(err.to_string())));
+                }
+            }
+            let derived = match self.derived_key(State::Built(t), 1) {
+                Ok(d) => d,
+                Err(f) if Raised::of(&f).is_some() && t.iter().any(value::holds_unlisted_union) => {
+                    return Ok(pass.stop_at(Pass2::Unprintable(f.to_string())));
+                }
+                Err(f) => return pass.init_error(self.m, f),
+            };
+            self.room(Some(level))?;
+            let admitted = self.admit(State::Built(t), derived, None, || None, 1)?;
+            if let Admitted::New(id) = admitted {
+                level.push_within_capacity(id);
+                if let Some(g) = &mut self.live {
+                    self.m.level.set(1);
+                    let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
+                    if let Some((atom, error)) = failed {
+                        let message = CheckError::raised(error.fault().clone())?;
+                        let raised =
+                            Raised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
+                        let stop = Pass2::AtomError {
+                            atom,
+                            message,
+                            raised,
+                        };
+                        return Ok(pass.raise(raised, stop));
+                    }
+                }
+            }
+        }
+        // the second pass runs with `forceChecks = true`, checking invariants and impliedInits
+        // on every state (seen or new, kept or pruned)
+        if self.checks != Checks::Temporal {
+            if let Some((k, breach)) = self.replay_initial_invariants(t, !kept)? {
+                return Ok(match breach {
+                    Breach::False => {
+                        let name = self.props.invariants[k].name.clone();
+                        pass.report(InitReported::Invariant(name), t)
+                    }
+                    Breach::Error { message, raised } => {
+                        let raised = pass.replayed(self.m, raised);
+                        let stop = Pass2::InvError {
+                            k,
+                            state: t.clone(),
+                            pruned: !kept,
+                            message,
+                            raised,
+                        };
+                        pass.raise(raised, stop)
+                    }
+                });
+            }
+            if let Some((k, breach)) = self.init_properties(St::Full(t))? {
+                return Ok(match breach {
+                    Breach::False => {
+                        let name = self.props.init_props[k].name.clone();
+                        pass.report(InitReported::Property(name), t)
+                    }
+                    Breach::Error { message, raised } => {
+                        let raised = pass.replayed(self.m, raised);
+                        pass.raise(raised, Pass2::InitPropError { k, message, raised })
+                    }
+                });
+            }
+        }
+        self.within_limits()?;
+        Ok(true)
+    }
+
+    /// Records how the second pass placed a failed initial check, whose counts it repeats
+    fn settle_check(
+        &self,
+        pass: &mut SecondPass,
+        context: Box<InitialContext>,
+        same_level: bool,
+    ) -> R<()> {
+        if pass.generated != self.stats.generated || !same_level {
+            return Err(Fault::Internal(
+                "different counts replaying initial checks".into(),
+            ));
+        }
+        let diagnostic = pass
+            .placed
+            .take()
+            .ok_or_else(|| Fault::Internal("an initial check that did not fail again".into()))?;
+        self.m
+            .init_diagnostic
+            .replace(Some(InitDiagnostic::Evaluation {
+                context,
+                diagnostic,
+                prints: self.m.prints.borrow_mut().split_off(pass.prints_before),
+            }));
+        Ok(())
+    }
+
+    /// The verdict of an Init whose evaluation failed with `fault`, which must fail so again
+    fn settle_evaluation(
+        &mut self,
+        pass: &SecondPass,
+        res: Result<(), NextFault>,
+        fault: TlcError,
+        caught: Option<EvaluationDiagnostic>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        // a different failure on replay can change TLC's diagnostic and exit
+        match res {
+            Err(f) if f.fault.is_refusal() => return Err(f.fault),
+            Err(f)
+                if f.partial.is_none()
+                    && TlcError::of(&f.fault).as_ref() == Some(&fault)
+                    && pass.stop.is_none() => {}
+            _ => {
+                return Err(Fault::unsupported(
+                    "Init did not repeat its evaluation error",
+                ));
+            }
+        }
+        let prints = self.m.prints.borrow_mut().split_off(pass.prints_before);
+        let mut diagnostic = self.m.init_diagnostic.borrow_mut();
+        if let Some(caught) = caught {
+            match diagnostic.as_mut() {
+                Some(InitDiagnostic::Predicate { stack, .. }) => {
+                    if let DiagnosticStack::Nested(frames) = caught.stack {
+                        *stack = frames;
+                    }
+                }
+                None => {
+                    *diagnostic = Some(InitDiagnostic::Evaluation {
+                        context: Box::new(InitialContext::Predicate),
+                        diagnostic: caught,
+                        prints: Vec::new(),
+                    })
+                }
+                _ => {}
+            }
+        }
+        match diagnostic.as_mut() {
+            Some(
+                InitDiagnostic::Predicate { prints: lines, .. }
+                | InitDiagnostic::Evaluation { prints: lines, .. },
+            ) => *lines = prints,
+            None | Some(InitDiagnostic::Fingerprint { .. }) => {
+                return Err(Fault::unsupported(
+                    "a fingerprint error while replaying Init",
+                ));
+            }
+        }
+        self.stats.generated = pass.generated;
+        Ok((
+            Verdict::InitError {
+                message: CheckError::Raised(fault),
+                at: InitStep::Predicate,
+            },
+            None,
+        ))
+    }
+
+    /// Drops what the second pass printed again of the lines from `first` to `before`. Only new
+    /// states enter the tableau, so its original lines never repeat
+    fn drop_repeated_prints(
+        &self,
+        before: usize,
+        first: usize,
+        tableau_prints: Vec<Range<usize>>,
+    ) -> R<()> {
+        let mut prints = self.m.prints.borrow_mut();
+        let mut repeated = 0;
+        let mut start = first;
+        for span in tableau_prints
+            .into_iter()
+            .chain(std::iter::once(before..before))
+        {
+            let at = before + repeated;
+            let count = span.start - start;
+            if prints.get(at..at + count) != Some(&prints[start..span.start]) {
+                return Err(Fault::unsupported(
+                    "a retry of Init that printed otherwise than its first pass",
+                ));
+            }
+            repeated += count;
+            start = span.end;
+        }
+        prints.drain(before..before + repeated);
+        Ok(())
+    }
+
+    /// The verdict of the error `stop` the second pass raised after `generated` states, where
+    /// `all` counts every initial state if the pass went past it
+    fn stopped_verdict(
+        &mut self,
+        stop: Pass2,
+        generated: u64,
+        all: Option<u64>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let verdict = match stop {
+            Pass2::Unprintable(message) => Verdict::InitError {
+                message: CheckError::Unprintable(message),
+                at: InitStep::Unprintable,
+            },
+            Pass2::InitError(message, r) => Verdict::InitError {
+                message,
+                at: InitStep::State(r.totals(generated, all)),
+            },
+            Pass2::AtomError {
+                atom,
+                message,
+                raised,
+            } => Verdict::InitPropertyError {
+                atom,
+                message,
+                totals: raised.totals(generated, all),
+            },
+            Pass2::InitPropError { k, message, raised } => Verdict::InitPropertyError {
+                atom: self.props.init_props[k].atom(),
+                message,
+                totals: raised.totals(generated, all),
+            },
+            Pass2::InvError {
+                k,
+                state,
+                pruned,
+                message,
+                raised,
+            } => {
+                let name = self.props.invariants[k].name.clone();
+                let trace =
+                    self.render(&[(state, None, pruned, None)], Head::InvariantError(&name))?;
+                let verdict = Verdict::InvariantError {
+                    invariant: name,
+                    message,
+                    at: InvariantErrorAt::Initial(raised.totals(generated, all)),
+                };
+                return Ok((verdict, Some(trace)));
+            }
+        };
+        Ok((verdict, None))
+    }
+
+    /// The verdict of a second pass whose Init failed itself, after `generated` states
+    fn failed_verdict(&mut self, f: NextFault, generated: u64) -> R<(Verdict, Option<Trace>)> {
+        match (f.fault, f.partial) {
+            (
+                Fault::Eval(message)
+                | Fault::Method(message)
+                | Fault::Sourced(message)
+                | Fault::Undefined(message),
+                Some(partial),
+            ) => {
+                let last = (Rc::from(partial.vars), None, false);
+                let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
+                // TLC's DoInitFunctor increments numOfGenStates before checking allAssigned()
+                self.stats.generated = generated + 1;
+                Ok((
+                    Verdict::InitError {
+                        message: CheckError::Incomplete(message),
+                        at: InitStep::Incomplete,
+                    },
+                    Some(t),
+                ))
+            }
+            (fault, _) if fault.is_tlc_error() => {
+                self.stats.generated = generated;
+                Ok((
+                    Verdict::InitError {
+                        message: CheckError::raised(fault)?,
+                        at: InitStep::Predicate,
+                    },
+                    None,
+                ))
+            }
+            (fault, _) => Err(fault),
+        }
+    }
+
+    /// The verdict of a temporal atom that failed on an initial state in the first pass, where
+    /// the second pass found the state in `reported` failing a check, if any
+    fn live_verdict(
+        &mut self,
+        InitAtomError { state, atom, error }: InitAtomError,
+        reported: Option<(InitReported, List<Value>)>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        // doInit retains errState for runtime and fingerprint errors, but an EvalException
+        // escapes before the functor can return its state to the model checker
+        let core = Raised::of(&error.to_fault()).and_then(Raised::kind) == Some(RaisedKind::Core);
+        // the second pass prints the state it found failing a check, past the error's own
+        let shown = match &reported {
+            Some((check, state)) => Some((
+                state.clone(),
+                match check {
+                    InitReported::Invariant(name) => Head::Violated(name),
+                    InitReported::Property(name) => Head::Property(PropertyKind::Initial, name),
+                },
+            )),
+            None if core => Some((
+                self.nodes[state as usize].state.clone(),
+                Head::InitTemporal(&atom),
+            )),
+            None => None,
+        };
+        let trace = shown
+            .map(|(state, head)| self.render(&[(state, None, false, None)], head))
+            .transpose()?;
+        let reported = reported.map(|(check, _)| check);
+        Ok((
+            Verdict::InitTemporalError {
+                atom,
+                error,
+                reported,
+                totals: InitTotals::SoFar,
+            },
+            trace,
+        ))
+    }
+}

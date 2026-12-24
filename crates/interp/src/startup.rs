@@ -28,7 +28,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 use warpspec_value::error::TlcException;
 
 use crate::action::LabelArgs;
-use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
+use crate::check::{CheckError, Permutations, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
 use crate::eval::{Binding, Ctx, Deferral, Effects, Env, Machine, RootEntry};
@@ -36,12 +36,12 @@ use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
 use crate::par::{encode_value, value_holds_opaque};
 use crate::snapshot::CompileDecline;
-use crate::value::{Atom, Value};
+use crate::value::Value;
 
 /// Inputs to checker construction after TLC has processed the configuration
 pub(crate) struct Prepared<'p> {
     pub init: Option<&'p Expr>,
-    pub perms: Vec<HashMap<Atom, Value>>,
+    pub perms: Permutations,
     pub props: ResolvedProps<'p>,
 }
 
@@ -138,7 +138,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     let prog = m.prog;
     let mut props = ResolvedProps::default();
     let mut invariants = prog.plan.invariants.iter();
-    let mut perms = Vec::new();
+    let mut perms = Permutations::default();
     let (mut state, mut action) = (Vec::new(), Vec::new());
     for step in &prog.plan.startup.steps {
         match step {
@@ -409,7 +409,7 @@ pub(crate) struct Started<'p> {
     /// What each phase of the check may do, over the PROPERTIES as startup resolved them
     pub exec: crate::uses::ExecutionPlan,
     pub under_symmetry: Option<UnderSymmetry>,
-    pub perms: Vec<HashMap<Atom, Value>>,
+    pub perms: Permutations,
 }
 
 /// How TLC's startup ended: ready to search, or with the check settled before any state

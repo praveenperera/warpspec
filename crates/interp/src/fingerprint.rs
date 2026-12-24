@@ -10,19 +10,17 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::HashMap;
-
 use warpspec_sema::hir::Expr;
 use warpspec_tlc_value::order::{self, Settled};
 
 use crate::action::Succ;
-use crate::check::{check_view_symmetry_order, min_orbit};
+use crate::check::{Permutations, check_view_symmetry_order, min_orbit};
 use crate::diagnostic::permuted_sources;
 use crate::error::R;
 use crate::eval::{Ctx, Machine, St};
 use crate::list::List;
 use crate::load::Program;
-use crate::value::{self, Atom, Budget, Items, Value};
+use crate::value::{self, Budget, Items, Value};
 
 /// A state the search checks: one it built, or a successor where the enumeration holds it,
 /// which it builds only to keep it or show it in a trace
@@ -129,7 +127,7 @@ impl StateKey {
 pub(crate) fn state_key<'p>(
     m: &Machine<'p>,
     prog: &'p Program,
-    perms: &[HashMap<Atom, Value>],
+    perms: &Permutations,
     t: State<'_>,
     level: u64,
 ) -> R<StateKey> {

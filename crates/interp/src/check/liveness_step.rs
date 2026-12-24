@@ -1,0 +1,403 @@
+//! TLC's liveness step on an expanded state, and the temporal check past a SYMMETRY
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use warpspec_abi::finalization::{self, CheckEnd};
+use warpspec_sema::hir::Expr;
+
+use crate::action::{Label, Sink, Succ};
+use crate::early::Known;
+use crate::error::{Fault, R};
+use crate::eval::{Machine, St};
+use crate::finalize::{
+    LassoStates, LivenessRecovery, TraceSteps, Unreplayed, liveness_postconditions,
+    recover_liveness,
+};
+use crate::list::List;
+use crate::live::{self, AtomFault, Expansion, Plan, Recorder, ResolvedProps, WalkReplay};
+use crate::memory::BudgetedVec;
+use crate::value::Value;
+
+use crate::check::failure::Failure;
+use crate::check::judge::{Checks, InModel};
+use crate::check::limits::Limits;
+use crate::check::recovery::CompletedDisplay;
+use crate::check::recovery::render::Head;
+use crate::check::recovery::view::ViewReplay;
+use crate::check::report::{Stats, Trace};
+use crate::check::search::Search;
+use crate::check::stop::{Stop, stop};
+use crate::check::store::{Pool, Seen};
+use crate::check::symmetry::Permutations;
+use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
+use crate::check::witness::{Evidence, Live};
+
+/// Who makes TLC's liveness step where the search records no graph for it
+pub(super) enum Unrecorded<'p> {
+    /// A second search over every state checks the temporal PROPERTIES (a SYMMETRY without
+    /// VIEW)
+    Symmetry,
+    /// The compiled search a witness replays made it, over the graph only it recorded
+    Claimed(Box<Plan<'p>>),
+}
+
+/// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
+/// orbits passed: a second search, with no SYMMETRY, that records the graph and makes no
+/// other check, under the first one's limits from `start`. It runs no effect, as it expands
+/// the states a second time, and the counts stay the first search's, as TLC's are
+pub(super) fn unreduced_liveness<'p>(
+    m: &Machine<'p>,
+    props: &ResolvedProps<'p>,
+    init: &'p Expr,
+    plan: Plan<'p>,
+    exec: crate::uses::ExecutionPlan,
+    limits: Limits,
+    start: Instant,
+) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
+    let prog = m.prog;
+    let mut s = Search {
+        init_rng: m.rng_state(),
+        m,
+        prog,
+        props,
+        init,
+        nodes: BudgetedVec::new(),
+        seen: Seen::default(),
+        pool: Pool::default(),
+        perms: Permutations::default(),
+        stats: Stats::default(),
+        limits,
+        start,
+        limit: None,
+        full: false,
+        past_slots: false,
+        since_measured: 0,
+        live: Some(Recorder::new(plan, false, exec.counters.clone())),
+        unrecorded: None,
+        exec,
+        checks: Checks::Temporal,
+        graph: None,
+        cont: None,
+        finalizing: None,
+        evidence: Live,
+        dfid: None,
+    };
+    let was = m.effects.replace(crate::eval::Effects::Deferred(
+        crate::eval::Deferral::Unreduced,
+    ));
+    let was_distinct = m.distinct.replace(None);
+    let regs = m.regs.borrow().clone();
+    let prev_diameter = m.diameter.replace(None);
+    m.level.set(0);
+    let r = s.search(&mut |_| {});
+    *m.regs.borrow_mut() = regs;
+    m.distinct.set(was_distinct);
+    m.diameter.set(prev_diameter);
+    m.effects.set(was);
+    if let Some(why) = s.limit.take() {
+        return Err(Stop::Limit(why));
+    }
+    let met = match r.map_err(stop)?.0 {
+        Verdict::Passed => None,
+        Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
+        Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
+        v => Some(format!("{v:?}")),
+    };
+    if let Some(met) = met {
+        return Err(Stop::Unsupported(format!(
+            "under the SYMMETRY, the search over every state for the temporal PROPERTIES met \
+             an error on a state the search by orbits did not stand for, which TLC never \
+             reaches: {met}"
+        )));
+    }
+    let g = s.live.as_ref().expect("the search records the graph");
+    // with no replay the graph keeps no lasso walk to recover, and the check refuses a
+    // lasso whose recovery could print or write a register
+    let found = live::check(m, g, None, live::Recovery::Rerun(&s.exec)).map_err(stop)?;
+    Ok(found.map(|f| (f.property, f.lasso, f.states)))
+}
+
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// TLC's report of a safety part of temporal `property` that the graph's trace `path`
+    /// violates: its liveness checker prints the trace as it prints a lasso with no stem,
+    /// recovering the states by running Init and Next again between the ALIAS rows, names the
+    /// property, then runs the POSTCONDITIONs, with no worker walk of the counterexample.
+    /// `claimed` names the action of each step where a claim gives the path, as only the
+    /// compiled search has the graph
+    pub(super) fn safety_temporal(
+        &mut self,
+        property: String,
+        path: &[u32],
+        claimed: Option<&[Label]>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        if let Some(g) = &mut self.graph {
+            g.stop();
+        }
+        let m = self.m;
+        let Some(g) = self.live.as_ref() else {
+            return Err(Fault::unsupported(
+                "a safety-temporal violation with no liveness graph",
+            ));
+        };
+        // TLC evaluates the properties again on the trace to name the violated one, which the
+        // interpreter does not repeat
+        self.exec
+            .property_naming()
+            .map_err(|r| Fault::unsupported(r.to_string()))?;
+        // the trace is the search's own path, so Init and Next run again along it whatever
+        // order the graph evaluated its atoms in; a graph of views recovers its concrete
+        // states without repeating what they print
+        let replayed = !g.view;
+        if !replayed {
+            self.exec
+                .unwalked_recovery()
+                .map_err(|r| Fault::unsupported(r.to_string()))?;
+        }
+        let steps = if g.view {
+            ViewReplay::new(self).safety_path(path)?
+        } else {
+            let mut steps = Vec::with_capacity(path.len());
+            for (pos, &sid) in path.iter().enumerate() {
+                let node = &self.nodes[sid as usize];
+                let label = if pos == 0 {
+                    None
+                } else if let Some(labels) = claimed {
+                    labels.get(pos - 1).cloned()
+                } else {
+                    g.edge_between(path[pos - 1], sid)
+                        .and_then(|e| g.labels[e].clone())
+                        .or_else(|| node.action.clone())
+                };
+                steps.push((node.state.clone(), label, false, None));
+            }
+            steps
+        };
+        let states: Vec<List<Value>> = steps.iter().map(|step| step.0.clone()).collect();
+        let finalizing = self
+            .finalizing
+            .as_ref()
+            .filter(|f| f.done.borrow().is_none());
+        let fin = finalizing.map(|f| &f.finalizers);
+        let lasso = finalization::Lasso::safety_prefix(
+            states.len(),
+            liveness_postconditions(fin, CheckEnd::Answered),
+        )
+        .ok_or_else(|| Fault::unsupported("an empty safety-temporal trace"))?;
+        let actions: Vec<_> = steps.iter().skip(1).map(|step| step.1.clone()).collect();
+        let trace = TraceSteps {
+            actions: &actions,
+            reported: true,
+            close: None,
+        };
+        let rp = ViewReplay::new(self);
+        let mut walked;
+        let recovery: &mut dyn LivenessRecovery = if replayed {
+            walked = WalkReplay::safety(m, g, &rp, path);
+            &mut walked
+        } else {
+            &mut Unreplayed
+        };
+        let counts = self.stop_counts();
+        match finalizing {
+            Some(f) => {
+                let prints = m.prints.borrow().len();
+                let finalized =
+                    f.finalizers
+                        .print_liveness(m, lasso, (&states, trace), counts, recovery)?;
+                *f.done.borrow_mut() = Some(CompletedDisplay {
+                    before: prints,
+                    finalized,
+                    labels: BTreeMap::new(),
+                });
+            }
+            None => recover_liveness(lasso, &states, recovery)?,
+        }
+        let kind = PropertyKind::SafetyTemporal;
+        let trace = self.render(&steps, Head::Property(kind, &property))?;
+        Ok((Verdict::PropertyViolated { kind, property }, Some(trace)))
+    }
+
+    /// TLC's liveness step on expanded state `from`, with the search to run Next again where
+    /// the step revisits a state
+    pub(super) fn liveness_step(&mut self, from: u32) -> R<Expansion> {
+        let Some(mut g) = self.live.take() else {
+            return Ok(Expansion::Complete);
+        };
+        let level = self.nodes[from as usize].level;
+        let result = g.expanded_schedule(self.m, from, level, &mut Revisit::new(self));
+        self.live = Some(g);
+        result
+    }
+
+    /// The error the claimed search met in TLC's liveness step on `from`, whose expansion the
+    /// witness has just run again
+    pub(super) fn claimed_step(&self, from: u32) -> R<Option<Expansion>> {
+        let Some(Unrecorded::Claimed(plan)) = &self.unrecorded else {
+            return Ok(None);
+        };
+        let state = &self.nodes[from as usize].state;
+        self.evidence.raised_step(self.m, plan, state)
+    }
+
+    /// TLC's liveness step on kept state `from` after failure `f` stopped its expansion:
+    /// `Worker.run` calls `doNextCheckLiveness` after every stop, a false invariant, a
+    /// deadlock or a violated `[][A]_v` too, on the successors generated so far and the
+    /// stutter, so its prints and writes follow the trace. Only a liveness retry with a call
+    /// stack suppresses the earlier failure's replay. After a failure that keeps no call
+    /// stack, that retry prints a Java call stack, a diagnostic the answer leaves out, and
+    /// evaluates the temporal PROPERTIES again, which the plan must show changes nothing
+    pub(super) fn liveness_replay(&mut self, f: &Failure, from: u32) -> R<Replay> {
+        let keeps = match f {
+            // the liveness step raised the failure itself
+            Failure::Liveness { .. } => return Ok(Replay::Quiet),
+            _ if self.cont.is_some() => return Ok(Replay::Quiet),
+            f => f.keeps_call_stack(),
+        };
+        let expanded = match &self.unrecorded {
+            // the second search over every state evaluates no liveness step on this one, so
+            // whether TLC's step there raises, prints or writes is unknown after any stop
+            Some(Unrecorded::Symmetry) => {
+                return Err(Fault::unsupported(
+                    "the liveness step after a stop under SYMMETRY needs the reduced graph",
+                ));
+            }
+            Some(Unrecorded::Claimed(plan)) => {
+                let state = &self.nodes[from as usize].state;
+                self.evidence.stopped_step(self.m, plan, state)?
+            }
+            None if self.live.is_none() => return Ok(Replay::Quiet),
+            None => {
+                let m = self.m;
+                let before = m.prints.borrow().len();
+                let expanded = self.liveness_step(from)?;
+                // TLC prints them after the trace and its finalizers, before the call-stack
+                // replay
+                m.liveness_prints
+                    .replace(m.prints.borrow_mut().split_off(before));
+                expanded
+            }
+        };
+        Ok(match expanded {
+            Expansion::AtomFault {
+                fault: AtomFault::Raised(_),
+                ..
+            } if keeps => Replay::Skipped,
+            // TLC prints the call stack of a retry of the step after the trace, which words a
+            // diagnostic only, and keeps the first failure's exit; the retry evaluates the
+            // temporal PROPERTIES again, which changes nothing where they do nothing observable
+            Expansion::AtomFault {
+                fault: AtomFault::Raised(_),
+                ..
+            } if !self.exec.temporal.observable() => Replay::Quiet,
+            Expansion::AtomFault {
+                fault: AtomFault::Raised(_),
+                ..
+            } => {
+                return Err(Fault::unsupported(
+                    "a liveness atom raising after the search stopped, where TLC's retry of \
+                     the step evaluates temporal PROPERTIES that print or write again",
+                ));
+            }
+            // TLC reports the violation as a second error after the first one's trace
+            Expansion::SafetyHit { .. } => {
+                return Err(Fault::unsupported(
+                    "a safety-temporal violation the liveness step met after the search \
+                     stopped, which TLC reports as a second error",
+                ));
+            }
+            Expansion::Complete
+            | Expansion::AtomFault {
+                fault: AtomFault::AfterEval(_),
+                ..
+            } => Replay::Quiet,
+        })
+    }
+}
+
+/// What TLC's liveness revisit of an expanded state runs again through the search: Next,
+/// action by action, then the CONSTRAINT, ACTION_CONSTRAINT and VIEW on each successor,
+/// adding nothing to the search's counts. An error there, which TLC raises from its liveness
+/// checker, is refused, as is a successor the search never kept, which the search's own
+/// expansion of the state would have kept
+struct Revisit<'s, 'm, 'p, E> {
+    search: &'s Search<'m, 'p, E>,
+    buf: Vec<Option<Value>>,
+}
+
+impl<'s, 'm, 'p, E: Evidence> Revisit<'s, 'm, 'p, E> {
+    fn new(search: &'s Search<'m, 'p, E>) -> Self {
+        let buf = vec![None; search.prog.hir.vars.len()];
+        Revisit { search, buf }
+    }
+}
+
+/// The refusal of an error TLC raises evaluating `what` on a liveness revisit
+fn revisit_error(what: &str, fault: Fault) -> Fault {
+    if fault.is_tlc_error() {
+        Fault::unsupported(format!(
+            "{what} raising on TLC's liveness revisit of an expanded state: {}",
+            fault.message()
+        ))
+    } else {
+        fault
+    }
+}
+
+impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
+    fn actions(&mut self) -> R<usize> {
+        self.search.recovery_actions()
+    }
+
+    fn next_states(
+        &mut self,
+        action: usize,
+        s: &[Value],
+        level: u64,
+    ) -> R<Vec<(List<Value>, Label)>> {
+        let (m, prog) = (self.search.m, self.search.prog);
+        m.level.set(level);
+        if prog.uses_random_search {
+            m.seed_state_rng(s);
+        }
+        if prog.uses_trace {
+            return Err(Fault::unsupported(
+                "TLCExt!Trace in Next on TLC's liveness revisit of an expanded state",
+            ));
+        }
+        let mut out = Vec::new();
+        let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
+            out.push((t.to_list(), act.label()));
+            Ok(true)
+        };
+        let mut sink = Sink::new(&mut emit);
+        m.enter_stage(crate::eval::Stage::Ordered);
+        let result = crate::action::action_states(m, s, &mut self.buf, action, &mut sink);
+        m.enter_stage(crate::eval::Stage::Search);
+        result.map_err(|f| revisit_error("Next", f.fault))?;
+        Ok(out)
+    }
+
+    fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>> {
+        let search = self.search;
+        let m = search.m;
+        m.enter_stage(crate::eval::Stage::Ordered);
+        let judged = m.judge(Some(s), St::Full(t), level, &Known::NONE, search.checks);
+        m.enter_stage(crate::eval::Stage::Search);
+        match judged {
+            Ok(InModel::Kept) => {}
+            Ok(InModel::Pruned) => return Ok(None),
+            Ok(InModel::NotBoolean(_, why)) => {
+                return Err(revisit_error("a CONSTRAINT", Fault::eval(why.to_string())));
+            }
+            Err((_, fault)) => return Err(revisit_error("a CONSTRAINT", fault)),
+        }
+        match search.kept_id(t, level)? {
+            Some(id) => Ok(Some(id)),
+            None => Err(Fault::unsupported(
+                "a successor TLC's liveness revisit generates that the search's expansion of \
+                 the same state never kept",
+            )),
+        }
+    }
+}

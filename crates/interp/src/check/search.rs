@@ -1,0 +1,457 @@
+//! The search itself: its state, how far it may go, and how it starts and ends
+
+use std::time::Instant;
+
+use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
+use warpspec_sema::hir::Expr;
+use warpspec_sema::startup::UnderSymmetry;
+
+use crate::error::{Fault, R};
+use crate::eval::{Deferral, Effects, Machine};
+use crate::finalize::LassoStates;
+use crate::live::{self, Recorder, ResolvedProps};
+use crate::load::Program;
+use crate::memory::BudgetedVec;
+use crate::startup::Started;
+use crate::value::Cancel;
+
+use crate::check::Found;
+use crate::check::judge::Checks;
+use crate::check::limits::{Limits, Progress};
+use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
+use crate::check::recovery::view::ViewReplay;
+use crate::check::recovery::{Ending, Finalizing};
+use crate::check::report::{Stats, Trace};
+use crate::check::stop::{Printed, Stop, stop};
+use crate::check::store::{Node, Pool, Seen};
+use crate::check::symmetry::Permutations;
+use crate::check::verdict::{NextCause, PropertyKind, Verdict};
+use crate::check::witness::claim::WireReplay;
+use crate::check::witness::claimed::Claimed;
+use crate::check::witness::{Evidence, Live, mismatch};
+
+pub(super) struct Search<'m, 'p, E> {
+    /// Random stream at the start of Init, before any state expansion reseeds it
+    pub(super) init_rng: u64,
+    pub(super) m: &'m Machine<'p>,
+    pub(super) prog: &'p Program,
+    pub(super) props: &'m ResolvedProps<'p>,
+    /// The initial predicate
+    pub(super) init: &'p Expr,
+    pub(super) nodes: BudgetedVec<Node>,
+    pub(super) seen: Seen,
+    pub(super) pool: Pool,
+    pub(super) perms: Permutations,
+    pub(super) stats: Stats,
+    pub(super) limits: Limits,
+    pub(super) start: Instant,
+    /// The limit the search passed
+    pub(super) limit: Option<String>,
+    /// Whether the search kept as many states as `--slots` allows and met another, and
+    /// stopped on it
+    pub(super) full: bool,
+    /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
+    /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
+    pub(super) past_slots: bool,
+    /// States kept since the memory the process holds was last read
+    pub(super) since_measured: u32,
+    /// The state graph the liveness checks search, recorded when the program has any
+    pub(super) live: Option<Recorder<'p>>,
+    /// Why the search records no graph to run TLC's liveness step on, though it checks
+    /// temporal PROPERTIES
+    pub(super) unrecorded: Option<Unrecorded<'p>>,
+    /// What each phase of the check may do
+    pub(super) exec: crate::uses::ExecutionPlan,
+    /// What the search checks
+    pub(super) checks: Checks,
+    /// State dump and per-action coverage (`--dump-dot`, `--dump-states`, `--coverage`)
+    pub(super) graph: Option<crate::diag::Graph>,
+    /// Failure collector (`--continue`)
+    pub(super) cont: Option<crate::diag::ContinueTracker>,
+    /// What a run that finalizes in the interpreter keeps of the trace
+    pub(super) finalizing: Option<Finalizing>,
+    /// What the run has to agree with
+    pub(super) evidence: E,
+    pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
+}
+
+/// How far the original machine may search
+pub(crate) enum SearchInput<T> {
+    Full,
+    Dfid(std::num::NonZeroU32),
+    /// Check Init in order, then stop at the boundary the selected backend cannot cross
+    InitialOnly(String),
+    Compiled(T),
+}
+
+/// Trace finalization and raw rows to verify before ALIAS
+pub(crate) struct TraceRequest {
+    pub finalizing: Option<Finalizing>,
+    pub input: SearchInput<Box<WireReplay>>,
+}
+
+/// The search that follows a startup that left it `started`, timed from `start`, when the
+/// check began, with the trace `finalizing` asks it to keep
+pub(crate) fn run_started<'a, F: FnMut(Progress)>(
+    m: &Machine<'a>,
+    prog: &'a Program,
+    started: Started<'a>,
+    limits: Limits,
+    start: Instant,
+    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    request: TraceRequest,
+) -> Result<(Found, Option<Ending>), Stop> {
+    let finalizing = request.finalizing;
+    let (dfid, boundary) = match request.input {
+        SearchInput::Full => (None, None),
+        SearchInput::Dfid(n) => (
+            Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
+            None,
+        ),
+        SearchInput::InitialOnly(why) => (None, Some(why)),
+        SearchInput::Compiled(claim) => {
+            let run = Run {
+                evidence: Claimed::new(claim),
+                dfid: None,
+                finalizing,
+                explore: |s: &mut Search<'_, '_, Claimed>, publish: &mut dyn FnMut(Progress)| {
+                    s.verify(publish)
+                },
+            };
+            return explored(m, prog, started, limits, start, progress, run);
+        }
+    };
+    // the interpreter cannot merge a continued violation list and a temporal verdict, where
+    // binding a claim's temporal witness has already excluded earlier violations
+    if prog.continue_search.is_some() && started.plan.is_some() {
+        return Err(Stop::Unsupported(
+            "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
+                .into(),
+        ));
+    }
+    let run = Run {
+        evidence: Live,
+        dfid,
+        finalizing,
+        explore: |s: &mut Search<'_, '_, Live>, publish: &mut dyn FnMut(Progress)| {
+            match boundary {
+                Some(why) => s.initial_failure(publish, Fault::unsupported(why)),
+                None => s.search(publish),
+            }
+            .map(Explored::from)
+        },
+    };
+    explored(m, prog, started, limits, start, progress, run)
+}
+
+/// What one run of the search confirms and how it goes about it
+struct Run<E, X> {
+    evidence: E,
+    dfid: Option<warpspec_abi::dfid::Traversal<()>>,
+    finalizing: Option<Finalizing>,
+    explore: X,
+}
+
+/// How exploring the states ended
+pub(super) enum Explored {
+    /// With this verdict and the trace to it
+    Ended(Verdict, Option<Trace>),
+    /// With a claimed lasso, which leaves nothing else to check
+    Lasso(Verdict, LassoStates),
+}
+
+impl From<(Verdict, Option<Trace>)> for Explored {
+    fn from((verdict, trace): (Verdict, Option<Trace>)) -> Self {
+        Explored::Ended(verdict, trace)
+    }
+}
+
+/// [`run_started`] with the search and what it confirms decided by `run`
+fn explored<'a, E: Evidence, F: FnMut(Progress)>(
+    m: &Machine<'a>,
+    prog: &'a Program,
+    started: Started<'a>,
+    limits: Limits,
+    start: Instant,
+    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    run: Run<E, impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Explored>>,
+) -> Result<(Found, Option<Ending>), Stop> {
+    let Run {
+        evidence,
+        dfid,
+        finalizing,
+        explore,
+    } = run;
+    let Started {
+        init,
+        props,
+        plan,
+        exec,
+        under_symmetry,
+        perms,
+    } = started;
+    use warpspec_abi::check_order::TemporalGraph;
+    let (live, unreduced) = match plan {
+        None => (None, None),
+        Some(p) => {
+            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
+                .map_err(|why| Stop::Unsupported(why.into()))?
+            {
+                TemporalGraph::Direct => (
+                    Some(Recorder::new(
+                        p,
+                        prog.plan.view.is_some(),
+                        exec.counters.clone(),
+                    )),
+                    None,
+                ),
+                TemporalGraph::FullStates => (None, Some(p)),
+            }
+        }
+    };
+    let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
+    // a claim's own history gives the graph, which its last expansion alone cannot
+    let graph = match E::LIVE {
+        true => crate::diag::Graph::new(m).map_err(stop)?,
+        false => None,
+    };
+    // what TLC computes once at startup is done; what follows it computes for each state
+    m.enter_stage(crate::eval::Stage::Search);
+    m.distinct.set(Some(0));
+    let mut s = Search {
+        init_rng: m.rng_state(),
+        m,
+        prog,
+        props: &props,
+        init,
+        nodes: BudgetedVec::new(),
+        seen: Seen::default(),
+        pool: Pool::default(),
+        perms,
+        stats: Stats::default(),
+        limits: limits.clone(),
+        start,
+        limit: None,
+        full: false,
+        past_slots: false,
+        since_measured: 0,
+        live,
+        unrecorded: unreduced.is_some().then_some(Unrecorded::Symmetry),
+        exec: exec.clone(),
+        checks: Checks::All,
+        graph,
+        cont,
+        finalizing,
+        evidence,
+        dfid,
+    };
+    if !E::LIVE {
+        // verification cannot publish a search effect
+        m.effects.set(Effects::Deferred(Deferral::Verification));
+    }
+    let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
+    let r = explore(&mut s, &mut publish);
+    // a full table stops the search as the compiled checker's does, which keeps what it
+    // printed before then
+    if s.full {
+        if !E::LIVE {
+            return Err(stop(mismatch()));
+        }
+        let startup = m.startup_prints();
+        return Err(Stop::TableFull(Printed {
+            prints: m.prints.take(),
+            startup,
+        }));
+    }
+    // `run` reports a stop short of the memory the search may hold
+    if let Some(why) = s.limit.take() {
+        s.stats.seconds = start.elapsed().as_secs_f64();
+        return Err(Stop::Limit(why));
+    }
+    let (mut verdict, trace) = match r.map_err(stop)? {
+        Explored::Ended(verdict, trace) => (verdict, trace),
+        Explored::Lasso(verdict, states) => {
+            s.stats.seconds = start.elapsed().as_secs_f64();
+            return Ok((
+                (verdict, s.stats, None, under_symmetry, None, None),
+                s.finalizing.map(|_| Ending::Lasso(states)),
+            ));
+        }
+    };
+    if prog.plan.alias.is_some()
+        && let Some(actions) = m.actions.get()
+    {
+        let mut messages = m.messages.borrow_mut();
+        for action in actions {
+            let at = prog
+                .locations
+                .get(&action.predicate().0.id())
+                .map(crate::load::SpecLoc::location);
+            messages
+                .diagnostic_actions
+                .entry(action.act.name.to_string())
+                .and_modify(|previous| {
+                    if *previous != at {
+                        *previous = None
+                    }
+                })
+                .or_insert(at);
+        }
+    } else if (matches!(
+        trace.as_ref().and_then(Trace::failure),
+        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
+    ) || matches!(
+        verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        }
+    )) && let Some([action]) = prog.spec_info.actions.as_deref()
+    {
+        m.messages
+            .borrow_mut()
+            .diagnostic_actions
+            .insert(action.name.clone(), Some(action.loc.location()));
+    }
+    if m.queue.get() == crate::eval::Queue::Finished && (s.live.is_some() || unreduced.is_some()) {
+        return Err(Stop::Unsupported(
+            "liveness on a graph stopped by TLCSet before the next dequeue".into(),
+        ));
+    }
+    let (cov_report, dump_report) = match s.graph.take() {
+        Some(graph) => graph.finish(prog, &s.stats).map_err(stop)?,
+        None => (None, None),
+    };
+    // the temporal properties are checked once the search found every state, and nothing
+    // else, as TLC checks them
+    let finalizing = s.finalizing.take();
+    let mut ending = finalizing
+        .as_ref()
+        .map(|f| match f.done.borrow_mut().take() {
+            Some(done) => Ending::Failure(done.finalized),
+            None => Ending::NoTrace {
+                initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
+            },
+        });
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live) {
+        let rp = ViewReplay::new(&s);
+        if let Some(found) =
+            live::check(m, g, Some(&rp), live::Recovery::Rerun(&s.exec)).map_err(stop)?
+        {
+            // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
+            // finalized here, while the search that replays it is still held
+            let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
+            let finalized = found
+                .print(m, g, &rp, finalizers, s.stop_counts())
+                .map_err(stop)?;
+            let live::Violation {
+                property, lasso, ..
+            } = found;
+            verdict = Verdict::LivenessViolated { property, lasso };
+            ending = finalized.map(Ending::Failure);
+        }
+    }
+    E::finish(&s, &verdict).map_err(stop)?;
+    let mut stats = std::mem::take(&mut s.stats);
+    drop(s);
+    if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
+        && let Some((property, lasso, states)) =
+            unreduced_liveness(m, &props, init, plan, exec, limits, start)?
+    {
+        verdict = Verdict::LivenessViolated { property, lasso };
+        ending = ending.map(|_| Ending::Lasso(states));
+    }
+    stats.seconds = start.elapsed().as_secs_f64();
+    Ok((
+        (
+            verdict,
+            stats,
+            trace,
+            under_symmetry,
+            cov_report,
+            dump_report,
+        ),
+        ending,
+    ))
+}
+
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    pub(super) fn install_counts(&self) {
+        self.m.distinct.set(Some(self.stats.distinct));
+        self.m.diameter.set(Some(self.stats.depth));
+    }
+
+    /// Whether the search ran past its time limit, or was given up
+    pub(super) fn out_of_time(&self) -> bool {
+        self.limits
+            .max_elapsed
+            .is_some_and(|d| self.start.elapsed() > d)
+            || self.limits.cancel.as_ref().is_some_and(Cancel::cancelled)
+    }
+
+    /// Whether TLC checks a state for a deadlock once the error expanding it returns: with
+    /// deadlock checking, where Next generated none of its `count` successors before the
+    /// error (`Worker.run` compares `statesGenerated` after `doNextFailed`). An incomplete
+    /// successor or a constraint's error comes after TLC generated the successor
+    pub(super) fn raised_first(&self, count: u64, cause: NextCause) -> bool {
+        count == 0
+            && self.prog.check_deadlock
+            && self.checks == Checks::All
+            && cause.pruner().is_none()
+            && cause != NextCause::Incomplete
+    }
+
+    /// Stops the search past its time limit or once its caller gave it up
+    pub(super) fn within_time(&mut self) -> R<()> {
+        if !self.out_of_time() {
+            return Ok(());
+        }
+        let why = self.limits.passed();
+        self.limit = Some(why.clone());
+        Err(Fault::Unsupported(why))
+    }
+
+    /// Whether a limit or the memory gate stopped the search, so no count it reached is TLC's
+    pub(super) fn stopped_short(&self) -> bool {
+        self.limit.is_some() || self.m.memory.stopped().is_some()
+    }
+
+    /// Stops the search past its limits
+    pub(super) fn within_limits(&mut self) -> R<()> {
+        let why = match self.limits.max_distinct {
+            Some(n) if self.nodes.len() as u64 > n => format!("more than {n} distinct states"),
+            _ if self.out_of_time() => self.limits.passed(),
+            _ => return Ok(()),
+        };
+        self.limit = Some(why.clone());
+        Err(Fault::Unsupported(why))
+    }
+
+    /// The search, its counts left where it stopped
+    pub(super) fn search(
+        &mut self,
+        progress: &mut dyn FnMut(Progress),
+    ) -> R<(Verdict, Option<Trace>)> {
+        let r = if self.dfid.is_some() {
+            self.initial_then(progress, Self::deepen)
+        } else {
+            self.levels(progress)
+        };
+        // an initial invariant violation has no totals and keeps depth zero, as
+        // the compiled pipeline reports it
+        let at_init = matches!(&r, Ok((Verdict::Violated { .. }, Some(t)))
+            if t.failure() == Some(TraceFailure::Invariant(InvariantSite::InitialState)));
+        self.stats.depth = if at_init { 0 } else { self.depth() };
+        r
+    }
+
+    pub(super) fn counts(&self, depth: u64, queue: u64, workers: u32) -> Progress {
+        Progress {
+            depth,
+            generated: self.stats.generated,
+            distinct: self.stats.distinct,
+            queue,
+            workers,
+        }
+    }
+}

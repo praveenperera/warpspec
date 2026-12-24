@@ -1,0 +1,327 @@
+//! The failure that stops the search, and the verdict it gives
+
+use std::rc::Rc;
+
+use warpspec_abi::RaisedKind;
+use warpspec_abi::finalization::CheckEnd;
+
+use crate::EvaluationDiagnostic;
+use crate::action::Label;
+use crate::error::{R, TlcError};
+use crate::list::List;
+use crate::value::Value;
+
+use crate::check::judge::Breach;
+use crate::check::recovery::RecoverFrom;
+use crate::check::recovery::render::Head;
+use crate::check::recovery::replay_stack;
+use crate::check::report::{RecoveredTrace, Trace};
+use crate::check::search::Search;
+use crate::check::verdict::{
+    CheckError, InvariantErrorAt, NextCause, PropertyKind, Raised, Replay, Verdict,
+};
+use crate::check::witness::{Evidence, VerifiedFailure};
+use crate::error::Fault;
+
+/// Where a failure was met: a kept state, or a pruned one after its parent
+#[derive(Clone)]
+pub(super) enum At {
+    Kept(u32),
+    Pruned {
+        parent: Option<u32>,
+        state: List<Value>,
+        action: Option<Label>,
+    },
+    /// A step from kept state `parent` to a state found before, which a `[][A]_v` is checked
+    /// on all the same
+    Seen {
+        parent: u32,
+        state: List<Value>,
+        action: Label,
+    },
+}
+
+/// The failure that stops the search, met in TLC's order: a single worker's, which expands
+/// the states in the order it found them and checks each successor as it generates it
+pub(super) enum Failure {
+    Deadlock(u32),
+    /// The index of the invariant that fails, where, and how
+    Invariant(usize, At, Breach),
+    /// A kept state whose successors failed to compute
+    Next(Broken),
+    /// The index of the PROPERTY part that fails, into the program's list of its kind
+    Property(PropertyKind, usize, At),
+    /// Evaluating the PROPERTY state predicate at this index into the program's list raised
+    /// an error TLC raises too, on an initial state
+    InitPropertyError {
+        k: usize,
+        at: At,
+        message: CheckError,
+        raised: Raised,
+    },
+    /// Evaluating the `[][A]_v` action property at this index into `prog.action_props` raised
+    /// an error TLC raises too, on a step
+    ActionPropertyError {
+        k: usize,
+        at: At,
+        message: CheckError,
+        raised: Raised,
+    },
+    /// TLC's liveness step on kept state `from` raised an error evaluating `atom`
+    Liveness {
+        from: u32,
+        atom: String,
+        error: TlcError,
+        stacked: bool,
+    },
+}
+
+impl Failure {
+    /// Whether TLC records it with `keepCallStack` set, so that its liveness step on the
+    /// state it was expanding decides whether TLC replays that state ([`KeepCallStack`]): an
+    /// error computing a successor or in a constraint, or an invariant's. A violation, a
+    /// deadlock or a successor left incomplete is not
+    pub(super) fn keeps_call_stack(&self) -> bool {
+        match self {
+            Failure::Next(b) => b.cause != NextCause::Incomplete,
+            Failure::Invariant(_, _, Breach::Error { .. })
+            | Failure::InitPropertyError { .. }
+            | Failure::ActionPropertyError { .. } => true,
+            Failure::Invariant(_, _, Breach::False)
+            | Failure::Deadlock(_)
+            | Failure::Property(..)
+            | Failure::Liveness { .. } => false,
+        }
+    }
+
+    /// The state it was met at when the search kept it, a new successor TLC never queues
+    pub(super) fn kept(&self) -> Option<u32> {
+        match self {
+            Failure::Invariant(_, At::Kept(id), _)
+            | Failure::Property(_, _, At::Kept(id))
+            | Failure::InitPropertyError {
+                at: At::Kept(id), ..
+            }
+            | Failure::ActionPropertyError {
+                at: At::Kept(id), ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// Computing the successors of kept state `from` failed
+pub(super) struct Broken {
+    pub(super) from: u32,
+    /// The action TLC names it in
+    pub(super) action: Option<Rc<str>>,
+    pub(super) message: CheckError,
+    pub(super) cause: NextCause,
+    /// The successor TLC traces after `from`, `None` where Next left a variable unassigned,
+    /// with its action; none for an error evaluating Next itself
+    pub(super) successor: Option<(Rc<[Option<Value>]>, Label)>,
+    /// TLC checks `from` for a deadlock once the error returns ([`Search::raised_first`])
+    pub(super) then_deadlocked: bool,
+}
+
+impl Broken {
+    /// The class a compiled run's claim gives this error: TLC's undefined identifier error
+    /// keeps a class of its own there, though it exits as any other core error does
+    pub(super) fn raised(&self) -> RaisedKind {
+        match &self.message {
+            CheckError::Raised(TlcError::Undefined(_)) => RaisedKind::Undefined,
+            _ => self.cause.raised(),
+        }
+    }
+}
+
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// The verdict and trace for the failure that stopped the search
+    pub(super) fn failed(&self, f: Failure) -> R<(Verdict, Option<Trace>)> {
+        let f = E::accept(self, f)?;
+        let decision = self.recover(RecoverFrom::Verified(&f))?;
+        self.failed_after(f, (Replay::Quiet, None), decision)
+    }
+
+    /// [`Self::failed`], where TLC's replay of the failing step met `replay`
+    pub(super) fn failed_after(
+        &self,
+        f: VerifiedFailure,
+        (replay, caught): (Replay, Option<EvaluationDiagnostic>),
+        decision: RecoveredTrace,
+    ) -> R<(Verdict, Option<Trace>)> {
+        // the pass that places the error meets the one that kept the last step from being
+        // rebuilt, but TLC reports the search's own first
+        let rebuilt = decision.rebuild_error.is_none();
+        let placed = |message| {
+            if let Some(diagnostic) = caught {
+                let fault = diagnostic.fault.clone();
+                self.m.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
+                if rebuilt { fault } else { message }
+            } else {
+                message
+            }
+        };
+        let (verdict, mut trace) = match f.into_failure() {
+            Failure::Deadlock(i) => {
+                let path = self.path(&At::Kept(i));
+                (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)?))
+            }
+            Failure::Invariant(k, at, breach) => {
+                let name = self.props.invariants[k].name.clone();
+                let path = self.path(&at);
+                match breach {
+                    Breach::Error { message, raised } => {
+                        let t = self.render(&path, Head::InvariantError(&name))?;
+                        (
+                            Verdict::InvariantError {
+                                invariant: name,
+                                message,
+                                at: if path.len() == 1 {
+                                    InvariantErrorAt::Initial(
+                                        raised.totals(self.stats.generated, None),
+                                    )
+                                } else {
+                                    InvariantErrorAt::Successor(replay)
+                                },
+                            },
+                            Some(t),
+                        )
+                    }
+                    Breach::False => {
+                        let t = self.render(&path, Head::Violated(&name))?;
+                        (Verdict::Violated { invariant: name }, Some(t))
+                    }
+                }
+            }
+            Failure::Property(kind, k, at) => {
+                let parts = match kind {
+                    PropertyKind::Initial => &self.props.init_props,
+                    PropertyKind::Action => &self.props.action_props,
+                    PropertyKind::SafetyTemporal => {
+                        unreachable!(
+                            "safety-temporal violations return directly from expand_parent_seq"
+                        )
+                    }
+                };
+                let property = parts[k].name.clone();
+                let t = self.render(&self.path(&at), Head::Property(kind, &property))?;
+                (Verdict::PropertyViolated { kind, property }, Some(t))
+            }
+            Failure::InitPropertyError {
+                k, message, raised, ..
+            } => (
+                Verdict::InitPropertyError {
+                    atom: self.props.init_props[k].atom(),
+                    message,
+                    totals: raised.totals(self.stats.generated, None),
+                },
+                None,
+            ),
+            Failure::ActionPropertyError {
+                k,
+                at,
+                message,
+                raised,
+            } => {
+                let property = self.props.action_props[k].name.clone();
+                let message = placed(message);
+                let t = self.render(&self.path(&at), Head::ActionPropertyError(&property))?;
+                let cause = match raised {
+                    Raised::Assert => NextCause::Assert,
+                    Raised::Module => NextCause::Module,
+                    Raised::Overflow => NextCause::Overflow,
+                    Raised::Method
+                    | Raised::Tlc
+                    | Raised::Sourced
+                    | Raised::Undefined
+                    | Raised::Runtime
+                    | Raised::NotBoolean => NextCause::Eval,
+                };
+                (
+                    Verdict::ActionPropertyError {
+                        property,
+                        message,
+                        cause,
+                        keep_call_stack: replay_stack(replay),
+                    },
+                    Some(t),
+                )
+            }
+            Failure::Next(b) => {
+                let path = self.path(&At::Kept(b.from));
+                let action = b.action.map(|a| a.to_string());
+                let head = Head::Next(action.as_deref(), b.cause);
+                let constraint = b.cause.constraint();
+                let last = b
+                    .successor
+                    .map(|(vars, label)| (vars, Some(label), constraint));
+                let t = self.render_with(&path, last.as_ref(), head)?;
+                let message = placed(b.message);
+                (
+                    Verdict::NextError {
+                        action,
+                        message,
+                        cause: b.cause,
+                        // TLC's replay of the state raises the error again, so the only
+                        // replay that changes its exit is the one its liveness step skipped
+                        keep_call_stack: replay_stack(replay),
+                        then_deadlocked: b.then_deadlocked,
+                    },
+                    Some(t),
+                )
+            }
+            Failure::Liveness {
+                from,
+                atom,
+                error,
+                stacked,
+            } => {
+                let path = self.path(&At::Kept(from));
+                let t = self.render(
+                    &path,
+                    Head::Liveness(&atom, matches!(error, TlcError::Assert(_))),
+                )?;
+                (
+                    Verdict::LivenessError {
+                        atom,
+                        error,
+                        stacked,
+                    },
+                    Some(t),
+                )
+            }
+        };
+        if let Some(t) = &mut trace {
+            t.recovery = Some(decision);
+        }
+        Ok((verdict, trace))
+    }
+}
+
+/// How a check that stopped at `f` ends, as TLC's finalizer rule reads it
+pub(super) fn failure_end(f: &Failure) -> CheckEnd {
+    match f {
+        Failure::Deadlock(_) | Failure::Invariant(_, _, Breach::False) | Failure::Property(..) => {
+            CheckEnd::Answered
+        }
+        Failure::Next(b) => CheckEnd::Raised {
+            before_deadlock: b.cause.raised_before_deadlock(),
+            then_deadlocked: b.then_deadlocked,
+        },
+        Failure::Invariant(_, _, Breach::Error { .. })
+        | Failure::InitPropertyError { .. }
+        | Failure::ActionPropertyError { .. }
+        | Failure::Liveness { .. } => CheckEnd::Raised {
+            before_deadlock: false,
+            then_deadlocked: false,
+        },
+    }
+}
+
+/// The refusal of a trace whose recovery from fingerprints meets `what`, as TLC's does
+pub(super) fn recovery(what: &str) -> Fault {
+    Fault::unsupported(format!(
+        "{what} where TLC recovers the counterexample's states from their fingerprints"
+    ))
+}

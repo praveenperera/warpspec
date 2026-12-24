@@ -6572,3 +6572,67 @@ Inv == {inv}
         }
     }
 }
+
+/// A failure four workers meet is the one a single worker meets, down to the action's arguments
+/// and the deadlock TLC reports after an error that comes before a state's first successor
+#[test]
+fn parallel_failures_carry_the_trace_one_worker_gives() {
+    let run = |name: &str, body: &str, cfg: &str, workers| {
+        let text = format!("---- MODULE {name} ----\nEXTENDS Naturals\n{body}\n====\n");
+        let options = Options {
+            workers,
+            ..Options::default()
+        };
+        check_temp(name, &text, cfg, &options, Limits::default()).expect(name)
+    };
+    let step = |failing: &str| {
+        format!(
+            "VARIABLES x, y\nInit == x \\in 0..39 /\\ y = 0\n\
+             Go(k, s) == y < 3 /\\ x' = x /\\ {failing}\n\
+             Next == \\E k \\in 1..2 : Go(k, \"s\")\n\
+             Fits == x # 25 \\/ y # 2 \\/ 1 \\div 0 = 1"
+        )
+    };
+    let raises = |k: &str| step(&format!("y' = IF x = 25 /\\ {k} THEN 1 \\div 0 ELSE y + k"));
+    let init_next = "INIT Init\nNEXT Next\n";
+    for (name, body, cfg, args) in [
+        ("ParFirst", raises("k = 1"), init_next.to_string(), None),
+        ("ParSecond", raises("k = 2"), init_next.to_string(), None),
+        (
+            "ParIncomplete",
+            step("(x = 25 \\/ y' = y + k)"),
+            init_next.to_string(),
+            Some("Go(1, \"s\")"),
+        ),
+        (
+            "ParConstraint",
+            step("y' = y + k"),
+            format!("{init_next}CONSTRAINT Fits\n"),
+            Some("Go(2, \"s\")"),
+        ),
+    ] {
+        let one = run(name, &body, &cfg, 1);
+        let four = run(name, &body, &cfg, 4);
+        assert!(
+            matches!(one.verdict, Verdict::NextError { .. }),
+            "{name}: {:?}",
+            one.verdict
+        );
+        assert_eq!(one.verdict, four.verdict, "{name}");
+        assert_eq!(
+            (one.stats.generated, one.stats.distinct, one.stats.queue),
+            (four.stats.generated, four.stats.distinct, four.stats.queue),
+            "{name}"
+        );
+        let (one, four) = (one.trace.expect(name), four.trace.expect(name));
+        assert_eq!(one, four, "{name}");
+        if let Some(call) = args {
+            let last = four.json["trace"]
+                .as_array()
+                .expect(name)
+                .last()
+                .expect(name);
+            assert_eq!(last["call"], call, "{name}: {last}");
+        }
+    }
+}
