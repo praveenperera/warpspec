@@ -183,7 +183,7 @@ impl Machine<'_> {
                     Ok(Value::Int(i64::from(w.traces as i32)))
                 }
                 "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-                "worker" => Ok(Value::Int(self.prog.workers.into())),
+                "worker" => Ok(Value::Int(self.prog.tlc_workers.into())),
                 "seed" => self
                     .prog
                     .simulation_seed
@@ -207,7 +207,7 @@ impl Machine<'_> {
             match name {
                 "mode" => Ok(Value::Str(i.atom("bfs"))),
                 "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-                "worker" => Ok(Value::Int(self.prog.workers.into())),
+                "worker" => Ok(Value::Int(self.prog.tlc_workers.into())),
                 "seed" => self
                     .prog
                     .seed
@@ -405,7 +405,7 @@ impl Machine<'_> {
         context_label: &str,
     ) -> R<Vec<(Value, u32)>> {
         self.log_shared(|| crate::eval::Shared::Read(None));
-        let workers = self.prog.workers.max(1);
+        let workers = self.prog.tlc_workers.max(1);
         let caller_only = self.post_caller_only.borrow();
         // the failing worker's thread wrote only its own copy, and which of TLC's
         // workers failed is the race's to decide
@@ -454,7 +454,7 @@ impl Machine<'_> {
         self.log_shared(|| crate::eval::Shared::Read(None));
         let context_label = format!("TLCGet(\"all:named\") in {}", role.label());
         let unknown = |why: &str| Fault::unsupported(format!("{context_label}: {why}"));
-        let workers = self.prog.workers.max(1);
+        let workers = self.prog.tlc_workers.max(1);
         if workers > 1 && self.named_after_init.get() {
             return Err(unknown(&format!(
                 "the spec writes a named register as it explores, whose value on each of TLC's {workers} workers depends on which took the step"

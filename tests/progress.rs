@@ -256,7 +256,7 @@ fn check_shows_the_progress_of_random_walks() {
     for (mode, backend, traces, engine) in [
         ("--simulate", "jit", "500", Some("[Cranelift JIT]")),
         ("--generate", "jit", "500", Some("[Cranelift JIT]")),
-        ("--simulate", "rustc", "1000", Some("[rustc runner]")),
+        ("--simulate", "rustc", "10000", Some("[rustc runner]")),
         ("--simulate", "interp", "50", None),
     ] {
         let out = warpspec(&[

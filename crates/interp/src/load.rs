@@ -237,8 +237,10 @@ pub struct FrozenProgram {
     pub(crate) seed: Option<u64>,
     /// The simulator also knows the seed when the user supplied none
     pub(crate) simulation_seed: Option<u64>,
-    /// TLC's `-workers` ([`Options::workers`])
+    /// Threads the search may use ([`Options::workers`])
     pub(crate) workers: u32,
+    /// Workers TLC is taken to run the check on ([`Options::tlc_workers`])
+    pub(crate) tlc_workers: u32,
     /// The model values the cfg defines, which CBOR's decoder reads back
     pub(crate) model_values: HashSet<String>,
     /// The model values the cfg defines, in cfg order (0-based TLC model indices)
@@ -1648,8 +1650,10 @@ pub struct Options {
     /// TLC's `-seed`, as the bits of its Java long, which `TLCGet("config").seed` reports, at
     /// random where it is not given
     pub seed: Option<u64>,
-    /// TLC's `-workers`, which `TLCGet("config").worker` reports
+    /// Threads the search may use
     pub workers: u32,
+    /// Who chose `workers`, which decides whether the spec sees it
+    pub worker_choice: WorkerChoice,
     /// Collect per-action coverage counts (`--coverage`)
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
@@ -1678,6 +1682,29 @@ pub struct Options {
     pub tool_messages: bool,
 }
 
+impl Options {
+    /// The workers TLC is taken to run the check on, which `TLCGet("config").worker` reports
+    /// and which decide the totals and registers a finalizer can read
+    pub fn tlc_workers(&self) -> u32 {
+        match self.worker_choice {
+            WorkerChoice::Requested => self.workers,
+            WorkerChoice::Automatic => 1,
+        }
+    }
+}
+
+/// Who chose the threads in [`Options::workers`]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkerChoice {
+    /// The command line, as TLC's `-workers` does, so the spec runs as on that many of TLC's
+    /// workers
+    #[default]
+    Requested,
+    /// WarpSpec, to fit the machine. The spec runs as on the one worker TLC has by default,
+    /// so its answer does not depend on how many cores the machine has
+    Automatic,
+}
+
 /// How TLC's `-view` prints a counterexample
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewTraceOption {
@@ -1701,6 +1728,7 @@ impl Default for Options {
             fp: None,
             seed: None,
             workers: 1,
+            worker_choice: WorkerChoice::default(),
             coverage: false,
             dump: None,
             command_checks: Vec::new(),
@@ -5551,6 +5579,7 @@ impl<'a> Loader<'a> {
                 LoadMode::Bfs | LoadMode::Finalized | LoadMode::Conform => None,
             },
             workers: opts.workers,
+            tlc_workers: opts.tlc_workers(),
             model_values,
             model_order,
             uses_trace,

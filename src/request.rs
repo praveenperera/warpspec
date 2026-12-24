@@ -8,7 +8,7 @@ use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode}
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;
-use warpspec_interp::Options;
+use warpspec_interp::{Options, WorkerChoice};
 
 #[derive(Parser)]
 #[command(version)]
@@ -248,9 +248,9 @@ pub(crate) struct Check {
     /// Require GPU execution on Metal or CUDA
     #[arg(long)]
     gpu: bool,
-    /// CPU worker threads, or `auto` for one per core
-    #[arg(long, value_name = "N|auto", default_value = "1", value_parser = parse_threads)]
-    threads: NonZeroU32,
+    /// CPU worker threads, or `auto` for one per core [default: auto]
+    #[arg(long, value_name = "N|auto", value_parser = parse_threads)]
+    threads: Option<NonZeroU32>,
     /// Fixed fingerprint-table capacity in 8-byte slots, e.g. 2^24
     #[arg(long, value_name = "N", value_parser = parse_slots)]
     slots: Option<u64>,
@@ -339,12 +339,16 @@ pub(crate) struct Check {
     dumps: dumps::DumpArgs,
 }
 
+fn one_per_core() -> Result<NonZeroU32, String> {
+    std::thread::available_parallelism()
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "too many cores".into())
+}
+
 fn parse_threads(s: &str) -> Result<NonZeroU32, String> {
     if s == "auto" {
-        return std::thread::available_parallelism()
-            .map_err(|e| e.to_string())?
-            .try_into()
-            .map_err(|_| "too many cores".into());
+        return one_per_core();
     }
     s.parse::<NonZeroU32>()
         .ok()
@@ -676,6 +680,12 @@ impl Check {
         } else {
             Mode::Bfs
         };
+        let (threads, worker_choice) = match self.threads {
+            Some(n) => (n, WorkerChoice::Requested),
+            // DFID has one worker, so only a count it was given is one it ignores
+            None if matches!(mode, Mode::Dfid(_)) => (NonZeroU32::MIN, WorkerChoice::Automatic),
+            None => (one_per_core().map_err(&err)?, WorkerChoice::Automatic),
+        };
         let table = match (self.slots, self.compact) {
             (level_slots, Some(buckets)) => Table::Compact {
                 buckets,
@@ -715,7 +725,8 @@ impl Check {
                 libs: g.libs,
                 skip_liveness: g.skip_liveness,
                 no_deadlock: self.no_deadlock,
-                workers: self.threads.get(),
+                workers: threads.get(),
+                worker_choice,
                 seed: self.seed,
                 simulate_mode: self.simulate || self.generate,
                 max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
@@ -884,7 +895,6 @@ mod tests {
     fn walk_defaults_and_replay_are_resolved_before_dispatch() {
         let r = request(&["--simulate"]);
         assert_eq!(r.cfg, PathBuf::from("Ring.cfg"));
-        assert_eq!(r.options.workers, 1);
         assert_eq!(r.effects.cache, Cache::default());
         assert_eq!(
             r.mode,
@@ -1052,10 +1062,37 @@ mod tests {
         }
     }
 
+    /// A check takes a worker per core unless `--threads` says otherwise, and remembers which,
+    /// since only a count the user asked for keeps it off the GPU
+    #[test]
+    fn default_threads_fill_the_cores_without_counting_as_requested() {
+        let cores = u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
+        for (args, count, choice) in [
+            (&[][..], cores, WorkerChoice::Automatic),
+            (&["--cpu"], cores, WorkerChoice::Automatic),
+            (&["--gpu"], cores, WorkerChoice::Automatic),
+            (&["--simulate"], cores, WorkerChoice::Automatic),
+            (&["--dfid", "4"], 1, WorkerChoice::Automatic),
+            (&["--threads", "auto"], cores, WorkerChoice::Requested),
+            (&["--threads", "1"], 1, WorkerChoice::Requested),
+            (&["--threads", "3"], 3, WorkerChoice::Requested),
+            (
+                &["--dfid", "4", "--threads", "3"],
+                3,
+                WorkerChoice::Requested,
+            ),
+        ] {
+            let r = request(args);
+            assert_eq!(
+                (r.options.workers, r.options.worker_choice),
+                (count, choice),
+                "{args:?}"
+            );
+        }
+    }
+
     #[test]
     fn parser_enforces_conflicts_bounds_and_module_paths() {
-        let auto_threads = request(&["--threads", "auto"]);
-        assert!(auto_threads.options.workers >= 1);
         let trace_tla = request(&["--dump-trace-tla", "Trace_1.tla"]);
         assert_eq!(trace_tla.dumps.traces().next().unwrap().path, "Trace_1.tla");
         for bad in [
