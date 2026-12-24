@@ -800,6 +800,12 @@ pub enum BagCheck {
     Set,
     /// Normalize the enumeration and return a sole member unchanged
     Union,
+    /// Convert both operands, then require positive counts throughout each before adding any
+    Sum,
+    /// Test the count at a key, which alone must be an integer, for being positive
+    Member,
+    /// Read the count at a key, which alone must be an integer
+    Copies,
 }
 
 impl BagCheck {
@@ -807,7 +813,14 @@ impl BagCheck {
     pub fn values<T>(self, params: &[T]) -> &[T] {
         match self {
             Self::Image => &params[1..],
-            Self::Function | Self::Union | Self::Difference | Self::Set | Self::Subset => params,
+            Self::Function
+            | Self::Union
+            | Self::Difference
+            | Self::Set
+            | Self::Subset
+            | Self::Sum
+            | Self::Member
+            | Self::Copies => params,
         }
     }
 
@@ -820,8 +833,51 @@ impl BagCheck {
             JavaOverride::SubBagEq => Self::Subset,
             JavaOverride::SetToBag => Self::Set,
             JavaOverride::BagUnion => Self::Union,
+            JavaOverride::BagCup => Self::Sum,
+            JavaOverride::BagIn => Self::Member,
+            JavaOverride::CopiesIn => Self::Copies,
             _ => return None,
         })
+    }
+
+    /// The operator whose Java method this is
+    pub fn method(self) -> JavaOverride {
+        match self {
+            Self::Image => JavaOverride::BagOfAll,
+            Self::Difference => JavaOverride::BagDiff,
+            Self::Subset => JavaOverride::SubBagEq,
+            Self::Union => JavaOverride::BagUnion,
+            Self::Set => JavaOverride::SetToBag,
+            Self::Function => JavaOverride::BagToSet,
+            Self::Sum => JavaOverride::BagCup,
+            Self::Member => JavaOverride::BagIn,
+            Self::Copies => JavaOverride::CopiesIn,
+        }
+    }
+
+    /// The definition the method's result follows once its checks pass, where the module's own
+    /// says something else: `Bags.BagIn` and `Bags.CopiesIn` read the count at a key whether or
+    /// not the function is a bag, while their TLA+ definitions read only its domain
+    fn body(self, params: &[String]) -> Option<warpspec_syntax::lower::Ast> {
+        use warpspec_syntax::lower::{Ast, Name};
+        let ([key, bag], Self::Member | Self::Copies) = (params, self) else {
+            return None;
+        };
+        let name = |n: &String| Box::new(Ast::Ident(Name::new(n.as_str())));
+        let held = Ast::Bin(
+            "\\in",
+            name(key),
+            Box::new(Ast::Prefix("DOMAIN", name(bag))),
+        );
+        let count = Ast::App(name(bag), vec![*name(key)]);
+        let (count, absent) = match self {
+            Self::Member => (
+                Ast::Bin(">", Box::new(count), Box::new(Ast::Num(0))),
+                Ast::Bool(false),
+            ),
+            _ => (count, Ast::Num(0)),
+        };
+        Some(Ast::If(Box::new(held), Box::new(count), Box::new(absent)))
     }
 }
 
@@ -838,9 +894,13 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
         ) else {
             continue;
         };
+        let bag = match module.name.as_str() {
+            "Bags" => BagCheck::of(&def.name),
+            _ => None,
+        };
         let marker = if id.has_fallback() {
             warpspec_syntax::lower::Intrinsic::StringCallback
-        } else if module.name == "Bags" && BagCheck::of(&def.name).is_some() {
+        } else if bag.is_some() {
             warpspec_syntax::lower::Intrinsic::BagMethod
         } else {
             continue;
@@ -852,7 +912,8 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
                 .iter()
                 .map(|p| Ast::Ident(warpspec_syntax::lower::Name::new(p.as_str()))),
         );
-        args.push(d.body.clone());
+        let body = bag.and_then(|check| check.body(&d.params));
+        args.push(body.unwrap_or_else(|| d.body.clone()));
         *def = Arc::new(warpspec_syntax::lower::Def {
             name: d.name.clone(),
             params: d.params.clone(),

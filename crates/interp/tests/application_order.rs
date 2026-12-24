@@ -323,8 +323,10 @@ fn check_raw(body: &str) -> Result<Report, Stop> {
     result
 }
 
+/// A function on a set TLC does not reduce stays unbuilt, so each true disjunct of the entry an
+/// action applies is a state of its own
 #[test]
-fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
+fn an_unbuilt_constant_function_forks_in_actions() {
     for body in [
         r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
 Init == F[{}] /\ x = 0
@@ -335,8 +337,27 @@ Next == F[{}] /\ x' = 0",
         r"F == [i \in [a : {0, 1}] |-> TRUE \/ TRUE]
 Init == x = 0
 Next == F[[a |-> 0]] /\ x' = 0",
+    ] {
+        let r = check_raw(body).unwrap_or_else(|stop| panic!("{body}: {stop:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "{body}");
+        assert_eq!((r.stats.generated, r.stats.distinct), (3, 1), "{body}");
+    }
+}
+
+/// A register keeps a function unbuilt until some other use builds it, so an action applying one
+/// is refused rather than counted as if it were built
+#[test]
+fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
+    for body in [
         r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
 Next == TLCGet(0)[{}] /\ x' = 0",
+        r"ASSUME TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE])
+Init == x = 0
+Next == TLCGet(0)[{}] /\ x' = 0",
+        r"LOCAL INSTANCE TLCExt
+ASSUME TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE])
+Init == x = 0
+Next == TLCGetOrDefault(0, 2)[{}] /\ x' = 0",
     ] {
         let err = check_raw(body).expect_err(body);
         assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");

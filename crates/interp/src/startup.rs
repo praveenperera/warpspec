@@ -281,11 +281,22 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         action,
     )));
     split_actions(m)?;
+    configure(prog);
     Ok(Prepared {
         init: prog.plan.init.as_ref(),
         props,
         perms,
     })
+}
+
+/// Makes the string TLC's checker holds its mode in as it is constructed, before the first
+/// `ASSUME`, where the spec can read it (`AbstractChecker.createConfig`): the order TLC made its
+/// strings in is the order it sorts them in
+fn configure(prog: &crate::load::Program) {
+    let named = |name: &str| prog.hir.names.texts().any(|text| text == name);
+    if !prog.simulate_mode && named("config") && named("mode") {
+        prog.interner.atom("bfs");
+    }
 }
 
 /// Splits Next into TLC's actions, and checks that TLC finds the ones the loader split a call of

@@ -2,12 +2,14 @@
 //! `/\`, `\/`, `=>`, IF and CASE short-circuiting, and TLC's errors
 
 mod closures;
+mod unbuilt;
 
 use closures::Closures;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use unbuilt::ActionForm;
 use warpspec_abi::effect_gate::EffectCount;
 pub(crate) use warpspec_sema::evaluation::Defer;
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
@@ -513,6 +515,8 @@ pub(crate) struct OpCache {
     pub(crate) state_memo: Option<StateMemo>,
     /// The domain sets of a recursive function definition TLC computes at startup
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
+    /// The definition as the target of an application in an action reads it
+    pub(crate) action_form: RefCell<ActionForm>,
 }
 
 /// A definition's entry in TLC's root table (`defns`), which the cfg's fields read by name. The
@@ -552,6 +556,7 @@ impl OpCache {
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
             rec_dom: RefCell::default(),
+            action_form: RefCell::default(),
         }
     }
 }
@@ -1213,6 +1218,11 @@ pub(crate) struct Machine<'p> {
     folding: Cell<Option<Folding>>,
     /// TLC carries KeepLazy into expressions nested in the target of an application
     keep_lazy: Cell<bool>,
+    /// Whether the function target of an application in an action is being evaluated, in which
+    /// a function TLC leaves unbuilt has to stay so ([`unbuilt`])
+    unbuilt: Cell<bool>,
+    /// Whether the entries of each function target an action applied may fork
+    forking: RefCell<HashMap<warpspec_sema::hir::ExprId, bool>>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
     /// lazy evaluation; drained when `lazy_depth` unwinds to 0 to break indirect `Rc` cycles
     cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
@@ -1466,6 +1476,8 @@ impl<'p> Machine<'p> {
             lazy_depth: Cell::new(0),
             folding: Cell::new(None),
             keep_lazy: Cell::new(false),
+            unbuilt: Cell::new(false),
+            forking: RefCell::default(),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::default(),
             lazy_filters: RefCell::default(),
@@ -2963,7 +2975,18 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        if !sets.iter().all(value::is_reducible) {
+        let reducible = sets.iter().all(value::is_reducible);
+        if self.unbuilt.get() && (self.keep_lazy.get() || !reducible) {
+            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+                binds,
+                sets: sets.to_vec(),
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }));
+        }
+        if !reducible {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
@@ -3652,6 +3675,7 @@ impl<'p> Machine<'p> {
         if op.params.is_empty() {
             // a definition SpecProcessor failed to compute is left to the caller's EvalControl
             if let Some(v) = self.folded(id)? {
+                let v = self.held_form(id, v)?;
                 return Ok(Callable::Val(v, ValueSource::Unsourced));
             }
             if op.rec_fn
@@ -4027,7 +4051,7 @@ impl<'p> Machine<'p> {
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             if let Some(v) = self.folded(id)? {
-                return Ok(v);
+                return self.held_form(id, v);
             }
             if op.rec_fn
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
@@ -4343,7 +4367,7 @@ impl<'p> Machine<'p> {
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                _ => self.eval(&b.set, env, cx)?,
+                _ => self.beside_target(|| self.eval(&b.set, env, cx))?,
             };
             sets.push(s);
         }
@@ -5220,7 +5244,7 @@ pub(crate) enum ActionApplication<'p> {
 impl<'p> Machine<'p> {
     /// Function keys are eager, in order, unlike operator arguments
     fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match args {
+        self.beside_target(|| match args {
             [a] => self.eval(a, env, cx),
             _ => Value::seq(
                 args.iter()
@@ -5228,7 +5252,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<_>>()?,
                 self.budget(),
             ),
-        }
+        })
     }
 
     /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys
@@ -5283,31 +5307,47 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<ActionApplication<'p>> {
         let _lazy = self.enter_lazy();
-        let target = match control {
-            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
-            FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
-        };
-        let Callable::Lambda {
-            binds,
-            sets,
-            body,
-            env: fenv,
+        let target = self.action_target(f, env, || match control {
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control),
+            FunctionTarget::KeepLazy => self.eval_target(f, env, cx),
+        })?;
+        let (binds, sets, body, fenv) = match target {
             // an action walks the entry on the step being built, not on the function's state
-            state: _,
-        } = target
-        else {
-            if matches!(
-                target,
-                Callable::Val(ref v, _) if v.runtime_class() == RuntimeClass::FcnLambda
-            ) {
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state: _,
+            } => (binds, sets, body, env),
+            Callable::Val(Value::LazyFun(id), _)
+                if self.lazy_funs.borrow()[id.0 as usize]
+                    .entry()
+                    .excepts
+                    .is_empty() =>
+            {
+                let LazyFunEntry {
+                    binds,
+                    sets,
+                    body,
+                    env,
+                    ..
+                } = self.lazy_funs.borrow()[id.0 as usize].entry().clone();
+                (binds, sets, body, env)
+            }
+            Callable::Val(ref v, _)
+                if v.runtime_class() == RuntimeClass::FcnLambda && self.target_forks(f, env) =>
+            {
                 return Err(Fault::unsupported(
                     "an action through a stored unbuilt function",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
-                unreachable!("a built function returns a value")
-            };
-            return Ok(ActionApplication::Value(v));
+            Callable::Val(..) => {
+                let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+                    unreachable!("a built function returns a value")
+                };
+                return Ok(ActionApplication::Value(v));
+            }
         };
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {

@@ -18,7 +18,7 @@ use warpspec_syntax::lower::{
 use crate::binding::{Meaning, TableId};
 use crate::hir::{
     Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, FreshVar, JavaNative, Lambda, LetDef,
-    LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
+    LetGroup, Literal, LocalSlot, NameTable, OpId, Ops, PathEl, Temporal, VarId,
 };
 use crate::order::Interner;
 use crate::overrides::{
@@ -1674,7 +1674,7 @@ impl<'a> Resolver<'a> {
         self.frames.pop();
         let mut group = LetGroup { defs: group };
         for d in &mut group.defs {
-            d.memo = d.memo_with(|_| false);
+            d.memo = d.memo_with(|_| false, false);
         }
         mk(ExprKind::Let(Box::new(group), body))
     }
@@ -1806,17 +1806,52 @@ fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {
 }
 
 impl LetDef {
-    /// Whether a fixed current state and the given stable local bindings determine the value
-    pub fn memo_with(&self, stable: impl Fn(LocalSlot) -> bool) -> bool {
-        self.params.is_empty() && !reads_beyond_values(&self.body, 0, &stable)
+    /// Whether a fixed current state and the given stable local bindings determine the value,
+    /// where `calls` says whether they determine what every global operator it applies gives
+    /// for arguments they determine ([`settled_ops`])
+    pub fn memo_with(&self, stable: impl Fn(LocalSlot) -> bool, calls: bool) -> bool {
+        self.params.is_empty() && !reads_beyond_values(&self.body, 0, &stable, calls)
     }
+}
+
+/// Which of `ops` give one value for one current state and the values of their arguments
+pub fn settled_ops(ops: &Ops) -> Vec<bool> {
+    let mut settled: Vec<bool> = (ops.iter())
+        .map(|(_, op)| {
+            op.params.iter().all(|&arity| arity == 0)
+                && !reads_beyond_values(&op.body, 0, &|_| true, true)
+        })
+        .collect();
+    loop {
+        let calls = |e: &Expr| calls_settled(e, &settled);
+        let still: Vec<bool> = (ops.iter())
+            .map(|(id, op)| settled[id.index()] && calls(&op.body))
+            .collect();
+        if still == settled {
+            return settled;
+        }
+        settled = still;
+    }
+}
+
+/// Whether every global operator `e` applies is one of `settled`
+pub fn calls_settled(e: &Expr, settled: &[bool]) -> bool {
+    let mut all = !matches!(&e.kind, ExprKind::Call(id, _) if !settled[id.index()]);
+    e.each_child(&mut |c| all = all && calls_settled(c, settled));
+    all
 }
 
 /// Whether `e` may read a primed variable or a local that is not a plain value of a frame
 /// inside `e`, so its value can differ between two evaluations in one frame. `depth` counts
-/// the frames `e` opened around the point reached
-fn reads_beyond_values(e: &Expr, depth: u32, stable: &dyn Fn(LocalSlot) -> bool) -> bool {
-    let reads_beyond_values = |e: &Expr, depth| reads_beyond_values(e, depth, stable);
+/// the frames `e` opened around the point reached, and `calls` says that the global operators
+/// it applies read nothing but their arguments and the current state
+fn reads_beyond_values(
+    e: &Expr,
+    depth: u32,
+    stable: &dyn Fn(LocalSlot) -> bool,
+    calls: bool,
+) -> bool {
+    let reads_beyond_values = |e: &Expr, depth| reads_beyond_values(e, depth, stable, calls);
     match &e.kind {
         ExprKind::Primed(_)
         | ExprKind::Fresh(_)
@@ -1843,8 +1878,8 @@ fn reads_beyond_values(e: &Expr, depth: u32, stable: &dyn Fn(LocalSlot) -> bool)
             idx: s.idx,
         }),
         ExprKind::CallLocal(s, _) if s.depth >= depth => true,
-        // a global operator's level is not known here
-        ExprKind::Call(..) | ExprKind::OpRef(_) => true,
+        ExprKind::Call(_, args) => !calls || args.iter().any(|a| reads_beyond_values(a, depth)),
+        ExprKind::OpRef(_) => true,
         ExprKind::Let(g, body) => {
             g.defs.iter().any(|d| {
                 let params = u32::from(!d.params.is_empty());

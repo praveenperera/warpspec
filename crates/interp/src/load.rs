@@ -33,6 +33,7 @@ use warpspec_sema::resolve::{Occurrence, ReferenceError, References, Target};
 use warpspec_sema::scopes::{Scopes, local_names, sany_levels, unkept_modules};
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
+    source_only_copy,
 };
 use warpspec_sema::{LoadedModules, PlanError, PlanRefusal, SpecProcessor};
 use warpspec_syntax::cfg::{self, Config, Constant};
@@ -2343,6 +2344,7 @@ fn load_inner(
         library: checked
             .sources()
             .iter()
+            .filter(|f| !source_only_copy(f, bundled::source))
             .map(|f| f.name.to_string())
             .filter(|n| {
                 !STANDARD.contains(&n.as_str())
