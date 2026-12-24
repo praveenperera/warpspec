@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use warpspec_abi::finalization::{self, CheckEnd};
-use warpspec_abi::wire::claim;
 use warpspec_sema::hir::Expr;
 
 use crate::action::{Label, Sink, Succ};
@@ -30,9 +29,9 @@ use crate::check::report::{Stats, Trace};
 use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Pool, Seen};
+use crate::check::symmetry::Permutations;
 use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
-use crate::check::witness::claim::Terminal;
-use crate::check::witness::mismatch;
+use crate::check::witness::{Evidence, Live};
 
 /// Who makes TLC's liveness step where the search records no graph for it
 pub(super) enum Unrecorded<'p> {
@@ -66,7 +65,7 @@ pub(super) fn unreduced_liveness<'p>(
         nodes: BudgetedVec::new(),
         seen: Seen::default(),
         pool: Pool::default(),
-        perms: Vec::new(),
+        perms: Permutations::default(),
         stats: Stats::default(),
         limits,
         start,
@@ -81,7 +80,7 @@ pub(super) fn unreduced_liveness<'p>(
         graph: None,
         cont: None,
         finalizing: None,
-        replay: None,
+        evidence: Live,
         dfid: None,
     };
     let was = m.effects.replace(crate::eval::Effects::Deferred(
@@ -119,7 +118,7 @@ pub(super) fn unreduced_liveness<'p>(
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// TLC's report of a safety part of temporal `property` that the graph's trace `path`
     /// violates: its liveness checker prints the trace as it prints a lasso with no stem,
     /// recovering the states by running Init and Next again between the ALIAS rows, names the
@@ -234,40 +233,11 @@ impl<'m, 'p> Search<'m, 'p> {
     /// The error the claimed search met in TLC's liveness step on `from`, whose expansion the
     /// witness has just run again
     pub(super) fn claimed_step(&self, from: u32) -> R<Option<Expansion>> {
-        let (Some(w), Some(Unrecorded::Claimed(plan))) = (&self.replay, &self.unrecorded) else {
-            return Ok(None);
-        };
-        let Terminal::TemporalNext(exit) = w.terminal()? else {
+        let Some(Unrecorded::Claimed(plan)) = &self.unrecorded else {
             return Ok(None);
         };
         let state = &self.nodes[from as usize].state;
-        Ok(Some(Expansion::AtomFault {
-            atom: exit.raised.atom.name.as_str().to_owned(),
-            fault: w.raised_step(self.m, plan, state, &exit.raised)?,
-        }))
-    }
-
-    /// How the claimed search's liveness step on `from` ended after a failure stopped its
-    /// expansion, where the claim says. The claim's own search refuses a safety-temporal
-    /// violation there, and no compiled temporal PROPERTY prints or writes
-    fn stopped_step(&self, plan: &Plan<'p>, from: u32) -> R<Expansion> {
-        let w = self.replay.as_deref().ok_or_else(mismatch)?;
-        let Terminal::Expansion(exit) = w.terminal()? else {
-            return Err(mismatch());
-        };
-        let state = &self.nodes[from as usize].state;
-        Ok(match &exit.step {
-            Some(claim::StoppedStep::Passed) => Expansion::Complete,
-            Some(claim::StoppedStep::Raised(raised)) => Expansion::AtomFault {
-                atom: raised.atom.name.as_str().to_owned(),
-                fault: w.raised_step(self.m, plan, state, raised)?,
-            },
-            None => {
-                return Err(Fault::unsupported(
-                    "the liveness step after a stop, which the compiled search did not make",
-                ));
-            }
-        })
+        self.evidence.raised_step(self.m, plan, state)
     }
 
     /// TLC's liveness step on kept state `from` after failure `f` stopped its expansion:
@@ -292,7 +262,10 @@ impl<'m, 'p> Search<'m, 'p> {
                     "the liveness step after a stop under SYMMETRY needs the reduced graph",
                 ));
             }
-            Some(Unrecorded::Claimed(plan)) => self.stopped_step(plan, from)?,
+            Some(Unrecorded::Claimed(plan)) => {
+                let state = &self.nodes[from as usize].state;
+                self.evidence.stopped_step(self.m, plan, state)?
+            }
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
@@ -347,13 +320,13 @@ impl<'m, 'p> Search<'m, 'p> {
 /// adding nothing to the search's counts. An error there, which TLC raises from its liveness
 /// checker, is refused, as is a successor the search never kept, which the search's own
 /// expansion of the state would have kept
-struct Revisit<'s, 'm, 'p> {
-    search: &'s Search<'m, 'p>,
+struct Revisit<'s, 'm, 'p, E> {
+    search: &'s Search<'m, 'p, E>,
     buf: Vec<Option<Value>>,
 }
 
-impl<'s, 'm, 'p> Revisit<'s, 'm, 'p> {
-    pub(super) fn new(search: &'s Search<'m, 'p>) -> Self {
+impl<'s, 'm, 'p, E: Evidence> Revisit<'s, 'm, 'p, E> {
+    fn new(search: &'s Search<'m, 'p, E>) -> Self {
         let buf = vec![None; search.prog.hir.vars.len()];
         Revisit { search, buf }
     }
@@ -371,7 +344,7 @@ fn revisit_error(what: &str, fault: Fault) -> Fault {
     }
 }
 
-impl<'p> live::Regenerate<'p> for Revisit<'_, '_, 'p> {
+impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
     fn actions(&mut self) -> R<usize> {
         self.search.recovery_actions()
     }

@@ -1,32 +1,30 @@
 //! The claim bound to the started interpreter, and each fact of it a run confirms
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use warpspec_abi::finalization::SearchCounts;
+use warpspec_abi::RaisedKind;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
-use warpspec_abi::{RaisedKind, SiteRef};
 
-use crate::error::{Fault, R, TlcError};
+use crate::error::{Fault, R};
 use crate::eval::{Deferral, Effects, Machine, St};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Plan, ResolvedProps};
+use crate::live::ResolvedProps;
 use crate::par;
 use crate::value::{Budget, Value};
 
 use crate::check::dfid;
-use crate::check::failure::Failure;
-use crate::check::initial::InitAtomError;
-use crate::check::judge::{Breach, first_invariant};
-use crate::check::recovery::recovery;
+use crate::check::failure::recovery;
+use crate::check::judge::first_invariant;
 use crate::check::report::{InitCount, Stats};
 use crate::check::search::Search;
-use crate::check::verdict::{NextCause, PropertyKind, Pruner, Raised};
+use crate::check::verdict::Raised;
+use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::{ContinueCursor, Cursor};
 use crate::check::witness::words::{StateWords, replay_matches};
-use crate::check::witness::{mismatch, require};
+use crate::check::witness::{RowStanding, mismatch, require};
 
 pub(crate) struct Lookups {
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
@@ -56,7 +54,7 @@ impl Lookups {
         result
     }
 
-    pub(super) fn verify(self, s: &Search<'_, '_>) -> R<()> {
+    pub(super) fn verify(self, s: &Search<'_, '_, Claimed>) -> R<()> {
         if let Some(regs) = &self.registers {
             require(*regs == *s.m.regs.borrow())?;
         }
@@ -124,29 +122,19 @@ pub(crate) enum BoundEvidence {
     Witness(Box<WireReplay>),
 }
 
-/// What a compiled search made of a successor TLC's replay of the failing step meets
-pub(in crate::check) enum RowStanding {
-    /// It stood for no discovery before the row
-    New,
-    /// It repeated a discovery, whose key the replay of the row has checked
-    CheckedRepeat,
-    /// The search says it repeats this discovery, whose key is still to be checked
-    Repeats(List<Value>),
-}
-
 /// Parent links were indexed on admission
 pub(crate) struct WireReplay {
-    pub(super) integers: crate::IntegerPolicy,
+    integers: crate::IntegerPolicy,
     pub(in crate::check) claim: Box<claim::ExitClaim>,
     pub(in crate::check) expected: Stats,
     pub(in crate::check) states: StateWords,
-    pub(super) lookups: Cell<Option<Lookups>>,
+    /// What the claim looked up while the run still has to confirm the claim, `None` once it stands
+    pending: RefCell<Option<Lookups>>,
     pub(in crate::check) continued: Option<ContinueCursor>,
     pub(in crate::check) emitted: usize,
-    cursor: Cursor,
+    pub(super) cursor: Cursor,
     /// Only set at the actual failed key computation, never at a failed constraint
     pub(in crate::check) view_failure: Option<RaisedKind>,
-    pub(in crate::check) verified: Cell<bool>,
 }
 
 /// A claim whose execution contract matched before decoding any state
@@ -268,18 +256,17 @@ impl WireReplay {
             ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,
             ClosingTotals::Unavailable => return Err(mismatch()),
         };
-        let w = Self {
+        let mut w = Self {
             integers,
             continued: matches!(claim.outcome(), claim::SearchExit::Continue(_))
                 .then(ContinueCursor::default),
             claim: Box::new(claim),
             expected,
             states,
-            lookups: Cell::new(None),
+            pending: RefCell::new(None),
             emitted: 0,
             cursor: Cursor::default(),
             view_failure: None,
-            verified: Cell::new(false),
         };
         let terminal = w.terminal()?;
         let history = match terminal {
@@ -314,8 +301,19 @@ impl WireReplay {
                 graph: recorded.then(|| Box::new(w)),
             });
         }
-        w.lookups.set(Some(lookups));
+        *w.pending.get_mut() = Some(lookups);
         Ok(BoundEvidence::Witness(Box::new(w)))
+    }
+
+    /// Checks what the claim looked up against the search `s` that confirmed the rest of it
+    pub(super) fn confirm_lookups(&self, s: &Search<'_, '_, Claimed>) -> R<()> {
+        let lookups = self.pending.take().ok_or_else(mismatch)?;
+        lookups.verify(s)
+    }
+
+    /// Whether a run confirmed every fact of the claim
+    pub(super) fn stands(&self) -> bool {
+        self.pending.borrow().is_none()
     }
 
     pub(in crate::check) fn terminal(&self) -> R<Terminal<'_>> {
@@ -424,7 +422,7 @@ impl WireReplay {
         Ok(())
     }
 
-    fn row_len(&self, rows: usize) -> R<usize> {
+    pub(super) fn row_len(&self, rows: usize) -> R<usize> {
         let h = self.history()?;
         Ok(if rows == 0 {
             h.roots.len()
@@ -603,42 +601,6 @@ impl WireReplay {
         Ok(())
     }
 
-    pub(in crate::check) fn evidence(&self, s: &Search<'_, '_>) -> R<()> {
-        self.evidence_at(s, crate::finalize::search_counts(s.m, &s.stats))
-    }
-
-    pub(in crate::check) fn evidence_at(&self, s: &Search<'_, '_>, c: SearchCounts) -> R<()> {
-        if let Some(cursor) = &self.continued {
-            require(cursor.events == self.events()?.len())?;
-            if !matches!(self.terminal()?, Terminal::Init(_)) {
-                require(cursor.rows == self.history()?.rows.len())?;
-            }
-        }
-        let len = match self.terminal()? {
-            Terminal::Pass(Some(h)) => self.row_len(h.rows.len())?,
-            Terminal::Init(e) => e.checked.len(),
-            Terminal::Expansion(_) | Terminal::TemporalNext(_) => {
-                let rows = &self.stopped_history()?.rows;
-                rows.last().ok_or_else(mismatch)?.emissions.len()
-            }
-            Terminal::Pass(None) | Terminal::SafetyTemporal(_) | Terminal::Cycle(_) => {
-                return Err(mismatch());
-            }
-        };
-        let t = &self.expected;
-        require(
-            self.emitted == len
-                && (
-                    t.init.ok_or_else(mismatch)?.generated,
-                    t.generated,
-                    t.distinct,
-                    t.queue,
-                    t.depth,
-                ) == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
-        )?;
-        self.lookups.take().ok_or_else(mismatch)?.verify(s)
-    }
-
     pub(in crate::check) fn generation(&mut self, split: Option<u64>) -> R<()> {
         let Terminal::Expansion(e) = self.terminal()? else {
             return Err(mismatch());
@@ -655,208 +617,11 @@ impl WireReplay {
         )
     }
 
-    pub(in crate::check) fn failure(&self, s: &Search<'_, '_>, f: &Failure) -> R<()> {
-        use claim::{ExpansionFault as X, InitFault, InitialCheck as I, SuccessorCheck as S};
-        require(!self.verified.get())?;
-        self.evidence(s)?;
-        let (initial, expansion) = match self.terminal()? {
-            Terminal::Init(i) => (Some(&i.failure), None),
-            Terminal::Expansion(e) => (None, Some(&e.failure)),
-            Terminal::TemporalNext(e) => {
-                let Failure::Liveness { atom, error, .. } = f else {
-                    return Err(mismatch());
-                };
-                require(raises(&e.raised.atom, e.raised.fault, atom, error))?;
-                self.verified.set(true);
-                return Ok(());
-            }
-            Terminal::Pass(_) | Terminal::SafetyTemporal(_) | Terminal::Cycle(_) => {
-                return Err(mismatch());
-            }
-        };
-        let check = |which: &claim::Check, k: usize, name: &str| {
-            which.index as usize == k && which.name.as_str() == name
-        };
-        let predicate = |p: &claim::Predicate, raised: Option<Raised>| match (p, raised) {
-            (claim::Predicate::Violated {}, None) => true,
-            (claim::Predicate::Raised { fault }, Some(r)) => {
-                fault.site == 0 && r.claimed() == Some(fault.raised)
-            }
-            // the model kept no class, so the replayed error supplies it
-            (claim::Predicate::Unclassified {}, Some(r)) => r.claimed().is_some(),
-            _ => false,
-        };
-        let matches = match (f, initial, expansion) {
-            (Failure::Deadlock(_), _, Some(X::Deadlock)) => true,
-            (
-                Failure::Invariant(k, _, breach),
-                Some(InitFault::Check(I::Invariant {
-                    which,
-                    predicate: p,
-                    ..
-                })),
-                _,
-            )
-            | (
-                Failure::Invariant(k, _, breach),
-                _,
-                Some(X::Check(S::Invariant {
-                    which,
-                    predicate: p,
-                    ..
-                })),
-            ) => {
-                check(which, *k, &s.props.invariants[*k].name)
-                    && predicate(
-                        p,
-                        match breach {
-                            Breach::False => None,
-                            Breach::Error { raised, .. } => Some(*raised),
-                        },
-                    )
-            }
-            // the model kept no class, so the replayed error supplies it
-            (
-                Failure::Invariant(k, _, Breach::Error { raised, .. }),
-                _,
-                Some(X::Check(S::Unclassified { which, .. })),
-            ) => check(which, *k, &s.props.invariants[*k].name) && raised.claimed().is_some(),
-            (
-                Failure::Property(PropertyKind::Initial, k, _)
-                | Failure::InitPropertyError { k, .. },
-                Some(InitFault::Check(I::Property {
-                    which,
-                    predicate: p,
-                    ..
-                })),
-                _,
-            ) => {
-                check(which, *k, &s.props.init_props[*k].name)
-                    && predicate(
-                        p,
-                        if let Failure::InitPropertyError { raised, .. } = f {
-                            Some(*raised)
-                        } else {
-                            None
-                        },
-                    )
-            }
-            (
-                Failure::Property(PropertyKind::Action, k, _)
-                | Failure::ActionPropertyError { k, .. },
-                _,
-                Some(X::Check(S::ActionProperty {
-                    which,
-                    predicate: p,
-                    ..
-                })),
-            ) => {
-                check(which, *k, &s.props.action_props[*k].name)
-                    && predicate(
-                        p,
-                        if let Failure::ActionPropertyError { raised, .. } = f {
-                            Some(*raised)
-                        } else {
-                            None
-                        },
-                    )
-            }
-            (Failure::Next(b), _, Some(X::SuccessorUnassigned { state, .. })) => {
-                b.cause == NextCause::Incomplete
-                    && b.successor.as_ref().is_some_and(|(values, _)| {
-                        self.partial_matches(values, state).unwrap_or(false)
-                    })
-            }
-            (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {
-                self.view_failure == Some(fault.raised)
-                    && b.successor.is_none()
-                    && b.raised() == fault.raised
-            }
-            (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
-                !b.cause.constraint()
-                    && b.successor.is_none()
-                    && match warpspec_abi::classify_site(fault.site) {
-                        // a table entry names a check in the compiled code, where the error
-                        // was met and not what it is
-                        SiteRef::EvalError | SiteRef::Table(_) => b.cause != NextCause::Composed,
-                        SiteRef::Composed => {
-                            !matches!(b.cause, NextCause::Module | NextCause::Overflow)
-                        }
-                        SiteRef::Generated
-                        | SiteRef::Incomplete
-                        | SiteRef::Fork
-                        | SiteRef::Truncated
-                        | SiteRef::None => false,
-                    }
-                    && b.raised() == fault.raised
-            }
-            (
-                Failure::Next(b),
-                _,
-                Some(X::Constraint {
-                    constraint, fault, ..
-                }),
-            ) => {
-                b.cause.pruner().map(Pruner::kind) == Some(*constraint)
-                    && b.successor.is_some()
-                    && b.raised() == fault.raised
-            }
-            _ => false,
-        };
-        require(matches)?;
-        self.verified.set(true);
-        Ok(())
-    }
-
-    /// The claimed error of a temporal predicate on initial state `ordinal`, which stops Init's
-    /// first pass before the state's own checks
-    pub(in crate::check) fn initial_atom(
+    pub(super) fn same_words<'a>(
         &self,
-        s: &Search<'_, '_>,
-        error: &InitAtomError,
-    ) -> R<()> {
-        require(!self.verified.get())?;
-        self.evidence(s)?;
-        let Terminal::Init(claim::InitExit {
-            failure: claim::InitFault::Check(claim::InitialCheck::Atom { which, fault }),
-            ..
-        }) = self.terminal()?
-        else {
-            return Err(mismatch());
-        };
-        require(raises(which, *fault, &error.atom, &error.error))?;
-        self.verified.set(true);
-        Ok(())
-    }
-
-    /// The temporal predicate `step` names, raising again on the claimed step of `from`, the
-    /// parent of the search's last row
-    pub(in crate::check) fn raised_step<'p>(
-        &self,
-        m: &Machine<'p>,
-        plan: &Plan<'p>,
-        from: &List<Value>,
-        step: &claim::RaisedStep,
-    ) -> R<AtomFault> {
-        let to = match &step.edge {
-            claim::Edge::Stutter {} => from.clone(),
-            claim::Edge::Real { occurrence } => {
-                let rows = &self.stopped_history()?.rows;
-                let emission = rows
-                    .last()
-                    .ok_or_else(mismatch)?
-                    .emissions
-                    .iter()
-                    .find(|e| e.occurrence == *occurrence)
-                    .ok_or_else(mismatch)?;
-                self.decode(&emission.candidate.state)?.into()
-            }
-        };
-        plan.raised(m, step.atom.name.as_str(), step.fault.raised, from, &to)?
-            .ok_or_else(mismatch)
-    }
-
-    fn same_words<'a>(&self, values: impl Iterator<Item = &'a Value>, words: &[u64]) -> R<bool> {
+        values: impl Iterator<Item = &'a Value>,
+        words: &[u64],
+    ) -> R<bool> {
         replay_matches(
             Budget::outside_eval(self.integers),
             values,
@@ -872,11 +637,4 @@ impl WireReplay {
         self.states
             .partial_matches(Budget::outside_eval(self.integers), values, state)
     }
-}
-
-/// Whether `error`, raised by the temporal predicate `atom`, is the claimed `fault` of `which`
-fn raises(which: &claim::Check, fault: claim::Fault, atom: &str, error: &TlcError) -> bool {
-    which.name.as_str() == atom
-        && fault.site == 0
-        && Raised::of(&error.to_fault()).and_then(Raised::claimed) == Some(fault.raised)
 }

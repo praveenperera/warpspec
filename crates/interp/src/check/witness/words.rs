@@ -95,15 +95,17 @@ pub(crate) fn replay_matches<'a>(
         let Some(actual) = values.next() else {
             return Ok(false);
         };
-        // the decoded value receives the comparison, which lists only its receiver in
-        // place, and no order is normalized in place: the replayed value is a successor TLC
-        // has not fingerprinted, whose constraints still read it as its step built it
+        // the replayed value is a successor TLC has not fingerprinted, whose constraints still read
+        // it as its step built it. The comparison lists only its receiver, the decoded value, and
+        // the copy's scope undoes each function order it settles on either side
         let same = if actual.needs_fingerprint_norm() {
-            value::eq(expected, actual, budget.immutable_order()).map_err(|f| {
-                Fault::unsupported(format!(
-                    "compiled evidence cannot be compared with the started interpreter: {f}"
-                ))
-            })?
+            expected
+                .with_print_copy(budget, |want, b| value::eq(want, actual, b))
+                .map_err(|f| {
+                    Fault::unsupported(format!(
+                        "compiled evidence cannot be compared with the started interpreter: {f}"
+                    ))
+                })?
         } else {
             actual == expected
         };
@@ -135,6 +137,39 @@ mod tests {
             panic!("a lazy union")
         };
         assert!(l.union_listing().is_some_and(|listed| !listed.known()));
+    }
+
+    /// Comparing leaves the order a step wrote a record in, which the constraints still read
+    #[test]
+    fn replay_compares_without_settling_a_records_order() {
+        let b = Budget::TLC32_TEST;
+        let names = value::Interner::with_order(["first", "last"].map(String::from));
+        let (first, last) = (names.get("first").unwrap(), names.get("last").unwrap());
+        let fields = |n| {
+            vec![
+                (last.clone(), Value::Int(n)),
+                (first.clone(), Value::Int(1)),
+            ]
+        };
+        let actual = [Value::written_record(fields(2), b).unwrap()];
+        assert!(actual[0].needs_fingerprint_norm());
+        let written = actual[0].fcn_spec();
+        let decoded = |n| [Value::rec(fields(n), b).unwrap()];
+        assert_ne!(decoded(2)[0].fcn_spec(), written);
+        assert!(super::replay_matches(b, actual.iter(), &decoded(2)).unwrap());
+        assert!(!super::replay_matches(b, actual.iter(), &decoded(3)).unwrap());
+        assert_eq!(actual[0].fcn_spec(), written);
+    }
+
+    /// TLC cannot order members of different kinds, so the comparison has no answer to give
+    #[test]
+    fn replay_refuses_members_it_cannot_compare() {
+        let b = Budget::TLC32_TEST;
+        let mixed = vec![Value::Int(1), Value::Bool(true)];
+        let actual = [Value::enumeration(mixed, b).unwrap()];
+        let decoded = [Value::set(vec![Value::Int(1), Value::Int(2)], b, true).unwrap()];
+        let r = super::replay_matches(b, actual.iter(), &decoded);
+        assert!(matches!(r, Err(Fault::Unsupported(_))), "{r:?}");
     }
 
     #[test]

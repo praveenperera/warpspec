@@ -27,12 +27,12 @@ use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSt
 use crate::list::List;
 use crate::value::Value;
 
-use crate::check::failure::{At, Failure, failure_end};
+use crate::check::failure::{At, Failure, failure_end, recovery};
 use crate::check::judge::Breach;
 use crate::check::report::RecoveredTrace;
 use crate::check::search::Search;
 use crate::check::verdict::Replay;
-use crate::check::witness::{mismatch, require};
+use crate::check::witness::{ContinueStep, Evidence, VerifiedFailure, mismatch};
 
 /// A state of a trace, the action into it, whether the constraints pruned it,
 /// and its stored VIEW or SYMMETRY key when the state itself is not the key
@@ -51,6 +51,16 @@ pub(super) struct CompletedDisplay {
 struct RecoveryNotes {
     raised: Option<TlcError>,
     labels: BTreeMap<usize, Label>,
+}
+
+/// The failure a trace is recovered to, and why TLC recovers it
+pub(super) enum RecoverFrom<'a> {
+    /// The search stopped at it
+    Verified(&'a VerifiedFailure),
+    /// TLC's call-stack replay met it again, which looks for no deadlock after it
+    Replayed(&'a VerifiedFailure),
+    /// `--continue` goes past this false invariant
+    Continued(&'a Failure, ContinueStep),
 }
 
 pub(crate) struct Finalizing {
@@ -88,7 +98,7 @@ pub(crate) enum Ending {
     NoTrace { initial: u64 },
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn take_display(&self) -> Option<crate::ContinueDisplay> {
         let f = self.finalizing.as_ref()?;
         let done = f.done.take()?;
@@ -103,17 +113,38 @@ impl<'m, 'p> Search<'m, 'p> {
         Some(display)
     }
 
-    /// Recover before the call-stack replay reads the worker's registers
-    pub(super) fn recover_failure(&self, f: &Failure, empty: bool) -> R<RecoveredTrace> {
-        if let Some(a) = &self.replay {
-            a.failure(self, f)?;
-            self.m.effects.set(Effects::Run);
+    /// TLC's recovery of the trace to the failure `from`, made before the call-stack replay reads
+    /// the worker's registers
+    pub(super) fn recover(&self, from: RecoverFrom<'_>) -> R<RecoveredTrace> {
+        match from {
+            RecoverFrom::Verified(f) => {
+                let deadlock = match &**f {
+                    Failure::Next(b) if b.then_deadlocked => tr::DeadlockAfterError::Reported,
+                    _ => tr::DeadlockAfterError::NotReported,
+                };
+                self.recover_failure(f, deadlock)
+            }
+            RecoverFrom::Replayed(f) => {
+                self.recover_failure(f, tr::DeadlockAfterError::NotReported)
+            }
+            RecoverFrom::Continued(f, _) => {
+                let recover = || self.recover_failure(f, tr::DeadlockAfterError::NotReported);
+                if E::LIVE {
+                    return recover();
+                }
+                // the ALIAS prints with a continued violation's trace, before the rest of the
+                // claim is checked. A claim that fails later drops the report with the prints
+                let was = self.m.effects.replace(Effects::Run);
+                let recovered = recover();
+                self.m.effects.set(was);
+                recovered
+            }
         }
-        self.recover_admitted(f, empty)
     }
 
-    /// The call-stack replay can recover the same trace again without consuming a second claim
-    fn recover_admitted(&self, f: &Failure, empty: bool) -> R<RecoveredTrace> {
+    /// [`Self::recover`] of failure `f`, after whose error expanding a state TLC reports it as
+    /// a deadlock too where `deadlock` says so
+    fn recover_failure(&self, f: &Failure, deadlock: tr::DeadlockAfterError) -> R<RecoveredTrace> {
         let mut path = match f {
             Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
             Failure::Next(b) => self.path(&At::Kept(b.from)),
@@ -140,9 +171,10 @@ impl<'m, 'p> Search<'m, 'p> {
                         .ok_or_else(|| recovery("a constraint on an incomplete successor"))?;
                     let from = expanded(path.len());
                     path.push((state.into(), Some(label.clone()), true, None));
-                    return self.recovered(
+                    return self.recover_path(
                         &path,
                         TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from)),
+                        None,
                         failure_end(f),
                     );
                 }
@@ -156,12 +188,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         failure_end(f),
                     );
                 }
-                let after = if empty && self.prog.check_deadlock {
-                    tr::DeadlockAfterError::Reported
-                } else {
-                    tr::DeadlockAfterError::NotReported
-                };
-                TraceFailure::EvalError(EvalErrorSite::Expansion(expanded(path.len()), after))
+                TraceFailure::EvalError(EvalErrorSite::Expansion(expanded(path.len()), deadlock))
             }
             Failure::Invariant(_, _, Breach::False) => {
                 TraceFailure::Invariant(if path.len() == 1 {
@@ -180,17 +207,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Failure::Property(..) if path.len() == 1 => TraceFailure::InitialProperty,
             Failure::Property(..) => TraceFailure::ActionProperty(parent),
         };
-        self.recovered(&path, failure, failure_end(f))
-    }
-
-    /// Only TLC's own walk can change the registers and print stream
-    pub(super) fn recovered(
-        &self,
-        path: &[Step],
-        failure: TraceFailure,
-        end: CheckEnd,
-    ) -> R<RecoveredTrace> {
-        self.recover_path(path, failure, None, end)
+        self.recover_path(&path, failure, None, failure_end(f))
     }
 
     /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
@@ -205,32 +222,6 @@ impl<'m, 'p> Search<'m, 'p> {
     /// as the walk recovers it, its worker walks the counterexample again, and the
     /// POSTCONDITIONs read it, all in the order [`warpspec_abi::finalization`] owns
     fn recover_path(
-        &self,
-        path: &[Step],
-        failure: TraceFailure,
-        partial: Option<(&[Option<Value>], &Label)>,
-        end: CheckEnd,
-    ) -> R<RecoveredTrace> {
-        let verified = self.replay.as_deref().is_none_or(|a| a.verified.get());
-        if verified {
-            return self.recover_verified(path, failure, partial, end);
-        }
-        let goes_on = matches!(failure, TraceFailure::Invariant(_))
-            && self
-                .replay
-                .as_deref()
-                .is_some_and(|a| a.continued.is_some());
-        require(goes_on)?;
-        // the ALIAS prints with a continued violation's trace, before the rest of the claim is
-        // checked. A claim that fails later drops the report with the prints
-        let was = self.m.effects.replace(Effects::Run);
-        let recovered = self.recover_verified(path, failure, partial, end);
-        self.m.effects.set(was);
-        recovered
-    }
-
-    /// [`Self::recover_path`] once the effects its steps make may run
-    fn recover_verified(
         &self,
         path: &[Step],
         failure: TraceFailure,
@@ -342,7 +333,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // each pass fails on the same step, so the last error raised is TLC's
         let notes = RefCell::new(RecoveryNotes::default());
         let pass = |counterexample, printer: Option<&mut Printer<'_, '_>>| {
-            let result = self.recover(
+            let result = self.walk(
                 path,
                 &plan,
                 partial,
@@ -563,13 +554,6 @@ impl<'m, 'p> Search<'m, 'p> {
             }
         }
     }
-}
-
-/// The refusal of a trace whose recovery from fingerprints meets `what`, as TLC's does
-pub(super) fn recovery(what: &str) -> Fault {
-    Fault::unsupported(format!(
-        "{what} where TLC recovers the counterexample's states from their fingerprints"
-    ))
 }
 
 pub(super) fn replay_stack(replay: Replay) -> KeepCallStack {

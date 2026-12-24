@@ -13,13 +13,14 @@ use crate::live;
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::value::{Items, Value};
 
-use crate::check::recovery::{Step, recovery};
+use crate::check::failure::recovery;
+use crate::check::recovery::Step;
+use crate::check::recovery::recovered_fault;
 use crate::check::search::Search;
 use crate::check::store::node_id;
+use crate::check::witness::Evidence;
 
-use crate::check::recovery::recovered_fault;
-
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The first successor of `from` Next generates in kept node `to`'s view under the VIEW,
     /// with its action, as TLC recovers a liveness counterexample's next state from its
     /// fingerprint: action by action with no CONSTRAINT, each action's successors in full, the
@@ -291,8 +292,8 @@ type ViewSuccs = Vec<(u64, Label, List<Value>, Option<u32>)>;
 /// TLC's recovery of a liveness counterexample's states under a VIEW (`live::Replay`): the
 /// states it meets, numbered, and what it found from each, as the checks of the replay ask
 /// for the same step many times
-pub(in crate::check) struct ViewReplay<'s, 'm, 'p> {
-    pub(in crate::check) search: &'s Search<'m, 'p>,
+pub(in crate::check) struct ViewReplay<'s, 'm, 'p, E> {
+    search: &'s Search<'m, 'p, E>,
     pub(in crate::check) states: RefCell<BudgetedVec<List<Value>>>,
     /// The states' numbers, keyed by state hash
     numbers: RefCell<BudgetedTable<u32>>,
@@ -318,8 +319,8 @@ struct ViewSucc {
     node: Option<u32>,
 }
 
-impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
-    pub(in crate::check) fn new(search: &'s Search<'m, 'p>) -> Self {
+impl<'s, 'm, 'p, E: Evidence> ViewReplay<'s, 'm, 'p, E> {
+    pub(in crate::check) fn new(search: &'s Search<'m, 'p, E>) -> Self {
         ViewReplay {
             search,
             states: RefCell::default(),
@@ -372,7 +373,7 @@ impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
     }
 }
 
-impl live::Replay for ViewReplay<'_, '_, '_> {
+impl<E: Evidence> live::Replay for ViewReplay<'_, '_, '_, E> {
     fn recover_step(&self, from: Option<&List<Value>>, to: u32, level: u64) -> R<List<Value>> {
         let s = self.search;
         s.m.with_levels(0, None, || match from {

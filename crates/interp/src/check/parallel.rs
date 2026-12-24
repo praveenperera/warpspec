@@ -6,22 +6,29 @@
 //! coordinator lacks hands the window back, and one worker expands it instead
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::rc::Rc;
 
 use crate::action::Label;
 use crate::check::failure::{At, Broken, Failure};
 use crate::check::judge::{Breach, Checks};
+use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Node, Seen};
 use crate::check::verdict::{PropertyKind, Verdict};
+use crate::check::witness::Evidence;
 use crate::error::{Fault, R};
+use crate::eval::Machine;
 use crate::list::List;
 use crate::memory::BudgetedVec;
-use crate::par::{self, InvResult, ParPool, ParentResult, SendFault, SuccEntry, WireLabel};
+use crate::par::{
+    self, ActionId, Encoded, InvResult, ParPool, ParentResult, SendFault, SuccEntry, Successors,
+};
 use crate::value::{self, Atom, Budget, Interner, Value};
+use warpspec_tlc_value::Prehashed;
 
 /// Outcome of committing one parallel BFS window
 pub(super) enum ParStep {
@@ -46,7 +53,11 @@ pub(super) struct Window<'a> {
 type Results = Vec<Option<ParentResult>>;
 
 /// The invariants checked on the window's new states, by parent and successor
-type DeferredInvs = HashMap<(usize, usize), InvResult>;
+type DeferredInvs = Words<(usize, usize), InvResult>;
+
+/// A map keyed by machine words, a state's key hash or a place in the window, which need no
+/// keyed hash
+type Words<K, V> = HashMap<K, V, BuildHasherDefault<Prehashed>>;
 
 /// Why a commit ended before the window did
 enum EarlyStop {
@@ -60,13 +71,14 @@ struct KeptEntry {
     state: Range<usize>,
     derived_key: Option<Range<usize>>,
     hash: u64,
-    action: WireLabel,
+    action: ActionId,
     inv_breach: Option<(usize, Breach)>,
     act_prop: Result<Option<(usize, Breach)>, SendFault>,
 }
 
 /// How to read what a worker encoded of one parent's successors
-struct Wire<'a> {
+struct Wire<'a, 'p> {
+    m: &'a Machine<'p>,
     buf: &'a [u8],
     parent: &'a List<Value>,
     vars: usize,
@@ -75,7 +87,7 @@ struct Wire<'a> {
     budget: Budget<'a>,
 }
 
-impl Wire<'_> {
+impl Wire<'_, '_> {
     fn state(&self, at: &Range<usize>) -> R<List<Value>> {
         par::decode_state(
             &self.buf[at.clone()],
@@ -106,8 +118,8 @@ impl Wire<'_> {
             .into())
     }
 
-    fn label(&self, label: &WireLabel) -> R<Label> {
-        par::decode_label(self.buf, label, self.atoms, self.interner, self.budget)
+    fn label(&self, action: ActionId) -> R<Label> {
+        Ok(action.act(self.m)?.label())
     }
 
     fn key_is(&self, key: &Range<usize>, state: &Range<usize>, other: &Value) -> R<bool> {
@@ -140,8 +152,8 @@ type Keyed = (usize, Range<usize>, Range<usize>);
 /// The window's own new states, by key hash, which the seen set does not hold yet
 #[derive(Default)]
 struct WindowSeen {
-    keyed: HashMap<u64, Vec<Keyed>>,
-    whole: HashMap<u64, Vec<(usize, Range<usize>)>>,
+    keyed: Words<u64, Vec<Keyed>>,
+    whole: Words<u64, Vec<(usize, Range<usize>)>>,
 }
 
 /// Whether TLC stops at parent result `r`, so no later parent is reached
@@ -149,7 +161,7 @@ fn stops(r: &ParentResult, check_deadlock: bool) -> bool {
     r.next_error.is_some()
         || r.fault.is_some()
         || (r.count == 0 && check_deadlock)
-        || r.entries.iter().any(|e| match e {
+        || r.out.entries.iter().any(|e| match e {
             SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
             SuccEntry::Pruned {
                 inv_breach,
@@ -173,7 +185,7 @@ fn action_failure(k: usize, at: At, breach: Breach) -> Failure {
     }
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// Expands window `w` in parallel and commits results in exact 1-worker parent/successor
     /// order using zero-allocation wire deduplication so already-seen duplicates are never
     /// deserialized.
@@ -183,10 +195,10 @@ impl<'m, 'p> Search<'m, 'p> {
         next_level: &mut BudgetedVec<u32>,
         buf: &mut Vec<Option<Value>>,
     ) -> R<ParStep> {
-        let Some((parents, ranges)) = self.encode_parents(w) else {
+        let Some(parents) = self.encode_parents(w) else {
             return Ok(ParStep::FallbackSeq);
         };
-        let Some(results) = self.run_window(w, parents, ranges)? else {
+        let Some(results) = self.run_window(w, parents)? else {
             return Ok(ParStep::FallbackSeq);
         };
         let deferred = if !w.check_invs_on_kept && !self.props.invariants.is_empty() {
@@ -195,7 +207,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 None => return Ok(ParStep::FallbackSeq),
             }
         } else {
-            DeferredInvs::new()
+            DeferredInvs::default()
         };
         match self.commit_window(w, results, deferred, next_level)? {
             None => Ok(ParStep::Continue),
@@ -205,32 +217,26 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// The window's parents as the workers read them, or None where one holds a string the
     /// workers lack
-    fn encode_parents(&self, w: Window<'_>) -> Option<(Vec<u8>, Vec<Range<usize>>)> {
+    fn encode_parents(&self, w: Window<'_>) -> Option<Encoded> {
         let mut fresh = false;
-        let mut parents = Vec::with_capacity((w.end - w.start) * 64);
-        let mut ranges = Vec::with_capacity(w.end - w.start);
+        let mut parents = w.pool.encoded();
         for &id in &w.level[w.start..w.end] {
-            ranges.push(par::encode_state(
-                &mut parents,
+            parents.ranges.push(par::encode_state(
+                &mut parents.buf,
                 &self.nodes[id as usize].state,
                 w.pool.base_ranked,
                 &mut fresh,
             ));
         }
-        (!fresh).then_some((parents, ranges))
+        (!fresh).then_some(parents)
     }
 
     /// The workers' expansion of the window, or None where a parent the commit would reach
     /// interned a string
-    fn run_window(
-        &self,
-        w: Window<'_>,
-        parents: Vec<u8>,
-        ranges: Vec<Range<usize>>,
-    ) -> R<Option<Results>> {
+    fn run_window(&self, w: Window<'_>, parents: Encoded) -> R<Option<Results>> {
         let results = w
             .pool
-            .expand_window(parents, ranges, w.depth, w.check_invs_on_kept)?;
+            .expand_window(parents, w.depth, w.check_invs_on_kept)?;
         for r in results.iter().flatten() {
             if r.interned_fresh {
                 return Ok(None);
@@ -242,12 +248,12 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(Some(results))
     }
 
-    fn wire<'a>(&self, w: Window<'a>, buf: &'a [u8], parent: &'a List<Value>) -> Wire<'a>
+    fn wire<'a>(&self, w: Window<'a>, buf: &'a [u8], parent: &'a List<Value>) -> Wire<'a, 'p>
     where
         'm: 'a,
-        'p: 'a,
     {
         Wire {
+            m: self.m,
             buf,
             parent,
             vars: self.prog.hir.vars.len(),
@@ -261,7 +267,7 @@ impl<'m, 'p> Search<'m, 'p> {
     /// deserializing it
     fn find_wire(
         &self,
-        wire: &Wire<'_>,
+        wire: &Wire<'_, '_>,
         hash: u64,
         state: &Range<usize>,
         key: Option<&Range<usize>>,
@@ -298,15 +304,14 @@ impl<'m, 'p> Search<'m, 'p> {
         let vars = self.prog.hir.vars.len();
         let mut window_seen = WindowSeen::default();
         let mut to_check: Vec<(usize, usize)> = Vec::new();
-        let mut states = Vec::new();
-        let mut ranges = Vec::new();
+        let mut states = w.pool.encoded();
         let mut fresh = false;
 
         'probe: for (off, pr_opt) in results.iter().enumerate() {
             let Some(pr) = pr_opt else { break };
             let parent = &self.nodes[w.level[w.start + off] as usize].state;
-            let wire = self.wire(w, &pr.buf, parent);
-            for (ei, entry) in pr.entries.iter().enumerate() {
+            let wire = self.wire(w, &pr.out.buf, parent);
+            for (ei, entry) in pr.out.entries.iter().enumerate() {
                 match entry {
                     SuccEntry::Kept {
                         state,
@@ -328,13 +333,13 @@ impl<'m, 'p> Search<'m, 'p> {
                             )?
                         {
                             to_check.push((off, ei));
-                            ranges.push(par::materialize_wire_state(
-                                &pr.buf[state.clone()],
+                            states.ranges.push(par::materialize_wire_state(
+                                &pr.out.buf[state.clone()],
                                 parent,
                                 vars,
                                 w.pool.base_ranked,
                                 &mut fresh,
-                                &mut states,
+                                &mut states.buf,
                             ));
                         }
                         if !matches!(act_prop, Ok(None)) {
@@ -363,9 +368,9 @@ impl<'m, 'p> Search<'m, 'p> {
         if fresh {
             return Ok(None);
         }
-        let mut deferred = DeferredInvs::new();
+        let mut deferred = DeferredInvs::default();
         if !to_check.is_empty() {
-            let checked = w.pool.check_invs(states, ranges, w.depth + 1)?;
+            let checked = w.pool.check_invs(states, w.depth + 1)?;
             for (at, res) in to_check.into_iter().zip(checked) {
                 let Some(res) = res else { break };
                 if matches!(res, InvResult::InternedFresh) {
@@ -389,7 +394,7 @@ impl<'m, 'p> Search<'m, 'p> {
         w: Window<'_>,
         results: &Results,
         seen: &mut WindowSeen,
-        wire: &Wire<'_>,
+        wire: &Wire<'_, '_>,
         (off, hash): (usize, u64),
         state: &Range<usize>,
         key: Option<&Range<usize>>,
@@ -397,7 +402,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let earlier = |parent: usize| {
             let prev = results[parent].as_ref().expect("probed");
             let from = &self.nodes[w.level[w.start + parent] as usize].state;
-            self.wire(w, &prev.buf, from)
+            self.wire(w, &prev.out.buf, from)
         };
         match key {
             Some(key) => {
@@ -474,22 +479,24 @@ impl<'m, 'p> Search<'m, 'p> {
         let i = w.level[at];
         let waiting = w.level.len() - at - 1;
         let parent = self.nodes[i as usize].state.clone();
-        let wire = self.wire(w, &pr.buf, &parent);
+        let Successors { buf, mut entries } = pr.out;
+        let wire = self.wire(w, &buf, &parent);
 
-        for (ei, entry) in pr.entries.into_iter().enumerate() {
+        for (ei, entry) in entries.drain(..).enumerate() {
             let failed = match entry {
                 SuccEntry::ConstraintBroken {
                     action,
                     message,
                     cause,
                     vars,
-                    label,
                 } => {
-                    let successor = Some((wire.partial(&vars)?, wire.label(&label)?));
+                    let label = wire.label(action)?;
+                    let name = label.name.clone();
+                    let successor = Some((wire.partial(&vars)?, label));
                     Some(EarlyStop::Failure(
                         Box::new(Failure::Next(Broken {
                             from: i,
-                            action: Some(Rc::from(action.as_str())),
+                            action: Some(name),
                             message,
                             cause,
                             successor,
@@ -522,7 +529,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     action,
                     inv_breach,
                     act_prop,
-                } => self.commit_pruned(i, &wire, (&state, &action), inv_breach, act_prop)?,
+                } => self.commit_pruned(i, &wire, (&state, action), inv_breach, act_prop)?,
             };
             match failed {
                 None => self.within_limits()?,
@@ -544,15 +551,16 @@ impl<'m, 'p> Search<'m, 'p> {
         self.stats.generated += pr.count;
         self.stats.queue = (waiting + next_level.len()) as u64;
         if let Some(b) = pr.next_error {
-            let successor = match (b.partial_vars, b.partial_label) {
-                (Some(vars), Some(label)) => Some((wire.partial(&vars)?, wire.label(&label)?)),
-                _ => None,
+            let successor = match b.partial {
+                Some((vars, action)) => Some((wire.partial(&vars)?, wire.label(action)?)),
+                None => None,
             };
+            let action = b.action.map(|a| wire.label(a)).transpose()?;
             let then_deadlocked = self.raised_first(pr.count, b.cause);
             return Ok(Some(EarlyStop::Failure(
                 Box::new(Failure::Next(Broken {
                     from: i,
-                    action: b.action.map(|a| Rc::from(a.as_str())),
+                    action: action.map(|a| a.name),
                     message: b.message,
                     cause: b.cause,
                     successor,
@@ -565,6 +573,7 @@ impl<'m, 'p> Search<'m, 'p> {
             return Ok(Some(EarlyStop::Failure(Box::new(Failure::Deadlock(i)), i)));
         }
         self.within_limits()?;
+        w.pool.reuse(Successors { buf, entries });
         Ok(None)
     }
 
@@ -574,7 +583,7 @@ impl<'m, 'p> Search<'m, 'p> {
         &mut self,
         w: Window<'_>,
         parent: u32,
-        wire: &Wire<'_>,
+        wire: &Wire<'_, '_>,
         entry: KeptEntry,
         deferred: impl FnOnce() -> Option<InvResult>,
         next_level: &mut BudgetedVec<u32>,
@@ -591,7 +600,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(Some(_)) => None,
             Ok(None) => {
                 let key = derived_key.as_ref();
-                Some(self.keep_wire(w, parent, wire, (&state, key, hash), &action, next_level)?)
+                Some(self.keep_wire(w, parent, wire, (&state, key, hash), action, next_level)?)
             }
             Err(e) if self.m.memory.stopped().is_some() || self.out_of_time() => return Err(e),
             Err(e) => return Ok(Some(EarlyStop::Fault(e))),
@@ -624,7 +633,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     None => At::Seen {
                         parent,
                         state: wire.state(&state)?,
-                        action: wire.label(&action)?,
+                        action: wire.label(action)?,
                     },
                 };
                 let failure = action_failure(k, at, breach);
@@ -639,9 +648,9 @@ impl<'m, 'p> Search<'m, 'p> {
         &mut self,
         w: Window<'_>,
         parent: u32,
-        wire: &Wire<'_>,
+        wire: &Wire<'_, '_>,
         (state, key, hash): (&Range<usize>, Option<&Range<usize>>, u64),
-        action: &WireLabel,
+        action: ActionId,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<u32> {
         let gate = &self.m.memory;
@@ -702,8 +711,8 @@ impl<'m, 'p> Search<'m, 'p> {
     fn commit_pruned(
         &mut self,
         parent: u32,
-        wire: &Wire<'_>,
-        (state, action): (&Range<usize>, &WireLabel),
+        wire: &Wire<'_, '_>,
+        (state, action): (&Range<usize>, ActionId),
         inv_breach: Option<(usize, Breach)>,
         act_prop: Result<Option<(usize, Breach)>, SendFault>,
     ) -> R<Option<EarlyStop>> {
@@ -746,7 +755,8 @@ impl<'m, 'p> Search<'m, 'p> {
             EarlyStop::Failure(failure, parent) => (*failure, parent),
         };
         let state = self.nodes[parent as usize].state.clone();
-        let decision = self.recover_failure(&failure, false)?;
+        let failure = E::accept(self, failure)?;
+        let decision = self.recover(RecoverFrom::Verified(&failure))?;
         let stack = self.liveness_replay(&failure, parent)?;
         let replay = self.replay(
             parent,

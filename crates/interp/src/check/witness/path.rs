@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 
-use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::action::{Label, NextFault, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, St};
@@ -22,6 +22,7 @@ use crate::check::search::Search;
 use crate::check::store::{Admitted, node_id};
 use crate::check::verdict::Verdict;
 use crate::check::witness::claim::{Terminal, WireReplay};
+use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::Cursor;
 use crate::check::witness::words::replay_matches;
 use crate::check::witness::{mismatch, require};
@@ -76,7 +77,7 @@ impl WireReplay {
 
     pub(in crate::check) fn cycle<'p>(
         &self,
-        s: &Search<'_, 'p>,
+        s: &Search<'_, 'p, Claimed>,
         plan: &Plan<'p>,
         exit: &claim::LassoExit,
     ) -> R<(Verdict, LassoStates)> {
@@ -175,7 +176,7 @@ impl WireReplay {
                 }
             }
         }
-        self.lookups.take().ok_or_else(mismatch)?.verify(s)?;
+        self.confirm_lookups(s)?;
         // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, none of which a
         // claim repeats
         s.exec
@@ -196,12 +197,16 @@ impl WireReplay {
     }
 }
 
-impl Search<'_, '_> {
-    pub(in crate::check) fn install_counts(&self) {
-        self.m.distinct.set(Some(self.stats.distinct));
-        self.m.diameter.set(Some(self.stats.depth));
+/// Why a walk along a claim's path ended before the state it looked for: a refusal says so itself,
+/// and any other error is one the claimed search did not meet
+fn unmatched(f: NextFault) -> Fault {
+    match f.fault.is_refusal() {
+        true => f.fault,
+        false => mismatch(),
     }
+}
 
+impl Search<'_, '_, Claimed> {
     // decoded values establish equality, but only the matched emission retains TLC's form
     fn witness_state(&self, t: Succ<'_>, level: u64) -> R<WitnessState> {
         let mut key = self.derived_key(State::Held(t), level)?;
@@ -238,7 +243,7 @@ impl Search<'_, '_> {
             &mut Sink::new(&mut emit),
             None,
         )
-        .map_err(|_| mismatch())?;
+        .map_err(unmatched)?;
         let state = found.ok_or_else(mismatch)?;
         let t = St::Full(&state.values);
         require(self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none())?;
@@ -278,8 +283,7 @@ impl Search<'_, '_> {
             Ok(false)
         };
         self.m.level.set(level);
-        enumerate_named(self.m, from, &mut next, &mut Sink::new(&mut emit))
-            .map_err(|_| mismatch())?;
+        enumerate_named(self.m, from, &mut next, &mut Sink::new(&mut emit)).map_err(unmatched)?;
         found.ok_or_else(mismatch)
     }
 
@@ -303,9 +307,7 @@ impl Search<'_, '_> {
         let depth = self.nodes[id as usize].level;
         self.stats.generated = depth;
         *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
-        if let Some(w) = self.replay.as_deref()
-            && let claim::Search::Dfid { bound, .. } = w.claim.request().search
-        {
+        if let claim::Search::Dfid { bound, .. } = self.evidence.0.claim.request().search {
             return self
                 .dfid_parent(id, depth, depth + 1 < bound.get())?
                 .ok_or_else(mismatch);
@@ -330,38 +332,37 @@ struct FinitePath {
     actions: Vec<Label>,
 }
 
-impl Search<'_, '_> {
+impl Search<'_, '_, Claimed> {
     /// The claimed finite counterexample to a temporal PROPERTY, checked step by step against
     /// Init, Next and the tableau of its safety part
     pub(in crate::check) fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
-        let w = self.replay.take().ok_or_else(mismatch)?;
-        let path = self.finite_path(&w);
-        self.replay = Some(w);
-        let path = path?;
+        let path = self.finite_path()?;
         self.m.effects.set(Effects::Run);
         self.safety_temporal(path.property, &path.nodes, Some(&path.actions))
     }
 
-    fn finite_path(&mut self, w: &WireReplay) -> R<FinitePath> {
-        let Terminal::SafetyTemporal(exit) = w.terminal()? else {
+    fn finite_path(&mut self) -> R<FinitePath> {
+        let Terminal::SafetyTemporal(exit) = self.evidence.0.terminal()? else {
             return Err(mismatch());
         };
+        // the walk below keeps states in the search the claim is held by
+        let (path, claimed) = (exit.path.clone(), exit.property.clone());
         // the live step reaches the sink through concrete successors, which a graph of views
         // does not keep
         require(self.prog.plan.view.is_none())?;
-        let ordinal = usize::try_from(exit.path.initial.ordinal).map_err(|_| mismatch())?;
-        let root = self.witness_root(ordinal, &w.decode(&exit.path.initial.state)?)?;
+        let ordinal = usize::try_from(path.initial.ordinal).map_err(|_| mismatch())?;
+        let root = self.witness_root(ordinal, &self.evidence.0.decode(&path.initial.state)?)?;
         let mut ids = HashMap::new();
-        let mut nodes = Vec::with_capacity(exit.path.steps.len() + 1);
-        let mut actions = Vec::with_capacity(exit.path.steps.len());
+        let mut nodes = Vec::with_capacity(path.steps.len() + 1);
+        let mut actions = Vec::with_capacity(path.steps.len());
         let id = self.witness_node(root, None)?;
-        ids.insert(exit.path.initial.state.as_slice(), id);
+        ids.insert(path.initial.state.as_slice(), id);
         nodes.push(id);
-        for (i, step) in exit.path.steps.iter().enumerate() {
+        for (i, step) in path.steps.iter().enumerate() {
             let from = nodes[i];
             let (label, state) = self.witness_edge(
                 &self.nodes[from as usize].state,
-                &w.decode(&step.state)?,
+                &self.evidence.0.decode(&step.state)?,
                 &step.occurrence,
                 i as u64 + 1,
             )?;
@@ -375,9 +376,9 @@ impl Search<'_, '_> {
             actions.push(label);
         }
         let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
-        let index = exit.property.index as usize;
+        let index = claimed.index as usize;
         let check = plan.checks.get(index).ok_or_else(mismatch)?;
-        require(exit.property.name.as_str() == check.property)?;
+        require(claimed.name.as_str() == check.property)?;
         let states: Vec<&[Value]> = nodes
             .iter()
             .map(|&id| &*self.nodes[id as usize].state)
@@ -393,11 +394,10 @@ impl Search<'_, '_> {
             .ok_or_else(mismatch)?
             .property
             .clone();
-        self.stats = w.stats();
+        self.stats = self.evidence.0.stats();
         self.install_counts();
         *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
-        w.lookups.take().ok_or_else(mismatch)?.verify(self)?;
-        w.verified.set(true);
+        self.evidence.0.confirm_lookups(self)?;
         Ok(FinitePath {
             property,
             nodes,

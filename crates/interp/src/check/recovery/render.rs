@@ -12,6 +12,7 @@ use crate::check::recovery::{PartialStep, Step};
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::verdict::{NextCause, PropertyKind};
+use crate::check::witness::Evidence;
 
 /// One state of a rendered trace, `None` for a variable Next left unassigned
 struct Row<'a> {
@@ -20,7 +21,7 @@ struct Row<'a> {
     pruned: bool,
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(in crate::check) fn render(&self, path: &[Step], head: Head<'_>) -> R<Trace> {
         self.render_with(path, None, head)
     }

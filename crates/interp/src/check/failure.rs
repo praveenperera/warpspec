@@ -12,6 +12,7 @@ use crate::list::List;
 use crate::value::Value;
 
 use crate::check::judge::Breach;
+use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::render::Head;
 use crate::check::recovery::replay_stack;
 use crate::check::report::{RecoveredTrace, Trace};
@@ -19,6 +20,8 @@ use crate::check::search::Search;
 use crate::check::verdict::{
     CheckError, InvariantErrorAt, NextCause, PropertyKind, Raised, Replay, Verdict,
 };
+use crate::check::witness::{Evidence, VerifiedFailure};
+use crate::error::Fault;
 
 /// Where a failure was met: a kept state, or a pruned one after its parent
 #[derive(Clone)]
@@ -132,17 +135,18 @@ impl Broken {
     }
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The verdict and trace for the failure that stopped the search
     pub(super) fn failed(&self, f: Failure) -> R<(Verdict, Option<Trace>)> {
-        let decision = self.recover_failure(&f, false)?;
+        let f = E::accept(self, f)?;
+        let decision = self.recover(RecoverFrom::Verified(&f))?;
         self.failed_after(f, (Replay::Quiet, None), decision)
     }
 
     /// [`Self::failed`], where TLC's replay of the failing step met `replay`
     pub(super) fn failed_after(
         &self,
-        f: Failure,
+        f: VerifiedFailure,
         (replay, caught): (Replay, Option<EvaluationDiagnostic>),
         decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
@@ -158,7 +162,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 message
             }
         };
-        let (verdict, mut trace) = match f {
+        let (verdict, mut trace) = match f.into_failure() {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
                 (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)?))
@@ -313,4 +317,11 @@ pub(super) fn failure_end(f: &Failure) -> CheckEnd {
             then_deadlocked: false,
         },
     }
+}
+
+/// The refusal of a trace whose recovery from fingerprints meets `what`, as TLC's does
+pub(super) fn recovery(what: &str) -> Fault {
+    Fault::unsupported(format!(
+        "{what} where TLC recovers the counterexample's states from their fingerprints"
+    ))
 }

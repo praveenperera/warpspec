@@ -17,9 +17,9 @@ use crate::memory::BudgetedVec;
 use crate::value::{self, Value};
 
 use crate::check::dfid;
+use crate::check::failure::recovery;
 use crate::check::initial::{InitAtomError, InitialSite};
 use crate::check::judge::{Breach, Checks, InModel, scan_invariants};
-use crate::check::recovery::recovery;
 use crate::check::recovery::render::Head;
 use crate::check::report::Trace;
 use crate::check::search::Search;
@@ -28,7 +28,7 @@ use crate::check::verdict::{
     CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
     InvariantErrorAt, PropertyKind, Raised, Verdict,
 };
-use crate::check::witness::mismatch;
+use crate::check::witness::{Evidence, mismatch};
 
 pub(in crate::check) enum InitReplay {
     Evaluation(TlcError),
@@ -238,7 +238,7 @@ impl SecondPass {
     }
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     fn replay_initial_invariants(
         &mut self,
         t: &List<Value>,

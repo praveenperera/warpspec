@@ -2,8 +2,7 @@
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{CheckMode, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck};
-use warpspec_abi::finalization::CheckEnd;
-use warpspec_abi::trace_recovery::{self as tr, InvariantSite, TraceFailure};
+use warpspec_abi::trace_recovery as tr;
 
 use crate::EvaluationDiagnostic;
 use crate::action::{Label, Succ};
@@ -15,24 +14,23 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::value::Value;
 
-use crate::check::failure::{At, Failure};
+use crate::check::failure::{At, Failure, recovery};
 use crate::check::judge::{Breach, InModel};
 use crate::check::recovery::render::Head;
-use crate::check::recovery::{expanded, recovery, replay_stack};
+use crate::check::recovery::{RecoverFrom, replay_stack};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{Raised, Replay};
-use crate::check::witness::claim::RowStanding;
-use crate::check::witness::require;
+use crate::check::witness::{Evidence, RowStanding, VerifiedFailure, require};
 
 /// The stopped worker and the diagnostic input it left behind
 pub(in crate::check) struct Diagnostic<'a> {
-    pub(in crate::check) failure: &'a Failure,
+    pub(in crate::check) failure: &'a VerifiedFailure,
     pub(in crate::check) decision: &'a tr::DecidedRecovery,
     pub(in crate::check) stack: Replay,
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// ModelChecker.doNext builds each action's StateVec in full, then checks it
     /// against the fingerprint set the worker left behind. Only a completed
     /// action can add states to the queue or run successor checks
@@ -52,9 +50,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
             return Ok((stack, None));
         };
-        let (met, caught) = self.replay_actions(i, s, depth, buf)?;
+        let (met, caught) = self.replay_actions(i, s, depth, buf, failure)?;
         // only invariant errors carry a separate diagnostic exit in the report
-        let expected = match failure {
+        let expected = match &**failure {
             Failure::Next(b) => Some(b.cause.raised()),
             Failure::ActionPropertyError { raised, .. } => raised.kind(),
             _ => None,
@@ -69,7 +67,11 @@ impl<'m, 'p> Search<'m, 'p> {
             tr::ReplayOrigin::BeforeAdmission {
                 recover_again: true
             }
-        ) && self.recover_admitted(failure, false)?.decided.outcome() != decision.outcome()
+        ) && self
+            .recover(RecoverFrom::Replayed(failure))?
+            .decided
+            .outcome()
+            != decision.outcome()
         {
             return Err(recovery("a different trace during the call-stack replay"));
         }
@@ -84,6 +86,7 @@ impl<'m, 'p> Search<'m, 'p> {
         s: &List<Value>,
         depth: u64,
         buf: &mut Vec<Option<Value>>,
+        failure: &VerifiedFailure,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
         let rng = m.rng_state();
@@ -148,7 +151,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     });
                     // its checks read the values the walk built it from, with their sources
                     let stop = m.checking_built(sources, || {
-                        self.replayed(i, step - 1, s, t, label, &Known::NONE, depth, &mut queued)
+                        self.replayed(i, step - 1, s, t, label, depth, failure, &mut queued)
                     })?;
                     if let Some(r) = saved {
                         m.set_rng_state(r);
@@ -181,8 +184,8 @@ impl<'m, 'p> Search<'m, 'p> {
         s: &List<Value>,
         t: List<Value>,
         label: Label,
-        known: &Known,
         depth: u64,
+        failure: &VerifiedFailure,
         queued: &mut u64,
     ) -> R<Option<Replay>> {
         // constraints and fingerprinting (including VIEW and symmetry) are
@@ -207,7 +210,7 @@ impl<'m, 'p> Search<'m, 'p> {
             f => refused(&f),
         };
         let stop = |met| Ok(Some(met));
-        let kept = match self.in_model(Some(s), St::Full(&t), depth + 1, known) {
+        let kept = match self.in_model(Some(s), St::Full(&t), depth + 1, &Known::NONE) {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(_, fault)) => {
@@ -232,11 +235,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
-            let standing = match self.replay.as_deref() {
-                Some(w) => w.standing(succ_seq, &t)?,
-                None => RowStanding::New,
-            };
-            let repeated = match standing {
+            let repeated = match self.evidence.standing(succ_seq, &t)? {
                 RowStanding::New => false,
                 RowStanding::CheckedRepeat => true,
                 RowStanding::Repeats(prior) => {
@@ -269,15 +268,22 @@ impl<'m, 'p> Search<'m, 'p> {
                     // `-continue` reports it and goes on, queueing the state
                     ReplayFalse::PassesOver => {
                         let name = self.props.invariants[k].name.clone();
-                        let mut steps = self.path(&At::Kept(i));
-                        steps.push((t.clone(), Some(label), !kept, None));
-                        let decision = self.recovered(
-                            &steps,
-                            TraceFailure::Invariant(InvariantSite::Successor(expanded(
-                                steps.len() - 1,
-                            ))),
-                            CheckEnd::Answered,
-                        )?;
+                        let at = match kept {
+                            true => At::Seen {
+                                parent: i,
+                                state: t.clone(),
+                                action: label,
+                            },
+                            false => At::Pruned {
+                                parent: Some(i),
+                                state: t.clone(),
+                                action: Some(label),
+                            },
+                        };
+                        let steps = self.path(&at);
+                        let passed = Failure::Invariant(k, at, Breach::False);
+                        let step = failure.replayed_step();
+                        let decision = self.recover(RecoverFrom::Continued(&passed, step))?;
                         let mut trace = self.render(&steps, Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         if let Some(cont) = &mut self.cont {

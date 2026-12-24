@@ -1,7 +1,7 @@
 //! The SYMMETRY's permutations, and the least of a state's images under them
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use warpspec_sema::hir::OpDef;
 use warpspec_tlc_value::RuntimeClass;
@@ -23,18 +23,127 @@ pub(crate) struct Orbit {
     /// in TLC, which decides whether `VIEW` evaluates on a fresh `TLCStateMut(minvals)` at level
     /// 1 with a singleton `Trace`, or on `this`)
     pub(crate) changed: bool,
-    /// Per variable index, whether any permutation in `perms` moved this variable's value
+    /// Per variable index, whether any permutation moved this variable's value
     pub(crate) moved: Vec<bool>,
 }
 
-/// Whether every permutation in `perms` preserves `model_type` on every atom it moves
-fn perms_change_model_type(perms: &[HashMap<Atom, Value>]) -> bool {
-    perms.iter().any(|p| {
-        p.iter().any(|(a, v)| match v {
-            Value::Model(b) => value::model_type(a) != value::model_type(b),
-            _ => true,
+/// The atoms one permutation moves, and where to
+type Moves = BTreeMap<Atom, Atom>;
+
+/// The permutations of the SYMMETRY's group, less the identity, in the order TLC's closure gives
+/// them. Every image of a state looks each of its model values up in one, so the lookup is by
+/// index
+#[derive(Clone, Default)]
+pub(crate) struct Permutations {
+    /// The atoms some permutation moves
+    atoms: Vec<Atom>,
+    /// By an atom's rank, its index in `atoms`, or [`STAYS`]
+    index: Vec<u32>,
+    /// What each permutation maps each of `atoms` to, a permutation after another
+    images: Vec<Value>,
+    /// Whether some image is of another model type than its atom
+    type_changing: bool,
+}
+
+/// The index of an atom no permutation moves
+const STAYS: u32 = u32::MAX;
+
+/// One of the [`Permutations`]
+#[derive(Clone, Copy)]
+struct Permutation<'a> {
+    group: &'a Permutations,
+    /// By the index of an atom
+    images: &'a [Value],
+}
+
+impl Permutations {
+    fn of(group: &[Moves]) -> Self {
+        // by rank, as comparing two atoms of unknown order spoils the run's answer
+        let moved: BTreeMap<usize, &Atom> = group
+            .iter()
+            .flat_map(BTreeMap::keys)
+            .map(|a| (a.rank(), a))
+            .collect();
+        let atoms: Vec<Atom> = moved.into_values().cloned().collect();
+        let mut index = vec![STAYS; atoms.last().map_or(0, |a| a.rank() + 1)];
+        for (a, i) in atoms.iter().zip(0..) {
+            index[a.rank()] = i;
+        }
+        let mut images = Vec::with_capacity(group.len() * atoms.len());
+        for moves in group {
+            let image = |a| Value::Model(moves.get(a).unwrap_or(a).clone());
+            images.extend(atoms.iter().map(image));
+        }
+        let type_changing = group
+            .iter()
+            .flatten()
+            .any(|(a, b)| value::model_type(a) != value::model_type(b));
+        Permutations {
+            atoms,
+            index,
+            images,
+            type_changing,
+        }
+    }
+
+    /// The group whose members move the atoms `group` gives, each an atom and its image
+    pub(crate) fn thawed(group: impl Iterator<Item = Vec<(Atom, Atom)>>) -> Self {
+        let group: Vec<Moves> = group.map(|p| p.into_iter().collect()).collect();
+        Self::of(&group)
+    }
+
+    /// Whether the check has no symmetry
+    pub(crate) fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Permutation<'_>> {
+        // a group that moves nothing has no members, so no chunk is empty
+        let width = self.atoms.len().max(1);
+        self.images.chunks_exact(width).map(|images| Permutation {
+            group: self,
+            images,
         })
-    })
+    }
+
+    /// The atoms each permutation moves, with their images
+    pub(crate) fn moves(&self) -> impl Iterator<Item = Vec<(&Atom, &Atom)>> {
+        self.iter().map(|p| {
+            let pairs = self.atoms.iter().zip(p.images);
+            pairs
+                .filter_map(|(a, image)| match image {
+                    Value::Model(b) if a != b => Some((a, b)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn index(&self, a: &Atom) -> Option<usize> {
+        let i = *self.index.get(a.rank())? as usize;
+        self.atoms.get(i).is_some_and(|b| a == b).then_some(i)
+    }
+
+    /// Whether some permutation may give `v` another image. A lazy value's image is of what it
+    /// lists, so taking it can raise or list the value even where no permutation moves a member
+    fn may_move(&self, v: &Value) -> bool {
+        v.has_model()
+            && match v {
+                Value::Model(a) => self.index(a).is_some(),
+                Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
+                Value::Set(xs) => xs.iter().any(|x| self.may_move(x)),
+                Value::Seq(xs, _) => xs.iter().any(|x| self.may_move(x)),
+                Value::Rec(fs, _) => fs.iter().any(|(_, x)| self.may_move(x)),
+                Value::Fun(kv, _) => kv.iter().any(|(k, x)| self.may_move(k) || self.may_move(x)),
+                Value::Lazy(_) | Value::LazyFun(_) => true,
+            }
+    }
+}
+
+impl Permutation<'_> {
+    fn image(&self, a: &Atom) -> Option<&Value> {
+        self.group.index(a).map(|i| &self.images[i])
+    }
 }
 
 /// Coarse TLC comparability shape for a `Value`, analogous to `StrictShape` in `warpspec-gen`:
@@ -195,24 +304,24 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
 /// (`TLCStateMut.fingerPrint`), checking all variables so an incomparable variable whose
 /// reachability depends on SANY's internal `Hashtable` variable order or TLC's permutation
 /// order is refused rather than silently short-circuited or failed differently from TLC
-pub(crate) fn min_orbit(
-    built: &List<Value>,
-    perms: &[HashMap<Atom, Value>],
-    budget: Budget<'_>,
-) -> R<Orbit> {
+pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budget<'_>) -> R<Orbit> {
     let n = built.len();
     let mut best: Vec<Value> = built.iter().cloned().collect();
     let mut changed = false;
     let mut moved = vec![false; n];
     let mut cmp_err: Option<(usize, Fault)> = None;
     let mut temp: Vec<Value> = Vec::with_capacity(n);
-    for p in perms {
+    let may_move: Vec<bool> = built.iter().map(|v| perms.may_move(v)).collect();
+    for p in perms.iter() {
         temp.clear();
         for i in 0..n {
-            temp.push(permute(&built[i], p, budget)?);
+            temp.push(match may_move[i] {
+                true => permute(&built[i], p, budget)?,
+                false => built[i].clone(),
+            });
         }
         let mut ord = Ordering::Equal;
-        for i in 0..n {
+        for i in (0..n).filter(|&i| may_move[i]) {
             let c = if temp[i].identical(&best[i]) {
                 Ok(Ordering::Equal)
             } else {
@@ -253,13 +362,12 @@ pub(crate) fn min_orbit(
     // heterogeneous case), check all distinct orbit images pairwise so neither SANY's
     // Hashtable variable order nor TLC's permutation order can expose an error we missed
     if moved_count > 0 {
-        let type_changing = perms_change_model_type(perms);
         for (i, &is_moved) in moved.iter().enumerate() {
-            if !is_moved || value_orbit_safe(&built[i], type_changing) {
+            if !is_moved || value_orbit_safe(&built[i], perms.type_changing) {
                 continue;
             }
             let mut distinct_imgs: Vec<Value> = vec![built[i].clone()];
-            for p in perms {
+            for p in perms.iter() {
                 let v = permute(&built[i], p, budget)?;
                 let mut seen = false;
                 for u in &distinct_imgs {
@@ -350,11 +458,11 @@ fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
     Ok(members)
 }
 
-/// The permutations of the SYMMETRY that `op` defines, each a map of model values; none for a set
+/// The permutations of the SYMMETRY that `op` defines, none for a set
 /// TLC warns "contains less than two elements" and checks without symmetry, though its members
 /// may be permutations other than the identity. That is one of no more members than `op` is
 /// written with operands, so a set whose members are listed one by one never reduces
-pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<Atom, Value>>> {
+pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Permutations> {
     let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
     let members = symmetry_members(m, &set)?;
     match op.written_operands {
@@ -364,7 +472,9 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<
                 "a SYMMETRY whose definition is not an operator application, such as a LET",
             ));
         }
-        Some(operands) if operands > 0 && members.len() <= operands => return Ok(Vec::new()),
+        Some(operands) if operands > 0 && members.len() <= operands => {
+            return Ok(Permutations::default());
+        }
         // with no operand to set the set aside by, TLC crashes sizing the group (exit 255)
         Some(_) if members.len() < 2 => {
             return Err(Fault::unsupported(
@@ -375,14 +485,14 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<
     }
     let mut out = Vec::new();
     for p in members.iter() {
-        let mut map = HashMap::new();
+        let mut map = BTreeMap::new();
         let graph = p
             .graph(m.budget())?
             .expect("a SYMMETRY member is a function");
         for (k, v) in graph.iter() {
             match (k, v) {
-                (Value::Model(a), Value::Model(_)) => {
-                    map.insert(a.clone(), v.clone());
+                (Value::Model(a), Value::Model(b)) => {
+                    map.insert(a.clone(), b.clone());
                 }
                 _ => {
                     return Err(Fault::unsupported(
@@ -393,14 +503,8 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<
         }
         // TLC takes a member that merges or leaves its domain as given, and then finds
         // orbits that are not ones, so only a bijection of the domain onto itself is taken
-        // (`Value::Lazy`'s `Listed` cell is excluded from `Eq`/`Hash`)
-        #[allow(clippy::mutable_key_type)]
-        let image: HashSet<&Value> = map.values().collect();
-        let onto = map.values().all(|v| match v {
-            Value::Model(b) => map.contains_key(b),
-            _ => false,
-        });
-        if image.len() != map.len() || !onto {
+        let image: HashSet<&Atom> = map.values().collect();
+        if image.len() != map.len() || !image.iter().all(|&b| map.contains_key(b)) {
             return Err(Fault::unsupported(format!(
                 "a SYMMETRY member, {p}, that is not a permutation of its domain"
             )));
@@ -417,19 +521,11 @@ const MAX_GROUP: usize = 40_320;
 /// (`MVPerms.permutationSubgroup`), less the identity: over a group every state of an orbit
 /// has the same images, so the least of them names the orbit whatever the order, as TLC's
 /// least fingerprint does
-fn group(
-    ps: Vec<HashMap<Atom, Value>>,
-    past_deadline: &dyn Fn() -> bool,
-) -> R<Vec<HashMap<Atom, Value>>> {
-    // a permutation as the atoms it moves, so ones written over different domains compare
-    type Moves = BTreeMap<Atom, Atom>;
-    let moves = |p: &HashMap<Atom, Value>| -> Moves {
-        p.iter()
-            .filter_map(|(a, v)| match v {
-                Value::Model(b) if b != a => Some((a.clone(), b.clone())),
-                _ => None,
-            })
-            .collect()
+fn group(ps: Vec<Moves>, past_deadline: &dyn Fn() -> bool) -> R<Permutations> {
+    // only the atoms it moves, so ones written over different domains compare
+    let moves = |mut p: Moves| {
+        p.retain(|a, b| a != b);
+        p
     };
     // p after q, over every atom either moves
     let after = |p: &Moves, q: &Moves| -> Moves {
@@ -444,7 +540,7 @@ fn group(
     };
     let mut seen: HashSet<Moves> = HashSet::with_capacity(ps.len());
     let mut all: Vec<Moves> = Vec::with_capacity(ps.len());
-    for m in ps.iter().map(moves).filter(|m| !m.is_empty()) {
+    for m in ps.into_iter().map(moves).filter(|m| !m.is_empty()) {
         if seen.insert(m.clone()) {
             if seen.len() > MAX_GROUP {
                 return Err(Fault::unsupported(format!(
@@ -454,13 +550,12 @@ fn group(
             all.push(m);
         }
     }
-    let to = |m: Moves| m.into_iter().map(|(a, b)| (a, Value::Model(b))).collect();
     // every permutation of the atoms they move, as `Permutations(S)` gives, is a group
     // already, whose closure would compose each pair for nothing
     let moved: BTreeSet<&Atom> = all.iter().flat_map(|m| m.keys()).collect();
     let whole = (1..=moved.len()).try_fold(1usize, |n, k| n.checked_mul(k));
     if whole == Some(all.len() + 1) {
-        return Ok(all.into_iter().map(to).collect());
+        return Ok(Permutations::of(&all));
     }
     let gens = all.clone();
     let mut frontier = all.clone();
@@ -487,17 +582,17 @@ fn group(
         }
         frontier = next;
     }
-    Ok(all.into_iter().map(to).collect())
+    Ok(Permutations::of(&all))
 }
 
 /// `v` with each model value replaced as `p` maps it
-fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> {
+fn permute(v: &Value, p: Permutation<'_>, budget: Budget<'_>) -> R<Value> {
     // a part without a model value is its own image, however large
     if !v.has_model() {
         return Ok(v.clone());
     }
     Ok(match v {
-        Value::Model(a) => p.get(a).cloned().unwrap_or_else(|| v.clone()),
+        Value::Model(a) => p.image(a).cloned().unwrap_or_else(|| v.clone()),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
         Value::Set(xs) => Value::set(
             budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?,
@@ -547,15 +642,12 @@ mod tests {
     fn permute_reorders_sets_of_model_values() {
         let i = crate::value::Interner::default();
         let (a, b) = (i.atom("a"), i.atom("b"));
-        let p: HashMap<Atom, Value> = [
-            (a.clone(), Value::Model(b.clone())),
-            (b.clone(), Value::Model(a.clone())),
-        ]
-        .into_iter()
-        .collect();
+        let swap = Moves::from([(a.clone(), b.clone()), (b.clone(), a.clone())]);
+        let group = Permutations::of(&[swap]);
+        let p = group.iter().next().unwrap();
         let budget = Budget::TLC32_TEST;
         let s = Value::seq(vec![Value::Model(a.clone()), Value::Int(1)], budget).unwrap();
-        let q = permute(&s, &p, budget).unwrap();
+        let q = permute(&s, p, budget).unwrap();
         assert_eq!(
             q,
             Value::seq(vec![Value::Model(b), Value::Int(1)], budget).unwrap()
@@ -567,10 +659,36 @@ mod tests {
             budget,
         )
         .unwrap();
-        assert_eq!(
-            permute(&f, &p, budget).unwrap().to_string(),
-            r#"("0" :> b)"#
-        );
+        assert_eq!(permute(&f, p, budget).unwrap().to_string(), r#"("0" :> b)"#);
+    }
+
+    /// A value of model values the group fixes is its own image, so an orbit never rebuilds it
+    #[test]
+    fn permutations_move_only_the_atoms_of_the_group() {
+        let i = crate::value::Interner::default();
+        let atoms = ["fixed", "a", "between", "b", "last"].map(|n| i.atom(n));
+        let [fixed, a, between, b, last] = atoms.each_ref();
+        let swap = Moves::from([(a.clone(), b.clone()), (b.clone(), a.clone())]);
+        let whole = Permutations::of(&[swap]);
+        let p = whole.iter().next().unwrap();
+        for unmoved in [fixed, between, last] {
+            assert_eq!(p.image(unmoved), None);
+        }
+        assert_eq!(p.image(a), Some(&Value::Model(b.clone())));
+        assert_eq!(whole.moves().collect::<Vec<_>>(), [[(a, b), (b, a)]]);
+
+        let budget = Budget::TLC32_TEST;
+        let set = |xs: &[&Atom]| {
+            let members = xs.iter().map(|&x| Value::Model(x.clone())).collect();
+            Value::set(members, budget, false).unwrap()
+        };
+        let (still, moving) = (set(&[fixed, between]), set(&[fixed, b]));
+        assert!(!whole.may_move(&still) && whole.may_move(&moving));
+        let state = List::try_from_slice(&[still.clone(), moving]).unwrap();
+        let orbit = min_orbit(&state, &whole, budget).unwrap();
+        assert_eq!(orbit.moved, [false, true]);
+        assert_eq!(orbit.state[..], [still, set(&[fixed, a])]);
+        assert!(Permutations::default().is_empty() && !whole.is_empty());
     }
 
     #[test]
@@ -582,14 +700,12 @@ mod tests {
         let (fk, fp) = (i.atom("k"), i.atom("peer"));
         let budget = Budget::TLC32_TEST;
 
-        let perm = |x: &Atom, y: &Atom, z: &Atom| -> HashMap<Atom, Value> {
-            [
-                (p1.clone(), Value::Model(x.clone())),
-                (p2.clone(), Value::Model(y.clone())),
-                (p3.clone(), Value::Model(z.clone())),
-            ]
-            .into_iter()
-            .collect()
+        let perm = |x: &Atom, y: &Atom, z: &Atom| -> Moves {
+            Moves::from([
+                (p1.clone(), x.clone()),
+                (p2.clone(), y.clone()),
+                (p3.clone(), z.clone()),
+            ])
         };
         let perms = group(
             vec![
@@ -603,7 +719,7 @@ mod tests {
             &|| false,
         )
         .unwrap();
-        assert_eq!(perms.len(), 5);
+        assert_eq!(perms.iter().count(), 5);
 
         let fun3 = |v1: Value, v2: Value, v3: Value| -> List<Value> {
             let f = Value::fun(

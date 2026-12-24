@@ -12,6 +12,7 @@ use crate::value::{Items, Value};
 
 use crate::check::judge::Checks;
 use crate::check::search::Search;
+use crate::check::witness::Evidence;
 
 /// States kept between two readings of the memory the process holds; a reading also comes
 /// before each of the search's tables grows
@@ -127,7 +128,7 @@ pub(super) fn node_id(index: usize) -> R<u32> {
     })
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The key state `t`, at TLC level `level`, is told apart by, and the state TLC keeps
     /// ([`fingerprint::state_key`])
     pub(super) fn derived_key(&self, t: State<'_>, level: u64) -> R<StateKey> {

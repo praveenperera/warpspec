@@ -12,14 +12,14 @@ use crate::fingerprint;
 use crate::list::List;
 use crate::value::{Items, Value};
 
-use crate::check::failure::At;
-use crate::check::recovery::{Step, recovery};
+use crate::check::failure::{At, recovery};
+use crate::check::recovery::Step;
+use crate::check::recovery::{RecoveryNotes, recovered_fault};
 use crate::check::search::Search;
 use crate::check::verdict::Raised;
+use crate::check::witness::Evidence;
 
-use crate::check::recovery::{RecoveryNotes, recovered_fault};
-
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The states from an initial one to `at`, each with the action into it
     pub(in crate::check) fn path(&self, at: &At) -> Vec<Step> {
         let mut out = Vec::new();
@@ -56,7 +56,7 @@ impl<'m, 'p> Search<'m, 'p> {
         out
     }
 
-    pub(super) fn recover(
+    pub(super) fn walk(
         &self,
         path: &[Step],
         plan: &tr::RecoveryPlan,

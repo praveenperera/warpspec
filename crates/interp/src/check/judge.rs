@@ -11,6 +11,7 @@ use crate::value::Value;
 
 use crate::check::search::Search;
 use crate::check::verdict::{CheckError, Pruner, Raised};
+use crate::check::witness::Evidence;
 
 /// How a state fails an invariant
 #[derive(Clone, Debug)]
@@ -84,7 +85,7 @@ pub(crate) enum InModel {
     NotBoolean(Pruner, CheckError),
 }
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
     pub(super) fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {

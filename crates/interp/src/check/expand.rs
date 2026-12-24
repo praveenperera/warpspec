@@ -4,8 +4,6 @@ use std::rc::Rc;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{CheckMode, InvariantScan};
-use warpspec_abi::finalization::CheckEnd;
-use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_abi::wire::claim;
 
 use crate::action::{Sink, Succ, enumerate_named, generation_result};
@@ -23,17 +21,16 @@ use crate::check::failure::{At, Broken, Failure};
 use crate::check::judge::{Breach, Checks, InModel};
 use crate::check::limits::Progress;
 use crate::check::parallel::{ParStep, Window};
-use crate::check::recovery::expanded;
+use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::render::Head;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{CheckError, NextCause, PropertyKind, Raised, Replay, Verdict};
-use crate::check::witness::claim::WireReplay;
-use crate::check::witness::{mismatch, require};
+use crate::check::witness::{Evidence, RowPlan, Take, mismatch, require};
 
-impl<'m, 'p> Search<'m, 'p> {
+impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn levels(
         &mut self,
         progress: &mut dyn FnMut(Progress),
@@ -54,7 +51,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let mut buf = vec![None; self.prog.hir.vars.len()];
         let mut depth = 0;
-        let mut par_eligible = self.replay.is_none()
+        let mut par_eligible = E::LIVE
             && self.checks == Checks::All
             && self.graph.is_none()
             && self.cont.is_none()
@@ -154,9 +151,8 @@ impl<'m, 'p> Search<'m, 'p> {
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<(Verdict, Option<Trace>)>> {
         let mut found: Option<Failure> = None;
-        if let Some(w) = self.replay.as_deref_mut() {
-            w.begin_row(i)?;
-        }
+        self.evidence.begin_row(i)?;
+        let plan = self.evidence.row_plan();
         let parent_start = self.nodes.len();
         let s = self.nodes[i as usize].state.clone();
         if let Some(g) = &mut self.graph {
@@ -229,7 +225,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
         }
-        self.record_outdegree(parent_start);
+        if matches!(plan, RowPlan::Counted) {
+            self.record_outdegree(parent_start);
+        }
         self.stats.generated += count;
         // TLC's queue holds the rest of this level and the successors kept so far,
         // never a successor that failed, which it queues only once it passes
@@ -240,12 +238,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .is_some_and(|id| next_level.contains(&id));
         let queued = next_level.len() - usize::from(failed);
         self.stats.queue = (level_len - at - 1 + queued) as u64;
-        if let Some(recorded) = self
-            .replay
-            .as_deref()
-            .filter(|w| w.continued.is_none())
-            .map(WireReplay::stats)
-        {
+        if let RowPlan::Claimed(recorded) = plan {
             require(
                 recorded.generated >= self.stats.generated
                     && recorded.distinct >= self.stats.distinct
@@ -257,11 +250,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
-            if let Some(a) = self.replay.as_deref_mut()
-                && a.view_failure.is_none()
-            {
-                a.generation(f.split)?;
-            }
+            self.evidence.generated(f.split)?;
             let (message, cause) =
                 CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)?;
             let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
@@ -276,7 +265,8 @@ impl<'m, 'p> Search<'m, 'p> {
             });
             // TLC's -continue stops at that deadlock, after the error
             let deadlock_after = self.cont.is_some() && then_deadlocked;
-            let decision = self.recover_failure(&broken, count == 0)?;
+            let broken = E::accept(self, broken)?;
+            let decision = self.recover(RecoverFrom::Verified(&broken))?;
             let replay = self.liveness_replay(&broken, i)?;
             let replay = self.replay(
                 i,
@@ -343,7 +333,8 @@ impl<'m, 'p> Search<'m, 'p> {
             return self.failed_after(broken, replay, decision).map(Some);
         }
         if let Some(f) = found {
-            let decision = self.recover_failure(&f, count == 0)?;
+            let f = E::accept(self, f)?;
+            let decision = self.recover(RecoverFrom::Verified(&f))?;
             let stack = self.liveness_replay(&f, i)?;
             let replay = self.replay(
                 i,
@@ -360,7 +351,7 @@ impl<'m, 'p> Search<'m, 'p> {
             // records again, so that error is a continued failure even as the first; one on a
             // pruned successor stops as it does without `-continue`
             if self.cont.is_some()
-                && let Failure::Invariant(k, site, Breach::Error { raised, message }) = &f
+                && let Failure::Invariant(k, site, Breach::Error { raised, message }) = &*f
             {
                 use crate::diag::ContinueRaise;
                 let own = raised.kind().unwrap_or(RaisedKind::Core);
@@ -396,7 +387,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
             if self.cont.is_some()
-                && let Failure::Next(broken) = &f
+                && let Failure::Next(broken) = &*f
             {
                 let action = broken.action.as_ref().map(|a| a.to_string());
                 let cause = broken.cause;
@@ -428,7 +419,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 let path = self.path(&At::Kept(i));
                 // TLC prints the trace as it meets the deadlock, and where it fails
                 // recovering it, stops with that error instead
-                let decision = self.recover_failure(&Failure::Deadlock(i), true)?;
+                let f = E::accept(self, Failure::Deadlock(i))?;
+                let decision = self.recover(RecoverFrom::Verified(&f))?;
                 let mut trace = self.render(&path, Head::Deadlock)?;
                 trace.recovery = Some(decision);
                 let d = self.nodes[i as usize].level;
@@ -448,8 +440,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(g) = &mut self.graph {
                     g.stop();
                 }
-                let f = Failure::Deadlock(i);
-                let decision = self.recover_failure(&f, false)?;
+                let f = E::accept(self, Failure::Deadlock(i))?;
+                let decision = self.recover(RecoverFrom::Verified(&f))?;
                 let replay = self.liveness_replay(&f, i)?;
                 return self.failed_after(f, (replay, None), decision).map(Some);
             }
@@ -479,7 +471,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     error,
                     stacked: matches!(fault, AtomFault::Raised(_)),
                 };
-                let decision = self.recover_failure(&f, false)?;
+                let f = E::accept(self, f)?;
+                let decision = self.recover(RecoverFrom::Verified(&f))?;
                 // TLC expands the state again after the trace only to rebuild a call stack, so
                 // what that diagnostic expansion prints is not part of the answer, and the check
                 // does not repeat it where it can fail where the search did not
@@ -499,8 +492,7 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     pub(super) fn record_outdegree(&self, start: usize) {
-        if self.checks == Checks::All && self.replay.as_ref().is_none_or(|w| w.continued.is_some())
-        {
+        if self.checks == Checks::All {
             self.m
                 .messages
                 .borrow_mut()
@@ -542,15 +534,6 @@ impl<'m, 'p> Search<'m, 'p> {
             p.pop();
         }
         res
-    }
-
-    /// Matches the successor a constraint just raised on, one of action `split`, with the
-    /// claimed one
-    fn failed_constraint(&mut self, split: u64) -> R<()> {
-        match self.replay.as_deref_mut() {
-            Some(w) => w.generation(Some(split)),
-            None => Ok(()),
-        }
     }
 
     /// Builds the behavior prefix of state records from an initial state to kept state `id`.
@@ -600,12 +583,12 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {
-                self.failed_constraint(act.split())?;
+                self.evidence.generated(Some(act.split()))?;
                 return broken(why, NextCause::ConstraintNotBoolean(by));
             }
             Err((by, fault)) => {
                 let (message, cause) = CheckError::constraint(fault, by)?;
-                self.failed_constraint(act.split())?;
+                self.evidence.generated(Some(act.split()))?;
                 return broken(message, cause);
             }
         };
@@ -622,47 +605,46 @@ impl<'m, 'p> Search<'m, 'p> {
             let derived = match self.derived_key(State::Held(t), depth) {
                 Ok(d) => d,
                 Err(f) => {
-                    if self.prog.plan.view.is_some()
-                        && let Some(a) = self.replay.as_deref_mut()
-                    {
-                        a.failed_view(State::Held(t), Some(act.split()), &f)?;
+                    if self.prog.plan.view.is_some() {
+                        self.evidence
+                            .failed_view(State::Held(t), Some(act.split()), &f)?;
                     }
                     return Err(f);
                 }
             };
             norm_t = derived.state.clone();
-            // a repeat can name a discovery outside the witness. Check its original
-            // representative with the same key policy as the running search
-            if let Some(w) = self.replay.as_deref()
-                && w.continued.is_none()
-                && let Some((discovery, prior)) = w.prior()?
-            {
-                let prior_key = self.derived_key(State::Built(&prior), depth)?;
-                require(derived.same_state(State::Held(t), &prior_key, &prior))?;
-                Went::VerifiedRepeat(discovery)
-            } else {
-                let admitted = self.admit(
-                    State::Held(t),
-                    derived,
-                    Some(i),
-                    || Some(act.label()),
-                    depth,
-                )?;
-                match admitted {
-                    Admitted::New(id) => {
-                        next_level.push_within_capacity(id);
-                        if let Some(g) = &mut self.graph {
-                            let new = crate::diag::Went::New(&self.nodes[id as usize].state);
-                            g.step(self.m, s, act, new)?;
+            match self.evidence.take()? {
+                // a repeat can name a discovery outside the witness. Check its original
+                // representative with the same key policy as the running search
+                Take::Repeats { discovery, prior } => {
+                    let prior_key = self.derived_key(State::Built(&prior), depth)?;
+                    require(derived.same_state(State::Held(t), &prior_key, &prior))?;
+                    Went::VerifiedRepeat(discovery)
+                }
+                Take::Admit => {
+                    let admitted = self.admit(
+                        State::Held(t),
+                        derived,
+                        Some(i),
+                        || Some(act.label()),
+                        depth,
+                    )?;
+                    match admitted {
+                        Admitted::New(id) => {
+                            next_level.push_within_capacity(id);
+                            if let Some(g) = &mut self.graph {
+                                let new = crate::diag::Went::New(&self.nodes[id as usize].state);
+                                g.step(self.m, s, act, new)?;
+                            }
+                            Went::Kept(id)
                         }
-                        Went::Kept(id)
-                    }
-                    Admitted::Seen(j) => {
-                        if let Some(g) = &mut self.graph {
-                            let seen = crate::diag::Went::Seen(&self.nodes[j as usize].state);
-                            g.step(self.m, s, act, seen)?;
+                        Admitted::Seen(j) => {
+                            if let Some(g) = &mut self.graph {
+                                let seen = crate::diag::Went::Seen(&self.nodes[j as usize].state);
+                                g.step(self.m, s, act, seen)?;
+                            }
+                            Went::Seen(j)
                         }
-                        Went::Seen(j)
                     }
                 }
             }
@@ -683,20 +665,18 @@ impl<'m, 'p> Search<'m, 'p> {
                 Went::VerifiedRepeat(_) => return Err(mismatch()),
             }
         }
-        if let Some(a) = self.replay.as_deref_mut() {
-            a.candidate(
-                State::Held(t),
-                Some(act.split()),
-                match went {
-                    Went::Pruned => claim::Admission::Pruned,
-                    Went::VerifiedRepeat(discovery) => claim::Admission::Seen { discovery },
-                    Went::Seen(j) => claim::Admission::Seen {
-                        discovery: u64::from(j),
-                    },
-                    Went::Kept(_) => claim::Admission::New,
+        self.evidence.candidate(
+            State::Held(t),
+            Some(act.split()),
+            match went {
+                Went::Pruned => claim::Admission::Pruned,
+                Went::VerifiedRepeat(discovery) => claim::Admission::Seen { discovery },
+                Went::Seen(j) => claim::Admission::Seen {
+                    discovery: u64::from(j),
                 },
-            )?;
-        }
+                Went::Kept(_) => claim::Admission::New,
+            },
+        )?;
         let eff_st = match &norm_t {
             Some(v) => St::Full(v),
             None => t.st(),
@@ -745,25 +725,12 @@ impl<'m, 'p> Search<'m, 'p> {
                             Ok(Value::Bool(true)) => {}
                             Ok(Value::Bool(false)) => {
                                 let name = name.clone();
-                                if let Some(w) = self.replay.as_deref_mut() {
-                                    w.violation(k, &name)?;
-                                }
-                                let mut steps = self.path(&At::Kept(i));
-                                steps.push((
-                                    eff_list(),
-                                    Some(act.label()),
-                                    matches!(went, Went::Pruned),
-                                    None,
-                                ));
+                                let passed = self.evidence.violation(k, &name)?;
+                                let steps = self.path(&at(&went));
+                                let f = Failure::Invariant(k, at(&went), Breach::False);
                                 // TLC prints the trace as it meets the state, and where it
                                 // fails recovering it, stops there with that error
-                                let decision = self.recovered(
-                                    &steps,
-                                    TraceFailure::Invariant(InvariantSite::Successor(expanded(
-                                        steps.len() - 1,
-                                    ))),
-                                    CheckEnd::Answered,
-                                )?;
+                                let decision = self.recover(RecoverFrom::Continued(&f, passed))?;
                                 let mut trace = self.render(&steps, Head::Violated(&name))?;
                                 trace.recovery = Some(decision);
                                 let display = self.take_display();
