@@ -192,6 +192,17 @@ pub struct EmissionCounter(Option<(u32, u64)>);
 
 #[cfg(feature = "wire")]
 impl EmissionCounter {
+    /// The next emission's number within `action`, None for actions out of order
+    pub fn number(&mut self, action: u32) -> Option<u64> {
+        let emission = match self.0 {
+            Some((previous, next)) if previous == action => next,
+            Some((previous, _)) if previous > action => return None,
+            _ => 0,
+        };
+        self.0 = Some((action, emission.checked_add(1)?));
+        Some(emission)
+    }
+
     /// The next emission's occurrence, None for actions out of order
     pub fn next(
         &mut self,
@@ -200,12 +211,7 @@ impl EmissionCounter {
         cursor: &[u64],
         copy: u32,
     ) -> Option<crate::wire::claim::Occurrence> {
-        let emission = match self.0 {
-            Some((previous, next)) if previous == action => next,
-            Some((previous, _)) if previous > action => return None,
-            _ => 0,
-        };
-        self.0 = Some((action, emission.checked_add(1)?));
+        let emission = self.number(action)?;
         Some(crate::wire::claim::Occurrence {
             action,
             emission,

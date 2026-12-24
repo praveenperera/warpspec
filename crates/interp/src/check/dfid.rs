@@ -205,9 +205,7 @@ impl Search<'_, '_> {
                 if let Some(f) = fault {
                     if replay && f.keeps_call_stack() {
                         // the next iteration starts by diagnosing this parent, with a fresh error latch
-                        if self.replay.is_some() {
-                            return Err(mismatch());
-                        }
+                        self.claimed_totals()?;
                         let decision = self.recover_failure(&f, false)?;
                         let result = self.replay_actions(id, &source, depth, &mut buf)?;
                         return self.failed_after(f, result, decision).map(Some);
@@ -234,6 +232,13 @@ impl Search<'_, '_> {
     }
 
     fn dfid_failure(&mut self, f: Failure) -> R<Option<(Verdict, Option<Trace>)>> {
+        self.claimed_totals()?;
+        self.failed(f).map(Some)
+    }
+
+    /// Takes the claimed search's totals at its failure, which the witness's own path cannot
+    /// pass
+    fn claimed_totals(&mut self) -> R<()> {
         if let Some(w) = &self.replay {
             let stats = w.stats();
             require(
@@ -245,6 +250,6 @@ impl Search<'_, '_> {
             self.stats = stats;
             self.install_counts();
         }
-        self.failed(f).map(Some)
+        Ok(())
     }
 }

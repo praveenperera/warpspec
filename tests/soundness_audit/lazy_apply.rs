@@ -2044,12 +2044,18 @@ fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
     }
 }
 
-/// TLC can evaluate a rejected function again to render the sequence error
+/// TLC can evaluate a rejected function again to render the sequence error. An invariant that
+/// reads no variable is evaluated at startup, whose prints a stopped check keeps, and one that
+/// reads `x` only in the search, whose prints it drops
 #[test]
 fn a_sequence_error_must_not_report_partial_prints() {
-    for (domain, expected) in [("1..2", 0), ("{1,3}", 1)] {
+    for (domain, want, expected, prints) in [
+        ("1..2", "1", 0, json!(["1  1", "2  2"])),
+        ("{1,3}", "1", 1, json!(["1  1"])),
+        ("{1,3}", "1 + x", 1, json!([])),
+    ] {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append([i \\in {domain} |-> Print(i, i)], 3)[1] = 1\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append([i \\in {domain} |-> Print(i, i)], 3)[1] = {want}\n====\n"
         );
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in
@@ -2062,12 +2068,11 @@ fn a_sequence_error_must_not_report_partial_prints() {
                 );
                 if expected == 0 {
                     assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-                    assert_eq!(v["prints"], json!(["1  1", "2  2"]), "{at}: {v}");
                 } else {
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert!(v["stats"].is_null(), "{at}: {v}");
-                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
                 }
+                assert_eq!(v["prints"], prints, "{at}: {v}");
             }
         }
     }

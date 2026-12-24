@@ -25,6 +25,7 @@ fn request(search: Search) -> Request {
         words: nz(1),
         deadlock: true,
         liveness: !matches!(search, Search::Dfid { .. }),
+        seen_states: false,
         search,
     }
 }
@@ -84,6 +85,13 @@ fn raised() -> Predicate {
 }
 fn violated() -> Predicate {
     Predicate::Violated {}
+}
+fn unclassified(fate: Fate, later: Vec<Later>) -> SuccessorCheck {
+    SuccessorCheck::Unclassified {
+        which: check(),
+        fate,
+        later,
+    }
 }
 fn invariant(predicate: Predicate) -> SuccessorCheck {
     SuccessorCheck::Invariant {
@@ -184,6 +192,14 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
         };
         let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
         assert_eq!(round(search.clone(), exit(e.clone())), dfid(5, 2));
+        // a walk stops at a constraint's error, short of the vector DFID counts
+        let mut cut = e.clone();
+        cut.failure = ExpansionFault::Constraint {
+            occurrence: occ(2),
+            constraint: ConstraintKind::State,
+            fault: fault(),
+        };
+        reject(search.clone(), exit(cut));
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),
@@ -585,6 +601,21 @@ fn simulation_counts_complete_emissions_only_even_when_pruned() {
         ClosingTotals::Unavailable
     );
     reject(walks(None), sim(1, 1, 0, dead));
+    // the successor a constraint raised on is generated, though the claim holds no state for it
+    let raised = WalkEnd::Failure {
+        path: path(0),
+        successors: vec![],
+        failure: ExpansionFault::Constraint {
+            occurrence: occ(1),
+            constraint: ConstraintKind::State,
+            fault: fault(),
+        },
+    };
+    assert_eq!(
+        round(walks(None), sim(1, 2, 0, raised.clone())),
+        ClosingTotals::Unavailable
+    );
+    reject(walks(None), sim(1, 1, 0, raised));
     let t = WalkEnd::TemporalEvalError {
         path: path(2),
         property: check(),
@@ -1225,7 +1256,13 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
         occurrence: occ(2),
         state: PartialState { words: vec![None] },
     };
+    let raise = |constraint| ExpansionFault::Constraint {
+        occurrence: occ(3),
+        constraint,
+        fault: fault(),
+    };
     let inv = ExpansionFault::Check(invariant(raised()));
+    let unclassified = ExpansionFault::Check(unclassified(Fate::Kept, vec![]));
     let action = ExpansionFault::Check(SuccessorCheck::ActionProperty {
         which: check(),
         fate: Fate::Kept,
@@ -1246,7 +1283,14 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
             incomplete,
         ),
         (unassigned, vec![], incomplete),
+        (raise(ConstraintKind::State), vec![], incomplete),
+        (
+            raise(ConstraintKind::Action),
+            vec![child(2)],
+            bfs(1, 4, 3, 1, 3),
+        ),
         (inv, vec![child(2)], inserted),
+        (unclassified, vec![child(2)], inserted),
         (action, vec![child(2)], inserted),
     ] {
         let e = ExpansionExit {
@@ -1308,6 +1352,155 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
             }
         }
     }
+}
+
+#[test]
+fn a_constraint_fault_needs_a_build_of_its_own() {
+    let raise = |occurrence, fault| {
+        stopped(
+            history(vec![row(0, vec![child(1)])]),
+            ExpansionFault::Constraint {
+                occurrence,
+                constraint: ConstraintKind::State,
+                fault,
+            },
+        )
+    };
+    assert_eq!(
+        round(Search::Bfs, raise(occ(2), fault())),
+        bfs(1, 3, 2, 1, 2)
+    );
+    // the build an emission lists passed its constraints
+    reject(Search::Bfs, raise(occ(1), fault()));
+    reject(
+        Search::Bfs,
+        raise(
+            occ(2),
+            Fault {
+                raised: RaisedKind::Unknown,
+                ..fault()
+            },
+        ),
+    );
+    // a continued search passes no raised predicate by
+    reject(
+        Search::Continue,
+        finished(
+            branch(),
+            vec![Event::Successor {
+                row: 0,
+                emission: 0,
+                failure: unclassified(Fate::Kept, vec![]),
+            }],
+        ),
+    );
+}
+
+/// The search 0 -> {1, 2}, 1 -> 3, 2 -> 4, 3 -> {4, 5}, stopped at 5, with every row or
+/// without the one that expands 2
+fn gapped(sparse: bool) -> History {
+    let mut rows = vec![
+        row(0, vec![child(1), child(2)]),
+        row(1, vec![child(3)]),
+        row(2, vec![child(4)]),
+        row(3, vec![emit(4, seen(4)), child(5)]),
+    ];
+    if sparse {
+        rows.remove(2);
+        rows[2].visit = Visit::Resumed(Passed {
+            level: BfsFrontier {
+                initial: 1,
+                generated: 5,
+                distinct: 5,
+                width: nz(2),
+                level: nz(3),
+            },
+            generated: 5,
+            distinct: 5,
+            widest: 2,
+        });
+        rows[2].emissions[0].candidate.admission = Admission::Recalled {
+            discovery: 4,
+            representative: vec![4],
+        };
+    }
+    history(rows)
+}
+
+#[test]
+fn a_history_with_a_gap_closes_with_the_whole_searchs_totals() {
+    let stop = |h| stopped(h, ExpansionFault::Check(invariant(violated())));
+    let totals = bfs(1, 7, 6, 1, 4);
+    assert_eq!(round(Search::Bfs, stop(gapped(false))), totals);
+    assert_eq!(round(Search::Bfs, stop(gapped(true))), totals);
+
+    let claim = |h| ExitClaim::new(request(Search::Bfs), stop(h)).unwrap();
+    let (whole, sparse) = (claim(gapped(false)), claim(gapped(true)));
+    assert_eq!(whole.history_widths(), sparse.history_widths());
+    let ids = |c: &ExitClaim| c.discoveries().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(ids(&whole), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(ids(&sparse), [0, 1, 2, 3, 5]);
+    assert!(gapped(false).complete());
+    assert!(!gapped(true).complete());
+}
+
+#[test]
+fn a_history_with_a_gap_admits_only_a_reachable_place() {
+    type Change = fn(&mut Passed);
+    let changes: [(&str, Change); 7] = [
+        ("fewer discoveries than carried", |p| p.distinct = 3),
+        ("discoveries past the level's", |p| p.distinct = 6),
+        ("fewer generations than carried", |p| p.generated = 3),
+        ("another initial count", |p| p.level.initial = 2),
+        ("a level already left", |p| p.level.level = nz(2)),
+        ("a level the row is not in", |p| p.level.width = nz(1)),
+        ("a widest level below a carried one", |p| p.widest = 1),
+    ];
+    let stop = |h| stopped(h, ExpansionFault::Check(invariant(violated())));
+    for (what, change) in changes {
+        let mut h = gapped(true);
+        let Visit::Resumed(passed) = &mut h.rows[2].visit else {
+            panic!("no gap")
+        };
+        change(passed);
+        assert!(
+            ExitClaim::new(request(Search::Bfs), stop(h.clone())).is_err(),
+            "{what}"
+        );
+        reject(Search::Bfs, stop(h));
+    }
+    let recalled = |discovery, representative| {
+        let mut h = gapped(true);
+        h.rows[2].emissions[0].candidate.admission = Admission::Recalled {
+            discovery,
+            representative,
+        };
+        stop(h)
+    };
+    // a discovery the history carries, one not yet made and one other state's
+    reject(Search::Bfs, recalled(2, vec![2]));
+    reject(Search::Bfs, recalled(5, vec![4]));
+    reject(Search::Bfs, recalled(4, vec![3]));
+    // a row expands a discovery the history carries
+    let mut h = gapped(true);
+    h.rows.remove(1);
+    reject(Search::Bfs, stop(h));
+    // only a plain breadth-first search leaves rows out
+    reject(
+        Search::Continue,
+        interrupted(
+            vec![],
+            FatalEvent::Expansion(ExpansionExit {
+                history: gapped(true),
+                failure: ExpansionFault::Check(invariant(raised())),
+                step: None,
+            }),
+        ),
+    );
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::Recorded(gapped(true))),
+    );
 }
 
 #[test]
@@ -1609,4 +1802,57 @@ fn packed_claim_preserves_startup_artifact_and_execution() {
             Err(ClaimError::WrongMode)
         ));
     }
+}
+
+/// 0 -> {1, 2} stopped at 2, whose invariant raised, with the successors that follow it
+#[test]
+fn the_successors_after_an_unclassified_error_agree_with_the_search() {
+    let raise = |last: Emission, fate, later| {
+        let h = History {
+            roots: vec![candidate(0, Admission::New)],
+            rows: vec![row(0, vec![child(1), last])],
+        };
+        stopped(h, ExpansionFault::Check(unclassified(fate, later)))
+    };
+    let after = |x, standing| Later {
+        state: vec![x],
+        standing,
+    };
+    let repeats = |discovery, x| Standing::Repeats {
+        discovery,
+        representative: vec![x],
+    };
+    let good = vec![
+        after(2, repeats(2, 2)),
+        after(7, repeats(1, 1)),
+        after(8, Standing::New {}),
+        after(8, Standing::New {}),
+        after(9, Standing::Pruned {}),
+    ];
+    round(Search::Bfs, raise(child(2), Fate::Kept, good.clone()));
+    round(Search::Bfs, raise(child(2), Fate::Kept, vec![]));
+    for bad in [
+        // a discovered state is a repeat, of that discovery alone and with its state
+        after(1, Standing::New {}),
+        after(1, repeats(2, 2)),
+        after(7, repeats(1, 2)),
+        after(7, repeats(3, 7)),
+        Later {
+            state: vec![],
+            standing: Standing::Pruned {},
+        },
+    ] {
+        reject(Search::Bfs, raise(child(2), Fate::Kept, vec![bad]));
+    }
+    // TLC stops again on a pruned state, so nothing follows it
+    let pruned = || emit(2, candidate(2, Admission::Pruned));
+    round(Search::Bfs, raise(pruned(), Fate::Pruned, vec![]));
+    reject(Search::Bfs, raise(pruned(), Fate::Pruned, good));
+    // a successor's predicate says it raised with its class, or as this check
+    let h = History {
+        roots: vec![candidate(0, Admission::New)],
+        rows: vec![row(0, vec![child(1)])],
+    };
+    let failure = ExpansionFault::Check(invariant(Predicate::Unclassified {}));
+    reject(Search::Bfs, stopped(h, failure));
 }

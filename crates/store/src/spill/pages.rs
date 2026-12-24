@@ -1,0 +1,176 @@
+//! An append-only array of fixed-width records which keeps its newest pages in memory and,
+//! past a memory limit, its oldest in a file
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fs::File;
+
+use eyre::{Result, ensure, eyre};
+
+use super::pio::FileExt;
+use super::{Config, Store, as_bytes, as_bytes_mut};
+
+/// Most words a page holds: 512 KiB, which a growing array never copies again
+const PAGE: u64 = 1 << 16;
+/// Pages read back from the file that stay in memory
+const CACHED: usize = 4;
+
+struct Filed {
+    // dropped before the store removes its directory
+    file: File,
+    _store: Store,
+    /// Pages the file holds, the array's first ones
+    pages: usize,
+    /// Pages memory may hold besides the cached ones
+    resident: usize,
+    /// The pages read last, the most recent first
+    cache: RefCell<Vec<(usize, Vec<u64>)>>,
+}
+
+/// Records of `width` words each, numbered in the order they were pushed
+pub struct Pages {
+    width: usize,
+    /// log2 of the records a page holds
+    shift: u32,
+    pages: VecDeque<Vec<u64>>,
+    len: u64,
+    filed: Option<Filed>,
+}
+
+impl Pages {
+    /// An empty array of records of `width` words, a nonzero number of them. With `spill` its
+    /// pages take at most about `spill.ram` bytes of memory
+    pub fn new(width: usize, spill: Option<&Config>) -> Result<Self> {
+        ensure!(width > 0, "a record of no words");
+        let most = spill.map_or(PAGE, |cfg| (cfg.ram / 8 / 64).clamp(512, PAGE));
+        let shift = (most / width as u64).max(1).ilog2();
+        let bytes = (width as u64 * 8) << shift;
+        let filed = match spill {
+            None => None,
+            Some(cfg) => {
+                let mut store = Store::new(cfg, 1)?;
+                let resident = usize::try_from(cfg.ram / bytes).unwrap_or(usize::MAX);
+                Some(Filed {
+                    file: store.file()?,
+                    _store: store,
+                    pages: 0,
+                    resident: resident.saturating_sub(CACHED).max(1),
+                    cache: RefCell::default(),
+                })
+            }
+        };
+        Ok(Self { width, shift, pages: VecDeque::new(), len: 0, filed })
+    }
+
+    /// Records pushed
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether no record was pushed
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bytes of its pages the array moved to its file
+    pub fn filed_bytes(&self) -> u64 {
+        self.filed.as_ref().map_or(0, |f| f.pages as u64 * self.page_bytes())
+    }
+
+    fn page_bytes(&self) -> u64 {
+        (self.width as u64 * 8) << self.shift
+    }
+
+    /// Append `record`, of the array's width
+    pub fn push(&mut self, record: &[u64]) -> Result<()> {
+        ensure!(record.len() == self.width, "a record of another width");
+        if self.len & ((1 << self.shift) - 1) == 0 {
+            self.file_oldest()?;
+            self.pages.push_back(Vec::with_capacity(self.width << self.shift));
+        }
+        let page = self.pages.back_mut().ok_or_else(|| eyre!("missing page"))?;
+        page.extend_from_slice(record);
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Every page in memory is full here, so the file holds whole pages
+    fn file_oldest(&mut self) -> Result<()> {
+        let bytes = self.page_bytes();
+        let Some(filed) = &mut self.filed else {
+            return Ok(());
+        };
+        while self.pages.len() >= filed.resident
+            && let Some(page) = self.pages.pop_front()
+        {
+            filed.file.write_all_at(as_bytes(&page), filed.pages as u64 * bytes)?;
+            filed.pages += 1;
+        }
+        Ok(())
+    }
+
+    /// Call `f` with the words of record `id`
+    pub fn with<T>(&self, id: u64, f: impl FnOnce(&[u64]) -> T) -> Result<T> {
+        ensure!(id < self.len, "record {id} of {}", self.len);
+        let page = usize::try_from(id >> self.shift)?;
+        let at = (id & ((1 << self.shift) - 1)) as usize * self.width;
+        let words = at..at + self.width;
+        let Some(filed) = self.filed.as_ref().filter(|filed| page < filed.pages) else {
+            let first = self.filed.as_ref().map_or(0, |filed| filed.pages);
+            return Ok(f(&self.pages[page - first][words]));
+        };
+        let mut cache = filed.cache.borrow_mut();
+        match cache.iter().position(|(n, _)| *n == page) {
+            Some(0) => {}
+            Some(i) => cache[..=i].rotate_right(1),
+            None => {
+                let mut buffer = if cache.len() < CACHED { Vec::new() } else { cache.pop().map_or_else(Vec::new, |(_, b)| b) };
+                buffer.resize(self.width << self.shift, 0);
+                filed.file.read_exact_at(as_bytes_mut(&mut buffer), page as u64 * self.page_bytes())?;
+                cache.insert(0, (page, buffer));
+            }
+        }
+        Ok(f(&cache[0].1[words]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("warpspec-pages-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn records_read_back_from_memory_and_the_file() {
+        let record = |id: u64| [id, id.wrapping_mul(0x9e37_79b9_7f4a_7c15), !id];
+        for ram in [None, Some(0), Some(1 << 16), Some(1 << 30)] {
+            let cfg = ram.map(|ram| Config { dir: dir(&format!("{ram}")), ram });
+            let mut pages = Pages::new(3, cfg.as_ref()).unwrap();
+            for id in 0..20_000 {
+                pages.push(&record(id)).unwrap();
+                // a search reads the oldest unexpanded state as it appends new ones
+                assert!(pages.with(id / 3, |w| w == record(id / 3)).unwrap());
+            }
+            assert_eq!(pages.len(), 20_000);
+            let held: usize = pages.pages.iter().map(|p| p.capacity() * 8).sum();
+            match ram {
+                None | Some(0x4000_0000) => assert_eq!(pages.filed_bytes(), 0),
+                Some(ram) => {
+                    assert!(pages.filed_bytes() > 0);
+                    assert!(held as u64 <= ram.max(8 << 10), "{held} bytes held of {ram}");
+                }
+            }
+            for id in (0..20_000).rev().step_by(7).chain(0..20_000) {
+                assert!(pages.with(id, |w| w == record(id)).unwrap(), "record {id} at {ram:?}");
+            }
+            assert!(pages.with(20_000, |_| ()).is_err());
+            drop(pages);
+            if let Some(cfg) = cfg {
+                assert_eq!(cfg.dir.read_dir().unwrap().count(), 0);
+                std::fs::remove_dir(cfg.dir).unwrap();
+            }
+        }
+    }
+}

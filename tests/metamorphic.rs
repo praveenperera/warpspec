@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 
 use serde_json::Value;
 
-use harness::{counts, json, run, target};
+use harness::{AUTO_COLD, counts, json, run, target, warpspec};
 
 /// How a check ended, parsed once from its JSON report and exit code
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,4 +438,120 @@ fn larger_specs_agree_across_modes_and_threads_when_deep() {
         "pass 724274/2729079/61 (exit 0)",
         no_trace,
     );
+}
+
+/// A resumed search whose saved states pass `--slots` stops on capacity like a search that
+/// meets the limit as it runs, and the same checkpoint resumes in a table that holds them
+#[test]
+fn a_checkpoint_past_the_slots_stops_on_capacity() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Pair.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Pair ----\nEXTENDS Naturals\nVARIABLES x, y\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y\n        \\/ y < 3 /\\ y' = y + 1 /\\ x' = x\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write the cfg");
+    let spec = spec.to_str().expect("utf-8");
+    for backend in ["jit", "rustc"] {
+        let saved = dir.path().join(backend);
+        let saved = saved.to_str().expect("utf-8");
+        let base = ["check", spec, "--cpu", "--json", "--cpu-backend", backend];
+        let paused = warpspec(&[&base[..], &["--checkpoint", saved]].concat())
+            .env("TLAGPU_PAUSE_AT_DEPTH", "3")
+            .output()
+            .expect("run warpspec");
+        assert_eq!(json(&paused)["result"], "paused", "{backend}");
+
+        let full = run(&[&base[..], &["--recover", saved, "--slots", "2"]].concat());
+        let v = json(&full);
+        assert_eq!(full.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "capacity", "{backend}: {v}");
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null(),
+            "{backend}: {v}"
+        );
+
+        let done = run(&[&base[..], &["--recover", saved, "--slots", "64"]].concat());
+        let v = json(&done);
+        assert_eq!(done.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (16, 25, 7), "{backend}: {v}");
+    }
+}
+
+/// Two paths build the same set in different orders, so a trace that meets it again compares
+/// the state as the search keeps it. The third model meets repeats after the step its
+/// invariant raises on, which only TLC's call-stack replay generates
+#[test]
+fn a_set_built_in_another_order_is_the_same_state() {
+    let small = "Cardinality(s) < 2";
+    let raises = "Cardinality(s) < 3 \\/ Assert(FALSE, \"three\")";
+    let both = "\\/ \\E a \\in 1..3 : s' = s \\cup {<<a>>}\n        \
+                \\/ \\E a \\in 1..3 : s' = {<<a>>} \\cup s";
+    // TLC's exit, generated and distinct states, and the length of its trace
+    for (name, next, invariant, exit, generated, distinct, states) in [
+        (
+            "Tuples",
+            "\\E a \\in 1..2 : s' = s \\cup {<<a>>}",
+            small,
+            12,
+            5,
+            4,
+            3,
+        ),
+        (
+            "Records",
+            "\\E a \\in 1..2 : s' = s \\cup {[n |-> a]}",
+            small,
+            12,
+            5,
+            4,
+            3,
+        ),
+        ("Raises", both, raises, 76, 28, 8, 4),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = dir.path().join(format!("{name}.tla"));
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLES s\n\
+                 Init == s = {{}}\nNext == {next}\nInv == {invariant}\n====\n"
+            ),
+        )
+        .expect("write the spec");
+        std::fs::write(
+            spec.with_extension("cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write the cfg");
+        let spec = spec.to_str().expect("utf-8");
+        // a cold default check can be answered before any compiled search runs, which the
+        // other `auto` always reaches
+        for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+            let out = run(&["check", spec, "--cpu", "--json", "--cpu-backend", backend]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{name} {backend}: {v}");
+            assert_eq!(
+                (
+                    v["stats"]["generated"].as_u64(),
+                    v["stats"]["distinct"].as_u64()
+                ),
+                (Some(generated), Some(distinct)),
+                "{name} {backend}: {v}"
+            );
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(states),
+                "{name} {backend}: {v}"
+            );
+        }
+    }
 }

@@ -298,6 +298,7 @@ fn claim_request(deadlock: bool) -> Request {
         words: NonZeroU64::new(1).unwrap(),
         deadlock,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     }
 }
@@ -964,6 +965,7 @@ fn incomplete_or_corrupted_metadata_is_refused() {
     wide.words = NonZeroU64::new(2).unwrap();
     let live = Request {
         liveness: true,
+        seen_states: false,
         ..claim_request(true)
     };
     let quiet = claim_request(false);
@@ -1901,6 +1903,7 @@ fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, Devi
     let mut tracer = Tracer::new(dev, m, 2).unwrap();
     let claim = Request {
         liveness: true,
+        seen_states: false,
         ..claim_request(m.check_deadlock)
     };
     let request = DeviceRequest::new(
@@ -2086,6 +2089,7 @@ fn a_finite_failure_never_reaches_a_liveness_pass() {
         let admit = |m: &ModelMeta| {
             let claim = Request {
                 liveness: true,
+                seen_states: false,
                 ..claim_request(true)
             };
             let limit = NonZeroU64::new(10).unwrap();

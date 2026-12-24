@@ -2943,7 +2943,7 @@ mod tests {
                     let got = outcome(generated::cpu_run::<generated::Models>(&wide, 4, 1 << 23, None, &spill, &CheckpointArgs::default()));
                     assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
                     let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() };
-                    let refusal = with_dynamic!(D, crate::explore::ClaimIndex::new::<D>(&policy)).err().expect("no wide key");
+                    let refusal = with_dynamic!(D, crate::explore::ClaimIndex::new::<D>(&policy, crate::explore::Numbering::KeysAlone)).err().expect("no wide key");
                     assert_eq!(format!("error: {refusal}"), got);
                     unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
                 }
@@ -3746,6 +3746,7 @@ mod tests {
             words: NonZeroU64::MIN,
             deadlock: D::meta().check_deadlock,
             liveness: false,
+            seen_states: false,
             search: Search::Bfs,
         };
         let err = unsafe {

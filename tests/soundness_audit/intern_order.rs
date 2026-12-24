@@ -1034,8 +1034,9 @@ fn a_replaced_definition_computes_its_replacement_at_each_use() {
 /// where `A == H(file)` and the cfg replaces `H <- Read`, a read. TLC 2026.11.28 and
 /// 2026.12.07 read the file again as Init uses F or C, after Write's `<<2>>` at startup, and
 /// find `x = 2` violating Inv (exit 12). Tier 0 follows TLC's startup and each use, so a cold
-/// check gives that verdict; every compiled backend, which keeps the first read's `<<1>>`,
-/// refuses before it writes anything
+/// check gives that verdict. A forced compiled backend, which would keep the first read's
+/// `<<1>>`, declines the read with no part of an answer. Startup's own write, which every
+/// engine makes once as TLC does, stays
 #[test]
 fn cfg_replacements_that_read_files_are_refused_where_used() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1065,15 +1066,12 @@ fn cfg_replacements_that_read_files_are_refused_where_used() {
         reset();
         check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
             let left = std::fs::read_to_string(&data).expect("read data.json");
+            assert_eq!(left, "[2]", "{at}: TLC's startup writes <<2>>");
             if at.contains(AUTO_COLD) {
                 assert_eq!(code, Some(12), "{at}: {v}");
                 assert_eq!(trace_of(v, "x"), ["2"], "{at}: {v}");
-                assert_eq!(left, "[2]", "{at}: TLC's startup writes <<2>>");
             } else {
-                assert_eq!(code, Some(1), "{at}: {v}");
-                let why = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(why.contains("anew at each use"), "{at}: {v}");
-                assert_eq!(left, "[1]", "{at}: the refusal wrote the file");
+                Decline::JavaMethod("Json!JsonDeserialize").assert(at, code, v);
             }
             reset();
         });

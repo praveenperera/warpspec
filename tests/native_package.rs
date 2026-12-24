@@ -166,6 +166,7 @@ fn request(model: &str, words: u64) -> Request {
         words: NonZeroU64::new(words).unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     }
 }

@@ -1,13 +1,14 @@
 //! Walk original builds, without admitting a single state to a visited set
 
-use super::{CheckMode, RowStop, failed_build, pruned_failure, violations};
+use super::{CheckMode, RowStop, failed_build, invariant_check, pruned_failure, violations};
 use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal, par_chunks_ordered};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::WalkStats;
+use warpspec_abi::FaultKind;
 use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{
-    ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
+    ConstraintKind, ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
     SuccessorCheck, WalkEnd, WalkRequest,
 };
 
@@ -55,6 +56,27 @@ fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
     Ok(candidates)
 }
 
+/// Whether a draw over `candidates` could differ from the replay's: some of the state's successors
+/// may be missing, or it is unknown whether the constraints keep one
+fn undrawable<St>(candidates: &[Candidate<St>]) -> bool {
+    candidates.iter().enumerate().any(|(i, c)| {
+        let fault = match c.outcome {
+            BuildOutcome::Kept | BuildOutcome::Pruned { .. } => return false,
+            BuildOutcome::Fork => return true,
+            BuildOutcome::Failed { fault, .. } => FaultKind::from_code(fault),
+        };
+        match fault.filter(|kind| kind.raised().is_some()) {
+            None => true,
+            // the slot's walk ends here, but TLC still draws from the successors past it
+            Some(kind) if ConstraintKind::of(kind.stage()).is_some() => true,
+            // the replay ends the action here, but the action's later slots were still walked
+            Some(_) => candidates[i + 1..]
+                .iter()
+                .any(|later| later.step.occurrence.action == c.step.occurrence.action),
+        }
+    })
+}
+
 enum End {
     Done { depth: u64 },
     Failed(WalkEnd),
@@ -89,6 +111,12 @@ fn behavior<P: Spec>(
                 return Ok((
                     generated,
                     End::Declined("generation with repeated build copies"),
+                ));
+            }
+            if undrawable(&candidates) {
+                return Ok((
+                    generated,
+                    End::Declined("generation where a failed build leaves the choices incomplete"),
                 ));
             }
             StepRule::Successor
@@ -127,11 +155,7 @@ fn behavior<P: Spec>(
                         successors.push(c.step.clone());
                         kept.push(c);
                         checks.into_iter().next().map(|(which, predicate)| {
-                            RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                                which,
-                                fate: Fate::Kept,
-                                predicate,
-                            }))
+                            RowStop::Fault(ExpansionFault::Check(invariant_check(which, Fate::Kept, predicate)))
                         })
                     }
                     BuildOutcome::Pruned { code } => {
@@ -152,9 +176,15 @@ fn behavior<P: Spec>(
                         | RowStop::Encoding(_) => {
                             End::Declined("walk exceeds the compiled encoding")
                         }
+                        // the replay of a walk supplies no class
+                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Unclassified { .. })) => {
+                            End::Declined("missing walk fault evidence")
+                        }
                         RowStop::Fault(failure) => {
+                            // TLC counts the successor a constraint raised on
+                            let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
                             generated = generated
-                                .checked_add(successors.len() as u64)
+                                .checked_add(successors.len() as u64 + raised)
                                 .ok_or_else(|| eyre!("simulation count overflow"))?;
                             End::Failed(WalkEnd::Failure {
                                 path,

@@ -519,6 +519,122 @@ fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors(
     }
 }
 
+/// A successor whose check raises still leaves TLC a draw over all the others. A compiled walk
+/// that cannot list them all must give no answer, and one that can must draw as the
+/// interpreter does
+#[test]
+fn generate_draws_past_a_raising_successor_or_refuses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let from_state = "x' \\in s /\\ UNCHANGED s";
+    let literal = "x' \\in {1, 2, 3} /\\ UNCHANGED s";
+    let raises = |x: u32| format!("IF x = {x} THEN 1 \\div 0 = 1 ELSE TRUE");
+    let raises_next = |x: u32| format!("IF x' = {x} THEN 1 \\div 0 = 1 ELSE TRUE");
+    // TLC draws x = 1, x = 3 and the raising successor of each. An error Next raises ends the
+    // interpreter's draw of its action, so only one with no successor after it draws alike
+    for (name, next, constraint, exits, compiled) in [
+        (
+            "SetSecondRaises",
+            from_state,
+            format!("CONSTRAINT C\n|{}", raises(2)),
+            &[0, 12, 255][..],
+            false,
+        ),
+        (
+            "SetFirstRaises",
+            from_state,
+            format!("CONSTRAINT C\n|{}", raises(1)),
+            &[0, 12, 255],
+            false,
+        ),
+        (
+            "SetActionRaises",
+            from_state,
+            format!("ACTION_CONSTRAINT C\n|{}", raises_next(1)),
+            &[0, 12, 255],
+            false,
+        ),
+        (
+            "NextRaises",
+            "UNCHANGED s /\\ (x' = 1 \\/ x' = 1 \\div x \\/ x' = 3)",
+            "|TRUE".into(),
+            &[0, 255],
+            false,
+        ),
+        (
+            "LiteralRaises",
+            literal,
+            format!("CONSTRAINT C\n|{}", raises(2)),
+            &[0, 12, 255],
+            false,
+        ),
+        (
+            "NextRaisesLast",
+            "UNCHANGED s /\\ (x' = 1 \\/ x' = 3 \\/ x' = 1 \\div x)",
+            "|TRUE".into(),
+            &[0, 12, 255],
+            true,
+        ),
+    ] {
+        let (cfg, c) = constraint.split_once('|').unwrap();
+        write_file(
+            dir.path(),
+            &format!("{name}.tla"),
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES x, s\n\
+                 Init == x = 0 /\\ s = {{1, 2, 3}}\nNext == {next}\nC == {c}\nInv == x # 3\n====\n"
+            ),
+        );
+        write_file(
+            dir.path(),
+            &format!("{name}.cfg"),
+            &format!("INIT Init\nNEXT Next\n{cfg}INVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        );
+        let walk = |backend: &str, seed: u32| {
+            let out = check_on(
+                backend,
+                dir.path(),
+                &[
+                    &format!("{name}.tla"),
+                    "--generate",
+                    "--num-traces",
+                    "1",
+                    "--depth",
+                    "1",
+                    "--seed",
+                    &seed.to_string(),
+                    "--json",
+                ],
+            );
+            (out.status.code().expect("an exit code"), json(&out))
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..=10 {
+            let (code, want) = walk("interp", seed);
+            seen.insert(code);
+            for backend in [AUTO_COLD, "jit", "rustc"] {
+                let (got, v) = walk(backend, seed);
+                let at = format!("{name} seed {seed} {backend}: {v}");
+                if compiled || backend == AUTO_COLD {
+                    assert_eq!(got, code, "{at}");
+                    assert_eq!(
+                        v["simulation"]["states_generated"], want["simulation"]["states_generated"],
+                        "{at}"
+                    );
+                    assert_eq!(v["trace"], want["trace"], "{at}");
+                    continue;
+                }
+                assert_eq!(got, 1, "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                for part in ["stats", "simulation", "violation", "trace"] {
+                    assert!(v[part].is_null(), "{part}: {at}");
+                }
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), exits, "{name}");
+    }
+}
+
 #[test]
 fn generate_pruned_constraint_retries_and_all_pruned_deadlocks() {
     let dir = tempfile::tempdir().expect("tempdir");

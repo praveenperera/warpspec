@@ -79,6 +79,7 @@ pub fn request<'g>(gpu: &'g RunnableGpu, state: &[&str]) -> DeviceRequest<'g> {
         words: NonZeroU64::new(meta.words as u64).unwrap(),
         deadlock: meta.check_deadlock,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     };
     let constraints = ConstraintNames {

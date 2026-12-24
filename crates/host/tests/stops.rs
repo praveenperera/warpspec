@@ -243,6 +243,7 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
         words: 1.try_into().unwrap(),
         deadlock: true,
         liveness,
+        seen_states: true,
         search,
     };
     let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &Default::default())
@@ -297,6 +298,7 @@ fn a_named_installed_model_only_answers_its_own_requests() {
         words: 1.try_into().unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     };
     let run = |model: &str, request: &Request| {
@@ -507,6 +509,7 @@ fn recorded_registers_and_invalid_state_sets() {
         words: 1.try_into().unwrap(),
         deadlock: false,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     };
     let totals = WorkerStop {
@@ -554,6 +557,7 @@ fn search_mode<M: warpspec_host::generated::Registry>(model: &str, words: u64, s
         words: words.try_into().unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: true,
         search,
     };
     M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap()
@@ -708,13 +712,20 @@ fn an_encoding_limit_stops_without_an_answer() {
 }
 
 #[test]
-fn a_raising_constraint_is_refused() {
-    use warpspec_abi::wire::claim::Stop;
-    // TLC v1.8.0 stops on C's Assert at x = 2 with exit 14; the ordered build names a
-    // constraint that raised, which the claim does not carry
+fn a_raising_constraint_is_an_answer_on_the_successor_it_names() {
+    use warpspec_abi::RaisedKind;
+    use warpspec_abi::wire::claim::ConstraintKind;
+    // TLC v1.8.0 stops on C's Assert at x = 2 with exit 14
     let run = ordered_claim("ordered_constraint_fault");
-    let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
-    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing constraint fault evidence"), "{stop:?}");
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
+    let ExpansionFault::Constraint { occurrence, constraint: ConstraintKind::State, fault } = &exit.failure else { panic!("{exit:?}") };
+    assert_eq!(*occurrence, replayed(0, 0));
+    assert_eq!(fault.raised, RaisedKind::Assert);
+    // the successor is counted and listed by no emission
+    let row = exit.history.rows.last().unwrap();
+    assert_eq!((row.parent, row.emissions.len()), (1, 0));
+    let ClosingTotals::Bfs(totals) = run.claim().unverified_totals() else { panic!("{run:?}") };
+    assert_eq!((totals.generated, totals.distinct), (3, 2));
 }
 
 
@@ -730,6 +741,7 @@ fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
         words: 1.try_into().unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     };
     let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() };
@@ -755,6 +767,7 @@ fn depth_limits_on_branching_models_match_tlc() {
             words: 1.try_into().unwrap(),
             deadlock: true,
             liveness: false,
+            seen_states: false,
             search: Search::Dfid {
                 bound: depth.try_into().unwrap(),
                 max_set_size: 1_000_000.try_into().unwrap(),

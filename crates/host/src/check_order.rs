@@ -8,7 +8,11 @@
 //! exact, `--compact`, `--spill`, `--continue`, `--dfid`, `--simulate` and `--conform` runs
 //! and the liveness passes settle every stop the same way.
 
+mod states;
+mod trail;
 mod walk;
+
+pub(crate) use states::States;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
@@ -23,6 +27,7 @@ pub use warpspec_abi::check_order::{
 use warpspec_abi::RaisedKind;
 use warpspec_abi::walk::EmissionCounter;
 
+use crate::explore::{Admitted, Numbering};
 use crate::generated::{
     ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
     InitError, InitStop, InvFailure, OverflowAction, Raised, RecountLimit, Spec, check,
@@ -2588,47 +2593,94 @@ pub(crate) struct Discoveries<P: Spec> {
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     /// What the liveness pass used, where the search recorded a graph for one
     pub(crate) liveness: Option<warpspec_abi::wire::LivenessStats>,
-    states: Vec<P::St>,
+    states: States<P>,
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
 }
 
 impl<P: Spec> Discoveries<P> {
-    pub(crate) fn new() -> Self {
-        Self {
-            states: vec![],
+    pub(crate) fn new(storage: &crate::Storage) -> Result<Self> {
+        Ok(Self {
+            states: States::new(storage.state_spill().as_ref())?,
             index: None,
             liveness: None,
             checkpoint: None,
-        }
+        })
     }
 
-    pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
-        self.states.into_iter().map(|s| s.as_ref()[..P::words()].to_vec()).collect()
+    pub(crate) fn into_words(self) -> Result<Vec<Vec<u64>>> {
+        (0..self.states.len()).map(|id| self.states.words(id)).collect()
     }
 
     fn admit(&mut self, index: &mut crate::explore::ClaimIndex, mode: CheckMode, state: P::St)
-        -> Result<warpspec_abi::wire::claim::Candidate, crate::explore::IndexStop>
+        -> Result<Admitted, crate::explore::IndexStop>
     {
-        use warpspec_abi::wire::claim::{Admission, Candidate};
-        let admission = match index.admit::<P>(&self.states, &state)? {
-            Some(discovery) => {
-                // TLC's random depth-first order picks which state stands for a merged class,
-                // so no verdict of this search's own representative is TLC's
-                if mode == CheckMode::Dfid
-                    && P::meta().view
-                    && self.states[discovery as usize].as_ref()[..P::words()]
-                        != state.as_ref()[..P::words()]
-                {
+        let admitted = index.admit::<P>(&self.states, &state)?;
+        match admitted {
+            // TLC's random depth-first order picks which state stands for a merged class,
+            // so no verdict of this search's own representative is TLC's
+            Admitted::Repeat(discovery) if mode == CheckMode::Dfid && P::meta().view => {
+                let discovery = numbered(discovery)?;
+                if self.states.words(discovery as usize)? != state.as_ref()[..P::words()] {
                     return Err(crate::explore::IndexStop::MergedView);
                 }
-                Admission::Seen { discovery }
             }
-            None => {
-                self.states.push(state);
-                Admission::New
-            }
-        };
-        Ok(Candidate { state: state.as_ref()[..P::words()].to_vec(), admission })
+            Admitted::Repeat(_) => {}
+            Admitted::New => self.states.push(&state)?,
+        }
+        Ok(admitted)
+    }
+}
+
+/// The discovery a repeat stands for, in a search whose index numbers them
+fn numbered(discovery: Option<u64>) -> Result<u64> {
+    discovery.ok_or_else(|| color_eyre::eyre::eyre!("an index of keys alone has no discovery numbers"))
+}
+
+/// A state the constraints kept, as a claim that lists every row holds it
+fn kept_candidate<P: Spec>(state: &P::St, admitted: Admitted) -> Result<warpspec_abi::wire::claim::Candidate> {
+    use warpspec_abi::wire::claim::{Admission, Candidate};
+    let admission = match admitted {
+        Admitted::New => Admission::New,
+        Admitted::Repeat(discovery) => Admission::Seen { discovery: numbered(discovery)? },
+    };
+    Ok(Candidate { state: state.as_ref()[..P::words()].to_vec(), admission })
+}
+
+fn occurrence<St>(
+    action: u32,
+    emission: u64,
+    build: &crate::generated::OrderedBuild<'_, St>,
+    copy: u32,
+) -> warpspec_abi::wire::claim::Occurrence {
+    warpspec_abi::wire::claim::Occurrence { action, emission, slot: build.slot, cursor: build.cursor.to_vec(), copy }
+}
+
+/// The occurrences of the row being expanded: counted, and listed where the claim holds
+/// every row
+struct RowLog {
+    emitted: u64,
+    /// Those the constraints kept
+    kept: u64,
+    listed: Option<Vec<warpspec_abi::wire::claim::Emission>>,
+}
+
+impl RowLog {
+    fn new(listed: bool) -> Self {
+        Self { emitted: 0, kept: 0, listed: listed.then(Vec::new) }
+    }
+
+    /// Counts an occurrence, `kept` where the constraints kept its state
+    fn push(
+        &mut self,
+        kept: bool,
+        emission: impl FnOnce() -> Result<warpspec_abi::wire::claim::Emission>,
+    ) -> Result<()> {
+        self.emitted += 1;
+        self.kept += u64::from(kept);
+        if let Some(listed) = &mut self.listed {
+            listed.push(emission()?);
+        }
+        Ok(())
     }
 }
 
@@ -2652,9 +2704,8 @@ fn violations<P: Spec>(
                 InvFailureKind::Violated => Predicate::Violated {},
                 // a value past the compiled encoding is no verdict of TLC's: the run stops on it
                 InvFailureKind::Overflow => Predicate::EncodingOverflow {},
-                InvFailureKind::EvalError => {
-                    color_eyre::eyre::bail!("missing invariant fault evidence")
-                }
+                // the code of a raised invariant keeps no exception class
+                InvFailureKind::EvalError => Predicate::Unclassified {},
             };
             let name = P::meta()
                 .invariant_names
@@ -2672,6 +2723,78 @@ fn violations<P: Spec>(
         .collect()
 }
 
+/// A successor's failed invariant, as a claim states it
+fn invariant_check(
+    which: warpspec_abi::wire::claim::Check,
+    fate: warpspec_abi::check_order::Fate,
+    predicate: warpspec_abi::wire::claim::Predicate,
+) -> warpspec_abi::wire::claim::SuccessorCheck {
+    use warpspec_abi::wire::claim::{Predicate, SuccessorCheck};
+    match predicate {
+        Predicate::Unclassified {} => SuccessorCheck::Unclassified { which, fate, later: Vec::new() },
+        Predicate::Violated {} | Predicate::EncodingOverflow {} | Predicate::Raised { .. } => {
+            SuccessorCheck::Invariant { which, fate, predicate }
+        }
+    }
+}
+
+/// The successors `parent` generates after its first `listed`, up to a build that raises, with
+/// what the search made of each. None from a model whose effects a second expansion repeats
+fn later_successors<P: Spec>(
+    states: &States<P>,
+    table: &crate::explore::ClaimIndex,
+    parent: &P::St,
+    listed: u64,
+) -> Result<Vec<warpspec_abi::wire::claim::Later>> {
+    use std::collections::HashMap;
+    use crate::generated::BuildOutcome;
+    use warpspec_abi::wire::claim::{Later, Standing};
+    if P::meta().runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
+        return Ok(Vec::new());
+    }
+    if P::meta().runtime.is_some() {
+        crate::rt::expand_begin();
+    }
+    let mut met = 0u64;
+    let mut later: Vec<(P::St, bool)> = Vec::new();
+    P::ordered_builds(parent, &mut |b| {
+        let kept = match b.outcome {
+            BuildOutcome::Kept => true,
+            BuildOutcome::Pruned { .. } => false,
+            BuildOutcome::Failed { .. } | BuildOutcome::Fork => return true,
+        };
+        for _ in 0..b.copies {
+            met += 1;
+            if met > listed {
+                later.push((*b.state, kept));
+            }
+        }
+        false
+    });
+    let mut known: HashMap<_, Option<u64>> =
+        later.iter().filter(|l| l.1).map(|(state, _)| (table.key::<P>(state), None)).collect();
+    // the index of a passing search need not say which discovery holds a key
+    if !known.is_empty() {
+        for (id, state) in states.range(0..states.len()).enumerate() {
+            if let Some(found) = known.get_mut(&table.key::<P>(&state?)) {
+                *found = Some(id as u64);
+            }
+        }
+    }
+    let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
+    later
+        .iter()
+        .map(|(state, kept)| {
+            let standing = match known.get(&table.key::<P>(state)).copied().flatten() {
+                _ if !kept => Standing::Pruned {},
+                None => Standing::New {},
+                Some(discovery) => Standing::Repeats { discovery, representative: states.words(discovery as usize)? },
+            };
+            Ok(Later { state: words(state), standing })
+        })
+        .collect()
+}
+
 const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
 
 /// What stops a claim's expansion row at an ordered build
@@ -2681,7 +2804,8 @@ enum RowStop {
     Fault(warpspec_abi::wire::claim::ExpansionFault),
     /// A value outside the state encoding, at its site
     Encoding(std::num::NonZeroU64),
-    /// A new kept successor whose invariants gave no evidence the claim can carry
+    /// A new kept successor whose invariant left the encoding in a continued search, which
+    /// has no exit that ends at it
     Unchecked,
     /// Invalid evidence from the runner
     Damaged(&'static str),
@@ -2793,10 +2917,9 @@ fn edge_to(
     from: &[u64],
     words: &[u64],
 ) -> Option<warpspec_abi::wire::claim::Edge> {
-    use warpspec_abi::wire::claim::{Admission, Edge};
-    let real = history.rows.get(source)?.emissions.iter().find(|e| {
-        matches!(e.candidate.admission, Admission::New | Admission::Seen { .. }) && e.candidate.state == words
-    });
+    use warpspec_abi::wire::claim::Edge;
+    let row = history.row_of(source as u64)?;
+    let real = row.emissions.iter().find(|e| e.candidate.admission.kept() && e.candidate.state == words);
     match real {
         Some(e) => Some(Edge::Real { occurrence: e.occurrence.clone() }),
         None => (from == words).then_some(Edge::Stutter {}),
@@ -2832,7 +2955,7 @@ fn refused(e: Report) -> Result<warpspec_abi::wire::claim::SearchExit> {
 fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
     use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
     use warpspec_abi::check_order::Fate;
-    use warpspec_abi::wire::claim::{Check, ExpansionFault, Predicate, SuccessorCheck};
+    use warpspec_abi::wire::claim::{Check, ExpansionFault, Predicate};
     let Some(check) = PrunedCheck::from_code(code) else {
         return RowStop::Damaged("invalid pruned check code");
     };
@@ -2854,7 +2977,7 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         InvFailureKind::Violated => Predicate::Violated {},
         // a value past the compiled encoding is no verdict of TLC's: the run stops on it
         InvFailureKind::Overflow => Predicate::EncodingOverflow {},
-        InvFailureKind::EvalError => return RowStop::Refusal("missing pruned invariant fault evidence"),
+        InvFailureKind::EvalError => Predicate::Unclassified {},
     };
     {
             let which = P::meta()
@@ -2867,16 +2990,15 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
                     })
                 });
             match which {
-                Some(which) => RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                    which,
+                Some(which) => {
                     // the simulator has not run the constraint when it checks the invariant
-                    fate: if matches!(mode, CheckMode::Simulate | CheckMode::Generate) {
+                    let fate = if matches!(mode, CheckMode::Simulate | CheckMode::Generate) {
                         Fate::Kept
                     } else {
                         Fate::Pruned
-                    },
-                    predicate,
-                })),
+                    };
+                    RowStop::Fault(ExpansionFault::Check(invariant_check(which, fate, predicate)))
+                }
                 None => RowStop::Damaged("missing invariant"),
             }
     }
@@ -2884,17 +3006,16 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
 
 /// The stop a failed build makes, by the rules the GPU ordered records follow: an encoding
 /// limit names a site table entry or none, an error Next raises names its own sentinel or
-/// table entry, and a constraint that raised, a successor left unassigned, an unknown fault
-/// or a site its fault never carries is evidence the claim does not carry
+/// table entry, one a constraint raises may also name the successor it was evaluated on, and a
+/// successor left unassigned, an unknown fault or a site its fault never carries is evidence
+/// the claim does not carry
 fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Occurrence) -> RowStop {
-    use warpspec_abi::wire::claim::{ExpansionFault, Fault as ClaimFault};
+    use warpspec_abi::wire::claim::{ConstraintKind, ExpansionFault, Fault as ClaimFault};
     use warpspec_abi::{FaultKind, SiteRef, classify_site};
     let Some(kind) = FaultKind::from_code(fault) else {
         return RowStop::Damaged("unknown build fault");
     };
-    if kind.is_pruning() {
-        return RowStop::Refusal("missing constraint fault evidence");
-    }
+    let constraint = ConstraintKind::of(kind.stage());
     let classified = classify_site(site);
     match (kind.raised(), classified) {
         (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
@@ -2910,16 +3031,19 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
         (Some(RaisedKind::Unknown), _) => RowStop::Refusal("missing raised fault evidence"),
         (
             Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)),
-            SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed,
-        ) => RowStop::Fault(ExpansionFault::Next {
-            occurrence,
-            fault: ClaimFault { site, raised },
-        }),
+            SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed | SiteRef::Generated,
+        ) if constraint.is_some() || classified != SiteRef::Generated => {
+            let fault = ClaimFault { site, raised };
+            RowStop::Fault(match constraint {
+                Some(constraint) => ExpansionFault::Constraint { occurrence, constraint, fault },
+                None => ExpansionFault::Next { occurrence, fault },
+            })
+        }
         // an error on a successor already generated counts it, which a fault before
         // generation does not; NO_SITE, fork and truncated belong to other records
         (
             Some(RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined),
-            SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated,
+            _,
         ) => RowStop::Damaged("invalid raised fault site"),
     }
 }
@@ -2961,41 +3085,41 @@ fn liveness_step<P: Spec>(
     recorder.expanded(u32::try_from(source)?, from, initial, kept)
 }
 
-/// The path through discoveries `ids`, from an initial state, by the first successors that
-/// reach them
+/// The path through discoveries `ids`, whose words are `states`, from an initial state, by the
+/// first successors that reach them
 fn finite_path(
     history: &warpspec_abi::wire::claim::History,
     ids: &[u32],
-    words: impl Fn(usize) -> Vec<u64>,
+    states: &[Vec<u64>],
 ) -> Option<warpspec_abi::wire::claim::Path> {
     use warpspec_abi::wire::claim::{Edge, Initial, Path, Step};
     let first = *ids.first()? as usize;
     let mut steps = Vec::with_capacity(ids.len() - 1);
-    for step in ids.windows(2) {
-        let (from, to) = (step[0] as usize, words(step[1] as usize));
-        let Edge::Real { occurrence } = edge_to(history, from, &words(from), &to)? else {
+    for (source, step) in ids.iter().zip(states.windows(2)) {
+        let Edge::Real { occurrence } = edge_to(history, *source as usize, &step[0], &step[1])? else {
             return None;
         };
-        steps.push(Step { occurrence, state: to });
+        steps.push(Step { occurrence, state: step[1].clone() });
     }
-    Some(Path { initial: Initial { ordinal: root_of(history, first)?, state: words(first) }, steps })
+    Some(Path { initial: Initial { ordinal: root_of(history, first)?, state: states.first()?.clone() }, steps })
 }
 
-/// The product walk of a fair accepting cycle. A step from a state to itself is claimed as
-/// stuttering, which every behavior may do whether or not Next makes it
+/// The product walk of a fair accepting cycle, whose nodes' states are `states`. A step from
+/// a state to itself is claimed as stuttering, which every behavior may do whether or not
+/// Next makes it
 fn lasso_claim(
     history: &warpspec_abi::wire::claim::History,
     property: &str,
     cycle: &crate::liveness::claim::Cycle,
-    words: impl Fn(u32) -> Vec<u64>,
+    states: &[Vec<u64>],
 ) -> Option<warpspec_abi::wire::claim::Lasso> {
     use warpspec_abi::wire::claim::{Acceptance, Edge, Lasso, Node};
-    let next = |i: usize| cycle.nodes[if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 }].0;
+    let next = |i: usize| if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 };
     let mut nodes = Vec::with_capacity(cycle.nodes.len());
     for (i, &(id, tableau)) in cycle.nodes.iter().enumerate() {
-        let (state, to) = (words(id), next(i));
-        let edge = if to == id { Edge::Stutter {} } else { edge_to(history, id as usize, &state, &words(to))? };
-        nodes.push(Node { state, tableau, edge });
+        let (state, to) = (states.get(i)?, next(i));
+        let edge = if cycle.nodes[to].0 == id { Edge::Stutter {} } else { edge_to(history, id as usize, state, states.get(to)?)? };
+        nodes.push(Node { state: state.clone(), tableau, edge });
     }
     let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
     Some(Lasso {
@@ -3007,15 +3131,50 @@ fn lasso_claim(
     })
 }
 
+/// The history a stopped search claims: the rows it listed, or where it kept a `trail`, its
+/// `last` row and the rows that expanded and discovered `sources`, made again
+fn search_evidence<P: Spec>(
+    seen: &Discoveries<P>,
+    table: &mut crate::explore::ClaimIndex,
+    trail: Option<&trail::Trail>,
+    last: trail::Last,
+    listed: warpspec_abi::wire::claim::History,
+    sources: impl IntoIterator<Item = u64>,
+) -> Result<warpspec_abi::wire::claim::History> {
+    match trail {
+        None => Ok(listed),
+        Some(trail) => trail::Evidence::new(trail, &seen.states, table, last).history(listed.roots, sources),
+    }
+}
+
 /// Rows an ordered search expands between two progress counts
 const PROGRESS_ROWS: usize = 256;
+
+/// Whether the search's claim lists every row it expands. Another breadth-first search makes
+/// the rows its stop needs again, which takes a model that answers alike when asked again
+fn whole_history<P: Spec>(request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> bool {
+    use warpspec_abi::wire::claim::Search;
+    let effects = P::meta().runtime.is_some_and(|rt| rt.one_worker || rt.prints);
+    match request.search {
+        Search::Bfs => storage.graph || storage.checkpoint.active() || effects,
+        // every event of a continued search names its row, and a depth-first one expands a
+        // state at several depths
+        Search::Continue | Search::Dfid { .. } => true,
+        Search::Simulate(_) | Search::Generate(_) => false,
+    }
+}
 
 pub(crate) fn original_search<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &warpspec_abi::wire::claim::Request,
     storage: &crate::Storage,
 ) -> Result<warpspec_abi::wire::claim::SearchExit> {
-    let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
+    let numbering = if whole_history::<P>(request, storage) || request.liveness {
+        Numbering::Numbered
+    } else {
+        Numbering::KeysAlone
+    };
+    let mut table = crate::explore::ClaimIndex::new::<P>(storage, numbering)?;
     let result = search_indexed(seen, request, storage, &mut table)?;
     seen.index = Some(table.summary());
     Ok(result)
@@ -3031,7 +3190,7 @@ fn search_indexed<P: Spec>(
     use color_eyre::eyre::eyre;
     use warpspec_abi::check_order::{Fate, InitBatch};
     use warpspec_abi::search_counts::{
-        BreadthFirst, ExpansionDelta, InitPrefix, VisitEnd, WalkStats,
+        BfsFrontier, BreadthFirst, ExpansionDelta, InitPrefix, VisitEnd, WalkStats,
     };
     use warpspec_abi::wire::claim::{
         Admission, BfsExit, Candidate, ContinueExit, DfidExit, Emission, EngineStop, Event,
@@ -3117,7 +3276,7 @@ fn search_indexed<P: Spec>(
     let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
     use crate::init_order::ClaimRoot;
     use warpspec_abi::wire::claim::UnkeyedInit;
-    let init_failure = |checked: Vec<Candidate>, ordinal: u64, failure: InitialCheck| -> Result<SearchExit> {
+    let init_failure = |checked: Vec<Candidate>, earlier: Vec<Event>, ordinal: u64, failure: InitialCheck| -> Result<SearchExit> {
         let tail = if batch {
             InitTail::Batch {
                 remaining: meta
@@ -3131,6 +3290,8 @@ fn search_indexed<P: Spec>(
         let exit = InitExit { checked, tail, failure: InitFault::Check(failure) };
         Ok(if batch {
             SearchExit::Dfid(DfidExit::InitFailure(exit))
+        } else if mode == CheckMode::Continue {
+            SearchExit::Continue(ContinueExit::Interrupted { earlier, terminal: Box::new(FatalEvent::Init(exit)) })
         } else {
             SearchExit::Bfs(BfsExit::InitFailure(exit))
         })
@@ -3141,6 +3302,7 @@ fn search_indexed<P: Spec>(
         RowStop::Refusal(why) => Ok(refusal(why, progress)),
         RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Unchecked => Err(eyre!("invalid property stop")),
     };
+    let mut root_ids = std::collections::HashMap::new();
     for (position, (at, item)) in crate::init_order::claim_roots::<P>(mode).enumerate() {
         let ordinal = u64::from(at);
         // histories require every root, but a walk names the failing state by its
@@ -3182,18 +3344,24 @@ fn search_indexed<P: Spec>(
             }
         };
         if !walk && fate == Fate::Kept {
-            let root = match seen.admit(table, mode, state) {
-                Ok(root) => root,
+            table.start_row(seen.states.len());
+            let mut admitted = match seen.admit(table, mode, state) {
+                Ok(admitted) => admitted,
                 Err(stop) => return capacity(stop),
             };
-            let known = match root.admission {
-                Admission::Seen { discovery } => Some(discovery),
-                Admission::New | Admission::Pruned | Admission::BeforeInsertion => None,
-            };
-            history.roots.push(root);
-            if let Some(discovery) = known {
+            // a claim always lists every root, so a repeated one needs its number
+            let key = table.key::<P>(&state);
+            match admitted {
+                Admitted::New => {
+                    root_ids.insert(key, seen.states.len() as u64 - 1);
+                }
+                Admitted::Repeat(None) => admitted = Admitted::Repeat(root_ids.get(&key).copied()),
+                Admitted::Repeat(Some(_)) => {}
+            }
+            history.roots.push(kept_candidate::<P>(&state, admitted)?);
+            if let Admitted::Repeat(discovery) = admitted {
                 if let Some(recorder) = &mut live {
-                    recorder.alias(u32::try_from(discovery)?, &state)?;
+                    recorder.alias(u32::try_from(numbered(discovery)?)?, &state)?;
                 }
                 continue;
             }
@@ -3201,28 +3369,33 @@ fn search_indexed<P: Spec>(
                 && let Some(raised) = recorder.admit(&state, true)?
             {
                 return match raised_atom::<P>(&raised) {
-                    Ok((which, fault)) => init_failure(history.roots, ordinal, InitialCheck::Atom { which, fault }),
+                    Ok((which, fault)) => init_failure(history.roots, events, ordinal, InitialCheck::Atom { which, fault }),
                     Err(stop) => stopped(stop, crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
                 };
             }
         }
         let Ok(checks) = violations::<P>(mode, true, &state) else {
-            return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
+            return Ok(damaged("invalid initial invariant evidence"));
         };
         for (which, predicate) in checks {
-            let overflow = predicate == (Predicate::EncodingOverflow {});
             let failure = InitialCheck::Invariant {
                 which,
                 fate,
                 predicate,
             };
             match request.search {
-                // a continued search records no stop that ends it
-                Search::Continue if overflow => {
+                // a continued search records no encoding limit that ends it
+                Search::Continue if predicate == (Predicate::EncodingOverflow {}) => {
                     return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
                 }
-                Search::Continue => events.push(Event::Initial { ordinal, failure }),
-                Search::Bfs | Search::Dfid { .. } => return init_failure(history.roots, ordinal, failure),
+                // a walk's replay reads only a false invariant
+                Search::Generate(_) | Search::Simulate(_) if predicate == (Predicate::Unclassified {}) => {
+                    return Ok(refusal("missing initial invariant evidence", Progress::Unavailable));
+                }
+                Search::Continue if predicate == (Predicate::Violated {}) => {
+                    events.push(Event::Initial { ordinal, failure });
+                }
+                Search::Bfs | Search::Dfid { .. } | Search::Continue => return init_failure(history.roots, events, ordinal, failure),
                 Search::Generate(_) | Search::Simulate(_) => {
                     return Ok(SearchExit::Simulate(SimulationExit {
                         stats: WalkStats {
@@ -3245,10 +3418,11 @@ fn search_indexed<P: Spec>(
         }
         match initial_property::<P>(&state, fate, &mut property_bits) {
             Ok(None) => {}
-            Ok(Some(failure)) => return init_failure(history.roots, ordinal, failure),
+            Ok(Some(failure)) => return init_failure(history.roots, events, ordinal, failure),
             Err(stop) => return stopped(stop, crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
         }
     }
+    drop(root_ids);
     if meta.runtime.is_some() {
         crate::rt::start_rest();
         crate::rt::started();
@@ -3317,6 +3491,7 @@ fn search_indexed<P: Spec>(
                 "invalid checkpoint parent"
             );
             let before = seen.states.len();
+            table.start_row(before);
             for e in &row.emissions {
                 let candidate = &e.candidate;
                 ensure!(candidate.state.len() == P::words(), "invalid checkpoint state width");
@@ -3329,9 +3504,10 @@ fn search_indexed<P: Spec>(
                 if candidate.admission != Admission::Pruned {
                     generated_in =
                         generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
-                    let restored = seen
-                        .admit(table, mode, state)
-                        .map_err(|_| eyre!("cannot restore checkpoint discovery"))?;
+                    let restored = match seen.admit(table, mode, state) {
+                        Ok(admitted) => kept_candidate::<P>(&state, admitted)?,
+                        Err(stop) => return capacity(stop),
+                    };
                     ensure!(restored == *candidate, "inconsistent checkpoint discovery");
                 }
             }
@@ -3368,11 +3544,11 @@ fn search_indexed<P: Spec>(
                 && totals.diameter == level,
             "checkpoint counters differ from the search history"
         );
-        let mut pending = seen.states[history.rows.len()..].iter();
+        let mut pending = seen.states.range(history.rows.len()..seen.states.len());
         saved.read_frontier(P::W, |words| {
             for state in words.chunks_exact(P::W) {
                 ensure!(
-                    pending.next().map(AsRef::as_ref) == Some(state),
+                    pending.next().transpose()?.as_ref().map(AsRef::as_ref) == Some(state),
                     "checkpoint frontier differs from its history"
                 );
             }
@@ -3380,6 +3556,10 @@ fn search_indexed<P: Spec>(
         })?;
         ensure!(pending.next().is_none(), "incomplete checkpoint frontier");
     }
+    // counts to make rows again from, where the claim does not list every row
+    let mut trail = (!whole_history::<P>(request, storage)).then(trail::Trail::default);
+    let mut last = trail::Last { row: 0, emitted: 0 };
+    let mut expanded = history.rows.len();
     let mut boundary = true;
     let mut rows = crate::explore::OrderedRows::new::<P>(storage, mode);
     loop {
@@ -3387,8 +3567,8 @@ fn search_indexed<P: Spec>(
             let Some(next) = iterations.next() else { break };
             table.start_level(iterations.level_start());
             next
-        } else if history.rows.len() < seen.states.len() {
-            (history.rows.len(), Visit::Dequeue)
+        } else if expanded < seen.states.len() {
+            (expanded, Visit::Dequeue)
         } else {
             break;
         };
@@ -3400,9 +3580,18 @@ fn search_indexed<P: Spec>(
                 .checked_add(1)
                 .ok_or_else(|| eyre!("level overflow"))?;
         }
+        if boundary && let Some(trail) = &mut trail {
+            trail.level(BfsFrontier {
+                initial: prefix.emitted,
+                generated: totals.generated,
+                distinct: totals.distinct,
+                width: ((level_end - index) as u64).try_into()?,
+                level: level.try_into()?,
+            });
+        }
         if boundary && let Some(ck) = &mut seen.checkpoint {
-            use warpspec_abi::{search_counts::BfsFrontier, wire::claim::Checkpoint};
-            let current = &seen.states[index..level_end];
+            use warpspec_abi::wire::claim::Checkpoint;
+            let current = index..level_end;
             widest = widest.max(current.len() as u64);
             let counts = crate::Totals {
                 init: prefix.inserted,
@@ -3415,8 +3604,8 @@ fn search_indexed<P: Spec>(
             if ck.boundary(&counts, |stage| {
                 stage.history(&history)?;
                 stage.frontier(P::W, |out| {
-                    for state in current {
-                        out.put(state.as_ref())?;
+                    for state in seen.states.range(current.clone()) {
+                        out.put(state?.as_ref())?;
                     }
                     Ok(())
                 })
@@ -3434,7 +3623,7 @@ fn search_indexed<P: Spec>(
             }
         }
         // a report shows each level as it starts, and a wide one as it goes on
-        if boundary || history.rows.len().is_multiple_of(PROGRESS_ROWS) {
+        if boundary || expanded.is_multiple_of(PROGRESS_ROWS) {
             crate::progress::publish(match &dfid {
                 Some(iterations) => iterations.progress(),
                 None => crate::progress::Snapshot::Bfs {
@@ -3453,13 +3642,14 @@ fn search_indexed<P: Spec>(
             crate::rt::set_level(level);
             crate::rt::expand_begin();
         }
-        let state = seen.states[index];
+        let state = seen.states.get(index)?;
         let before = seen.states.len();
-        let mut row = Expansion {
-            parent: index as u64,
-            visit,
-            emissions: vec![],
-        };
+        table.start_row(before);
+        if let Some(trail) = &mut trail {
+            trail.expanding(index as u64, totals.generated, totals.distinct);
+        }
+        let mut visit = visit;
+        let mut log = RowLog::new(trail.is_none());
         let mut stop = None;
         let mut built = 0u64;
         let mut failed_action = None;
@@ -3467,7 +3657,8 @@ fn search_indexed<P: Spec>(
         let mut replay = EmissionCounter::default();
         // the kept successors, for the liveness graph
         let mut kept: Vec<(u32, P::St)> = Vec::new();
-        if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
+        let mut found: Vec<P::St> = Vec::new();
+        if dfid.is_none() { rows.prepare::<P>(&seen.states, index..level_end)?; }
         let walk = rows.walk::<P>(&state, &mut |b| {
             if b.copies == 0 {
                 stop = Some(RowStop::Damaged("malformed original build evidence"));
@@ -3512,11 +3703,12 @@ fn search_indexed<P: Spec>(
                 if action != failed {
                     return true;
                 }
+                // a slot's walk ends at a build that raised, so its later successors are unknown
                 if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
                     stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
                     return true;
                 }
-                if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                if let Visit::Iteration { unchecked, .. } = &mut visit {
                     *unchecked += u64::from(b.copies);
                 }
                 return false;
@@ -3524,38 +3716,41 @@ fn search_indexed<P: Spec>(
             match b.outcome {
                 BuildOutcome::Kept => {
                     for copy in 0..b.copies {
-                        let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
+                        let Some(number) = replay.number(action) else {
                             stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        let candidate = match seen.admit(table, mode, *b.state) {
-                            Ok(c) => c,
+                        let admitted = match seen.admit(table, mode, *b.state) {
+                            Ok(admitted) => admitted,
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));
                                 return true;
                             }
                         };
-                        let (new, discovery) = match candidate.admission {
-                            Admission::Seen { discovery } => (false, discovery),
-                            Admission::New | Admission::Pruned | Admission::BeforeInsertion => {
-                                (true, seen.states.len() as u64 - 1)
-                            }
-                        };
-                        let emission = row.emissions.len() as u64;
-                        row.emissions.push(Emission {
-                            occurrence,
-                            candidate,
-                        });
+                        let new = admitted == Admitted::New;
+                        let emission = log.emitted;
+                        if let Err(e) = log.push(true, || Ok(Emission {
+                            occurrence: occurrence(action, number, &b, copy),
+                            candidate: kept_candidate::<P>(b.state, admitted)?,
+                        })) {
+                            stop = Some(RowStop::Storage(e.into()));
+                            return true;
+                        }
                         if request.liveness {
-                            let Ok(id) = u32::try_from(discovery) else {
+                            let discovery = match admitted {
+                                Admitted::New => Some(seen.states.len() as u64 - 1),
+                                Admitted::Repeat(discovery) => discovery,
+                            };
+                            let Some(id) = discovery.and_then(|id| u32::try_from(id).ok()) else {
                                 stop = Some(RowStop::Refusal("a liveness graph of over 2^32 states"));
                                 return true;
                             };
                             kept.push((id, *b.state));
+                            if new { found.push(*b.state); }
                         }
                         let checks = if new { violations::<P>(mode, false, b.state) } else { Ok(vec![]) };
                         let Ok(checks) = checks else {
-                            stop = Some(RowStop::Unchecked);
+                            stop = Some(RowStop::Damaged("invalid successor invariant evidence"));
                             return true;
                         };
                         for (which, predicate) in checks {
@@ -3565,12 +3760,8 @@ fn search_indexed<P: Spec>(
                                 stop = Some(RowStop::Unchecked);
                                 return true;
                             }
-                            let failure = SuccessorCheck::Invariant {
-                                which,
-                                fate: Fate::Kept,
-                                predicate,
-                            };
-                            if mode == CheckMode::Continue {
+                            let failure = invariant_check(which, Fate::Kept, predicate);
+                            if mode == CheckMode::Continue && predicate == (Predicate::Violated {}) {
                                 events.push(Event::Successor {
                                     row: index as u64,
                                     emission,
@@ -3578,7 +3769,7 @@ fn search_indexed<P: Spec>(
                                 });
                             } else {
                                 stop = Some(RowStop::Fault(ExpansionFault::Check(failure)));
-                                if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                                if let Visit::Iteration { unchecked, .. } = &mut visit {
                                     *unchecked = u64::from(b.copies - copy - 1);
                                     failed_action = Some(action);
                                     return false;
@@ -3592,7 +3783,7 @@ fn search_indexed<P: Spec>(
                             stop = Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
                                 Fault::from_code(P::step_fault(&state, b.state))
                             }));
-                            if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                            if let Visit::Iteration { unchecked, .. } = &mut visit {
                                 *unchecked = u64::from(b.copies - copy - 1);
                                 failed_action = Some(action);
                                 return false;
@@ -3604,32 +3795,37 @@ fn search_indexed<P: Spec>(
                 }
                 BuildOutcome::Pruned { code } => {
                     for copy in 0..b.copies {
-                        let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
+                        let Some(number) = replay.number(action) else {
                             stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        row.emissions.push(Emission {
-                            occurrence,
+                        if let Err(e) = log.push(false, || Ok(Emission {
+                            occurrence: occurrence(action, number, &b, copy),
                             candidate: Candidate {
                                 state: b.state.as_ref()[..P::words()].to_vec(),
                                 admission: Admission::Pruned,
                             },
-                        });
+                        })) {
+                            stop = Some(RowStop::Storage(e.into()));
+                            return true;
+                        }
                         // every pruned copy is checked, even when the preceding one failed
                         if code != 0 {
                             let failure = pruned_failure::<P>(mode, code);
-                            if mode == CheckMode::Continue
-                                && let RowStop::Fault(ExpansionFault::Check(failure)) = failure
-                            {
-                                events.push(Event::Successor {
-                                    row: index as u64,
-                                    emission: row.emissions.len() as u64 - 1,
-                                    failure,
-                                });
-                                continue;
+                            match failure {
+                                RowStop::Fault(ExpansionFault::Check(
+                                    failure @ SuccessorCheck::Invariant { predicate: Predicate::Violated {}, .. },
+                                )) if mode == CheckMode::Continue => {
+                                    events.push(Event::Successor {
+                                        row: index as u64,
+                                        emission: log.emitted - 1,
+                                        failure,
+                                    });
+                                    continue;
+                                }
+                                failure => stop = Some(failure),
                             }
-                            stop = Some(failure);
-                            if let Visit::Iteration { unchecked, .. } = &mut row.visit {
+                            if let Visit::Iteration { unchecked, .. } = &mut visit {
                                 *unchecked = u64::from(b.copies - copy - 1);
                                 failed_action = Some(action);
                                 return false;
@@ -3649,13 +3845,16 @@ fn search_indexed<P: Spec>(
                             if meta.view && site == warpspec_abi::GENERATED_SITE
                                 && let Some(raised) = raised
                             {
-                                row.emissions.push(Emission {
+                                if let Err(e) = log.push(true, || Ok(Emission {
                                     occurrence,
                                     candidate: Candidate {
                                         state: b.state.as_ref()[..P::words()].to_vec(),
                                         admission: Admission::BeforeInsertion,
                                     },
-                                });
+                                })) {
+                                    stop = Some(RowStop::Storage(e.into()));
+                                    return true;
+                                }
                                 RowStop::Fault(ExpansionFault::Check(SuccessorCheck::View {
                                     fault: warpspec_abi::wire::claim::Fault { site, raised },
                                 }))
@@ -3665,6 +3864,13 @@ fn search_indexed<P: Spec>(
                         }
                         None => RowStop::Damaged(ACTIONS_OUT_OF_ORDER),
                     });
+                    // DFID checks a constraint once the action's vector is complete, and the
+                    // slot's walk ends at the build that raised
+                    if dfid_max_set_size.is_some()
+                        && matches!(stop, Some(RowStop::Fault(ExpansionFault::Constraint { .. })))
+                    {
+                        stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
+                    }
                     true
                 }
                 BuildOutcome::Fork => {
@@ -3673,14 +3879,14 @@ fn search_indexed<P: Spec>(
                 }
             }
         });
-        let emitted = row.emissions.len() as u64;
+        let emitted = log.emitted;
         let inserted = (seen.states.len() - before) as u64;
-        if seen.checkpoint.is_some() {
-            let kept = row.emissions.iter().filter(|e| e.candidate.admission != Admission::Pruned).count();
-            generated_in =
-                generated_in.checked_add(kept as u64).ok_or_else(|| eyre!("checkpoint count overflow"))?;
+        generated_in = generated_in.checked_add(log.kept).ok_or_else(|| eyre!("generated count overflow"))?;
+        last = trail::Last { row: index as u64, emitted };
+        expanded += 1;
+        if let Some(emissions) = log.listed {
+            history.rows.push(Expansion { parent: index as u64, visit, emissions });
         }
-        history.rows.push(row);
         let count = match walk {
             OrderedWalk::Walked(count) => count,
             OrderedWalk::Missing => return Ok(damaged("missing original build evidence")),
@@ -3697,7 +3903,10 @@ fn search_indexed<P: Spec>(
         match stop {
             None => {}
             Some(RowStop::Storage(error)) => return capacity(error),
-            Some(RowStop::Fault(failure)) => {
+            Some(RowStop::Fault(mut failure)) => {
+                if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
+                    *later = later_successors(&seen.states, table, &state, emitted)?;
+                }
                 if let (Search::Dfid { .. }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
                     let last = history.rows.last().expect("failed row");
                     if last.emissions.last().is_some_and(|e| e.occurrence.action == occurrence.action)
@@ -3705,10 +3914,11 @@ fn search_indexed<P: Spec>(
                         return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
                     }
                 }
+                history = search_evidence(seen, table, trail.as_ref(), last, history, [])?;
                 let step = match &mut live {
                     None => None,
                     Some(recorder) => {
-                        let next = match liveness_step(recorder, &seen.states[before..], index, &state, (index as u64) < prefix.inserted, &kept) {
+                        let next = match liveness_step(recorder, &found, index, &state, (index as u64) < prefix.inserted, &kept) {
                             Ok(next) => next,
                             Err(e) => return refused(e),
                         };
@@ -3763,13 +3973,14 @@ fn search_indexed<P: Spec>(
             Some(RowStop::Refusal(why)) => return Ok(refusal(why, Progress::Unavailable)),
         }
         if let Some(recorder) = &mut live {
-            let next = match liveness_step(recorder, &seen.states[before..], index, &state, (index as u64) < prefix.inserted, &kept) {
+            let next = match liveness_step(recorder, &found, index, &state, (index as u64) < prefix.inserted, &kept) {
                 Ok(next) => next,
                 Err(e) => return refused(e),
             };
             match next {
                 Next::Passed => {}
                 Next::Atom(raised) => {
+                    history = search_evidence(seen, table, trail.as_ref(), last, history, [])?;
                     let raised = match raised_step::<P>(&history, index, &state, &raised) {
                         Ok(raised) => raised,
                         Err(stop) => return stopped(stop, Progress::Unavailable),
@@ -3780,13 +3991,16 @@ fn search_indexed<P: Spec>(
                 Next::Safety { check, path } => {
                     let property = named_check(check, meta.live.checks[check].0)
                         .ok_or_else(|| eyre!("missing temporal property"))?;
-                    let status = if history.rows.len() < seen.states.len() {
+                    let status = if expanded < seen.states.len() {
                         TemporalStatus::Partial
                     } else {
                         TemporalStatus::Complete
                     };
-                    let words = |id: usize| seen.states[id].as_ref()[..P::words()].to_vec();
-                    let path = finite_path(&history, &path, words)
+                    // the last state of a path has no step from it
+                    let sources = path[..path.len().saturating_sub(1)].iter().map(|&id| u64::from(id));
+                    history = search_evidence(seen, table, trail.as_ref(), last, history, sources)?;
+                    let states = path.iter().map(|&id| seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+                    let path = finite_path(&history, &path, &states)
                         .ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
                     seen.liveness = Some(recorder.stats());
                     let exit = FiniteTemporalExit { history, property, path, status };
@@ -3806,11 +4020,8 @@ fn search_indexed<P: Spec>(
             .ok_or_else(|| eyre!("invalid BFS counts"))?;
     }
     if let Some(recorder) = live {
-        let candidates = || history.roots.iter().chain(history.rows.iter().flat_map(|r| r.emissions.iter().map(|e| &e.candidate)));
-        let generated = Generated {
-            all: candidates().count() as u64,
-            kept: candidates().filter(|c| c.admission != Admission::Pruned).count() as u64,
-        };
+        let pruned = history.roots.iter().filter(|c| c.admission == Admission::Pruned).count() as u64;
+        let generated = Generated { all: totals.generated, kept: generated_in - pruned };
         let threads = storage.workers.map_or(1, std::num::NonZeroUsize::get);
         let (cycle, stats) = match recorder.finish(threads, generated) {
             Ok(finished) => finished,
@@ -3818,8 +4029,10 @@ fn search_indexed<P: Spec>(
         };
         seen.liveness = Some(stats);
         if let Some(cycle) = cycle {
-            let words = |id: u32| seen.states[id as usize].as_ref()[..P::words()].to_vec();
-            let lasso = lasso_claim(&history, meta.live.checks[cycle.check].0, &cycle, words)
+            let sources = cycle.nodes.iter().map(|&(id, _)| u64::from(id));
+            history = search_evidence(seen, table, trail.as_ref(), last, history, sources)?;
+            let states = cycle.nodes.iter().map(|&(id, _)| seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+            let lasso = lasso_claim(&history, meta.live.checks[cycle.check].0, &cycle, &states)
                 .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
             return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit { history, lasso, status: TemporalStatus::Complete })));
         }
@@ -4743,7 +4956,7 @@ mod tests {
         use warpspec_abi::check_order::Fate;
         use std::cell::RefCell;
         use warpspec_abi::wire::claim::{
-            Admission, BfsExit, Candidate, Check, Emission, EngineStop, ExpansionFault, Fault as ClaimFault,
+            Admission, BfsExit, Candidate, Check, ConstraintKind, Emission, EngineStop, ExpansionFault, Fault as ClaimFault,
             Occurrence, Predicate, Request, Search, SearchExit, Stop, SuccessorCheck,
         };
         use warpspec_abi::{FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_EVAL, FAULT_MODULE, FAULT_OVERFLOW};
@@ -4960,9 +5173,10 @@ mod tests {
                 words: 1.try_into().unwrap(),
                 deadlock,
                 liveness: false,
+                seen_states: false,
                 search,
             };
-            original_search::<Scripted>(&mut Discoveries::new(), &request, &Default::default()).unwrap()
+            original_search::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
         }
 
         fn settle(builds: Vec<(u32, u32, BuildOutcome, u64)>) -> SearchExit {
@@ -5110,9 +5324,10 @@ mod tests {
                 words: 1.try_into().unwrap(),
                 deadlock: false,
                 liveness: false,
+                seen_states: false,
                 search: Search::Bfs,
             };
-            original_search::<Scripted<true>>(&mut Discoveries::new(), &request, storage).unwrap()
+            original_search::<Scripted<true>>(&mut Discoveries::new(storage).unwrap(), &request, storage).unwrap()
         }
 
         #[test]
@@ -5175,7 +5390,31 @@ mod tests {
                 })
             );
             assert_eq!(e.history.rows[0].emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });
-            assert_eq!(refusal(&pruned(1 | INV_EVAL)), "missing pruned invariant fault evidence");
+            // the code of a raised invariant keeps no class, which the claim says
+            for (search, mode) in [(Search::Bfs, CheckMode::Bfs), (Search::Continue, CheckMode::Continue)] {
+                let exit = settle_with(
+                    vec![(0, 1, KEPT, 1), (1, 1, BuildOutcome::Pruned { code: 1 | INV_EVAL }, 5)],
+                    Count::Exact,
+                    search,
+                    false,
+                );
+                let e = match (&exit, mode) {
+                    (SearchExit::Continue(warpspec_abi::wire::claim::ContinueExit::Interrupted { earlier, terminal }), CheckMode::Continue) => {
+                        assert!(earlier.is_empty());
+                        let warpspec_abi::wire::claim::FatalEvent::Expansion(e) = &**terminal else { panic!("{exit:?}") };
+                        e
+                    }
+                    _ => expansion(&exit),
+                };
+                assert_eq!(
+                    e.failure,
+                    ExpansionFault::Check(SuccessorCheck::Unclassified {
+                        which: Check { index: 0, name: "Inv".to_owned().try_into().unwrap() },
+                        fate: Fate::Pruned,
+                        later: vec![],
+                    })
+                );
+            }
             assert_eq!(damage(&pruned(PRUNED_PROP | 1)), "missing action property");
             assert_eq!(damage(&pruned(PRUNED_PROP)), "invalid pruned check code");
             assert_eq!(damage(&pruned(2)), "missing invariant");
@@ -5213,8 +5452,18 @@ mod tests {
             }
             assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
             assert_eq!(refusal(&failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
-            assert_eq!(refusal(&failed(FAULT_EVAL | FAULT_ACTION_CONSTRAINT, 0)), "missing constraint fault evidence");
-            assert_eq!(refusal(&failed(FAULT_ASSERT | FAULT_CONSTRAINT, 0)), "missing constraint fault evidence");
+            // a constraint raises on a successor TLC counted, which no emission lists
+            for (stage, constraint) in [(FAULT_CONSTRAINT, ConstraintKind::State), (FAULT_ACTION_CONSTRAINT, ConstraintKind::Action)] {
+                for site in [0, 3, warpspec_abi::GENERATED_SITE] {
+                    let exit = failed(FAULT_ASSERT | stage, site);
+                    let e = expansion(&exit);
+                    let fault = ClaimFault { site, raised: RaisedKind::Assert };
+                    assert_eq!(e.failure, ExpansionFault::Constraint { occurrence: at(0, 1), constraint, fault });
+                    assert_eq!(e.history.rows[0].emissions.len(), 1);
+                }
+                assert_eq!(encoding(&failed(FAULT_OVERFLOW | stage, 4)), 4);
+                assert_eq!(damage(&failed(FAULT_EVAL | stage, warpspec_abi::NO_SITE)), "invalid raised fault site");
+            }
             assert_eq!(damage(&failed(0, 0)), "unknown build fault");
             assert_eq!(damage(&failed(1 << 20, 0)), "unknown build fault");
             assert_eq!(refusal(&failed(FAULT_EVAL | warpspec_abi::FAULT_UNKNOWN, 0)), "missing raised fault evidence");
@@ -5254,9 +5503,10 @@ mod tests {
                 words: 1.try_into().unwrap(),
                 deadlock: false,
                 liveness: false,
+                seen_states: false,
                 search: Search::Bfs,
             };
-            let exit = original_search::<Scripted>(&mut Discoveries::new(), &request, &Default::default()).unwrap();
+            let exit = original_search::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
             assert_eq!(damage(&exit), "malformed original build evidence");
         }
 

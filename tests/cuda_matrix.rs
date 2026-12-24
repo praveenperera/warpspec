@@ -60,6 +60,7 @@ fn build_only(backend: CudaCompiler) {
         deadlock: model.meta().check_deadlock,
         search: Search::Bfs,
         liveness: false,
+        seen_states: false,
     };
     let gpu;
     let request = match backend {

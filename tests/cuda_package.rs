@@ -123,6 +123,7 @@ fn claim(model: &Model) -> Request {
         words: NonZeroU64::MIN,
         deadlock: model.meta().check_deadlock,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     }
 }

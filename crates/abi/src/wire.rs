@@ -1586,7 +1586,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 6;
+    pub const VERSION: u64 = 7;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -1758,9 +1758,22 @@ pub mod claim {
         Successor { row: usize, emission: usize },
     }
 
+    impl Discovery {
+        /// The candidate of `history` that made this discovery
+        pub fn candidate(self, history: &History) -> Option<&Candidate> {
+            match self {
+                Self::Root(i) => history.roots.get(i),
+                Self::Successor { row, emission } => {
+                    Some(&history.rows.get(row)?.emissions.get(emission)?.candidate)
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct HistoryIndex {
-        origins: Vec<Discovery>,
+        /// The discoveries the claim carries, in ascending order
+        origins: Vec<(u64, Discovery)>,
         slots: BTreeSet<(u32, u32, usize)>,
         initial: u64,
         widest: u64,
@@ -1850,6 +1863,45 @@ pub mod claim {
             #[serde(deserialize_with = "object")]
             fault: Fault,
         },
+        /// Evaluation did not return a Boolean on an initial state, in a model whose code for the
+        /// predicate keeps no exception class. The replay raises the error again, which gives it.
+        /// A successor's is [`SuccessorCheck::Unclassified`]
+        Unclassified {},
+    }
+
+    /// The kind of constraint TLC was evaluating on a generated successor
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ConstraintKind {
+        /// A CONSTRAINT, on the successor alone
+        State,
+        /// An ACTION_CONSTRAINT, on the step to it
+        Action,
+    }
+
+    impl ConstraintKind {
+        /// The constraint a build's failed check belongs to, `None` for a check Next made
+        pub fn of(stage: crate::FaultStage) -> Option<Self> {
+            match stage {
+                crate::FaultStage::Next => None,
+                crate::FaultStage::Constraint => Some(Self::State),
+                crate::FaultStage::ActionConstraint => Some(Self::Action),
+            }
+        }
+
+        fn step(self) -> SuccStep {
+            match self {
+                Self::State => SuccStep::Constraint,
+                Self::Action => SuccStep::ActionConstraint,
+            }
+        }
+
+        fn context(self) -> FaultContext {
+            match self {
+                Self::State => FaultContext::SuccessorState,
+                Self::Action => FaultContext::SuccessorAction,
+            }
+        }
     }
 
     /// One real build, including the position within a repeated slot
@@ -1978,6 +2030,19 @@ pub mod claim {
             #[serde(deserialize_with = "object")]
             predicate: Predicate,
         },
+        /// Evaluating a state invariant raised, in a model whose code for it keeps no exception
+        /// class. The replay raises the error again, which gives it
+        Unclassified {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "label")]
+            fate: Fate,
+            /// The successors the parent generates after this one, up to an action that raises.
+            /// TLC expands the parent again to place the error, where it takes a new state it
+            /// already kept for a seen one and goes on. Empty where the model cannot expand a
+            /// state twice alike, and for a pruned state, which stops TLC a second time
+            later: Vec<Later>,
+        },
         /// An implied action failed
         ActionProperty {
             #[serde(deserialize_with = "object")]
@@ -1988,6 +2053,33 @@ pub mod claim {
             predicate: Predicate,
         },
     }
+    /// A successor generated after the one a search stopped on
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Later {
+        /// State words in model layout order
+        pub state: Vec<u64>,
+        /// What the search had made of the state when it stopped
+        pub standing: Standing,
+    }
+
+    /// What a stopped search had made of a state
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Standing {
+        /// The constraints exclude it
+        Pruned {},
+        /// No discovery stands for it
+        New {},
+        /// An earlier discovery stands for it
+        Repeats {
+            /// Index of that discovery
+            discovery: u64,
+            /// Its state, which can differ under a VIEW or SYMMETRY
+            representative: Vec<u64>,
+        },
+    }
+
     /// An actual transition, even a self-loop, or the implicit stuttering edge
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -2149,7 +2241,7 @@ pub mod claim {
             }
             match self {
                 Self::Violated {} => Ok(continuation_of(mode, violation)),
-                Self::EncodingOverflow {} => Ok(SearchContinuation::Ending),
+                Self::EncodingOverflow {} | Self::Unclassified {} => Ok(SearchContinuation::Ending),
                 Self::Raised { fault } => fault
                     .admit(fault_context)
                     .map(|()| SearchContinuation::Ending),
@@ -2220,7 +2312,7 @@ pub mod claim {
                 Self::Constraint { .. } => SuccStep::Constraint,
                 Self::ActionConstraint { .. } => SuccStep::ActionConstraint,
                 Self::View { .. } => SuccStep::Seen,
-                Self::Invariant { .. } => SuccStep::Invariant,
+                Self::Invariant { .. } | Self::Unclassified { .. } => SuccStep::Invariant,
                 Self::ActionProperty { .. } => SuccStep::ActionProperty,
             }
         }
@@ -2238,6 +2330,21 @@ pub mod claim {
                 .ok_or(ClaimError::WrongMode)?;
             let before = order[..pos].iter().map(|s| s.role());
             match self {
+                Self::Invariant {
+                    predicate: Predicate::Unclassified {},
+                    ..
+                }
+                | Self::ActionProperty {
+                    predicate: Predicate::Unclassified {},
+                    ..
+                } => Err(ClaimError::Evidence),
+                Self::Unclassified { fate, .. } => {
+                    if fate_admissible(*fate, before, step.role()) {
+                        Ok(SearchContinuation::Ending)
+                    } else {
+                        Err(ClaimError::Evidence)
+                    }
+                }
                 Self::Constraint { fault, .. } | Self::View { fault } => fault
                     .admit(FaultContext::SuccessorState)
                     .map(|()| SearchContinuation::Ending),
@@ -2352,6 +2459,9 @@ pub mod claim {
         pub deadlock: bool,
         /// Whether temporal checks run
         pub liveness: bool,
+        /// Whether a finalizer may look a state up in the finished search, whose exit then
+        /// lists every discovery
+        pub seen_states: bool,
         /// Requested execution
         pub search: Search,
     }
@@ -2620,7 +2730,9 @@ pub mod claim {
         /// Temporal counterexample
         Lasso(LassoExit),
     }
-    /// Discoveries are numbered in insertion order, roots first
+    /// Discoveries are numbered in insertion order, roots first. A breadth-first search that
+    /// stops carries only the rows its evidence needs, each row after a gap saying what the
+    /// search counted before it ([`Visit::Resumed`])
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct History {
@@ -2628,6 +2740,39 @@ pub mod claim {
         pub roots: Vec<Candidate>,
         /// Dequeues or DFID visits in execution order
         pub rows: Vec<Expansion>,
+    }
+
+    impl History {
+        /// Whether the history holds every row the search expanded
+        pub fn complete(&self) -> bool {
+            !self
+                .rows
+                .iter()
+                .any(|row| matches!(row.visit, Visit::Resumed(_)))
+        }
+
+        /// The dequeue of discovery `parent` in a breadth-first history
+        pub fn row_of(&self, parent: u64) -> Option<&Expansion> {
+            let at = self
+                .rows
+                .binary_search_by_key(&parent, |row| row.parent)
+                .ok()?;
+            self.rows.get(at)
+        }
+    }
+
+    /// The counts of a breadth-first search before a row whose predecessors a claim leaves out
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Passed {
+        /// The level the row belongs to, before any of its states was expanded
+        pub level: BfsFrontier,
+        /// Generations before the row
+        pub generated: u64,
+        /// Discoveries before the row
+        pub distinct: u64,
+        /// The widest level expanded before the row
+        pub widest: u64,
     }
     /// A checked occurrence, not necessarily a discovery
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2651,6 +2796,11 @@ pub mod claim {
         New,
         /// Reference an existing representative
         Seen { discovery: u64 },
+        /// Reference a representative that a row the claim leaves out discovered
+        Recalled {
+            discovery: u64,
+            representative: Vec<u64>,
+        },
         /// No fingerprint lookup
         Pruned,
         /// Checking failed before admission
@@ -2676,8 +2826,10 @@ pub mod claim {
         rename_all = "snake_case"
     )]
     pub enum Visit {
-        /// Serial BFS dequeue
+        /// Serial BFS dequeue of the discovery after the previous row's
         Dequeue,
+        /// Serial BFS dequeue after rows the claim leaves out
+        Resumed(Passed),
         /// DFID iteration, depth and unchecked vector suffix
         Iteration {
             limit: NonZeroU64,
@@ -2817,6 +2969,13 @@ pub mod claim {
         SuccessorUnassigned {
             occurrence: Occurrence,
             state: PartialState,
+        },
+        /// A constraint raised on the state this occurrence generated, which TLC counts and no
+        /// emission lists: the build that failed kept its site in place of the state
+        Constraint {
+            occurrence: Occurrence,
+            constraint: ConstraintKind,
+            fault: Fault,
         },
         /// Last complete emission failed
         Check(SuccessorCheck),
@@ -3003,9 +3162,19 @@ pub mod claim {
             })
         }
 
-        /// Locate a discovery without scanning the history again
+        /// Locate a discovery the claim carries without scanning the history again
         pub fn discovery(&self, id: usize) -> Option<Discovery> {
-            self.2.origins.get(id).copied()
+            let origins = &self.2.origins;
+            let at = origins
+                .binary_search_by_key(&(id as u64), |&(id, _)| id)
+                .ok()?;
+            Some(origins[at].1)
+        }
+
+        /// The discoveries the claim carries, in ascending order. A search that left rows out
+        /// carries only some
+        pub fn discoveries(&self) -> impl Iterator<Item = (u64, Discovery)> + '_ {
+            self.2.origins.iter().copied()
         }
 
         /// Distinct roots and widest expanded level (zero width without a history)
@@ -3075,7 +3244,12 @@ pub mod claim {
     // references into the original tape avoid copying or hashing path prefixes
     #[derive(Default)]
     struct Graph<'a> {
-        discoveries: Vec<&'a [u64]>,
+        // the discoveries carried, which a history with gaps does not number contiguously
+        states: HashMap<u64, &'a [u64]>,
+        // discoveries so far, those in rows left out included
+        found: u64,
+        // rows so far, those left out included
+        dequeued: u64,
         identity: HashMap<&'a [u64], u64>,
         transitions: HashMap<(&'a [u64], &'a Occurrence), &'a [u64]>,
     }
@@ -3084,17 +3258,77 @@ pub mod claim {
         fn insert(&mut self, c: &'a Candidate) -> ResultOf<()> {
             match c.admission {
                 Admission::New => {
-                    let id = size(&self.discoveries);
-                    require(self.identity.insert(&c.state, id).is_none())?;
-                    self.discoveries.push(&c.state);
+                    require(self.identity.insert(&c.state, self.found).is_none())?;
+                    self.states.insert(self.found, &c.state);
+                    self.found = self.found.checked_add(1).ok_or(ClaimError::Counts)?;
                 }
                 Admission::Seen { discovery } => {
-                    at(&self.discoveries, discovery)?;
-                    require(*self.identity.entry(&c.state).or_insert(discovery) == discovery)?;
+                    self.discovery(discovery)?;
+                    self.identify(&c.state, discovery)?;
+                }
+                Admission::Recalled {
+                    discovery,
+                    ref representative,
+                } => {
+                    // a representative the claim carries is `Seen`
+                    require(discovery < self.found && !self.states.contains_key(&discovery))?;
+                    self.identify(representative, discovery)?;
+                    self.identify(&c.state, discovery)?;
                 }
                 Admission::Pruned | Admission::BeforeInsertion => {}
             }
             Ok(())
+        }
+        /// Admits a state the search never settled, which discovers nothing
+        fn later(&mut self, later: &'a Later) -> ResultOf<()> {
+            match &later.standing {
+                Standing::Pruned {} => Ok(()),
+                Standing::New {} => require(!self.identity.contains_key(later.state.as_slice())),
+                Standing::Repeats {
+                    discovery,
+                    representative,
+                } => {
+                    require(*discovery < self.found)?;
+                    let carried = self.states.get(discovery);
+                    require(carried.is_none_or(|state| *state == representative.as_slice()))?;
+                    self.identify(representative, *discovery)?;
+                    self.identify(&later.state, *discovery)
+                }
+            }
+        }
+        fn identify(&mut self, state: &'a [u64], discovery: u64) -> ResultOf<()> {
+            require(*self.identity.entry(state).or_insert(discovery) == discovery)
+        }
+        fn discovery(&self, id: u64) -> ResultOf<&'a [u64]> {
+            self.states.get(&id).copied().ok_or(ClaimError::Evidence)
+        }
+        /// Admits the place of a breadth-first `row`: the next dequeue, or a later one with
+        /// what `bfs` counted before it
+        fn dequeue(
+            &mut self,
+            row: &Expansion,
+            bfs: &mut Option<BreadthFirst>,
+            deadlock: bool,
+        ) -> ResultOf<Option<u64>> {
+            let widest = match row.visit {
+                Visit::Dequeue => {
+                    require(row.parent == self.dequeued)?;
+                    None
+                }
+                Visit::Resumed(ref passed) => {
+                    require(row.parent > self.dequeued && passed.distinct >= self.found)?;
+                    let bfs = bfs.as_mut().ok_or(ClaimError::Counts)?;
+                    counts(passed.level.reachable_with_deadlock(deadlock))?;
+                    *bfs = bfs
+                        .resume(passed.level, row.parent, passed.generated, passed.distinct)
+                        .ok_or(ClaimError::Counts)?;
+                    self.found = passed.distinct;
+                    Some(passed.widest)
+                }
+                Visit::Iteration { .. } => return Err(ClaimError::WrongMode),
+            };
+            self.dequeued = row.parent.checked_add(1).ok_or(ClaimError::Counts)?;
+            Ok(widest)
         }
         fn path(&self, path: &Path, history: &History) -> ResultOf<()> {
             self.root(path.initial.ordinal, &path.initial.state, history)?;
@@ -3110,10 +3344,7 @@ pub mod claim {
         }
         fn root(&self, ordinal: u64, state: &[u64], history: &History) -> ResultOf<()> {
             let root = at(&history.roots, ordinal)?;
-            require(
-                root.state == state
-                    && matches!(root.admission, Admission::New | Admission::Seen { .. }),
-            )
+            require(root.state == state && root.admission.kept())
         }
     }
 
@@ -3149,10 +3380,23 @@ pub mod claim {
         fn fate(&self) -> Option<Fate> {
             match self {
                 Self::New => Some(Fate::Kept),
-                Self::Seen { .. } => Some(Fate::Seen),
+                Self::Seen { .. } | Self::Recalled { .. } => Some(Fate::Seen),
                 Self::Pruned => Some(Fate::Pruned),
                 Self::BeforeInsertion => None,
             }
+        }
+
+        /// The earlier discovery a repeated state stands for
+        pub fn repeats(&self) -> Option<u64> {
+            match self {
+                Self::Seen { discovery } | Self::Recalled { discovery, .. } => Some(*discovery),
+                Self::New | Self::Pruned | Self::BeforeInsertion => None,
+            }
+        }
+
+        /// Whether the constraints kept the state
+        pub fn kept(&self) -> bool {
+            matches!(self, Self::New | Self::Seen { .. } | Self::Recalled { .. })
         }
     }
 
@@ -3215,7 +3459,8 @@ pub mod claim {
                     (List::ActionConstraint, which, None)
                 }
                 SuccessorCheck::View { .. } => return Ok(None),
-                SuccessorCheck::Invariant { which, fate, .. } => {
+                SuccessorCheck::Invariant { which, fate, .. }
+                | SuccessorCheck::Unclassified { which, fate, .. } => {
                     (List::Invariant, which, Some(*fate))
                 }
                 SuccessorCheck::ActionProperty { which, fate, .. } => {
@@ -3300,7 +3545,7 @@ pub mod claim {
                 self.graph.insert(c)?;
             }
             exit.tail
-                .close(self.mode, emitted, size(&self.graph.discoveries), timing)
+                .close(self.mode, emitted, self.graph.found, timing)
                 .ok_or(ClaimError::Counts)
         }
 
@@ -3313,7 +3558,7 @@ pub mod claim {
                 unchecked,
                 end,
             } = visit;
-            let before = size(&self.graph.discoveries);
+            let before = self.graph.found;
             let mut builds = Builds::default();
             for (i, e) in emissions.iter().enumerate() {
                 let c = &e.candidate;
@@ -3326,15 +3571,14 @@ pub mod claim {
                 )?;
                 self.graph.insert(c)?;
                 if c.admission == Admission::New {
-                    self.index.origins.push(Discovery::Successor {
+                    let origin = Discovery::Successor {
                         row: usize::try_from(row).map_err(|_| ClaimError::Evidence)?,
                         emission: i,
-                    });
+                    };
+                    self.index.origins.push((self.graph.found - 1, origin));
                 }
                 // DFID re-evaluates Next at each depth and needs no temporal graph
-                if self.mode != CheckMode::Dfid
-                    && matches!(c.admission, Admission::New | Admission::Seen { .. })
-                {
+                if self.mode != CheckMode::Dfid && c.admission.kept() {
                     let target = self
                         .graph
                         .transitions
@@ -3357,6 +3601,18 @@ pub mod claim {
                     self.partial(state)?;
                     VisitEnd::Incomplete
                 }
+                Some(ExpansionFault::Constraint {
+                    occurrence,
+                    constraint,
+                    fault,
+                }) => {
+                    // DFID counts the action's whole vector, which no walk past the error gives
+                    require(self.mode != CheckMode::Dfid)?;
+                    builds.incomplete(&mut self.index, occurrence)?;
+                    fault.admit(constraint.context())?;
+                    require(self.mode.succ_order().contains(&constraint.step()))?;
+                    VisitEnd::Incomplete
+                }
                 Some(ExpansionFault::Deadlock) => {
                     require(deadlocked)?;
                     VisitEnd::Settled
@@ -3365,6 +3621,13 @@ pub mod claim {
                     let last = &emissions.last().ok_or(ClaimError::Evidence)?.candidate;
                     order.succ(row, size(emissions) - 1, f)?;
                     require(self.successor(last, f, from)? == SearchContinuation::Ending)?;
+                    if let SuccessorCheck::Unclassified { later, .. } = f {
+                        require(later.is_empty() || last.admission == Admission::New)?;
+                        for l in later {
+                            self.state(&l.state)?;
+                            self.graph.later(l)?;
+                        }
+                    }
                     if last.admission == Admission::New {
                         VisitEnd::Inserted
                     } else {
@@ -3382,7 +3645,7 @@ pub mod claim {
             ExpansionDelta::from_visit(
                 size(emissions),
                 unchecked,
-                size(&self.graph.discoveries) - before,
+                self.graph.found - before,
                 placement,
             )
             .ok_or(ClaimError::Counts)
@@ -3398,15 +3661,19 @@ pub mod claim {
             let mut order = self.events(&h.roots, &h.rows, events)?;
             for (ordinal, c) in h.roots.iter().enumerate() {
                 if c.admission == Admission::New {
-                    self.index.origins.push(Discovery::Root(ordinal));
+                    let root = Discovery::Root(ordinal);
+                    self.index.origins.push((self.graph.found, root));
                 }
                 self.state(&c.state)?;
-                require(c.admission != Admission::BeforeInsertion)?;
+                require(!matches!(
+                    c.admission,
+                    Admission::BeforeInsertion | Admission::Recalled { .. }
+                ))?;
                 self.graph.insert(c)?;
             }
             let init = InitPrefix {
                 emitted: size(&h.roots),
-                inserted: size(&self.graph.discoveries),
+                inserted: self.graph.found,
             };
             self.index.initial = init.inserted;
             let mut bfs = BreadthFirst::begin(init);
@@ -3426,10 +3693,17 @@ pub mod claim {
             };
             let mut marks = DepthMarks::default();
             for (i, row) in h.rows.iter().enumerate() {
-                let parent = *at(&self.graph.discoveries, row.parent)?;
+                let parent = self.graph.discovery(row.parent)?;
                 let unchecked = match row.visit {
-                    Visit::Dequeue => {
-                        require(row.parent == i as u64 && self.mode != CheckMode::Dfid)?;
+                    Visit::Dequeue | Visit::Resumed(_) => {
+                        require(self.mode != CheckMode::Dfid)?;
+                        // the events of a continued search name every row by its place
+                        require(row.visit == Visit::Dequeue || self.mode == CheckMode::Bfs)?;
+                        let deadlock = self.request.deadlock;
+                        if let Some(widest) = self.graph.dequeue(row, &mut bfs, deadlock)? {
+                            counts(widest >= self.index.widest)?;
+                            self.index.widest = widest;
+                        }
                         0
                     }
                     Visit::Iteration {
@@ -3510,7 +3784,7 @@ pub mod claim {
             step.fault.admit(FaultContext::TemporalAction)?;
             step.edge.admit(&mut self.index)?;
             if let Edge::Real { occurrence } = &step.edge {
-                let source = *at(&self.graph.discoveries, parent.parent)?;
+                let source = self.graph.discovery(parent.parent)?;
                 require(self.graph.transitions.contains_key(&(source, occurrence)))?;
             }
             Ok(())
@@ -3560,7 +3834,7 @@ pub mod claim {
                 match &n.edge {
                     Edge::Stutter {} => {
                         require(n.state == *target)?;
-                        if let Some(h) = history {
+                        if history.is_some() {
                             // BFS dequeues a prefix of the discovery order
                             let id = *self
                                 .graph
@@ -3568,7 +3842,7 @@ pub mod claim {
                                 .get(n.state.as_slice())
                                 .ok_or(ClaimError::Evidence)?;
                             require(
-                                id < size(&h.rows) && *at(&self.graph.discoveries, id)? == n.state,
+                                id < self.graph.dequeued && self.graph.discovery(id)? == n.state,
                             )?;
                         }
                     }
@@ -3762,8 +4036,19 @@ pub mod claim {
                                     builds.incomplete(&mut self.index, occurrence)?;
                                     self.partial(state)?;
                                 }
+                                ExpansionFault::Constraint {
+                                    occurrence,
+                                    constraint,
+                                    fault,
+                                } => {
+                                    builds.incomplete(&mut self.index, occurrence)?;
+                                    fault.admit(constraint.context())?;
+                                    require(self.mode.succ_order().contains(&constraint.step()))?;
+                                }
                                 ExpansionFault::Check(f) => {
                                     require(!successors.is_empty())?;
+                                    // the replay of a walk supplies no class
+                                    require(!matches!(f, SuccessorCheck::Unclassified { .. }))?;
                                     self.register_successor(f)?;
                                     f.admit(
                                         self.mode,
@@ -3776,11 +4061,15 @@ pub mod claim {
                                 }
                                 ExpansionFault::Deadlock => require(self.request.deadlock)?,
                             }
+                            // the successor a constraint raised on was generated, but the
+                            // claim holds no state for it
+                            let raised = matches!(failure, ExpansionFault::Constraint { .. });
+                            let generated = size(successors) + u64::from(raised);
                             if stats.completed_walks == 0 && path.steps.is_empty() {
-                                counts(size(successors) == available)?
+                                counts(generated == available)?
                             }
                             self.walk(path, stats)?
-                                .checked_add(size(successors))
+                                .checked_add(generated)
                                 .ok_or(ClaimError::Counts)?
                         }
                         WalkEnd::Completed
@@ -3845,6 +4134,7 @@ pub mod claim {
                             Ok(ClosingTotals::Bfs(*totals))
                         }
                         BfsExit::Recorded(h) => {
+                            require(h.complete())?;
                             let t = self.history(h, &[], None)?;
                             counts(matches!(t, ClosingTotals::Bfs(b) if b.queue == 0))?;
                             Ok(t)
@@ -3956,20 +4246,19 @@ pub mod claim {
             row: &Expansion,
             graph: &Graph<'_>,
         ) -> ResultOf<()> {
-            for e in &row.emissions {
-                match e.candidate.admission {
-                    Admission::New | Admission::Seen { .. } => {
-                        let id = *graph
-                            .identity
-                            .get(e.candidate.state.as_slice())
-                            .ok_or(ClaimError::Evidence)?;
-                        if e.candidate.admission == Admission::New {
-                            self.depths.insert(id, depth.get() + 1);
-                        }
-                        self.children.insert((row.parent, id));
-                    }
-                    Admission::Pruned | Admission::BeforeInsertion => {}
+            for e in row
+                .emissions
+                .iter()
+                .filter(|e| e.candidate.admission.kept())
+            {
+                let id = *graph
+                    .identity
+                    .get(e.candidate.state.as_slice())
+                    .ok_or(ClaimError::Evidence)?;
+                if e.candidate.admission == Admission::New {
+                    self.depths.insert(id, depth.get() + 1);
                 }
+                self.children.insert((row.parent, id));
             }
             Ok(())
         }
@@ -4029,6 +4318,7 @@ pub mod claim {
         fn succ(&mut self, row: u64, k: u64, f: &SuccessorCheck) -> ResultOf<()> {
             let index = match f {
                 SuccessorCheck::Invariant { .. }
+                | SuccessorCheck::Unclassified { .. }
                 | SuccessorCheck::ActionProperty { .. }
                 | SuccessorCheck::View { .. } => 0,
                 SuccessorCheck::Constraint { which, .. }
@@ -4080,6 +4370,7 @@ pub mod claim {
                 words,
                 deadlock: true,
                 liveness: false,
+                seen_states: false,
                 search: Search::Simulate(walk.clone()),
             };
             let exit = SimulationExit {

@@ -1328,6 +1328,7 @@ mod tests {
             words: (P::words() as u64).try_into().expect("state width"),
             deadlock: false,
             liveness: false,
+            seen_states: false,
             search: Search::Bfs,
         };
         let root = std::env::temp_dir().join(format!("warpspec-ck-index-{}", std::process::id()));

@@ -173,12 +173,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     );
     assert_eq!(pass.claim.unverified_totals(), ClosingTotals::Bfs(*totals));
     assert_eq!(pass.registers, Registers::Unchanged {});
-    assert_eq!(
-        pass.seen_states,
-        SeenStates::Recorded {
-            states: vec![vec![0], vec![1], vec![2]]
-        }
-    );
+    assert_eq!(pass.seen_states, SeenStates::Verify {});
 
     // kept violation of promoted P: TLC exit 12, 3 generated, 3 distinct, trace 0 -> 1 -> 2
     let kept = check(work.path(), "Cut", CUT, RING_CHECKS[1]);
@@ -218,12 +213,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
         (1, 3, 3)
     );
     assert_eq!(kept.registers, Registers::Unchanged {});
-    assert_eq!(
-        kept.seen_states,
-        SeenStates::Recorded {
-            states: vec![vec![0], vec![1], vec![2]]
-        }
-    );
+    assert_eq!(kept.seen_states, SeenStates::Verify {});
 
     // pruned violations under CONSTRAINT Keep and ACTION_CONSTRAINT Step:
     // TLC exit 12, 3 generated, 2 distinct, trace 0 -> 1 -> pruned 2
@@ -264,13 +254,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
             "{cfg}"
         );
         assert_eq!(pruned.registers, Registers::Unchanged {}, "{cfg}");
-        assert_eq!(
-            pruned.seen_states,
-            SeenStates::Recorded {
-                states: vec![vec![0], vec![1]]
-            },
-            "{cfg}"
-        );
+        assert_eq!(pruned.seen_states, SeenStates::Verify {}, "{cfg}");
     }
 }
 
@@ -422,6 +406,7 @@ fn ring_request(model: &str, package: &CompiledPackage) -> Request {
         words: NonZeroU64::new(meta.words).unwrap(),
         deadlock: meta.check_deadlock,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     }
 }
