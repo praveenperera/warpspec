@@ -76,15 +76,30 @@ fn bag_counts_follow_tlc() {
         r#"BagCardinality(<<"a">>) = 0"#,
         r#"DOMAIN (<<1>> (+) <<"a">>) = {1}"#,
     ] {
-        verify(bags, invariant, &[], Tlc::Evaluation);
+        // the compiled search packs no class for an invariant that raises on every state, so a
+        // forced one declines
+        for (at, backend, code, report) in runs(bags, invariant, &[]) {
+            let want = match forces_compiled(backend) {
+                true => Tlc::Unsupported,
+                false => Tlc::Evaluation,
+            };
+            assert_report(&at, code, report, &want);
+        }
     }
     verify(
         bags,
         r#"~BagIn(1, <<-1>>) /\ CopiesIn(1, <<-1>>) = -1
         /\ ~BagIn(2, <<"a">>) /\ CopiesIn(2, <<"a">>) = 0
-        /\ BagIn(x + 1, <<1, "a">>) /\ BagCardinality(<<1>> (+) <<2>>) = 3"#,
+        /\ BagIn(x + 1, <<1, "a">>) /\ (<<1>> (+) <<2>>)[1] = 3"#,
         &[],
         Tlc::Passed((1, 2, 1)),
+    );
+    verify_declined(
+        bags,
+        "BagCardinality(<<1>> (+) <<2>>) = 3",
+        &[],
+        Decline::JavaMethod("Bags!BagCardinality"),
+        Answer::passed((1, 2, 1)),
     );
 }
 
@@ -184,10 +199,17 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
             for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);
-                if past_i64 || matches!(backend, "jit" | "rustc") {
+                // a compiled sum raises TLC's own overflow, and a compiled count past the packed
+                // width stops, as `BagCardinality` always does there
+                let answers = !flags.is_empty() && name.ends_with("Sum");
+                if past_i64 || matches!(backend, "jit" | "rustc") && !answers {
                     assert_eq!(code, Some(1), "{at}: {report}");
                     assert_eq!(report["result"], "stopped", "{at}: {report}");
-                    assert_eq!(report["error"]["reason"], "unsupported", "{at}: {report}");
+                    let error = &report["error"];
+                    assert!(
+                        error["reason"] == "unsupported" || error["kind"] == "capacity",
+                        "{at}: {report}"
+                    );
                     assert!(
                         report["stats"].is_null() && report["trace"].is_null(),
                         "{at}: {report}"
@@ -270,12 +292,7 @@ fn local_bitwise_infix_is_not_a_java_override() {
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
-        let expected = if backend == "interp" {
-            Tlc::Refused
-        } else {
-            Tlc::Passed((1, 2, 1))
-        };
-        assert_report(backend, code, report, &expected);
+        assert_report(backend, code, report, &Tlc::Passed((1, 2, 1)));
     }
 }
 
@@ -308,12 +325,20 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
 
 #[test]
 fn subbags_and_interleaved_bag_counts_match_tlc() {
+    let imports = "EXTENDS Integers, Bags, FiniteSets";
     verify(
-        "EXTENDS Integers, Bags, FiniteSets",
-        r#"Cardinality(SubBag([a \in {"S"} |-> 2])) = 3
-        /\ ([a \in {1,3} |-> 1] (+) [a \in {2,3} |-> 2]) = <<1,2,3>>"#,
+        imports,
+        r"([a \in {1,3} |-> 1] (+) [a \in {2,3} |-> 2]) = <<1,2,3>>",
         &[],
         Tlc::Passed((1, 2, 1)),
+    );
+    // the sub-bags hold the empty function beside a record, which TLC may fail to compare
+    verify_declined(
+        imports,
+        r#"Cardinality(SubBag([a \in {"S"} |-> 2])) = 3"#,
+        &[],
+        Decline::Incomparable,
+        Answer::passed((1, 2, 1)),
     );
 }
 

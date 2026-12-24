@@ -8,7 +8,7 @@ use tempfile::tempdir;
 
 use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 
 const SPEC: &str = r##"---- MODULE SparseHostile ----
 \* sp_build_9_9(x, y) sp_keep_8(z) sp_build_999999_1( */ // r#"x"# "# 'a' '\''
@@ -157,6 +157,16 @@ Inv == x[""] = 1
     }
 }
 
+/// Whether the compiled backend `b`, asked for by name, declined the model with no part of an
+/// answer, as it may where TLC's Java decides the order of strings
+fn declined(b: &str, code: Option<i32>, v: &Value) -> bool {
+    let left = matches!(b, "jit" | "rustc") && v["result"] == "stopped";
+    if left {
+        assert_report(b, code, v.clone(), &Tlc::Unsupported);
+    }
+    left
+}
+
 fn assert_record_refusal(at: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
@@ -208,7 +218,8 @@ fn external_records_keep_their_field_names() {
         let path = dir.path().join("data");
         std::fs::write(&path, data).unwrap();
         let read = read.replace("\"data\"", &format!("\"{}\"", path.display()));
-        // startup evaluates these definitions even when no action reads them
+        // startup evaluates these definitions even when no action reads them, and what they
+        // hold reaches no answer then
         if module != "IOUtils" {
             let unused = format!(
                 "---- MODULE M ----\nEXTENDS {module}\nVARIABLE x\nInput == {read}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
@@ -217,7 +228,8 @@ fn external_records_keep_their_field_names() {
                 for (at, (code, v)) in
                     crate::support::check_modes(&unused, "INIT Init\nNEXT Next\n", &[], backend)
                 {
-                    assert_record_refusal(&format!("unused {read} {at}"), code, &v);
+                    assert_eq!(code, Some(0), "unused {read} {at}: {v}");
+                    assert_eq!(counts(&v), (1, 2, 1), "unused {read} {at}: {v}");
                 }
             }
         }
@@ -228,13 +240,10 @@ fn external_records_keep_their_field_names() {
             for (at, (code, v)) in
                 crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], backend)
             {
-                if matches!(backend, "jit" | "rustc") {
-                    assert_record_refusal(&format!("{read} {at}"), code, &v);
-                } else {
-                    assert_eq!(code, Some(0), "{read} {at}: {v}");
-                    assert_eq!(v["prints"], json!([text]), "{read} {at}: {v}");
-                    assert_eq!(counts(&v), (1, 2, 1), "{read} {at}: {v}");
-                }
+                // startup prints the value before any compiled search runs
+                assert_eq!(code, Some(0), "{read} {at}: {v}");
+                assert_eq!(v["prints"], json!([text]), "{read} {at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{read} {at}: {v}");
             }
         }
     }
@@ -313,6 +322,9 @@ Next == UNCHANGED x
         .output()
         .unwrap();
         let v = json(&out);
+        if declined(backend, out.status.code(), &v) {
+            continue;
+        }
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(v["prints"], json!(["TRUE"]), "{backend}: {v}");
         assert_eq!(v["stats"]["distinct"], 1, "{v}");
@@ -999,6 +1011,9 @@ fn environment_names_precede_computed_strings() {
                 .output()
                 .unwrap();
             let v = json(&out);
+            if declined(b, out.status.code(), &v) {
+                continue;
+            }
             assert_eq!(v["prints"], prints, "{defs} {b}: {v}");
             assert_eq!(out.status.code(), Some(0), "{init} {b}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{init} {b}: {v}");
@@ -1060,6 +1075,9 @@ fn unknown_environment_order_allows_independent_io_utils_calls() {
                 .output()
                 .unwrap();
             let v = json(&out);
+            if declined(b, out.status.code(), &v) {
+                continue;
+            }
             assert_eq!(out.status.code(), Some(exit), "{defs} {init} {b}: {v}");
             assert_eq!(v["prints"], json!([]), "{b}: {v}");
             if exit == 1 {
