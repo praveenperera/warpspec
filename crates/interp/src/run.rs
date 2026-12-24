@@ -676,6 +676,16 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.check_deadlock
     }
 
+    /// Whether the cfg startup read names a VIEW
+    pub fn has_view(&self) -> bool {
+        self.prog.plan.view.is_some()
+    }
+
+    /// Whether the cfg startup read names an ALIAS
+    pub fn has_alias(&self) -> bool {
+        self.prog.plan.alias.is_some()
+    }
+
     /// Whether startup selected a temporal graph
     pub fn has_liveness(&self) -> bool {
         self.phase.started.plan.is_some()

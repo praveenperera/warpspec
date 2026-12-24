@@ -1,5 +1,5 @@
 //! Stops start with an empty report, never a partially published answer
-use super::{Declined, Output, Stage};
+use super::{Declined, Halt, Output, Stage, Unanswered};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::{
@@ -80,9 +80,12 @@ pub(crate) fn uncompiled(reason: &str, why: &str) -> String {
 /// The stop of a check no engine answered once the compiler declined it
 pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>]) -> ExitCode {
     let Declined { why, interpreter } = stop;
-    let message = match &interpreter {
-        Some(reason) => uncompiled(reason, &why),
-        None => why,
+    let (message, evidence) = match &interpreter {
+        Some(Unanswered::Refused(reason)) => (uncompiled(reason, &why), Evidence::Unsupported),
+        Some(Unanswered::Barred(reason) | Unanswered::Exhausted(reason)) => {
+            (uncompiled(reason, &why), Evidence::None)
+        }
+        None => (why, Evidence::None),
     };
     publish(
         output,
@@ -90,7 +93,7 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
         &message,
         output.hint,
         startup,
-        Evidence::None,
+        evidence,
     )
 }
 
@@ -207,8 +210,12 @@ fn publish(
         };
         let mut out = output.envelope(result, kind.exit_code(), prints);
         out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
+        let halt = match evidence {
+            Evidence::Unsupported => Halt::Unsupported(message),
+            _ => Halt::Other(message),
+        };
         if result == "stopped"
-            && let Some(tier0) = output.tier0(Some(message))
+            && let Some(tier0) = output.tier0(Some(halt))
         {
             out["tier0"] = tier0;
         }
@@ -216,7 +223,7 @@ fn publish(
             out["error"]["reason"] = json!(reason);
         }
         match evidence {
-            Evidence::None => {}
+            Evidence::None | Evidence::Unsupported => {}
             Evidence::Invariant(name) => out["error"]["invariant"] = json!(name),
             Evidence::Post(post) => out["postcondition"] = post,
             Evidence::Overflow(overflow) => overflow.write(output, &mut out),
@@ -246,9 +253,14 @@ fn publish(
 enum Evidence {
     Invariant(String),
     None,
+    /// The interpreter ran once the compiler declined the spec, and does not support it either
+    Unsupported,
     Post(Value),
     Overflow(Overflow),
-    Encoding { name: String, limit: EncodingLimit },
+    Encoding {
+        name: String,
+        limit: EncodingLimit,
+    },
 }
 
 pub(super) fn encoding(

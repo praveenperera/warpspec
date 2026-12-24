@@ -11,7 +11,6 @@ use crate::{
 };
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
-    path::Path as FsPath,
     process::ExitCode,
     time::Instant,
 };
@@ -78,29 +77,6 @@ struct Plan {
     graph: Option<&'static str>,
     /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
     draws_graph: bool,
-    view_order: ViewOrder,
-}
-
-/// The exploration order a check's verdict follows under the cfg's VIEW, which keeps the first
-/// state found with each view. Which state stands for a view, and so the verdict and counts,
-/// follows the order states are expanded and their successors generated
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ViewOrder {
-    /// Any order TLC's several workers could take
-    #[default]
-    Free,
-    /// TLC's with the one worker the command line asked for: states expanded in queue order and
-    /// each one's successors in Next's
-    Queue,
-}
-
-impl ViewOrder {
-    fn of(options: &interp::Options) -> Self {
-        match (options.worker_choice, options.workers) {
-            (interp::WorkerChoice::Requested, 1) => Self::Queue,
-            (interp::WorkerChoice::Requested | interp::WorkerChoice::Automatic, _) => Self::Free,
-        }
-    }
 }
 
 /// An option only a CPU search has, which keeps a check off the GPU
@@ -155,24 +131,16 @@ impl Plan {
         }
     }
 
-    /// Why no engine can check the cfg at `cfg` under these options, if anything
-    fn refuses(&self, cfg: &FsPath) -> Option<String> {
-        let compact = matches!(self.storage.table, Keys::Compact(_));
-        if !compact && !self.draws_graph {
-            return None;
-        }
-        // startup read it already, so a failure here is a file that changed since
-        let cfg = warpspec_syntax::cfg::parse_file_with_range(cfg, i64::MIN..=i64::MAX).ok()?;
-        if compact && cfg.view.is_some() {
+    /// Why no engine can check `ready`'s spec under these options, if anything
+    fn refuses(&self, ready: &ReadyRun<'_, LiveEffects>) -> Option<String> {
+        if matches!(self.storage.table, Keys::Compact(_)) && ready.has_view() {
             return Some(warpspec_lir::meta::ViewMode::Compact.why().into());
         }
-        cfg.alias.filter(|_| self.draws_graph).map(|alias| {
-            format!(
-                "a DOT state graph under the ALIAS {} is not supported: TLC labels each node \
-                 with the ALIAS's value, evaluating it once more for each state, and this graph \
-                 holds the variables",
-                alias.name
-            )
+        (self.draws_graph && ready.has_alias()).then(|| {
+            "a DOT state graph under the cfg's ALIAS is not supported: TLC labels each node with \
+             the ALIAS's value, evaluating it once more for each state, and this graph holds the \
+             variables"
+                .into()
         })
     }
 
@@ -321,7 +289,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             .state
             .as_ref()
             .is_some_and(|d| matches!(d.format, interp::DumpFormat::Dot { .. })),
-        view_order: ViewOrder::of(&r.options),
     })
 }
 
@@ -446,7 +413,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             StartupOutcome::Ready(ready) => {
                 output.reached(report::Stage::Search);
                 startup_prints = ready.startup_prints();
-                if let Some(why) = plan.refuses(&r.cfg) {
+                if let Some(why) = plan.refuses(&ready) {
                     race.give_up();
                     return Ok(report::Completion::declined(why));
                 }
@@ -566,17 +533,18 @@ enum Retry {
 /// What a check reports once the compiler declined its spec for `why` and the interpreter
 /// stopped with `stop`. The compiler's refusal stands where the interpreter also lacks what the
 /// check needs. A stop on the spec, the cfg or the options is the check's own either way
-fn neither(why: String, stop: Stop) -> Result<report::Completion, Stop> {
-    match stop {
-        Stop::Unsupported(_) | Stop::Limit(_) | Stop::Memory(_) => {
-            let interpreter = stop.message().into_owned();
-            Ok(report::Completion::Declined(report::Declined {
-                why,
-                interpreter: Some(interpreter),
-            }))
+pub(crate) fn neither(why: String, stop: Stop) -> Result<report::Completion, Stop> {
+    let interpreter = match stop {
+        Stop::Unsupported(_) => report::Unanswered::Refused(stop.message().into_owned()),
+        Stop::Limit(_) | Stop::Memory(_) => {
+            report::Unanswered::Exhausted(stop.message().into_owned())
         }
-        stop => Err(stop),
-    }
+        stop => return Err(stop),
+    };
+    Ok(report::Completion::Declined(report::Declined {
+        why,
+        interpreter: Some(interpreter),
+    }))
 }
 
 enum Policy {
@@ -616,7 +584,7 @@ impl Policy {
         if uncompiled && let Some(reason) = plan.needs_compiled() {
             return Ok(report::Completion::Declined(report::Declined {
                 why,
-                interpreter: Some(reason.into()),
+                interpreter: Some(report::Unanswered::Barred(reason.into())),
             }));
         }
         match interpret(ready, plan, Some(why.clone()), output) {

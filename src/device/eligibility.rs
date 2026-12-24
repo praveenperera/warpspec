@@ -1,5 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CpuOnly, Path, Plan, ViewOrder, execute};
+use super::{CpuOnly, Path, Plan, execute};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -71,8 +71,6 @@ enum Outcome {
 enum Stage {
     /// The model itself has no GPU search, whatever the machine or the options
     Compile,
-    /// No GPU search keeps the order the check must follow under the cfg's VIEW
-    Order,
     /// An option, the device or the search refused it
     Run,
 }
@@ -112,7 +110,6 @@ impl Decline {
                 stage,
             ) => match stage {
                 Stage::Compile => StopTag::Declined,
-                Stage::Order => StopTag::Kind(StopKind::Usage),
                 Stage::Run => StopTag::Reason(StopDisposition::Unsupported),
             },
         }
@@ -124,14 +121,11 @@ impl Decline {
     }
 
     pub(crate) fn note(&self) -> String {
-        let reason = &self.blockers[0].reason;
-        match self.stage {
-            Stage::Order => format!("checking on one CPU thread: {reason}"),
-            Stage::Compile | Stage::Run => format!(
-                "note: {} GPU ineligible ({reason}); falling back to CPU",
-                self.backend.label()
-            ),
-        }
+        format!(
+            "note: {} GPU ineligible ({}); falling back to CPU",
+            self.backend.label(),
+            self.blockers[0].reason
+        )
     }
 }
 
@@ -171,10 +165,7 @@ pub(super) fn mode_without_cpu(
 }
 
 fn refuse(backend: Platform, why: Blocker, stage: Stage, output: &mut report::Output) -> Stop {
-    let stop = Stop::Unsupported(match stage {
-        Stage::Order => format!("--gpu with --threads 1 is not supported: {}", why.reason),
-        Stage::Compile | Stage::Run => why.reason.clone(),
-    });
+    let stop = Stop::Unsupported(why.reason.clone());
     output.decline = Some(Decline {
         backend,
         outcome: Outcome::Refused,
@@ -190,8 +181,6 @@ enum Attempt<T> {
     Declined(Blocker),
     /// The model has no GPU search, found before a device ran any of its code
     Uncompiled(Blocker),
-    /// The check must follow one worker's order under the cfg's VIEW, for this reason
-    Ordered(Blocker),
     // broken evidence or an internal device/claim defect stops in both forced and automatic modes
     Damaged(String),
 }
@@ -210,7 +199,6 @@ fn settle_attempt<S, T>(
         Attempt::Damaged(message) => return Ok(report::Completion::RunnerFault(message)),
         Attempt::Declined(why) => (why, Stage::Run),
         Attempt::Uncompiled(why) => (why, Stage::Compile),
-        Attempt::Ordered(why) => (why, Stage::Order),
     };
     if forced {
         return Err(refuse(backend, or_cpu(why), stage, output));
@@ -339,7 +327,6 @@ pub(super) fn dispatch_walks<'a>(
             .map(report::Completion::finished),
         Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
         Attempt::Uncompiled(why) => unanswered(Attempt::Uncompiled(why), ready, output),
-        Attempt::Ordered(why) => unanswered(Attempt::Ordered(why), ready, output),
         Attempt::Damaged(message) => unanswered(Attempt::Damaged(message), ready, output),
     }
 }
@@ -456,34 +443,14 @@ pub(super) fn walk_view(input: &CompilerInput<'_>) -> Option<Blocker> {
         .then(|| unsupported(ViewMode::Simulate.why()))
 }
 
-/// Why no GPU search can check temporal properties of `input` under the cfg's VIEW, if it has
-/// one: they need each concrete successor, and the recorded graph holds one state a view
-pub(super) fn view_liveness(input: &CompilerInput<'_>, temporal: bool) -> Option<Blocker> {
-    input.plan.view.as_ref().filter(|_| temporal)?;
-    Some(cpu_blocker(
-        Kind::Liveness,
-        "temporal properties under the cfg's VIEW need each concrete successor, and the GPU \
-         searches record one state for each view",
-    ))
-}
-
-/// Why no GPU search can check `input` in the order the command line asks for: a level's states
-/// are expanded in parallel, so which one stands for a view is any of several workers'
-pub(super) fn view_order(input: &CompilerInput<'_>, order: ViewOrder) -> Option<Blocker> {
-    match (order, input.plan.view.is_some()) {
-        (ViewOrder::Queue, true) => Some(
-            Blocker::new(
-                Kind::Mode,
-                "one worker under the cfg's VIEW keeps the first state of each view in TLC's \
-                 queue order, which the GPU searches, expanding a level's states in parallel, \
-                 do not",
-                "drop --threads 1 to accept any order TLC's several workers could take, or drop \
-                 --gpu to check in one worker's order on the CPU",
-            )
-            .about(SubjectKind::Flag, "--threads"),
-        ),
-        (ViewOrder::Queue | ViewOrder::Free, _) => None,
-    }
+/// Why no GPU search can check `input`, if its cfg has a VIEW: the kernels seed Init and choose
+/// each state's parent in parallel, so which state stands for a view would vary between runs
+pub(super) fn view(input: &CompilerInput<'_>) -> Option<Blocker> {
+    input
+        .plan
+        .view
+        .is_some()
+        .then(|| unsupported("GPU search does not support VIEW"))
 }
 
 pub(super) fn finalizer_registers() -> Blocker {
@@ -533,7 +500,7 @@ pub(super) fn dispatch(
         Attempt::Declined(live_spill())
     } else {
         match target(cuda) {
-            Ok(target) => attempt(&ready, target, plan.view_order, opts, &mut engines, output),
+            Ok(target) => attempt(&ready, target, opts, &mut engines, output),
             Err(why) => Attempt::Declined(why),
         }
     };
@@ -654,7 +621,6 @@ pub(super) fn constraint_names(
 fn attempt<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
-    order: ViewOrder,
     opts: CompileOptions,
     engines: &mut super::Engines<'_>,
     output: &mut report::Output,
@@ -668,11 +634,8 @@ fn attempt<'a>(
         Err(e) => return Attempt::Uncompiled(unsupported(e)),
     };
     // check cheap obligation/feature blockers before probing hardware or compiling GPU code
-    if let Some(why) = view_liveness(&input, ready.has_liveness()) {
+    if let Some(why) = view(&input) {
         return Attempt::Uncompiled(why);
-    }
-    if let Some(why) = view_order(&input, order) {
-        return Attempt::Ordered(why);
     }
     let Some(registers) = ready.prove_unused() else {
         return Attempt::Uncompiled(finalizer_registers());
@@ -688,6 +651,12 @@ fn attempt<'a>(
         Ok(package) => package,
         Err(attempt) => return attempt,
     };
+    let Some(model) = package.lir() else {
+        return Attempt::Damaged(Mismatch::Package.to_string());
+    };
+    if model.meta.view {
+        return Attempt::Uncompiled(unsupported("GPU search does not support VIEW"));
+    }
     let Some(bound) = ready.bind_input(&input) else {
         return Attempt::Damaged("compiler input belongs to another run".into());
     };

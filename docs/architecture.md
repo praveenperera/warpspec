@@ -133,7 +133,7 @@ The Metal and CUDA passes keep the same checks off the GPU. Under the default ba
 - atoms the lowering cannot translate, or a cfg with a SYMMETRY, whose temporal PROPERTIES the CPU checks over every state (`liveness`, a typed `DeclineReason::DeviceLiveness`)
 - a temporal PROPERTY that a finite behavior can violate, such as `~<>P` or `[][]P`, in a model without fairness: TLC stops its search at the first state where one fails, with that state's counts and finite trace, and the pass looks only for cycles in the finished graph (`liveness`, the same typed reason). With fairness TLC looks for cycles too, so the pass runs
 - a model that checks the states a CONSTRAINT or ACTION_CONSTRAINT prunes, as the recording keeps only the kept states' graph (`pruned_checks`)
-- a VIEW in a model with temporal PROPERTIES, whose graph keeps concrete successors the kernels do not record (`liveness`). A safety search runs under a VIEW on the GPU, except with `--threads 1`: a level's states are expanded in parallel, so which state stands for a view is any of several TLC workers' (`mode`)
+- a VIEW, which no GPU search supports (`unsupported_construct`)
 - a check that fails in the search of a model with PROPERTIES, a PROPERTY that fails on an initial state or on a step, and an atom that raises an error: the GPU keeps no order among TLC's checks for them (`liveness`)
 - a graph or product the device cannot hold (`capacity`)
 - `WARPSPEC_LIVE_SPILL_RAM`, since GPU graphs cannot spill, and `--compact` and `--spill`, which select a CPU search (`mode`)

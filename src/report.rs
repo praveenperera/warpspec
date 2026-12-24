@@ -42,8 +42,27 @@ pub(crate) enum Completion {
 pub(crate) struct Declined {
     /// The compiler's reason
     pub(crate) why: String,
-    /// The interpreter's, where the check turned to it
-    pub(crate) interpreter: Option<String>,
+    /// Why the interpreter gave no answer either, none where the command line rules it out
+    pub(crate) interpreter: Option<Unanswered>,
+}
+
+/// Why the interpreter gave no answer to a spec the compiler declined
+pub(crate) enum Unanswered {
+    /// The options need a compiled search, so it never ran
+    Barred(String),
+    /// It does not support what the check needs
+    Refused(String),
+    /// It ran out of a limit or memory
+    Exhausted(String),
+}
+
+/// Why a check that gives no answer stopped
+#[derive(Clone, Copy)]
+enum Halt<'a> {
+    /// Neither the compiler nor the interpreter supports the spec, for this reason
+    Unsupported(&'a str),
+    /// Anything else, such as a fault or a stop once compiled code ran
+    Other(&'a str),
 }
 
 /// How tier 0's probe left the check to another engine, with why
@@ -194,9 +213,10 @@ impl Output {
         self.outrun = Some((how, started.elapsed().as_secs_f64()));
     }
 
-    /// What the tier-0 interpreter did in this check, none where it did not run. `stopped`
-    /// says why a check that gives no answer stopped, which no interpreter run checked
-    fn tier0(&self, stopped: Option<&str>) -> Option<Value> {
+    /// What the tier-0 interpreter did in this check, none where it did not run or where the
+    /// stop is its own. `stopped` says why a check that gives no answer stopped, which no
+    /// interpreter run checked
+    fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
         let (outcome, reason, seconds) = match (&self.path, stopped) {
             (
                 Some(Started {
@@ -220,7 +240,7 @@ impl Output {
                     at,
                     ..
                 }),
-                Some(stop),
+                Some(Halt::Unsupported(stop)),
             ) => ("refused", Some(stop), at.elapsed().as_secs_f64()),
             (
                 Some(Started {
@@ -228,9 +248,9 @@ impl Output {
                     at,
                     by: Answerer::Tier0Probe,
                 }),
-                Some(stop),
+                Some(Halt::Unsupported(stop) | Halt::Other(stop)),
             ) => ("declined", Some(stop), at.elapsed().as_secs_f64()),
-            // the interpreter was the check's only engine, so the stop's own reason is its
+            // the interpreter's own run stopped the check, so the stop's reason is its
             (
                 Some(Started {
                     path: Path::Interpreter,
@@ -238,6 +258,13 @@ impl Output {
                     ..
                 }),
                 Some(_),
+            )
+            | (
+                Some(Started {
+                    path: Path::Fallback(_),
+                    ..
+                }),
+                Some(Halt::Other(_)),
             ) => return None,
             (
                 Some(Started {
@@ -565,6 +592,23 @@ mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
 
+    /// The report `test` publishes on stdout in a process of its own, where `var` is `value`
+    fn child_report(test: &str, var: &str, value: &str) -> Value {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("report::tests::{test}"), "--nocapture"])
+            .env(var, value)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let start = text.find('{').expect("a stopped report");
+        serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
     fn a_fault_keeps_only_its_startup_output() {
         // use the real stdout publisher with a copy of the caller's startup buffer
@@ -587,23 +631,7 @@ mod tests {
             );
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "report::tests::a_fault_keeps_only_its_startup_output",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let start = text.find('{').expect("a stopped report");
-        let report = serde_json::Deserializer::from_str(&text[start..])
-            .into_iter::<Value>()
-            .next()
-            .unwrap()
-            .unwrap();
+        let report = child_report("a_fault_keeps_only_its_startup_output", CHILD, "1");
         assert_eq!(report["result"], "stopped");
         assert_eq!(report["exit_code"], 1);
         assert_eq!(report["error"]["kind"], "runner");
@@ -619,6 +647,76 @@ mod tests {
             "postcondition",
         ] {
             assert!(report[key].is_null(), "{report}");
+        }
+    }
+
+    /// `tier0` says `refused` only where the compiler and then the interpreter lack what the spec
+    /// needs. A stop after compiled code ran, a limit and a fault are the engine's own
+    #[test]
+    fn only_a_spec_neither_engine_supports_is_refused_by_tier_0() {
+        const CHILD: &str = "WARPSPEC_TEST_FALLBACK_STOP";
+        type Run = fn() -> Result<Completion, Stop>;
+        fn unsupported() -> Stop {
+            Stop::Unsupported("no interpreter".into())
+        }
+        fn declined(stop: Stop) -> Result<Completion, Stop> {
+            crate::dispatch::neither("no compiler".into(), stop)
+        }
+        let both = "no interpreter. Compilation stopped because no compiler";
+        let cases: [(&str, Run, Value, &str, Value); 4] = [
+            (
+                "declined",
+                || declined(unsupported()),
+                json!(["generation", "unsupported"]),
+                both,
+                json!(["refused", both]),
+            ),
+            (
+                "ran",
+                || Err(unsupported()),
+                json!(["runner", "unsupported"]),
+                "no interpreter",
+                json!([null, null]),
+            ),
+            (
+                "fault",
+                || declined(Stop::Fault("damaged".into())),
+                json!(["runner", "fault"]),
+                "damaged",
+                json!([null, null]),
+            ),
+            (
+                "limit",
+                || declined(Stop::Limit("no interpreter".into())),
+                json!(["generation", "unsupported"]),
+                both,
+                json!([null, null]),
+            ),
+        ];
+        if let Some(name) = std::env::var_os(CHILD) {
+            let (_, run, ..) = cases.iter().find(|c| *c.0 == *name).unwrap();
+            let mut output = Output {
+                json: true,
+                ..Default::default()
+            };
+            output.reached(Stage::Search);
+            output.start(Path::Fallback("no compiler".into()));
+            let effects = CheckEffects::new().unwrap();
+            assert_eq!(output.show(run(), Vec::new(), &effects), ExitCode::FAILURE);
+            return;
+        }
+        for (name, _, kind, message, tier0) in cases {
+            let report = child_report(
+                "only_a_spec_neither_engine_supports_is_refused_by_tier_0",
+                CHILD,
+                name,
+            );
+            let error = &report["error"];
+            assert_eq!(report["result"], "stopped", "{name}: {report}");
+            assert_eq!(json!([error["kind"], error["reason"]]), kind, "{name}");
+            assert_eq!(error["message"], message, "{name}");
+            let found = &report["tier0"];
+            assert_eq!(json!([found["outcome"], found["reason"]]), tier0, "{name}");
         }
     }
 

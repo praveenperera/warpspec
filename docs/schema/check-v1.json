@@ -119,7 +119,7 @@
     "runner_log": { "type": "array", "items": { "type": "string" } },
     "tier0": {
       "type": "object",
-      "description": "What the tier-0 interpreter did in this check; absent when it did not run",
+      "description": "What the tier-0 interpreter did in this check; absent when it did not run, and on a check its own run stopped unless the outcome is refused",
       "required": ["outcome", "seconds"],
       "properties": {
         "outcome": {

@@ -4,7 +4,7 @@
 
 - A failure that stops the search puts its counts in `stopped_bfs` (interpreter) or `compiled_bfs` (compiled search) of `--json` and leaves `stats` null, as in 0.4.0. `tier0`, `model`, `timings.generate_s` and `timings.build_s` are filled in again.
 - A spec refused before any search ran, at startup or by the compiler, stops with `error.kind: "generation"` again. `runner` now names only a stop by the engine that ran the search.
-- Safety checks under a `VIEW` run on Metal and CUDA again. With `--threads 1` they stay on the CPU, which keeps one TLC worker's order, and `--compact` under a `VIEW` is refused before the search.
+- `--compact` under a `VIEW` is refused before the search.
 - `--trace-limit N` works without `--continue` again. A trace longer than N states is left out, and the report says so.
 - An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780 under `warpspec tlc -tool`, instead of the text of a false `POSTCONDITION`.
 - `warpspec tlc -userFile` leaves the file as it was when the check is refused. It was emptied before.

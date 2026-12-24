@@ -1175,6 +1175,57 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
     assert_eq!(settled_gpu["prints"], json!(["\"startup\""]));
 }
 
+/// A cfg on a pipe reads as empty the second time, so a refusal that depends on the cfg must
+/// come from what startup read
+#[cfg(unix)]
+#[test]
+fn a_cfg_that_reads_only_once_keeps_its_refusals() {
+    use std::{io::Write, process::Stdio};
+    let dir = model();
+    let spec = "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+                Next == x' = (x + 1) % 3\nShown == [y |-> x]\nSeen == x\n====\n";
+    fs::write(dir.path().join("Ring.tla"), spec).unwrap();
+    let base = "INIT Init\nNEXT Next\n";
+    let piped = |cfg: &str, args: &[&str], code| {
+        let mut cmd = check(&dir);
+        cmd.arg("/dev/stdin").args(args).env("WARPSPEC_NO_GPU", "1");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(cfg.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let dot = ["--dump-dot", "graph.dot"];
+    let cases = [
+        (
+            "ALIAS Shown\n",
+            &dot[..],
+            "a DOT state graph under the cfg's ALIAS is not supported",
+        ),
+        (
+            "VIEW Seen\n",
+            &["--compact", "16"],
+            "--compact under the cfg's VIEW is not supported",
+        ),
+    ];
+    for (line, args, why) in cases {
+        let v = piped(&format!("{base}{line}"), args, 1);
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(why), "{message}");
+        assert!(!dir.path().join("graph.dot").exists());
+        // the same options answer without the cfg line that refuses them
+        let v = piped(base, args, 0);
+        assert_eq!(v["stats"]["distinct"], 3, "{v}");
+        let _ = fs::remove_file(dir.path().join("graph.dot"));
+    }
+}
+
 #[test]
 fn environment_policies_cannot_be_silently_ignored() {
     let dir = model();
