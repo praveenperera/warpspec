@@ -30,7 +30,7 @@ use warpspec_sema::level::{
 use warpspec_sema::liveness::{self, Property, SpecBox};
 use warpspec_sema::overrides::JavaOverride;
 use warpspec_sema::resolve::{Occurrence, ReferenceError, References, Target};
-use warpspec_sema::scopes::{Scopes, local_names, sany_levels, unkept_modules};
+use warpspec_sema::scopes::{Scopes, Unkept, local_names, sany_levels};
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
     source_only_copy,
@@ -54,7 +54,7 @@ use warpspec_sema::hir::{
 use warpspec_sema::plan::{
     BehaviorSelection, CfgOp, CfgTarget, CheckPlan, ConfigReference, ConfigSteps,
     ConstantSubstitution, DefinitionSite, Destination, GeneratedModule, ModuleWalk,
-    ResolvedProgram, StartupError, StartupPlan, StartupStep, SubstituteFailure,
+    ResolvedProgram, StartupError, StartupPlan, StartupStep, SubstituteFailure, WrittenReads,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AppliedParameters, DefScope, FreshScopes, Globals, Resolver, Scope};
@@ -2339,7 +2339,7 @@ fn load_inner(
             "{n}, which the spec defines beside an INSTANCE of a standard module that TLC computes {n} for in Java"
         )));
     }
-    let fresh = unkept_modules(&sources);
+    let fresh = Unkept::new(&sources);
     let standard = StandardScope {
         library: checked
             .sources()
@@ -4002,7 +4002,7 @@ impl<'a> Loader<'a> {
         cfg: &Config,
         opts: &Options,
         mode: LoadMode,
-        fresh: &HashSet<String>,
+        fresh: &Unkept<'_>,
         bindings: &bindings::Bindings<'_>,
     ) -> L<Program> {
         // Snapshot the definition table before any invocation copy is pushed, so
@@ -4508,7 +4508,9 @@ impl<'a> Loader<'a> {
                 && !self.statement(i)
                 && !copy_ids.contains(&OpId::from_index(i))
                 && !java_clean_ids.contains(&OpId::from_index(i))
-                && (self.copied[i] || !fresh.contains(&self.origins[i].0));
+                && (self.copied[i] || !fresh.contains(&self.origins[i].0))
+                // no definition holds what an instance substitutes, so its effects wait for a use
+                && !(effectful[i] && self.substitutions.contains(&op.name));
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
             op.startup_reads_state = (op.startup.keeps_value() || op.startup.keeps_domain())
                 && sany_levels[i] > Level::Constant;
@@ -4547,6 +4549,16 @@ impl<'a> Loader<'a> {
         for op in &mut ops {
             refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
+        // where TLC reads a definition it keeps a value for as written all the same
+        let mut as_written = WrittenReads::default();
+        for (i, op) in ops.iter().enumerate() {
+            let source = match i.checked_sub(self.defs.len()) {
+                Some(copy) => specials[copy].0.index(),
+                None => i,
+            };
+            self.written_reads(source, &op.body, &ops, &effectful, fresh, &mut as_written);
+        }
+        let as_written = RefCell::new(as_written);
         let locations = RefCell::new(locations);
         let resolve = |a: &Ast| -> L<Expr> {
             let mut e = Resolver::new(&g).top(a).map_err(refused_reference)?;
@@ -4555,13 +4567,14 @@ impl<'a> Loader<'a> {
         };
         // records where `a`, a part of a definition's body, wrote what `e` evaluates
         let record = |a: &Ast, e: &Expr| {
-            if let Some(((module, original), mut path)) = self
-                .defs
-                .iter()
-                .zip(&self.origins)
-                .find_map(|(d, origin)| Some((origin, lower::ast_path(&d.body, a)?)))
-                && let Some(parsed) = self.parsed.get(module)
-            {
+            let Some((i, mut path)) = (self.defs.iter().enumerate())
+                .find_map(|(i, d)| Some((i, lower::ast_path(&d.body, a)?)))
+            else {
+                return;
+            };
+            self.written_reads(i, e, &ops, &effectful, fresh, &mut as_written.borrow_mut());
+            let (module, original) = &self.origins[i];
+            if let Some(parsed) = self.parsed.get(module) {
                 locations::record(
                     parsed,
                     original,
@@ -5597,6 +5610,7 @@ impl<'a> Loader<'a> {
                 ops: Ops::new(ops),
                 consts: const_names,
                 names,
+                as_written: as_written.into_inner(),
             },
             plan: CheckPlan {
                 init,
@@ -5924,6 +5938,51 @@ impl<'a> Loader<'a> {
         };
         self.walk_spec(&whole, &mut parts, 0)?;
         Ok(parts)
+    }
+
+    /// Records in `out` the calls `e`, a part of the definition `site`, makes of definitions
+    /// startup keeps values for that TLC reads as written there
+    fn written_reads(
+        &self,
+        site: usize,
+        e: &Expr,
+        ops: &[OpDef],
+        effectful: &[bool],
+        unkept: &Unkept<'_>,
+        out: &mut WrittenReads,
+    ) {
+        if let ExprKind::Call(id, args) = &e.kind
+            && args.is_empty()
+            && ops[id.index()].startup.keeps_value()
+            && self.reads_as_written(site, id.index(), unkept)
+        {
+            out.add(e.id(), *id, effectful[id.index()]);
+        }
+        e.each_child(&mut |c| self.written_reads(site, c, ops, effectful, unkept, out));
+    }
+
+    /// Whether the definition `site` reads the definition `callee` as written: what an instance
+    /// substitutes, and what the module that wrote `site` reads so by the name it has there
+    fn reads_as_written(&self, site: usize, callee: usize, unkept: &Unkept<'_>) -> bool {
+        let Some(name) = self.defs.get(callee).map(|d| &d.name) else {
+            return false;
+        };
+        if self.substitutions.contains(name) {
+            return true;
+        }
+        if !self.copied[site] {
+            return false;
+        }
+        let (home, written) = &self.origins[site];
+        let (module, original) = &self.origins[callee];
+        // a copy names what its module names by one prefix; a definition of that module itself
+        // keeps its name even where the copy was renamed apart
+        let local = match module == home {
+            true => Some(original.as_str()),
+            false => (self.defs[site].name.strip_suffix(written.as_str()))
+                .and_then(|prefix| name.strip_prefix(prefix)),
+        };
+        local.is_some_and(|local| unkept.reads_as_written(home, local))
     }
 
     /// Whether the body of `d` is wrapped in an INSTANCE's substitutions

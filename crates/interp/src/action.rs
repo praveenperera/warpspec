@@ -763,7 +763,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         match &e.kind {
             ExprKind::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.hir.ops[*id];
-                if op.params.is_empty() && !self.m.kept(*id)? {
+                if op.params.is_empty() && !self.m.reads_kept(e, *id)? {
                     return self.resolve_alias(&op.body, None);
                 }
             }
@@ -1194,7 +1194,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             // TLC replaces a constant definition with the value it computed at startup, so
             // in an action it is that value, and what it prints is printed once
-            ExprKind::Call(id, args) if args.is_empty() && self.m.kept(*id)? => {
+            ExprKind::Call(id, args) if args.is_empty() && self.m.reads_kept(e, *id)? => {
                 self.guard(e, env, k, act)
             }
             ExprKind::Call(id, args) => self.call(*id, args, env, k, act),

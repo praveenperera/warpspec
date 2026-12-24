@@ -640,7 +640,11 @@ fn application<'p>(
     match &e.kind {
         ExprKind::Call(id, args) => {
             let op = &ops[*id];
-            if args.is_empty() {
+            let as_written = &input.program.as_written;
+            if as_written.repeats_effects(e.id()) {
+                return gap(e, "a definition whose effects TLC repeats at each use");
+            }
+            if args.is_empty() && (entry.evaluates_value() || !as_written.holds(e.id())) {
                 match input.startup.memos.get(id.index()) {
                     Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
                     Some(Some(Err(_))) => return gap(e, "a definition startup did not admit"),

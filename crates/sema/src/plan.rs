@@ -7,11 +7,48 @@
 
 use crate::binding::{InitialBindings, LoadedModules, PlanRefusal};
 use crate::evaluation::DefinitionSlot;
-use crate::hir::{ConstId, Expr, Names, OpId, Ops, VarId};
+use crate::hir::{ConstId, Expr, ExprId, Names, OpId, Ops, VarId};
 use crate::level::Level;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
+
+/// The calls of a constant definition that read it as written where other calls read the value TLC
+/// computed at startup: those a module an `INSTANCE` instantiates makes of its own definitions,
+/// and of what the instance substitutes ([`crate::scopes::Unkept`]). Walked as an action, such a
+/// definition takes each of its alternatives, and what it prints it prints at each use
+#[derive(Debug, Default)]
+pub struct WrittenReads {
+    calls: HashSet<ExprId>,
+    repeated: HashSet<ExprId>,
+    ops: HashSet<OpId>,
+}
+
+impl WrittenReads {
+    /// Records the call `call` of the definition `op`, and whether computing it has an effect
+    pub fn add(&mut self, call: ExprId, op: OpId, effectful: bool) {
+        self.calls.insert(call);
+        self.ops.insert(op);
+        if effectful {
+            self.repeated.insert(call);
+        }
+    }
+
+    /// Whether the call `call` reads its definition as written
+    pub fn holds(&self, call: ExprId) -> bool {
+        self.calls.contains(&call)
+    }
+
+    /// Whether the call `call` performs again the effects its definition had at startup
+    pub fn repeats_effects(&self, call: ExprId) -> bool {
+        self.repeated.contains(&call)
+    }
+
+    /// Whether some call reads `op` as written
+    pub fn reads(&self, op: OpId) -> bool {
+        self.ops.contains(&op)
+    }
+}
 
 /// A spec's names bound once: its state variables, its operators and the constants the cfg
 /// gives values
@@ -29,6 +66,8 @@ pub struct ResolvedProgram {
     pub consts: Vec<String>,
     /// The strings the program states, by [`crate::hir::Name`]
     pub names: Names,
+    /// The calls of constant definitions TLC reads as written
+    pub as_written: WrittenReads,
 }
 
 impl ResolvedProgram {
@@ -454,7 +493,7 @@ pub enum SubstituteFailure {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResolvedProgram, StartupStorage};
+    use super::{ResolvedProgram, StartupStorage, WrittenReads};
     use crate::hir::{ConstId, Expr, Names, OpDef, OpId, Ops, VarId};
 
     fn op(name: &str) -> OpDef {
@@ -482,6 +521,7 @@ mod tests {
     fn ids_name_their_owners() {
         let ops = Ops::new(vec![op("Init"), op("Next")]);
         let p = ResolvedProgram {
+            as_written: WrittenReads::default(),
             vars: vec!["x".into(), "y".into()],
             fresh: Vec::new(),
             ops,

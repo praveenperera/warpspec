@@ -428,7 +428,7 @@ impl<'p> Rules<'p> {
             }
             let scope = match (scope, &f.kind) {
                 (ConstructorScope::Module, ExprKind::Call(id, _))
-                    if self.built_at_startup(at, *id) =>
+                    if !self.program.as_written.holds(f.id()) && self.built_at_startup(at, *id) =>
                 {
                     ConstructorScope::Startup
                 }
@@ -1200,6 +1200,14 @@ impl<'p> Rules<'p> {
             Application::LazyDomain(operand) => {
                 return self.controlled(Control::Domain, |this| this.eval(operand, cx));
             }
+            // TLC evaluates the body here, which may leave a function in it unbuilt
+            Application::Kept(_)
+                if self.control != Control::Build
+                    && self.program.as_written.holds(e.id())
+                    && let ExprKind::Call(id, _) = &e.kind =>
+            {
+                return self.call(e, *id, &[], cx);
+            }
             Application::Kept(v) => {
                 let facts = self.kept(e, v);
                 return self.materialized(e, self.kit.startup(v, facts, cx));
@@ -1220,6 +1228,7 @@ impl<'p> Rules<'p> {
                 if args.is_empty()
                     && self.program.ops[id].startup.keeps_value()
                     && self.control != Control::Build
+                    && !self.program.as_written.holds(e.id())
                 {
                     return self.computed_constant(e, id, cx);
                 }
@@ -4556,8 +4565,9 @@ fn constructor<'p>(
     }
     // one entry of a function startup computed gives, and fails with, what computing that
     // entry alone does, so a definition whose value it did not keep is entered the same way.
-    // An action walks the entry only where that computation failed, so it is no such read
-    if entry == Entry::Value
+    // An action walks the entry only where that computation failed, so it is no such read, or
+    // where TLC reads the definition as written
+    if (entry == Entry::Value || input.program.as_written.holds(f.id()))
         && let ExprKind::Call(id, args) = &f.kind
         && args.is_empty()
         && !kept(input, *id)

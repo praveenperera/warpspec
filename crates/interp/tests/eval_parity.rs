@@ -165,6 +165,93 @@ fn a_constant_definition_never_forks() {
     .ends(End::Pass, 2, 1);
 }
 
+/// A module an `INSTANCE` instantiates reads its own definitions, and what the instance
+/// substitutes, as written, so a disjunction there forks. The copy the root names is a definition
+/// of the root's, which TLC computes at startup, as it does one of a module without parameters
+#[test]
+fn an_instance_reads_its_definitions_as_written() {
+    const OPEN: &str = r"VARIABLE y
+Z == TRUE \/ TRUE
+F == [i \in {1} |-> Z]
+R == [a |-> F]
+A == Z /\ y' = y
+B == F[1] /\ y' = y
+D == R.a[1] /\ y' = y
+Start == Z /\ y = 0";
+    const SUBSTITUTED: &str = r"CONSTANT C
+VARIABLE y
+Z == C
+A == Z /\ y' = y
+D == C = TRUE /\ y' = y";
+    let bare = "INSTANCE N WITH y <- x\nInit == x = 0";
+    let named = "I == INSTANCE N WITH y <- x\nInit == x = 0";
+    let written = r"INSTANCE N WITH C <- TRUE \/ TRUE, y <- x
+Init == x = 0";
+    let computed = r"W == TRUE \/ TRUE
+INSTANCE N WITH C <- W, y <- x
+Init == x = 0";
+    for (name, module, root, next, generated) in [
+        ("own", OPEN, bare, "A", 3),
+        ("own_entry", OPEN, bare, "B", 3),
+        ("own_nested_entry", OPEN, bare, "D", 3),
+        ("own_named", OPEN, named, "I!A", 3),
+        ("copied", OPEN, bare, "Z /\\ x' = x", 2),
+        ("copied_named", OPEN, named, "I!Z /\\ x' = x", 2),
+        ("copied_entry", OPEN, named, "I!F[1] /\\ x' = x", 2),
+        (
+            "initial",
+            OPEN,
+            "INSTANCE N WITH y <- x\nInit == Start",
+            "x' = x",
+            3,
+        ),
+        ("substituted", SUBSTITUTED, written, "A", 3),
+        ("substituted_value", SUBSTITUTED, written, "D", 2),
+        ("substituted_copy", SUBSTITUTED, written, "Z /\\ x' = x", 2),
+        ("substituted_definition", SUBSTITUTED, computed, "A", 2),
+    ] {
+        Model::new(
+            name,
+            ALL,
+            &format!("VARIABLE x\n{root}\nNext == {next}"),
+            "",
+        )
+        .beside("N", module)
+        .ends(End::Pass, generated, 1);
+    }
+    // a named instance is a definition of the module that makes it, while a bare one of a module
+    // without parameters shares that module's definitions, which TLC computes once
+    Model::new(
+        "extended",
+        ALL,
+        &format!("VARIABLE x\n{bare}\nNext == A"),
+        "",
+    )
+    .beside("N", "J == INSTANCE U\nVARIABLE y\nA == J!Z /\\ y' = y")
+    .beside("U", r"Z == TRUE \/ TRUE")
+    .ends(End::Pass, 3, 1);
+    Model::new("shared", ALL, &format!("VARIABLE x\n{bare}\nNext == A"), "")
+        .beside("N", "INSTANCE U\nVARIABLE y\nA == Z /\\ y' = y")
+        .beside("U", r"Z == TRUE \/ TRUE")
+        .ends(End::Pass, 2, 1);
+}
+
+/// A definition read as written prints at each use, not only at startup
+#[test]
+fn an_instance_repeats_the_effects_of_its_definitions() {
+    for (name, next, prints) in [("repeated", "A", 2), ("computed", "Z /\\ x' = x", 1)] {
+        let report = Model::new(
+            name,
+            ALL,
+            &format!("VARIABLE x\nINSTANCE N WITH y <- x\nInit == x = 0\nNext == {next}"),
+            "",
+        )
+        .beside("N", "VARIABLE y\nZ == PrintT(\"hi\")\nA == Z /\\ y' = y")
+        .ends(End::Pass, 2, 1);
+        assert_eq!(report.prints.concat(), vec![r#""hi""#; prints], "{name}");
+    }
+}
+
 /// A wide universal guard is decided member by member, not member within member
 #[test]
 fn a_wide_universal_guard_is_decided() {

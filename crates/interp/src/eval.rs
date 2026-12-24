@@ -1881,6 +1881,9 @@ impl<'p> Machine<'p> {
                 let pcx = cx.primed();
                 self.eval(x, env, &pcx)
             }
+            ExprKind::Call(id, _) if self.computes_body(e) => {
+                self.eval(&self.prog.hir.ops[*id].body, &None, cx)
+            }
             ExprKind::Call(id, args) => self.call_global(*id, args, env, cx),
             ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
@@ -3280,6 +3283,9 @@ impl<'p> Machine<'p> {
                 let target = self.eval_target(f, env, cx)?;
                 self.apply_callable(target, args, env, cx, Some(mode))
             }
+            ExprKind::Call(id, _) if self.computes_body(e) => {
+                self.eval_lazy_mode(&self.prog.hir.ops[*id].body, &None, cx, mode)
+            }
             ExprKind::Call(id, args) => self.call_global_lazy(*id, args, env, cx, mode),
             ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
@@ -3490,6 +3496,21 @@ impl<'p> Machine<'p> {
         self.startup_at
             .get()
             .is_none_or(|at| self.prog.plan.startup.storage.keeps(id, at))
+    }
+
+    /// Whether the call `e` of a constant definition computes its body again rather than reading
+    /// the value kept for it. TLC does so at every call that reads the definition as written
+    /// ([`warpspec_sema::plan::WrittenReads`]), which shows where the body has effects or where
+    /// an action applies a function it leaves unbuilt
+    fn computes_body(&self, e: &Expr) -> bool {
+        let written = &self.prog.hir.as_written;
+        written.repeats_effects(e.id()) || (self.unbuilt.get() && written.holds(e.id()))
+    }
+
+    /// Whether the call `e` of `id` stands for a value TLC computed at startup, so an action
+    /// tests that value and never walks the body
+    pub(crate) fn reads_kept(&self, e: &Expr, id: OpId) -> R<bool> {
+        Ok(self.kept(id)? && !self.prog.hir.as_written.holds(e.id()))
     }
 
     /// Whether a use of `id` may read a value TLC computed at startup rather than the body.
