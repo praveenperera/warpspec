@@ -1597,7 +1597,10 @@ mod tests {
         let state = Params::init()[0];
         let storage = Storage { workers: std::num::NonZeroUsize::new(2), ..Default::default() };
         let mut rows = OrderedRows::new::<Params>(&storage, crate::check_order::CheckMode::Bfs);
-        rows.prepare::<Params>(&[state, state]);
+        let mut states = States::<Params>::new(None).unwrap();
+        states.push(&state).unwrap();
+        states.push(&state).unwrap();
+        rows.prepare::<Params>(&states, 0..2).unwrap();
         assert_eq!(rows.ready.len(), 2);
         let mut expected = Vec::new();
         let end = Params::ordered_builds(&state, &mut |b| {
@@ -1614,7 +1617,7 @@ mod tests {
             }), end);
             assert_eq!(actual, expected);
         }
-        rows.prepare::<Params>(&[state, state]);
+        rows.prepare::<Params>(&states, 0..2).unwrap();
         for row in &mut rows.ready {
             row.end = OrderedWalk::Malformed;
         }
@@ -1626,12 +1629,12 @@ mod tests {
     fn automatic_storage_stays_in_memory_and_respects_the_model_key() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let storage = Storage::default();
-        let dense = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage).unwrap();
-        assert!(matches!(dense.index, Index::Bitmap(_)));
+        let dense = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage, Numbering::KeysAlone).unwrap();
+        assert!(matches!(dense.index, Index::Bitmap(..)));
         assert_eq!(dense.policy.spill, None);
         let storage = Storage { table: Table::Exact, ..storage };
-        let exact = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage).unwrap();
-        assert!(matches!(exact.index, Index::Narrow(_)));
+        let exact = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage, Numbering::KeysAlone).unwrap();
+        assert!(matches!(exact.index, Index::NarrowSet(_)));
         assert_eq!(exact.policy.spill, None);
     }
 
@@ -2098,12 +2101,23 @@ impl Storage {
         if let Some(d) = &self.live_dir { cmd.arg("--live-spill-dir").arg(d); }
     }
 
+    /// Where the visited index goes past half the spill budget, and that half
+    pub(crate) fn index_spill(&self) -> Option<Config> {
+        self.spill.as_ref().map(|(dir, ram)| Config { dir: dir.clone(), ram: ram / 2 })
+    }
+
+    /// Where the discovered states go past a quarter of the spill budget, and that quarter
+    pub(crate) fn state_spill(&self) -> Option<Config> {
+        self.spill.as_ref().map(|(dir, ram)| Config { dir: dir.clone(), ram: ram / 4 })
+    }
+
     /// Where and within how much memory the search records the liveness graph: the spill
-    /// directory and budget, unless they are the compact set's, else the pass's own
+    /// directory and the rest of the budget, unless they are the compact set's, else the pass's
+    /// own
     pub(crate) fn live_spill(&self) -> Result<crate::liveness::LiveSpill> {
         match (&self.table, &self.spill) {
             (Table::Automatic | Table::Exact | Table::Wide, Some((dir, ram))) => {
-                Ok(crate::liveness::LiveSpill { dir: dir.clone(), ram: *ram })
+                Ok(crate::liveness::LiveSpill { dir: dir.clone(), ram: ram / 4 })
             }
             (Table::Compact(_), Some(_)) | (_, None) => crate::liveness::LiveSpill::auto(self.live_dir.clone()),
         }
@@ -2147,17 +2161,22 @@ impl Storage {
     }
 }
 
+use crate::check_order::States;
 use crate::generated::{CSet, Fp128, FpKey, Wide};
+use std::collections::{HashMap, HashSet};
 use warpspec_store::spill::{Config, DiscoveryRuns};
 use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
 use warpspec_abi::CapacityKind;
 
 enum Index {
-    Narrow(std::collections::HashMap<u64, u64>),
-    Wide(std::collections::HashMap<Fp128, u64>),
-    Bitmap(AtomicBitmap),
-    Compact(CSet),
-    Disk(Box<DiscoveryRuns<Fp128>>),
+    // keys alone, for a search that never asks which discovery a repeat stands for
+    NarrowSet(HashSet<u64>),
+    WideSet(HashSet<Fp128>),
+    Narrow(HashMap<u64, u64>),
+    Wide(HashMap<Fp128, u64>),
+    Bitmap(AtomicBitmap, Representatives),
+    Compact(CSet, Representatives),
+    Disk(Box<DiscoveryRuns>),
 }
 
 pub(crate) enum IndexStop {
@@ -2171,50 +2190,118 @@ impl From<Report> for IndexStop {
     fn from(error: Report) -> Self { Self::Error(error) }
 }
 
+/// Whether the caller's state is new to the search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    /// It takes the next discovery number
+    New,
+    /// An earlier discovery has its key: its number, where the index keeps numbers
+    Repeat(Option<u64>),
+}
+
+/// Whether an index can say which discovery a repeated key stands for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Numbering {
+    Numbered,
+    KeysAlone,
+}
+
+/// Discovery numbers by a key's low word, beside a set that holds keys alone
+#[derive(Default)]
+struct Representatives(Option<Vec<Vec<usize>>>);
+
+impl Representatives {
+    fn new(numbering: Numbering) -> Self {
+        Self((numbering == Numbering::Numbered).then(Vec::new))
+    }
+
+    /// Bytes `states` discoveries take
+    fn bytes(&self, states: u64) -> u64 {
+        if self.0.is_some() { states.saturating_mul(12) } else { 0 }
+    }
+
+    fn bucket(lo: u64, size: usize) -> usize {
+        (lo ^ (lo >> 32)) as usize & (size - 1)
+    }
+
+    fn insert<P: Spec>(&mut self, states: &States<P>, lo: u64) -> Result<()> {
+        let Some(buckets) = &mut self.0 else { return Ok(()) };
+        if states.len() == buckets.len().saturating_mul(16) {
+            let size = buckets.len().saturating_mul(2).max(1);
+            *buckets = vec![Vec::new(); size];
+            for (i, s) in states.range(0..states.len()).enumerate() {
+                buckets[Self::bucket(P::fp(&s?).lo(), size)].push(i);
+            }
+        }
+        let size = buckets.len();
+        buckets[Self::bucket(lo, size)].push(states.len());
+        Ok(())
+    }
+
+    fn find<P: Spec>(&self, states: &States<P>, lo: u64) -> Result<Option<u64>> {
+        let Some(buckets) = &self.0 else { return Ok(None) };
+        for &i in &buckets[Self::bucket(lo, buckets.len())] {
+            if P::fp(&states.get(i)?).lo() == lo {
+                return Ok(Some(i as u64));
+            }
+        }
+        Err(eyre!("missing discovery for visited key"))
+    }
+}
+
 /// IDs are assigned by the ordered walk, never by a table's iteration order
 pub(crate) struct ClaimIndex {
     policy: Storage,
+    spill: Option<Config>,
     index: Index,
     level_start: u64,
-    // membership-only sets need the discovery number when a key repeats
-    representatives: Vec<Vec<usize>>,
+    /// Discoveries when the state being expanded, or generated by Init, began
+    row_start: u64,
 }
 
 impl ClaimIndex {
-    pub(crate) fn new<P: Spec>(policy: &Storage) -> Result<Self> {
+    pub(crate) fn new<P: Spec>(policy: &Storage, numbering: Numbering) -> Result<Self> {
         let meta = P::meta();
+        let spill = policy.index_spill();
         let dense = || DenseKey::new(meta.dense_key_bits).filter(|key| {
-            policy.slots.is_none() && policy.spill.as_ref().is_none_or(|(_, ram)| key.bytes() <= ram / 4)
+            policy.slots.is_none() && spill.as_ref().is_none_or(|cfg| key.bytes() <= cfg.ram / 2)
                 && P::words() == 1 && !meta.symmetry && !meta.view && meta.intern.is_none()
                 && P::init().iter().all(|s| key.fingerprints(s.as_ref()[0], P::fp(s).lo()))
         });
+        let narrow = || match numbering {
+            Numbering::Numbered => Index::Narrow(HashMap::new()),
+            Numbering::KeysAlone => Index::NarrowSet(HashSet::new()),
+        };
         let index = match policy.table {
             Table::Automatic => match dense() {
-                Some(key) => Index::Bitmap(AtomicBitmap::new(key)),
-                None => Index::Narrow(Default::default()),
+                Some(key) => Index::Bitmap(AtomicBitmap::new(key), Representatives::new(numbering)),
+                None => narrow(),
             },
-            Table::Exact => Index::Narrow(Default::default()),
+            Table::Exact => narrow(),
             Table::Wide => {
                 P::fp128_support()?;
-                Index::Wide(Default::default())
-            }
-            Table::Compact(n) => match &policy.spill {
-                Some((dir, ram)) if crate::cset::Geo::new(n.get()).bytes() >= *ram => {
-                    Self::disk::<P>(policy.table, &[], Config { dir: dir.clone(), ram: *ram })?
+                match numbering {
+                    Numbering::Numbered => Index::Wide(HashMap::new()),
+                    Numbering::KeysAlone => Index::WideSet(HashSet::new()),
                 }
-                _ => Index::Compact(CSet::from_buckets(n)?),
+            }
+            Table::Compact(n) => match &spill {
+                Some(cfg) if crate::cset::Geo::new(n.get()).bytes() >= cfg.ram => {
+                    Index::Disk(Box::new(DiscoveryRuns::new(cfg)?))
+                }
+                _ => Index::Compact(CSet::from_buckets(n)?, Representatives::new(numbering)),
             },
         };
-        Ok(Self { policy: policy.clone(), index, level_start: 0, representatives: Vec::new() })
+        Ok(Self { policy: policy.clone(), spill, index, level_start: 0, row_start: 0 })
     }
 
     pub(crate) fn summary(&self) -> warpspec_abi::wire::VisitedIndex {
         use warpspec_abi::wire::VisitedIndex;
         match &self.index {
-            Index::Bitmap(_) => VisitedIndex::Bitmap,
-            Index::Compact(_) => VisitedIndex::Compact,
-            Index::Narrow(_) => VisitedIndex::Narrow,
-            Index::Wide(_) => VisitedIndex::Wide,
+            Index::Bitmap(..) => VisitedIndex::Bitmap,
+            Index::Compact(..) => VisitedIndex::Compact,
+            Index::Narrow(_) | Index::NarrowSet(_) => VisitedIndex::Narrow,
+            Index::Wide(_) | Index::WideSet(_) => VisitedIndex::Wide,
             Index::Disk(runs) => {
                 let (flushes, file_runs) = runs.run_counts();
                 VisitedIndex::Spill { flushes, file_runs }
@@ -2224,95 +2311,129 @@ impl ClaimIndex {
 
     pub(crate) fn start_level(&mut self, start: usize) { self.level_start = start as u64; }
 
-    fn key<P: Spec>(table: Table, state: &P::St) -> Fp128 {
-        match table {
+    pub(crate) fn start_row(&mut self, start: usize) { self.row_start = start as u64; }
+
+    /// The key that tells `state` apart from the others the index holds
+    pub(crate) fn key<P: Spec>(&self, state: &P::St) -> Fp128 {
+        match self.policy.table {
             Table::Wide => Wide::<P>::fp(state),
             Table::Automatic | Table::Exact | Table::Compact(_) => Fp128 { lo: P::fp(state).lo(), hi: 0 },
         }
     }
 
-    fn disk<P: Spec>(table: Table, states: &[P::St], config: Config) -> Result<Index> {
-        let runs = DiscoveryRuns::new(&config, states.len() as u64, |id| Self::key::<P>(table, &states[id as usize]))?;
-        Ok(Index::Disk(Box::new(runs)))
+    /// The memory the index holds at the most until it next takes a key: a hash table that
+    /// has no room left holds its old buckets beside twice as many new ones
+    fn resident(&self, states: u64) -> u64 {
+        fn table(len: usize, capacity: usize, entry: u64) -> u64 {
+            let bytes = (capacity as u64).saturating_mul(8).div_ceil(7).saturating_mul(entry + 1);
+            if len == capacity { bytes.saturating_mul(3) } else { bytes }
+        }
+        match &self.index {
+            Index::NarrowSet(set) => table(set.len(), set.capacity(), 8),
+            Index::WideSet(set) => table(set.len(), set.capacity(), 16),
+            Index::Narrow(map) => table(map.len(), map.capacity(), 16),
+            Index::Wide(map) => table(map.len(), map.capacity(), 24),
+            Index::Bitmap(bits, ids) => bits.bytes().saturating_add(ids.bytes(states)),
+            Index::Compact(set, ids) => set.g.bytes().saturating_add(ids.bytes(states)),
+            Index::Disk(_) => 0,
+        }
     }
 
-    fn spill<P: Spec>(&mut self, states: &[P::St]) -> Result<(), IndexStop> {
-        let Some((dir, ram)) = &self.policy.spill else {
+    /// Move the index to files, reading its keys back off the states it numbers so that both
+    /// forms are never held at once
+    fn move_to_files<P: Spec>(&mut self, states: &States<P>) -> Result<(), IndexStop> {
+        let Some(cfg) = &self.spill else {
             return Err(IndexStop::Full(CapacityKind::CompactSetFull));
         };
-        self.index = Self::disk::<P>(self.policy.table, states, Config { dir: dir.clone(), ram: *ram })?;
-        self.representatives = Vec::new();
+        self.index = Index::Disk(Box::new(DiscoveryRuns::new(cfg)?));
+        for (id, state) in states.range(0..states.len()).enumerate() {
+            let key = self.key::<P>(&state?);
+            let Index::Disk(runs) = &mut self.index else { unreachable!("just set") };
+            runs.insert(key, id as u64)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn admit<P: Spec>(&mut self, states: &[P::St], state: &P::St) -> Result<Option<u64>, IndexStop> {
-        let table = self.policy.table;
-        let key = Self::key::<P>(table, state);
+    /// The discovery that holds `key`, None where the index keeps no numbers
+    pub(crate) fn find<P: Spec>(&mut self, states: &States<P>, key: Fp128) -> Result<Option<u64>> {
+        Ok(match &mut self.index {
+            Index::NarrowSet(_) | Index::WideSet(_) => None,
+            Index::Narrow(ids) => ids.get(&key.lo).copied(),
+            Index::Wide(ids) => ids.get(&key).copied(),
+            Index::Disk(runs) => runs.find(key)?,
+            Index::Bitmap(_, ids) | Index::Compact(_, ids) => ids.find::<P>(states, key.lo)?,
+        })
+    }
+
+    /// Whether `state` is new. The caller appends a new state to `states` before it admits
+    /// another
+    pub(crate) fn admit<P: Spec>(&mut self, states: &States<P>, state: &P::St) -> Result<Admitted, IndexStop> {
+        use std::collections::hash_map::Entry;
+        let key = self.key::<P>(state);
         let id = states.len() as u64;
-        let resident = match &self.index {
-            Index::Bitmap(bits) => bits.bytes(),
-            Index::Compact(set) => set.g.bytes(),
-            Index::Narrow(map) => (map.capacity() as u64).saturating_mul(16),
-            Index::Wide(map) => (map.capacity() as u64).saturating_mul(24),
-            Index::Disk(_) => 0,
-        };
-        if !matches!(self.index, Index::Disk(_)) && self.policy.spill.as_ref().is_some_and(|(_, ram)| resident.saturating_add(if self.representatives.is_empty() { 0 } else { id.saturating_mul(8) }) >= *ram) {
-            self.spill::<P>(states)?;
+        if !matches!(self.index, Index::Disk(_)) && self.spill.as_ref().is_some_and(|cfg| self.resident(id) >= cfg.ram) {
+            self.move_to_files::<P>(states)?;
         }
-        let prior = match &mut self.index {
-            Index::Narrow(ids) => if let Some(&old) = ids.get(&key.lo) { Some(old) } else { ids.insert(key.lo, id) },
-            Index::Wide(ids) => if let Some(&old) = ids.get(&key) { Some(old) } else { ids.insert(key, id) },
-            Index::Disk(disk) => disk.admit(key, id, |i| Self::key::<P>(table, &states[i as usize]))?,
-            Index::Bitmap(bits) => {
+        let keyed = |added| if added { Admitted::New } else { Admitted::Repeat(None) };
+        let numbered = |known: Option<u64>| known.map_or(Admitted::New, |old| Admitted::Repeat(Some(old)));
+        let admitted = match &mut self.index {
+            Index::NarrowSet(keys) => keyed(keys.insert(key.lo)),
+            Index::WideSet(keys) => keyed(keys.insert(key)),
+            Index::Narrow(ids) => match ids.entry(key.lo) {
+                Entry::Occupied(old) => Admitted::Repeat(Some(*old.get())),
+                Entry::Vacant(new) => {
+                    new.insert(id);
+                    Admitted::New
+                }
+            },
+            Index::Wide(ids) => match ids.entry(key) {
+                Entry::Occupied(old) => Admitted::Repeat(Some(*old.get())),
+                Entry::Vacant(new) => {
+                    new.insert(id);
+                    Admitted::New
+                }
+            },
+            Index::Disk(runs) => numbered(runs.admit(key, id)?),
+            Index::Bitmap(bits, ids) => {
                 if !bits.key().fingerprints(state.as_ref()[0], key.lo) {
                     return Err(IndexStop::Error(eyre!("invalid dense key")));
                 }
                 match bits.insert(state.as_ref()[0]) {
-                    Insert::Added => None,
-                    Insert::Present => Some(self.representative::<P>(states, key)?),
+                    Insert::Added => {
+                        ids.insert::<P>(states, key.lo)?;
+                        Admitted::New
+                    }
+                    Insert::Present => Admitted::Repeat(ids.find::<P>(states, key.lo)?),
                     Insert::Outside => return Err(IndexStop::Full(CapacityKind::TableFull)),
                 }
             }
-            Index::Compact(set) if set.has(key.lo) => Some(self.representative::<P>(states, key)?),
-            Index::Compact(set) if set.add(key.lo) => None,
-            Index::Compact(_) => {
-                self.spill::<P>(states)?;
+            Index::Compact(set, ids) if set.has(key.lo) => Admitted::Repeat(ids.find::<P>(states, key.lo)?),
+            Index::Compact(set, ids) if set.add(key.lo) => {
+                ids.insert::<P>(states, key.lo)?;
+                Admitted::New
+            }
+            Index::Compact(..) => {
+                self.move_to_files::<P>(states)?;
                 return self.admit::<P>(states, state);
             }
         };
-        if prior.is_none() {
+        if admitted == Admitted::New {
             let level = id - self.level_start;
-            let used = if matches!(self.policy.table, Table::Compact(_)) { level } else { id };
+            let used = match (self.policy.table, &self.spill) {
+                (Table::Automatic | Table::Exact | Table::Wide, _) => id,
+                (Table::Compact(_), None) => level,
+                // the tier takes a level past its level table in parts, the least of them one
+                // state's successors
+                (Table::Compact(_), Some(_)) => id - self.row_start,
+            };
             if self.policy.slots.is_some_and(|n| used >= n.get()) {
                 return Err(IndexStop::Full(CapacityKind::TableFull));
             }
             if self.policy.frontier.is_some_and(|n| level >= n.get()) {
                 return Err(IndexStop::Full(CapacityKind::FrontierFull));
             }
-            if matches!(self.index, Index::Bitmap(_) | Index::Compact(_)) {
-                if states.len() == self.representatives.len().saturating_mul(16) {
-                    let size = self.representatives.len().saturating_mul(2).max(1);
-                    self.representatives = vec![Vec::new(); size];
-                    for (i, s) in states.iter().enumerate() {
-                        self.representatives[Self::bucket(P::fp(s).lo(), size)].push(i);
-                    }
-                }
-                let bucket = Self::bucket(key.lo, self.representatives.len());
-                self.representatives[bucket].push(states.len());
-            }
         }
-        Ok(prior)
-    }
-
-    fn bucket(lo: u64, size: usize) -> usize {
-        (lo ^ (lo >> 32)) as usize & (size - 1)
-    }
-
-    fn representative<P: Spec>(&self, states: &[P::St], key: Fp128) -> Result<u64> {
-        let bucket = Self::bucket(key.lo, self.representatives.len());
-        self.representatives[bucket].iter().copied()
-            .find(|&i| P::fp(&states[i]).lo() == key.lo)
-            .map(|id| id as u64).ok_or_else(|| eyre!("missing discovery for visited key"))
+        Ok(admitted)
     }
 }
 
@@ -2344,11 +2465,14 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
         Self { workers, ready: Default::default() }
     }
 
-    pub(crate) fn prepare<P: Spec<St = St>>(&mut self, remaining: &[St]) {
+    /// Expand the next states of `remaining`, discoveries of the level being expanded, unless
+    /// expanded ones are left
+    pub(crate) fn prepare<P: Spec<St = St>>(&mut self, states: &States<P>, remaining: std::ops::Range<usize>) -> Result<()> {
         use crate::generated::par_chunks_ordered;
         if self.workers > 1 && remaining.len() > 1 && self.ready.is_empty() {
-            let batch = &remaining[..remaining.len().min(self.workers.saturating_mul(32))];
-            self.ready = par_chunks_ordered(&[batch], 1, self.workers, |_: &mut (), _, states| {
+            let end = remaining.end.min(remaining.start + self.workers.saturating_mul(32));
+            let batch = states.range(remaining.start..end).collect::<Result<Vec<_>>>()?;
+            self.ready = par_chunks_ordered(&[&batch], 1, self.workers, |_: &mut (), _, states| {
                 let mut builds = Vec::new();
                 let end = P::ordered_builds(&states[0], &mut |b| {
                     builds.push((b.slot, b.copies, b.outcome, *b.state, b.cursor.to_vec()));
@@ -2357,6 +2481,7 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
                 RecordedRow { builds, end }
             }).into();
         }
+        Ok(())
     }
 
     pub(crate) fn walk<P: Spec<St = St>>(&mut self, parent: &St,

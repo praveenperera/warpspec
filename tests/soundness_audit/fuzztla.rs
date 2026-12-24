@@ -356,15 +356,19 @@ Inv == x = 0";
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-        let trace: Vec<i64> = v["trace"]
-            .as_array()
-            .expect("trace array")
-            .iter()
-            .map(|s| s["vars"]["x"].as_i64().expect("x value"))
-            .collect();
-        assert_eq!(trace, vec![0, 1], "{backend}: {v}");
+        if forces_compiled(backend) {
+            assert_declined(backend, out.status.code(), &v, Decline::Registers);
+        } else {
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            let trace: Vec<i64> = v["trace"]
+                .as_array()
+                .expect("trace array")
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().expect("x value"))
+                .collect();
+            assert_eq!(trace, vec![0, 1], "{backend}: {v}");
+        }
         let (code, text) = tlc(dir.path(), backend, &["TupleRegisterTrace"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(

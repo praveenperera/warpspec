@@ -67,6 +67,7 @@ fn claim_request(gpu: &RunnableGpu) -> Request {
         words: NonZeroU64::new(meta.words as u64).unwrap(),
         deadlock: meta.check_deadlock,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     }
 }

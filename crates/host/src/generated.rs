@@ -6829,7 +6829,7 @@ impl WithModel for ClaimSearch<'_> {
         if request.words.get() != P::words() as u64 || self.model != meta.name {
             bail!("request does not identify the installed model");
         }
-        let mut seen = Discoveries::<P>::new();
+        let mut seen = Discoveries::<P>::new(self.storage)?;
         // `prints` declares the search's prints alone, so Init's come from the model's start
         let outcome = if meta.runtime.is_some_and(|rt| rt.prints || crate::rt::start_prints(rt.start))
             || matches!(meta.init_replay, InitReplay::AllBeforeFirstCheck)
@@ -6859,10 +6859,10 @@ impl WithModel for ClaimSearch<'_> {
         let liveness = seen.liveness.take();
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
+        } else if request.seen_states {
+            SeenStates::Recorded { states: seen.into_words()? }
         } else {
-            SeenStates::Recorded {
-                states: seen.into_words(),
-            }
+            SeenStates::Verify {}
         };
         let arena = meta.intern.map(|h| (h.export)());
         if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {

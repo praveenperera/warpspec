@@ -10,7 +10,7 @@
 //! turn a level's errors into the run's error, and an engine hands it states as packed words
 //! with their fingerprints
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -22,6 +22,12 @@ use self::pio::FileExt;
 use crate::cset;
 use crate::packed::{self, Packer};
 use eyre::{Report, Result, bail, eyre};
+
+mod discoveries;
+mod pages;
+
+pub use discoveries::DiscoveryRuns;
+pub use pages::Pages;
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed
 /// for 0.9, so inserts below this rarely find their buckets full
@@ -421,78 +427,6 @@ impl Drop for Store {
     }
 }
 
-/// Sorted spill runs of discovery numbers. A claim retains its states for
-/// replay, so their numbers can stand for keys of either width on disk
-pub struct DiscoveryRuns<K> {
-    store: Store,
-    pending: BTreeMap<K, u64>,
-    page: Vec<u64>,
-}
-
-impl<K: Copy + Ord> DiscoveryRuns<K> {
-    /// Move the discoveries already in the claim into buffered runs, ordered
-    /// by their full keys without truncating wide fingerprints
-    pub fn new(cfg: &Config, count: u64, key: impl Fn(u64) -> K) -> Result<Self> {
-        let mut runs = Self { store: Store::new(cfg, 1)?, pending: BTreeMap::new(), page: Vec::new() };
-        for id in 0..count {
-            runs.pending.insert(key(id), id);
-            if runs.pending.len() == MIN_PIECE as usize {
-                runs.flush(&key)?;
-            }
-        }
-        runs.flush(&key)?;
-        Ok(runs)
-    }
-
-    fn flush(&mut self, key: &impl Fn(u64) -> K) -> Result<()> {
-        if !self.pending.is_empty() {
-            let mut writer = self.store.writer(self.pending.len() as u64)?;
-            for id in std::mem::take(&mut self.pending).into_values() {
-                writer.push(id)?;
-            }
-            let run = self.store.finish(writer)?;
-            self.store.push_run(run, key)?;
-            self.store.stats.flushes = self.store.stats.flushes.saturating_add(1);
-        }
-        Ok(())
-    }
-
-    /// Buffered batches flushed and runs written to files, including merges
-    pub fn run_counts(&self) -> (u64, u64) {
-        (self.store.stats.flushes, self.store.stats.file_runs)
-    }
-
-    /// Return the original discovery, or buffer the next number for a new
-    /// state. The caller appends that state before the next admission
-    pub fn admit(&mut self, candidate: K, next: u64, key: impl Fn(u64) -> K) -> Result<Option<u64>> {
-        if let Some(&id) = self.pending.get(&candidate) {
-            return Ok(Some(id));
-        }
-        if self.pending.len() == FENCE {
-            self.flush(&key)?;
-        }
-        for run in self.store.runs.iter().rev() {
-            let ids = match &run.at {
-                Place::Ram(ids) => ids.as_slice(),
-                Place::File { file, fence } => {
-                    let Some(block) = fence.partition_point(|&id| key(id) <= candidate).checked_sub(1) else {
-                        continue;
-                    };
-                    let offset = (block * FENCE) as u64;
-                    self.page.resize((run.len - offset).min(FENCE as u64) as usize, 0);
-                    file.read_exact_at(as_bytes_mut(&mut self.page), offset * 8)?;
-                    &self.page
-                }
-            };
-            if let Ok(i) = ids.binary_search_by_key(&candidate, |&id| key(id)) {
-                return Ok(Some(ids[i]));
-            }
-        }
-        self.pending.insert(candidate, next);
-        Ok(None)
-    }
-}
-
 /// The bytes of `w`, in native order
 pub fn as_bytes(w: &[u64]) -> &[u8] {
     // SAFETY: any u64 is 8 initialized bytes, and u8 has alignment 1
@@ -607,18 +541,18 @@ impl Store {
         }
 
         let run = self.finish(w)?;
-        self.push_run(run, &std::convert::identity)
+        self.push_run(run)
     }
 
     /// Adds a finished run, then merges as `add_run` describes
-    fn push_run<K: Ord>(&mut self, run: Run, key: &impl Fn(u64) -> K) -> Result<()> {
+    fn push_run(&mut self, run: Run) -> Result<()> {
         self.runs.push(run);
         while let [.., a, b] = self.runs.as_slice()
             && b.len * 2 >= a.len
         {
             let b = self.runs.pop().expect("two runs");
             let a = self.runs.pop().expect("two runs");
-            let m = self.merge(a, b, key)?;
+            let m = self.merge(a, b)?;
             self.runs.push(m);
         }
 
@@ -664,7 +598,7 @@ impl Store {
     }
 
     /// One run holding the keys of both, each once
-    fn merge<K: Ord>(&mut self, a: Run, b: Run, key: &impl Fn(u64) -> K) -> Result<Run> {
+    fn merge(&mut self, a: Run, b: Run) -> Result<Run> {
         self.stats.merges += 1;
         let mut w = self.writer(a.len + b.len)?;
         let (mut ra, mut rb) = (Reader::new(&a), Reader::new(&b));
@@ -672,7 +606,7 @@ impl Store {
         let mut last = None;
         loop {
             let k = match (x, y) {
-                (Some(p), Some(q)) if key(p) <= key(q) => {
+                (Some(p), Some(q)) if p <= q => {
                     x = ra.next()?;
                     p
                 }
@@ -769,7 +703,7 @@ impl Store {
                 let mut w = self.writer(keys)?;
                 l.read_keys(i, threads, &mut |keys| keys.iter().try_for_each(|&k| w.push(k)))?;
                 let run = self.finish(w)?;
-                self.push_run(run, &std::convert::identity)?;
+                self.push_run(run)?;
                 continue;
             }
 
@@ -2298,25 +2232,6 @@ mod tests {
     /// Runs in memory and in files, merged and looked up, against a set that holds the same
     /// keys; a budget of a few runs puts some of each kind in play
     #[test]
-    fn discovery_runs_preserve_wide_keys_and_original_ids_across_merges() {
-        let key = |id: u64| (id % 3, id.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        for ram in [0, 1 << 20] {
-            let cfg = Config { dir: dir(&format!("discoveries-{ram}")), ram };
-            let mut runs = DiscoveryRuns::new(&cfg, 520, key).unwrap();
-            for id in 520..2200 {
-                assert_eq!(runs.admit(key(id), id, key).unwrap(), None);
-            }
-            assert!(runs.store.stats.merges > 0);
-            assert_eq!(runs.store.stats.file_runs > 0, ram == 0);
-            for id in (0..2200).rev() {
-                assert_eq!(runs.admit(key(id), 2200, key).unwrap(), Some(id));
-            }
-            drop(runs);
-            assert_eq!(cfg.dir.read_dir().unwrap().count(), 0);
-        }
-    }
-
-    #[test]
     fn runs_answer_lookups_like_a_set() {
         for (budget, threads) in [(0, 1), (40_000, 3), (1 << 30, 4)] {
             let cfg = Config { dir: dir(&format!("runs-{budget}")), ram: budget };
@@ -2365,7 +2280,7 @@ mod tests {
             while st.runs.len() > 1 {
                 let b = st.runs.pop().unwrap();
                 let a = st.runs.pop().unwrap();
-                let m = st.merge(a, b, &std::convert::identity).unwrap();
+                let m = st.merge(a, b).unwrap();
                 st.runs.push(m);
             }
 

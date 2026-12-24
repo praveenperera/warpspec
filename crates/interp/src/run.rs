@@ -96,6 +96,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
@@ -1002,6 +1003,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             words: NonZeroU64::new(words).ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
             liveness: (self.phase.started.plan.as_ref()).is_some_and(|plan| !plan.is_vacuous()),
+            seen_states: self.prove_unused::<SeenStates>().is_none(),
             search: if let Some(depth) = self.prog.dfid {
                 claim::Search::Dfid {
                     bound: depth.into(),
@@ -1053,7 +1055,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             .ok_or_else(|| self.rejected())?;
         let claim = matched.claim();
         let value = self.decoder(input);
-        let lookups = self.decode_lookups(registers, seen, value)?;
+        let lookups = self.decode_lookups(registers, seen, self.counts_witness(claim), value)?;
         let states = match packed {
             Some(decode) => {
                 let vars = self.prog.hir.vars.len();
@@ -1142,10 +1144,24 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         }
     }
 
+    /// Whether the claimed search counted a `_POSSIBLE` predicate for certain. Each is asked
+    /// after every constraint of its kind, so a kept state proves it was: any kept state for a
+    /// state predicate, and a kept successor for an action
+    fn counts_witness(&self, claim: &claim::ExitClaim) -> bool {
+        let (roots, _) = claim.history_widths();
+        let kept = match claim.unverified_totals() {
+            ClosingTotals::Bfs(t) => t.distinct,
+            ClosingTotals::Dfid(_) | ClosingTotals::Unavailable => return true,
+        };
+        let written = &self.prog.written_constraints;
+        (written.state.tracks() && kept > 0) || (written.action.tracks() && kept > roots)
+    }
+
     fn decode_lookups(
         &self,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        counts_witness: bool,
         value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
     ) -> Result<Lookups, Stop> {
         let registers = match registers {
@@ -1211,7 +1227,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             if !crate::par::search_uses_impure(&self.m) && *regs != *self.m.regs.borrow() {
                 return Err(self.rejected());
             }
+            // the first predicate counted writes the register, so a search that stopped before
+            // it leaves none
             if self.prog.possible
+                && counts_witness
                 && !regs.contains_key(&Register::Named(
                     self.prog.interner.atom(crate::check::POSSIBLE_REGISTER),
                 ))

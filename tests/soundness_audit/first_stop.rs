@@ -165,9 +165,8 @@ Post == PrintT(_Counts)
 ";
 
 /// TLC (2026.12.05): on x = 1, P raises Assert("first witness fault") BEFORE TLC checks I or
-/// rebuilds the step (where the late Next fault lives): exit 14, 2 / 1 / 0; warpspec must
-/// replay P even when the trace cannot be rebuilt and refuse cleanly (exit 1) rather than
-/// reporting I + rebuild error
+/// rebuilds the step (where the late Next fault lives): exit 14, 2 / 1 / 0, with P's error and
+/// the state before the step, never I and the rebuild's error
 const WITNESS_BEFORE_REBUILD: &str = "---- MODULE WitnessBeforeRebuild ----
 EXTENDS Naturals, TLC, _Possible
 VARIABLE x
@@ -310,40 +309,58 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
     for b in BACKENDS {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY A\n_POSSIBLE Seen Late\n";
         let (code, v) = check(dir.path(), "ActionFirst", ACTION_FIRST, cfg, b);
-        assert_eq!(code, Some(13), "{b}: {v}");
-        assert_eq!(
-            v["violation"],
-            json!({"kind": "action", "property": "A"}),
-            "{b}: {v}"
-        );
-        assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
-        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
-        assert_eq!(
-            v["postcondition"]["printed"],
-            json!(["[Seen |-> 1, Late |-> 0]"]),
-            "{b}: {v}"
-        );
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            assert_eq!(code, Some(13), "{b}: {v}");
+            assert_eq!(
+                v["violation"],
+                json!({"kind": "action", "property": "A"}),
+                "{b}: {v}"
+            );
+            assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["[Seen |-> 1, Late |-> 0]"]),
+                "{b}: {v}"
+            );
+        }
 
-        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE P\n";
-        let (code, v) = check(dir.path(), "PrunedBeforeStop", PRUNED_BEFORE_STOP, cfg, b);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
-        assert_eq!(stopped(&v), json!([3, 2, 0, 2]), "{b}: {v}");
+        let pruning = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE P\n";
+        let (code, v) = check(
+            dir.path(),
+            "PrunedBeforeStop",
+            PRUNED_BEFORE_STOP,
+            pruning,
+            b,
+        );
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            assert_eq!(code, Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+            assert_eq!(stopped(&v), json!([3, 2, 0, 2]), "{b}: {v}");
+        }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n_POSSIBLE Seen Never\n";
         let (code, v) = check(dir.path(), "LaterAction", LATER_ACTION, cfg, b);
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "Small", "{b}: {v}");
-        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
-        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
-        assert_eq!(
-            v["postcondition"]["printed"],
-            json!(["[Seen |-> 1, Never |-> 0]"]),
-            "{b}: {v}"
-        );
+        if forces_compiled(b) {
+            assert_declined(b, code, &v, WITNESS_COUNTER);
+        } else {
+            assert_eq!(code, Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Small", "{b}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["[Seen |-> 1, Never |-> 0]"]),
+                "{b}: {v}"
+            );
+        }
 
-        // the witness search keeps every state, so the compact and spilling stores refuse it
+        // only a compiled search has the compact and spilling stores, and none counts witnesses
         let _ = std::fs::remove_dir_all(&spill);
         let modes: [&[&str]; 2] = [
             &["--compact", "16", "--skip-liveness"],
@@ -364,13 +381,11 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
                 dir.path(),
                 "PrunedBeforeStop",
                 PRUNED_BEFORE_STOP,
-                cfg,
+                pruning,
                 b,
                 mode,
             );
-            assert_eq!(code, Some(1), "{b} {mode:?}: {v}");
-            assert_eq!(v["error"]["kind"], "usage", "{b} {mode:?}: {v}");
-            assert_eq!(v["violation"], Value::Null, "{b} {mode:?}: {v}");
+            assert_declined(&format!("{b} {mode:?}"), code, &v, WITNESS_COUNTER);
         }
     }
 }
@@ -479,11 +494,15 @@ fn same_action_fault_stops_before_printing_the_last_step() {
     ] {
         for b in BACKENDS {
             let (code, v) = check(d, name, tla, cfg, b);
-            assert_eq!(code, Some(12), "{b} {name}: {v}");
-            assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
-            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
-            assert_eq!(v["trace_rebuild"], "assert", "{b} {name}: {v}");
-            assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
+            if forces_compiled(b) {
+                assert_declined(&format!("{b} {name}"), code, &v, WITNESS_COUNTER);
+            } else {
+                assert_eq!(code, Some(12), "{b} {name}: {v}");
+                assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
+                assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
+                assert_eq!(v["trace_rebuild"], "assert", "{b} {name}: {v}");
+                assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
+            }
 
             let dump = d.join(format!("{name}.{b}.trace.json"));
             let _ = std::fs::remove_file(&dump);
@@ -534,19 +553,11 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
                 "{b} WitnessBeforeRebuild: {v}"
             );
         } else {
-            assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild: {v}");
-            assert!(v.get("trace_rebuild").is_none(), "{b}: {v}");
-            assert_eq!(v["result"], "stopped", "{b} WitnessBeforeRebuild: {v}");
-            assert_eq!(v["violation"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
-            assert_eq!(v["trace"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
-            assert_eq!(
-                v["postcondition"]["checked"][0]["outcome"], "failed",
-                "{b} WitnessBeforeRebuild: {v}"
-            );
-            assert_eq!(
-                v["postcondition"]["printed"],
-                json!([]),
-                "{b} WitnessBeforeRebuild: {v}"
+            assert_declined(
+                &format!("{b} WitnessBeforeRebuild"),
+                code,
+                &v,
+                WITNESS_COUNTER,
             );
         }
 
@@ -562,25 +573,23 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
             !text.contains("Invariant I is violated.") && !text.contains("[P |->"),
             "{b} WitnessBeforeRebuild tlc: {text}"
         );
-        if b == AUTO_COLD {
-            assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild tlc: {text}");
-            assert!(
-                text.contains("first witness fault")
-                    && text.contains("State 1:")
-                    && !text.contains("State 2:")
-                    && text.contains("tlc2.tool.EvalException")
-                    && text.contains(
-                        "2 states generated, 1 distinct states found, 0 states left on queue."
-                    ),
-                "{b} WitnessBeforeRebuild tlc: {text}"
-            );
-        } else {
-            assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild tlc: {text}");
-            assert!(
-                text.contains("_POSSIBLE P:") && !text.contains("2 states generated"),
-                "{b} WitnessBeforeRebuild tlc: {text}"
-            );
-        }
+        // a compiled backend that declines leaves the answer to the interpreter
+        assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild tlc: {text}");
+        let (first, rebuilt) = text
+            .split_once("Error: TLC threw an unexpected exception.")
+            .unwrap_or_else(|| panic!("{b} WitnessBeforeRebuild tlc: {text}"));
+        assert!(
+            first.contains("first witness fault")
+                && first.contains("State 1:")
+                && !first.contains("State 2:")
+                && !first.contains("late Next fault")
+                && rebuilt.contains("tlc2.tool.EvalException")
+                && rebuilt.contains("late Next fault")
+                && rebuilt.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue."
+                ),
+            "{b} WitnessBeforeRebuild tlc: {text}"
+        );
 
         let (code, v) = check(
             d,
@@ -589,17 +598,25 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
             cfg,
             b,
         );
-        assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
-        assert_eq!(
-            v["error"]["kind"], "possible_evaluation",
-            "{b} WitnessInitBeforeRebuild: {v}"
-        );
-        assert_eq!(
-            v["violation"],
-            Value::Null,
-            "{b} WitnessInitBeforeRebuild: {v}"
-        );
-        assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
+        if forces_compiled(b) {
+            assert_eq!(code, Some(1), "{b} WitnessInitBeforeRebuild: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{b} WitnessInitBeforeRebuild: {v}"
+            );
+        } else {
+            assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
+            assert_eq!(
+                v["error"]["kind"], "possible_evaluation",
+                "{b} WitnessInitBeforeRebuild: {v}"
+            );
+            assert_eq!(
+                v["violation"],
+                Value::Null,
+                "{b} WitnessInitBeforeRebuild: {v}"
+            );
+            assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
+        }
 
         let (code, text) = crate::support::tlc(d, b, &["WitnessInitBeforeRebuild"]);
         assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild tlc: {text}");
@@ -610,6 +627,77 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
                 && !text.contains("[P |->"),
             "{b} WitnessInitBeforeRebuild tlc: {text}"
         );
+    }
+}
+
+/// A constraint raises on x = 1, then rebuilding that step meets the Assert on x = 2. TLC
+/// (2026.12.07) reports the constraint's error, prints the states before the step and exits by
+/// the class of the rebuild's error, here the same: exit 14, 2 generated, 1 distinct. Where the
+/// classes differ, WarpSpec refuses rather than give the wrong exit
+#[test]
+fn a_constraint_error_whose_step_cannot_be_rebuilt_shows_the_states_before_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, cfg) in [
+        ("RebuildAfterConstraint", "CONSTRAINT C"),
+        ("RebuildAfterAction", "ACTION_CONSTRAINT A"),
+    ] {
+        for (first, answers) in [
+            ("Assert(FALSE, \"first fault\")", true),
+            ("1 \\div 0 = 1", false),
+        ] {
+            let tla = format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+                 Next == x' \\in {{1, 2}} /\\ (x' = 1 \\/ Assert(FALSE, \"late fault\"))\n\
+                 C == x = 0 \\/ {first}\nA == x' # 1 \\/ {first}\n====\n"
+            );
+            let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nCHECK_DEADLOCK FALSE\n");
+            for b in BACKENDS.into_iter().chain(["interp"]) {
+                let at = format!("{b} {name} {first}");
+                let (code, v) = check(dir.path(), name, &tla, &cfg, b);
+                if answers {
+                    assert_eq!(code, Some(14), "{at}: {v}");
+                    assert_eq!(v["result"], "error", "{at}: {v}");
+                    let message = v["error"]["message"].as_str().unwrap_or_default();
+                    assert!(message.contains("first fault"), "{at}: {v}");
+                    assert_eq!(xs(&v), [json!(0)], "{at}: {v}");
+                } else {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                    assert!(v["trace"].is_null() && v["stats"].is_null(), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// No step ever takes P, so no search counts it. TLC (2026.12.07) prints `<<>>` for the counts
+/// and exits 10 after a search that passes, and 255 for a Next that divides by zero first
+#[test]
+fn a_possible_predicate_the_search_never_evaluates_is_unwitnessed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\nCHECK_DEADLOCK FALSE\n";
+    for (name, next, exit) in [
+        ("NoStep", "FALSE /\\ x' = 1", 10),
+        ("NextRaises", "x' = 1 \\div 0", 255),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == {next}\nP == x' = 0\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(dir.path(), name, &tla, cfg, b);
+            assert_eq!(code, Some(exit), "{b} {name}: {v}");
+            if exit == 10 {
+                assert_eq!(v["postcondition"]["printed"], json!(["<<>>"]), "{b}: {v}");
+                assert_eq!(
+                    v["postcondition"]["checked"][0]["outcome"], "false",
+                    "{b}: {v}"
+                );
+            } else {
+                assert_eq!(xs(&v), [json!(0)], "{b} {name}: {v}");
+                assert!(v["postcondition"].is_null(), "{b} {name}: {v}");
+            }
+        }
     }
 }
 
@@ -652,20 +740,19 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
         let src = spec(name);
         for b in BACKENDS {
             let (code, v) = check(d, name, &src, cfg, b);
-            assert_eq!(code, Some(12), "{b} {name}: {v}");
-            assert_eq!(v["result"], "violation", "{b} {name}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{b} {name}: {v}");
-            assert_eq!(
-                v["trace"].as_array().map(Vec::len),
-                Some(2),
-                "{b} {name}: {v}"
-            );
-            assert_eq!(v["trace"][1]["vars"]["x"], 1, "{b} {name}: {v}");
-            assert_eq!(
-                v["postcondition"]["printed"],
-                json!(["<<\"REBUILD-POST\", 0>>"]),
-                "{b} {name}: {v}"
-            );
+            if forces_compiled(b) {
+                assert_declined(&format!("{b} {name}"), code, &v, WITNESS_COUNTER);
+            } else {
+                assert_eq!(code, Some(12), "{b} {name}: {v}");
+                assert_eq!(v["result"], "violation", "{b} {name}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{b} {name}: {v}");
+                assert_eq!(xs(&v), [json!(0), json!(1)], "{b} {name}: {v}");
+                assert_eq!(
+                    v["postcondition"]["printed"],
+                    json!(["<<\"REBUILD-POST\", 0>>"]),
+                    "{b} {name}: {v}"
+                );
+            }
             let (code, text) = crate::support::tlc(d, b, &[name]);
             assert_eq!(code, Some(12), "{b} {name} tlc: {text}");
             assert!(
@@ -686,18 +773,27 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
     let mixed_src = spec("RebuildPruneThenNext");
     for b in BACKENDS {
         let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
-        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
-        assert_eq!(
-            v["trace_rebuild"], "assert",
-            "{b} RebuildPruneThenNext: {v}"
-        );
-        assert_eq!(
-            v["postcondition"],
-            Value::Null,
-            "{b} RebuildPruneThenNext: {v}"
-        );
+        if forces_compiled(b) {
+            assert_declined(
+                &format!("{b} RebuildPruneThenNext"),
+                code,
+                &v,
+                WITNESS_COUNTER,
+            );
+        } else {
+            assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+            assert_eq!(
+                v["trace_rebuild"], "assert",
+                "{b} RebuildPruneThenNext: {v}"
+            );
+            assert_eq!(
+                v["postcondition"],
+                Value::Null,
+                "{b} RebuildPruneThenNext: {v}"
+            );
+        }
         let (code, text) = crate::support::tlc(d, b, &["RebuildPruneThenNext"]);
         assert_eq!(code, Some(12), "{b} RebuildPruneThenNext tlc: {text}");
         assert!(
@@ -861,6 +957,23 @@ P == x' = 0
             );
             assert_eq!(v["trace"][0]["vars"]["x"], 0, "sim {name} {b}: {v}");
         }
+    }
+}
+
+/// TLC's simulator checks a successor's invariants before its CONSTRAINT, so where both fail
+/// on x = 1, TLC (2026.12.07, `-simulate -seed 1`) reports I with both states, exit 12
+#[test]
+fn a_simulated_invariant_comes_before_a_constraint_error_on_the_same_successor() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE SimBoth ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+               Next == x' = 1\nI == x # 1\nC == x = 0 \\/ 1 \\div 0 = 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT I\n";
+    let args = ["--simulate", "--seed", "1"];
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check_with(dir.path(), "SimBoth", tla, cfg, b, &args);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
     }
 }
 

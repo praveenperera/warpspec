@@ -37,6 +37,11 @@ impl WrittenField {
         self.push(None, expr);
     }
 
+    /// Whether any predicate here tracks a `_POSSIBLE` name
+    pub(crate) fn tracks(&self) -> bool {
+        self.0.iter().any(|w| w.name.is_none())
+    }
+
     fn push(&mut self, name: Option<String>, expr: Expr) -> usize {
         self.0.push(Written { name, expr });
         self.0.len() - 1

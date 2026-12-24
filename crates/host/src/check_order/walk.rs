@@ -1,6 +1,6 @@
 //! Walk original builds, without admitting a single state to a visited set
 
-use super::{CheckMode, RowStop, failed_build, pruned_failure, violations};
+use super::{CheckMode, RowStop, failed_build, invariant_check, pruned_failure, violations};
 use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal, par_chunks_ordered};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
@@ -127,11 +127,7 @@ fn behavior<P: Spec>(
                         successors.push(c.step.clone());
                         kept.push(c);
                         checks.into_iter().next().map(|(which, predicate)| {
-                            RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                                which,
-                                fate: Fate::Kept,
-                                predicate,
-                            }))
+                            RowStop::Fault(ExpansionFault::Check(invariant_check(which, Fate::Kept, predicate)))
                         })
                     }
                     BuildOutcome::Pruned { code } => {
@@ -152,9 +148,15 @@ fn behavior<P: Spec>(
                         | RowStop::Encoding(_) => {
                             End::Declined("walk exceeds the compiled encoding")
                         }
+                        // the replay of a walk supplies no class
+                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Unclassified { .. })) => {
+                            End::Declined("missing walk fault evidence")
+                        }
                         RowStop::Fault(failure) => {
+                            // TLC counts the successor a constraint raised on
+                            let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
                             generated = generated
-                                .checked_add(successors.len() as u64)
+                                .checked_add(successors.len() as u64 + raised)
                                 .ok_or_else(|| eyre!("simulation count overflow"))?;
                             End::Failed(WalkEnd::Failure {
                                 path,

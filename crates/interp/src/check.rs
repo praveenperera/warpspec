@@ -22,7 +22,7 @@ use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
 };
-use warpspec_abi::{RaisedKind, ViolationKind};
+use warpspec_abi::{RaisedKind, SiteRef, ViolationKind};
 use warpspec_abi::{search_counts::ClosingTotals, wire::claim};
 use warpspec_tableau::frontend::TableauError;
 
@@ -702,6 +702,15 @@ pub enum NextCause {
 pub enum Pruner {
     Constraint,
     ActionConstraint,
+}
+
+impl Pruner {
+    pub(crate) fn kind(self) -> claim::ConstraintKind {
+        match self {
+            Self::Constraint => claim::ConstraintKind::State,
+            Self::ActionConstraint => claim::ConstraintKind::Action,
+        }
+    }
 }
 
 impl NextCause {
@@ -1510,6 +1519,16 @@ struct ContinueCursor {
     events: usize,
 }
 
+/// What a compiled search made of a successor TLC's replay of the failing step meets
+enum RowStanding {
+    /// It stood for no discovery before the row
+    New,
+    /// It repeated a discovery, whose key the replay of the row has checked
+    CheckedRepeat,
+    /// The search says it repeats this discovery, whose key is still to be checked
+    Repeats(List<Value>),
+}
+
 /// Parent links were indexed on admission
 pub(crate) struct WireReplay {
     integers: crate::IntegerPolicy,
@@ -1589,6 +1608,11 @@ impl WireReplay {
             for row in &h.rows {
                 for e in &row.emissions {
                     add(&e.candidate.state);
+                    if let claim::Admission::Recalled { representative, .. } =
+                        &e.candidate.admission
+                    {
+                        add(representative);
+                    }
                 }
             }
         };
@@ -1610,8 +1634,26 @@ impl WireReplay {
             }
             Terminal::Expansion(e) => {
                 history(&e.history, &mut add);
-                if let claim::ExpansionFault::SuccessorUnassigned { state, .. } = &e.failure {
-                    partial(state, &mut add);
+                match &e.failure {
+                    claim::ExpansionFault::SuccessorUnassigned { state, .. } => {
+                        partial(state, &mut add);
+                    }
+                    claim::ExpansionFault::Check(claim::SuccessorCheck::Unclassified {
+                        later,
+                        ..
+                    }) => {
+                        for next in later {
+                            add(&next.state);
+                            if let claim::Standing::Repeats { representative, .. } = &next.standing
+                            {
+                                add(representative);
+                            }
+                        }
+                    }
+                    claim::ExpansionFault::Deadlock
+                    | claim::ExpansionFault::Next { .. }
+                    | claim::ExpansionFault::Constraint { .. }
+                    | claim::ExpansionFault::Check(_) => {}
                 }
             }
             Terminal::TemporalNext(e) => history(&e.history, &mut add),
@@ -1674,13 +1716,9 @@ impl WireReplay {
         if let SeenInput::Supplied(seen) = &lookups.seen {
             require(seen.len() as u64 == w.expected.distinct)?;
             if let Some(h) = history {
-                for id in 0..seen.len() {
-                    let candidate = match w.claim.discovery(id).ok_or_else(mismatch)? {
-                        claim::Discovery::Root(i) => &h.roots[i],
-                        claim::Discovery::Successor { row, emission } => {
-                            &h.rows[row].emissions[emission].candidate
-                        }
-                    };
+                require(!h.complete() || w.claim.discoveries().count() == seen.len())?;
+                for (_, discovery) in w.claim.discoveries() {
+                    let candidate = discovery.candidate(h).ok_or_else(mismatch)?;
                     require(seen.contains(&w.decode(&candidate.state)?))?;
                 }
             }
@@ -1842,44 +1880,68 @@ impl WireReplay {
         let Some(emission) = row.emissions.get(self.emitted) else {
             return Err(mismatch());
         };
-        let claim::Admission::Seen { discovery } = emission.candidate.admission else {
-            return Ok(None);
-        };
-        let prior = match self
-            .claim
-            .discovery(usize::try_from(discovery).map_err(|_| mismatch())?)
-            .ok_or_else(mismatch)?
-        {
-            claim::Discovery::Root(i) => &history.roots[i],
-            claim::Discovery::Successor { row, emission } => {
-                &history.rows[row].emissions[emission].candidate
+        let (discovery, prior) = match &emission.candidate.admission {
+            &claim::Admission::Seen { discovery } => {
+                let id = usize::try_from(discovery).map_err(|_| mismatch())?;
+                let carried = self.claim.discovery(id).ok_or_else(mismatch)?;
+                let candidate = carried.candidate(history).ok_or_else(mismatch)?;
+                (discovery, &candidate.state)
             }
+            claim::Admission::Recalled {
+                discovery,
+                representative,
+            } => (*discovery, representative),
+            claim::Admission::New
+            | claim::Admission::Pruned
+            | claim::Admission::BeforeInsertion => return Ok(None),
         };
-        Ok(Some((discovery, self.decode(&prior.state)?.into())))
+        Ok(Some((discovery, self.decode(prior)?.into())))
     }
 
-    /// Whether successor `at` of the failing row repeats a discovery, for a diagnostic pass
-    /// over that row. The witness holds only its own path, so most repeats are known only to
-    /// the row's recorded admissions, which the search has already checked
-    fn repeats(&self, at: u64, t: &List<Value>) -> R<bool> {
+    /// What the search made of successor `at` of the failing row, for a diagnostic pass over
+    /// that row. The witness holds only its own path, so most repeats are known only to the
+    /// claim
+    fn standing(&self, at: u64, t: &List<Value>) -> R<RowStanding> {
+        use claim::{ExpansionFault, Standing, SuccessorCheck};
         let history = self.stopped_history()?;
         let row = history.rows.last().ok_or_else(mismatch)?;
-        let Some(item) = usize::try_from(at)
-            .ok()
-            .filter(|&at| at < self.emitted)
-            .and_then(|at| row.emissions.get(at))
-        else {
+        let at = usize::try_from(at).map_err(|_| mismatch())?;
+        let same = |state: &[u64]| {
+            if self.same_words(t.iter(), state)? {
+                return Ok(());
+            }
+            Err(recovery(
+                "a different successor during the call-stack replay",
+            ))
+        };
+        if let Some(item) = row.emissions.get(at).filter(|_| at < self.emitted) {
+            same(&item.candidate.state)?;
+            return Ok(match item.candidate.admission.repeats() {
+                Some(_) => RowStanding::CheckedRepeat,
+                None => RowStanding::New,
+            });
+        }
+        let later = match self.terminal()? {
+            Terminal::Expansion(claim::ExpansionExit {
+                failure: ExpansionFault::Check(SuccessorCheck::Unclassified { later, .. }),
+                ..
+            }) => at
+                .checked_sub(row.emissions.len())
+                .and_then(|at| later.get(at)),
+            _ => None,
+        };
+        let Some(later) = later else {
             return Err(recovery("a successor past the compiled search's evidence"));
         };
-        if !self.same_words(t.iter(), &item.candidate.state)? {
-            return Err(recovery(
-                "a different successor during the call-stack replay",
-            ));
+        same(&later.state)?;
+        match &later.standing {
+            Standing::Repeats { representative, .. } => {
+                Ok(RowStanding::Repeats(self.decode(representative)?.into()))
+            }
+            Standing::New {} => Ok(RowStanding::New),
+            // the replay found that the constraints keep it
+            Standing::Pruned {} => Err(mismatch()),
         }
-        Ok(matches!(
-            item.candidate.admission,
-            claim::Admission::Seen { .. }
-        ))
     }
 
     fn candidate(
@@ -1914,7 +1976,10 @@ impl WireReplay {
                 require(cursor.matches(slot, &item.occurrence)?)?;
                 require(
                     self.same_words(state.values(), &item.candidate.state)?
-                        && item.candidate.admission == admission,
+                        && match item.candidate.admission.repeats() {
+                            Some(of) => admission.repeats() == Some(of),
+                            None => item.candidate.admission == admission,
+                        },
                 )?;
                 self.cursor = cursor;
                 self.emitted += 1;
@@ -1998,7 +2063,8 @@ impl WireReplay {
         };
         let occurrence = match &e.failure {
             claim::ExpansionFault::Next { occurrence, .. }
-            | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. } => occurrence.clone(),
+            | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
+            | claim::ExpansionFault::Constraint { occurrence, .. } => occurrence.clone(),
             _ => return Err(mismatch()),
         };
         require(
@@ -2034,6 +2100,8 @@ impl WireReplay {
             (claim::Predicate::Raised { fault }, Some(r)) => {
                 fault.site == 0 && r.claimed() == Some(fault.raised)
             }
+            // the model kept no class, so the replayed error supplies it
+            (claim::Predicate::Unclassified {}, Some(r)) => r.claimed().is_some(),
             _ => false,
         };
         let matches = match (f, initial, expansion) {
@@ -2065,6 +2133,12 @@ impl WireReplay {
                         },
                     )
             }
+            // the model kept no class, so the replayed error supplies it
+            (
+                Failure::Invariant(k, _, Breach::Error { raised, .. }),
+                _,
+                Some(X::Check(S::Unclassified { which, .. })),
+            ) => check(which, *k, &s.props.invariants[*k].name) && raised.claimed().is_some(),
             (
                 Failure::Property(PropertyKind::Initial, k, _)
                 | Failure::InitPropertyError { k, .. },
@@ -2119,7 +2193,30 @@ impl WireReplay {
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
                 !b.cause.constraint()
                     && b.successor.is_none()
-                    && fault.site == 0
+                    && match warpspec_abi::classify_site(fault.site) {
+                        // a table entry names a check in the compiled code, where the error
+                        // was met and not what it is
+                        SiteRef::EvalError | SiteRef::Table(_) => b.cause != NextCause::Composed,
+                        SiteRef::Composed => {
+                            !matches!(b.cause, NextCause::Module | NextCause::Overflow)
+                        }
+                        SiteRef::Generated
+                        | SiteRef::Incomplete
+                        | SiteRef::Fork
+                        | SiteRef::Truncated
+                        | SiteRef::None => false,
+                    }
+                    && b.raised() == fault.raised
+            }
+            (
+                Failure::Next(b),
+                _,
+                Some(X::Constraint {
+                    constraint, fault, ..
+                }),
+            ) => {
+                b.cause.pruner().map(Pruner::kind) == Some(*constraint)
+                    && b.successor.is_some()
                     && b.raised() == fault.raised
             }
             _ => false,
@@ -2707,7 +2804,7 @@ pub(crate) struct Finalizing {
     interrupted: Cell<Option<PrintedPrefix>>,
 }
 
-/// The exact prefix TLC printed before a recovery error ended its walk
+/// The exact prefix TLC printed before an error evaluating the last step again ended its walk
 #[derive(Clone, Copy)]
 struct PrintedPrefix {
     path: usize,
@@ -4052,10 +4149,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn kept_id(&self, t: &List<Value>, level: u64) -> R<Option<u32>> {
         let held = State::Built(t);
         let derived = self.derived_key(held, level)?;
-        let effective = match &derived.state {
-            Some(built) => State::Built(built),
-            None => held,
-        };
+        let effective = derived.effective(held);
         let hash = derived.hash(held);
         let (nodes, seen) = (&self.nodes, &self.seen);
         let found = match &derived.key {
@@ -4078,10 +4172,7 @@ impl<'m, 'p> Search<'m, 'p> {
         action: impl FnOnce() -> Option<Label>,
         level: u64,
     ) -> R<Admitted> {
-        let effective = match &derived.state {
-            Some(built) => State::Built(built),
-            None => t,
-        };
+        let effective = derived.effective(t);
         let hash = derived.hash(t);
         let (nodes, seen) = (&self.nodes, &self.seen);
         let found = match &derived.key {
@@ -4512,6 +4603,16 @@ impl<'m, 'p> Search<'m, 'p> {
         self.initial_then(progress, Self::expand_levels)
     }
 
+    /// Whether the check deepens iteratively, on its own or in the claim it replays, so that TLC
+    /// computes every initial state before checking the first
+    fn deepens(&self) -> bool {
+        self.dfid.is_some()
+            || self
+                .replay
+                .as_ref()
+                .is_some_and(|w| matches!(w.claim.request().search, claim::Search::Dfid { .. }))
+    }
+
     fn initial_then(
         &mut self,
         progress: &mut dyn FnMut(Progress),
@@ -4539,11 +4640,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // the pool it starts searches Next too unless a worker gave a member up
         let mut init_pool: Option<ParPool> = None;
         let invariants_hold = Cell::new(false);
-        let batch = self.dfid.is_some()
-            || self
-                .replay
-                .as_ref()
-                .is_some_and(|w| matches!(w.claim.request().search, claim::Search::Dfid { .. }));
+        let batch = self.deepens();
         let mut fan = (!batch
             && self.replay.is_none()
             && self.checks == Checks::All
@@ -6665,7 +6762,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 raised: Raised,
             },
         }
-        let batch = self.dfid.is_some();
+        let batch = self.deepens();
         if batch
             && matches!(
                 cause,
@@ -7228,6 +7325,15 @@ impl<'m, 'p> Search<'m, 'p> {
         res
     }
 
+    /// Matches the successor a constraint just raised on, one of action `split`, with the
+    /// claimed one
+    fn failed_constraint(&mut self, split: u64) -> R<()> {
+        match self.replay.as_deref_mut() {
+            Some(w) => w.generation(Some(split)),
+            None => Ok(()),
+        }
+    }
+
     /// Builds the behavior prefix of state records from an initial state to kept state `id`.
     fn trace_records(&self, id: u32) -> R<Vec<Value>> {
         let mut chain = Vec::new();
@@ -7275,10 +7381,12 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {
+                self.failed_constraint(act.split())?;
                 return broken(why, NextCause::ConstraintNotBoolean(by));
             }
             Err((by, fault)) => {
                 let (message, cause) = CheckError::constraint(fault, by)?;
+                self.failed_constraint(act.split())?;
                 return broken(message, cause);
             }
         };
@@ -7310,13 +7418,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 && w.continued.is_none()
                 && let Some((discovery, prior)) = w.prior()?
             {
-                let raw = State::Built(&prior);
-                let prior_key = self.derived_key(raw, depth)?;
-                require(match (&prior_key.key, &derived.key) {
-                    (Some(a), Some(b)) => **a == **b,
-                    (None, None) => t.same_as(&prior),
-                    _ => false,
-                })?;
+                let prior_key = self.derived_key(State::Built(&prior), depth)?;
+                require(derived.same_state(State::Held(t), &prior_key, &prior))?;
                 Went::VerifiedRepeat(discovery)
             } else {
                 let admitted = self.admit(
@@ -7556,7 +7659,8 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok((met, caught))
     }
 
-    // both checkers replay against the states admitted before the original error
+    // both checkers replay against the states admitted before the original error, and what the
+    // pass prints follows the trace in TLC's output, with -continue and without it
     fn replay_actions(
         &mut self,
         i: u32,
@@ -7565,7 +7669,6 @@ impl<'m, 'p> Search<'m, 'p> {
         buf: &mut Vec<Option<Value>>,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
-        let before = m.prints.borrow().len();
         let rng = m.rng_state();
         m.level.set(depth);
         if self.prog.uses_random_search {
@@ -7647,14 +7750,6 @@ impl<'m, 'p> Search<'m, 'p> {
         if self.prog.dfid.is_none() {
             self.stats.queue += queued;
         }
-        // only TLC output includes the call-stack pass after the error traces
-        if !self
-            .cont
-            .as_ref()
-            .is_some_and(crate::diag::ContinueTracker::shows_diagnostics)
-        {
-            m.prints.borrow_mut().truncate(before);
-        }
         Ok((met, caught))
     }
 
@@ -7720,9 +7815,18 @@ impl<'m, 'p> Search<'m, 'p> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
-            let repeated = match self.replay.as_deref() {
-                Some(w) => w.repeats(succ_seq, &t)?,
-                None => false,
+            let standing = match self.replay.as_deref() {
+                Some(w) => w.standing(succ_seq, &t)?,
+                None => RowStanding::New,
+            };
+            let repeated = match standing {
+                RowStanding::New => false,
+                RowStanding::CheckedRepeat => true,
+                RowStanding::Repeats(prior) => {
+                    let prior_key = self.derived_key(State::Built(&prior), depth + 1)?;
+                    require(derived.same_state(State::Built(&t), &prior_key, &prior))?;
+                    true
+                }
             };
             let seen = repeated
                 || matches!(
@@ -7825,11 +7929,14 @@ impl<'m, 'p> Search<'m, 'p> {
         (replay, caught): (Replay, Option<EvaluationDiagnostic>),
         decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
+        // the pass that places the error meets the one that kept the last step from being
+        // rebuilt, but TLC reports the search's own first
+        let rebuilt = decision.rebuild_error.is_none();
         let placed = |message| {
             if let Some(diagnostic) = caught {
                 let fault = diagnostic.fault.clone();
                 self.m.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
-                fault
+                if rebuilt { fault } else { message }
             } else {
                 message
             }
@@ -8314,7 +8421,16 @@ impl<'m, 'p> Search<'m, 'p> {
                     },
                     None => WitnessPlan::None,
                 };
-                let interrupted = matches!(printed, finalization::DisplayEnd::Interrupted(..));
+                // where no action gives the last step again, TLC's printer has no state to show,
+                // but the search's own path is still the counterexample
+                let interrupted = match &printed {
+                    finalization::DisplayEnd::Interrupted(_, failure) => {
+                        failure.kind() != tr::RecoveryFailureKind::NullSuccessor
+                    }
+                    finalization::DisplayEnd::Complete(_) | finalization::DisplayEnd::Exited(_) => {
+                        false
+                    }
+                };
                 let (rows, witness) = printed.into_witness(witness_plan);
                 if interrupted {
                     let shown = rows
@@ -8990,12 +9106,15 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
-        let displayed = match self.finalizing.as_ref().and_then(|f| f.interrupted.get()) {
-            None => path,
+        let (displayed, last) = match self.finalizing.as_ref().and_then(|f| f.interrupted.get()) {
+            None => (path, last),
+            // the recovered path ends at the state a constraint failed on, which `last` holds
+            // and TLC's printer never reached
             Some(prefix)
-                if prefix.path == path.len() && prefix.shown < prefix.path && last.is_none() =>
+                if prefix.path == path.len() + usize::from(last.is_some())
+                    && prefix.shown < prefix.path =>
             {
-                &path[..prefix.shown]
+                (&path[..prefix.shown], None)
             }
             Some(_) => {
                 return Err(Fault::Internal(

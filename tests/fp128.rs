@@ -227,6 +227,7 @@ Next == x' = (x + 1) % 3
         words: package.lir().unwrap().meta.words.try_into().unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     };
     let run = JitRun::new(&package, &request).unwrap();
@@ -308,6 +309,7 @@ Inv == x < 3
         words: package.lir().unwrap().meta.words.try_into().unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: false,
         search: Search::Bfs,
     };
     let run = JitRun::new(&package, &request).unwrap();

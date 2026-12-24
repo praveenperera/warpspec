@@ -1397,7 +1397,8 @@ pub enum Registers {
 pub enum SeenStates {
     /// Representatives in insertion order, without state buffer padding
     Recorded { states: Vec<Vec<u64>> },
-    /// The verifier must establish the original discoveries from the claim
+    /// The verifier must establish the original discoveries from the claim, or the request
+    /// has no lookup that needs them
     Verify {},
     /// Random walks do not use a fingerprint set
     NotTracked {},
@@ -1420,39 +1421,46 @@ pub struct HostExit {
     checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
 }
 
-/// The checked candidates in discovery order, including incomplete Init prefixes
-fn recorded_discoveries(outcome: &warpspec_abi::wire::claim::SearchExit) -> Option<impl Iterator<Item = &Vec<u64>>> {
+/// Whether a claim carries every discovery, and those it carries with their numbers
+type Discovered<'a> = (bool, Vec<(u64, &'a [u64])>);
+
+/// The discoveries a claim carries. None for an outcome that lists no states
+fn recorded_discoveries(claim: &warpspec_abi::wire::claim::ExitClaim) -> Option<Discovered<'_>> {
     use warpspec_abi::wire::claim::{
-        Admission, BfsExit, Candidate, Expansion, ContinueExit, DfidExit, FatalEvent, FinishedCounts, History, SearchExit,
+        Admission, BfsExit, ContinueExit, DfidExit, ExitClaim, FatalEvent, FinishedCounts, History, InitExit, SearchExit,
     };
 
-    fn parts(h: &History) -> (&[Candidate], &[Expansion]) { (&h.roots, &h.rows) }
-    let (roots, rows) = match outcome {
-        SearchExit::Bfs(BfsExit::InitFailure(i)) | SearchExit::Dfid(DfidExit::InitFailure(i)) =>
-            (i.checked.as_slice(), &[][..]),
-        SearchExit::Bfs(BfsExit::ExpansionFailure(e)) | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => parts(&e.history),
-        SearchExit::Bfs(BfsExit::TemporalNext(e)) => parts(&e.history),
-        SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => parts(&e.history),
-        SearchExit::Bfs(BfsExit::Lasso(e)) => parts(&e.history),
-        SearchExit::Bfs(BfsExit::Recorded(h)) => parts(h),
+    fn init(i: &InitExit) -> Discovered<'_> {
+        let new = i.checked.iter().filter(|c| c.admission == Admission::New);
+        (true, new.zip(0..).map(|(c, id)| (id, c.state.as_slice())).collect())
+    }
+    fn listed<'a>(claim: &ExitClaim, h: &'a History) -> Discovered<'a> {
+        let states = claim.discoveries().filter_map(|(id, at)| Some((id, at.candidate(h)?.state.as_slice())));
+        (h.complete(), states.collect())
+    }
+
+    let rows = |h| listed(claim, h);
+    Some(match claim.outcome() {
+        SearchExit::Bfs(BfsExit::InitFailure(i)) | SearchExit::Dfid(DfidExit::InitFailure(i)) => init(i),
+        SearchExit::Bfs(BfsExit::ExpansionFailure(e)) | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::TemporalNext(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::Lasso(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::Recorded(h)) => rows(h),
         SearchExit::Continue(ContinueExit::Finished {
             counts: FinishedCounts::Recorded(h) | FinishedCounts::Unavailable(h), ..
-        }) => parts(h),
+        }) => rows(h),
         SearchExit::Continue(ContinueExit::Interrupted { terminal, .. }) => match terminal.as_ref() {
-            FatalEvent::Init(i) => (i.checked.as_slice(), &[][..]),
-            FatalEvent::Expansion(e) => parts(&e.history),
-            FatalEvent::TemporalNext(e) => parts(&e.history),
-            FatalEvent::SafetyTemporal(e) => parts(&e.history),
-            FatalEvent::Lasso(e) => parts(&e.history),
+            FatalEvent::Init(i) => init(i),
+            FatalEvent::Expansion(e) => rows(&e.history),
+            FatalEvent::TemporalNext(e) => rows(&e.history),
+            FatalEvent::SafetyTemporal(e) => rows(&e.history),
+            FatalEvent::Lasso(e) => rows(&e.history),
         },
         SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Paused(_))
         | SearchExit::Dfid(DfidExit::Finished { .. })
         | SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Simulate(_) => return None,
-    };
-    Some(roots.iter()
-        .chain(rows.iter().flat_map(|row| row.emissions.iter().map(|e| &e.candidate)))
-        .filter(|c| c.admission == Admission::New)
-        .map(|c| &c.state))
+    })
 }
 
 impl HostExit {
@@ -1519,7 +1527,7 @@ impl HostExit {
                     .all(|s| s.len() as u64 == claim.request().words.get() && distinct.insert(s)),
                 "invalid seen states"
             );
-            let discoveries = recorded_discoveries(claim.outcome());
+            let discoveries = recorded_discoveries(&claim);
             let count = match claim.unverified_totals() {
                 ClosingTotals::Bfs(t) => Some(t.distinct),
                 ClosingTotals::Dfid(t) => Some(t.distinct),
@@ -1532,8 +1540,14 @@ impl HostExit {
                 count.is_none_or(|n| n == states.len() as u64),
                 "wrong discovery count"
             );
-            if let Some(expected) = discoveries {
-                ensure!(expected.eq(states), "wrong discovery sequence");
+            if let Some((complete, carried)) = discoveries {
+                ensure!(
+                    (!complete || carried.len() == states.len())
+                        && carried.iter().all(|&(id, state)| {
+                            usize::try_from(id).ok().and_then(|id| states.get(id)).is_some_and(|s| s == state)
+                        }),
+                    "wrong discovery sequence"
+                );
             }
         }
         Ok(Self {

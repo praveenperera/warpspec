@@ -21,6 +21,7 @@ fn request(search: Search) -> Request {
         words: 1.try_into().unwrap(),
         deadlock: false,
         liveness: false,
+        seen_states: false,
         search,
     }
 }

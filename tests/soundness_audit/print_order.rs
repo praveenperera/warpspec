@@ -757,6 +757,19 @@ Next == /\\ PrintT(<<\"exp\", x>>)
             args.extend_from_slice(extra);
             let out = run(&args);
             let v = json(&out);
+            if forces_compiled(b) {
+                let why = match extra {
+                    [] => "shows a set, sequence, record or function",
+                    _ => "continued checks with properties or runtime effects",
+                };
+                assert_eq!(out.status.code(), Some(1), "{b} {extra:?}: {v}");
+                assert_eq!(v["result"], "stopped", "{b} {extra:?}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{b} {extra:?}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(why), "{b} {extra:?}: {v}");
+                assert_eq!(prints(&v), [""; 0], "{b} {extra:?}: {v}");
+                continue;
+            }
             assert_eq!(out.status.code(), Some(75), "{b} {extra:?}: {v}");
             assert_eq!(
                 prints(&v),

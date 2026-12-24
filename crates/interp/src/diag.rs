@@ -395,6 +395,10 @@ impl Graph {
         decode: impl Fn(&[u64]) -> R<Vec<Value>>,
     ) -> R<()> {
         let invalid = || Fault::Internal("a claimed history this run did not make".into());
+        // a coverage report or a dump covers every row the search expanded
+        if !history.complete() {
+            return Err(invalid());
+        }
         let mut states = Vec::new();
         for root in &history.roots {
             if root.admission == claim::Admission::New {
@@ -427,7 +431,9 @@ impl Graph {
                         Went::Seen(states.get(i).ok_or_else(invalid)?)
                     }
                     claim::Admission::Pruned => Went::Pruned,
-                    claim::Admission::BeforeInsertion => return Err(invalid()),
+                    claim::Admission::Recalled { .. } | claim::Admission::BeforeInsertion => {
+                        return Err(invalid());
+                    }
                 };
                 self.step(m, &from, &act.act, to)?;
             }

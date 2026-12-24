@@ -353,6 +353,51 @@ impl BreadthFirst {
             change: ExpansionDelta::default(),
         })
     }
+    /// The cursor before the dequeue of discovery `parent`, a state of `level` past every
+    /// dequeue so far, with `generated` generations and `distinct` discoveries by then. None
+    /// where no search that made this one's dequeues gets there
+    pub fn resume(
+        &self,
+        level: BfsFrontier,
+        parent: u64,
+        generated: u64,
+        distinct: u64,
+    ) -> Option<Self> {
+        let first = level.distinct.checked_sub(level.width.get())?;
+        let dequeued = parent.checked_sub(first)?;
+        let inserted = distinct.checked_sub(level.distinct)?;
+        let change = ExpansionDelta {
+            generated: generated.checked_sub(level.generated)?,
+            inserted,
+            enqueued: inserted,
+        };
+        let here = self.start.distinct.checked_sub(self.start.width.get())? + self.dequeued;
+        let same = level.level == self.start.level;
+        let onward = level.level >= self.start.level
+            && level.initial == self.start.initial
+            && if same {
+                level == self.start
+            } else {
+                // this level's successors are all discovered before the next one starts
+                level.generated >= self.start.generated.checked_add(self.change.generated)?
+                    && first >= self.start.distinct
+                    && level.distinct >= self.start.distinct.checked_add(self.change.inserted)?
+            };
+        let counted = generated >= self.start.generated.checked_add(self.change.generated)?
+            && distinct >= self.start.distinct.checked_add(self.change.inserted)?;
+        let started = dequeued > 0 || change == ExpansionDelta::default();
+        (onward
+            && counted
+            && started
+            && parent >= here
+            && dequeued < level.width.get()
+            && change.inserted <= change.generated)
+            .then_some(Self {
+                start: level,
+                dequeued,
+                change,
+            })
+    }
     /// Width of the level containing the last dequeue
     pub fn width(&self) -> u64 {
         self.start.width.get()
@@ -393,7 +438,8 @@ pub enum VisitEnd {
     Settled,
     /// The last fingerprint was inserted but its check stopped the worker
     Inserted,
-    /// Assignment failed before admission, after exhaustive generation
+    /// The last generated state left a variable unassigned or raised in a constraint, so it
+    /// counts as generated and was never admitted
     Incomplete,
 }
 impl ExpansionDelta {

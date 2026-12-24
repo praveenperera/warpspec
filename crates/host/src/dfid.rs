@@ -101,9 +101,9 @@ impl Iterations {
         use warpspec_abi::wire::claim::Admission;
         let before = self.walk.discoveries();
         for e in &row.emissions {
-            let id = match e.candidate.admission {
+            let id = match &e.candidate.admission {
                 Admission::New => self.walk.discover(),
-                Admission::Seen { discovery } => usize::try_from(discovery)?,
+                Admission::Seen { discovery } | Admission::Recalled { discovery, .. } => usize::try_from(*discovery)?,
                 Admission::Pruned => continue,
                 Admission::BeforeInsertion => color_eyre::eyre::bail!("unfinished depth-first row"),
             };

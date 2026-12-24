@@ -93,6 +93,34 @@ impl StateKey {
             (None, None) => t.hash64(),
         }
     }
+
+    /// State `t` as the search keeps it, its lazy values listed. This is the state every
+    /// comparison without a key reads, since `t` itself can still hold its sets in the order
+    /// its step built them
+    pub(crate) fn effective<'a>(&'a self, t: State<'a>) -> State<'a> {
+        match &self.state {
+            Some(built) => State::Built(built),
+            None => t,
+        }
+    }
+
+    /// Whether the search takes `t`, keyed by `self`, for the state `prior`, keyed by
+    /// `prior_key`
+    pub(crate) fn same_state(
+        &self,
+        t: State<'_>,
+        prior_key: &StateKey,
+        prior: &List<Value>,
+    ) -> bool {
+        match (&self.key, &prior_key.key) {
+            (Some(a), Some(b)) => **a == **b,
+            (None, None) => {
+                let prior = prior_key.state.as_ref().unwrap_or(prior);
+                self.effective(t).same_as(prior)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Fingerprints state `t`, at TLC level `level`, as TLC does to a state it reaches: the key

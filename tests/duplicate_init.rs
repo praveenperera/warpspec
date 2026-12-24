@@ -141,6 +141,7 @@ Keep == {keep}
         words: NonZeroU64::new(meta.words).unwrap(),
         deadlock: true,
         liveness: false,
+        seen_states: true,
         search,
     };
     let run = match invariant {

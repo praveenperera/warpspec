@@ -526,6 +526,7 @@ Inv == x < 2
             words: package.lir().unwrap().meta.words.try_into().unwrap(),
             deadlock: true,
             liveness: false,
+            seen_states: false,
             search: Search::Bfs,
         };
         assert!(dfid::request(request.clone(), 1.try_into().unwrap(), 1_000_000).is_err());
@@ -628,6 +629,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             words: package.lir().unwrap().meta.words.try_into().unwrap(),
             deadlock,
             liveness: false,
+            seen_states: true,
             search: Search::Dfid {
                 bound: depth.try_into().unwrap(),
                 max_set_size: 1_000_000.try_into().unwrap(),
@@ -986,6 +988,82 @@ fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
     }
 }
 
+/// An invariant's error is placed by the next iteration's replay of the parent, which counts
+/// the parent's successors again. A CONSTRAINT's error hides what else its action generates
+/// from a compiled walk, so a forced engine stops with no answer and the default runs the
+/// interpreter. TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`
+#[test]
+fn dfid_places_a_raised_check_alike_on_every_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    // the domain reads x, so the `\E` is one action
+    let whole = "\\E i \\in 1..(IF x = 0 THEN 10 ELSE 1) : x' = i";
+    for (name, next, inv, keep, answers) in [
+        (
+            "DfidInvariantRaises",
+            "\\E i \\in 1..3 : x' = i",
+            "IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE x # 3",
+            None,
+            [(2, 76, 2, 2), (3, 12, 5, 4)],
+        ),
+        (
+            "DfidConstraintRaisesLater",
+            whole,
+            "x # 1",
+            Some("IF x = 2 THEN 1 \\div 0 = 1 ELSE TRUE"),
+            [(2, 12, 11, 2), (3, 12, 11, 2)],
+        ),
+    ] {
+        let spec = dir.path().join(format!("{name}.tla"));
+        let cfg = dir.path().join(format!("{name}.cfg"));
+        let constraint = keep.map_or("", |_| "CONSTRAINT Keep\n");
+        let keep = keep.unwrap_or("TRUE");
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == {next}\nInv == {inv}\nKeep == {keep}\n====\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{constraint}"),
+        )
+        .unwrap();
+        for engine in ["auto", "jit", "rustc", "interp"] {
+            for (bound, exit, generated, distinct) in answers {
+                let (out, v) = dfid(
+                    &[
+                        spec.to_str().unwrap(),
+                        cfg.to_str().unwrap(),
+                        "--cpu",
+                        "--cpu-backend",
+                        engine,
+                    ],
+                    bound,
+                );
+                let at = format!("{name} --dfid {bound} on {engine}: {v}");
+                if !constraint.is_empty() && matches!(engine, "jit" | "rustc") {
+                    assert_eq!(out.status.code(), Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    assert!(v["trace"].is_null() && v["stats"].is_null(), "{at}");
+                    continue;
+                }
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                assert_eq!(v["stats"]["generated"], generated, "{at}");
+                assert_eq!(v["stats"]["distinct"], distinct, "{at}");
+                let xs: Vec<_> = v["trace"]
+                    .as_array()
+                    .expect("a trace")
+                    .iter()
+                    .map(|s| s["vars"]["x"].clone())
+                    .collect();
+                assert_eq!(xs, [0, 1], "{at}");
+            }
+        }
+    }
+}
+
 #[test]
 fn dfid_initial_check_errors_avoid_internal_faults() {
     let dir = tempfile::tempdir().unwrap();
@@ -1028,11 +1106,15 @@ fn dfid_initial_check_errors_avoid_internal_faults() {
     .unwrap();
     std::fs::write(&inv_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
 
-    let (out, v) = dfid(&[inv_spec.to_str().unwrap(), inv_cfg.to_str().unwrap()], 2);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    assert!(v["stats"].is_null(), "{v}");
+    let spec = inv_spec.to_str().unwrap();
+    let cfg = inv_cfg.to_str().unwrap();
+    for cpu in ["auto", "jit", "rustc", "interp"] {
+        let (out, v) = dfid(&[spec, cfg, "--cpu-backend", cpu], 2);
+        assert_eq!(out.status.code(), Some(1), "{cpu}: {v}");
+        assert_eq!(v["result"], "stopped", "{cpu}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{cpu}: {v}");
+        assert!(v["stats"].is_null(), "{cpu}: {v}");
+    }
 
     // initial INVARIANT or PROPERTY error on a CONSTRAINT-pruned state was never stored in the
     // fingerprint set, so TLC's second pass repeats the check and exits 75 with 1/0

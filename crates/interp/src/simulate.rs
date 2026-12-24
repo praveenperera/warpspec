@@ -662,10 +662,7 @@ fn walk<'a>(
                             emission,
                         };
                         if let Some(w) = endpoint {
-                            w.successors
-                                .get(step_emitted as usize)
-                                .ok_or_else(mismatch)?
-                                .verify(m, position, &next_vals)?;
+                            w.successor(m, step_emitted, position, &next_vals)?;
                         }
                         step_emitted += 1;
                         states_generated = states_generated.checked_add(1).ok_or_else(|| {
@@ -816,7 +813,7 @@ fn walk<'a>(
             };
 
             if let Some(w) = endpoint
-                && step_emitted != w.successors.len() as u64
+                && step_emitted != w.generated()
             {
                 return Err(invalid());
             }
@@ -1618,6 +1615,8 @@ enum Claimed {
     Invariant(claim::Check),
     Deadlock,
     Next(Position, warpspec_abi::RaisedKind),
+    /// A constraint raised on the successor there, whose state the claim does not carry
+    Constraint(Position, claim::ConstraintKind, warpspec_abi::RaisedKind),
 }
 
 struct Witness {
@@ -1627,6 +1626,26 @@ struct Witness {
     steps: Vec<Transition>,
     successors: Vec<Transition>,
     end: Claimed,
+}
+
+impl Witness {
+    /// Successors the failing step generated, counting one a constraint raised on
+    fn generated(&self) -> u64 {
+        self.successors.len() as u64 + u64::from(matches!(self.end, Claimed::Constraint(..)))
+    }
+
+    /// Checks successor `at` of the failing step
+    fn successor(&self, m: &Machine<'_>, at: u64, position: Position, state: &[Value]) -> R<()> {
+        match (self.successors.get(at as usize), &self.end) {
+            (Some(claimed), _) => claimed.verify(m, position, state),
+            (None, Claimed::Constraint(claimed, ..))
+                if at == self.successors.len() as u64 && *claimed == position =>
+            {
+                Ok(())
+            }
+            (None, _) => Err(mismatch()),
+        }
+    }
 }
 
 /// Admitted counts and, only on failure, the behavior to replay
@@ -1668,6 +1687,11 @@ impl Evidence {
                     ExpansionFault::Next { occurrence, fault } => {
                         Claimed::Next(occurrence.into(), fault.raised)
                     }
+                    ExpansionFault::Constraint {
+                        occurrence,
+                        constraint,
+                        fault,
+                    } => Claimed::Constraint(occurrence.into(), *constraint, fault.raised),
                     ExpansionFault::Check(SuccessorCheck::Invariant {
                         which,
                         predicate: Predicate::Violated {},
@@ -1755,6 +1779,17 @@ impl Evidence {
                 &mut Vec::new(),
                 Some(&w),
             )?;
+            // the model asks its constraints as it builds a successor, while TLC's simulator
+            // asks its invariants and `[][A]_v` conjuncts first, so on that same successor the
+            // replay may find one of those failing instead
+            let checked_first = matches!(w.end, Claimed::Constraint(..))
+                && matches!(
+                    found.verdict,
+                    Verdict::Violated { .. }
+                        | Verdict::InvariantError { .. }
+                        | Verdict::PropertyViolated { .. }
+                        | Verdict::ActionPropertyError { .. }
+                );
             let matches = match (&found.verdict, &w.end) {
                 (Verdict::Violated { invariant }, Claimed::Init(which)) => {
                     found.stats.initial.is_none() && invariant == which.name.as_str()
@@ -1766,6 +1801,11 @@ impl Evidence {
                 (Verdict::NextError { cause, .. }, Claimed::Next(_, raised)) => {
                     cause.raised_before_deadlock() && cause.raised() == *raised
                 }
+                (Verdict::NextError { cause, .. }, Claimed::Constraint(_, constraint, raised)) => {
+                    cause.pruner().map(Pruner::kind) == Some(*constraint)
+                        && cause.raised() == *raised
+                }
+                (_, Claimed::Constraint(..)) => checked_first,
                 _ => false,
             };
             // replay retained one initial state, not the complete compiled vector
@@ -1777,7 +1817,9 @@ impl Evidence {
             let available = stats.successors().ok_or_else(invalid)?;
             if !matches
                 || found.states.len()
-                    != w.steps.len() + 1 + usize::from(matches!(w.end, Claimed::Invariant(_)))
+                    != w.steps.len()
+                        + 1
+                        + usize::from(checked_first || matches!(w.end, Claimed::Invariant(_)))
                 || available
                     .checked_sub(emissions)
                     .is_none_or(|n| n < stats.total_depth || (stats.completed_walks == 0 && n != 0))
