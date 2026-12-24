@@ -5,10 +5,15 @@ use std::num::NonZeroU64;
 /// Maximum expansion work before a model must use another engine
 pub const NODE_LIMIT: NonZeroU64 = NonZeroU64::new(250_000).unwrap();
 
+/// Maximum work once a model is known to expand within [`NODE_LIMIT`]. Its code is written out
+/// in full for each engine entry, so it may be larger than what its actions expand to
+pub const CODE_LIMIT: NonZeroU64 = NonZeroU64::new(500_000).unwrap();
+
 /// A snapshot of the work already done, including discarded intermediate code
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct NodeBudget {
     used: u64,
+    limit: NonZeroU64,
 }
 
 /// An operation that would exceed the node limit, with its saturating size
@@ -16,14 +21,34 @@ pub struct NodeBudget {
 pub struct BudgetExceeded {
     /// Total work attempted
     pub size: u64,
+    /// The limit it would pass
+    pub limit: NonZeroU64,
+}
+
+impl Default for NodeBudget {
+    fn default() -> Self {
+        NodeBudget {
+            used: 0,
+            limit: NODE_LIMIT,
+        }
+    }
 }
 
 impl NodeBudget {
+    /// The same work, with room for the code of the model it expanded
+    pub fn for_code(self) -> Self {
+        NodeBudget {
+            limit: CODE_LIMIT,
+            ..self
+        }
+    }
+
     /// Reserve work before attaching a subtree or expanding a continuation
     pub fn charge(&mut self, cost: u64) -> Result<(), BudgetExceeded> {
-        if cost > NODE_LIMIT.get() - self.used {
+        if cost > self.limit.get() - self.used {
             return Err(BudgetExceeded {
                 size: self.used.saturating_add(cost),
+                limit: self.limit,
             });
         }
         self.used += cost;
@@ -60,7 +85,7 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
-    use super::{BudgetExceeded, NODE_LIMIT, NodeBudget};
+    use super::{BudgetExceeded, CODE_LIMIT, NODE_LIMIT, NodeBudget};
     use crate::build::{BuildError, ModuleBuilder, StagedVal};
     use crate::interp::Interp;
     use crate::ir::{Int, Ty};
@@ -98,6 +123,17 @@ mod tests {
     }
 
     #[test]
+    fn code_has_more_room_than_expansion() {
+        let mut budget = NodeBudget::default();
+        budget.charge(NODE_LIMIT.get()).unwrap();
+        assert_eq!(budget.charge(1).unwrap_err().limit, NODE_LIMIT);
+        let mut budget = budget.for_code();
+        budget.charge(CODE_LIMIT.get() - NODE_LIMIT.get()).unwrap();
+        let over = budget.charge(1).unwrap_err();
+        assert_eq!((over.size, over.limit), (CODE_LIMIT.get() + 1, CODE_LIMIT));
+    }
+
+    #[test]
     fn branches_and_functions_cannot_reset_the_budget() {
         let mut budget = NodeBudget::default();
         budget.charge(NODE_LIMIT.get() - 6).unwrap();
@@ -119,7 +155,8 @@ mod tests {
         assert_eq!(
             err,
             BuildError::Budget(BudgetExceeded {
-                size: NODE_LIMIT.get() + 1
+                size: NODE_LIMIT.get() + 1,
+                limit: NODE_LIMIT,
             })
         );
         assert_eq!(m.budget().used, NODE_LIMIT.get() - 1);

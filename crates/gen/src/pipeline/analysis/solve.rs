@@ -2,8 +2,8 @@
 //! made on the way
 //!
 //! The solve walks the state graph state by state while every state it meets is canonical
-//! and there are at most [`STATE_LIMIT`] of them: each state's successors, constraints,
-//! invariants and VIEW are evaluated exactly once, as TLC evaluates them. Past either limit
+//! and there are at most [`STATE_LIMIT`] of them, met in [`EXACT_STEPS`]: each state's successors, constraints,
+//! invariants and VIEW are evaluated exactly once, as TLC evaluates them. Past any limit
 //! it keeps one [`Cover`] per variable instead, enumerates the pre-states the covers allow
 //! (generalizing the widest exact cover while there are too many), and repeats until the
 //! kept covers settle, widening each abstract bound that keeps growing after
@@ -47,7 +47,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{ActiveCheck, ActiveConstraint, CompilerInput, TemporalTest};
-use warpspec_value::canon::{CanonValue, Node, Store};
+use warpspec_value::canon::{CanonValue, Node, Sorts, Store};
 
 use super::domain::{Cover, Limits, Lost, Val};
 use super::facts::{Fingerprinted, SetFacts, StateFacts};
@@ -58,6 +58,13 @@ use crate::pipeline::symmetry::Group;
 
 /// States the walk visits one by one before it keeps covers instead
 const STATE_LIMIT: usize = 20_000;
+
+/// Expressions the walk evaluates state by state before it goes over covers, a small part of
+/// all it may evaluate so that what is left settles them
+const EXACT_STEPS: u64 = 3_000_000;
+
+/// Expressions one round over covers may evaluate before it generalizes the widest covers
+const ROUND_STEPS: u64 = 500_000;
 
 /// Pre-states a round enumerates before it reads functions key by key rather than one by one
 const FUNCTION_LIMIT: usize = 32;
@@ -158,6 +165,8 @@ struct Solver<'s, 'p> {
     widened: bool,
     /// Whether the walks before this one left a hidden sort growing long enough to give up on
     settling: bool,
+    /// How many states were expanded
+    expanded: u64,
 }
 
 /// The reachable states of `input`'s check and the proofs made evaluating them
@@ -186,6 +195,7 @@ pub(super) fn solve<'p>(
             read_joined: false,
             widened: false,
             settling: round >= SORT_ROUNDS,
+            expanded: 0,
         };
         let first = s.initial()?;
         s.walk(first)?;
@@ -233,18 +243,14 @@ fn close(
 }
 
 /// A fresh frame for each evaluation keeps LET memos local to that state
-fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
+fn environment<'p>(sorts: &Sorts, frames: &[Capture<'p>]) -> Env<'p> {
     frames.iter().fold(Env::default(), |env, frame| {
         env.push(match frame {
-            // startup admitted each captured value canonical, out of a set held in a class
-            // the analysis does not follow
+            // startup refuses a captured value it did not find normalized, as it does a
+            // definition's value, so each is held as an admitted one is
             Capture::Values(values) => values
                 .iter()
-                .map(|&v| {
-                    let v = Val::Canon(v.clone());
-                    let facts = SetFacts::plain(&v);
-                    Binding::Val(v, facts)
-                })
+                .map(|&v| Binding::Val(Val::Canon(v.clone()), SetFacts::admitted(sorts, v)))
                 .collect(),
             // TLC reads an action or a property through its LETs and keeps none of their values
             Capture::Definitions(group) => (0..group.defs.len())
@@ -252,6 +258,7 @@ fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
                     group,
                     idx,
                     uses: Uses::Own,
+                    settled: false,
                 })
                 .collect(),
         })
@@ -368,13 +375,14 @@ impl<'p> Solver<'_, 'p> {
 
     /// The states `Next` assigns in full from the kept state `pre`
     fn successors(&mut self, pre: &Made) -> R<Vec<Made>> {
+        self.expanded += 1;
         let mut states = Vec::new();
         let mut summary = Summary::default();
         let held = self.explored(pre);
         for action in &self.search.actions {
             let expr = action.root.expr;
             let mut cx = Cx::next(held.clone());
-            cx.env = environment(&action.frames);
+            cx.env = environment(self.input.startup.tree.sorts(), &action.frames);
             let f = self.rules.root().successor(expr, cx)?.complete(expr);
             let proof = f.summary();
             self.rules.prove(expr, proof);
@@ -464,8 +472,8 @@ impl<'p> Solver<'_, 'p> {
     fn invariants(&mut self, held: Vec<(Val, SetFacts)>) -> R<()> {
         for check in &self.search.invariants {
             let mut cx = Cx::state(held.clone());
-            cx.env = environment(&check.frames);
-            let _ = self.rules.root().predicate(check.root.expr, cx)?;
+            cx.env = environment(self.input.startup.tree.sorts(), &check.frames);
+            let _ = self.rules.root().invariant(check.root.expr, cx)?;
         }
         Ok(())
     }
@@ -479,7 +487,7 @@ impl<'p> Solver<'_, 'p> {
     ) -> R<()> {
         for check in checks {
             let mut cx = cx();
-            cx.env = environment(&check.frames);
+            cx.env = environment(self.input.startup.tree.sorts(), &check.frames);
             let e = check.root.expr;
             let f = self.rules.root().predicate(e, cx)?;
             unobserved(e, f.summary())?;
@@ -523,7 +531,7 @@ impl<'p> Solver<'_, 'p> {
         let mut holds = Vec::with_capacity(search.state_atoms.len());
         for atom in &search.state_atoms {
             let mut cx = Cx::state(held.clone());
-            cx.env = environment(&atom.frames);
+            cx.env = environment(self.input.startup.tree.sorts(), &atom.frames);
             holds.push(self.atom(atom.root.test, cx)?);
         }
         for post in std::iter::once(pre).chain(posts) {
@@ -538,7 +546,7 @@ impl<'p> Solver<'_, 'p> {
                     continue;
                 }
                 let mut cx = Cx::step(held.clone(), next.clone());
-                cx.env = environment(&atom.frames);
+                cx.env = environment(self.input.startup.tree.sorts(), &atom.frames);
                 self.atom(test, cx)?;
             }
         }
@@ -748,7 +756,10 @@ impl<'p> Solver<'_, 'p> {
             }
             self.liveness(&pre, &steps)?;
             // every state met so far has its constraint answer recorded once
-            if constraint_holds.len() > STATE_LIMIT || !self.all_exact() {
+            if constraint_holds.len() > STATE_LIMIT
+                || self.rules.steps() > EXACT_STEPS
+                || !self.all_exact()
+            {
                 exact_mode = false;
             }
         }
@@ -785,6 +796,13 @@ impl<'p> Solver<'_, 'p> {
         }
     }
 
+    /// How many pre-states one round may expand, fewer the more each has cost so far
+    fn round_states(&self) -> usize {
+        let each = self.rules.steps() / self.expanded.max(1);
+        let states = usize::try_from(ROUND_STEPS / each.max(1)).unwrap_or(STATE_LIMIT);
+        states.clamp(1, STATE_LIMIT)
+    }
+
     /// Rounds over the kept covers until they settle, then what TLC evaluates on the states
     /// they allow and on every successor of those the constraints discard
     fn rounds(&mut self, kept: Vec<Option<Cover>>) -> R<()> {
@@ -795,8 +813,10 @@ impl<'p> Solver<'_, 'p> {
             return Ok(());
         };
         let mut round = 0;
+        let mut limit;
         loop {
             round += 1;
+            limit = self.round_states();
             if round > MAX_ROUNDS {
                 return gap(
                     next,
@@ -804,7 +824,7 @@ impl<'p> Solver<'_, 'p> {
                 );
             }
             let mut grown: Vec<Option<Cover>> = kept.iter().cloned().map(Some).collect();
-            for pre in pre_states(next, &kept)? {
+            for pre in pre_states(next, &kept, limit)? {
                 let pre = self.joined(pre);
                 for post in self.successors(&pre)? {
                     let Some(kept) = self.constrained_within(&post)? else {
@@ -845,7 +865,7 @@ impl<'p> Solver<'_, 'p> {
         }
         // the settled covers over-approximate the kept states, each of which TLC meets new
         // once, and their successors a constraint discards
-        for pre in pre_states(next, &kept)? {
+        for pre in pre_states(next, &kept, limit)? {
             let pre = self.joined(pre);
             self.settle(&pre, Fate::New)?;
             let mut steps = Vec::new();
@@ -931,18 +951,17 @@ fn holds_somewhere(f: Flow<'_, super::transfer::BooleanResult>) -> bool {
 
 /// The states the covers allow, as a product of each variable's choices: the widest exact
 /// cover of functions is generalized while there are more than [`FUNCTION_LIMIT`], since each
-/// key keeps its own values, and the widest of any kind while there are more than
-/// [`STATE_LIMIT`]
-fn pre_states(at: &Expr, covers: &[Cover]) -> R<Vec<Vec<Val>>> {
+/// key keeps its own values, and the widest of any kind while there are more than `limit`
+fn pre_states(at: &Expr, covers: &[Cover], limit: usize) -> R<Vec<Vec<Val>>> {
     let mut covers = covers.to_vec();
     loop {
         let size = covers
             .iter()
             .try_fold(1usize, |n, c| n.checked_mul(c.width()));
-        if size.is_some_and(|n| n <= FUNCTION_LIMIT) {
+        if size.is_some_and(|n| n <= FUNCTION_LIMIT.min(limit)) {
             break;
         }
-        let few = size.is_some_and(|n| n <= STATE_LIMIT);
+        let few = size.is_some_and(|n| n <= limit);
         let mut order: Vec<usize> = (0..covers.len())
             .filter(|&i| covers[i].width() > 1)
             .collect();
@@ -958,7 +977,7 @@ fn pre_states(at: &Expr, covers: &[Cover]) -> R<Vec<Vec<Val>>> {
                 break;
             }
         }
-        if !coarsened && few {
+        if !coarsened && size.is_some_and(|n| n <= STATE_LIMIT) {
             break;
         }
         if !coarsened {

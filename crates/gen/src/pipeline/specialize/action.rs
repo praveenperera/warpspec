@@ -23,10 +23,11 @@ use crate::pipeline::analysis::{Application, OperatorCall};
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{AfterAssigned, Walk};
 use warpspec_sema::hir::{Bind, Expr, ExprKind, VarId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Reader, ops};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::{Stream, push_frames};
+use super::value::KnownCall;
 use super::{Cover, Fails, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, Generated,
@@ -60,6 +61,21 @@ enum Cont<'a> {
     /// The part of `<<A>>_v` after A: v has another value in the successor, as far as the path
     /// has assigned it, than in the current state
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
+}
+
+/// How many paths of `action` reach the end of the walk, where nothing it does is known only
+/// at run time
+fn found(action: &Action) -> Option<usize> {
+    match action {
+        Action::Disabled => Some(0),
+        Action::Found => Some(1),
+        Action::Choose(alternatives) => alternatives.iter().map(found).sum(),
+        Action::Do(..)
+        | Action::Raise(_)
+        | Action::If { .. }
+        | Action::ForEach { .. }
+        | Action::Generate(_) => None,
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -105,6 +121,10 @@ impl<'a> Spec<'a> {
             let reads = self.applications.domain_reads.get(&e.id());
             for i in 0..self.vars() {
                 let v = VarId::from_index(i);
+                // an ENABLED inside a check already split on this variable
+                if self.current.contains_key(&v) {
+                    continue;
+                }
                 let dynamic_read = self.var_sort(v) == Sort::Dynamic
                     && self
                         .applications
@@ -118,7 +138,7 @@ impl<'a> Spec<'a> {
                     && !values.is_empty()
                 {
                     count = count.saturating_mul(values.len());
-                    if count > 64 {
+                    if count > super::STATE_CASES {
                         return unsupported(
                             "too many current states for static domain enumeration",
                         );
@@ -199,6 +219,73 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// The call `e` of `c` walked as an action, each way it may go in a region of its own
+    fn call_act(
+        &mut self,
+        e: &'a Expr,
+        c: &Callable<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St,
+    ) -> A {
+        let calls = match self.known_calls(e.id(), c, args, env, &st) {
+            Ok(calls) => calls,
+            Err(h) => return self.halted(h),
+        };
+        let Some((last, others)) = calls.split_last() else {
+            return unsupported("a call no arguments reach");
+        };
+        if others.is_empty() {
+            return self.unfold_act(|s| s.act(last.body, &last.env, k, st));
+        }
+        // a constant definition assigns nothing, so all it does is let the path pass, once for
+        // each way its disjunctions let it
+        let probe = Rc::new(Cont::Found);
+        let passes = self.grouped(&calls, |s, call| {
+            let action = s.region(|s| {
+                s.unfold_act(|s| s.act(call.body, &call.env, probe.clone(), st.clone()))
+            });
+            action.ok().and_then(|a| found(&a))
+        });
+        match passes {
+            Ok(Some((tested, last))) => {
+                let mut action = self.passed(last, &k, &st)?;
+                for (cond, times) in tested.into_iter().rev() {
+                    action = Action::If {
+                        cond,
+                        then: Box::new(self.passed(times, &k, &st)?),
+                        els: Box::new(action),
+                    };
+                }
+                return Ok(action);
+            }
+            Ok(None) => {}
+            Err(h) => return self.halted(h),
+        }
+        let run = |s: &mut Self, call: &KnownCall<'a>| {
+            s.region(|s| s.unfold_act(|s| s.act(call.body, &call.env, k.clone(), st.clone())))
+        };
+        let tests: Vec<_> = others.iter().map(|call| self.taken(call)).collect();
+        let mut action = run(self, last)?;
+        for (call, cond) in others.iter().zip(tests).rev() {
+            action = Action::If {
+                cond,
+                then: Box::new(run(self, call)?),
+                els: Box::new(action),
+            };
+        }
+        Ok(action)
+    }
+
+    /// The rest of the path, `times` over
+    fn passed(&mut self, times: usize, k: &Rc<Cont<'a>>, st: &St) -> A {
+        let rest: Result<Vec<_>, _> = (0..times)
+            .map(|_| self.region(|s| s.next_conj(k.clone(), st.clone())))
+            .collect();
+        Ok(choose(rest?))
+    }
+
     fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> A {
         match &*k {
             Cont::Done => self.candidate(st),
@@ -266,12 +353,7 @@ impl<'a> Spec<'a> {
             Application::LazyOperator(call) => {
                 return match call {
                     OperatorCall::Global(op, args) => {
-                        let (body, fenv) = match self.call_frame(&Callable::Global(*op), args, env)
-                        {
-                            Ok(f) => f,
-                            Err(h) => return self.halted(h),
-                        };
-                        self.unfold_act(|s| s.act(body, &fenv, k, st))
+                        self.call_act(e, &Callable::Global(*op), args, env, k, st)
                     }
                     OperatorCall::Local(slot, args) => match lookup(env, *slot) {
                         Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
@@ -281,20 +363,9 @@ impl<'a> Spec<'a> {
                             self.unfold_act(|s| s.act(&def.body, &at, k, st))
                         }
                         Some((Bound::Let(def), at)) => {
-                            let (body, fenv) =
-                                match self.call_frame(&Callable::Let(def, at), args, env) {
-                                    Ok(f) => f,
-                                    Err(h) => return self.halted(h),
-                                };
-                            self.unfold_act(|s| s.act(body, &fenv, k, st))
+                            self.call_act(e, &Callable::Let(def, at), args, env, k, st)
                         }
-                        Some((Bound::Op(c), _)) => {
-                            let (body, fenv) = match self.call_frame(&c, args, env) {
-                                Ok(f) => f,
-                                Err(h) => return self.halted(h),
-                            };
-                            self.unfold_act(|s| s.act(body, &fenv, k, st))
-                        }
+                        Some((Bound::Op(c), _)) => self.call_act(e, &c, args, env, k, st),
                         Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => {
                             self.act(x, &xenv, k, st)
                         }
@@ -675,39 +746,95 @@ impl<'a> Spec<'a> {
             Ok(s) => s,
             Err(h) => return self.halted(h),
         };
-        match super::value::all_static(&sets) {
-            Some(statics) => {
-                let contexts = match self.contexts(&statics) {
-                    Ok(c) => c,
-                    Err(h) => return self.halted(h),
-                };
-                let mut alts = Vec::with_capacity(contexts.len());
-                for ctx in contexts {
-                    alts.push(self.region(|s| {
-                        let frames = match s.bind_frames(binds, &ctx, id) {
-                            Ok(f) => f,
-                            Err(h) => return s.halted(h),
-                        };
-                        let benv = push_frames(env, frames);
-                        s.act(body, &benv, k.clone(), st.clone())
-                    })?);
-                }
-                Ok(choose(alts))
+        let contexts = match super::value::all_static(&sets) {
+            Some(statics) => match self.contexts(&statics) {
+                Ok(c) => Some(c),
+                Err(h) => return self.halted(h),
+            },
+            None if binds.iter().any(|b| b.tuple) => {
+                return unsupported("a tuple bound over a set known only at run time");
             }
             None => {
-                if binds.iter().any(|b| b.tuple) {
-                    return unsupported("a tuple bound over a set known only at run time");
+                let mixed = |s: &CoreVal| match s {
+                    CoreVal::Dynamic(_, Sort::Set(e)) => matches!(**e, Sort::Variants(_)),
+                    CoreVal::Dynamic(..) | CoreVal::Static(_) => false,
+                };
+                let limit = match sets.iter().any(mixed) {
+                    true => super::MIXED_CONTEXTS,
+                    false => super::STATE_CONTEXTS,
+                };
+                self.listed_contexts(&sets, limit)
+            }
+        };
+        let Some(contexts) = contexts else {
+            let (plan, benv) = self.plan(sets.into_iter().map(Domain::Set).collect(), env);
+            self.loops += 1;
+            let r = self.region(|s| s.act(body, &benv, k, st));
+            self.loops -= 1;
+            return Ok(Action::ForEach {
+                plan,
+                body: Box::new(r?),
+            });
+        };
+        let mut alts = Vec::with_capacity(contexts.len());
+        for ctx in contexts {
+            alts.push(self.region(|s| {
+                let held = s.holds_context(&sets, &ctx);
+                let walk = |s: &mut Self| {
+                    let frames = match s.bind_frames(binds, &ctx, id) {
+                        Ok(f) => f,
+                        Err(h) => return s.halted(h),
+                    };
+                    s.act(body, &push_frames(env, frames), k.clone(), st.clone())
+                };
+                match static_bool(&held) {
+                    Some(true) => walk(s),
+                    Some(false) => Ok(Action::Disabled),
+                    None => Ok(Action::If {
+                        cond: held,
+                        then: Box::new(s.region(walk)?),
+                        els: Box::new(Action::Disabled),
+                    }),
                 }
-                let (plan, benv) = self.plan(sets.into_iter().map(Domain::Set).collect(), env);
-                self.loops += 1;
-                let r = self.region(|s| s.act(body, &benv, k, st));
-                self.loops -= 1;
-                Ok(Action::ForEach {
-                    plan,
-                    body: Box::new(r?),
-                })
+            })?);
+        }
+        Ok(choose(alts))
+    }
+
+    /// The contexts of `sets` in enumeration order where the layout lists the few members each
+    /// may hold, at most `limit` of them
+    pub(super) fn listed_contexts(
+        &self,
+        sets: &[CoreVal],
+        limit: usize,
+    ) -> Option<Vec<Vec<CanonValue>>> {
+        let dims = (sets.iter())
+            .map(|s| match s {
+                CoreVal::Static(c) => ops::set_members(&Reader, c, "enumeration").ok(),
+                CoreVal::Dynamic(..) => self.b.known_members(s).map(|m| &m[..]),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let rows = ops::product_rows(dims, limit, "the contexts of a bound");
+        Some(rows.ok()?.collect())
+    }
+
+    /// Whether each set known only at run time holds its member in the context `ctx`
+    pub(super) fn holds_context(&mut self, sets: &[CoreVal], ctx: &[CanonValue]) -> CoreVal {
+        let mut held = self.bool(true);
+        for (set, x) in sets.iter().zip(ctx) {
+            if matches!(set, CoreVal::Dynamic(..)) {
+                let x = CoreVal::Static(x.clone());
+                let member = CoreExpr::Binary(CoreBinOp::In, x, set.clone());
+                let member = self.b.bind(member, Sort::Bool);
+                held = match static_bool(&held) {
+                    Some(_) => member,
+                    None => self
+                        .b
+                        .bind(CoreExpr::Binary(CoreBinOp::And, held, member), Sort::Bool),
+                };
             }
         }
+        held
     }
 
     /// `\A` in an action: TLC enumerates every context, binding its tuples, then walks the

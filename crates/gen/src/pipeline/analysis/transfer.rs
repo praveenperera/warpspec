@@ -27,7 +27,7 @@ use std::rc::Rc;
 use warpspec_sema::evaluation::{
     AfterAssigned, Constructor, Entry, FunctionTarget, JavaOperator, Walk,
 };
-use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{
@@ -37,7 +37,9 @@ use warpspec_value::canon::{
 use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::Division;
 
-use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Keyed, Keys, Lazy, POSITION_LIMIT, Val};
+use super::domain::{
+    Cover, EXACT_LIMIT, INT_MAX, INT_MIN, Iv, Keyed, Keys, Lazy, POSITION_LIMIT, Val,
+};
 use super::facts::{Behind, Delegates, Listing, Powersets, SetFacts, Shown, is_set};
 use super::proof::{Operation, Unproven};
 use crate::pipeline::types::{DeclineReason, EffectSummary};
@@ -73,6 +75,8 @@ pub(crate) enum Halt {
     Unproven { expr: ExprId, why: Unproven },
     /// What the SYMMETRY's images of a state's values have no compiled form for
     Symmetry(DeclineReason),
+    /// Nothing shows that the calls of the recursive definition `name` end
+    Recursion { name: String },
 }
 
 /// A step of the analysis, or why it stops
@@ -168,6 +172,8 @@ pub(crate) enum Binding<'p> {
         group: &'p LetGroup,
         idx: usize,
         uses: Uses,
+        /// Whether every global operator it applies gives one value for one state and arguments
+        settled: bool,
     },
     /// An operator handed to an operator parameter
     Op(Closure<'p>),
@@ -214,30 +220,51 @@ impl<'p> Env<'p> {
     /// These frames with one more holding `slots`
     pub fn push(&self, slots: Vec<Binding<'p>>) -> Env<'p> {
         let n = slots.len();
-        let stable = slots
-            .iter()
-            .map(|b| match b {
+        let mut stable: Vec<bool> = Vec::with_capacity(n);
+        for slot in &slots {
+            stable.push(match slot {
                 Binding::Val(..) => true,
-                Binding::Def { group, idx, .. } => {
+                Binding::Def {
+                    group,
+                    idx,
+                    settled,
+                    ..
+                } => {
                     let def = &group.defs[*idx];
-                    def.memo
-                        || def.memo_with(|s| {
-                            let Some(depth) = s.depth.checked_sub(1) else {
-                                return false;
-                            };
-                            self.lookup(LocalSlot { depth, idx: s.idx })
-                                .is_some_and(|(_, env)| env.stable(s.idx as usize))
-                        })
+                    let of = |s: LocalSlot| match s.depth.checked_sub(1) {
+                        // a definition reads the ones before it in its own frame
+                        None => stable.get(s.idx as usize) == Some(&true),
+                        Some(depth) => self
+                            .lookup(LocalSlot { depth, idx: s.idx })
+                            .is_some_and(|(_, env)| env.stable(s.idx as usize)),
+                    };
+                    def.memo || def.memo_with(of, *settled)
                 }
-                Binding::Deferred { .. } | Binding::Op(_) => false,
-            })
-            .collect();
+                // an argument that only names a stable binding reads nothing else
+                Binding::Deferred { e, env } => {
+                    if let ExprKind::Local(s) = &e.kind {
+                        (env.lookup(*s)).is_some_and(|(_, frames)| frames.stable(s.idx as usize))
+                    } else {
+                        matches!(e.kind, ExprKind::Lit(_) | ExprKind::Const(_))
+                    }
+                }
+                Binding::Op(_) => false,
+            });
+        }
         Env(Some(Rc::new(Frame {
             stable,
             slots,
             parent: self.clone(),
             memo: RefCell::new(vec![None; n]),
         })))
+    }
+
+    /// These frames with the innermost one holding `slots` instead
+    pub fn replaced(&self, slots: Vec<Binding<'p>>) -> Env<'p> {
+        match &self.0 {
+            Some(f) => f.parent.push(slots),
+            None => self.push(slots),
+        }
     }
 
     /// What slot `s` holds, with the frames from the one holding it outwards
@@ -405,6 +432,119 @@ impl Guards {
             })
             .collect();
         Guards((!all.is_empty()).then(|| Rc::new(all)))
+    }
+}
+
+/// The counts of a function a Bags method takes
+#[derive(Clone, Copy)]
+struct Counts {
+    bounds: Bounds,
+    /// Some key surely holds no positive integer
+    unfit: bool,
+}
+
+/// What integers the counts of a function are
+#[derive(Clone, Copy)]
+enum Bounds {
+    /// It has no key, and so no count
+    Empty,
+    /// Every one is an integer of this interval
+    Within(Iv),
+    /// Some may be no integer
+    Unknown,
+}
+
+impl Counts {
+    const NONE: Counts = Counts {
+        bounds: Bounds::Empty,
+        unfit: false,
+    };
+    const UNKNOWN: Counts = Counts {
+        bounds: Bounds::Unknown,
+        unfit: false,
+    };
+
+    fn of(v: &Val) -> Counts {
+        match v {
+            Val::Canon(c) => Keyed::of(c).map_or(Counts::UNKNOWN, |k| Counts::held(k.vals())),
+            Val::Keyed(k) => Counts::held(k.vals()),
+            Val::Seq { elem: None, .. } => Counts::NONE,
+            Val::Seq {
+                len,
+                elem: Some(elem),
+            } => {
+                let one = Counts::at(elem);
+                Counts {
+                    // a sequence that may be empty surely holds no element
+                    unfit: one.unfit && len.min() >= 1,
+                    ..one
+                }
+            }
+            Val::Int(_) | Val::Set { .. } | Val::Atoms(_) | Val::Lazy(_) => Counts::UNKNOWN,
+        }
+    }
+
+    /// The counts of a function with a key for each of `vals`, which covers its value
+    fn held(vals: &[Cover]) -> Counts {
+        vals.iter()
+            .map(Counts::at)
+            .fold(Counts::NONE, |a, b| Counts {
+                bounds: match (a.bounds, b.bounds) {
+                    (Bounds::Empty, x) | (x, Bounds::Empty) => x,
+                    (Bounds::Within(x), Bounds::Within(y)) => Bounds::Within(x.join(y)),
+                    (Bounds::Unknown, _) | (_, Bounds::Unknown) => Bounds::Unknown,
+                },
+                unfit: a.unfit || b.unfit,
+            })
+    }
+
+    /// The count `c` covers
+    fn at(c: &Cover) -> Counts {
+        let integers = |vs: &[CanonValue]| -> Vec<Option<i64>> {
+            let int = |v: &CanonValue| match v.node() {
+                Node::Int(n) => Some(i64::from(n)),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            };
+            vs.iter().map(int).collect()
+        };
+        match c {
+            Cover::Int(iv) => Counts {
+                bounds: Bounds::Within(*iv),
+                unfit: iv.max() < 1,
+            },
+            Cover::Exact(vs) => {
+                let ns = integers(vs);
+                Counts {
+                    bounds: match (
+                        ns.iter().all(Option::is_some),
+                        Iv::enclosing(ns.iter().copied().flatten()),
+                    ) {
+                        (true, Some(iv)) => Bounds::Within(iv),
+                        (true | false, _) => Bounds::Unknown,
+                    },
+                    unfit: ns.iter().all(|n| n.is_none_or(|n| n < 1)),
+                }
+            }
+            Cover::Atoms(_) | Cover::Set { .. } | Cover::Seq { .. } | Cover::Keyed(_) => Counts {
+                bounds: Bounds::Unknown,
+                unfit: true,
+            },
+        }
+    }
+
+    /// Whether every count is a positive integer
+    fn positive(self) -> bool {
+        match self.bounds {
+            Bounds::Empty => true,
+            Bounds::Within(iv) => iv.min() >= 1,
+            Bounds::Unknown => false,
+        }
     }
 }
 
@@ -809,6 +949,14 @@ impl<'p, T> Flow<'p, T> {
         s
     }
 
+    /// The value of each returning path, and how it is held
+    pub fn held(&self) -> impl Iterator<Item = (&T, SetFacts)> {
+        self.0.iter().filter_map(|o| match o {
+            Outcome::Return(v, _, facts) => Some((v, *facts)),
+            Outcome::Fault(..) | Outcome::Prune(_) => None,
+        })
+    }
+
     /// The step as it ends on a path that had performed `base` before it
     pub fn after(self, base: EffectSummary) -> Self {
         Flow(
@@ -1124,6 +1272,25 @@ pub(crate) struct NormalizedMembers(Vec<CanonValue>);
 impl NormalizedMembers {
     pub fn members(&self) -> &[CanonValue] {
         &self.0
+    }
+}
+
+/// Every member a finite set may have, in the same order
+pub(crate) struct PossibleMembers {
+    all: Rc<NormalizedMembers>,
+    /// Whether the set has every one of them in every state
+    pub certain: bool,
+}
+
+impl PossibleMembers {
+    pub fn all(&self) -> &[CanonValue] {
+        self.all.members()
+    }
+}
+
+impl From<Rc<NormalizedMembers>> for PossibleMembers {
+    fn from(all: Rc<NormalizedMembers>) -> Self {
+        PossibleMembers { all, certain: true }
     }
 }
 
@@ -1970,7 +2137,16 @@ impl<'a> Kit<'a> {
     fn cover_sort(&self, c: &Cover) -> Option<SortId> {
         let sorts = self.tree.sorts();
         match c {
-            Cover::Exact(vs) | Cover::Atoms(vs) => sorts.join_all(vs.iter().map(CanonValue::sort)),
+            Cover::Exact(vs) | Cover::Atoms(vs) => {
+                // many values share few sorts, each of whose joins is looked up
+                let mut distinct: Vec<SortId> = Vec::new();
+                for v in vs {
+                    if !distinct.contains(&v.sort()) {
+                        distinct.push(v.sort());
+                    }
+                }
+                sorts.join_all(distinct)
+            }
             Cover::Int(_) => Some(SortId::INT),
             Cover::Set { elem: None, .. } => Some(SortId::EMPTY_SET),
             Cover::Set { elem: Some(e), .. } => Some(sorts.set(self.cover_sort(e)?)),
@@ -2247,6 +2423,23 @@ impl<'a> Kit<'a> {
                 Ok(Flow::fault(at, &cx))
             }
         }
+    }
+
+    /// The members of a set known only by its size: some of the values that cover them, none
+    /// where those are not listed
+    pub fn possible_members(&self, card: Iv, elem: Option<&Cover>) -> Option<PossibleMembers> {
+        let listed = match elem {
+            Some(elem) => elem.listed(self.tree, EXACT_LIMIT)?,
+            None => Vec::new(),
+        };
+        let all = self.tree.set(listed).ok()?;
+        let Node::Set(all) = all.node() else {
+            return None;
+        };
+        Some(PossibleMembers {
+            certain: i64::try_from(all.len()) == Ok(card.min()),
+            all: Rc::new(NormalizedMembers(all.to_vec())),
+        })
     }
 
     /// The members of the domain of a construct TLC builds lazily (a set filter, a function
@@ -4221,26 +4414,118 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// Whether TLC converts `v`, the operand of a Bags operator, before its source body runs:
-    /// `SetToBag` takes a set and `BagToSet` a function, a sequence and a record included
-    pub fn bag_operand(&self, at: &Expr, check: BagCheck, v: &Val) -> R<bool> {
-        let (set, function) = match v {
-            Val::Canon(c) => match c.node() {
-                Node::Set(_) => (true, false),
-                Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => (false, true),
-                Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => (false, false),
-            },
-            Val::Set { .. } => (true, false),
-            Val::Seq { .. } | Val::Keyed(_) => (false, true),
-            Val::Int(_) | Val::Atoms(_) => (false, false),
-            Val::Lazy(_) => return gap(at, "a Bags operator on a set TLC holds unconverted"),
+    /// Whether the operands `vs` pass the checks the Java method of the Bags operator `check`
+    /// makes before the source body gives its result, or fail them on every path here. A bag is
+    /// a function, sequences and records included, and `\oplus` adds positive counts alone;
+    /// counts that may pass or fail, or whose casts or differences may, have no plan
+    pub fn bag_operands(&self, at: &Expr, check: BagCheck, vs: &[(Val, SetFacts)]) -> R<bool> {
+        let unplanned = || gap(at, super::unplanned(check.method()));
+        let function = |v: &Val| match v {
+            Val::Canon(c) => Ok(matches!(
+                c.node(),
+                Node::Seq(_) | Node::Rec(_) | Node::Fun(_)
+            )),
+            Val::Seq { .. } | Val::Keyed(_) => Ok(true),
+            Val::Int(_) | Val::Atoms(_) | Val::Set { .. } => Ok(false),
+            Val::Lazy(_) => gap(at, "a Bags operator on a set TLC holds unconverted"),
         };
-        match check {
-            BagCheck::Set => Ok(set),
-            BagCheck::Function => Ok(function),
-            BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
-                gap(at, "a Bags operator without a proven operand plan")
+        match (check, vs) {
+            (BagCheck::Set, [(s, _)]) => match s {
+                Val::Canon(c) => Ok(matches!(c.node(), Node::Set(_))),
+                Val::Set { .. } => Ok(true),
+                Val::Int(_) | Val::Atoms(_) | Val::Seq { .. } | Val::Keyed(_) => Ok(false),
+                Val::Lazy(_) => gap(at, "a Bags operator on a set TLC holds unconverted"),
+            },
+            (BagCheck::Function, [(f, _)]) | (BagCheck::Member | BagCheck::Copies, [_, (f, _)]) => {
+                function(f)
             }
+            (BagCheck::Sum, [(a, _), (b, _)]) => {
+                if !function(a)? || !function(b)? {
+                    return Ok(false);
+                }
+                let (a, b) = (Counts::of(a), Counts::of(b));
+                if a.unfit || b.unfit {
+                    return Ok(false);
+                }
+                match a.positive() && b.positive() {
+                    true => Ok(true),
+                    false => unplanned(),
+                }
+            }
+            (BagCheck::Difference, [(a, _), (b, _)]) => {
+                if !function(a)? || !function(b)? {
+                    return Ok(false);
+                }
+                match (Counts::of(a).bounds, Counts::of(b).bounds) {
+                    (Bounds::Empty, _) | (Bounds::Within(_), Bounds::Empty) => Ok(true),
+                    // Java wraps a difference past its integers
+                    (Bounds::Within(x), Bounds::Within(y))
+                        if x.min().saturating_sub(y.max()) >= INT_MIN
+                            && x.max().saturating_sub(y.min()) <= INT_MAX =>
+                    {
+                        Ok(true)
+                    }
+                    (Bounds::Within(_) | Bounds::Unknown, _) => unplanned(),
+                }
+            }
+            _ => unplanned(),
+        }
+    }
+
+    /// What the source body `v` of the Bags operator `check` gives, as its Java method returns
+    /// it: the counts of a bag it builds are positive, and `CopiesIn` gives an integer alone
+    pub fn bag_result<'p>(
+        &self,
+        at: &Expr,
+        check: BagCheck,
+        v: Val,
+        facts: SetFacts,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let v = match check {
+            BagCheck::Sum | BagCheck::Difference => self.positive(v),
+            BagCheck::Copies => match &v {
+                Val::Int(_) => v,
+                Val::Canon(c) if matches!(c.node(), Node::Int(_)) => v,
+                Val::Canon(_)
+                | Val::Seq { .. }
+                | Val::Set { .. }
+                | Val::Keyed(_)
+                | Val::Atoms(_)
+                | Val::Lazy(_) => return gap(at, super::unplanned(check.method())),
+            },
+            BagCheck::Set
+            | BagCheck::Function
+            | BagCheck::Member
+            | BagCheck::Image
+            | BagCheck::Subset
+            | BagCheck::Union => v,
+        };
+        Ok(self.bound(&v, facts, cx))
+    }
+
+    /// The functions `v` whose every count is positive
+    fn positive(&self, v: Val) -> Val {
+        let sides = Sides::of(IntCmp::Ge, Iv::closed(1, 1));
+        let within = |c: &Cover| self.cover_within(c, &[], false, sides);
+        match v {
+            Val::Keyed(k) => {
+                let vals = k.vals().iter().map(within).collect();
+                self.settled(Val::Keyed(Rc::new(Keyed::new(k.keys().clone(), vals))))
+            }
+            Val::Seq {
+                len,
+                elem: Some(elem),
+            } => Val::Seq {
+                len,
+                elem: Some(Rc::new(within(&elem))),
+            },
+            v @ (Val::Canon(_)
+            | Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Set { .. }
+            | Val::Atoms(_)
+            | Val::Lazy(_)) => v,
         }
     }
 
@@ -5236,6 +5521,7 @@ impl<'a> Kit<'a> {
         at: &Expr,
         forall: bool,
         bodies: Vec<Flow<'p, BooleanResult>>,
+        certain: bool,
         cx: Cx<'p>,
     ) -> Flow<'p, Val> {
         let mut effects = EffectSummary::default();
@@ -5263,6 +5549,11 @@ impl<'a> Kit<'a> {
             proved = each.map_or(proved.clone(), |g| proved.meet(&g));
             some_decides |= decides;
             all_continue &= continues;
+        }
+        if !certain {
+            // the members that decide may be absent, and with them what the others prove
+            all_continue = true;
+            proved = cx.guards.clone();
         }
         let cx = cx.effect(effects);
         let out = match fault {
@@ -5292,6 +5583,7 @@ impl<'a> Kit<'a> {
         &self,
         at: &Expr,
         bodies: Vec<(CanonValue, Flow<'p, BooleanResult>)>,
+        certain: bool,
         cx: Cx<'p>,
     ) -> Flow<'p, Val> {
         let mut effects = EffectSummary::default();
@@ -5305,7 +5597,8 @@ impl<'a> Kit<'a> {
             let ends = b.len();
             let holds: Vec<bool> = b.returns().map(|(r, _)| r.holds()).collect();
             // only a predicate that ends every path TRUE settles the choice in every state
-            sure |= !s.may_fault
+            sure |= certain
+                && !s.may_fault
                 && !holds.is_empty()
                 && holds.len() == ends
                 && holds.iter().all(|h| *h);
@@ -5329,12 +5622,13 @@ impl<'a> Kit<'a> {
     /// part given by `parts`: where every part has one successful value and no error or
     /// effect, `build` makes the value; a part that may fail, vary or act is a gap for a
     /// lazy construct, whose error TLC raises only where the part is demanded, and TLC's
-    /// error for an eager one
+    /// error for an eager one. Where they are not `certain`, some members may be absent
     pub fn each_member<'p, T>(
         &self,
         at: &Expr,
         lazy: bool,
         parts: Vec<Flow<'p, T>>,
+        certain: bool,
         cx: Cx<'p>,
         build: impl FnOnce(Vec<T>, Cx<'p>) -> R<Flow<'p, Val>>,
     ) -> R<Flow<'p, Val>> {
@@ -5348,7 +5642,11 @@ impl<'a> Kit<'a> {
             fault |= s.may_fault;
             let mut rets: Vec<T> = p.returns().map(|(v, _)| v).collect();
             if !lazy && rets.is_empty() && s.may_fault {
-                return Ok(Flow::fault(at, &cx));
+                match certain {
+                    true => return Ok(Flow::fault(at, &cx)),
+                    // a set without the member gives a value without its part
+                    false => continue,
+                }
             }
             if rets.len() != 1 {
                 return gap(at, "a construct whose part has several values or none");
@@ -5371,14 +5669,31 @@ impl<'a> Kit<'a> {
         }
     }
 
+    /// The set of `vals` where each may be absent
+    pub fn some_of<'p>(&self, at: &Expr, vals: &[Val], cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        Ok(self.abstract_set(at, vals, cx)?.map(|v| match v {
+            Val::Set { card, elem } => Val::Set {
+                card: Iv::closed(0, card.max()),
+                elem,
+            },
+            v @ (Val::Canon(_)
+            | Val::Int(_)
+            | Val::Seq { .. }
+            | Val::Keyed(_)
+            | Val::Atoms(_)
+            | Val::Lazy(_)) => v,
+        }))
+    }
+
     /// The members a set filter keeps, each test given by `parts`: one path for each choice of
-    /// up to [`UNSURE_LIMIT`] members whose test may go either way, past which the set is known
+    /// up to [`UNSURE_LIMIT`] members whose test may go either way or that may be absent, past which the set is known
     /// by its size
     pub fn kept<'p>(
         &self,
         at: &Expr,
         members: Vec<CanonValue>,
         parts: Vec<Flow<'p, BooleanResult>>,
+        certain: bool,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let mut sure = Vec::new();
@@ -5396,8 +5711,8 @@ impl<'a> Kit<'a> {
             }
             let answers: Vec<bool> = part.returns().map(|(t, _)| t.holds()).collect();
             match (answers.contains(&true), answers.contains(&false)) {
-                (true, true) => unsure.push(m),
-                (true, false) => sure.push(m),
+                (true, no) if no || !certain => unsure.push(m),
+                (true, _) => sure.push(m),
                 (false, true) => {}
                 (false, false) => return gap(at, "a set filter whose test has no value"),
             }
@@ -5505,7 +5820,7 @@ impl<'a> Kit<'a> {
                 Ok(Flow(out))
             })
             .collect::<R<Vec<_>>>()?;
-        self.each_member(at, lazy, covers, cx, build)
+        self.each_member(at, lazy, covers, true, cx, build)
     }
 
     // ---- TLC module ----

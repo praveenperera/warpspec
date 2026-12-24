@@ -84,6 +84,7 @@ enum SetVal<'a> {
     Listed(Vec<CoreVal>),
     Nat,
     Int,
+    Strings,
     Interval(CoreVal, CoreVal),
     Sequences(Box<SetVal<'a>>),
     Subset(Box<SetVal<'a>>),
@@ -326,7 +327,7 @@ impl<'a> Spec<'a> {
             && let Application::LazyOperator(OperatorCall::Global(op, args)) =
                 self.applications.get(e.id(), Entry::Value)?
         {
-            let (body, inner) = self.call_frame(&Callable::Global(*op), args, env)?;
+            let (body, inner) = self.call_frame(&Callable::Global(*op), args, env, &[])?;
             return self.unfold(|s| s.stream(body, &inner, st));
         }
         let class = self.set_facts(e).class;
@@ -664,9 +665,9 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let x = CoreVal::Static(m.clone());
         match keep {
-            Keep::In(s) => self.member(x, s, st, id),
+            Keep::In(s) => self.wrapped(|sp| sp.member(x, s, st, id)),
             Keep::Out(s) => {
-                let v = self.member(x, s, st, id)?;
+                let v = self.wrapped(|sp| sp.member(x, s, st, id))?;
                 Ok(self.not(v))
             }
             Keep::Pred(b, p, env) => {
@@ -937,11 +938,11 @@ impl<'a> Spec<'a> {
         if self.lists_canonically(left, env)? {
             let left = self.value(left, env, st)?;
             let target = self.set_val(right, env, st)?;
-            return self.all_members(left, &target, st, id);
+            return self.wrapped(|s| s.all_members(left, &target, st, id));
         }
         let members = self.stream(left, env, st)?;
         let target = self.set_val(right, env, st)?;
-        self.each_member(members, &target, st, id)
+        self.wrapped(|s| s.each_member(members, &target, st, id))
     }
 
     /// Whether TLC may hold the set `e` evaluates to as a `SubsetValue`
@@ -1099,7 +1100,7 @@ impl<'a> Spec<'a> {
             if self.lists_unordered(x, env)? {
                 let members = self.stream(x, env, st)?;
                 let base = self.shape_val(*base, st)?;
-                return self.each_member(members, &base, st, id);
+                return self.wrapped(|s| s.each_member(members, &base, st, id));
             }
             let xv = self.value(x, env, st)?;
             let target = SetVal::Subset(Box::new(self.shape_val(*base, st)?));
@@ -1213,6 +1214,7 @@ impl<'a> Spec<'a> {
             )),
             ExprKind::Builtin(BuiltinId::Nat, args) if args.is_empty() => Ok(SetVal::Nat),
             ExprKind::Builtin(BuiltinId::IntSet, args) if args.is_empty() => Ok(SetVal::Int),
+            ExprKind::Builtin(BuiltinId::Strings, args) if args.is_empty() => Ok(SetVal::Strings),
             ExprKind::Builtin(BuiltinId::Range, args) if args.len() == 2 => {
                 let lo = self.value(&args[0], env, st)?;
                 let lo = self.integer(lo, FaultCause::EvalError, id)?;
@@ -1389,7 +1391,34 @@ impl<'a> Spec<'a> {
         self.set_facts(e).class.reduces() == Some(true)
     }
 
+    /// Whether `x` is in `s`. `Nat`, `Int` and `Seq(S)` are Java objects whose test raises an
+    /// error of its own, while a set TLC builds of others reports any error of theirs as an
+    /// evaluation error
     fn member(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
+        match s {
+            SetVal::Value(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Interval(..)
+            | SetVal::Sequences(_) => self.member_in(x, s, st, id),
+            SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::Union(_)
+            | SetVal::RecordSet(_)
+            | SetVal::Product(_)
+            | SetVal::Filter { .. } => self.wrapped(|sp| sp.member_in(x, s, st, id)),
+        }
+    }
+
+    /// Runs the walk `f` of a set TLC builds of others, which reports any error a member test
+    /// raises as an evaluation error
+    fn wrapped<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.raising(self.raising.entry(), f)
+    }
+
+    fn member_in(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
         self.charge(1)?;
         match s {
             SetVal::Value(set) => self.contains(x, set.clone(), id),
@@ -1400,33 +1429,26 @@ impl<'a> Spec<'a> {
                 }
                 Ok(found)
             }
-            SetVal::Nat | SetVal::Int => {
-                let Some(i) = self.int_member(&x, id)? else {
-                    return Ok(self.bool(false));
-                };
-                match s {
-                    SetVal::Nat => {
-                        let zero = CoreVal::Static(self.tree.int(0));
-                        self.compare(CoreBinOp::Ge, i, zero, id)
-                    }
-                    SetVal::Int
-                    | SetVal::Interval(..)
-                    | SetVal::Value(_)
-                    | SetVal::Listed(_)
-                    | SetVal::Sequences(_)
-                    | SetVal::Subset(_)
-                    | SetVal::FuncSet(..)
-                    | SetVal::Union(_)
-                    | SetVal::RecordSet(_)
-                    | SetVal::Product(_)
-                    | SetVal::Filter { .. } => Ok(self.bool(true)),
+            SetVal::Nat => match self.atom_member(&x, &Sort::Int, FaultCause::ModuleError, id)? {
+                Some(i) => {
+                    let zero = CoreVal::Static(self.tree.int(0));
+                    self.compare(CoreBinOp::Ge, i, zero, id)
                 }
+                None => Ok(self.bool(false)),
+            },
+            SetVal::Int => {
+                let int = self.atom_member(&x, &Sort::Int, FaultCause::ModuleError, id)?;
+                Ok(self.bool(int.is_some()))
+            }
+            SetVal::Strings => {
+                let string = self.atom_member(&x, &Sort::Str, FaultCause::ModuleError, id)?;
+                Ok(self.bool(string.is_some()))
             }
             SetVal::Interval(lo, hi) => {
                 // TLC's IntervalValue.member returns FALSE for any value when hi < lo
                 let non_empty = self.compare(CoreBinOp::Le, lo.clone(), hi.clone(), id)?;
                 self.short(true, non_empty, |s| {
-                    let Some(i) = s.int_member(&x, id)? else {
+                    let Some(i) = s.atom_member(&x, &Sort::Int, FaultCause::EvalError, id)? else {
                         return Ok(s.bool(false));
                     };
                     let ge = s.compare(CoreBinOp::Ge, i.clone(), lo.clone(), id)?;
@@ -1481,6 +1503,7 @@ impl<'a> Spec<'a> {
                     SetVal::Listed(_)
                     | SetVal::Nat
                     | SetVal::Int
+                    | SetVal::Strings
                     | SetVal::Sequences(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
@@ -1786,18 +1809,31 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// `x` as an integer to test against `Nat`, `Int` or an interval: none for an untyped
-    /// model value, which TLC says is in none of them, and TLC's error for another value
-    fn int_member(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<Option<CoreVal>> {
+    /// `x` as a value of the sort `want`, to test against `Nat`, `Int`, `STRING` or an interval:
+    /// none for an untyped model value, which TLC says is in none of them, and TLC's error of
+    /// class `cause` for another value
+    fn atom_member(
+        &mut self,
+        x: &CoreVal,
+        want: &Sort,
+        cause: FaultCause,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
         match sorts::of(x) {
-            Sort::Int => Ok(Some(x.clone())),
+            sort if sort == *want => Ok(Some(x.clone())),
             Sort::Model => match model_member(x, self.typed_models) {
                 Some(false) => Ok(None),
-                Some(true) | None => self.model_fault(x, id),
+                Some(true) => self.fail(
+                    cause,
+                    "Attempted to check if a typed model value is in a set of atoms".into(),
+                    id,
+                ),
+                None => unsupported("a model value that may be typed, compared with another kind"),
             },
-            Sort::Dynamic => unsupported("an integer membership of a value of varying shape"),
+            Sort::Dynamic => unsupported("an atom membership of a value of varying shape"),
             Sort::Bottom
             | Sort::Bool
+            | Sort::Int
             | Sort::Str
             | Sort::Set(_)
             | Sort::Seq(_)
@@ -1805,9 +1841,9 @@ impl<'a> Spec<'a> {
             | Sort::Variants(_)
             | Sort::Record(_)
             | Sort::Function { .. } => self.fail(
-                FaultCause::EvalError,
+                cause,
                 format!(
-                    "Attempted to check if a value of sort {:?} is in a set of integers",
+                    "Attempted to check if a value of sort {:?} is in a set of values of sort {want:?}",
                     sorts::of(x)
                 ),
                 id,
@@ -1851,6 +1887,11 @@ impl<'a> Spec<'a> {
                 return unsupported("a filter with effects over a set TLC keeps lazily");
             }
             self.built(id)?;
+            let set = match self.narrowed(b, p, env, st, &set, id)? {
+                Some(Narrowed::Whole(kept)) => return Ok(kept),
+                Some(Narrowed::Rest(rest)) => rest,
+                None => set,
+            };
             return self.collect_set(
                 Collect::Filter,
                 (std::slice::from_ref(b), vec![set]),
@@ -1890,6 +1931,71 @@ impl<'a> Spec<'a> {
         }
         Ok(acc)
     }
+
+    /// `set` without the members the layout lists that `p` rejects whatever the state, whose
+    /// tests can neither fail nor perform an effect: one intersection with a constant set
+    /// tells them apart, and later code need not consider them. None where that drops nothing
+    fn narrowed(
+        &mut self,
+        b: &'a Bind,
+        p: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        set: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<Option<Narrowed>> {
+        let Some(members) = self.b.known_members(set).cloned() else {
+            return Ok(None);
+        };
+        if b.tuple || members.len() > super::MIXED_CONTEXTS || self.has_effects(p)? {
+            return Ok(None);
+        }
+        let mut kept = Vec::with_capacity(members.len());
+        let mut certain = true;
+        for x in members.iter() {
+            let ctx = std::slice::from_ref(x);
+            self.b.open();
+            let test = self
+                .bind_frames(std::slice::from_ref(b), ctx, id)
+                .and_then(|frames| {
+                    let benv = push_frames(env, frames);
+                    self.truth(p, &benv, st, "a set filter's predicate")
+                });
+            let quiet = !super::value::fails_or_acts(&self.b.close());
+            match test.map(|v| static_bool(&v).filter(|_| quiet)) {
+                Ok(Some(true)) => kept.push(x.clone()),
+                Ok(Some(false)) => {}
+                Err(Halt::Decline(_)) => return Ok(None),
+                Ok(None) | Err(Halt::Fails(_) | Halt::Unreached(_)) => {
+                    // a predicate that reads the state for its first member most likely does
+                    // for all of them
+                    if std::ptr::eq(x, &members[0]) {
+                        return Ok(None);
+                    }
+                    certain = false;
+                    kept.push(x.clone());
+                }
+            }
+        }
+        if kept.len() == members.len() {
+            return Ok(certain.then(|| Narrowed::Whole(set.clone())));
+        }
+        let kept = self.op(self.tree.set(kept), FaultCause::EvalError, id)?;
+        let source = SetSource::Combine(SetOp::Intersect, set.clone(), CoreVal::Static(kept));
+        let rest = self.produce(source, sorts::of(set), id)?;
+        Ok(Some(match certain {
+            true => Narrowed::Whole(rest),
+            false => Narrowed::Rest(rest),
+        }))
+    }
+}
+
+/// A set less the members a filter rejects whatever the state
+enum Narrowed {
+    /// The predicate holds of every member left
+    Whole(CoreVal),
+    /// The predicate decides over the members left
+    Rest(CoreVal),
 }
 
 /// A test that enters a powerset with a value that is or holds a set TLC lists in an order of

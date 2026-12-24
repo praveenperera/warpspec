@@ -10,10 +10,10 @@
 //! variable with no value has no cover at all, and a cover that cannot hold what it must is a
 //! [`Lost`] the analysis declines on
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
-use warpspec_value::canon::{CanonValue, Name, Node, Tree};
+use warpspec_value::canon::{CanonValue, Name, Node, OpError, Tree, ops};
 
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::DeclineReason;
@@ -536,6 +536,39 @@ impl Cover {
         }
     }
 
+    /// Every value the cover holds, none where it holds more than `limit` or they are not known
+    /// one by one
+    pub fn listed(&self, tree: &Tree, limit: usize) -> Option<Vec<CanonValue>> {
+        match self {
+            Cover::Exact(vs) | Cover::Atoms(vs) => (vs.len() <= limit).then(|| vs.clone()),
+            Cover::Int(iv) => {
+                if self.count().is_none_or(|n| n > limit as u64) {
+                    return None;
+                }
+                let ints = iv.lo..=iv.hi;
+                ints.map(|i| Some(tree.int(i32::try_from(i).ok()?)))
+                    .collect()
+            }
+            Cover::Set { card, elem } => {
+                let members = match elem {
+                    Some(elem) => elem.listed(tree, limit.checked_ilog2()? as usize)?,
+                    None => Vec::new(),
+                };
+                let base = tree.set(members).ok()?;
+                let all = ops::subset::<_, OpError>(tree, &base).ok()?;
+                let Node::Set(all) = all.node() else {
+                    return None;
+                };
+                let sized = |s: &&CanonValue| match s.node() {
+                    Node::Set(xs) => (card.min()..=card.max()).contains(&(xs.len() as i64)),
+                    _ => false,
+                };
+                Some(all.iter().filter(sized).cloned().collect())
+            }
+            Cover::Seq { .. } | Cover::Keyed(_) => None,
+        }
+    }
+
     /// The values one evaluation may read from this cover, one per exact value
     pub fn choices(&self) -> Vec<Val> {
         match self {
@@ -616,10 +649,12 @@ impl Cover {
         match (self, o) {
             (Cover::Exact(a), Cover::Exact(b)) => {
                 let mut all = a.clone();
-                for v in b {
-                    if !all.contains(v) {
-                        all.push(v.clone());
-                    }
+                // hashing every value costs more than looking for a few
+                if b.len() <= 8 {
+                    all.extend(b.iter().filter(|v| !a.contains(v)).cloned());
+                } else {
+                    let known: HashSet<_> = a.iter().collect();
+                    all.extend(b.iter().filter(|v| !known.contains(v)).cloned());
                 }
                 match all.len() <= EXACT_LIMIT {
                     true => Ok(Cover::Exact(all)),

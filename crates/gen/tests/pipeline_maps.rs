@@ -310,8 +310,9 @@ Sym == Permutations(P)",
     );
 }
 
-/// Each Bags operator TLC runs in Java on operands the compiler has no proven plan for, and
-/// the recursive `SubBag`, declines by name
+/// Each Bags operator TLC runs in Java on operands the compiler has no proven plan for
+/// declines by name, and `SubBag` for the lazy set of bags it filters, while the operators with
+/// a plan compile
 #[test]
 fn bag_operators_without_a_plan_decline_by_name() {
     let next = |e: &str| {
@@ -328,10 +329,6 @@ fn bag_operators_without_a_plan_decline_by_name() {
             "(IF BagCardinality(b) = 1 THEN b ELSE b)",
             "Bags!BagCardinality",
         ),
-        ("(b (+) b)", r"Bags!\oplus"),
-        ("(b (-) b)", r"Bags!\ominus"),
-        ("(IF BagIn(1, b) THEN b ELSE b)", "Bags!BagIn"),
-        ("(IF CopiesIn(1, b) = 1 THEN b ELSE b)", "Bags!CopiesIn"),
     ] {
         match declined(&next(e), "", CPU) {
             DeclineReason::UnsupportedFeature { why } => assert!(why.contains(op), "{e}: {why}"),
@@ -339,10 +336,18 @@ fn bag_operators_without_a_plan_decline_by_name() {
         }
     }
     match declined(&next("(IF SubBag(b) # {} THEN b ELSE b)"), "", CPU) {
-        DeclineReason::UnboundedRecursion { why, .. } => {
-            assert!(why.contains("SubBag"), "{why}");
+        DeclineReason::IdentitySensitive { why, .. } => {
+            assert_eq!(why, "membership in a lazy UNION set");
         }
         other => panic!("{other:?}"),
     }
-    compile(&next("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
+    for e in [
+        "(IF BagToSet(b) = {1} THEN b ELSE b)",
+        "(b (+) b)",
+        "(b (-) b)",
+        "(IF BagIn(1, b) THEN b ELSE b)",
+        "(IF CopiesIn(1, b) = 1 THEN b ELSE b)",
+    ] {
+        compile(&next(e), "", CPU).unwrap_or_else(|e2| panic!("{e}: {e2:?}"));
+    }
 }

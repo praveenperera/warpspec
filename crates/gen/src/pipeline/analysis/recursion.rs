@@ -16,14 +16,118 @@
 //!   `S \ {CHOOSE x \in S : P}`, or `n - k` where a guard bounds `n` below), so the call
 //!   lowers to a loop that ends where TLC's recursion ends
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetGroup, Literal, LocalSlot, OpId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId};
+use warpspec_sema::resolve::{calls_settled, settled_ops};
 use warpspec_sema::startup::CompilerInput;
 
 use super::callgraph::{CallGraph, refs};
 use super::rules::kept_domain;
 use crate::pipeline::types::RecursionKind;
+
+/// The bodies of the definitions with arguments whose calls the analysis follows with known
+/// arguments: a recursive one, and one that reaches a recursive one and reads no variable,
+/// whose arguments decide every call it makes. One that primes an expression is left out, as
+/// an argument it primes means its value in the next state
+pub(crate) fn unrolled(input: &CompilerInput<'_>) -> HashSet<ExprId> {
+    let ops = &input.program.ops;
+    let mut reaches: Vec<bool> = ops.iter().map(|(_, op)| op.recursive).collect();
+    let mut primes = vec![false; ops.len()];
+    let mut calls = Vec::with_capacity(ops.len());
+    for (id, op) in ops.iter() {
+        let body = Body::of(&op.body);
+        reaches[id.index()] |= body.recursive;
+        primes[id.index()] = body.primes;
+        calls.push(body.calls);
+    }
+    let mut settled = false;
+    while !settled {
+        settled = true;
+        for (i, calls) in calls.iter().enumerate() {
+            for of in [&mut reaches, &mut primes] {
+                if !of[i] && calls.iter().any(|c| of[c.index()]) {
+                    of[i] = true;
+                    settled = false;
+                }
+            }
+        }
+    }
+
+    let mut out = HashSet::new();
+    let mut add = |params: &[u32], body: &Expr, recursive: bool| {
+        let b = Body::of(body);
+        let any = |of: &[bool]| b.calls.iter().any(|c| of[c.index()]);
+        if params.contains(&0)
+            && (recursive || !b.variables && (b.recursive || any(&reaches)))
+            && !b.primes
+            && !any(&primes)
+        {
+            out.insert(body.id());
+        }
+    };
+    for (_, op) in ops.iter() {
+        add(&op.params, &op.body, op.recursive);
+        lets(&op.body, &mut |g| {
+            for d in &g.defs {
+                add(&d.params, &d.body, d.recursive);
+            }
+        });
+    }
+    out
+}
+
+/// The bodies of the LET definitions every global operator of which gives one value for one
+/// current state and the values of its arguments
+pub(crate) fn settled(input: &CompilerInput<'_>) -> HashSet<ExprId> {
+    let ops = &input.program.ops;
+    let settled = settled_ops(ops);
+    let mut out = HashSet::new();
+    for (_, op) in ops.iter() {
+        lets(&op.body, &mut |g| {
+            let bodies = g.defs.iter().map(|d| &d.body);
+            out.extend((bodies.filter(|b| calls_settled(b, &settled))).map(Expr::id));
+        });
+    }
+    out
+}
+
+/// What the body of a definition holds, before its calls are followed
+struct Body {
+    calls: BTreeSet<OpId>,
+    recursive: bool,
+    primes: bool,
+    /// Whether it reads a variable itself, apart from what it calls
+    variables: bool,
+}
+
+impl Body {
+    fn of(e: &Expr) -> Body {
+        fn holds(e: &Expr, kind: fn(&ExprKind) -> bool) -> bool {
+            let mut any = kind(&e.kind);
+            e.each_child(&mut |c| any = any || holds(c, kind));
+            any
+        }
+        let mut calls = BTreeSet::new();
+        refs(e, &mut calls);
+        let mut recursive = false;
+        lets(e, &mut |g| recursive |= g.defs.iter().any(|d| d.recursive));
+        Body {
+            calls,
+            recursive,
+            primes: holds(e, |k| matches!(k, ExprKind::Prime(_))),
+            variables: holds(e, |k| matches!(k, ExprKind::Var(_) | ExprKind::Primed(_))),
+        }
+    }
+}
+
+/// Calls `f` on every LET group of `e`
+fn lets<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e LetGroup)) {
+    if let ExprKind::Let(g, _) = &e.kind {
+        f(g);
+    }
+    e.each_child(&mut |c| lets(c, f));
+}
 
 /// How the component `scc` is compiled
 pub(crate) fn classify(

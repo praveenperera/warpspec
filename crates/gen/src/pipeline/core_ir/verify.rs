@@ -24,8 +24,8 @@ use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
     Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
-    Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
-    Judge, SetSource, Sort, StateValue, Stmt, TempId, each_operand,
+    Domain, Domains, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated,
+    IterPlan, Judge, KnownDomains, SetSource, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
@@ -211,6 +211,8 @@ struct Verifier<'p> {
     defined: HashSet<TempId>,
     /// The node each pure temporary binds, which a guard is read through
     defs: HashMap<TempId, CoreExpr>,
+    /// The function domains the layout fixes, derived again from it
+    domains: KnownDomains,
     scopes: Vec<HashSet<TempId>>,
     /// The number of the last successor effect met in walk order
     effects: u64,
@@ -221,14 +223,18 @@ struct Verifier<'p> {
 /// Verifies the region program `p` alone: its regions, temporaries, sites and effects
 pub fn verify_program(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
     p.verify_order()?;
-    verify_regions(p)
+    verify_regions(p, KnownDomains::default())
 }
 
-fn verify_regions(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
+fn verify_regions(
+    p: CoreProgram,
+    domains: KnownDomains,
+) -> Result<VerifiedProgram, CoreVerifyError> {
     let mut v = Verifier {
         p: &p,
         defined: HashSet::new(),
         defs: HashMap::new(),
+        domains,
         scopes: vec![HashSet::new()],
         effects: 0,
         loops: 0,
@@ -481,10 +487,11 @@ pub fn verify_core<'i, 's>(
 ) -> Result<VerifiedCore<'i, 's>, CoreVerifyError> {
     let (layout, program, budget) = s.into_parts();
     program.verify_startup(layout.input())?;
+    let domains = KnownDomains::new(Domains::of_layout(layout.plan()));
     Ok(VerifiedCore {
         budget,
         layout,
-        program: verify_regions(program)?,
+        program: verify_regions(program, domains)?,
     })
 }
 
@@ -620,9 +627,10 @@ impl Verifier<'_> {
                                     false
                                 }
                             });
-                            if partial(e) && !guarded && !total_on(e) {
+                            if partial(e) && !guarded && !total_on(e) && !self.has_known_key(e) {
                                 return Err(CoreVerifyError::UnguardedPartial(*dst));
                             }
+                            self.domains.bind(*dst, e);
                             self.defs.insert(*dst, e.clone());
                         }
                         Def::ReadRegister { site, .. } => {
@@ -765,6 +773,12 @@ impl Verifier<'_> {
             | CoreExpr::Insert { .. }
             | CoreExpr::InternOp { .. } => false,
         }
+    }
+
+    /// Whether `e` applies a function at a constant key its domain has in every state
+    fn has_known_key(&self, e: &CoreExpr) -> bool {
+        matches!(e, CoreExpr::Binary(CoreBinOp::Apply, f, CoreVal::Static(k))
+            if self.domains.keys(f).is_some_and(|keys| keys.contains(k)))
     }
 
     /// Whether `c` is `Cardinality(s)`

@@ -106,7 +106,12 @@ pub(crate) fn project(c: &Cover, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
             )
         }
         Cover::Set { card, elem } => {
-            let (s, b) = elem_of(elem.as_deref(), tree, Maps::Interned);
+            let (s, b) = match elem_of(elem.as_deref(), tree, Maps::Interned) {
+                (Sort::Dynamic, _) => (elem.as_deref())
+                    .and_then(|e| e.listed(tree, MIXED_MEMBERS))
+                    .map_or_else(dynamic_shape, |vs| members(&vs, tree)),
+                shape => shape,
+            };
             // a set holds each member once, so it is never larger than its universe
             let universe = match elem.as_deref() {
                 Some(e) => e.count(),
@@ -411,6 +416,24 @@ fn one_leaf(sort: &Sort, bounds: &Bounds, tree: &Tree) -> bool {
     }
 }
 
+/// How many members of differing record shapes a set may be laid out to choose from
+const MIXED_MEMBERS: usize = 256;
+
+/// The sort and bounds of the members `vs` of a set. Records on differing fields share a sort
+/// only here, where the state holds each as its place among them
+fn members(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
+    match exact(vs, tree, Maps::Interned) {
+        (Sort::Dynamic, _) if vs.iter().all(|m| matches!(m.node(), Node::Rec(_))) => {
+            let sort = sorts::join_all(vs.iter().map(sorts::of_value));
+            match (sort, tlc_sorted(tree, vs)) {
+                (s @ Sort::Variants(_), Some(values)) => (s, Bounds::FiniteDomain(values)),
+                _ => dynamic_shape(),
+            }
+        }
+        shape => shape,
+    }
+}
+
 /// The sort and bounds of exactly the values `vs`
 fn exact(vs: &[CanonValue], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
     let Some(first) = vs.first() else {
@@ -455,18 +478,8 @@ fn exact(vs: &[CanonValue], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
         Kind::Set => {
             let ps = parts(vs);
             let max = ps.iter().map(|p| p.len()).max().unwrap_or(0);
-            let members: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
-            let (s, b) = match exact(&members, tree, Maps::Interned) {
-                // alternate record domains need a common tag only inside the set
-                (Sort::Dynamic, _) if members.iter().all(|m| matches!(m.node(), Node::Rec(_))) => {
-                    let sort = sorts::join_all(members.iter().map(sorts::of_value));
-                    match (sort, tlc_sorted(tree, &members)) {
-                        (s @ Sort::Variants(_), Some(values)) => (s, Bounds::FiniteDomain(values)),
-                        _ => dynamic_shape(),
-                    }
-                }
-                shape => shape,
-            };
+            let all: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
+            let (s, b) = members(&all, tree);
             (
                 Sort::Set(Box::new(s)),
                 Bounds::SetCap {

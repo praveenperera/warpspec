@@ -1829,7 +1829,8 @@ impl StateFacts {
     }
 }
 
-/// The members `v` has, an upper bound for a set known by its size
+/// The members `v` has, an upper bound for a set known by its size. It holds each member once,
+/// so never more than there are values its members may be
 fn size(v: &Val) -> Count {
     match v {
         Val::Canon(c) => match c.node() {
@@ -1842,10 +1843,15 @@ fn size(v: &Val) -> Count {
             | Node::Rec(_)
             | Node::Fun(_) => Count::ZERO,
         },
-        Val::Set { card, .. } if !card.open_hi => {
-            Count::AtMost(u64::try_from(card.hi.max(0)).unwrap_or(0))
+        Val::Set { card, elem } => {
+            let sized = (!card.open_hi).then(|| u64::try_from(card.hi.max(0)).unwrap_or(0));
+            let values = elem.as_deref().map_or(Some(0), |values| values.count());
+            match sized.into_iter().chain(values).min() {
+                Some(n) => Count::AtMost(n),
+                None => Count::Unknown,
+            }
         }
-        Val::Set { .. } | Val::Lazy(_) => Count::Unknown,
+        Val::Lazy(_) => Count::Unknown,
         Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => Count::ZERO,
     }
 }
@@ -1917,7 +1923,9 @@ pub(crate) fn is_set(v: &Val) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::domain::{Cover, Iv};
     use super::*;
+    use std::rc::Rc;
     use warpspec_value::canon::{NameTable, OpError, Store, Tree, ops};
 
     /// Whether every vector TLC grows building a set held as `f` says stays within 10
@@ -2239,8 +2247,8 @@ mod tests {
         let tree = Tree::new(NameTable::new([]));
         // ten entries of a set between one and ten members, which may all be one member
         let xs = Val::Set {
-            card: super::super::domain::Iv::closed(1, 10),
-            elem: None,
+            card: Iv::closed(1, 10),
+            elem: Some(Rc::new(Cover::Int(Iv::closed(1, 10)))),
         };
         let a = SetFacts::listed(tree.sorts(), 10, &[], &xs);
         assert_eq!(a.enumerated, Count::AtMost(10));

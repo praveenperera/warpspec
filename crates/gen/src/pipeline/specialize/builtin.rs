@@ -21,7 +21,10 @@ use warpspec_value::{Fault, FaultClass};
 
 use super::env::{Bound, Callable, Env, push};
 use super::value::all_static;
-use crate::pipeline::analysis::{FoldMethod, FoldProof, FoldWalk, Listing, member_shape};
+use crate::pipeline::analysis::fixed::{self, Get};
+use crate::pipeline::analysis::{
+    FoldMethod, FoldProof, FoldWalk, LazyForm, Listing, SetClass, member_shape,
+};
 
 use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
@@ -60,8 +63,8 @@ impl<'a> Spec<'a> {
         if let Some(proof) = self.applications.folds.get(&e.id()) {
             return self.fold(proof, args, env, st, e.id());
         }
-        if let (B::BagMethod(check), [operand, body]) = (b, args) {
-            return self.bag_method(check, operand, body, env, st, id);
+        if let (B::BagMethod(check), [operands @ .., body]) = (b, args) {
+            return self.bag_method(check, operands, body, env, st, e.id());
         }
         let Some(arity) = arity(b) else {
             return unsupported(format!("the operator {b:?}"));
@@ -80,6 +83,7 @@ impl<'a> Spec<'a> {
                 ExprKind::Builtin(B::Range, _) | ExprKind::Product(_)
             ) || shape.walks_fields()
                 || self.tests_subsets(&shape)
+                || self.set_facts(right).class == SetClass::Lazy(LazyForm::Infinite)
                 || self.set_facts(left).listing != Listing::Canonical
             {
                 return self.subset_of(left, right, env, st, id);
@@ -263,36 +267,60 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// `SetToBag(S)` and `BagToSet(B)`: TLC converts the operand in Java, failing on a value
-    /// of another kind, and the source body gives the result
+    /// A Bags operator TLC computes in Java, whose operand checks the analysis proved the
+    /// outcome of: a method whose checks pass gives its source body's result, which reads each
+    /// operand's one value
     fn bag_method(
         &mut self,
         check: BagCheck,
-        operand: &'a Expr,
+        operands: &'a [Expr],
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        id: Option<ExprId>,
+        site: ExprId,
     ) -> R<CoreVal> {
-        let sort = sorts::of(&self.value(operand, env, st)?);
-        let (converts, what) = match check {
-            BagCheck::Set => (matches!(sort, Sort::Set(_)), "a finite set"),
-            BagCheck::Function => (sort.is_function(), "a function with a finite domain"),
-            BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
-                return unsupported("a Bags operator without a proven operand plan");
+        let mut vals = Vec::with_capacity(operands.len());
+        for x in operands {
+            vals.push(self.value(x, env, st)?);
+        }
+        // one body serves every call of the operator, so a kind the operand's own sort shows
+        // decides before the outcome proven of all of them
+        let Some(&proven) = self.applications.bags.get(&site) else {
+            // an operand raises on every call, so no method ever checks them
+            return Err(Halt::Unreached(site));
+        };
+        let kind = |v: &CoreVal, fits: fn(&Sort) -> bool| {
+            let sort = sorts::of(v);
+            if matches!(sort, Sort::Bottom | Sort::Dynamic) {
+                proven
+            } else {
+                Some(fits(&sort))
             }
         };
-        if converts {
-            return self.value(body, env, st);
+        let passes = match (check, vals.as_slice()) {
+            (BagCheck::Set, [s]) => kind(s, |s| matches!(s, Sort::Set(_))),
+            (BagCheck::Function, [f]) | (BagCheck::Member | BagCheck::Copies, [_, f]) => {
+                kind(f, Sort::is_function)
+            }
+            (BagCheck::Sum | BagCheck::Difference, _) => proven,
+            _ => return unsupported("a Bags operator without a proven operand plan"),
+        };
+        match passes {
+            Some(true) => {
+                let slots = vals.into_iter().map(Bound::Val).collect();
+                let frame = push(&env.as_ref().and_then(|f| f.next.clone()), slots);
+                self.raising(self.raising.method(), |s| s.value(body, &frame, st))
+            }
+            Some(false) => {
+                let op = check.method().operator().name;
+                self.fail(
+                    FaultCause::ModuleError,
+                    format!("The Java method of the Bags operator {op} rejects its operands"),
+                    Some(site),
+                )
+            }
+            None => unsupported("a Bags operator on a value whose shape varies across states"),
         }
-        if matches!(sort, Sort::Bottom | Sort::Dynamic) {
-            return unsupported("a Bags operator on a value whose shape varies across states");
-        }
-        self.fail(
-            FaultCause::ModuleError,
-            format!("A Bags operator was applied to a value that is not {what}"),
-            id,
-        )
     }
 
     /// Bind the Java operands exactly once, including arguments the body never reads
@@ -621,6 +649,35 @@ impl<'a> Spec<'a> {
     }
 
     fn tlc_get(&mut self, key: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let get = match &key {
+            CoreVal::Static(c) => fixed::get(&self.input.config.jvm, c),
+            CoreVal::Dynamic(_, Sort::Int | Sort::Str | Sort::Bottom | Sort::Dynamic) => {
+                Get::Varies
+            }
+            CoreVal::Dynamic(
+                _,
+                Sort::Bool
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Variants(_)
+                | Sort::Record(_)
+                | Sort::Function { .. },
+            ) => Get::Invalid,
+        };
+        match get {
+            Get::Invalid => {
+                return self.fail(
+                    FaultCause::EvalError,
+                    "The argument of TLCGet is no register, statistic or property".into(),
+                    id,
+                );
+            }
+            Get::Property(text) => return self.text(&text).map(CoreVal::Static),
+            Get::Unknown(why) => return unsupported(why),
+            Get::Varies => {}
+        }
         let reg = self.register(&key)?;
         if let Some(regs) = &self.regs {
             self.init_reads = true;

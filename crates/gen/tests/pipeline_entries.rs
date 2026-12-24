@@ -164,13 +164,12 @@ Fault == 1 \div (1 - x) = 1",
 #[test]
 fn branching_continuations_have_one_shared_limit() {
     use warpspec_gen::pipeline::{DeclineReason, compile, lower::LowerError};
-    use warpspec_lir::budget::NODE_LIMIT;
     for (guard, expected) in [
         (r"(x = 0 \/ x = 1)", 1),
         (r"(\E i \in {0,1}: x = i)", 1),
         (r"(TRUE \/ TRUE)", 16),
     ] {
-        for n in [4, 12] {
+        for n in [4, 14] {
             let guards = format!(r"/\ {guard} ").repeat(n);
             let snap = frozen(&format!("Init == x = 0\nNext == {guards}/\\ x' = x"), "");
             let input = snap.compiler_input(VERDICT).unwrap();
@@ -184,7 +183,7 @@ fn branching_continuations_have_one_shared_limit() {
                 assert_eq!(buf.generated_count(), u64::from(expected));
             } else {
                 assert!(
-                    matches!(result, Err(LowerError::Declined(DeclineReason::Expansion(e))) if e.size > NODE_LIMIT.get())
+                    matches!(result, Err(LowerError::Declined(DeclineReason::Expansion(e))) if e.size > e.limit.get())
                 );
             }
         }
@@ -192,9 +191,9 @@ fn branching_continuations_have_one_shared_limit() {
 }
 
 #[test]
-fn repeated_lazy_operands_are_bounded_before_lowering() {
+fn repeated_lazy_operands_are_bounded() {
     use std::fmt::Write;
-    use warpspec_gen::pipeline::DeclineReason;
+    use warpspec_gen::pipeline::{DeclineReason, compile, lower::LowerError};
     let mut body = String::from("Init == x = 0\nA0 == x\n");
     for j in 1..=20 {
         let prev = j - 1;
@@ -203,8 +202,8 @@ fn repeated_lazy_operands_are_bounded_before_lowering() {
     let snap = frozen(&format!("{body}Next == x' = A20"), "");
     let input = snap.compiler_input(VERDICT).unwrap();
     assert!(matches!(
-        analyze(&input, CompileOptions::default()),
-        Err(DeclineReason::Expansion(_))
+        compile(&input, CompileOptions::default()),
+        Err(LowerError::Declined(DeclineReason::Expansion(_)))
     ));
 }
 

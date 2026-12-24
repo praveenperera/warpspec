@@ -33,7 +33,7 @@ mod sets;
 pub(crate) mod sorts;
 mod value;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
@@ -49,8 +49,9 @@ use warpspec_value::canon::{
 
 use super::analysis::{self, Applications, Capture, Cover, Scoped, SearchPlan, SetFacts};
 use super::core_ir::{
-    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
-    Invariant, Judge, LiveProgram, Slot, StateAtom, StateValue, StepAtom, Stmt, needs_runtime,
+    Action, AtomEval, AtomSource, Block, CoreBinOp, CoreBuilder, CoreExpr, CoreParts, CoreProgram,
+    Domains, EffectPhase, End, Invariant, Judge, KnownDomains, LiveProgram, Slot, StateAtom,
+    StateValue, StepAtom, Stmt, needs_runtime,
 };
 use super::schema::Layout;
 use super::types::{Analysis, CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort};
@@ -64,6 +65,19 @@ const MAX_UNFOLD: u32 = 256;
 /// How many members a set known at compile time may have for the specializer to unroll a
 /// quantifier, filter or map over it
 const MAX_UNROLL: usize = 4096;
+
+/// How many states, told apart by the variables whose values share no shape, an action or a
+/// check may be specialized for one at a time
+const STATE_CASES: usize = 64;
+
+/// How many contexts an existential over sets the layout bounds is unrolled into. Every
+/// context copies the body and the conjuncts after it, where a loop writes them once but
+/// reaches each part of the state through an index known only at run time
+const STATE_CONTEXTS: usize = 8;
+
+/// The same limit where the members of a set share no shape, so a loop could name none of
+/// their fields while a member known at compile time names all of its own
+const MIXED_CONTEXTS: usize = 256;
 
 /// A check specialized for its layout: the region program and the layout it was written for,
 /// which only [`specialize`] pairs and [`verify_core`](super::core_ir::verify_core) checks
@@ -327,6 +341,9 @@ enum Raising {
     /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
     /// source to wrap with, so an error in an entry keeps its class
     Fingerprint,
+    /// In an operator TLC runs in Java on values it has: the function the operator returns is
+    /// no constructor, so an error computing an entry keeps its class
+    Method,
 }
 
 impl Raising {
@@ -335,6 +352,15 @@ impl Raising {
         match self {
             Self::Own | Self::Entry => Self::Entry,
             Self::Fingerprint => Self::Fingerprint,
+            Self::Method => Self::Method,
+        }
+    }
+
+    /// Inside an operator TLC runs in Java, called here
+    fn method(self) -> Self {
+        match self {
+            Self::Own | Self::Method => Self::Method,
+            Self::Entry | Self::Fingerprint => self,
         }
     }
 
@@ -349,7 +375,7 @@ impl Raising {
                 | FaultCause::UndefinedIdent,
             ) => FaultCause::EvalError,
             (Self::Entry, FaultCause::EncodingLimit | FaultCause::UnknownError)
-            | (Self::Own | Self::Fingerprint, _) => cause,
+            | (Self::Own | Self::Fingerprint | Self::Method, _) => cause,
         }
     }
 }
@@ -417,6 +443,8 @@ pub(crate) struct Spec<'a> {
     /// Whether Init read a register, which a run replaying Init would have to read from the
     /// registers startup left
     init_reads: bool,
+    /// What constant definitions give for known arguments, by body
+    constant_calls: HashMap<(ExprId, Vec<CanonValue>), CanonValue>,
 }
 
 impl<'a> Spec<'a> {
@@ -437,7 +465,7 @@ impl<'a> Spec<'a> {
             tree: &input.startup.tree,
             layout,
             effects: input.request.target().effects(),
-            b: CoreBuilder::new(),
+            b: CoreBuilder::with_domains(KnownDomains::new(Domains::of_layout(layout))),
             stage: FaultStage::Next,
             raising: Raising::Own,
             phase: EffectPhase::Init,
@@ -454,6 +482,7 @@ impl<'a> Spec<'a> {
             regs: None,
             int_registers: BTreeSet::new(),
             init_reads: false,
+            constant_calls: HashMap::new(),
         }
     }
 
@@ -531,8 +560,9 @@ impl<'a> Spec<'a> {
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
             let env = environment(&check.frames);
+            let cases = self.varying_reads(c.expr);
             let body = self.atom(Mode::State, |s, st| {
-                s.truth(c.expr, &env, st, "an invariant")
+                s.split_state(&cases, &|s| s.truth(c.expr, &env, st, "an invariant"))
             })?;
             out.push(Invariant {
                 index,
@@ -544,6 +574,69 @@ impl<'a> Spec<'a> {
             });
         }
         Ok(out)
+    }
+
+    /// The variables the check `e` reads whose values have no common shape, each with every
+    /// value a state gives it, where those are few enough to check one at a time
+    fn varying_reads(&self, e: &Expr) -> Vec<(VarId, Vec<CanonValue>)> {
+        let Some(reads) = self.applications.value_reads.get(&e.id()) else {
+            return Vec::new();
+        };
+        let mut count = 1usize;
+        let mut cases = Vec::new();
+        for &v in reads {
+            if self.var_sort(v) == Sort::Dynamic
+                && let Some(Some(Cover::Exact(values))) = self.generated.get(v.index())
+                && !values.is_empty()
+            {
+                count = count.saturating_mul(values.len());
+                cases.push((v, values.clone()));
+            }
+        }
+        match count <= STATE_CASES {
+            true => cases,
+            false => Vec::new(),
+        }
+    }
+
+    /// `f`'s value over each combination of the values `cases` lists, told apart by canonical
+    /// identity, never by TLC's partial equality on values of different shapes
+    fn split_state(
+        &mut self,
+        cases: &[(VarId, Vec<CanonValue>)],
+        f: &dyn Fn(&mut Self) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let Some(((v, values), rest)) = cases.split_first() else {
+            return f(self);
+        };
+        let read = self.b.bind(CoreExpr::ReadVar(*v), Sort::Dynamic);
+        self.split_values(*v, &read, values, &|s| s.split_state(rest, f))
+    }
+
+    fn split_values(
+        &mut self,
+        v: VarId,
+        read: &CoreVal,
+        values: &[CanonValue],
+        f: &dyn Fn(&mut Self) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let Some((value, rest)) = values.split_first() else {
+            return unsupported("a variable without a value");
+        };
+        let branch = |s: &mut Self| {
+            s.current.insert(v, value.clone());
+            let result = f(s);
+            s.current.remove(&v);
+            result
+        };
+        // the exact cover is exhaustive, so its last value needs no test
+        if rest.is_empty() {
+            return branch(self);
+        }
+        let value = CoreVal::Static(value.clone());
+        let same = CoreExpr::Binary(CoreBinOp::Eq, read.clone(), value);
+        let same = self.b.bind(same, Sort::Bool);
+        self.cond(same, branch, |s| s.split_values(v, read, rest, f))
     }
 
     /// The atoms the PROPERTIES read, in startup's numbering: the temporal checks' own, then

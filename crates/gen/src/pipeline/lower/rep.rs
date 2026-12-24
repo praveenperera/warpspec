@@ -185,21 +185,21 @@ impl Universes {
                 function_keys(c, &mut fun_keys);
                 fun_keys.push(c.clone());
             }
-            Seen::Producer(sort, n) => rooms.reserve(sort, n, true),
-            Seen::Expr(CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1, true),
-            Seen::Expr(CoreExpr::Set(s)) => match &s.source {
-                SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1, true),
-                SetSource::Flatten(v) => rooms.reserve(&sorts::elem(&sorts::of(v)), 1, true),
+            Seen::Producer(sort, n) => rooms.reserve(sort, n),
+            Seen::Let(_, CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1),
+            Seen::Let(_, CoreExpr::Set(s)) => match &s.source {
+                SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1),
+                SetSource::Flatten(v) => rooms.reserve(&sorts::elem(&sorts::of(v)), 1),
                 SetSource::Comprehension { .. } | SetSource::Listed(_) | SetSource::Combine(..) => {
                 }
             },
-            Seen::Expr(CoreExpr::MakeSeq(vs)) => {
+            Seen::Let(_, CoreExpr::MakeSeq(vs)) => {
                 cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
             }
-            Seen::Expr(CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_)))) => {
+            Seen::Let(_, CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_)))) => {
                 seq_domains = true;
             }
-            Seen::Expr(_) => {}
+            Seen::Let(..) | Seen::Stored(_) => {}
         });
         if seq_domains {
             check_universe(cap as usize)?;
@@ -312,13 +312,13 @@ impl Universes {
                         && u.keys(k).len() <= MAX_UNIVERSE
                     {
                         let n = u.keys(k).len() as u32;
-                        u.rooms.reserve(&Sort::Set(dom.clone()), n, false);
+                        u.rooms.reserve(&Sort::Set(dom.clone()), n);
                     }
                 }
                 Sort::Variants(rows) => {
                     let widest = rows.iter().map(|fields| fields.len()).max().unwrap_or(0);
                     let n = u32::try_from(widest).unwrap_or(u32::MAX);
-                    u.rooms.reserve(&Sort::Set(Box::new(Sort::Str)), n, false);
+                    u.rooms.reserve(&Sort::Set(Box::new(Sort::Str)), n);
                 }
                 Sort::Bottom
                 | Sort::Bool
@@ -533,22 +533,29 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
 
 /// All values of one set sort share a register form, including conditional arms
 #[derive(Default)]
-struct SetRooms(Vec<(Sort, u32, bool)>);
+struct SetRooms {
+    rooms: Vec<(Sort, u32)>,
+    /// The sorts a state stores as a list of members
+    listed: Vec<Sort>,
+}
 
 impl SetRooms {
-    fn get(&self, sort: &Sort) -> (u32, bool) {
-        self.0
+    fn get(&self, sort: &Sort) -> u32 {
+        self.rooms
             .iter()
-            .find(|(s, _, _)| s == sort)
-            .map_or((0, false), |(_, n, p)| (*n, *p))
+            .find(|(s, _)| s == sort)
+            .map_or(0, |(_, n)| *n)
     }
 
-    fn reserve(&mut self, sort: &Sort, cap: u32, placed: bool) {
-        if let Some((_, n, p)) = self.0.iter_mut().find(|(s, _, _)| s == sort) {
+    fn listed(&self, sort: &Sort) -> bool {
+        self.listed.contains(sort)
+    }
+
+    fn reserve(&mut self, sort: &Sort, cap: u32) {
+        if let Some((_, n)) = self.rooms.iter_mut().find(|(s, _)| s == sort) {
             *n = (*n).max(cap);
-            *p |= placed;
         } else {
-            self.0.push((sort.clone(), cap, placed));
+            self.rooms.push((sort.clone(), cap));
         }
     }
 
@@ -558,7 +565,6 @@ impl SetRooms {
                 self.reserve(
                     &sorts::of_value(c),
                     u32::try_from(xs.len()).unwrap_or(u32::MAX),
-                    false,
                 );
                 xs.iter().for_each(|v| self.constant(v));
             }
@@ -575,11 +581,12 @@ impl SetRooms {
     fn layout(&mut self, s: &Sort, r: &VarRepr) {
         match (s, r) {
             (Sort::Set(e), VarRepr::SparseSet { cap, elem }) => {
-                self.reserve(s, *cap, true);
+                self.reserve(s, *cap);
+                self.listed.push(s.clone());
                 self.layout(e, elem);
             }
             (Sort::Set(_), VarRepr::BitSet { universe, .. }) => {
-                self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX), false)
+                self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX))
             }
             (Sort::Seq(e), VarRepr::Seq { elem, .. })
             | (
@@ -697,7 +704,9 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
 /// What a walk over a model's statements meets: a bound expression, or an operand with whether
 /// it stands where a set member or function key does
 pub enum Seen<'a> {
-    Expr(&'a CoreExpr),
+    Let(TempId, &'a CoreExpr),
+    /// The value a successor gives a variable, which is an operand too
+    Stored(&'a CoreVal),
     Producer(&'a Sort, u32),
     /// A constant key put into a function
     Key(&'a CanonValue),
@@ -706,7 +715,7 @@ pub enum Seen<'a> {
 
 /// Calls `f` on every bound expression and every operand of `p`, with whether an operand
 /// stands where a set member or function key does
-pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
+pub fn visit_program<'a>(p: &'a CoreProgram, f: &mut impl FnMut(Seen<'a>)) {
     visit_action(&p.init, f);
     for s in &p.next {
         visit_action(&s.body, f);
@@ -730,22 +739,26 @@ pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
     let mut tests: HashMap<TempId, usize> = HashMap::new();
     let mut reads: HashMap<TempId, usize> = HashMap::new();
     visit_program(p, &mut |seen| match seen {
-        Seen::Expr(CoreExpr::Binary(CoreBinOp::In, _, CoreVal::Dynamic(set, _))) => {
+        Seen::Let(_, CoreExpr::Binary(CoreBinOp::In, _, CoreVal::Dynamic(set, _))) => {
             *tests.entry(*set).or_default() += 1;
         }
         Seen::Val(CoreVal::Dynamic(t, _), _) => *reads.entry(*t).or_default() += 1,
-        Seen::Expr(_) | Seen::Producer(..) | Seen::Key(_) | Seen::Val(CoreVal::Static(_), _) => {}
+        Seen::Let(..)
+        | Seen::Stored(_)
+        | Seen::Producer(..)
+        | Seen::Key(_)
+        | Seen::Val(CoreVal::Static(_), _) => {}
     });
     // a test's set is one of the operands read
     tests.retain(|t, n| reads.get(t) == Some(n));
     tests.into_keys().collect()
 }
 
-fn visit_plan(plan: &IterPlan, f: &mut impl FnMut(Seen<'_>)) {
+fn visit_plan<'a>(plan: &'a IterPlan, f: &mut impl FnMut(Seen<'a>)) {
     (plan.bounds.iter().flat_map(|b| b.domain.operands())).for_each(|v| f(Seen::Val(v, false)));
 }
 
-fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
+fn visit_action<'a>(a: &'a Action, f: &mut impl FnMut(Seen<'a>)) {
     match a {
         Action::Disabled | Action::Raise(_) | Action::Found => {}
         Action::Do(stmts, rest) => {
@@ -767,13 +780,16 @@ fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
             .flatten()
             .for_each(|v| f(Seen::Val(v, false))),
         Action::Generate(Generated::Complete { state, judge }) => {
-            state.iter().for_each(|v| f(Seen::Val(v, false)));
+            for v in state {
+                f(Seen::Stored(v));
+                f(Seen::Val(v, false));
+            }
             visit_judge(judge, f);
         }
     }
 }
 
-fn visit_judge(j: &Judge, f: &mut impl FnMut(Seen<'_>)) {
+fn visit_judge<'a>(j: &'a Judge, f: &mut impl FnMut(Seen<'a>)) {
     match j {
         Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
         Judge::Do(stmts, rest) => {
@@ -788,7 +804,7 @@ fn visit_judge(j: &Judge, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
-fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
+fn visit_block<'a>(b: &'a Block, f: &mut impl FnMut(Seen<'a>)) {
     visit_stmts(&b.stmts, f);
     match &b.end {
         End::Yield(v) => f(Seen::Val(v, false)),
@@ -801,12 +817,12 @@ fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
-fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
+fn visit_stmts<'a>(stmts: &'a [Stmt], f: &mut impl FnMut(Seen<'a>)) {
     for s in stmts {
         match s {
-            Stmt::Let { sort, def, .. } => match def {
+            Stmt::Let { dst, sort, def } => match def {
                 Def::Expr(expr) => {
-                    f(Seen::Expr(expr));
+                    f(Seen::Let(*dst, expr));
                     if let CoreExpr::Set(set) = expr {
                         f(Seen::Producer(sort, set.capacity));
                     }
@@ -849,7 +865,7 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
-fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
+fn visit_expr<'a>(e: &'a CoreExpr, f: &mut impl FnMut(Seen<'a>)) {
     match e {
         CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(Seen::Val(v, false)),
         CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
@@ -940,9 +956,12 @@ impl Rep {
             Sort::Str => Rep::Atom(Kind::Str),
             Sort::Model => Rep::Atom(Kind::Model),
             Sort::Set(e) => {
-                let (mut cap, produced) = u.rooms.get(sort);
+                let mut cap = u.rooms.get(sort);
                 if let Some(k) = Kind::of(e) {
-                    if k != Kind::Int && !produced && u.values(k).len() <= MAX_UNIVERSE {
+                    // every string and model value the search meets is in its universe, which
+                    // arithmetic takes an integer out of
+                    if k != Kind::Int && !u.rooms.listed(sort) && u.values(k).len() <= MAX_UNIVERSE
+                    {
                         return Ok(Rep::Set(k));
                     }
                     if k == Kind::Int {

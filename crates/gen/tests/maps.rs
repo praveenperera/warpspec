@@ -394,27 +394,11 @@ Inv == {inv}"#
             "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
         )
     };
-    varying("VaryingPass", r"m \notin [other : P]").declines(
-        End::Pass,
-        (2, 3, 2),
-        Decline::Feature,
-    );
-    varying("VaryingInt", "m /= 0").declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
-    varying("VaryingNat", r"m \notin Nat").declines(
-        invariant_error("Inv"),
-        (1, 1, 1),
-        Decline::Feature,
-    );
-    varying("VaryingFuncSet", r"m \in [d -> Nat] \/ m.who \in P").declines(
-        End::Pass,
-        (2, 3, 2),
-        Decline::Feature,
-    );
-    varying("VaryingBool", "m # (d = {})").declines(
-        invariant_error("Inv"),
-        (1, 1, 1),
-        Decline::Feature,
-    );
+    varying("VaryingPass", r"m \notin [other : P]").compiles(End::Pass, (2, 3, 2));
+    varying("VaryingInt", "m /= 0").compiles(invariant_error("Inv"), (1, 1, 1));
+    varying("VaryingNat", r"m \notin Nat").compiles(invariant_error("Inv"), (1, 1, 1));
+    varying("VaryingFuncSet", r"m \in [d -> Nat] \/ m.who \in P").compiles(End::Pass, (2, 3, 2));
+    varying("VaryingBool", "m # (d = {})").compiles(invariant_error("Inv"), (1, 1, 1));
     Case::new(
         "UnionOfRecords",
         r#"EXTENDS Naturals
@@ -425,7 +409,7 @@ Next == m' = IF m.t = "a" THEN [t |-> "b", q |-> 2] ELSE [t |-> "a"]
 TypeOK == m \in Msg"#,
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
 }
 
 /// A function set over a state domain, whose members Next ranges over

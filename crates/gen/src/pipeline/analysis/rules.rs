@@ -36,16 +36,17 @@ use warpspec_value::canon::{CanonValue, Node, Sorts, Store, ops};
 use super::callgraph::kept;
 use super::domain::{Iv, Keys, Lazy, Limits, Val};
 use super::facts::{Listing, SetFacts};
+use super::fixed::{self, Get, Setting};
 use super::proof::{Operation, converted};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
-    MEMBER_LIMIT, NormalizedMembers, Operand, R, Selected, SetOp, SetUnary, Spot, Summary, Target,
-    Tested, Update, Uses, gap, identity, proven, too_large,
+    MEMBER_LIMIT, NormalizedMembers, Operand, PossibleMembers, R, Selected, SetOp, SetUnary, Spot,
+    Summary, Target, Tested, Update, Uses, gap, identity, proven, too_large,
 };
 use super::{
     Application, Applications, ConstructorScope, Cover, FoldMethod, FoldProof, FoldWalk,
-    MemberShape, OperatorCall, OperatorSource, Selection, ShapeFrames, UnionOrder, application,
-    member_shape, saved,
+    MemberShape, OperatorCall, OperatorSource, Selection, ShapeFrames, TABLE_LIMIT, Table,
+    UnionOrder, application, member_shape, saved,
 };
 use crate::pipeline::types::EffectSummary;
 
@@ -134,6 +135,8 @@ impl From<FunctionTarget> for Control {
 enum Reads {
     Value,
     Successor(ExprId),
+    /// The current state's variables a check of one state reads, by the check's root
+    State(ExprId),
     Domain(ExprId),
     Constraint,
     Length,
@@ -204,6 +207,13 @@ pub(crate) struct Rules<'p> {
     /// How the walk takes the conjuncts after the last assignment
     after_assigned: AfterAssigned,
     depth: usize,
+    /// The bodies whose calls are followed with known arguments, as they reach a recursive
+    /// definition
+    unrolled: Rc<HashSet<ExprId>>,
+    /// The bodies of the LET definitions whose calls give one value for one state and arguments
+    settled: Rc<HashSet<ExprId>>,
+    /// The calls of recursive definitions being followed, innermost last
+    recursing: Vec<Recursing>,
     steps: u64,
     expansion: NodeBudget,
     /// How TLC holds each kept definition's value, read once from the value startup admitted
@@ -216,13 +226,36 @@ pub(crate) struct Rules<'p> {
     pub(super) limits: Limits,
 }
 
+/// A call of a recursive definition
+struct Recursing {
+    body: ExprId,
+    name: String,
+    /// Which arguments are known, and their values
+    known: Vec<bool>,
+    row: Vec<CanonValue>,
+}
+
+impl Recursing {
+    /// Whether a call inside this one is on nothing new, so no call it makes ends either
+    fn repeated_by(&self, o: &Recursing) -> bool {
+        self.body == o.body
+            && self.known == o.known
+            && self.row == o.row
+            && (self.known.iter().all(|k| *k) || !self.known.contains(&true))
+    }
+}
+
+/// Follows an operator applied to its bound arguments
+type Apply<'p, T> =
+    fn(&mut Rules<'p>, &'p Expr, Closure<'p>, Vec<Binding<'p>>, Cx<'p>) -> R<Flow<'p, T>>;
+
 impl<'p> ShapeFrames<'p> for Env<'p> {
     fn global() -> Self {
         Env::default()
     }
 
     fn let_group(&self, g: &'p LetGroup) -> Self {
-        let_frame(g, self, Uses::Shared)
+        let_frame(g, self, Uses::Shared, &HashSet::new())
     }
 
     fn alias(&self, slot: LocalSlot) -> Option<(&'p Expr, Self)> {
@@ -255,6 +288,9 @@ impl<'p> Rules<'p> {
             reads: Reads::Value,
             after_assigned: input.config.after_assigned,
             depth: 0,
+            unrolled: Rc::new(super::recursion::unrolled(input)),
+            settled: Rc::new(super::recursion::settled(input)),
+            recursing: Vec::new(),
             steps: 0,
             expansion: NodeBudget::default(),
             kept_facts: HashMap::new(),
@@ -298,7 +334,11 @@ impl<'p> Rules<'p> {
             && let ExprKind::Builtin(BuiltinId::Domain, args) = &e.kind
             && let [operand] = args.as_slice()
         {
-            let plan = if self.control == Control::KeepLazy {
+            // a slot that holds a value has no constructor left to read the domain from, so every
+            // use of it takes one plan
+            let held = matches!(operand.kind, ExprKind::Local(slot)
+                if matches!(cx.env.lookup(slot), Some((Binding::Val(..), _))));
+            let plan = if self.control == Control::KeepLazy && !held {
                 Application::LazyDomain(operand)
             } else {
                 Application::EagerOperands(BuiltinId::Domain, args)
@@ -517,7 +557,7 @@ impl<'p> Rules<'p> {
                 self.reads_shape(x, &at);
             }
         } else if let ExprKind::Let(g, body) = &e.kind {
-            self.reads_shape(body, &let_frame(g, env, Uses::Shared));
+            self.reads_shape(body, &let_frame(g, env, Uses::Shared, &self.settled));
         } else if matches!(
             e.kind,
             ExprKind::Label(_)
@@ -619,6 +659,11 @@ impl<'p> Rules<'p> {
         self
     }
 
+    /// How many expressions the analysis has evaluated
+    pub(super) fn steps(&self) -> u64 {
+        self.steps
+    }
+
     fn tick(&mut self, e: &Expr) -> R<()> {
         self.expansion.charge(1).map_err(Halt::Expansion)?;
         self.steps += 1;
@@ -640,9 +685,12 @@ impl<'p> Rules<'p> {
 
     fn enter(&mut self, e: &Expr) -> R<()> {
         self.depth += 1;
-        match self.depth > CALL_DEPTH {
-            true => gap(e, format!("calls nested more than {CALL_DEPTH} deep")),
-            false => Ok(()),
+        match (self.depth > CALL_DEPTH, self.recursing.last()) {
+            (false, _) => Ok(()),
+            (true, Some(call)) => Err(Halt::Recursion {
+                name: call.name.clone(),
+            }),
+            (true, None) => gap(e, format!("calls nested more than {CALL_DEPTH} deep")),
         }
     }
 
@@ -830,6 +878,11 @@ impl<'p> Rules<'p> {
         self.reading(Reads::Successor(e.id()), |this| this.act(e, cx))
     }
 
+    /// Run an invariant, remembering which variables it reads as [`Rules::successor`] does
+    pub fn invariant(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
+        self.reading(Reads::State(e.id()), |this| this.predicate(e, cx))
+    }
+
     /// Run a constraint with the caller's frame, including indirect length tests
     pub fn constraint(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
         self.reading(Reads::Constraint, |this| this.predicate(e, cx))
@@ -843,7 +896,11 @@ impl<'p> Rules<'p> {
     fn enumerating<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         match self.reads {
             Reads::Successor(root) => self.reading(Reads::Domain(root), f),
-            Reads::Domain(_) | Reads::Value | Reads::Constraint | Reads::Length => f(self),
+            Reads::Domain(_)
+            | Reads::State(_)
+            | Reads::Value
+            | Reads::Constraint
+            | Reads::Length => f(self),
         }
     }
 
@@ -869,8 +926,7 @@ impl<'p> Rules<'p> {
                 Application::Selected(selection) => self.selected(e, selection, cx, Self::act)?,
                 Application::Walk => self.action(e, cx)?,
                 Application::LazyOperator(OperatorCall::Global(id, args)) => {
-                    let binds = self.bind_args(e, &self.program.ops[id].params, args, &cx)?;
-                    self.apply_action(e, Closure::Global(id), binds, cx)?
+                    self.applied_to(e, Closure::Global(id), args, cx, Self::apply_action)?
                 }
                 Application::LazyOperator(OperatorCall::Local(slot, args)) => {
                     self.call_local_action(e, slot, args, cx)?
@@ -1246,7 +1302,7 @@ impl<'p> Rules<'p> {
 
     fn scoped(&mut self, g: &'p LetGroup, body: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         let caller = cx.env.clone();
-        let env = let_frame(g, &caller, Uses::Shared);
+        let env = let_frame(g, &caller, Uses::Shared, &self.settled);
         Ok(self.eval(body, cx.with_env(env))?.rescope(&caller))
     }
 
@@ -1294,6 +1350,13 @@ impl<'p> Rules<'p> {
             };
             let spot = self.spot(x, env).filter(|s| !s.size)?;
             Some(Spot { size: true, ..spot })
+        } else if let ExprKind::Call(op, args) = &e.kind
+            && let ExprKind::Builtin(BuiltinId::BagMethod(BagCheck::Copies), _) =
+                self.program.ops[*op].body.kind
+            && let [key, bag] = args.as_slice()
+        {
+            // the count at the key, or 0 where the bag has none, which bounds no other count
+            part(bag, self.fixed_key(key, env)?)
         } else {
             None
         }
@@ -1359,6 +1422,13 @@ impl<'p> Rules<'p> {
                             .or_default()
                             .insert(*v);
                     }
+                    Reads::State(root) => {
+                        self.applications
+                            .value_reads
+                            .entry(root)
+                            .or_default()
+                            .insert(*v);
+                    }
                     Reads::Domain(root) if cx.target() == Target::Next => {
                         self.applications
                             .domain_reads
@@ -1402,10 +1472,14 @@ impl<'p> Rules<'p> {
                 })
             }
             ExprKind::Equiv(a, b) => {
-                let fa = self.truth(a, cx)?;
-                fa.bind(|t, c| {
-                    let fb = self.truth(b, c)?;
-                    fb.bind(|u, c| Ok(self.kit.bool_lit(t.holds() == u.holds(), c)))
+                // TLC evaluates both sides before it checks either is a Boolean
+                let sides = self.operand(|this| this.pair_with(a, b, cx))?;
+                sides.bind(|((x, _), (y, _)), c| {
+                    self.kit.as_bool(a, &x, c).bind(|t, c| {
+                        self.kit
+                            .as_bool(b, &y, c)
+                            .bind(|u, c| Ok(self.kit.bool_lit(t.holds() == u.holds(), c)))
+                    })
                 })
             }
             ExprKind::In(a, b) | ExprKind::NotIn(a, b) => {
@@ -1497,6 +1571,11 @@ impl<'p> Rules<'p> {
                 Ok(flow)
             }
             ExprKind::App(..) => gap(e, "function without a call proof"),
+            ExprKind::Field(r, n) if let Some(v) = fixed::setting(self.input, r, *n) => match v {
+                Setting::Text(text) => self.kit.str_lit(e, text, cx),
+                Setting::Bool(b) => Ok(self.kit.bool_lit(b, cx)),
+                Setting::Int(i) => self.kit.int_lit(e, i.into(), cx),
+            },
             ExprKind::Field(r, n) => {
                 let f = self.eval(r, cx)?;
                 f.bind_with(|v, facts, c| {
@@ -1720,7 +1799,9 @@ impl<'p> Rules<'p> {
                 let f = self.kept_value(e, |this| this.eval(e, cx.with_env(env)))?;
                 Ok(f.rescope(&caller))
             }
-            Binding::Def { group, idx, uses } => match uses {
+            Binding::Def {
+                group, idx, uses, ..
+            } => match uses {
                 Uses::Own => self.def_value(at, s, group, frame, cx),
                 Uses::Shared => self.kept_value(&group.defs[idx].body, |this| {
                     this.def_value(at, s, group, frame, cx)
@@ -1774,9 +1855,7 @@ impl<'p> Rules<'p> {
 
     /// `id(args)` for a global operator
     fn call(&mut self, at: &'p Expr, id: OpId, args: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        let op = &self.program.ops[id];
-        let binds = self.bind_args(at, &op.params, args, &cx)?;
-        self.apply_value(at, Closure::Global(id), binds, cx)
+        self.applied_to(at, Closure::Global(id), args, cx, Self::apply_value)
     }
 
     /// A constant definition read where TLC may keep a function unbuilt, whose value startup has
@@ -1966,15 +2045,14 @@ impl<'p> Rules<'p> {
         match b {
             Binding::Op(c) => {
                 let c = self.applied(at, c, args.len())?;
-                let binds = self.bind_args(at, &self.params_of(&c), args, &cx)?;
-                self.apply_value(at, c, binds, cx)
+                self.applied_to(at, c, args, cx, Self::apply_value)
             }
             Binding::Def { group, idx, .. } => {
                 if args.is_empty() {
                     return self.local(at, s, cx);
                 }
-                let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
-                self.apply_value(at, Closure::Def { group, idx, frame }, binds, cx)
+                let c = Closure::Def { group, idx, frame };
+                self.applied_to(at, c, args, cx, Self::apply_value)
             }
             Binding::Val(..) | Binding::Deferred { .. } => match args.is_empty() {
                 true => self.local(at, s, cx),
@@ -1997,6 +2075,143 @@ impl<'p> Rules<'p> {
             Closure::Lambda(l, _) => vec![0; l.params as usize],
             Closure::Def { group, idx, .. } => group.defs[*idx].params.clone(),
         }
+    }
+
+    /// `c` applied to `args`. A call that may recurse is followed once for each combination of
+    /// the values its arguments may have, where those are few: only known values tell the calls
+    /// it makes apart, and so show that they end. Such an argument has no error or effect, so
+    /// evaluating it before the body asks for it is not seen
+    fn applied_to<T>(
+        &mut self,
+        at: &'p Expr,
+        c: Closure<'p>,
+        args: &'p [Expr],
+        cx: Cx<'p>,
+        run: Apply<'p, T>,
+    ) -> R<Flow<'p, T>> {
+        let (body, recursive, name) = match &c {
+            Closure::Global(id) => {
+                let op = &self.program.ops[*id];
+                (op.body.id(), op.recursive, op.name.clone())
+            }
+            Closure::Def { group, idx, .. } => {
+                let def = &group.defs[*idx];
+                (def.body.id(), def.recursive, def.name.clone())
+            }
+            Closure::Lambda(l, _) => (l.body.id(), false, String::new()),
+        };
+        let params = self.params_of(&c);
+        let mut binds = self.bind_args(at, &params, args, &cx)?;
+        if !self.unrolled.contains(&body) {
+            return run(self, at, c, binds, cx);
+        }
+
+        let mut known = vec![false; args.len()];
+        let mut rows: Vec<Vec<(CanonValue, SetFacts)>> = vec![Vec::new()];
+        for (i, a) in args.iter().enumerate().filter(|(i, _)| params[*i] == 0) {
+            let Some(values) = self.known_values(a, &cx, TABLE_LIMIT / rows.len())? else {
+                continue;
+            };
+            known[i] = true;
+            rows = rows
+                .iter()
+                .flat_map(|row| {
+                    let with = |v: &(CanonValue, SetFacts)| {
+                        row.iter().chain([v]).cloned().collect::<Vec<_>>()
+                    };
+                    values.iter().map(with).collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        let values = |row: &[(CanonValue, SetFacts)]| -> Vec<CanonValue> {
+            row.iter().map(|(v, _)| v.clone()).collect()
+        };
+        self.applications.tabulate(
+            at.id(),
+            known.contains(&true).then(|| Table {
+                known: known.clone(),
+                rows: rows.iter().map(|row| values(row)).collect(),
+            }),
+        );
+
+        let mut out: Option<Flow<'p, T>> = None;
+        for row in rows {
+            if recursive {
+                let call = Recursing {
+                    body,
+                    name: name.clone(),
+                    known: known.clone(),
+                    row: values(&row),
+                };
+                if self.recursing.iter().any(|outer| outer.repeated_by(&call)) {
+                    return Err(Halt::Recursion { name });
+                }
+                self.recursing.push(call);
+            }
+            let mut row = row.into_iter();
+            for (b, known) in binds.iter_mut().zip(&known) {
+                if *known {
+                    let Some((v, facts)) = row.next() else {
+                        return gap(at, "a table row without a value for a known argument");
+                    };
+                    *b = Binding::Val(Val::Canon(v), facts);
+                }
+            }
+            let f = run(self, at, c.clone(), binds.clone(), cx.clone())?;
+            if recursive {
+                self.recursing.pop();
+            }
+            out = Some(match out {
+                Some(all) => all.union(f),
+                None => f,
+            });
+        }
+        match out {
+            Some(f) => Ok(f),
+            None => gap(at, "a call whose arguments have no value"),
+        }
+    }
+
+    /// Every value the argument `a` may have, none where they are not known to be at most
+    /// `limit` or evaluating it may fail or act
+    fn known_values(
+        &mut self,
+        a: &'p Expr,
+        cx: &Cx<'p>,
+        limit: usize,
+    ) -> R<Option<Vec<(CanonValue, SetFacts)>>> {
+        let (depth, open) = (self.depth, self.recursing.len());
+        let inner = cx.clone().split().0;
+        let f = match self.operand(|this| this.kept_value(a, |this| this.eval(a, inner))) {
+            Ok(f) => f,
+            Err(h @ Halt::Expansion(_)) => return Err(h),
+            // the body may never use it, and stops the analysis where it does
+            Err(_) => {
+                self.depth = depth;
+                self.recursing.truncate(open);
+                return Ok(None);
+            }
+        };
+        let s = f.summary();
+        if s.may_fault || s.effects.any() {
+            return Ok(None);
+        }
+        let mut out: Vec<(CanonValue, SetFacts)> = Vec::new();
+        for (v, facts) in f.held() {
+            let listed = Cover::of_val(v).ok();
+            let Some(values) = listed.and_then(|c| c.listed(self.kit.tree, limit)) else {
+                return Ok(None);
+            };
+            for v in values {
+                if !out.contains(&(v.clone(), facts)) {
+                    out.push((v, facts));
+                }
+            }
+            if out.len() > limit {
+                return Ok(None);
+            }
+        }
+        Ok((!out.is_empty()).then_some(out))
     }
 
     /// The bindings of `args` for parameters of arities `params`: a value argument evaluated
@@ -2146,6 +2361,68 @@ impl<'p> Rules<'p> {
         sets.bind(|sets, c| self.members_of(at, &sets, demand, c))
     }
 
+    /// The members each bound's set may have, for a construct that evaluates its body once
+    /// for each
+    fn bind_possible(
+        &mut self,
+        at: &'p Expr,
+        binds: &'p [Bind],
+        demand: Demand,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Rc<PossibleRows>>> {
+        for b in binds {
+            if b.tuple {
+                tuple_proven(b)?;
+            }
+        }
+        let sets = self.bind_sets(binds, cx)?;
+        sets.bind(|sets, c| self.possible(at, &sets, demand, c))
+    }
+
+    /// Every choice of one member from each of `sets`
+    fn possible(
+        &self,
+        at: &'p Expr,
+        sets: &[Val],
+        demand: Demand,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Rc<PossibleRows>>> {
+        let mut f = self.kit.pass(cx).map(|()| Vec::new());
+        for s in sets {
+            let some = match s {
+                Val::Set { card, elem } => self.kit.possible_members(*card, elem.as_deref()),
+                Val::Canon(_)
+                | Val::Int(_)
+                | Val::Seq { .. }
+                | Val::Keyed(_)
+                | Val::Atoms(_)
+                | Val::Lazy(_) => None,
+            }
+            .map(Rc::new);
+            f = f.bind(|ms: Vec<Rc<PossibleMembers>>, c| {
+                let members = match (&some, demand) {
+                    (Some(some), Demand::Eager | Demand::Lazy) => {
+                        self.kit.pass(c).map(|()| some.clone())
+                    }
+                    (None, Demand::Eager) => {
+                        (self.kit.members(at, s, c)?).map(|m| Rc::new(m.into()))
+                    }
+                    (None, Demand::Lazy) => {
+                        (self.kit.lazy_members(at, s, c)?).map(|m| Rc::new(m.into()))
+                    }
+                };
+                Ok(members.map(|m| ms.iter().cloned().chain([m]).collect()))
+            })?;
+        }
+        f.bind(|ms, c| {
+            let possible = Rc::new(PossibleRows {
+                rows: combos(at, ms.iter().map(|m| m.all()).collect())?,
+                certain: ms.iter().all(|m| m.certain),
+            });
+            Ok(self.kit.pass(c).map(|()| possible.clone()))
+        })
+    }
+
     /// The members of each of `sets` in TLC's normalized order
     fn members_of(
         &self,
@@ -2230,14 +2507,14 @@ impl<'p> Rules<'p> {
             if let Some(spreads) = spreads(binds, &sets) {
                 return self.quant_spread(at, forall, (binds, spreads), body, c);
             }
-            let doms = self.members_of(at, &sets, Demand::Eager, c)?;
+            let doms = self.possible(at, &sets, Demand::Eager, c)?;
             doms.bind(|ms, c| {
                 let mut bodies = Vec::new();
-                for combo in combos(at, &ms)? {
-                    let envs = self.frames(at, binds, &combo, c.clone())?;
+                for combo in &ms.rows {
+                    let envs = self.frames(at, binds, combo, c.clone())?;
                     bodies.push(envs.bind(|env, c| self.truth(body, c.with_env(env)))?);
                 }
-                Ok(self.kit.quantify(at, forall, bodies, c))
+                Ok(self.kit.quantify(at, forall, bodies, ms.certain, c))
             })
         })
     }
@@ -2253,7 +2530,7 @@ impl<'p> Rules<'p> {
         body: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let without = self.kit.quantify(at, forall, Vec::new(), cx.clone());
+        let without = self.kit.quantify(at, forall, Vec::new(), true, cx.clone());
         let Some(members) = (spreads.iter().map(|s| s.members)).collect::<Option<Vec<_>>>() else {
             return Ok(without);
         };
@@ -2262,7 +2539,7 @@ impl<'p> Rules<'p> {
             env = env.push(vec![Binding::Val(self.kit.int_val(members), set.taken())]);
         }
         let truth = self.truth(body, cx.clone().with_env(env))?;
-        let some = self.kit.quantify(at, forall, vec![truth], cx);
+        let some = self.kit.quantify(at, forall, vec![truth], true, cx);
         Ok(match spreads.iter().any(|s| s.may_be_empty) {
             true => some.union(without),
             false => some,
@@ -2278,21 +2555,24 @@ impl<'p> Rules<'p> {
     ) -> R<Flow<'p, Val>> {
         let binds = std::slice::from_ref(b);
         let doms = if super::first_member(b, body) {
-            self.bind_members(at, binds, Demand::Eager, cx)?
+            self.bind_possible(at, binds, Demand::Eager, cx)?
         } else {
-            self.enumerating(|this| this.bind_members(at, binds, Demand::Eager, cx))?
+            self.enumerating(|this| this.bind_possible(at, binds, Demand::Eager, cx))?
         };
         doms.bind(|ms, c| {
             let mut bodies = Vec::new();
-            for combo in combos(at, &ms)? {
-                let envs = self.frames(at, binds, &combo, c.clone())?;
+            for combo in &ms.rows {
+                let envs = self.frames(at, binds, combo, c.clone())?;
                 let t = envs.bind(|env, c| self.truth(body, c.with_env(env)))?;
                 if let [m] = combo.as_slice() {
                     bodies.push((m.clone(), t));
                 }
             }
             let member = self.facts_of(&b.set).taken();
-            Ok(self.kit.choose(at, bodies, c).with_facts(|_| member))
+            Ok(self
+                .kit
+                .choose(at, bodies, ms.certain, c)
+                .with_facts(|_| member))
         })
     }
 
@@ -2304,22 +2584,21 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let binds = std::slice::from_ref(b);
-        let doms = self.bind_members(at, binds, Demand::Lazy, cx)?;
+        let doms = self.bind_possible(at, binds, Demand::Lazy, cx)?;
         doms.bind(|ms, c| {
-            let all = combos(at, &ms)?;
+            let members: Vec<_> = (ms.rows.iter())
+                .filter_map(|row| row.first().cloned())
+                .collect();
             let base = self.facts_of(&b.set);
-            let tested = ms
-                .first()
-                .and_then(|m| self.kit.tested_members(m.members(), &base));
+            let tested = self.kit.tested_members(&members, &base);
             let mut parts = Vec::new();
-            for combo in &all {
+            for combo in &ms.rows {
                 let envs = self.frames(at, binds, combo, c.clone())?;
                 parts.push(envs.bind(|env, c| self.truth(body, c.with_env(env)))?);
             }
-            let members = all.into_iter().filter_map(|combo| combo.into_iter().next());
             Ok(self
                 .kit
-                .kept(at, members.collect(), parts, c)?
+                .kept(at, members, parts, ms.certain, c)?
                 .with_facts(|v| SetFacts::filter(self.sorts(), &base, tested, v)))
         })
     }
@@ -2331,13 +2610,12 @@ impl<'p> Rules<'p> {
         binds: &'p [Bind],
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
+        let doms = self.bind_possible(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
-            let all = combos(at, &ms)?;
             let domains = self.bound_facts(binds);
             let mut parts = Vec::new();
-            for combo in all {
-                let envs = self.frames(at, binds, &combo, c.clone())?;
+            for combo in &ms.rows {
+                let envs = self.frames(at, binds, combo, c.clone())?;
                 parts.push(envs.bind(|env, c| self.eval(body, c.with_env(env)))?);
             }
             let elems: Vec<SetFacts> = parts.iter().flat_map(Flow::elements).collect();
@@ -2346,15 +2624,17 @@ impl<'p> Rules<'p> {
                 Self::fields_compared(at, &elems)?;
             }
             // a member held only by its bounds makes a set known by its size
-            self.kit.each_member(at, false, parts, c, |vals, c| {
-                if vals.len() > MEMBER_LIMIT {
-                    return too_large(at, "a set", vals.len());
-                }
-                Ok(self
-                    .kit
-                    .set_enum(at, vals, c)?
-                    .with_facts(|v| SetFacts::map(self.sorts(), &domains, &elems, v)))
-            })
+            self.kit
+                .each_member(at, false, parts, ms.certain, c, |vals, c| {
+                    if vals.len() > MEMBER_LIMIT {
+                        return too_large(at, "a set", vals.len());
+                    }
+                    let set = match ms.certain {
+                        true => self.kit.set_enum(at, vals, c)?,
+                        false => self.kit.some_of(at, &vals, c)?,
+                    };
+                    Ok(set.with_facts(|v| SetFacts::map(self.sorts(), &domains, &elems, v)))
+                })
         })
     }
 
@@ -2406,7 +2686,7 @@ impl<'p> Rules<'p> {
                 })?;
             }
             ms.bind(|ms, c| {
-                let all = combos(at, &ms)?;
+                let all = combos(at, ms.iter().map(|m| m.members()).collect())?;
                 let keys = all
                     .iter()
                     .map(|combo| match combo.as_slice() {
@@ -2613,12 +2893,10 @@ impl<'p> Rules<'p> {
                 });
             }
             BuiltinId::TlcGet => {
-                return Err(Halt::Effect {
-                    expr: at.id(),
-                    why: "TLCGet reads TLC's registers or statistics, whose order no compiled \
-                          search fixes"
-                        .into(),
-                });
+                let [key] = args else {
+                    return gap(at, "TLCGet applied to several arguments");
+                };
+                return self.eval(key, cx)?.bind(|v, c| self.tlc_get(at, &v, c));
             }
             BuiltinId::Any => return identity(at, "TLC's Any compares by its Java class"),
             BuiltinId::Real => return gap(at, "the reals"),
@@ -2700,8 +2978,29 @@ impl<'p> Rules<'p> {
         })
     }
 
-    /// A Bags operator TLC converts the operand of in Java before the source body gives the
-    /// result: `SetToBag` a set it lists, `BagToSet` a function
+    /// `TLCGet(key)`, where it gives the same wherever the search calls it
+    fn tlc_get(&self, at: &'p Expr, key: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        let get = match key {
+            Val::Canon(c) => fixed::get(&self.input.config.jvm, c),
+            Val::Int(iv) if iv.max() < 0 => Get::Invalid,
+            Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) => Get::Invalid,
+            Val::Int(_) | Val::Atoms(_) | Val::Lazy(_) => Get::Varies,
+        };
+        match get {
+            Get::Invalid => Ok(self.kit.failed(at, cx)),
+            Get::Property(text) => self.kit.str_lit(at, &text, cx),
+            Get::Unknown(why) => gap(at, why),
+            Get::Varies => Err(Halt::Effect {
+                expr: at.id(),
+                why: "TLCGet reads TLC's registers or statistics, whose order no compiled search \
+                      fixes"
+                    .into(),
+            }),
+        }
+    }
+
+    /// A Bags operator TLC computes in Java: the method evaluates every operand and checks them
+    /// before the source body gives the result, which reads each operand's one value
     fn bag_method(
         &mut self,
         at: &'p Expr,
@@ -2709,14 +3008,28 @@ impl<'p> Rules<'p> {
         args: &'p [Expr],
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let [operand, body] = args else {
-            return gap(at, "a Bags operator of several operands");
+        let Some((body, operands)) = args.split_last() else {
+            return gap(at, "a Bags operator without a body");
         };
-        self.eval(operand, cx)?
-            .bind(|v, c| match self.kit.bag_operand(at, check, &v)? {
-                true => self.eval(body, c),
-                false => Ok(self.kit.failed(at, c)),
-            })
+        let env = cx.env.clone();
+        let results = self.each_with(operands, cx)?.bind(|vs, c| {
+            let passes = self.kit.bag_operands(at, check, &vs)?;
+            let outcome = self.applications.bags.entry(at.id());
+            let outcome = outcome.or_insert(Some(passes));
+            if *outcome != Some(passes) {
+                *outcome = None;
+            }
+            if !passes {
+                return Ok(self.kit.failed(at, c));
+            }
+            let slots = vs.into_iter().map(|(v, facts)| Binding::Val(v, facts));
+            let frame = env.replaced(slots.collect());
+            // the method builds its result whatever the caller asks of it
+            self.cleared(|this| this.eval(body, c.with_env(frame)))
+        })?;
+        results
+            .bind_with(|v, facts, c| self.kit.bag_result(at, check, v, facts, c))
+            .map(|f| f.rescope(&env))
     }
 
     /// TLC's comparisons of operands' members a record product decides: `\cap` tests one
@@ -3329,7 +3642,7 @@ impl<'p> Rules<'p> {
             ExprKind::Let(g, body) => {
                 let caller = cx.env.clone();
                 // TLC walks a LET an action holds without keeping its definitions' values
-                let env = let_frame(g, &caller, Uses::Own);
+                let env = let_frame(g, &caller, Uses::Own, &self.settled);
                 Ok(self.act(body, cx.with_env(env))?.rescope(&caller))
             }
             ExprKind::Quant(false, binds, body) => self.exists_action(e, binds, body, cx),
@@ -3461,12 +3774,11 @@ impl<'p> Rules<'p> {
         match b {
             Binding::Op(c) => {
                 let c = self.applied(at, c, args.len())?;
-                let binds = self.bind_args(at, &self.params_of(&c), args, &cx)?;
-                self.apply_action(at, c, binds, cx)
+                self.applied_to(at, c, args, cx, Self::apply_action)
             }
             Binding::Def { group, idx, .. } => {
-                let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
-                self.apply_action(at, Closure::Def { group, idx, frame }, binds, cx)
+                let c = Closure::Def { group, idx, frame };
+                self.applied_to(at, c, args, cx, Self::apply_action)
             }
             Binding::Val(..) | Binding::Deferred { .. } => match args.is_empty() {
                 true => self.local_action(at, s, cx),
@@ -3503,11 +3815,10 @@ impl<'p> Rules<'p> {
         body: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, ()>> {
-        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
+        let doms = self.bind_possible(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
-            let all = combos(at, &ms)?;
             let mut paths: Option<Flow<'p, ()>> = None;
-            for combo in &all {
+            for combo in &ms.rows {
                 let envs = self.frames(at, binds, combo, c.clone())?;
                 let caller = c.env.clone();
                 let f =
@@ -3535,7 +3846,7 @@ impl<'p> Rules<'p> {
     ) -> R<Flow<'p, ()>> {
         let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
-            let all = combos(at, &ms)?;
+            let all = combos(at, ms.iter().map(|m| m.members()).collect())?;
             let mut order: Vec<&Vec<CanonValue>> = Vec::with_capacity(all.len());
             if let Some((first, rest)) = all.split_first() {
                 order.push(first);
@@ -3657,7 +3968,9 @@ impl<'p> Rules<'p> {
         for _ in 0..CALL_DEPTH {
             let next = match &e.kind {
                 ExprKind::Label(x) => Some((&**x, env.clone())),
-                ExprKind::Let(g, body) => Some((&**body, let_frame(g, &env, Uses::Shared))),
+                ExprKind::Let(g, body) => {
+                    Some((&**body, let_frame(g, &env, Uses::Shared, &self.settled)))
+                }
                 ExprKind::Call(id, args) if args.is_empty() => self.aliased_op(*id),
                 ExprKind::Local(s) => self.aliased_slot(*s, &env),
                 ExprKind::CallLocal(s, args) if args.is_empty() => self.aliased_slot(*s, &env),
@@ -3921,14 +4234,16 @@ pub(crate) fn kept_domain<'p>(input: &'p CompilerInput<'p>, owner: OpId) -> Opti
     }
 }
 
-/// The frame of a LET's definitions, whose values TLC keeps as `uses` says
-fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, uses: Uses) -> Env<'p> {
+/// The frame of a LET's definitions, whose values TLC keeps as `uses` says, with the bodies
+/// of those whose calls are `settled`
+fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, uses: Uses, settled: &HashSet<ExprId>) -> Env<'p> {
     env.push(
-        (0..g.defs.len())
-            .map(|idx| Binding::Def {
+        (g.defs.iter().enumerate())
+            .map(|(idx, def)| Binding::Def {
                 group: g,
                 idx,
                 uses,
+                settled: settled.contains(&def.body.id()),
             })
             .collect(),
     )
@@ -4197,10 +4512,16 @@ fn spreads(binds: &[Bind], sets: &[Val]) -> Option<Vec<Spread>> {
     sets.iter().map(spread).collect()
 }
 
+/// Every choice of one member from each of the sets a construct binds
+struct PossibleRows {
+    rows: Vec<Vec<CanonValue>>,
+    /// Whether every state has every one of them
+    certain: bool,
+}
+
 /// Every choice of one member from each list, in the order TLC's enumerator gives them, none
 /// past [`MEMBER_LIMIT`]
-fn combos(at: &Expr, lists: &[Rc<NormalizedMembers>]) -> R<Vec<Vec<CanonValue>>> {
-    let factors = lists.iter().map(|l| l.members()).collect();
+fn combos(at: &Expr, factors: Vec<&[CanonValue]>) -> R<Vec<Vec<CanonValue>>> {
     match ops::product_rows(factors, MEMBER_LIMIT, "the contexts of a bound") {
         Ok(rows) => Ok(rows.collect()),
         Err(stop) => Err(Halt::Resource {
