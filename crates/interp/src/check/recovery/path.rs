@@ -1,0 +1,324 @@
+//! The path to a failure, and TLC's walk that builds its states again
+
+use std::cell::Cell;
+
+use warpspec_abi::trace_recovery::{self as tr, PassEvidence, RecoveryPhase, StepEvidence};
+
+use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::early::Known;
+use crate::error::{R, TlcError};
+use crate::finalize::Printer;
+use crate::fingerprint;
+use crate::list::List;
+use crate::value::{Items, Value};
+
+use crate::check::failure::At;
+use crate::check::recovery::{Step, recovery};
+use crate::check::search::Search;
+use crate::check::verdict::Raised;
+
+use crate::check::recovery::{RecoveryNotes, recovered_fault};
+
+impl<'m, 'p> Search<'m, 'p> {
+    /// The states from an initial one to `at`, each with the action into it
+    pub(in crate::check) fn path(&self, at: &At) -> Vec<Step> {
+        let mut out = Vec::new();
+        let mut cur = match at {
+            At::Kept(i) => Some(*i),
+            At::Pruned {
+                parent,
+                state,
+                action,
+            } => {
+                out.push((state.clone(), action.clone(), true, None));
+                *parent
+            }
+            At::Seen {
+                parent,
+                state,
+                action,
+            } => {
+                out.push((state.clone(), Some(action.clone()), false, None));
+                Some(*parent)
+            }
+        };
+        while let Some(i) = cur {
+            let n = &self.nodes[i as usize];
+            out.push((
+                n.state.clone(),
+                n.action.clone(),
+                false,
+                self.seen.keys.get(i as usize).cloned(),
+            ));
+            cur = n.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    pub(super) fn recover(
+        &self,
+        path: &[Step],
+        plan: &tr::RecoveryPlan,
+        partial: Option<(&[Option<Value>], &Label)>,
+        counterexample: Option<tr::CounterexampleRecovery>,
+        mut printer: Option<&mut Printer<'_, '_>>,
+        notes: &mut RecoveryNotes,
+    ) -> R<PassEvidence> {
+        let (m, prog) = (self.m, self.prog);
+        let mut evidence = PassEvidence::NOT_REQUIRED;
+        if !plan.tlc_evaluates() && counterexample.is_none() {
+            return Ok(evidence);
+        }
+        let first = path.first().ok_or_else(|| recovery("an empty path"))?;
+        if prog.uses_random_search && self.cont.is_some() {
+            return Err(recovery("a random draw during continued search"));
+        }
+        let mut buf = vec![None; prog.hir.vars.len()];
+        let expanded = path.len()
+            - usize::from(partial.is_none() && plan.performs(RecoveryPhase::FinalActionRebuild));
+        let stored = |step: &Step| {
+            step.3
+                .clone()
+                .unwrap_or_else(|| Value::tuple(Items::small_shared(step.0.clone())))
+        };
+        // TLC fingerprints each state it generates recovering one, but only once it built
+        // them all, an action at a time, so where the VIEW writes a register as the walk
+        // keys one, the writes come in another order than TLC's, which -continue keeps
+        let keyed = |t: &List<Value>, level: u64, problem: &mut Option<&'static str>| {
+            let before = m.reg_writes.get();
+            let key = self.key_and_state(t, level);
+            if m.reg_writes.get() != before {
+                *problem = Some("a VIEW that writes a register");
+            }
+            key
+        };
+        if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
+            m.set_rng_state(self.init_rng);
+            let want = stored(first);
+            let want_state = &first.0;
+            let mut problem: Option<&'static str> = None;
+            let mut found = false;
+            m.level.set(0);
+            let res = {
+                let (problem, found) = (&mut problem, &mut found);
+                // TLC's `getInitStates` generates every initial state, fingerprinting none
+                // past the match
+                let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                    if *found {
+                        return Ok(true);
+                    }
+                    let t = t.to_list();
+                    let (key, norm_t) = keyed(&t, 1, problem)?;
+                    m.level.set(0);
+                    if problem.is_some() {
+                        return Ok(false);
+                    }
+                    if key != want {
+                        return Ok(true);
+                    }
+                    let effective = norm_t.as_ref().unwrap_or(&t);
+                    if effective != want_state {
+                        *problem = Some("an earlier initial state that fingerprints alike");
+                        return Ok(false);
+                    }
+                    *found = true;
+                    Ok(true)
+                };
+                let mut sink = Sink::new(&mut emit);
+                enumerate_init(m, self.init, &mut buf, &mut sink, None)
+            };
+            if let Err(f) = res {
+                return Err(recovered_fault(f.fault));
+            }
+            if let Some(p) = problem {
+                return Err(recovery(p));
+            }
+            if !found {
+                evidence.prefix =
+                    StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingInitialState);
+                return Ok(evidence);
+            }
+            evidence.prefix = StepEvidence::Clean;
+            if let Some(p) = printer.as_deref_mut() {
+                p.reached(m, 0)?;
+            }
+        }
+        let cap = prog.max_set_size;
+        for (j, (from, ..)) in path
+            .iter()
+            .take(path.len() - 1 + usize::from(partial.is_some()))
+            .enumerate()
+        {
+            let next = path.get(j + 1);
+            let depth = j as u64 + 1;
+            // Tool.getState(t, s) compares the held final successor by equality
+            let held = j + 2 > expanded
+                || (j + 2 == expanded
+                    && counterexample == Some(tr::CounterexampleRecovery::HeldParent));
+            // either side may still hold lazy sets, especially under VIEW or after pruning
+            let listed = |state: &List<Value>| {
+                fingerprint::kept_tuple(state, m.budget()).map_err(recovered_fault)
+            };
+            let mut problem = None;
+            let want = match next {
+                Some((to, ..)) if held => Some(listed(to)?),
+                Some((to, ..)) if j + 2 == expanded => Some(
+                    keyed(to, depth + 1, &mut problem)
+                        .map_err(recovered_fault)?
+                        .0,
+                ),
+                Some(step) => Some(stored(step)),
+                None => None,
+            };
+            // the action the match is in, once found
+            let mut matched: Option<u64> = None;
+            let mut action: Option<(u64, u64)> = None;
+            let mut over_cap = false;
+            let boundary = Cell::new(None);
+            m.level.set(depth);
+            if prog.uses_random_search {
+                m.seed_state_rng(from);
+            }
+            let res = {
+                let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+
+                let mut emit = |values: &[Option<Value>], act: &crate::action::Act| -> R<bool> {
+                    let split = act.split();
+                    if matched.is_some_and(|s| s != split) {
+                        return Ok(false);
+                    }
+
+                    let count = match action {
+                        Some((s, n)) if *s == split => {
+                            *n += 1;
+                            *n
+                        }
+                        _ => {
+                            *action = Some((split, 1));
+                            1
+                        }
+                    };
+                    if count > cap {
+                        over_cap = true;
+                        return Ok(false);
+                    }
+                    if matched.is_some() {
+                        return Ok(true);
+                    }
+                    let (Some((to, label, ..)), Some(want)) = (next, want.as_ref()) else {
+                        let (expected, label) =
+                            partial.ok_or_else(|| recovery("a missing partial successor"))?;
+                        if values == expected {
+                            if label.name != act.name || label.args != act.label().args {
+                                return Err(recovery(
+                                    "another action that builds the partial successor",
+                                ));
+                            }
+                            *matched = Some(split);
+                            boundary.set(Some(split));
+                        }
+                        return Ok(true);
+                    };
+                    let t = Succ::complete(values)
+                        .ok_or_else(|| recovery("an incomplete successor"))?
+                        .to_list();
+                    let same_state = if held {
+                        if listed(&t)? != *want {
+                            return Ok(true);
+                        }
+                        true
+                    } else {
+                        let saved_rng = prog.uses_random_search.then(|| m.rng_state());
+                        let key_res = keyed(&t, depth + 1, problem);
+                        if let Some(r) = saved_rng {
+                            m.set_rng_state(r);
+                        }
+                        let (key, norm_t) = key_res?;
+                        m.level.set(depth);
+                        if problem.is_some() {
+                            return Ok(false);
+                        }
+                        if key != *want {
+                            return Ok(true);
+                        }
+                        norm_t.as_ref().unwrap_or(&t) == to
+                    };
+                    let named = label
+                        .as_ref()
+                        .is_some_and(|l| l.name == act.name && l.args == act.label().args);
+                    if !same_state {
+                        *problem = Some("an earlier successor that fingerprints alike");
+                        return Ok(false);
+                    }
+                    if !named
+                        && (prog.plan.alias.is_some()
+                            || (counterexample.is_some() && !prog.plan.postconditions.is_empty()))
+                    {
+                        *problem = Some("another action visible in the recovered trace");
+                        return Ok(false);
+                    }
+                    if !named && counterexample.is_none() {
+                        notes.labels.entry(j + 1).or_insert_with(|| act.label());
+                    }
+                    *matched = Some(split);
+                    boundary.set(Some(split));
+                    Ok(true)
+                };
+                let mut sink = Sink::Recovery(&boundary, &mut emit);
+                enumerate_named(m, from, &mut buf, &mut sink)
+            };
+            buf.iter_mut().for_each(|x| *x = None);
+            let final_action = j + 2 > expanded;
+            if over_cap {
+                if !final_action || problem.is_some() {
+                    return Err(recovery(
+                        "an action generating more than -maxSetSize successors",
+                    ));
+                }
+                evidence.final_step =
+                    StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::TooManyNextStates);
+                return Ok(evidence);
+            }
+            match res {
+                Ok(_) => {}
+                // TLC never generates an action after the match's
+                Err(f) if matched.is_some() && f.split.is_some() && f.split != matched => {
+                    if f.fault.is_refusal() {
+                        return Err(f.fault);
+                    }
+                }
+                // TLC builds the entire matching action before it compares successors
+                Err(f) if final_action && problem.is_none() => {
+                    let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
+                        return Err(recovered_fault(f.fault));
+                    };
+                    notes.raised = TlcError::of(&f.fault);
+                    evidence.final_step =
+                        StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault(kind));
+                    return Ok(evidence);
+                }
+                Err(f) => return Err(recovered_fault(f.fault)),
+            }
+            if let Some(p) = problem {
+                return Err(recovery(p));
+            }
+            let step = if held {
+                &mut evidence.final_step
+            } else if j + 2 == expanded && plan.performs(RecoveryPhase::LastStateRecovery) {
+                &mut evidence.last_state
+            } else {
+                &mut evidence.prefix
+            };
+            if matched.is_none() {
+                *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingTransition);
+                return Ok(evidence);
+            }
+            *step = StepEvidence::Clean;
+            if let Some(p) = printer.as_deref_mut() {
+                p.reached(m, j + 1)?;
+            }
+        }
+        Ok(evidence)
+    }
+}

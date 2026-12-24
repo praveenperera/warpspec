@@ -1,0 +1,335 @@
+//! TLC's replay of a failing step with its call-stack tool
+
+use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::{CheckMode, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck};
+use warpspec_abi::finalization::CheckEnd;
+use warpspec_abi::trace_recovery::{self as tr, InvariantSite, TraceFailure};
+
+use crate::EvaluationDiagnostic;
+use crate::action::{Label, Succ};
+use crate::diagnostic::DiagnosticPass;
+use crate::early::Known;
+use crate::error::{Fault, R};
+use crate::eval::St;
+use crate::fingerprint::State;
+use crate::list::List;
+use crate::value::Value;
+
+use crate::check::failure::{At, Failure};
+use crate::check::judge::{Breach, InModel};
+use crate::check::recovery::render::Head;
+use crate::check::recovery::{expanded, recovery, replay_stack};
+use crate::check::search::Search;
+use crate::check::store::Admitted;
+use crate::check::verdict::{Raised, Replay};
+use crate::check::witness::claim::RowStanding;
+use crate::check::witness::require;
+
+/// The stopped worker and the diagnostic input it left behind
+pub(in crate::check) struct Diagnostic<'a> {
+    pub(in crate::check) failure: &'a Failure,
+    pub(in crate::check) decision: &'a tr::DecidedRecovery,
+    pub(in crate::check) stack: Replay,
+}
+
+impl<'m, 'p> Search<'m, 'p> {
+    /// ModelChecker.doNext builds each action's StateVec in full, then checks it
+    /// against the fingerprint set the worker left behind. Only a completed
+    /// action can add states to the queue or run successor checks
+    pub(in crate::check) fn replay(
+        &mut self,
+        i: u32,
+        s: &List<Value>,
+        depth: u64,
+        buf: &mut Vec<Option<Value>>,
+        diagnostic: Diagnostic<'_>,
+    ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
+        let Diagnostic {
+            failure,
+            decision,
+            stack,
+        } = diagnostic;
+        let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
+            return Ok((stack, None));
+        };
+        let (met, caught) = self.replay_actions(i, s, depth, buf)?;
+        // only invariant errors carry a separate diagnostic exit in the report
+        let expected = match failure {
+            Failure::Next(b) => Some(b.cause.raised()),
+            Failure::ActionPropertyError { raised, .. } => raised.kind(),
+            _ => None,
+        };
+        if let Some(kind) = expected
+            && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
+        {
+            return Err(recovery("a different failure during the call-stack replay"));
+        }
+        if matches!(
+            origin,
+            tr::ReplayOrigin::BeforeAdmission {
+                recover_again: true
+            }
+        ) && self.recover_admitted(failure, false)?.decided.outcome() != decision.outcome()
+        {
+            return Err(recovery("a different trace during the call-stack replay"));
+        }
+        Ok((met, caught))
+    }
+
+    // both checkers replay against the states admitted before the original error, and what the
+    // pass prints follows the trace in TLC's output, with -continue and without it
+    pub(in crate::check) fn replay_actions(
+        &mut self,
+        i: u32,
+        s: &List<Value>,
+        depth: u64,
+        buf: &mut Vec<Option<Value>>,
+    ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
+        let m = self.m;
+        let rng = m.rng_state();
+        m.level.set(depth);
+        if self.prog.uses_random_search {
+            m.seed_state_rng(s);
+        }
+        let actions = m
+            .next_actions()
+            .map_err(|_| recovery("the diagnostic actions"))?;
+        let mut queued = 0;
+        let mut step = 0u64;
+        m.start_diagnostic(DiagnosticPass::Step);
+        let met = 'actions: {
+            for index in 0..actions.len() {
+                let mut states = Vec::new();
+                let mut collect = |vars: &[Option<Value>], act: &crate::action::Act| {
+                    if states.len() as u64 >= self.prog.max_set_size {
+                        return Err(recovery("a diagnostic action larger than TLC's StateVec"));
+                    }
+                    if states.len() == states.capacity() {
+                        let growth = states.len().max(4);
+                        m.memory
+                            .admit((growth * std::mem::size_of_val(vars)) as u64, || {
+                                "diagnostic successors".into()
+                            })?;
+                        states
+                            .try_reserve(growth)
+                            .map_err(|_| recovery("diagnostic successor storage"))?;
+                    }
+                    states.push((
+                        Succ::complete(vars).map(Succ::to_list),
+                        act.label(),
+                        m.built_sources(),
+                    ));
+                    Ok(true)
+                };
+                let built = crate::action::diagnostic_action(m, s, buf, index, &mut collect);
+                buf.fill(None);
+                if let Err(f) = built {
+                    let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
+                        return Err(f.fault);
+                    };
+                    break 'actions Replay::Raised {
+                        check: ReplayCheck::Next,
+                        kind: Some(kind),
+                    };
+                }
+                if self.prog.dfid.is_some() {
+                    self.credit(states.len() as u64)?;
+                }
+                for (state, label, sources) in states {
+                    let t = state.ok_or_else(|| recovery("an incomplete diagnostic successor"))?;
+                    step += 1;
+                    let saved = self.prog.uses_random_search.then(|| {
+                        let r = m.rng_state();
+                        m.set_rng_state(
+                            r.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                ^ step.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                        );
+                        r
+                    });
+                    // its checks read the values the walk built it from, with their sources
+                    let stop = m.checking_built(sources, || {
+                        self.replayed(i, step - 1, s, t, label, &Known::NONE, depth, &mut queued)
+                    })?;
+                    if let Some(r) = saved {
+                        m.set_rng_state(r);
+                    }
+                    m.level.set(depth);
+                    self.within_limits()?;
+                    if let Some(stop) = stop {
+                        break 'actions stop;
+                    }
+                }
+            }
+            Replay::Quiet
+        };
+        let caught = m.finish_diagnostic();
+        m.set_rng_state(rng);
+        if self.prog.dfid.is_none() {
+            self.stats.queue += queued;
+        }
+        Ok((met, caught))
+    }
+
+    /// Checks successor `t` in TLC's replay of the step from kept state `i` at depth
+    /// `depth`, keeping it if TLC does and counting it in `queued` if TLC queues it: where
+    /// the replay stops at it, what it met and the count TLC queued
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::check) fn replayed(
+        &mut self,
+        i: u32,
+        succ_seq: u64,
+        s: &List<Value>,
+        t: List<Value>,
+        label: Label,
+        known: &Known,
+        depth: u64,
+        queued: &mut u64,
+    ) -> R<Option<Replay>> {
+        // constraints and fingerprinting (including VIEW and symmetry) are
+        // part of admitting a successor, before any invariant is evaluated
+        let admission_error = |f: Fault| match Raised::of(&f).and_then(Raised::kind) {
+            Some(kind) => Ok(Some(Replay::Raised {
+                check: ReplayCheck::Next,
+                kind: Some(kind),
+            })),
+            None => Err(f),
+        };
+        // an error whose class the interpreter does not tell, which gives TLC's exit
+        let refused = |why: &dyn std::fmt::Display| {
+            Fault::unsupported(format!(
+                "an error in TLC's replay of the step an invariant failed to evaluate on, whose \
+                 exit TLC takes from its Java class: {why}"
+            ))
+        };
+        let on_false = self.replay_false();
+        let placed = |f: Fault| match f {
+            u if u.is_refusal() => u,
+            f => refused(&f),
+        };
+        let stop = |met| Ok(Some(met));
+        let kept = match self.in_model(Some(s), St::Full(&t), depth + 1, known) {
+            Ok(InModel::Kept) => true,
+            Ok(InModel::Pruned) => false,
+            Ok(InModel::NotBoolean(_, fault)) => {
+                self.m.freeze(fault, None);
+                return stop(Replay::Raised {
+                    check: ReplayCheck::Next,
+                    kind: Some(RaisedKind::Core),
+                });
+            }
+            Err(f) => return admission_error(f),
+        };
+        if kept {
+            self.room(None)?;
+        }
+        // TLC checks the invariants of a successor the constraints prune every time
+        let mut t = t;
+        let visit = if !kept {
+            tr::ReplayVisit::pruned()
+        } else {
+            let derived = match self.derived_key(State::Built(&t), depth + 1) {
+                Ok(key) => key,
+                Err(f) => return admission_error(f),
+            };
+            let norm = derived.state.clone();
+            let standing = match self.replay.as_deref() {
+                Some(w) => w.standing(succ_seq, &t)?,
+                None => RowStanding::New,
+            };
+            let repeated = match standing {
+                RowStanding::New => false,
+                RowStanding::CheckedRepeat => true,
+                RowStanding::Repeats(prior) => {
+                    let prior_key = self.derived_key(State::Built(&prior), depth + 1)?;
+                    require(derived.same_state(State::Built(&t), &prior_key, &prior))?;
+                    true
+                }
+            };
+            let seen = repeated
+                || matches!(
+                    self.admit(
+                        State::Built(&t),
+                        derived,
+                        Some(i),
+                        || Some(label.clone()),
+                        depth + 1,
+                    )?,
+                    Admitted::Seen(_)
+                );
+            if let Some(norm) = norm {
+                t = norm;
+            }
+            tr::ReplayVisit::admitted(seen)
+        };
+        if let Some(check) = visit.invariant() {
+            match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {
+                None => {}
+                Some((k, Breach::False)) => match on_false {
+                    ReplayFalse::Ends => return stop(Replay::Violated(ViolatedCheck::Invariant)),
+                    // `-continue` reports it and goes on, queueing the state
+                    ReplayFalse::PassesOver => {
+                        let name = self.props.invariants[k].name.clone();
+                        let mut steps = self.path(&At::Kept(i));
+                        steps.push((t.clone(), Some(label), !kept, None));
+                        let decision = self.recovered(
+                            &steps,
+                            TraceFailure::Invariant(InvariantSite::Successor(expanded(
+                                steps.len() - 1,
+                            ))),
+                            CheckEnd::Answered,
+                        )?;
+                        let mut trace = self.render(&steps, Head::Violated(&name))?;
+                        trace.recovery = Some(decision);
+                        if let Some(cont) = &mut self.cont {
+                            cont.diagnostic(name, trace);
+                        }
+                    }
+                },
+                Some((_, Breach::Error { message, raised })) => match raised.kind() {
+                    Some(kind) => {
+                        return stop(Replay::Raised {
+                            check,
+                            kind: Some(kind),
+                        });
+                    }
+                    None => return Err(refused(&message)),
+                },
+            }
+        }
+        if let Some((_, breach)) = self.action_properties(s, St::Full(&t), depth)? {
+            match breach {
+                Breach::False if on_false == ReplayFalse::Ends => {
+                    return stop(Replay::Violated(ViolatedCheck::ActionProperty));
+                }
+                Breach::Error { message, raised } => match raised.kind() {
+                    Some(kind) => {
+                        return stop(Replay::Raised {
+                            check: ReplayCheck::ActionProperty,
+                            kind: Some(kind),
+                        });
+                    }
+                    None => return Err(refused(&message)),
+                },
+                Breach::False => {}
+            }
+        }
+        if visit.enqueue() {
+            *queued += 1;
+        }
+        Ok(None)
+    }
+
+    /// What a false check does to TLC's replay in this search's mode: it ends it, or under
+    /// `-continue` is reported and passed over
+    fn replay_false(&self) -> ReplayFalse {
+        let mode = match self.cont {
+            Some(_) => CheckMode::Continue,
+            None => CheckMode::Bfs,
+        };
+        match mode.replay_rule() {
+            ReplayRule::Override { on_false } => on_false,
+            // both modes replay to place the error
+            ReplayRule::Recorded | ReplayRule::Off => ReplayFalse::Ends,
+        }
+    }
+}

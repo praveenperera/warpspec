@@ -1,0 +1,426 @@
+//! The path a claim gives to its failure, walked again by Init and Next
+
+use std::collections::HashMap;
+
+use warpspec_abi::search_counts::ClosingTotals;
+use warpspec_abi::wire::claim;
+
+use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::early::Known;
+use crate::error::{Fault, R};
+use crate::eval::{Effects, St};
+use crate::finalize::LassoStates;
+use crate::fingerprint::{State, StateKey};
+use crate::list::List;
+use crate::live::{self, Plan, Recorder};
+use crate::memory::BudgetedVec;
+use crate::value::{Budget, Value};
+
+use crate::check::judge::InModel;
+use crate::check::report::Trace;
+use crate::check::search::Search;
+use crate::check::store::{Admitted, node_id};
+use crate::check::verdict::Verdict;
+use crate::check::witness::claim::{Terminal, WireReplay};
+use crate::check::witness::cursor::Cursor;
+use crate::check::witness::words::replay_matches;
+use crate::check::witness::{mismatch, require};
+
+/// The part of the discovery chain before the failing expansion
+pub(in crate::check) struct Stem {
+    pub(super) ordinal: usize,
+    pub(in crate::check) states: Vec<Vec<Value>>,
+    edges: Vec<claim::Occurrence>,
+}
+
+/// A matched occurrence, with the values TLC kept after fingerprinting
+struct WitnessState {
+    values: List<Value>,
+    key: StateKey,
+}
+
+impl WireReplay {
+    pub(in crate::check) fn stem(&self) -> R<Stem> {
+        let h = self.stopped_history()?;
+        let mut row = h.rows.len().checked_sub(1).ok_or_else(mismatch)?;
+        let mut states = Vec::new();
+        let mut edges = Vec::new();
+        let ordinal = loop {
+            // iterative deepening can expand a discovery in several rows
+            let id = usize::try_from(h.rows.get(row).ok_or_else(mismatch)?.parent)
+                .map_err(|_| mismatch())?;
+            match self.claim.discovery(id).ok_or_else(mismatch)? {
+                claim::Discovery::Root(i) => {
+                    states.push(self.decode(&h.roots[i].state)?);
+                    break i;
+                }
+                claim::Discovery::Successor {
+                    row: parent,
+                    emission,
+                } => {
+                    let step = &h.rows[parent].emissions[emission];
+                    states.push(self.decode(&step.candidate.state)?);
+                    edges.push(step.occurrence.clone());
+                    row = parent;
+                }
+            }
+        };
+        states.reverse();
+        edges.reverse();
+        Ok(Stem {
+            ordinal,
+            states,
+            edges,
+        })
+    }
+
+    pub(in crate::check) fn cycle<'p>(
+        &self,
+        s: &Search<'_, 'p>,
+        plan: &Plan<'p>,
+        exit: &claim::LassoExit,
+    ) -> R<(Verdict, LassoStates)> {
+        use warpspec_tableau::product::{Literal, Site};
+        let l = &exit.lasso;
+        let check = plan
+            .checks
+            .get(l.property.index as usize)
+            .ok_or_else(mismatch)?;
+        let t = &check.tableau;
+        require(
+            exit.status == claim::TemporalStatus::Complete
+                && matches!(self.claim.unverified_totals(),ClosingTotals::Bfs(t) if t.finished())
+                && l.property.name.as_str() == check.property
+                && exit.history.roots[l.initial as usize].admission == claim::Admission::New,
+        )?;
+        let close = usize::try_from(l.close_to).map_err(|_| mismatch())?;
+        let mut ids = HashMap::new();
+        let mut expected = Vec::new();
+        let mut walk = Vec::new();
+        for node in &l.nodes {
+            let state = self.decode(&node.state)?;
+            let id = node_id(expected.len())?;
+            walk.push(*ids.entry(node.state.as_slice()).or_insert_with(|| {
+                expected.push(state);
+                id
+            }));
+        }
+        require(expected.len() as u64 <= self.expected.distinct)?;
+        let root = s.witness_root(l.initial as usize, expected.first().ok_or_else(mismatch)?)?;
+        let mut states = vec![root.values];
+        let mut labels = HashMap::new();
+        let mut cycle = Vec::new();
+        let atoms = plan
+            .tableau_atoms
+            .iter()
+            .chain(&plan.source_atoms)
+            .copied()
+            .collect::<Vec<_>>();
+        let bit = |bits: &[u64], k: usize| bits[k / 64] & (1 << (k % 64)) != 0;
+        for (i, node) in l.nodes.iter().enumerate() {
+            let next = if i + 1 == walk.len() { close } else { i + 1 };
+            let (a, b) = (walk[i], walk[next]);
+            match &node.edge {
+                claim::Edge::Stutter {} => require(a == b)?,
+                claim::Edge::Real { occurrence } => {
+                    let (label, target) = s.witness_edge(
+                        &states[a as usize],
+                        &expected[b as usize],
+                        occurrence,
+                        i as u64 + 1,
+                    )?;
+                    // a closing edge must not replace the first occurrence of an equal state
+                    if b as usize == states.len() {
+                        states.push(target.values);
+                    }
+                    labels.entry((a, b)).or_insert(label);
+                }
+            }
+            let (from, to) = (&states[a as usize], &states[b as usize]);
+            let q = t.nodes.get(node.tableau as usize).ok_or_else(mismatch)?;
+            require((i != 0 || q.init) && q.succ.contains(&(l.nodes[next].tableau as usize)))?;
+            let state = Recorder::eval_state_atoms(s.m, plan, &atoms, from)?;
+            let step = Recorder::eval_step_bits(s.m, plan, from, to)?;
+            for &raw in &q.lits {
+                let lit = Literal::decode(raw);
+                require(lit.holds(|k| match lit.site(false, |_| false) {
+                    Site::State | Site::Reached => bit(&state, k as usize),
+                    Site::Step => bit(&step, k as usize),
+                }))?;
+            }
+            if i >= close {
+                cycle.push((state, step));
+            }
+        }
+        for fair in &plan.fair {
+            let taken = cycle.iter().any(|(_, e)| bit(e, fair.step));
+            let mut enabled = cycle.iter().map(|(state, _)| bit(state, fair.enabled));
+            require(
+                taken
+                    || !(if fair.strong {
+                        enabled.any(|v| v)
+                    } else {
+                        enabled.all(|v| v)
+                    }),
+            )?;
+        }
+        match &l.acceptance {
+            claim::Acceptance::Unconditional {} => require(t.accept.is_empty())?,
+            claim::Acceptance::Sets { witnesses } => {
+                require(witnesses.len() == t.accept.len())?;
+                for (&i, set) in witnesses.iter().zip(&t.accept) {
+                    require(
+                        i >= l.close_to && set.contains(&(l.nodes[i as usize].tableau as usize)),
+                    )?;
+                }
+            }
+        }
+        self.lookups.take().ok_or_else(mismatch)?.verify(s)?;
+        // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, none of which a
+        // claim repeats
+        s.exec
+            .unwalked_recovery()
+            .map_err(|r| Fault::unsupported(r.to_string()))?;
+        let mut cycle = walk.split_off(close);
+        live::normalize_walk(&mut walk, &mut cycle);
+        let stem = walk.len();
+        walk.extend(cycle);
+        if s.prog.plan.view.is_none() {
+            plan.attribute(s.m, &states, &walk, stem)?;
+        }
+        let property = check.property.clone();
+        let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
+            labels.get(&(a, b))
+        })?;
+        Ok((Verdict::LivenessViolated { property, lasso }, behavior))
+    }
+}
+
+impl Search<'_, '_> {
+    pub(in crate::check) fn install_counts(&self) {
+        self.m.distinct.set(Some(self.stats.distinct));
+        self.m.diameter.set(Some(self.stats.depth));
+    }
+
+    // decoded values establish equality, but only the matched emission retains TLC's form
+    fn witness_state(&self, t: Succ<'_>, level: u64) -> R<WitnessState> {
+        let mut key = self.derived_key(State::Held(t), level)?;
+        let values = key.state.take().unwrap_or_else(|| t.to_list());
+        Ok(WitnessState { values, key })
+    }
+
+    fn witness_root(&self, ordinal: usize, want: &[Value]) -> R<WitnessState> {
+        let mut next = vec![None; want.len()];
+        let mut found = None;
+        let mut pos = 0;
+        let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
+            if pos == ordinal {
+                require(replay_matches(
+                    Budget::outside_eval(self.prog.integers),
+                    t.iter(),
+                    want,
+                )?)?;
+                require(matches!(
+                    self.in_model(None, t.st(), 1, &Known::NONE)?,
+                    InModel::Kept
+                ))?;
+                found = Some(self.witness_state(t, 1)?);
+                return Ok(false);
+            }
+            pos += 1;
+            Ok(true)
+        };
+        self.m.level.set(0);
+        enumerate_init(
+            self.m,
+            self.init,
+            &mut next,
+            &mut Sink::new(&mut emit),
+            None,
+        )
+        .map_err(|_| mismatch())?;
+        let state = found.ok_or_else(mismatch)?;
+        let t = St::Full(&state.values);
+        require(self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none())?;
+        Ok(state)
+    }
+
+    fn witness_edge(
+        &self,
+        from: &[Value],
+        want: &[Value],
+        occurrence: &claim::Occurrence,
+        level: u64,
+    ) -> R<(Label, WitnessState)> {
+        let mut next = vec![None; from.len()];
+        let mut cursor = Cursor::default();
+        let mut found = None;
+        let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
+            if !cursor.matches(act.split(), occurrence)? {
+                return Ok(true);
+            }
+            require(replay_matches(
+                Budget::outside_eval(self.prog.integers),
+                t.iter(),
+                want,
+            )?)?;
+            require(matches!(
+                self.in_model(Some(from), t.st(), level + 1, known)?,
+                InModel::Kept
+            ))?;
+            let state = self.witness_state(t, level + 1)?;
+            let kept = St::Full(&state.values);
+            require(
+                self.invariants(kept, level + 1)?.is_none()
+                    && self.action_properties(from, kept, level)?.is_none(),
+            )?;
+            found = Some((act.label(), state));
+            Ok(false)
+        };
+        self.m.level.set(level);
+        enumerate_named(self.m, from, &mut next, &mut Sink::new(&mut emit))
+            .map_err(|_| mismatch())?;
+        found.ok_or_else(mismatch)
+    }
+
+    pub(in crate::check) fn witness_expansion(
+        &mut self,
+        stem: Stem,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let mut parent = None;
+        for (i, expected) in stem.states.into_iter().enumerate() {
+            let (label, state) = if let Some(id) = parent {
+                let from = &self.nodes[id as usize].state;
+                let occurrence = stem.edges.get(i - 1).ok_or_else(mismatch)?;
+                let (label, state) = self.witness_edge(from, &expected, occurrence, i as u64)?;
+                (Some(label), state)
+            } else {
+                (None, self.witness_root(stem.ordinal, &expected)?)
+            };
+            parent = Some(self.witness_node(state, parent.zip(label))?);
+        }
+        let id = parent.ok_or_else(mismatch)?;
+        let depth = self.nodes[id as usize].level;
+        self.stats.generated = depth;
+        *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        if let Some(w) = self.replay.as_deref()
+            && let claim::Search::Dfid { bound, .. } = w.claim.request().search
+        {
+            return self
+                .dfid_parent(id, depth, depth + 1 < bound.get())?
+                .ok_or_else(mismatch);
+        }
+        self.expand_parent_seq(
+            0,
+            1,
+            id,
+            depth,
+            &mut vec![None; self.prog.hir.vars.len()],
+            &mut BudgetedVec::new(),
+        )?
+        .ok_or_else(mismatch)
+    }
+}
+
+/// The path of a finite temporal counterexample, over the witness's own nodes
+struct FinitePath {
+    property: String,
+    nodes: Vec<u32>,
+    /// The action of each step
+    actions: Vec<Label>,
+}
+
+impl Search<'_, '_> {
+    /// The claimed finite counterexample to a temporal PROPERTY, checked step by step against
+    /// Init, Next and the tableau of its safety part
+    pub(in crate::check) fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
+        let w = self.replay.take().ok_or_else(mismatch)?;
+        let path = self.finite_path(&w);
+        self.replay = Some(w);
+        let path = path?;
+        self.m.effects.set(Effects::Run);
+        self.safety_temporal(path.property, &path.nodes, Some(&path.actions))
+    }
+
+    fn finite_path(&mut self, w: &WireReplay) -> R<FinitePath> {
+        let Terminal::SafetyTemporal(exit) = w.terminal()? else {
+            return Err(mismatch());
+        };
+        // the live step reaches the sink through concrete successors, which a graph of views
+        // does not keep
+        require(self.prog.plan.view.is_none())?;
+        let ordinal = usize::try_from(exit.path.initial.ordinal).map_err(|_| mismatch())?;
+        let root = self.witness_root(ordinal, &w.decode(&exit.path.initial.state)?)?;
+        let mut ids = HashMap::new();
+        let mut nodes = Vec::with_capacity(exit.path.steps.len() + 1);
+        let mut actions = Vec::with_capacity(exit.path.steps.len());
+        let id = self.witness_node(root, None)?;
+        ids.insert(exit.path.initial.state.as_slice(), id);
+        nodes.push(id);
+        for (i, step) in exit.path.steps.iter().enumerate() {
+            let from = nodes[i];
+            let (label, state) = self.witness_edge(
+                &self.nodes[from as usize].state,
+                &w.decode(&step.state)?,
+                &step.occurrence,
+                i as u64 + 1,
+            )?;
+            let id = match ids.entry(step.state.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(known) => *known.get(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    *new.insert(self.witness_node(state, Some((from, label.clone())))?)
+                }
+            };
+            nodes.push(id);
+            actions.push(label);
+        }
+        let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
+        let index = exit.property.index as usize;
+        let check = plan.checks.get(index).ok_or_else(mismatch)?;
+        require(exit.property.name.as_str() == check.property)?;
+        let states: Vec<&[Value]> = nodes
+            .iter()
+            .map(|&id| &*self.nodes[id as usize].state)
+            .collect();
+        require(plan.ends_badly(self.m, index, &states))?;
+        // TLC names the first safety part of the solution that met the violation
+        let property = plan
+            .schedule
+            .solutions
+            .iter()
+            .find(|s| s.safety_checks.contains(&index))
+            .and_then(|s| plan.checks.get(*s.safety_checks.first()?))
+            .ok_or_else(mismatch)?
+            .property
+            .clone();
+        self.stats = w.stats();
+        self.install_counts();
+        *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        w.lookups.take().ok_or_else(mismatch)?.verify(self)?;
+        w.verified.set(true);
+        Ok(FinitePath {
+            property,
+            nodes,
+            actions,
+        })
+    }
+
+    /// Keeps a new state of a witness, found from `parent` by its action
+    fn witness_node(&mut self, state: WitnessState, parent: Option<(u32, Label)>) -> R<u32> {
+        let level = parent
+            .as_ref()
+            .map_or(1, |(id, _)| self.nodes[*id as usize].level + 1);
+        let (parent, action) = parent.unzip();
+        self.room(None)?;
+        match self.admit(
+            State::Built(&state.values),
+            state.key,
+            parent,
+            || action,
+            level,
+        )? {
+            Admitted::New(id) => Ok(id),
+            Admitted::Seen(_) => Err(mismatch()),
+        }
+    }
+}

@@ -1,5 +1,24 @@
 //! Iterative deepening uses the same admission, checks and trace recovery as BFS
-use super::*;
+
+use std::rc::Rc;
+
+use warpspec_abi::wire::claim;
+
+use crate::action::{Sink, Succ, generation_result};
+use crate::early::Known;
+use crate::error::{Fault, R};
+use crate::eval::Machine;
+use crate::memory::BudgetedVec;
+use crate::par::ParPool;
+use crate::value::Value;
+
+use crate::check::failure::{Broken, Failure};
+use crate::check::limits::Progress;
+use crate::check::report::{InitCount, Stats, Trace};
+use crate::check::search::Search;
+use crate::check::store::node_id;
+use crate::check::verdict::{CheckError, NextCause, Verdict};
+use crate::check::witness::{mismatch, require};
 use warpspec_abi::search_counts::DfidCounts;
 use warpspec_abi::wire::claim::{Admission, DfidExit, SearchExit, Visit};
 

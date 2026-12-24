@@ -1,0 +1,199 @@
+//! Why a check gave no answer
+
+use crate::error::Fault;
+use crate::eval::{Draws, Machine};
+
+use crate::check::limits::Limits;
+
+/// Source of an integer literal rejected during TLC startup
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumeralSite {
+    /// A loaded TLA+ module
+    Spec,
+    /// The model configuration
+    Cfg,
+}
+
+impl NumeralSite {
+    fn tlc_message(self, numeral: &str) -> String {
+        match self {
+            Self::Cfg => format!(
+                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
+            ),
+            Self::Spec => format!("TLC can't handle a number this big.\n{numeral}"),
+        }
+    }
+}
+
+/// Why a check did not finish here
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Startup failed after printing values or warning of the cfg's checks, before the run
+    /// could hand its machine to the caller
+    Startup {
+        stop: Box<Stop>,
+        prints: Vec<Vec<String>>,
+        /// The constant-level INVARIANTs equal to TRUE TLC warned about before it stopped,
+        /// each once, in the cfg's order ([`CheckMessages::constant_invariants`])
+        warned: Vec<String>,
+    },
+    /// The search passed a limit
+    Limit(String),
+    /// The spec met a possible TLC evaluation error in an operation whose eagerness or order
+    /// TLC may defer, so a handoff must not silently accept a compiled pass
+    MaybeEval(String),
+    /// The spec needs what the interpreter does not evaluate
+    Unsupported(String),
+    /// A compiler, engine, evidence or output failure, never a fallback request
+    Fault(String),
+    /// An invariant is above state level (TLC exit 76)
+    InvariantLevel { name: String, message: String },
+    /// SANY rejects the spec, with its messages
+    Spec(String),
+    /// TLC rejects an oversized numeral before startup
+    NumberTooBig { site: NumeralSite, numeral: String },
+    /// The cfg does not parse, or names what the spec does not define
+    Config(String),
+    /// Reading or parsing the configuration failed before SANY
+    ConfigFile(warpspec_syntax::cfg::ErrorKind, String),
+    /// The checks require a next-state predicate the configuration omitted
+    MissingNext,
+    /// A configured constant check evaluated to a value other than TRUE
+    ConstantCheck {
+        /// TLC's message
+        message: String,
+    },
+    /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
+    /// table of that many slots fills, with what it printed before then
+    TableFull(Printed),
+    /// The search, or a value evaluation builds, would pass the memory its [`MemoryLimit`]
+    /// lets it hold, or an allocation for either failed, or the interpreter's thread could not
+    /// get its stack
+    Memory(String),
+}
+
+/// The lines a search printed before it stopped, startup's first
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Printed {
+    /// Each print's values, in the order they printed
+    pub prints: Vec<Vec<String>>,
+    /// How many of `prints`, from the first, startup printed before any search
+    pub startup: usize,
+}
+
+impl Stop {
+    /// What it says
+    pub fn message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Stop::NumberTooBig { site, numeral } => site.tlc_message(numeral).into(),
+            Stop::Startup { stop, .. } => stop.message(),
+            Stop::Limit(m)
+            | Stop::MaybeEval(m)
+            | Stop::Fault(m)
+            | Stop::Unsupported(m)
+            | Stop::Spec(m)
+            | Stop::Config(m)
+            | Stop::ConstantCheck { message: m, .. }
+            | Stop::ConfigFile(_, m)
+            | Stop::Memory(m) => m.as_str().into(),
+            Stop::InvariantLevel { message, .. } => message.as_str().into(),
+            Stop::TableFull(_) => "table full".into(),
+            Stop::MissingNext => {
+                "The configuration file did not specify the next state predicate.".into()
+            }
+        }
+    }
+
+    /// The same stop without the lines the spec printed before it, for a caller that shows
+    /// none of them
+    pub fn without_prints(self) -> Self {
+        match self {
+            Stop::Startup { stop, warned, .. } => Stop::Startup {
+                stop: Box::new(stop.without_prints()),
+                prints: Vec::new(),
+                warned,
+            },
+            Stop::TableFull(_) => Stop::TableFull(Printed::default()),
+            Stop::Limit(_)
+            | Stop::MaybeEval(_)
+            | Stop::Unsupported(_)
+            | Stop::Fault(_)
+            | Stop::InvariantLevel { .. }
+            | Stop::Spec(_)
+            | Stop::NumberTooBig { .. }
+            | Stop::Config(_)
+            | Stop::ConfigFile(..)
+            | Stop::MissingNext
+            | Stop::ConstantCheck { .. }
+            | Stop::Memory(_) => self,
+        }
+    }
+}
+
+/// Keep only the committed startup prefix. Capacity stops with a full table own their output
+pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
+    let n = m.startup_prints();
+    let messages = m.messages.borrow();
+    if (n == 0 && messages.constant_invariants.is_empty())
+        || matches!(e, Stop::TableFull(_) | Stop::Startup { .. })
+        || matches!(m.authority, crate::capability::Authority::NoEffects(_))
+    {
+        return e;
+    }
+    Stop::Startup {
+        stop: Box::new(e),
+        prints: m.prints.borrow()[..n].to_vec(),
+        warned: messages.constant_invariants.clone(),
+    }
+}
+
+/// Normalize resource failures before attaching any output, for every execution mode
+pub(crate) fn settle_result<T>(
+    m: &Machine<'_>,
+    limits: &Limits,
+    result: Result<T, Stop>,
+) -> Result<T, Stop> {
+    if let Some(why) = m.memory.stopped()
+        && !matches!(result, Err(Stop::TableFull(_) | Stop::Fault(_)))
+    {
+        return Err(after_startup(m, Stop::Memory(why)));
+    }
+    result.map_err(|e| {
+        let reason = match e {
+            Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {
+                Stop::Limit(limits.passed())
+            }
+            Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+            e => e,
+        };
+        after_startup(m, reason)
+    })
+}
+
+/// Keep operational failures distinct when an evaluation cannot supply a verdict
+pub(crate) fn stop_without_verdict(f: Fault) -> Stop {
+    if f.is_refusal() {
+        stop(f)
+    } else {
+        Stop::Unsupported(f.message().to_string())
+    }
+}
+
+/// An error outside the search's own handling: one the interpreter cannot rank as TLC does
+pub(crate) fn stop(f: Fault) -> Stop {
+    match f {
+        Fault::Internal(w) => Stop::Fault(w),
+        Fault::MaybeEval(w) => Stop::MaybeEval(w),
+        Fault::EffectRequired => Stop::Unsupported(f.to_string()),
+        Fault::Unsupported(w) => Stop::Unsupported(w),
+        Fault::Eval(w)
+        | Fault::Method(w)
+        | Fault::Sourced(w)
+        | Fault::Undefined(w)
+        | Fault::Module(w)
+        | Fault::Arithmetic(_, w)
+        | Fault::EmptySequence(w)
+        | Fault::Overflow(w)
+        | Fault::Assert(w) => Stop::MaybeEval(format!("an evaluation error outside a state: {w}")),
+    }
+}
