@@ -10,20 +10,15 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/gen_sweep.py` | `cargo xtask gen sweep` |
 | `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--jobs`, ...) |
 | `scripts/trace_check.py` | `cargo xtask verify traces` (`TRACE_CFGS`, `TRACE_TSV`) |
-| `scripts/compact_check.py` | `cargo xtask verify compact [--wide] [--load L] HOST MODEL[:SLOTS]...` |
 | `scripts/tlc.sh` | `cargo xtask tlc run` |
 | `scripts/tlc_bench.sh` | `cargo xtask tlc bench` |
-| `scripts/tlc_profile.sh` | `cargo xtask tlc profile` (runs `scripts/JfrSplit.java`) |
 | `scripts/tlc_examples_oracle.py` | `cargo xtask tlc examples-oracle` |
 | `scripts/tlc_oracle_missing.sh` | `cargo xtask tlc oracle-missing` |
-| `scripts/pc_r3_oracles.sh` | `cargo xtask tlc pc-r3-oracles` |
 | `scripts/cpu_bench.sh` | `cargo xtask bench cpu` (engine microbenchmark) |
 | `scripts/gen_cpu_suite.sh` | Removed: `cargo xtask bench cli` times the real CLI |
 | `scripts/lm_cpu_suite.sh` | `cargo xtask bench lm-cpu-suite` (engine microbenchmark) |
 | `scripts/size_cpu_arm.sh` | Removed: `cargo xtask bench cli --case compact` covers the compact set |
-| `scripts/tlamc_bench.sh` | `cargo xtask bench tlamc` |
-| `scripts/scan_features.py` | `cargo xtask scan-features examples\|industrial` |
-| `scripts/cpu-submit.sh` | `cargo xtask submit cpu` |
+| `scripts/scan_features.py` | `cargo xtask scan-features examples` |
 
 ## Repository tools
 
@@ -40,7 +35,6 @@ Run these commands from the checkout root.
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
 | `cargo xtask bench cli --baseline PATH [--gate]` | Time `warpspec check` against the pinned v0.4.0 binary on the cases in `specs/bench/cases.toml`. See [Benchmarks](../docs/benchmarks.md#the-cli-against-v040). |
 | `cargo xtask bench jit-coverage --baseline PATH [--gate]` | List the regression models that ran on the JIT in the baseline and no longer do. |
-| `cargo xtask profile-paxos [--warpspec PATH] [--out DIR]` | Run Callgrind on single-worker `warpspec check` and tla-mc on x86-64 Linux. Reports go to `_scratch/paxos-profile` by default. |
 
 For a failure in `Next` or `Init`, add the observed TLC exit to the model in `specs/regress/manifest.json`. For example, `"evaluation": {"kind": "next_evaluation", "exit": 255}` records a general error in `Next`. The sweep reports a mismatch if the entry is absent or the kind or exit differs.
 
@@ -601,7 +595,5 @@ nightly toolchain with `rust-src` and says how to install whichever is missing.
 the spec and its imports, the configuration and the Rust snapshot. These fixtures
 use the built-in kernel interface, not the CLI's standalone runner output.
 
-Use `--out DIR` to export verified snapshots. To compare a standalone fixture
-generator that accepts `SPEC CFG OUT --inline`, use `--gen-bin PATH --check`.
-Use `--gen-bin PATH --out DIR` for new candidates. Neither command writes to
-`model/gen`. The corpus sweeps use the warpspec CLI instead.
+Use `--out DIR` to export verified snapshots to a directory outside `model/gen`.
+The corpus sweeps use the warpspec CLI instead.

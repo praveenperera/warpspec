@@ -237,7 +237,6 @@ pub struct Lhs {
 /// Where an `If` the translator made came from (`AST.If.getSource`)
 pub mod if_source {
     pub const UNBROKEN: i32 = 0;
-    pub const BROKEN_WHILE: i32 = 1;
     pub const BROKEN_THEN: i32 = 2;
     pub const BROKEN_ELSE: i32 = 4;
 }

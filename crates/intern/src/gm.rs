@@ -960,7 +960,7 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
                 a.note(&e);
                 return (true, false);
             }
-            Err(RtError::Tlc(_) | RtError::Callback(_)) => return (true, false),
+            Err(RtError::Tlc(_)) => return (true, false),
         };
         if check_pairs && !images.contains(&img) {
             for &v in &images {
@@ -987,7 +987,7 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
 fn note_fatal(a: &InternArena, e: RtError) {
     a.note(&match e {
         RtError::Stop(_) | RtError::Decline(_) | RtError::InvalidHandle(_) => e,
-        RtError::Tlc(_) | RtError::Callback(_) => Decline::Layout(e.to_string()).into(),
+        RtError::Tlc(_) => Decline::Layout(e.to_string()).into(),
     });
 }
 
@@ -1212,37 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn c_helpers_leave_outputs_untouched_for_invalid_ids() {
-        use crate::RtStatus;
-        use crate::ffi::{
-            warpspec_rt_cmp, warpspec_rt_eq, warpspec_rt_fmt_tlc, warpspec_rt_len,
-            warpspec_rt_permute_handle,
-        };
-        use std::ptr::{null, null_mut};
-        let a = InternArena::new();
-        for id in [FAILED, FAILED - 1] {
-            let (mut cmp, mut eq, mut len, mut bytes, mut image) = (22, true, 23, 24, 25);
-            let invalid = RtStatus::InvalidArgument as i32;
-            // SAFETY: live arena and out pointers; null buffers have length zero
-            unsafe {
-                assert_eq!(warpspec_rt_cmp(&a, id, id, &mut cmp), invalid);
-                assert_eq!(warpspec_rt_eq(&a, id, id, &mut eq), invalid);
-                assert_eq!(warpspec_rt_len(&a, id, &mut len), invalid);
-                assert_eq!(
-                    warpspec_rt_fmt_tlc(&a, id, null_mut(), 0, &mut bytes),
-                    invalid
-                );
-                assert_eq!(
-                    warpspec_rt_permute_handle(&a, id, null(), null(), 0, &mut image),
-                    invalid
-                );
-            }
-            assert_eq!((cmp, eq, len, bytes, image), (22, true, 23, 24, 25));
-        }
-    }
-
-    #[test]
-    fn state_only_symmetry_helpers_record_tlc_and_callback_errors_as_unanswered() {
+    fn state_only_symmetry_helpers_record_tlc_errors_as_unanswered() {
         let a = InternArena::new();
         let one = int(&a, 1).0;
         let text = a.intern(&DynVal::Str("a".into())).unwrap().raw();
@@ -1270,13 +1240,6 @@ mod tests {
         assert!(matches!(
             b.unanswered(),
             Some(crate::Unanswered::Declined(_))
-        ));
-
-        let c = InternArena::new();
-        note_fatal(&c, RtError::Callback(1));
-        assert!(matches!(
-            c.unanswered(),
-            Some(crate::Unanswered::Declined(Decline::Layout(_)))
         ));
     }
 }

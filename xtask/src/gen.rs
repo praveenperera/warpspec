@@ -2,7 +2,7 @@
 //! gen sweep` tries every corpus model and writes `results/gen/sweep.tsv`
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -13,47 +13,11 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use warpspec_syntax::{Library, check_file};
 
-use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, say, strip_ansi};
+use crate::util::{self, Waited, capture, py_splitlines, py_strip, say, strip_ansi};
 
 #[path = "gen/catalog.rs"]
 mod catalog;
 pub use catalog::{GEN_MODELS, GenModel};
-
-/// Build the CLI that owns the verified generator
-pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {
-    let target = util::absolute(target)?;
-    let status = Command::new("cargo")
-        .current_dir(root)
-        .args([
-            "build",
-            "--locked",
-            "--release",
-            "--bin",
-            "warpspec",
-            "--target-dir",
-        ])
-        .arg(&target)
-        .status()?;
-    if !status.success() {
-        bail!("build warpspec: {status}")
-    }
-    Ok(target
-        .join("release")
-        .join(format!("warpspec{}", std::env::consts::EXE_SUFFIX)))
-}
-
-/// Where `gen models` writes and what it does with the files
-#[derive(Clone, Debug)]
-pub struct ModelsOpts {
-    /// An external inline generator for a separate comparison or output tree
-    pub gen_bin: Option<PathBuf>,
-    /// The generator's cargo target directory (`GEN_TARGET`)
-    pub target: PathBuf,
-    /// Write into this directory outside `model/gen`
-    pub out: Option<PathBuf>,
-    /// Generate into a scratch directory and fail on any file that differs from `model/gen`
-    pub check: bool,
-}
 
 /// The kernel fixtures include a trace ABI and inline expansion the CLI does not
 /// regenerate. Bind each snapshot to its sources, configuration and catalog options
@@ -118,90 +82,26 @@ fn snapshots(root: &Path, committed: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check the built-in kernel fixtures or run a separate, compatible fixture generator
-pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
+/// Checks the built-in kernel fixtures, then copies them into `out`, a directory outside
+/// `model/gen`, when one is given
+pub fn models(root: &Path, out: Option<&Path>) -> Result<()> {
     let committed = root.join("model/gen");
-    let Some(bin) = &opts.gen_bin else {
-        snapshots(root, &committed)?;
-        if let Some(out) = &opts.out {
-            fs::create_dir_all(out)?;
-            if out.canonicalize()?.starts_with(committed.canonicalize()?) {
-                bail!("output must be outside model/gen");
-            }
-            for g in GEN_MODELS {
-                let file = format!("{}.rs", g.name);
-                util::copy(&committed.join(&file), &out.join(file))?;
-            }
+    snapshots(root, &committed)?;
+    if let Some(out) = out {
+        fs::create_dir_all(out)?;
+        if out.canonicalize()?.starts_with(committed.canonicalize()?) {
+            bail!("output must be outside model/gen");
         }
-        say(&format!(
-            "{} built-in model snapshots verified",
-            GEN_MODELS.len()
-        ));
-        return Ok(true);
-    };
-    let bin = util::absolute(bin)?;
-    let out = match (&opts.out, opts.check) {
-        (Some(o), _) => util::absolute(o)?,
-        (None, true) => util::absolute(&opts.target)?.join("gen-models-check"),
-        (None, false) => bail!("an external generator requires --out or --check"),
-    };
-    fs::create_dir_all(&out)?;
-    if out.canonicalize()?.starts_with(committed.canonicalize()?) {
-        bail!("the built-in kernel snapshots cannot be overwritten");
-    }
-    let mut failed = false;
-    for g in GEN_MODELS {
-        let source = root.join("specs").join(g.dir);
-        let staged = g.stage_sources(&source)?;
-        let mut cmd = Command::new(&bin);
-        cmd.args([g.spec, g.cfg])
-            .arg(out.join(format!("{}.rs", g.name)))
-            .arg("--inline")
-            .args(g.extra);
-        cmd.current_dir(staged.as_ref().map_or(source.as_path(), TempDir::path));
-        let (status, log) = merged_now(&mut cmd)?;
-        // as `log=$(...)` did: trailing newlines go, and an empty log is one empty line
-        let log = log.trim_end_matches('\n');
-        if !status.success() {
-            eprintln!("{}: {log}", g.name);
-            failed = true;
-        }
-
-        for line in log.split('\n').filter(|l| !l.starts_with("note:")) {
-            say(line);
-        }
-    }
-
-    if opts.check && !failed {
-        let mut differ = Vec::new();
         for g in GEN_MODELS {
             let file = format!("{}.rs", g.name);
-            let fresh = fs::read(out.join(&file))?;
-            if fs::read(committed.join(&file)).ok().as_deref() != Some(fresh.as_slice()) {
-                differ.push(file);
-            }
+            util::copy(&committed.join(&file), &out.join(file))?;
         }
-
-        for entry in fs::read_dir(&committed)? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".rs") && !GEN_MODELS.iter().any(|g| format!("{}.rs", g.name) == name)
-            {
-                differ.push(format!("{name} (in model/gen but not generated)"));
-            }
-        }
-
-        for d in &differ {
-            eprintln!("differs from model/gen: {d}");
-        }
-
-        if differ.is_empty() {
-            say(&format!("{} models match model/gen", GEN_MODELS.len()));
-        }
-
-        failed = !differ.is_empty();
     }
-
-    Ok(!failed)
+    say(&format!(
+        "{} built-in model snapshots verified",
+        GEN_MODELS.len()
+    ));
+    Ok(())
 }
 
 /// How a corpus model fared with the generator

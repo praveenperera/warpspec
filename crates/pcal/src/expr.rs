@@ -71,14 +71,6 @@ impl TLAExpr {
         }
     }
 
-    /// An expression from lines of tokens that may already be shared with another expression
-    pub fn from_token_lines(lines: Vec<Vec<TokRef>>) -> Self {
-        Self {
-            tokens: lines,
-            ..Self::default()
-        }
-    }
-
     /// The normalized one-line expression of a single token
     pub fn single_token(tok: TLAToken) -> Self {
         let mut expr = Self::from_lines(vec![vec![tok]]);
@@ -364,23 +356,6 @@ impl TLAExpr {
                 }
             }
         }
-    }
-
-    /// Replaces every instance of `id` by `expr` (`substituteFor`)
-    pub fn substitute_for(
-        &mut self,
-        expr: &TLAExpr,
-        id: &str,
-        parenthesize: bool,
-    ) -> PcalResult<()> {
-        let mut next = Some(IntPair::new(0, 0));
-        while let Some(start) = next {
-            next = self.find_next_instance_in(id, start);
-            if let Some(at) = next {
-                next = self.substitute_at(expr, at, parenthesize)?;
-            }
-        }
-        Ok(())
     }
 
     /// Replaces the token at `coord` by `expr`, in parentheses if `par` and `expr` has more

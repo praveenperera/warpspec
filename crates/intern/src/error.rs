@@ -1,8 +1,7 @@
 //! Errors the runtime operations raise
 //!
 //! What TLC raises too ([`OpFault`]), what the value core declines to answer ([`Decline`])
-//! and the arena's limits ([`ResourceStop`]), all owned by `warpspec-value`, which words them,
-//! beside the status a C callback returned
+//! and the arena's limits ([`ResourceStop`]), all owned by `warpspec-value`, which words them
 
 use std::fmt;
 
@@ -12,7 +11,7 @@ use warpspec_value::ResourceStop;
 use warpspec_value::canon::{CheckError, Decline, OpError, OpFault};
 
 /// A runtime error: an evaluation error TLC also reports, an answer the value core does not
-/// prove, a limit of the arena, or a C callback's failure
+/// prove, or a limit of the arena
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtError {
     /// An error TLC's evaluation raises too
@@ -24,8 +23,6 @@ pub enum RtError {
     Stop(ResourceStop),
     /// A raw id that names no value in this arena, including a failed result
     InvalidHandle(Handle),
-    /// A callback passed to a C helper returned this nonzero status
-    Callback(i32),
 }
 
 /// A runtime result
@@ -72,7 +69,6 @@ impl fmt::Display for RtError {
             RtError::Decline(d) => d.fmt(f),
             RtError::Stop(s) => s.fmt(f),
             RtError::InvalidHandle(h) => write!(f, "no value for arena handle {h}"),
-            RtError::Callback(code) => write!(f, "a callback failed with status {code}"),
         }
     }
 }
@@ -92,14 +88,13 @@ pub enum Unanswered {
 }
 
 impl RtError {
-    /// Why this error leaves the operation unanswered, when it is not TLC's own error or a
-    /// callback's
+    /// Why this error leaves the operation unanswered, when it is not TLC's own error
     pub fn unanswered(&self) -> Option<Unanswered> {
         match self {
             RtError::Decline(d) => Some(Unanswered::Declined(d.clone())),
             RtError::Stop(s) => Some(Unanswered::Stopped(s.clone())),
             RtError::InvalidHandle(h) => Some(Unanswered::InvalidHandle(*h)),
-            RtError::Tlc(_) | RtError::Callback(_) => None,
+            RtError::Tlc(_) => None,
         }
     }
 }
@@ -110,59 +105,6 @@ impl fmt::Display for Unanswered {
             Unanswered::InvalidHandle(h) => RtError::InvalidHandle(*h).fmt(f),
             Unanswered::Declined(d) => write!(f, "the value core declined an operation: {d}"),
             Unanswered::Stopped(s) => write!(f, "the interned-value arena stopped: {s}"),
-        }
-    }
-}
-
-/// A status code for the C helpers: 0 is success, and each kind of [`RtError`] has its own
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RtStatus {
-    Ok = 0,
-    IntOverflow = 1,
-    IndexOutOfBounds = 2,
-    EmptySeq = 3,
-    ChooseEmpty = 4,
-    NotInDomain = 5,
-    /// The value core declined to answer ([`RtError::Decline`]), which is no TLC error
-    Declined = 6,
-    TypeMismatch = 7,
-    DuplicateKey = 8,
-    TooLarge = 9,
-    Capacity = 10,
-    Callback = 11,
-    /// An unknown id, null pointer or invalid UTF-8 passed to a C helper
-    InvalidArgument = 12,
-    /// The output buffer of `warpspec_rt_fmt_tlc` is too small; the length it needs is
-    /// written
-    BufferTooSmall = 13,
-}
-
-impl RtError {
-    /// The C status for this error
-    pub fn status(&self) -> RtStatus {
-        match self {
-            RtError::Tlc(OpFault::IntOverflow { .. }) => RtStatus::IntOverflow,
-            RtError::Tlc(OpFault::IndexOutOfBounds { .. }) => RtStatus::IndexOutOfBounds,
-            RtError::Tlc(OpFault::EmptySeq { .. }) => RtStatus::EmptySeq,
-            RtError::Tlc(OpFault::ChooseEmpty) => RtStatus::ChooseEmpty,
-            RtError::Tlc(OpFault::NotInDomain { .. }) => RtStatus::NotInDomain,
-            RtError::Tlc(OpFault::TypeMismatch { .. } | OpFault::KindClash { .. }) => {
-                RtStatus::TypeMismatch
-            }
-            RtError::Tlc(OpFault::DuplicateKey { .. }) => RtStatus::DuplicateKey,
-            RtError::Decline(_) => RtStatus::Declined,
-            // the arena holds every value it is asked for until a table fills, so a value it
-            // will not build is one too large to list
-            RtError::Stop(
-                ResourceStop::TooLarge { .. }
-                | ResourceStop::Encoding(_)
-                | ResourceStop::Memory(_)
-                | ResourceStop::Deadline,
-            ) => RtStatus::TooLarge,
-            RtError::Stop(ResourceStop::Capacity { .. }) => RtStatus::Capacity,
-            RtError::InvalidHandle(_) => RtStatus::InvalidArgument,
-            RtError::Callback(_) => RtStatus::Callback,
         }
     }
 }

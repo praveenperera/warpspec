@@ -1,7 +1,6 @@
 //! Shared plumbing for runs on the benchmark host: the repository root, typed run names, the
 //! idle-box gate, Chicago timestamps and teed child output
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -89,14 +88,6 @@ pub fn check_status(program: &str, status: ExitStatus) -> Result<()> {
     }
 }
 
-/// Runs `cmd` to completion with inherited stdio
-pub fn run_status(program: &str, cmd: &mut Command) -> Result<()> {
-    let status = cmd
-        .status()
-        .wrap_err_with(|| format!("could not start {program}"))?;
-    check_status(program, status)
-}
-
 /// Replaces this process with `cmd`, as the scripts' `exec` did; returns only on failure
 pub fn exec(program: &str, mut cmd: Command) -> Result<()> {
     let err = cmd.exec();
@@ -134,7 +125,7 @@ impl Tag {
     }
 }
 
-/// A worker count for TLC or tla-mc: a positive number or TLC's `auto`
+/// A worker count for TLC: a positive number or TLC's `auto`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workers {
     Count(NonZeroU32),
@@ -170,14 +161,6 @@ pub fn home() -> Result<PathBuf> {
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| eyre!("HOME is not set"))
-}
-
-/// A cargo invocation free of the toolchain pins `cargo xtask` itself runs under, so a
-/// nested build picks its toolchain the way it would from a shell (as scripts/env.sh does)
-pub fn clean_cargo_env(cmd: &mut Command) -> &mut Command {
-    cmd.env_remove("RUSTUP_TOOLCHAIN")
-        .env_remove("CARGO")
-        .env_remove("RUSTC")
 }
 
 /// Formats `value` rounded to `digits` decimals the way Python prints `round(value, digits)`
@@ -358,49 +341,6 @@ impl LineSink for StdoutSink {
     }
 }
 
-/// Keeps the last lines that pass a filter and prints them at the end, as `grep -v | tail` did
-pub struct TailSink {
-    keep: usize,
-    drop_prefix: Option<&'static str>,
-    lines: VecDeque<String>,
-}
-
-impl TailSink {
-    /// Keeps the last `keep` lines, dropping those starting with `drop_prefix`
-    pub fn new(keep: usize, drop_prefix: Option<&'static str>) -> Self {
-        Self {
-            keep,
-            drop_prefix,
-            lines: VecDeque::with_capacity(keep),
-        }
-    }
-
-    /// Prints the kept lines
-    pub fn finish(self) {
-        for line in self.lines {
-            println!("{line}");
-        }
-    }
-}
-
-impl LineSink for TailSink {
-    fn line(&mut self, line: &str) {
-        if self
-            .drop_prefix
-            .is_some_and(|prefix| line.starts_with(prefix))
-            || self.keep == 0
-        {
-            return;
-        }
-
-        if self.lines.len() == self.keep {
-            self.lines.pop_front();
-        }
-
-        self.lines.push_back(line.to_owned());
-    }
-}
-
 /// A run log that every console line is also appended to, as `tee -a` did
 pub struct RunLog {
     path: PathBuf,
@@ -545,15 +485,5 @@ mod tests {
         assert_eq!("auto".parse::<Workers>().unwrap(), Workers::Auto);
         assert_eq!("24".parse::<Workers>().unwrap().to_string(), "24");
         assert!("0".parse::<Workers>().is_err());
-    }
-
-    #[test]
-    fn tail_sink_keeps_last_unfiltered_lines() {
-        let mut tail = TailSink::new(2, Some("progress"));
-        for line in ["a", "progress 1", "b", "c", "progress 2"] {
-            tail.line(line);
-        }
-
-        assert_eq!(tail.lines, ["b", "c"]);
     }
 }

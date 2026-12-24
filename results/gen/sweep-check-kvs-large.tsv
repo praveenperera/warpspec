@@ -1,2 +1,0 @@
-cfg	model	expected	got	verdict
-specifications/KeyValueStore/MCKVSSafetyLarge.cfg	s_keyvaluestore_mckvssafetylarge	success ?/?/?	table full	FAIL

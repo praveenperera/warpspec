@@ -194,14 +194,7 @@ Since then, every configuration above that fell back to safety for its liveness 
 
 A model's reference counts come from, in order: a single-worker TLC v1.8.0 log in `results/tlc/examples/`, a log in `results/tlc/` named in `LOCAL_ORACLES` in `xtask/src/verify.rs`, then the tlaplus/Examples manifest. Every model compared above has a TLC log or manifest counts; EWD998's log comes from `specs/ewd998/EWD998_N4_safety.cfg`, the same cfg without its liveness PROPERTIES. With one worker, TLC's reported depth is the BFS depth. Several manifests record a deeper depth from multi-worker runs: EWD840 10 against 9, ElevatorSafetySmall 37 against 36, and btree's `kvstore.cfg` 11 against 9. In each case the single-worker log agrees with the generated model. `cargo xtask tlc examples-oracle` writes those logs.
 
-## GPU verification
-
-The CPU results above were also checked on a GPU of a different generation: an NVIDIA L40S (48 GB, Ada, sm_89) on Modal (424 s in the container). That run used an earlier Rust-to-PTX kernel build, since removed, and left out models over 250 KB of generated Rust. Results are in `results/gpu/modal-l40s/`.
-
-- All 104 tlaplus/Examples configurations under 250 KB of generated Rust reproduced the CPU results on the GPU: 95 against TLC reference counts and 9 by the invariant TLC names, with 0 mismatches. All 35 regression fixtures under 250 KB also matched TLC on the GPU (30 by exact counts and 5 by matching evaluation error).
-- All 21 configurations of the benchmark suite at the time matched TLC reference counts with both the mask-loop and `--inline` successor code, and `compute-sanitizer` memcheck was clean on all 20 runs it covers.
-- `MCKVSSafetyLarge` gave 594,616,815 / 13,385,471,536 / 30 in 4.90 s, matching the RTX 5090.
-- PaxosCommit RM = 3 took 4.80 s with the enabled-mask loop (vs 40.23 s `--inline`, 8.4×), against 3.65 s on the RTX 5090.
+## Code size and compile time
 
 ### Code size and compile-time improvements
 
@@ -296,9 +289,7 @@ The `CLI benchmark` workflow runs the small case set on pull requests that touch
 
 `cargo xtask bench cpu` and `cargo xtask bench lm-cpu-suite` time hand-written EWD998 and LamportMutex models inside `warpspec-host`. No spec is parsed or compiled, so they measure the search engine alone and cannot show a regression in `warpspec check`.
 
-`cargo xtask profile-paxos` runs PaxosCommit through `warpspec check` and tla-mc under Callgrind. It builds `warpspec` with the `profiling` profile, which is the release build with its symbols and debug info kept. Pass `--warpspec` to profile another binary; Callgrind names functions only where the binary keeps its symbols.
-
-Release builds are stripped. To use another profiler or read a backtrace, build with symbols:
+Release builds are stripped. To use a profiler or read a backtrace, build with symbols:
 
 ```bash
 cargo build --profile profiling --bin warpspec   # target/profiling/warpspec

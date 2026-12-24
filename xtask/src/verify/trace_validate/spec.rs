@@ -61,14 +61,6 @@ pub struct Clause {
     pub text: String,
 }
 
-impl Clause {
-    /// Whether a report naming `name` can mean this clause: TLC names it by the operator it
-    /// sits in, a report may name the PROPERTY
-    pub fn answers_to(&self, name: &str) -> bool {
-        self.name == name || self.property == name
-    }
-}
-
 /// The root module's text around its name, to copy it under another one
 #[derive(Clone, Debug, Default)]
 struct RootCopy {

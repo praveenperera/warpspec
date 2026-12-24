@@ -652,11 +652,6 @@ mod tests {
         };
         for b in [false, true] {
             assert_eq!(arena.intern_bool(b), Err(RtError::Stop(full.clone())));
-            let mut out = 37;
-            // the arena lives through the call and out is writable
-            let status = unsafe { crate::ffi::warpspec_intern_bool(arena, b, &mut out) };
-            assert_eq!(status, crate::RtStatus::Capacity as i32);
-            assert_eq!(out, 37);
             assert_eq!(arena.make_bool(b), Err(full.clone()));
             assert_eq!(
                 gm::seed_op(arena, &gm::SeedOp::Bool(b)),

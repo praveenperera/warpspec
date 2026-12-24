@@ -67,12 +67,6 @@ mod traced;
 pub mod wscode;
 
 pub use image::target_id;
-
-/// Whether this process may map compiled code executable, as loading any model needs: an error
-/// naming why not, so a caller can choose another backend before it compiles anything
-pub fn can_run_code() -> Result<(), Error> {
-    exec::probe().map_err(|e| Error::new("module", format!("map compiled code executable: {e}")))
-}
 pub use intern::Arena;
 pub use live::{
     LiveAtomFaultFn, LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn,
@@ -1322,12 +1316,6 @@ fn check_entry_points(m: &Module) -> Result<(), Error> {
 pub(crate) fn jit(m: &Module, exports: &[&str], hosts: &Hosts) -> Result<Loaded, Error> {
     let exports: Vec<Export<'_>> = exports.iter().map(|&n| Export::plain(n)).collect();
     Image::compile(m, &exports, hosts.runtime.is_some())?.load(hosts)
-}
-
-/// The host target Cranelift compiles models for, such as `aarch64-apple-darwin`, or why it
-/// cannot compile for this host
-pub fn host_target() -> Result<String, Error> {
-    image::host_isa().map(|isa| isa.triple().to_string())
 }
 
 /// The native signature of an exported function, after an ignored context pointer when `ctx`

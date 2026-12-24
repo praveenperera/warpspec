@@ -193,17 +193,15 @@ export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=1
 export RUSTUP_TOOLCHAIN=nightly-2026-08-21
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
 cargo miri setup
-cargo miri test --locked -p warpspec-intern --test ffi
-cargo miri test --locked -p warpspec-intern --lib -- gm::tests::c_helpers compiled::tests::literals_slices
+cargo miri test --locked -p warpspec-intern --lib -- compiled::tests::literals_slices
 cargo miri test --locked -p warpspec-abi --no-default-features --lib -- --skip effect_gate:: --skip trace_recovery::
 cargo miri test --locked -p warpspec-store --test word_bytes
 cargo miri test --locked -p warpspec-store --lib -- dense::tests::insert_sets_each_key spill::tests::par_sort
 ```
 
-These tests call the C entry points from Rust. They cover callbacks, buffers,
-handle slices held across arena growth, atomic bitmap storage, word and byte
-views, and parallel sorting. Miri tests use 64 items and a matching cutoff
-to exercise the parallel writes. Ordinary tests sort 300,000 items with
-the normal cutoff of 65,536. Miri checks the executions it observes. The ABI
-selection leaves file system effects and the large trace recovery matrix to
-the ordinary Rust tests.
+These tests cover handle slices held across arena growth, atomic bitmap
+storage, word and byte views, and parallel sorting. Miri tests use 64 items
+and a matching cutoff to exercise the parallel writes. Ordinary tests sort
+300,000 items with the normal cutoff of 65,536. Miri checks the executions it
+observes. The ABI selection leaves file system effects and the large trace
+recovery matrix to the ordinary Rust tests.

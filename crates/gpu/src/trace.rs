@@ -561,10 +561,6 @@ impl<D: TraceDevice> Tracer<D> {
     pub fn dev(&self) -> &D {
         &self.dev
     }
-
-    pub fn dev_mut(&mut self) -> &mut D {
-        &mut self.dev
-    }
 }
 
 impl<D: TraceDevice> Expand for Tracer<D> {

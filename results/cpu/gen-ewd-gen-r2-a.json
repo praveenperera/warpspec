@@ -1,1 +1,0 @@
-{"depth":104,"distinct":248006200,"distinct_per_s":40887536.38410117,"extra":{"alloc_s":6.222e-6,"inline":false,"slots":536870912,"threads":24},"generated_all":2696907118,"generated_in_model":2166623221,"generated_model":true,"generated_per_s":444625529.16728055,"init":1024,"mode":"cpu","seconds":6.065569656,"spec":"ewd998_n4","state_bytes":8,"widest_level":12395938}

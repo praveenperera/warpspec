@@ -1,7 +1,6 @@
 //! Checking generated models against TLC: the outcomes TLC and the generated checkers
 //! report, how they are compared, and the `cargo xtask verify` passes built on that
 
-pub mod compact;
 pub mod conformance;
 pub mod expected;
 pub mod handoff;

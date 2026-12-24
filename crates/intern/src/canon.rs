@@ -2,8 +2,7 @@
 //!
 //! `warpspec-value` defines TLC's order, equality, printing and operators once over any
 //! [`Store`] of canonical values; the arena is the store whose values are handles. The `rt_*`
-//! methods here only name those definitions for the arena's callers and its C helpers
-//! ([`crate::ffi`])
+//! methods here only name those definitions for the arena's callers
 
 use std::cmp::Ordering;
 use std::fmt::{self, Write};

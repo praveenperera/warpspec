@@ -50,17 +50,6 @@ pub enum Raised {
 }
 
 impl Raised {
-    /// The error a model's `fault` code names, or `None` for one the encoding failed
-    pub fn of_fault(code: u32) -> Option<Self> {
-        match warpspec_abi::FaultCause::from_code(code)?.raised()? {
-            warpspec_abi::RaisedKind::Assert => Some(Self::Assert),
-            warpspec_abi::RaisedKind::Core => Some(Self::Error),
-            warpspec_abi::RaisedKind::Module => Some(Self::Module),
-            warpspec_abi::RaisedKind::Undefined => Some(Self::Undefined),
-            warpspec_abi::RaisedKind::Unknown => Some(Self::Unknown),
-        }
-    }
-
     /// Its wire name in the trace's `violation.raised`
     pub const fn as_wire(self) -> &'static str {
         match self {

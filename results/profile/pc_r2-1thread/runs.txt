@@ -1,9 +1,0 @@
-== 2026-11-07 19:51:08 CST tla-mc v3 build, 1 worker, unprofiled; loadavg 21.41 12.09 7.67
-15242979 states generated, 1321761 distinct states found. Depth 28. Checked in 30.777s (42946 distinct/s).
-== 2026-11-07 19:51:39 CST callgrind tla-mc
-15242979 states generated, 1321761 distinct states found. Depth 28. Checked in 1022.318s (1293 distinct/s).
-== 2026-11-07 19:49:04 CST tla-mc build + 1-worker run; loadavg 8.64 7.83 5.94
-15242979 states generated, 1321761 distinct states found. Depth 28. Checked in 26.890s (49155 distinct/s).
-== 2026-11-07 19:50:05 CST generated CPU, 1 thread; loadavg 8.55 8.01 6.13
-== 2026-11-07 19:50:06 CST callgrind generated
-== 2026-11-07 19:50:10 CST callgrind tla-mc

@@ -1,4 +1,0 @@
-spec	cfg	mode	result	distinct	runtime	pluscal	fairness_WF_SF	ENABLED	CHOOSE	sequences	records	functions_ctor	function_sets	EXCEPT	SUBSET_powerset	UNION	strings	RECURSIVE	LAMBDA	Cardinality	Bags	unbounded_Int_Nat	Reals	TLCGet_TLCSet	Print	Assert	RandomElement	Permutations_SortSeq	TLCExt	IOUtils_Json_CSV	action_composition	temporal_in_module	community_modules	java_override_nearby	cfg_SYMMETRY	cfg_VIEW	cfg_CONSTRAINT	cfg_ACTION_CONSTRAINT	cfg_ALIAS	cfg_POSTCONDITION	cfg_INVARIANT	cfg_PROPERTY	liveness_props	cfg_no_deadlock	cfg_constant_override_<-	n_modules	repo
-repo-a/other/Baz.tla	repo-a/other/Bar.cfg					0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1		0	0	0	0	0	0	0	0	1	1	0	0	1	repo-a
-repo-a/specs/Foo.tla	repo-a/specs/Foo.cfg					0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	SequencesExt	0	0	0	0	0	0	0	1	0	0	0	0	2	repo-a
-repo-b/Spec.tla	repo-b/Spec.cfg					1	1	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1		0	0	0	0	0	0	0	0	0	0	1	0	1	repo-b

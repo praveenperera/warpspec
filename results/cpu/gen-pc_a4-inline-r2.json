@@ -1,1 +1,0 @@
-{"depth":34,"distinct":21180165,"distinct_per_s":32909857.772300884,"extra":{"alloc_s":6.35e-6,"inline":true,"slots":134217728,"threads":24},"generated_all":299056063,"generated_in_model":299056063,"generated_model":true,"generated_per_s":464674968.2674452,"init":1,"mode":"cpu","seconds":0.643581177,"spec":"pc_a4","state_bytes":32,"widest_level":2573149}

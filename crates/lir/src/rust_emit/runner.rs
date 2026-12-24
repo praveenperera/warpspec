@@ -508,7 +508,7 @@ fn trace(
     o: &mut String,
 ) -> R<()> {
     o.push_str(
-        "/// State decoding and slot-tagged successors for counterexample traces, compiled for the\n/// host only so the device code is unchanged\n#[cfg(not(target_arch = \"nvptx64\"))]\npub mod trace {\n",
+        "/// State decoding and slot-tagged successors for counterexample traces\npub mod trace {\n",
     );
     let (visitor, pruned_body, init_body) = if pruned.is_some_and(|p| p.uses_handle) {
         (

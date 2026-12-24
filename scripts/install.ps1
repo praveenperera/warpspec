@@ -4,7 +4,7 @@
 #   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))
 #
 # With options:
-#   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1))) -Tag v0.2.0
+#   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1))) -Tag v0.4.0
 #
 # Asset names match .github/workflows/release.yml:
 #   warpspec-<tag>-x86_64-pc-windows-msvc.zip
@@ -37,7 +37,6 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 }
 
 $Bin = "warpspec.exe"
-$Gen = "tla-gpu-gen.exe"
 $Target = "x86_64-pc-windows-msvc"
 # crates.io holds only the upstream package, so a fork builds from its own repository
 $FromSource = if ($Git -eq "praveenperera/warpspec") {
@@ -54,47 +53,35 @@ function Fail([string]$Message) {
     throw "install.ps1: ERROR $Message"
 }
 
-# replaces every binary in $Names under $To with the one under $From, or none of them, so a
-# failed install never leaves warpspec beside a tla-gpu-gen from another release. A running
-# warpspec.exe can be renamed but not overwritten, so each old binary moves aside first; if a
-# later step fails, every new binary is removed and every old one moves back
-function Install-Binaries([string]$From, [string]$To, [string[]]$Names) {
-    $id = [guid]::NewGuid().ToString("N")
+# replaces the warpspec.exe in $To with the one in $From. A running warpspec.exe can be renamed
+# but not overwritten, so the old binary moves aside first and moves back if the new one cannot
+# take its place
+function Install-Binary([string]$From, [string]$To) {
     # earlier upgrades leave the binaries that were running then; most have exited by now
-    foreach ($n in $Names) {
-        Get-ChildItem -LiteralPath $To -Filter ".$n.*.old" -Force -ErrorAction SilentlyContinue |
-            Remove-Item -Force -ErrorAction SilentlyContinue
-    }
-    $moved = @()
-    $placed = @()
+    Get-ChildItem -LiteralPath $To -Filter ".$Bin.*.old" -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $id = [guid]::NewGuid().ToString("N")
+    $dest = Join-Path $To $Bin
+    $new = Join-Path $To ".$Bin.$id.new"
+    $old = Join-Path $To ".$Bin.$id.old"
+    $moved = $false
     try {
-        foreach ($n in $Names) {
-            Copy-Item -LiteralPath (Join-Path $From $n) -Destination (Join-Path $To ".$n.$id.new")
+        Copy-Item -LiteralPath (Join-Path $From $Bin) -Destination $new
+        if (Test-Path -LiteralPath $dest) {
+            Move-Item -LiteralPath $dest -Destination $old
+            $moved = $true
         }
-        foreach ($n in $Names) {
-            $dest = Join-Path $To $n
-            if (Test-Path -LiteralPath $dest) {
-                Move-Item -LiteralPath $dest -Destination (Join-Path $To ".$n.$id.old")
-                $moved += $n
-            }
-            Move-Item -LiteralPath (Join-Path $To ".$n.$id.new") -Destination $dest
-            $placed += $n
-        }
+        Move-Item -LiteralPath $new -Destination $dest
     } catch {
         $err = $_.Exception.Message
-        foreach ($n in $Names) {
-            Remove-Item -LiteralPath (Join-Path $To ".$n.$id.new") -Force -ErrorAction SilentlyContinue
-        }
-        foreach ($n in $placed) {
-            Remove-Item -LiteralPath (Join-Path $To $n) -Force -ErrorAction SilentlyContinue
-        }
-        foreach ($n in $moved) {
-            Move-Item -LiteralPath (Join-Path $To ".$n.$id.old") -Destination (Join-Path $To $n) -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        if ($moved) {
+            Move-Item -LiteralPath $old -Destination $dest -ErrorAction SilentlyContinue
         }
         Fail "failed to install to ${To}: $err"
     }
-    foreach ($n in $moved) {
-        Remove-Item -LiteralPath (Join-Path $To ".$n.$id.old") -Force -ErrorAction SilentlyContinue
+    if ($moved) {
+        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -143,6 +130,9 @@ if (-not $Tag) {
 } else {
     Say "Tag: $Tag"
 }
+if ($Tag -match '^v0\.[0-2]\.') {
+    Fail "warpspec $Tag is too old to install; the oldest supported release is v0.3.0"
+}
 Say "Target: $Target"
 
 if (-not $ReleaseUrl) { $ReleaseUrl = "$url/releases/download" }
@@ -183,28 +173,19 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $extracted $Bin) -PathType Leaf)) {
         Fail "$archive does not contain $Bin"
     }
-    $hasGen = Test-Path -LiteralPath (Join-Path $extracted $Gen) -PathType Leaf
-    if (-not $hasGen) {
-        $genKind = ""
-        try {
-            $genKind = (& (Join-Path $extracted $Bin) upgrade --print-generator 2>$null | Out-String).Trim()
-        } catch {
-            $genKind = ""
-        }
-        if ($genKind -ne "generator: builtin") {
-            Fail "$archive holds neither $Gen nor a $Bin with a built-in generator"
-        }
+    $runs = $false
+    try {
+        & (Join-Path $extracted $Bin) --version | Out-Null
+        $runs = $LASTEXITCODE -eq 0
+    } catch {
+        $runs = $false
     }
+    if (-not $runs) { Fail "the downloaded $Bin does not run on this system" }
 
     Say "Installing to: $To"
     New-Item -ItemType Directory -Force -Path $To | Out-Null
-    if ($hasGen) {
-        Install-Binaries $extracted $To @($Gen, $Bin)
-        Say "installed $Bin and $Gen $Tag to $To"
-    } else {
-        Install-Binaries $extracted $To @($Bin)
-        Say "installed $Bin $Tag to $To"
-    }
+    Install-Binary $extracted $To
+    Say "installed $Bin $Tag to $To"
 
     if ($SkillDir) {
         $SkillDir = Resolve-Dir $SkillDir

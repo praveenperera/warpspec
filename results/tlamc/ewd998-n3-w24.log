@@ -1,8 +1,0 @@
-date=2026-11-06 16:13:12 CST workers=24 cfg=EWD998_N3_safety.cfg rev=00c2ef655b9ec7707eae058af5eb72381e0f3782
- 16:13:12 up 2 days, 10:02,  2 users,  load average: 8.21, 13.04, 12.12
-tla-mc: building a checker for EWD998 (cache: ~/.cache/tla-mc)
-tla-mc: built in 13.6s
-tla-mc: EWD998 (5 variables, 0 symmetry permutations), 24 workers, generated engine; loaded in 0.002s
-Model checking completed. No error has been found.
-10507635 states generated, 1520618 distinct states found. Depth 59. Checked in 0.260s (5845566 distinct/s).
-wall_s=13.9

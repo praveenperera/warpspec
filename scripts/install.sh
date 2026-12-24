@@ -16,7 +16,6 @@
 
 DEFAULT_GIT="praveenperera/warpspec"
 BIN="warpspec"
-GEN="tla-gpu-gen"
 
 help() {
     cat <<EOF
@@ -264,6 +263,11 @@ if [ -z "$tag" ]; then
 else
     say "Tag: $tag"
 fi
+case "$tag" in
+    v0.[0-2].*)
+        err "$BIN $tag is too old to install; the oldest supported release is v0.3.0"
+        ;;
+esac
 say "Target: $target"
 
 base="$BIN-$tag-$target"
@@ -289,27 +293,12 @@ tar -C "$td" -xzf "$td/$archive" || err "failed to extract $archive"
 if [ ! -f "$td/$BIN" ] || [ ! -x "$td/$BIN" ]; then
     err "$archive does not contain an executable $BIN"
 fi
-has_gen=false
-if [ -f "$td/$GEN" ] && [ -x "$td/$GEN" ]; then
-    has_gen=true
-else
-    gen_kind=$("$td/$BIN" upgrade --print-generator 2>/dev/null || true)
-    if [ "$gen_kind" != "generator: builtin" ]; then
-        err "$archive holds neither an executable $GEN nor a $BIN with a built-in generator"
-    fi
-fi
+"$td/$BIN" --version > /dev/null || err "the downloaded $BIN does not run on this system"
 
 say "Installing to: $dest"
 mkdir -p "$dest" || err "failed to create $dest"
-if [ "$has_gen" = true ]; then
-    # pre-v0.3.0 releases run tla-gpu-gen beside warpspec, so install it first
-    install_bin "$td/$GEN" "$dest/$GEN"
-    install_bin "$td/$BIN" "$dest/$BIN"
-    say "installed $BIN and $GEN $tag to $dest"
-else
-    install_bin "$td/$BIN" "$dest/$BIN"
-    say "installed $BIN $tag to $dest"
-fi
+install_bin "$td/$BIN" "$dest/$BIN"
+say "installed $BIN $tag to $dest"
 
 if [ -n "$skill_dir" ]; then
     skill_dir=$(expand_dest "$skill_dir")

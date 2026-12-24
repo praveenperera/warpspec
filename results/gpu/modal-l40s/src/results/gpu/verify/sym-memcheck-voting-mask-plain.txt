@@ -1,3 +1,0 @@
-========= COMPUTE-SANITIZER
-{"depth":11,"distinct":77,"distinct_per_s":696.887075124128,"extra":{"device":"NVIDIA L40S","frontier":262144,"inline":false,"levels":[],"levels_s":0.110208731,"setup_s":0.566665377,"slots":1048576},"generated_all":451,"generated_in_model":451,"generated_model":true,"generated_per_s":4081.7671542984644,"init":1,"mode":"gpu","seconds":0.110491359,"spec":"voting","state_bytes":8,"widest_level":16}
-========= ERROR SUMMARY: 0 errors

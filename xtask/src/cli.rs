@@ -14,16 +14,14 @@ use color_eyre::eyre::Result;
 use crate::bench::host::RepoRoot;
 use crate::bench::{self, BenchCommand};
 use crate::fuzz::{self, FuzzCommand};
-use crate::generate::{self, ModelsOpts};
+use crate::generate;
 use crate::package_check;
 use crate::package_smoke;
 use crate::ptx_sweep::{self, PtxSweepOpts};
 use crate::publish;
 use crate::scan::{self, ScanArgs};
-use crate::submit::{self, SubmitCommand};
 use crate::tlc::{self, TlcCommand};
 use crate::util;
-use crate::verify::compact::{self, CompactOpts, ModelSpec};
 use crate::verify::conformance::{self, ConformanceOpts, SuiteTarget};
 use crate::verify::handoff::{self, AuditFilter, HandoffOpts};
 use crate::verify::pcal_parity;
@@ -41,8 +39,7 @@ use crate::verify::trace_validate::{self, ValidateOpts, Warpspec};
 use crate::verify::traces::{self, TraceOpts};
 use crate::verify::workflows;
 
-/// Build, generation, verification, TLC, benchmark, scan, fuzzing and submission tasks for
-/// warpspec
+/// Build, generation, verification, TLC, benchmark, scan and fuzzing tasks for warpspec
 #[derive(Debug, Parser)]
 #[command(name = "cargo xtask", version)]
 pub struct Cli {
@@ -82,16 +79,6 @@ pub enum Cmd {
         #[arg(long, env = "TLA2TOOLS_JAR")]
         jar: Option<PathBuf>,
     },
-    /// Profile one-worker PaxosCommit checks with `warpspec check` and tla-mc under Callgrind
-    ProfilePaxos {
-        /// Where the reports go [default: _scratch/paxos-profile]
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// The warpspec binary, with its symbols kept [default: build this checkout's
-        /// target/profiling/warpspec]
-        #[arg(long)]
-        warpspec: Option<PathBuf>,
-    },
     /// Generator runs over model/gen and the corpus
     #[command(subcommand)]
     Gen(GenCmd),
@@ -102,7 +89,7 @@ pub enum Cmd {
     /// `--tlc-test-model`) comparing warpspec against tools/tla2tools.jar and writing structured
     /// JSON + Markdown reports
     VerifyConformance(VerifyConformanceArgs),
-    /// Run, time, profile and collect oracle counts from TLC
+    /// Run, time and collect oracle counts from TLC
     #[command(subcommand)]
     Tlc(TlcCommand),
     /// Benchmark `warpspec check` against a pinned release, or run the engine microbenchmarks
@@ -110,9 +97,6 @@ pub enum Cmd {
     Bench(BenchCommand),
     /// Scan TLA+ specs and TLC configs for the features a new checker must support
     ScanFeatures(ScanArgs),
-    /// Submit CPU tasks through homebased
-    #[command(subcommand)]
-    Submit(SubmitCommand),
     /// Differential testing against TLC and Apalache with FuzzTLA
     #[command(subcommand)]
     Fuzz(FuzzCommand),
@@ -169,16 +153,10 @@ pub enum Cmd {
 pub enum GenCmd {
     /// Verify built-in kernel snapshots against their specs and cfgs
     Models {
-        /// External warpspec-gen with --inline support, for --out or --check
-        #[arg(long)]
-        gen_bin: Option<PathBuf>,
-        /// The generator's cargo target directory
-        #[arg(long, env = "GEN_TARGET")]
-        target_dir: Option<PathBuf>,
-        /// Export the fixtures or external generator output to a separate directory
+        /// Export the verified fixtures to a separate directory
         #[arg(long)]
         out: Option<PathBuf>,
-        /// With --gen-bin, compare generated files against model/gen in scratch space
+        /// Verify the snapshots, as every run does, so a script can say so
         #[arg(long)]
         check: bool,
     },
@@ -247,20 +225,6 @@ pub enum VerifyCmd {
     /// with warpspec and compare them; writes results/tlc-suite/tlc-suite.tsv and gates on
     /// results/tlc-suite/baseline.tsv
     TlcSuite(TlcSuiteArgs),
-    /// Check the compact visited set against the 8-byte table
-    Compact {
-        /// Use at least 2^28 buckets, the big runs' fixed 40-bit layout
-        #[arg(long)]
-        wide: bool,
-        /// The target load
-        #[arg(long, default_value_t = 0.9)]
-        load: f64,
-        /// The host binary
-        host: PathBuf,
-        /// Models as NAME[:SLOTS]
-        #[arg(required = true)]
-        models: Vec<ModelSpec>,
-    },
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
@@ -810,7 +774,6 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::PcalOracle { spec, output, jar } => {
             crate::maintenance::oracle(&root, &spec, &output, jar)?
         }
-        Cmd::ProfilePaxos { out, warpspec } => crate::profile::run(&root, out, warpspec)?,
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
@@ -888,24 +851,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             let repo = RepoRoot::resolve(Some(root))?;
             bench::run(&repo, command)?;
         }
-        Cmd::Submit(command) => {
-            submit::run(command)?;
-        }
         Cmd::Gen(g) => match g {
-            GenCmd::Models {
-                gen_bin,
-                target_dir,
-                out,
-                check,
-            } => {
-                let opts = ModelsOpts {
-                    gen_bin,
-                    target: target_dir.unwrap_or(cache.join("target-gen")),
-                    out,
-                    check,
-                };
-                return Ok(code(generate::models(&root, &opts)?));
-            }
+            GenCmd::Models { out, check: _ } => generate::models(&root, out.as_deref())?,
             GenCmd::Sweep {
                 gen_bin,
                 out,
@@ -1095,20 +1042,6 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                         trace_validate::RowVerdict::Fail | trace_validate::RowVerdict::Unavailable
                     )
                 })));
-            }
-            VerifyCmd::Compact {
-                wide,
-                load,
-                host,
-                models,
-            } => {
-                let (lines, bad) =
-                    compact::compact_check(&host, &CompactOpts { wide, load }, &models)?;
-                for l in &lines {
-                    util::say(l);
-                }
-
-                return Ok(code(bad == 0));
             }
             VerifyCmd::ReleaseRecord(_) => {
                 unreachable!("handled before the root is needed")

@@ -1,9 +1,8 @@
-//! CPU benchmarks: the `warpspec check` command against a pinned release, engine
-//! microbenchmarks of the hand-compiled checkers in warpspec-host, and tla-mc
+//! CPU benchmarks: the `warpspec check` command against a pinned release, and engine
+//! microbenchmarks of the hand-compiled checkers in warpspec-host
 
 pub mod cli;
 pub mod host;
-pub mod tlamc;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -14,8 +13,7 @@ use std::str::FromStr;
 use clap::{Args, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 
-use crate::bench::host::{RepoRoot, StdoutSink, Tag};
-use crate::bench::tlamc::{Mode, TlamcArgs, TlamcRun};
+use crate::bench::host::{RepoRoot, Tag};
 
 #[derive(Debug, Subcommand)]
 pub enum BenchCommand {
@@ -27,10 +25,8 @@ pub enum BenchCommand {
     /// results/cpu/<tag>.json
     Cpu(CpuArgs),
     /// Engine microbenchmark: the hand-compiled LamportMutex arms, not the CLI, one after
-    /// another with both successor variants, then tla-mc
+    /// another with both successor variants
     LmCpuSuite(HostBinArgs),
-    /// Build tla-mc once, then time one compiled run into results/tlamc/<tag>.log
-    Tlamc(TlamcArgs),
 }
 
 /// Dispatches one `bench` subcommand
@@ -44,7 +40,6 @@ pub fn run(root: &RepoRoot, command: BenchCommand) -> Result<()> {
             cpu(root, &bin, check, &args.tag, &args.args)
         }
         BenchCommand::LmCpuSuite(args) => lm_cpu_suite(root, &args.resolve()?),
-        BenchCommand::Tlamc(args) => tlamc::command(root, &args),
     }
 }
 
@@ -147,20 +142,14 @@ fn cpu(root: &RepoRoot, bin: &Path, check: HostCheck, tag: &Tag, args: &[String]
     tee_stdout(bin, check, args, &out.join(format!("{tag}.json")))
 }
 
-/// One step of the LamportMutex suite
-enum LmStep {
-    Cpu {
-        tag: String,
-        args: Vec<String>,
-    },
-    Tlamc {
-        cfg: &'static str,
-        tag: &'static str,
-    },
+/// One run of the LamportMutex suite
+struct LmStep {
+    tag: String,
+    args: Vec<String>,
 }
 
 fn lm_suite_steps() -> Vec<LmStep> {
-    let cpu = |tag: String, args: &[&str]| LmStep::Cpu {
+    let cpu = |tag: String, args: &[&str]| LmStep {
         tag,
         args: args.iter().map(|&a| a.to_owned()).collect(),
     };
@@ -202,14 +191,6 @@ fn lm_suite_steps() -> Vec<LmStep> {
             "lm-n4-c4-t1-inline".to_owned(),
             &["--n", "4", "--max-clock", "4", "--threads", "1", "--inline"],
         ),
-        LmStep::Tlamc {
-            cfg: "MC_n4_c4.cfg",
-            tag: "lm-n4-c4-w24",
-        },
-        LmStep::Tlamc {
-            cfg: "MC_n4_c5.cfg",
-            tag: "lm-n4-c5-w24",
-        },
         cpu(
             "lm-n4-c5-t1-inline".to_owned(),
             &[
@@ -228,25 +209,12 @@ fn lm_suite_steps() -> Vec<LmStep> {
     steps
 }
 
-/// The LamportMutex CPU arms, one after another so they don't share cores, as
-/// scripts/lm_cpu_suite.sh did; stops at the first failure
+/// The LamportMutex CPU arms, one after another so they don't share cores; stops at the first
+/// failure
 fn lm_cpu_suite(root: &RepoRoot, bin: &Path) -> Result<()> {
-    let parse_tag = |tag: &str| tag.parse::<Tag>().map_err(|e| eyre!(e));
-    for step in lm_suite_steps() {
-        match step {
-            LmStep::Cpu { tag, args } => {
-                cpu(root, bin, HostCheck::LamportMutex, &parse_tag(&tag)?, &args)?;
-            }
-            LmStep::Tlamc { cfg, tag } => {
-                let run = TlamcRun {
-                    workers: "24".parse().map_err(|e: String| eyre!(e))?,
-                    spec: "specs/lamport_mutex/MCLamportMutex.tla".into(),
-                    cfg: cfg.to_owned(),
-                    tag: parse_tag(tag)?,
-                };
-                tlamc::run(root, &run, &Mode::from_env(), &mut StdoutSink)?;
-            }
-        }
+    for LmStep { tag, args } in lm_suite_steps() {
+        let tag = tag.parse::<Tag>().map_err(|e| eyre!(e))?;
+        cpu(root, bin, HostCheck::LamportMutex, &tag, &args)?;
     }
 
     Ok(())
@@ -257,14 +225,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lm_suite_order_matches_the_script() {
-        let tags: Vec<String> = lm_suite_steps()
-            .into_iter()
-            .map(|step| match step {
-                LmStep::Cpu { tag, .. } => tag,
-                LmStep::Tlamc { tag, .. } => format!("tlamc:{tag}"),
-            })
-            .collect();
+    fn lm_suite_runs_every_arm_in_order() {
+        let tags: Vec<String> = lm_suite_steps().into_iter().map(|step| step.tag).collect();
         assert_eq!(
             tags,
             [
@@ -274,8 +236,6 @@ mod tests {
                 "lm-n4-c5-t24-mask-run2",
                 "lm-n4-c4-t24-inline",
                 "lm-n4-c4-t1-inline",
-                "tlamc:lm-n4-c4-w24",
-                "tlamc:lm-n4-c5-w24",
                 "lm-n4-c5-t1-inline",
             ]
         );

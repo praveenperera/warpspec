@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use eyre::{Result, bail};
+use eyre::Result;
 use serde_json::{Value, json};
 use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
 use warpspec_store::cset;
@@ -737,14 +737,6 @@ pub fn compact_report(g: cset::Geo, distinct: Option<u64>) -> Value {
         obj["load"] = json!(d as f64 / (g.nb * g.per as u64) as f64);
     }
     obj
-}
-
-/// Refuses empty chunks in `validate_chunk`.
-pub fn validate_non_zero(val: u64, msg: &str) -> Result<()> {
-    if val == 0 {
-        bail!("{msg}");
-    }
-    Ok(())
 }
 
 #[cfg(test)]

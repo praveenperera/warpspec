@@ -166,11 +166,6 @@ impl Script {
         }
     }
 
-    /// Whether any command runs `cargo`
-    pub fn runs_cargo(&self) -> bool {
-        self.commands.contains(&RustCommand::Cargo)
-    }
-
     /// Whether any command installs a Rust toolchain
     pub fn installs_toolchain(&self) -> bool {
         self.commands.contains(&RustCommand::InstallToolchain)

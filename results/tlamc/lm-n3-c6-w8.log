@@ -1,8 +1,0 @@
-date=2026-11-06 20:25:02 CST workers=8 cfg=MCLamportMutex.cfg rev=00c2ef655b9ec7707eae058af5eb72381e0f3782
- 20:25:02 up 2 days, 14:14,  2 users,  load average: 12.35, 15.41, 18.56
-tla-mc: building a checker for MCLamportMutex (cache: ~/.cache/tla-mc)
-tla-mc: built in 14.5s
-tla-mc: MCLamportMutex (5 variables, 0 symmetry permutations), 8 workers, generated engine; loaded in 0.002s
-Model checking completed. No error has been found.
-2729079 states generated, 724274 distinct states found. Depth 61. Checked in 0.557s (1299870 distinct/s).
-wall_s=15.1

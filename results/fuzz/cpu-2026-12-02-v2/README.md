@@ -1,6 +1,6 @@
 # FuzzTLA campaign cpu-2026-12-02-v2
 
-This campaign reruns the first differential campaign ([cpu-2026-12-02](../cpu-2026-12-02/README.md)) with the current adapter and report. It uses the same seed and size on the CPU. The changes:
+This campaign reruns the first differential campaign (cpu-2026-12-02, whose archive has been removed) with the current adapter and report. It uses the same seed and size on the CPU. The changes:
 
 - Encoding stops never count as agreement.
 - An initial value outside the encoding is an encoding stop, not a refusal.

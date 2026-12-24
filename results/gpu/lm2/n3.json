@@ -1,1 +1,0 @@
-{"cmax":3,"depth":59,"distinct":1520618,"distinct_per_s":862411638.7328609,"extra":{"device":"NVIDIA GeForce RTX 5090","frontier":4194304,"levels":[],"setup_s":6.875561194,"slots":8388608},"generated_all":11238019,"generated_in_model":9631005,"generated_per_s":6373591777.751563,"init":192,"mode":"gpu","n":3,"pmax":3,"qmax":9,"seconds":0.001763216,"widest_level":107468}

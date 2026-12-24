@@ -1,2 +1,0 @@
-name, driver_version, memory.used [MiB], memory.total [MiB], utilization.gpu [%], clocks.current.sm [MHz], clocks.current.memory [MHz]
-NVIDIA L40S, 620.70.06, 4 MiB, 46068 MiB, 0 %, 270 MHz, 405 MHz

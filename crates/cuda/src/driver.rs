@@ -30,7 +30,6 @@ type CuDevicePtr = u64;
 
 const CUDA_SUCCESS: CuResult = 0;
 const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
-const CUDA_ERROR_NO_DEVICE: CuResult = 100;
 // CUdevice_attribute values from cuda.h
 const ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
 const ATTR_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
@@ -120,18 +119,6 @@ impl DriverError {
             self,
             Self::Call {
                 code: CUDA_ERROR_OUT_OF_MEMORY,
-                ..
-            }
-        )
-    }
-
-    /// Whether the driver sees no CUDA device at all, as `cuInit` reports on a machine whose
-    /// GPUs are hidden or absent
-    pub fn is_no_device(&self) -> bool {
-        matches!(
-            self,
-            Self::Call {
-                code: CUDA_ERROR_NO_DEVICE,
                 ..
             }
         )
@@ -772,11 +759,6 @@ impl Buffer {
     /// Whether the buffer holds no words
     pub fn is_empty(&self) -> bool {
         self.words == 0
-    }
-
-    /// The device address, for a kernel argument
-    pub fn device_ptr(&self) -> u64 {
-        self.ptr
     }
 
     fn range(&self, call: &'static str, offset: usize, n: usize) -> Result<(), DriverError> {

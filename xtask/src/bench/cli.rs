@@ -715,7 +715,7 @@ impl BaselineArgs {
 }
 
 /// `explicit`, else the release binary this checkout builds
-pub(crate) fn candidate_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
+fn candidate_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     let bin = match explicit {
         Some(bin) => util::absolute(&bin)?,
         None => host::env_nonempty("CARGO_TARGET_DIR")
@@ -988,30 +988,6 @@ impl Check<'_> {
             Ok(CheckReport::Stopped(stop)) => EngineOutcome::Stopped(stop),
             Err(e) => EngineOutcome::Faulted(format!("{e:#}")),
         })
-    }
-}
-
-/// Runs one check on the JIT with an existing cache, or fails with what ran in its place
-pub(crate) fn jit_command(
-    bin: &Path,
-    spec: &Path,
-    cfg: &Path,
-    threads: NonZeroU32,
-    cache: &Path,
-    limit: Duration,
-) -> Result<(Command, CliRun)> {
-    let check = Check {
-        bin,
-        spec,
-        cfg,
-        threads,
-        limit,
-    };
-    let mut cmd = check.command();
-    cmd.arg("--cache-dir").arg(cache);
-    match check.observe(&mut cmd) {
-        Observed::Jit(run) => Ok((cmd, *run)),
-        Observed::Other(e) => bail!("{} did not run on the JIT: {e}", spec.display()),
     }
 }
 

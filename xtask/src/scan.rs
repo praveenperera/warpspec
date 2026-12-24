@@ -25,7 +25,7 @@ use serde_json::Value;
 
 #[derive(Debug, Args)]
 pub struct ScanArgs {
-    /// Corpus layout: tlaplus/Examples with manifests, or one subdirectory per repository
+    /// Corpus layout
     kind: CorpusKind,
     /// Corpus root
     root: PathBuf,
@@ -37,8 +37,6 @@ pub struct ScanArgs {
 enum CorpusKind {
     /// tlaplus/Examples: models come from specifications/*/manifest.json
     Examples,
-    /// Public repositories: every .cfg with INIT, NEXT or SPECIFICATION
-    Industrial,
 }
 
 /// Runs the scan
@@ -49,7 +47,6 @@ pub fn run(args: ScanArgs) -> Result<()> {
         .wrap_err_with(|| format!("could not resolve {}", args.root.display()))?;
     match args.kind {
         CorpusKind::Examples => scan_examples(&root, &args.prefix),
-        CorpusKind::Industrial => scan_industrial(&root, &args.prefix),
     }
 }
 
@@ -554,25 +551,6 @@ fn has_java_file(dir: &Path) -> bool {
     })
 }
 
-/// Entries below `dir` whose names satisfy `wanted`, recursing without following symlinked
-/// directories, as `rglob` does
-fn find_recursive(dir: &Path, wanted: &impl Fn(&str) -> bool, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if wanted(&entry.file_name().to_string_lossy()) {
-            found.push(path.clone());
-        }
-
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            find_recursive(&path, wanted, found);
-        }
-    }
-}
-
 /// Entries directly in `dir` whose names satisfy `wanted`
 fn find_in(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     fs::read_dir(dir)
@@ -665,7 +643,7 @@ fn scan_examples(root: &Path, prefix: &Path) -> Result<()> {
             row
         })
         .collect();
-    write(&rows, prefix, "tlaplus/Examples models listed in manifests")?;
+    write(&rows, prefix)?;
 
     // most distinct states first; the stable sort keeps manifest order among ties
     oracle.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -676,82 +654,6 @@ fn scan_examples(root: &Path, prefix: &Path) -> Result<()> {
     }
 
     write_file(&with_suffix(prefix, "-oracle.tsv"), &tsv)
-}
-
-fn scan_industrial(root: &Path, prefix: &Path) -> Result<()> {
-    static MODEL_CFG: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\s*(INIT|NEXT|SPECIFICATION)\b").expect("cfg model regex")
-    });
-    let mut repos: Vec<PathBuf> = find_in(root, |_| true)
-        .into_iter()
-        .filter(|path| path.is_dir())
-        .collect();
-    repos.sort();
-
-    let mut jobs = Vec::new();
-    for repo in repos {
-        let mut cfgs = Vec::new();
-        find_recursive(&repo, &|name: &str| name.ends_with(".cfg"), &mut cfgs);
-        cfgs.sort();
-        for cfg in cfgs {
-            // an unreadable cfg stops the scan, as in the script, so the summary never
-            // reports percentages over a corpus with silently missing models
-            let text =
-                read_text(&cfg).wrap_err_with(|| format!("could not read {}", cfg.display()))?;
-            if !MODEL_CFG.is_match(&text) {
-                continue;
-            }
-
-            let mut tla = cfg.with_extension("tla");
-            if !tla.exists() {
-                let dir = cfg.parent().unwrap_or(&repo);
-                let mc = find_in(dir, |n| n.starts_with("MC") && n.ends_with(".tla"));
-                let all = find_in(dir, |n| n.ends_with(".tla"));
-                // MC modules sit in both lists, so only a lone non-MC module is taken
-                if mc.len() + all.len() != 1 {
-                    continue;
-                }
-
-                tla = all.into_iter().next().unwrap_or(tla);
-            }
-
-            jobs.push((repo.clone(), cfg, tla));
-        }
-    }
-
-    let rows = jobs
-        .into_par_iter()
-        .map(|(repo, cfg, tla)| -> Result<Row> {
-            let relative = |path: &Path| {
-                path.strip_prefix(root)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string()
-            };
-            // like an unreadable cfg, an unreadable spec stops the scan
-            let source =
-                read_text(&tla).wrap_err_with(|| format!("could not read {}", tla.display()))?;
-            let pluscal = source.contains("--algorithm") || source.contains("--fair algorithm");
-            let mut row = Row::new();
-            push(&mut row, "spec", relative(&tla));
-            push(&mut row, "cfg", relative(&cfg));
-            for key in ["mode", "result", "distinct", "runtime"] {
-                push(&mut row, key, "");
-            }
-
-            push(&mut row, "pluscal", u8::from(pluscal));
-            let corpus = Corpus { root: repo.clone() };
-            analyse_into(&mut row, &corpus, &tla, &cfg);
-            let name = repo.file_name().unwrap_or_default().to_string_lossy();
-            push(&mut row, "repo", name);
-            Ok(row)
-        })
-        .collect::<Result<Vec<Row>>>()?;
-    write(
-        &rows,
-        prefix,
-        "public industrial TLA+ repos (every .cfg with INIT/NEXT/SPECIFICATION)",
-    )
 }
 
 fn get<'r>(row: &'r Row, key: &str) -> Option<&'r str> {
@@ -772,7 +674,7 @@ fn most_common<'a>(items: impl Iterator<Item = &'a str>) -> Vec<(&'a str, usize)
     counts
 }
 
-fn write(rows: &[Row], prefix: &Path, label: &str) -> Result<()> {
+fn write(rows: &[Row], prefix: &Path) -> Result<()> {
     let mut cols: Vec<&str> = Vec::new();
     for row in rows {
         for (key, _) in row {
@@ -803,7 +705,7 @@ fn write(rows: &[Row], prefix: &Path, label: &str) -> Result<()> {
         })
         .collect();
     let specs: HashSet<&str> = tlc.iter().filter_map(|row| get(row, "spec")).collect();
-    const NOT_FEATURES: [&str; 10] = [
+    const NOT_FEATURES: [&str; 9] = [
         "spec",
         "cfg",
         "mode",
@@ -813,10 +715,9 @@ fn write(rows: &[Row], prefix: &Path, label: &str) -> Result<()> {
         "community_modules",
         "n_modules",
         "error",
-        "repo",
     ];
     let mut lines = vec![
-        format!("# Feature usage: {label}"),
+        "# Feature usage: tlaplus/Examples models listed in manifests".to_owned(),
         String::new(),
         format!(
             "{} TLC models (of {n} listed) over {} root modules",
@@ -856,16 +757,6 @@ fn write(rows: &[Row], prefix: &Path, label: &str) -> Result<()> {
         .filter(|row| get(row, "error").is_some_and(|e| !e.is_empty()))
         .count();
     lines.extend([String::new(), format!("Scan errors: {errors}")]);
-    if cols.contains(&"repo") {
-        let mut repos: Vec<(&str, usize)> =
-            most_common(rows.iter().map(|row| get(row, "repo").unwrap_or("")));
-        repos.sort_by(|a, b| a.0.cmp(b.0));
-        let repos: Vec<String> = repos.iter().map(|(k, v)| format!("{k} {v}")).collect();
-        lines.extend([
-            String::new(),
-            format!("Models per repo: {}", repos.join(", ")),
-        ]);
-    }
 
     let mut summary = lines.join("\n");
     summary.push('\n');

@@ -75,7 +75,7 @@ fn run(exe: &Path, what: &str) -> Result<String, String> {
 /// overflow checks, Rust's release semantics
 pub fn rustc(cases: &[Case], dir: &Path) -> Result<Results, String> {
     let mut d = String::from(
-        "\n#[cfg(not(target_arch = \"nvptx64\"))]\nmod host {\n    use super::*;\n    use std::hint::black_box;\n    use std::io::Write;\n\n    fn arg(hi: u64, lo: u64) -> u128 {\n        black_box(((hi as u128) << 64) | lo as u128)\n    }\n\n    pub fn run() {\n        let mut out = std::io::BufWriter::new(std::io::stdout().lock());\n",
+        "\nmod host {\n    use super::*;\n    use std::hint::black_box;\n    use std::io::Write;\n\n    fn arg(hi: u64, lo: u64) -> u128 {\n        black_box(((hi as u128) << 64) | lo as u128)\n    }\n\n    pub fn run() {\n        let mut out = std::io::BufWriter::new(std::io::stdout().lock());\n",
     );
     for (ci, c) in cases.iter().enumerate() {
         let n = c.params.len();
@@ -113,9 +113,7 @@ pub fn rustc(cases: &[Case], dir: &Path) -> Result<Results, String> {
         )
         .unwrap();
     }
-    d.push_str(
-        "    }\n}\n\n#[cfg(not(target_arch = \"nvptx64\"))]\nfn main() {\n    host::run();\n}\n",
-    );
+    d.push_str("    }\n}\n\nfn main() {\n    host::run();\n}\n");
     let src = dir.join("cases.rs");
     std::fs::write(&src, device_source(cases) + &d).unwrap();
     let exe = dir.join("cases-rustc");

@@ -48,7 +48,7 @@
 //! Entries are written to a temporary file in the entry's directory and renamed into
 //! place, so concurrent writers of one key leave one whole entry.
 //!
-//! Timed runs (`tlc run`, `tlc bench`, `tlc profile`) never use this store
+//! Timed runs (`tlc run`, `tlc bench`) never use this store
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

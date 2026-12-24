@@ -265,22 +265,46 @@ struct Catalog {
     missing: Vec<&'static str>,
 }
 
+// models checked beside those in `model/gen`; `source` finds each one's spec and config
+const FIXTURES: [&str; 24] = [
+    "abi_faults",
+    "cdot_sites",
+    "generated_site",
+    "init_order_gpu",
+    "init_order_pruned",
+    "init_prop_later_error",
+    "init_prop_order",
+    "init_prop_then_inv",
+    "lazy_union",
+    "membership_guards",
+    "module_fault",
+    "normalized_fn",
+    "ordered_cut",
+    "ordered_trace",
+    "pruned_cup",
+    "pruned_family",
+    "pruning_fault",
+    "runtime_effect",
+    "sim_pruned_copies",
+    "variant_msgs",
+    "view_eval_error",
+    "view_init_error",
+    "view_record",
+    "wide_fork",
+];
+
 fn catalog() -> &'static Catalog {
     static MODELS: LazyLock<Catalog> = LazyLock::new(|| {
         let mut models = Vec::new();
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let names = |dir: &Path| {
-            std::fs::read_dir(dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-                .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
-                .collect::<Vec<_>>()
-        };
-        let mut checked = names(&here.join("../../model/gen"));
+        let mut checked: Vec<String> = std::fs::read_dir(here.join("../../model/gen"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
+            .collect();
         assert!(checked.len() >= 30, "{checked:?}");
-        checked.extend(names(&here.join("fixtures")));
-        checked.extend(["ordered_cut".into(), "ordered_trace".into()]);
+        checked.extend(FIXTURES.map(str::to_owned));
         checked.sort();
         checked.dedup();
         for name in checked {

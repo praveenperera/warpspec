@@ -273,14 +273,6 @@ impl<X: Copy> AtomKind<X> {
             | AtomKind::Implied { sub, .. } => Some(sub),
         }
     }
-
-    /// Whether the atom is read on a step rather than a state
-    pub fn on_step(&self) -> bool {
-        matches!(
-            self,
-            AtomKind::Angle { .. } | AtomKind::Square { .. } | AtomKind::Implied { .. }
-        )
-    }
 }
 
 /// An atom: what it tests, the host's scope it is evaluated in, and a name for messages

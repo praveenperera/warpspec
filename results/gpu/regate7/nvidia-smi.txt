@@ -1,2 +1,0 @@
-name, driver_version, memory.used [MiB], memory.total [MiB], utilization.gpu [%], clocks.current.sm [MHz], clocks.current.memory [MHz]
-NVIDIA GeForce RTX 5090, 595.99.02, 2 MiB, 32607 MiB, 0 %, 180 MHz, 405 MHz

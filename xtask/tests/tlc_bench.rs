@@ -1,6 +1,6 @@
-//! End-to-end checks of the `tlc`, `bench`, `scan-features` and `submit` commands: each runs
-//! the built xtask binary against a scratch repository root, with fake `java`, `homebased`
-//! and host binaries on PATH that record how they were called
+//! End-to-end checks of the `tlc`, `bench` and `scan-features` commands: each runs the built
+//! xtask binary against a scratch repository root, with fake `java` and host binaries that
+//! record how they were called
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Variables the commands read, cleared so the caller's environment can't leak into a test
-const ENV_INPUTS: [&str; 16] = [
+const ENV_INPUTS: [&str; 15] = [
     "WARPSPEC_TLC_CACHE_DIR",
     "WARPSPEC_TLC_NO_CACHE",
     "JAVA_TOOL_OPTIONS",
@@ -25,7 +25,6 @@ const ENV_INPUTS: [&str; 16] = [
     "ORACLE_HEAP",
     "CPU_CMD",
     "HOST_BIN",
-    "TLAMC_MODE",
     "XTASK_REPO_ROOT",
 ];
 
@@ -287,45 +286,6 @@ fn tlc_bench_exits_with_tlc_status_and_no_wall_time() {
 }
 
 #[test]
-fn tlc_profile_records_jfr_and_splits_it() {
-    let sb = Sandbox::new();
-    // JfrSplit runs through the same java; the fake tells the two calls apart by argument
-    sb.fake(
-        "java",
-        r#"#!/usr/bin/env bash
-if [[ $1 == *JfrSplit.java ]]; then echo "samples 0 of $2"; exit 0; fi
-for a in "$@"; do echo "arg=$a"; done
-"#,
-    );
-    sb.write("specs/demo/Demo.tla", "");
-    let out = run(sb
-        .xtask(&[
-            "tlc",
-            "profile",
-            "4",
-            "specs/demo/Demo.tla",
-            "Demo.cfg",
-            "demo-jfr",
-        ])
-        .env("TLC_JAVA_OPTS", "-Dkeep=1"));
-    assert_success(&out);
-    let jfr = sb.root().join("results/tlc/demo-jfr.jfr");
-    let text = stdout(&out);
-    let args = java_args(&text);
-    assert_eq!(
-        args[3],
-        format!(
-            "-XX:StartFlightRecording=filename={},settings=profile",
-            jfr.display()
-        )
-    );
-    assert_eq!(args[4], "-Dkeep=1");
-    let split = read(&sb.root().join("results/tlc/demo-jfr-split.md"));
-    assert_eq!(split, format!("samples 0 of {}\n", jfr.display()));
-    assert!(text.ends_with(&format!("\n{split}")));
-}
-
-#[test]
 fn examples_oracle_runs_uncounted_models_caches_and_retries_timeouts() {
     let sb = Sandbox::new();
     sb.fake(
@@ -488,62 +448,6 @@ fn bench_cpu_tees_the_host_json() {
     assert_eq!(rest, json);
 }
 
-#[test]
-fn submit_cpu_wraps_the_command_in_a_niced_scope() {
-    let sb = Sandbox::new();
-    sb.fake("homebased", "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n");
-    let out = run(&mut sb.xtask(&[
-        "submit",
-        "cpu",
-        "sweep",
-        "--timeout",
-        "6h",
-        "--after",
-        "task-1",
-        "--dry-run",
-        "--",
-        "bash",
-        "-c",
-        "echo ${x}",
-    ]));
-    assert_success(&out);
-    assert_eq!(
-        stdout(&out).lines().collect::<Vec<_>>(),
-        [
-            "task",
-            "run",
-            "--name",
-            "sweep",
-            "--timeout",
-            "6h",
-            "--after",
-            "task-1",
-            "--dry-run",
-            "--",
-            "systemd-run",
-            "--user",
-            "--scope",
-            "-q",
-            "--nice=10",
-            "--expand-environment=no",
-            "--",
-            "bash",
-            "-c",
-            "echo ${x}",
-        ]
-    );
-
-    // no command after `--` is a usage error, before homebased is called
-    let out = run(&mut sb.xtask(&["submit", "cpu", "sweep", "--timeout", "6h"]));
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        stderr(&out).contains("usage: xtask submit cpu"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(stdout(&out), "");
-}
-
 /// A small corpus covering EXTENDS through an ancestor directory, nested comments, CRLF line
 /// ends, liveness properties, cfg overrides and an unreadable model
 fn scan_examples_fixture(sb: &Sandbox) -> PathBuf {
@@ -618,8 +522,6 @@ fn scan_examples_fixture(sb: &Sandbox) -> PathBuf {
 const EXAMPLES_MODELS_TSV: &str = include_str!("fixtures/scan/examples-models.tsv");
 const EXAMPLES_SUMMARY_MD: &str = include_str!("fixtures/scan/examples-summary.md");
 const EXAMPLES_ORACLE_TSV: &str = include_str!("fixtures/scan/examples-oracle.tsv");
-const INDUSTRIAL_MODELS_TSV: &str = include_str!("fixtures/scan/industrial-models.tsv");
-const INDUSTRIAL_SUMMARY_MD: &str = include_str!("fixtures/scan/industrial-summary.md");
 
 /// The error cell holds the reader's own message, which the fixtures leave out
 fn without_error_cells(tsv: &str) -> String {
@@ -668,89 +570,4 @@ fn scan_features_examples_matches_the_python_scan() {
         read(&sb.root().join("out/examples-oracle.tsv")),
         EXAMPLES_ORACLE_TSV
     );
-}
-
-/// One directory per repository: a cfg beside its module, a cfg whose directory has one
-/// module, one beside only an MC module (skipped), a cfg with no model keyword (skipped) and
-/// a PlusCal spec
-fn scan_industrial_fixture(sb: &Sandbox) -> PathBuf {
-    let root = sb.root().join("repos");
-    let files: [(&str, &str); 9] = [
-        (
-            "repo-a/specs/Foo.tla",
-            "---- MODULE Foo ----\nEXTENDS Naturals, Common\nVARIABLE x\nInit == x = 0\n\
-             Next == x' = (x + 1) % 3\nInv == x \\in 0..2\n====\n",
-        ),
-        (
-            "repo-a/Common.tla",
-            "---- MODULE Common ----\nEXTENDS SequencesExt\nAny == UNION {{1}}\n====\n",
-        ),
-        (
-            "repo-a/specs/Foo.cfg",
-            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        ),
-        (
-            "repo-a/other/Bar.cfg",
-            "  SPECIFICATION Spec\nPROPERTY Prop\n",
-        ),
-        (
-            "repo-a/other/Baz.tla",
-            "---- MODULE Baz ----\nVARIABLE y\nSpec == y = 0 /\\ [][y' = y]_y\nProp == []<>(y = 0)\n====\n",
-        ),
-        ("repo-a/mc/X.cfg", "INIT Init\nNEXT Next\n"),
-        ("repo-a/mc/MCX.tla", "---- MODULE MCX ----\n====\n"),
-        (
-            "repo-a/notes.cfg",
-            "\\* INIT only in a comment\nCONSTANT N = 3\n",
-        ),
-        (
-            "repo-b/Spec.tla",
-            "---- MODULE Spec ----\n(* --fair algorithm spec *)\nVARIABLE pc\nInit == pc = \"a\"\n\
-             Next == pc' = \"b\"\nSpec == Init /\\ [][Next]_pc /\\ SF_pc(Next)\n====\n",
-        ),
-    ];
-    for (path, text) in files {
-        write_file(&root.join(path), text);
-    }
-
-    write_file(
-        &root.join("repo-b/Spec.cfg"),
-        "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
-    );
-    root
-}
-
-#[test]
-fn scan_features_industrial_matches_the_python_scan() {
-    let sb = Sandbox::new();
-    let corpus = scan_industrial_fixture(&sb);
-    let out = run(sb
-        .xtask(&["scan-features", "industrial"])
-        .arg(&corpus)
-        .arg("industrial"));
-    assert_success(&out);
-    assert_eq!(
-        read(&sb.root().join("industrial-models.tsv")),
-        INDUSTRIAL_MODELS_TSV
-    );
-    assert_eq!(
-        read(&sb.root().join("industrial-summary.md")),
-        INDUSTRIAL_SUMMARY_MD
-    );
-
-    // an unreadable cfg stops the scan instead of dropping its model from the totals
-    let cfg = corpus.join("repo-b/Spec.cfg");
-    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o000)).expect("chmod");
-    if fs::read(&cfg).is_ok() {
-        // root reads it anyway, so there is no unreadable file to scan
-        return;
-    }
-
-    let out = run(sb
-        .xtask(&["scan-features", "industrial"])
-        .arg(&corpus)
-        .arg("industrial-unreadable"));
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(stderr(&out).contains("could not read"), "{}", stderr(&out));
-    assert!(!sb.root().join("industrial-unreadable-models.tsv").exists());
 }

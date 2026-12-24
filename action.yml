@@ -1,7 +1,7 @@
-# Installs a prebuilt warpspec binary (and legacy tla-gpu-gen for pre-v0.3.0 releases) from
-# this repository's GitHub releases, checks the archive against the release's SHA-256 file,
-# keeps it in the runner's tool cache, puts it on PATH, and optionally runs warpspec. Inputs
-# and outputs are documented in docs/github-action.md.
+# Installs a prebuilt warpspec binary from this repository's GitHub releases, checks the
+# archive against the release's SHA-256 file, keeps it in the runner's tool cache, puts it on
+# PATH, and optionally runs warpspec. Inputs and outputs are documented in
+# docs/github-action.md.
 #
 # Asset names follow .github/workflows/release.yml: warpspec-<tag>-<target>.tar.gz (.zip on
 # Windows), each with warpspec-<tag>-<target>.sha256 beside it.
@@ -148,6 +148,12 @@ runs:
             ;;
           *) tag=v$INPUT_VERSION ;;
         esac
+        case "$tag" in
+          v0.[0-2].*)
+            echo "::error::warpspec $tag is too old to install; the oldest supported release is v0.3.0"
+            exit 1
+            ;;
+        esac
 
         # a tag installed before was published, so only an uncached one is looked up
         if ! cached "$tag" && ! published "$tag"; then
@@ -211,13 +217,9 @@ runs:
             echo "::error::$archive does not contain warpspec$exe"
             exit 1
           fi
-          # pre-v0.3.0 releases ship a companion tla-gpu-gen beside warpspec; newer ones build it in
-          if [ ! -f "$dest/tla-gpu-gen$exe" ]; then
-            gen_kind=$("$dest/warpspec$exe" upgrade --print-generator 2>/dev/null | tr -d '\r' || true)
-            if [ "$gen_kind" != "generator: builtin" ]; then
-              echo "::error::$archive does not contain tla-gpu-gen$exe"
-              exit 1
-            fi
+          if ! "$dest/warpspec$exe" --version > /dev/null; then
+            echo "::error::the downloaded warpspec$exe does not run on this runner"
+            exit 1
           fi
           if cached "$tag"; then
             # another runner sharing the cache installed the same release first

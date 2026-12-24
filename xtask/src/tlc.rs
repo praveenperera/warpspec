@@ -1,5 +1,5 @@
-//! TLC runs: one-off checks, timed benchmark runs with kept logs, JFR profiles, and the
-//! oracle counts the GPU checker is compared against
+//! TLC runs: one-off checks, timed benchmark runs with kept logs, and the oracle counts the
+//! GPU checker is compared against
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -15,12 +15,8 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use regex::Regex;
-use serde::Deserialize;
 
-use crate::bench::host::{
-    self, IdleGate, LineSink, RepoRoot, RunLog, StdoutSink, Tag, TailSink, WallClock, Workers,
-};
-use crate::bench::tlamc::{self, TlamcRun};
+use crate::bench::host::{self, LineSink, RepoRoot, RunLog, StdoutSink, Tag, WallClock, Workers};
 use crate::scan::Manifest;
 use crate::tlc_cache::{
     self, JvmArg, LiveRun, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache,
@@ -38,10 +34,6 @@ pub enum TlcCommand {
     ExamplesOracle(OracleArgs),
     /// TLC counts for the specs/ configs that had no TLC log yet (oracle only, not timing)
     OracleMissing(JvmOptions),
-    /// TLC under Java Flight Recorder, then the JfrSplit summary of where the time went
-    Profile(ProfileArgs),
-    /// CPU reference arms for PaxosCommit RM = 3 once a GPU job has left the queue
-    PcR3Oracles(PcR3Args),
 }
 
 /// Dispatches one `tlc` subcommand
@@ -65,8 +57,6 @@ pub fn run(root: &RepoRoot, command: TlcCommand) -> Result<()> {
         }
         TlcCommand::ExamplesOracle(args) => examples_oracle(root, &args),
         TlcCommand::OracleMissing(jvm) => oracle_missing(root, &jvm),
-        TlcCommand::Profile(args) => profile(root, &args),
-        TlcCommand::PcR3Oracles(args) => pc_r3_oracles(root, &args),
     }
 }
 
@@ -504,49 +494,6 @@ fn bench(
     log.tee(&clock.line(), sink)
 }
 
-#[derive(Debug, Args)]
-pub struct ProfileArgs {
-    #[command(flatten)]
-    jvm: JvmOptions,
-    #[command(flatten)]
-    run: BenchRun,
-}
-
-/// A TLC bench run under JFR; the recording goes to results/tlc/<tag>.jfr and the JfrSplit
-/// summary to results/tlc/<tag>-split.md
-fn profile(root: &RepoRoot, args: &ProfileArgs) -> Result<()> {
-    let out = root.join("results/tlc");
-    fs::create_dir_all(&out)?;
-    let jfr = out.join(format!("{}.jfr", args.run.tag));
-    let mut jvm = args.jvm.resolve()?;
-    jvm.java_opts.insert(
-        0,
-        format!(
-            "-XX:StartFlightRecording=filename={},settings=profile",
-            jfr.display()
-        ),
-    );
-    bench(root, &args.run, &[], jvm, &mut StdoutSink)?;
-    let split = jfr_split(root, &jfr)?;
-    let split_path = out.join(format!("{}-split.md", args.run.tag));
-    fs::write(&split_path, &split)
-        .wrap_err_with(|| format!("could not write {}", split_path.display()))?;
-    print!("\n{split}");
-    Ok(())
-}
-
-/// Runs scripts/JfrSplit.java (the JRE ships no `jfr` CLI) on a recording
-fn jfr_split(root: &RepoRoot, jfr: &Path) -> Result<String> {
-    let out = Command::new("java")
-        .arg(root.join("scripts/JfrSplit.java"))
-        .arg(jfr)
-        .stderr(Stdio::inherit())
-        .output()
-        .wrap_err("could not run JfrSplit")?;
-    host::check_status("JfrSplit", out.status)?;
-    String::from_utf8(out.stdout).wrap_err("JfrSplit printed non-UTF-8 output")
-}
-
 /// The specs/ configs that had no TLC log, run on 8 workers
 fn oracle_missing(root: &RepoRoot, jvm: &JvmOptions) -> Result<()> {
     let mut runs = vec![
@@ -580,88 +527,6 @@ fn oracle_missing(root: &RepoRoot, jvm: &JvmOptions) -> Result<()> {
     }
 
     Ok(())
-}
-
-#[derive(Debug, Args)]
-pub struct PcR3Args {
-    #[command(flatten)]
-    jvm: JvmOptions,
-    /// GPU queue job whose timing these arms must not overlap
-    job: String,
-}
-
-/// `homebased --json resource job show` output, down to the field read
-#[derive(Debug, Deserialize)]
-struct JobShow {
-    job: JobRecord,
-}
-
-#[derive(Debug, Deserialize)]
-struct JobRecord {
-    state: JobStateRecord,
-}
-
-#[derive(Debug, Deserialize)]
-struct JobStateRecord {
-    state: String,
-}
-
-fn job_state(job: &str) -> Result<String> {
-    let out = Command::new("homebased")
-        .args(["--json", "resource", "job", "show", job])
-        .stderr(Stdio::inherit())
-        .output()
-        .wrap_err("could not run homebased")?;
-    host::check_status("homebased resource job show", out.status)?;
-    let show: JobShow = serde_json::from_slice(&out.stdout)
-        .wrap_err("could not read `homebased resource job show` output")?;
-    Ok(show.job.state.state)
-}
-
-/// Waits for the GPU job to leave the queue and for an idle box, then runs tla-mc and TLC
-/// on PaxosCommit RM = 3 with 24 workers each
-fn pc_r3_oracles(root: &RepoRoot, args: &PcR3Args) -> Result<()> {
-    while matches!(job_state(&args.job)?.as_str(), "queued" | "active") {
-        thread::sleep(Duration::from_secs(60));
-    }
-
-    println!(
-        "gpu job {} is {} at {}",
-        args.job,
-        job_state(&args.job)?,
-        host::chicago_date("%F %T %Z")?
-    );
-    IdleGate::LOAD_UNDER_2.wait_bounded(120, Duration::from_secs(60))?;
-    host::print_uptime()?;
-
-    let workers: Workers = "24".parse().map_err(|e: String| eyre!(e))?;
-    let tag: Tag = "pc-r3-w24".parse().map_err(|e: String| eyre!(e))?;
-    let spec = PathBuf::from("specs/paxos_commit/PaxosCommit.tla");
-    let cfg = "PaxosCommit_rm3.cfg".to_owned();
-
-    let mut tail = TailSink::new(5, Some("progress"));
-    let tlamc_run = TlamcRun {
-        workers,
-        spec: spec.clone(),
-        cfg: cfg.clone(),
-        tag: tag.clone(),
-    };
-    // the tail prints before any failure returns, as the old pipelines' `tail` did
-    let tlamc_result = tlamc::run(root, &tlamc_run, &tlamc::Mode::from_env(), &mut tail);
-    tail.finish();
-    tlamc_result?;
-
-    // the same TLC settings as every other oracle run; the box has 56 GB
-    let mut tail = TailSink::new(8, None);
-    let run = BenchRun {
-        workers,
-        spec,
-        cfg,
-        tag,
-    };
-    let bench_result = bench(root, &run, &[], args.jvm.resolve()?, &mut tail);
-    tail.finish();
-    bench_result
 }
 
 #[derive(Debug, Args)]

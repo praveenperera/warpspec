@@ -49,7 +49,7 @@ GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | the action's version | The release to install: a tag such as `v0.5.0` (or `0.5.0`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.5.0` installs v0.5.0; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
+| `version` | the action's version | The release to install: a tag such as `v0.5.0` (or `0.5.0`), no older than `v0.3.0`, or `latest`. By default it is the version of the commit the action runs from, so `@v0.5.0` installs v0.5.0; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
 | `args` | empty | warpspec arguments, one run per line, such as `check Spec.tla --cpu`. Empty only installs |
 | `spec` | empty | A root module to check after the `args` runs, as `warpspec check <spec> [<config>] <check-args>` |
 | `config` | the `.cfg` beside the spec | The cfg for `spec`; needs `spec` |

@@ -339,7 +339,7 @@ The other 51 come from `--continue` checking only the first failing invariant of
 | Campaign | Checked | Agree | Refused | Encoding unconfirmed | Candidates | Confirmed bugs | Fault | Timeout |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | [cpu-2026-12-02-v2](../results/fuzz/cpu-2026-12-02-v2/README.md) | 4,000 | 1,777 | 1,849 | 37 | 326 | 113 | 0 | 0 |
-| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) (superseded) | 4,000 | 1,811 | 1,903 | (in agree) | 88 | 48 | 0 | 3 |
+| cpu-2026-12-02 (superseded, archive removed) | 4,000 | 1,811 | 1,903 | (in agree) | 88 | 48 | 0 | 3 |
 
 The second campaign reran the first one's seed with the current adapter and report. Its 326 candidates break down as follows:
 

@@ -27,12 +27,11 @@ jobs:
           unset CARGO_TARGET_DIR
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
           cargo miri setup
-      - name: Check arena handles, pointers and C callbacks
+      - name: Check arena handle slices
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          cargo miri test --locked -p warpspec-intern --test ffi
-          cargo miri test --locked -p warpspec-intern --lib -- gm::tests::c_helpers compiled::tests::literals_slices
+          cargo miri test --locked -p warpspec-intern --lib -- compiled::tests::literals_slices
       - name: Check ABI values, bitmaps and spill buffers
         run: |
           set -euo pipefail

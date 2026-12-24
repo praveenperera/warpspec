@@ -39,18 +39,6 @@ impl ExecMem {
     }
 }
 
-/// Whether this process may map code executable, which a sandbox or a hardened system can
-/// refuse: one page mapped as an image is, once per process
-pub fn probe() -> Result<(), String> {
-    static OK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    OK.get_or_init(|| {
-        ExecMem::new(&[0u8; 16], |_| {})
-            .map(drop)
-            .map_err(|e| e.to_string())
-    })
-    .clone()
-}
-
 impl Drop for ExecMem {
     fn drop(&mut self) {
         // SAFETY: `ptr` and `len` are the mapping `new` made, which nothing reaches once its

@@ -1624,7 +1624,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     );
 }
 
-/// `ptx/fixtures/membership_guards.rs` exercises runtime subset-order, powerset, listed
+/// `ptx/fixtures/MembershipGuards.tla` exercises runtime subset-order, powerset, listed
 /// EXCEPT, infinite union, and lazy apply guards: TLC passes `v = 0` and stops on `v = 2`
 /// with invariant evaluation error `INV_EVAL_ERROR | 1` (`0x4000_0001`). Both the LIR
 /// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
@@ -1652,7 +1652,7 @@ fn membership_guards_match_tlc_on_interp_and_ptx() {
     );
 }
 
-/// `ptx/fixtures/normalized_fn.rs` exercises cached function normalization (both multi-bound
+/// `ptx/fixtures/NormalizedFn.tla` exercises cached function normalization (both multi-bound
 /// application and lazy-domain EXCEPT) plus runtime interval union with `{}`: TLC passes
 /// `v = 0` and stops on `v = 1` with `INV_EVAL_ERROR | 1` (`0x4000_0001`). Both the LIR
 /// interpreter and the direct PTX search kernels agree on the levels, counts, and error code

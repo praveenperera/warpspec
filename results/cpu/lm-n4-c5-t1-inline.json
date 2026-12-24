@@ -1,1 +1,0 @@
-{"depth":65,"distinct":561679480,"distinct_per_s":2282777.517091483,"extra":{"alloc_s":4.921e-6,"inline":true,"slots":1073741824,"threads":1},"generated_all":4003020830,"generated_in_model":3245226917,"generated_per_s":16269075.6500004,"max_clock":5,"max_nat":6,"mode":"cpu","n":4,"seconds":246.050907631,"spec":"LamportMutex","state_bytes":64,"widest_level":34130915}

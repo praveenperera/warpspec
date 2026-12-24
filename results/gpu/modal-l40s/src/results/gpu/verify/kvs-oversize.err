@@ -1,8 +1,0 @@
-Error: 
-   0: [91mbuffer of 4611686018427387904 entries of 1 words doesn't fit in memory[0m
-
-Location:
-   [35msrc/main.rs[0m:[35m234[0m
-
-Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
-Run with RUST_BACKTRACE=full to include source snippets.

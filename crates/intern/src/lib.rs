@@ -21,16 +21,14 @@
 //!
 //! The arena stores the canonical values of `warpspec-value`, which owns TLC's order,
 //! equality, printing and operators for both its owned trees and this arena. The operators
-//! (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]), and have
-//! C counterparts in [`ffi`] for models compiled to C or by Cranelift. [`gm`] is the runtime
-//! that models `warpspec-gen` generates call for state variables holding interned values, and
+//! (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]). [`gm`] is the runtime that
+//! models `warpspec-gen` generates call for state variables holding interned values, and
 //! [`compiled::CompiledArena`] the arena every compiled backend's arena calls reach
 
 mod arena;
 mod canon;
 pub mod compiled;
 mod error;
-pub mod ffi;
 pub mod gm;
 mod snapshot;
 mod symmetry;
@@ -38,7 +36,7 @@ mod table;
 mod value;
 
 pub use arena::{ArenaConfig, InternArena, NameOrder};
-pub use error::{Rt, RtError, RtStatus, Unanswered};
+pub use error::{Rt, RtError, Unanswered};
 pub use snapshot::{Name, RestoreError, Snapshot, SnapshotError};
 pub use symmetry::{Perm, Permuter};
 pub use value::{ArenaVal, DynVal, Handle, ModelId, StrId};

@@ -162,15 +162,6 @@ const SAVE_NOW_S: f64 = 0.1;
 /// Numbers this process's temporary archive files, so two libraries never share one
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// Counts successful binary-archive writes in this process so callers can tell the cache
-/// session it wrote only when an archive file was actually written, with no directory listing
-static SAVED_WRITES: AtomicU64 = AtomicU64::new(0);
-
-/// How many binary-archive files this process has written into a pipeline cache
-pub fn archive_writes() -> u64 {
-    SAVED_WRITES.load(Ordering::Acquire)
-}
-
 impl Drop for Library {
     fn drop(&mut self) {
         if let Some(a) = &self.archive
@@ -306,9 +297,6 @@ impl Archive {
             && !fuller
             && self.dir.verify_dir().is_ok()
             && std::fs::rename(&tmp, &path).is_ok();
-        if wrote {
-            SAVED_WRITES.fetch_add(1, Ordering::Release);
-        }
         let ok = written && (fuller || wrote);
         let _ = std::fs::remove_file(&tmp);
         self.status
@@ -341,11 +329,6 @@ impl Kernel {
     /// The most threads a threadgroup of this kernel may have, given its register use
     pub fn max_threads(&self) -> NonZeroUsize {
         self.max_threads
-    }
-
-    /// The SIMD-group width
-    pub fn simd_width(&self) -> usize {
-        self.pso.threadExecutionWidth()
     }
 }
 

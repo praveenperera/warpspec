@@ -208,14 +208,6 @@ pub fn capture_now(cmd: &mut Command) -> Result<Captured> {
     }
 }
 
-/// Runs `cmd` with no limit and stderr merged into stdout
-pub fn merged_now(cmd: &mut Command) -> Result<(ExitStatus, String)> {
-    match capture_merged(cmd, None)? {
-        Waited::Done(c) => Ok(c),
-        Waited::TimedOut => unreachable!("no limit was set"),
-    }
-}
-
 /// Runs `cmd` with the terminal's stdio and fails unless it exits 0
 pub fn run_checked(cmd: &mut Command) -> Result<()> {
     let status = cmd.status().wrap_err_with(|| format!("starting {cmd:?}"))?;
@@ -483,7 +475,7 @@ pub fn py_round(x: f64, digits: usize) -> String {
 }
 
 /// Python's `str()` of a JSON value, as the scripts printed manifest fields
-pub fn py_str(v: &Value) -> String {
+fn py_str(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),

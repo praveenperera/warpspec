@@ -1,3 +1,0 @@
-========= COMPUTE-SANITIZER
-{"depth":11,"distinct":77,"distinct_per_s":271.5125004760725,"extra":{"device":"NVIDIA GeForce RTX 5090","frontier":262144,"inline":true,"levels":[],"levels_s":0.283457779,"setup_s":0.465470229,"slots":1048576},"generated_all":451,"generated_in_model":451,"generated_model":true,"generated_per_s":1590.2875027884247,"init":1,"mode":"gpu","seconds":0.283596519,"spec":"voting","state_bytes":8,"widest_level":16}
-========= ERROR SUMMARY: 0 errors
