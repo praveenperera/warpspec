@@ -300,7 +300,11 @@ Next == PrintT(TLCGet(1)) /\ UNCHANGED x
 fn assert_unsupported(b: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{b}: {v}");
     assert_eq!(v["result"], "stopped", "{b}: {v}");
-    assert_eq!(v["error"]["kind"], "runner", "{b}: {v}");
+    assert_eq!(
+        v["error"]["kind"],
+        crate::harness::refusal_kind(v),
+        "{b}: {v}"
+    );
     assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
     assert_eq!(v["prints"], serde_json::json!([]), "{b}: {v}");
     for field in ["stats", "simulation", "violation", "trace"] {

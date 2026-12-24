@@ -69,7 +69,11 @@ fn compiled_stop(
 fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
-    assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+    assert_eq!(
+        v["error"]["kind"],
+        crate::harness::refusal_kind(v),
+        "{at}: {v}"
+    );
     assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
     for field in ["stats", "violation", "trace", "lasso_trace", "alias"] {
         assert!(v[field].is_null(), "{at}: {v}");
@@ -1442,7 +1446,7 @@ Prune == x # 0
                         (total, total, total),
                         "{at}"
                     );
-                    assert_eq!(v["stats"]["queue"], 0, "{at}");
+                    assert_eq!(crate::support::stop_totals(&v)["queue"], 0, "{at}");
                 }
             }
             for file in ["late.json", "late.csv", "late.cbor"] {
@@ -1833,7 +1837,7 @@ Start == x # 0 \/ TLCSet("exit", TRUE)
             assert_eq!(partial["distinct"], depth, "{v}");
             assert_eq!(partial["queue"], 1, "{v}");
         } else {
-            assert_eq!(v["error"]["kind"], "runner", "{v}");
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
             assert!(
                 v["compiled_bfs"].is_null() && v["invariants_before_stop"].is_null(),
                 "{v}"

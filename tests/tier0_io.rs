@@ -723,9 +723,9 @@ Inv == (x = 0 /\ TLCGet(1) = 0) \/ (x = 1 /\ TLCGet(1) = 5)
             assert_eq!(out.status.code(), Some(75), "{backend} {seed}: {v}");
             assert_eq!(v["error"]["kind"], "evaluation");
             assert_eq!(v["error"]["invariant"], "Inv");
-            assert_eq!(v["stats"]["generated"], 1);
-            assert_eq!(v["stats"]["distinct"], 1);
-            assert_eq!(v["stats"]["queue"], 1);
+            assert_eq!(harness::closing(&v)["generated"], 1);
+            assert_eq!(harness::closing(&v)["distinct"], 1);
+            assert_eq!(harness::closing(&v)["queue"], 1);
             assert_eq!(v["trace"].as_array().unwrap().len(), 1);
             assert_eq!(v["trace"][0]["vars"]["x"], 0);
         }
@@ -758,8 +758,8 @@ Bad == Assert(FALSE, "post")
     let v = json(&out);
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["violation"]["property"], "Inv");
-    assert_eq!(v["stats"]["generated"], 2);
-    assert_eq!(v["stats"]["distinct"], 2);
+    assert_eq!(harness::closing(&v)["generated"], 2);
+    assert_eq!(harness::closing(&v)["distinct"], 2);
     assert_eq!(v["postcondition"]["checked"][0]["outcome"], "failed");
     assert_eq!(v["trace"][0]["vars"]["x"], 0);
     assert_eq!(v["trace"][1]["vars"]["x"], 1);

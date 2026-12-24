@@ -1311,7 +1311,7 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
     .expect("run warpspec interp");
     let v = json(&forced);
     assert_eq!(forced.status.code(), Some(1), "SeqEmptyEq interp: {v}");
-    assert_eq!(v["error"]["kind"], "generation", "SeqEmptyEq interp: {v}");
+    assert_eq!(v["error"]["kind"], "runner", "SeqEmptyEq interp: {v}");
     for env in [None, Some(("WARPSPEC_TIER0_MAX_STATES", "0"))] {
         let mut cmd = tier0(&[
             "check",
@@ -1868,7 +1868,7 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
     .expect("run warpspec interp");
     let iv = json(&interp);
     assert_eq!(interp.status.code(), Some(1), "{iv}");
-    assert_eq!(iv["error"]["kind"], "generation", "{iv}");
+    assert_eq!(iv["error"]["kind"], "runner", "{iv}");
 
     let auto_json = tier0(&[
         "check",

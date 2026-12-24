@@ -150,7 +150,7 @@ fn map_then_fold_set_maps_each_element_as_its_definition_does() {
         &Expect {
             tier0: Tlc::Violated("Inv", &init),
             compiled: Tlc::Violated("Inv", &init),
-            compact: Tlc::Stopped("runner"),
+            compact: Tlc::Stopped("generation"),
         },
     );
     assert_tlc_adapter(

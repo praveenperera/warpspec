@@ -1118,10 +1118,11 @@ fn first_failure_and_final_checks_are_reported_together() {
         assert_eq!(r["cpu_backend"], "interp");
         assert_eq!(r["violation"], serde_json::json!({"property":"Inv"}));
         assert_eq!(r["error"], Value::Null);
+        assert!(r["stats"].is_null(), "{r}");
         for key in ["generated", "distinct", "depth"] {
-            assert_eq!(r["stats"][key], 3);
+            assert_eq!(r["stopped_bfs"][key], 3);
         }
-        assert_eq!(r["stats"]["queue"], 0);
+        assert_eq!(r["stopped_bfs"]["queue"], 0);
         let states: Vec<_> = r["trace"]
             .as_array()
             .unwrap()
@@ -1282,6 +1283,40 @@ Refuse == TLCGet("config").seed >= 0
             "tier0",
         ] {
             assert_eq!(r[key], Value::Null);
+        }
+    }
+}
+
+/// A last step TLC cannot build again names what stopped it in `trace_rebuild`, whether or not
+/// the trace is shown, and one it can build leaves the field out: TLC exits 12 on both, and on
+/// the first prints Init's state and then the Assert's error
+#[test]
+fn a_failed_rebuild_of_the_last_step_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Rebuild.tla");
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let v = validator();
+    for (guard, met) in [("FALSE", Some("assert")), ("TRUE", None)] {
+        let text = format!(
+            "---- MODULE Rebuild ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+             Next == x = 0 /\\ \\/ x' = 1\n                 \\/ Assert({guard}, \"late\") /\\ x' = 2\n\
+             Inv == x = 0\n====\n"
+        );
+        std::fs::write(&spec, text).unwrap();
+        for hidden in [&[][..], &["--no-trace"]] {
+            let args = [&[spec.to_str().unwrap(), "--cpu-backend", "interp"], hidden].concat();
+            let r = check(&v, &args, 12, "violation");
+            assert_eq!(r["violation"]["property"], "Inv", "{r}");
+            assert_eq!(
+                r.get("trace_rebuild").and_then(Value::as_str),
+                met,
+                "{hidden:?}: {r}"
+            );
+            assert_eq!(r["trace"].is_null(), !hidden.is_empty(), "{r}");
         }
     }
 }

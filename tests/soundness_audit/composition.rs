@@ -552,7 +552,7 @@ Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,
                 // refuse a model that writes TLC's registers rather than answer
                 if !mode.ends_with("exact") && c.defs.contains("TLCSet") {
                     assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["error"]["kind"], "runner", "{at}");
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
                     continue;
                 }
                 // the spill tier refuses a model that prints as it searches

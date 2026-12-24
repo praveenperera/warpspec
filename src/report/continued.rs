@@ -1,13 +1,14 @@
 //! Select the primary failure only after recovery has checked every occurrence
 use super::{
-    Output,
+    Output, TraceDisplay,
     answer::{AnswerKind, VerdictOutcome},
+    totals::Search,
 };
 use serde_json::{Value, json};
 use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, ReportRank, later_invariant_error_exit, replay_exit,
 };
-use warpspec_interp::{ContinueFailure, ContinueKind as K, ContinueRaise, Stats};
+use warpspec_interp::{ContinueFailure, ContinueKind as K, ContinueRaise};
 
 fn rank(f: &ContinueFailure) -> ReportRank {
     match f.kind {
@@ -18,10 +19,6 @@ fn rank(f: &ContinueFailure) -> ReportRank {
         }
         K::Deadlock => ReportRank::Deadlock,
     }
-}
-
-fn stopped(items: &[ContinueFailure]) -> bool {
-    items.iter().any(|f| f.stop_totals.is_some())
 }
 
 pub(super) fn primary(items: &[ContinueFailure]) -> Option<&ContinueFailure> {
@@ -90,21 +87,17 @@ fn fields(f: &ContinueFailure) -> (&'static str, Option<&str>) {
     }
 }
 
-fn limited(f: &ContinueFailure, output: &Output) -> bool {
-    output.trace_limit.is_some_and(|limit| f.depth > limit)
-}
-
 pub(super) fn json(
     out: &mut Value,
     items: &[ContinueFailure],
     output: &Output,
     message: &str,
-    totals: Option<&Stats>,
+    search: Search,
 ) {
     let trace = |f: &ContinueFailure| {
         f.trace
             .as_ref()
-            .filter(|_| !output.no_trace && !limited(f, output))
+            .filter(|_| output.trace_display(f.depth) == TraceDisplay::Shown)
             .map(|t| &t.json["trace"])
             .cloned()
             .unwrap_or_default()
@@ -113,7 +106,7 @@ pub(super) fn json(
         let entries = items.iter().map(|f| {
             let (kind, name) = fields(f);
             let states = if f.depth == 0 { 0 } else { f.states };
-            let error = limited(f, output).then_some("trace exceeds --trace-limit");
+            let error = output.trace_display(f.depth).omitted();
             json!({
                 "kind":kind, "name":name, "states":states, "depth":f.depth,
                 "trace":trace(f), "trace_error":error
@@ -136,7 +129,7 @@ pub(super) fn json(
         }
         _ => out["error"] = json!({"kind":kind,"invariant":name,"message":message,"hint":null}),
     }
-    if stopped(items) {
+    if search == Search::Stopped {
         let names: Vec<_> = items
             .iter()
             .filter_map(|v| {
@@ -148,20 +141,6 @@ pub(super) fn json(
             })
             .collect();
         out["invariants_before_stop"] = json!(names);
-        if let Some(t) = totals {
-            let key = if matches!(
-                output.path.as_ref().map(|s| &s.path),
-                Some(super::Path::Compiled(_))
-            ) {
-                "compiled_bfs"
-            } else {
-                "stopped_bfs"
-            };
-            out[key] = json!({"generated":t.generated,"distinct":t.distinct,"depth":t.depth,"queue":t.queue,"init":t.init.map(|i|i.distinct)});
-            if let Some(init) = t.init {
-                out[key]["init_generated"] = json!(init.generated);
-            }
-        }
         if matches!(f.kind, K::Deadlock)
             && let Some(e) = items.iter().find(|v| matches!(v.kind, K::NextError { .. }))
             && let K::NextError { message, .. } = &e.kind
@@ -169,8 +148,6 @@ pub(super) fn json(
             let (kind, action) = fields(e);
             out["error_before_stop"] = json!({"kind":kind,"action":action,"invariant":null,"message":message.to_string(),"hint":null});
         }
-    } else if let Some(t) = totals {
-        out["stats"] = super::answer::stats(t);
     }
     if matches!(f.kind, K::Deadlock | K::NextError { .. }) {
         out["failures_before_stop"] = list();
@@ -179,11 +156,10 @@ pub(super) fn json(
     }
 }
 
-pub(super) fn text(items: &[ContinueFailure], output: &Output) {
-    let status = if stopped(items) {
-        "stopped"
-    } else {
-        "completed"
+pub(super) fn text(items: &[ContinueFailure], output: &Output, search: Search) {
+    let status = match search {
+        Search::Stopped => "stopped",
+        Search::Finished => "completed",
     };
     println!(
         "Model checking {status}. Found {} kinds of error:",
@@ -196,9 +172,10 @@ pub(super) fn text(items: &[ContinueFailure], output: &Output) {
                 f.states, f.depth
             );
         }
-        if !output.no_trace && limited(f, output) {
-            println!("No counterexample trace: trace exceeds --trace-limit.");
-        } else if !output.no_trace
+        let display = output.trace_display(f.depth);
+        if let Some(why) = display.omitted() {
+            println!("No counterexample trace: {why}.");
+        } else if display == TraceDisplay::Shown
             && let Some(t) = &f.trace
         {
             println!("{}", t.text);

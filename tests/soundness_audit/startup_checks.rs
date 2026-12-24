@@ -14,7 +14,7 @@ use crate::support::{
 pub(crate) fn assert_unsupported(code: Option<i32>, v: &Value, message: &str, prints: &[&str]) {
     assert_eq!(code, Some(1), "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["kind"], "runner", "{v}");
+    assert_eq!(v["error"]["kind"], crate::harness::refusal_kind(v), "{v}");
     assert_eq!(v["error"]["reason"], "unsupported", "{v}");
     let actual = v["error"]["message"].as_str().expect("a stop has a reason");
     // expression ids are not part of the refusal reason

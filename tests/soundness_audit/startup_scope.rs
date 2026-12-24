@@ -159,7 +159,7 @@ fn a_folded_named_write_has_no_checker() {
             assert_eq!(v["error"]["kind"], "assumption", "{v}");
             let message = v["error"]["message"].as_str().unwrap();
             assert!(
-                message.starts_with("Error: ASSUME at ") && message.contains("s:d"),
+                message.starts_with("ASSUME at ") && message.contains("s:d"),
                 "{v}"
             );
             assert!(!message.contains('\u{1f}'), "{v}");
@@ -170,8 +170,7 @@ fn a_folded_named_write_has_no_checker() {
             let (exit, text) = tlc(dir.path(), backend, &["-tool", "M"]);
             assert_eq!(exit, Some(10), "{text}");
             assert!(text.contains("@!@!@STARTMSG 2105:"), "{text}");
-            let detail = message.strip_prefix("Error: ").unwrap();
-            assert!(text.lines().any(|line| line == detail), "{text}");
+            assert!(text.lines().any(|line| line == message), "{text}");
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -790,7 +789,7 @@ fn a_statement_writes_its_register_at_each_use() {
                 Run::Interp | Run::AutoCold | Run::AutoWarm => None,
                 _ if named => Some("generation"),
                 // a register write checks each successor as Next generates it
-                Run::JitCompact | Run::JitSpill => Some("runner"),
+                Run::JitCompact | Run::JitSpill => Some("generation"),
                 Run::Jit | Run::Rustc => None,
             };
             if let Some(kind) = refused {

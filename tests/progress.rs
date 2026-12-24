@@ -19,6 +19,8 @@ fn tlc(args: &[&str], interval: &str) -> Output {
         .arg("tlc")
         .args(args)
         .env("WARPSPEC_NO_GPU", "1")
+        // the probe can answer these small models before the search whose reports they test
+        .env("WARPSPEC_TIER0", "off")
         .env("WARPSPEC_PROGRESS_INTERVAL", interval)
         .current_dir(repo())
         .output()
@@ -365,20 +367,40 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
     }
 }
 
-/// Run a private copy so the long search can use a larger bound
-fn model(name: &str, dir: &std::path::Path, n: u32) -> std::path::PathBuf {
-    let source = repo().join(match name {
-        "Grid" => "tests/specs/tlc/Grid",
-        "SymView" => "tests/specs/tier0/SymView",
-        _ => unreachable!(),
-    });
-    let spec = dir.join(name).with_extension("tla");
+/// A private copy of Grid, so the long search can use a larger bound
+fn grid(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
+    let source = repo().join("tests/specs/tlc/Grid");
+    let spec = dir.join("Grid.tla");
     std::fs::copy(source.with_extension("tla"), &spec).unwrap();
     let cfg = std::fs::read_to_string(source.with_extension("cfg")).unwrap();
-    let bound = if name == "Grid" { 200 } else { 100 };
     std::fs::write(
         spec.with_extension("cfg"),
-        cfg.replace(&format!("N = {bound}"), &format!("N = {n}")),
+        cfg.replace("N = 200", &format!("N = {n}")),
+    )
+    .unwrap();
+    spec
+}
+
+/// A chain with one new state on each step, which the generator refuses for the two shapes its
+/// conditional gives `q`
+fn refused(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
+    let spec = dir.join("MixedArms.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE MixedArms ----
+EXTENDS Naturals, TLC
+CONSTANT N
+VARIABLES q, x
+Init == q = <<1>> /\\ x = 0
+Next == x < N /\\ x' = x + 1 /\\ q' = IF x % 2 = 0 THEN <<1>> ELSE [a |-> 1]
+TypeOK == x \\in 0..N
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        format!("CONSTANT N = {n}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"),
     )
     .unwrap();
     spec
@@ -560,6 +582,8 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
         .stdout(out)
         .env("WARPSPEC_NO_GPU", "1")
         .env_remove("WARPSPEC_CPU_BACKEND")
+        // the probe can finish before the runner leaves its encoding
+        .env("WARPSPEC_TIER0", "off")
         .env("WARPSPEC_PROGRESS_INTERVAL", "0.0005")
         .spawn()
         .unwrap();
@@ -657,7 +681,7 @@ mod interrupted {
             "{text}"
         );
         if refused {
-            // SymView is a chain with one new state on each step
+            // the refused model is a chain with one new state on each step
             assert_eq!((distinct, queue), (total, 1), "{text}");
         }
         assert!(
@@ -684,7 +708,7 @@ mod interrupted {
         use std::os::unix::fs::OpenOptionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let spec = model("Grid", dir.path(), 500);
+        let spec = grid(dir.path(), 500);
         let (reader, writer) = pipe().unwrap();
         let fd = writer.as_raw_fd();
         // fill through a separate open file description so the child's pipe stays blocking
@@ -737,7 +761,7 @@ mod interrupted {
     #[test]
     fn forced_grid_reports_serial_and_parallel_progress_before_sigterm() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = model("Grid", dir.path(), 500);
+        let spec = grid(dir.path(), 500);
         for workers in ["1", "4"] {
             interrupt(
                 warpspec(&[
@@ -757,7 +781,7 @@ mod interrupted {
     #[test]
     fn tlc_reports_live_interpreter_counts_and_frames_the_interruption() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = model("Grid", dir.path(), 500);
+        let spec = grid(dir.path(), 500);
         for tool in [false, true] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
             cmd.arg("tlc")
@@ -785,7 +809,7 @@ mod interrupted {
     #[test]
     fn default_cold_search_reports_the_generator_refusal_while_running() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = model("SymView", dir.path(), 1_000_000);
+        let spec = refused(dir.path(), 1_000_000);
         for tlc in [false, true] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
             if tlc {
@@ -815,7 +839,7 @@ mod interrupted {
     }
 
     fn printing_model(dir: &std::path::Path) -> std::path::PathBuf {
-        let spec = model("SymView", dir, 1_000_000);
+        let spec = refused(dir, 1_000_000);
         let source = read_to_string(&spec).unwrap();
         std::fs::write(
             &spec,
@@ -867,7 +891,7 @@ mod interrupted {
                 let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
                 let input = snapshot.compiler_input(request).unwrap();
                 let err = pipeline::compile(&input, Default::default())
-                    .expect_err("SymView with symmetry declines compilation");
+                    .expect_err("the generator refuses the arms' shapes");
                 assert!(
                     matches!(&err, LowerError::Declined(_)),
                     "expected a decline, got {err:?}"
@@ -897,9 +921,9 @@ mod interrupted {
     }
 
     #[test]
-    fn symmetry_refusal_is_visible_during_fallback() {
+    fn a_refusal_is_visible_during_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = model("SymView", dir.path(), 1_000_000);
+        let spec = refused(dir.path(), 1_000_000);
         let cmd = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--threads", "1"]);
         interrupt(cmd, false, true);
 
@@ -918,7 +942,7 @@ VARIABLES q, x
             .env_remove("WARPSPEC_CPU_BACKEND");
         let text = interrupt(cmd, true, true);
         assert_eq!(
-            text.matches("The TLA+ translation in module SymView has changed")
+            text.matches("The TLA+ translation in module MixedArms has changed")
                 .count(),
             1,
             "{text}"
@@ -929,7 +953,7 @@ VARIABLES q, x
 #[test]
 fn a_compiled_refusal_keeps_a_json_result_quiet() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = model("SymView", dir.path(), 30_000);
+    let spec = refused(dir.path(), 30_000);
     let out = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--json"])
         .env("WARPSPEC_PROGRESS_INTERVAL", "0.001")
         .output()
@@ -944,7 +968,7 @@ fn a_compiled_refusal_keeps_a_json_result_quiet() {
 #[test]
 fn interpreter_suppresses_progress_and_keeps_exact_totals() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = model("Grid", dir.path(), 45);
+    let spec = grid(dir.path(), 45);
     for flag in ["--quiet", "--json"] {
         let out = warpspec(&[
             "check",

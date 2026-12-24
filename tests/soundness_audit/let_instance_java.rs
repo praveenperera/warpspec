@@ -791,7 +791,7 @@ Next == UNCHANGED x
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
-        assert_eq!(v["error"]["kind"], "runner", "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
         assert!(v["stats"].is_null(), "{v}");
         let before = std::fs::read_to_string(dir.path().join("before.csv")).unwrap();
@@ -1712,7 +1712,7 @@ Q(x(_)) == x(1)
             if out.status.code() == Some(1) {
                 assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 assert!(v["stats"].is_null(), "{at}");
                 assert!(v["trace"].is_null(), "{at}");
@@ -1935,7 +1935,7 @@ R == J!U
             if out.status.code() == Some(1) {
                 assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 assert!(v["stats"].is_null(), "{at}");
                 assert!(v["trace"].is_null(), "{at}");
@@ -2202,7 +2202,7 @@ R == J!B!Q
             if out.status.code() == Some(1) {
                 assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 assert!(v["stats"].is_null(), "{at}");
                 assert!(v["trace"].is_null(), "{at}");
@@ -2318,7 +2318,7 @@ fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
             if out.status.code() == Some(1) {
                 assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 assert!(v["stats"].is_null(), "{at}");
                 assert!(v["trace"].is_null(), "{at}");
@@ -2605,7 +2605,7 @@ fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
                 if out.status.code() == Some(1) {
                     assert_ne!(backend, "interp", "interpreter must answer: {at}");
                     assert_eq!(v["result"], "stopped", "{at}");
-                    assert_eq!(v["error"]["kind"], "runner", "{at}");
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                     assert!(v["stats"].is_null(), "{at}");
                     assert!(v["trace"].is_null(), "{at}");
@@ -2913,7 +2913,7 @@ fn let_instance_implicit_with_deep_chain_and_inherited_defs() {
             if out.status.code() == Some(1) {
                 assert_ne!(backend, "interp", "interpreter must answer: {at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 assert!(v["stats"].is_null(), "{at}");
                 assert!(v["trace"].is_null(), "{at}");

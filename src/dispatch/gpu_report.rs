@@ -304,7 +304,12 @@ impl Report<'_> {
                 return Ok(found);
             }
         };
-        found.extend(eligibility::view(&input));
+        if self.walks {
+            found.extend(eligibility::walk_view(&input));
+        } else {
+            found.extend(eligibility::view_liveness(&input, ready.has_liveness()));
+            found.extend(eligibility::view_order(&input, self.plan.view_order));
+        }
         if self.walks
             && let Some(why) = eligibility::walk_liveness(&input)
         {

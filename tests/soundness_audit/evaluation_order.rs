@@ -4,7 +4,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::support::{BACKENDS, check, check_all_modes, check_modes, modes, tier0_on, write_spec};
+use crate::support::{
+    BACKENDS, check, check_all_modes, check_modes, modes, stop_totals, tier0_on, write_spec,
+};
 
 /// Why the compiled search declines a check whose answer rests on TLC's Java state. A forced
 /// compiled backend stops with one of these reasons and gives no part of an answer, while the
@@ -168,7 +170,8 @@ pub fn assert_answer(at: &str, code: Option<i32>, v: &Value, want: &Answer) {
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["result"], "violation", "{at}: {v}");
             assert_eq!(v["violation"]["property"], invariant, "{at}: {v}");
-            &v["stats"]
+            // the search stopped there, so it has no final statistics
+            stop_totals(v)
         }
         End::Error(exit, kind, invariant) => {
             assert_eq!(code, Some(exit), "{at}: {v}");
@@ -176,8 +179,7 @@ pub fn assert_answer(at: &str, code: Option<i32>, v: &Value, want: &Answer) {
             assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
             assert_eq!(v["error"]["invariant"].as_str(), invariant, "{at}: {v}");
             assert!(v["violation"].is_null(), "{at}: {v}");
-            // an interrupted search has no final statistics
-            &v["stopped_bfs"]
+            stop_totals(v)
         }
     };
     let states = v["trace"].as_array().into_iter().flatten();
@@ -346,7 +348,7 @@ fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
                     // neither storage mode can order register writes
                     assert_eq!(code, Some(1), "{v}");
                     assert_eq!(v["result"], "stopped");
-                    assert_eq!(v["error"]["kind"], "runner");
+                    assert_eq!(v["error"]["kind"], "generation");
                     assert!(v["stats"].is_null() && v["trace"].is_null());
                 } else {
                     passed(&v, code);
@@ -425,9 +427,10 @@ POSTCONDITION After
         assert_eq!(code, Some(13), "{v}");
         assert_eq!(v["violation"]["kind"], "action");
         assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true");
-        assert_eq!(v["stats"]["generated"], 2);
-        assert_eq!(v["stats"]["distinct"], 2);
-        assert_eq!(v["stats"]["depth"], 2);
+        let totals = stop_totals(v);
+        assert_eq!(totals["generated"], 2);
+        assert_eq!(totals["distinct"], 2);
+        assert_eq!(totals["depth"], 2);
         assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
     });
 }
@@ -719,7 +722,8 @@ Next == x' = {expr}
             assert!(v["trace"].is_null());
         } else if exit == 1 {
             assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "generation");
+            // a check on the interpreter alone meets the refusal in its search
+            assert_eq!(v["error"]["kind"], crate::harness::refusal_kind(v));
             assert!(v["stats"].is_null() && v["compiled_bfs"].is_null());
             assert!(v["violation"].is_null() && v["trace"].is_null());
             assert_eq!(v["prints"], json!([]));
@@ -788,7 +792,7 @@ fn deferred_argument(case: impl Into<Deferred>) {
         unsupported,
         declined,
     } = case.into();
-    checked_argument_with((expr, 75, unsupported), declined, &[]);
+    checked_argument_with((expr, 75, unsupported), "next_evaluation", declined, &[]);
 }
 
 /// An argument TLC fails to print with exit 75, and the backends that refuse it or decline it
@@ -819,15 +823,22 @@ impl From<(&'static str, Decline)> for Deferred {
 }
 
 fn checked_argument(case: (&str, i32, &[&str])) {
-    checked_argument_with(case, None, &[]);
+    checked_argument_with(case, "next_evaluation", None, &[]);
 }
 
 fn bag_diagnostic(case: (&str, i32, &[&str])) {
-    checked_argument_with(case, None, &["--tlc-ints"]);
+    // TLC exits 255 here only where the total overflows before the bad count is printed
+    let kind = if case.1 == 255 {
+        "int_overflow"
+    } else {
+        "next_evaluation"
+    };
+    checked_argument_with(case, kind, None, &["--tlc-ints"]);
 }
 
 fn checked_argument_with(
     (expr, exit, unsupported): (&str, i32, &[&str]),
+    kind: &str,
     declined: Option<Decline>,
     flags: &[&str],
 ) {
@@ -855,7 +866,7 @@ Next == x' = {expr}
                 assert!(v["violation"].is_null() && v["trace"].is_null());
             } else {
                 assert_eq!(code, Some(exit), "{mode}: {v}");
-                assert_eq!(v["error"]["kind"], "next_evaluation");
+                assert_eq!(v["error"]["kind"], kind, "{mode}: {v}");
                 if declined.is_some() {
                     assert!(printed(&v).is_empty(), "{mode}: {v}");
                 }
@@ -1032,7 +1043,7 @@ Next == x' = BagCardinality(IF x = 0 THEN
                 assert!(v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null());
             } else {
                 assert_eq!(code, Some(255), "{v}");
-                assert_eq!(v["error"]["kind"], "next_evaluation");
+                assert_eq!(v["error"]["kind"], "int_overflow");
                 assert_eq!(stopped_totals(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }

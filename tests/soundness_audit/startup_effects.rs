@@ -481,8 +481,9 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
     }
 }
 
-/// TLC evaluates the ALIAS when printing the trace and when constructing the counterexample
-/// for its postcondition. A checker that cannot preserve both must refuse before either writes
+/// TLC evaluates the ALIAS for each node of a DOT graph, when printing the trace and when
+/// constructing the counterexample for its postcondition. A checker that cannot preserve all
+/// three must refuse before any of them writes
 #[test]
 fn an_effectful_alias_cannot_publish_a_partial_trace() {
     let tla = r#"---- MODULE AliasWrite ----
@@ -506,21 +507,7 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
         assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
         assert_eq!(v["error"]["kind"], "generation", "{v}");
         assert!(v["trace"].is_null(), "{v}");
-        if backend == "interp" {
-            // the interpreter owns the finalizers, and Post is what stopped the check: TLC looks
-            // the totals up when Post evaluates TLCGet, which is where the interpreter, holding
-            // no totals of TLC's for this stop, refuses
-            let checked = v["postcondition"]["checked"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{v}"));
-            assert_eq!(checked.len(), 1, "{v}");
-            assert_eq!(checked[0]["kind"], "postcondition", "{v}");
-            assert_eq!(checked[0]["name"], "Post", "{v}");
-            assert_eq!(checked[0]["outcome"], "refused", "{v}");
-            assert_eq!(v["postcondition"]["printed"], serde_json::json!([]), "{v}");
-        } else {
-            assert!(v["postcondition"].is_null(), "{backend}: {v}");
-        }
+        assert!(v["postcondition"].is_null(), "{backend}: {v}");
         for file in ["graph.dot", "alias.csv"] {
             assert!(!d.join(file).exists(), "{backend} published {file}: {v}");
         }

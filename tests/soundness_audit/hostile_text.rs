@@ -160,7 +160,11 @@ Inv == x[""] = 1
 fn assert_record_refusal(at: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
-    assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+    assert_eq!(
+        v["error"]["kind"],
+        crate::harness::refusal_kind(v),
+        "{at}: {v}"
+    );
     for field in [
         "stats",
         "trace",

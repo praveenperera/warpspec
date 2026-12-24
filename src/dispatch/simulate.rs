@@ -3,6 +3,7 @@ use super::{CheckEffects, CpuOnly, Engine, Path, Retry, Run, eligibility, report
 use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
+use std::time::Instant;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
@@ -10,8 +11,8 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, FinalReport, LiveEffects, Options, ReadyRun, RunConfig, SimOptions,
-    StartupOutcome, Stop, WalkKind, WalkPlan,
+    self as interp, LiveEffects, Options, ReadyRun, RunConfig, SimOptions, StartupOutcome, Stop,
+    WalkKind, WalkPlan,
 };
 
 pub(super) fn check(
@@ -38,6 +39,7 @@ pub(super) fn check(
         limits: Default::default(),
         options: r.options,
     };
+    output.reached(report::Stage::Startup);
     let result = interp::startup_walk(&r.spec, &r.cfg, config, plan, |started| match started {
         StartupOutcome::Settled(done) => {
             if let Backend::Gpu { cuda } = r.backend {
@@ -53,6 +55,7 @@ pub(super) fn check(
             }
         }
         StartupOutcome::Ready(ready) => {
+            output.reached(report::Stage::Search);
             prints = ready.startup_prints();
             // the TLC transcript has no message for a walk's live counts
             if output.tlc.is_none() {
@@ -65,9 +68,7 @@ pub(super) fn check(
                 r.compile,
                 cache,
                 &mut output,
-                |ready, cpu, output| {
-                    execute(ready, cpu, r.compile, cache, output).map(report::Completion::finished)
-                },
+                |ready, cpu, output| execute(ready, cpu, r.compile, cache, output),
             )
         }
     });
@@ -123,23 +124,36 @@ fn execute(
     opts: CompileOptions,
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
-) -> Result<FinalReport, Stop> {
+) -> Result<report::Completion, Stop> {
     if cpu == Cpu::Interp {
         output.start(Path::Interpreter);
-        return ready.walk();
+        return ready.walk().map(report::Completion::finished);
     }
     let engine = if cpu == Cpu::Rustc {
         Engine::Rustc
     } else {
         Engine::Jit
     };
-    let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
-        if cpu == Cpu::Auto {
-            output.start(Path::Fallback(why));
-            ready.walk()
-        } else {
-            Err(Stop::Unsupported(why))
+    let retry = |ready: ReadyRun<'_, LiveEffects>, reason: Retry, output: &mut report::Output| {
+        let (why, uncompiled) = match reason {
+            Retry::Declined(why) => (why, true),
+            Retry::Unsupported(why) | Retry::Limit(why) => (why, false),
+        };
+        match (cpu == Cpu::Auto, uncompiled) {
+            (true, _) => {
+                output.start(Path::Fallback(why.clone()));
+                match ready.walk() {
+                    Ok(done) => Ok(report::Completion::finished(done)),
+                    Err(stop) if uncompiled => super::neither(why, stop),
+                    Err(stop) => Err(stop),
+                }
+            }
+            (false, true) => Ok(report::Completion::declined(why)),
+            (false, false) => Err(Stop::Unsupported(why)),
         }
+    };
+    let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
+        retry(ready, Retry::Declined(why), output)
     };
     if ready.writes_behavior_files() {
         return decline(
@@ -164,6 +178,7 @@ fn execute(
         Ok(i) => i,
         Err(e) => return decline(ready, e.to_string(), output),
     };
+    let generating = Instant::now();
     let mut package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
         Err(e) => {
@@ -180,6 +195,7 @@ fn execute(
             return decline(ready, reason.to_string(), output);
         }
     };
+    output.generated(&package, generating.elapsed());
     let uses_intern = package.layout().uses_intern();
     let (init_generated, unsupported_walk) = {
         let lir = package
@@ -205,7 +221,7 @@ fn execute(
     let request = ready.walk_request(&bound, &package)?;
     let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
     let storage = warpspec_host::Storage::default();
-    let ran = super::prepare(engine, &package, &request, None, keyed.as_ref())
+    let ran = super::prepare(engine, &package, &request, None, keyed.as_ref(), output)
         .and_then(|prepared| super::run(prepared, &storage, cache, keyed.as_ref(), output));
     let mut exit = match ran {
         Ok(exit) => exit,
@@ -220,10 +236,8 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let why = match super::claim_decline(engine, &stop.reason)? {
-            Retry::Unsupported(why) | Retry::Limit(why) => why,
-        };
-        return decline(ready, why, output);
+        let reason = super::claim_decline(engine, &stop.reason)?;
+        return retry(ready, reason, output);
     }
     if !matches!(
         (regs, seen),
@@ -245,11 +259,10 @@ fn execute(
             })
         )
     {
-        return decline(
-            ready,
-            "initial invariant outside the compiled encoding".into(),
-            output,
-        );
+        let why = "initial invariant outside the compiled encoding".into();
+        return retry(ready, Retry::Unsupported(why), output);
     }
-    ready.accept_walk(&bound, &package, init_generated, claim)
+    ready
+        .accept_walk(&bound, &package, init_generated, claim)
+        .map(report::Completion::finished)
 }

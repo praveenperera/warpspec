@@ -14,6 +14,7 @@ use std::path::Path as FilePath;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget, EffectGrant};
 use warpspec_interp::{
@@ -80,6 +81,8 @@ enum Outcome {
     Settled(report::Completion),
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
     Built(Engine, Option<CodeUse>),
+    /// The compiler declined the model
+    Declined(String),
 }
 
 /// Builds the code the check `r` asks for would run, in place of making it
@@ -139,9 +142,7 @@ pub(super) fn run(
         StartupOutcome::Settled(done) => Ok(Outcome::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
-        StartupOutcome::Ready(ready) => {
-            build(&ready, engine, r.compile, store).map(|code| Outcome::Built(engine, code))
-        }
+        StartupOutcome::Ready(ready) => build(&ready, engine, r.compile, store, &mut output),
     });
     if withheld.asked.load(Ordering::Relaxed) {
         return output.misused(
@@ -157,6 +158,9 @@ pub(super) fn run(
             output.cached(code);
             output.built()
         }
+        Ok(Outcome::Declined(why)) => {
+            output.show(Ok(report::Completion::declined(why)), Vec::new(), &effects)
+        }
         Ok(Outcome::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
         Err(stop) => output.show(Err(stop.without_prints()), Vec::new(), &effects),
     }
@@ -168,39 +172,53 @@ fn build(
     engine: Engine,
     opts: CompileOptions,
     store: Option<&Store>,
-) -> Result<Option<CodeUse>, Stop> {
-    let declined = |why: String| Stop::Unsupported(format!("--build-only built nothing: {why}"));
-    let snapshot = ready.snapshot().map_err(|e| declined(e.to_string()))?;
+    output: &mut report::Output,
+) -> Result<Outcome, Stop> {
+    let nothing = |why: &str| format!("--build-only built nothing: {why}");
+    let declined = |why: String| Ok(Outcome::Declined(nothing(&why)));
+    let snapshot = match ready.snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(e) => return declined(e.to_string()),
+    };
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-    let input = snapshot
-        .compiler_input(request)
-        .map_err(|e| declined(e.to_string()))?;
+    let input = match snapshot.compiler_input(request) {
+        Ok(input) => input,
+        Err(e) => return declined(e.to_string()),
+    };
+    let generating = Instant::now();
     let package = match pipeline::compile(&input, opts) {
         Ok(package) => package,
-        Err(error) => return Err(declined(lower_decline(error)?.to_string())),
+        Err(error) => return declined(lower_decline(error)?.to_string()),
     };
+    output.generated(&package, generating.elapsed());
     let bound = ready
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
     let keyed = store.and_then(|store| store.keyed(&input, opts, &package));
-    let prepared = match prepare(engine, &package, &request, None, keyed.as_ref()) {
+    let prepared = match prepare(engine, &package, &request, None, keyed.as_ref(), output) {
         Ok(prepared) => prepared,
-        Err(Run::Declined(why)) => return Err(declined(why)),
+        Err(Run::Declined(why)) => return declined(why),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
     match prepared {
-        Prepared::Jit(_, code) => Ok(code),
+        Prepared::Jit(_, code) => Ok(Outcome::Built(engine, code)),
         // the runner is compiled only into its cache entry, so nothing is built without one
         Prepared::Rustc(source) => {
             let keyed = keyed
                 .as_ref()
                 .filter(|keyed| keyed.keeps_runners())
-                .ok_or_else(|| declined("the cache has no entry to keep the runner in".into()))?;
+                .ok_or_else(|| {
+                    Stop::Unsupported(nothing("the cache has no entry to keep the runner in"))
+                })?;
+            let building = Instant::now();
             let runner = keyed
                 .runner(&source)
                 .map_err(|e| Stop::Fault(format!("build the rustc runner: {e:#}")))?;
-            Ok(Some(runner.code.clone()))
+            if !runner.code.hit {
+                output.spent_building(building.elapsed());
+            }
+            Ok(Outcome::Built(engine, Some(runner.code.clone())))
         }
     }
 }

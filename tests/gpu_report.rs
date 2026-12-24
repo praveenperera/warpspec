@@ -528,3 +528,34 @@ fn a_limit_hint_names_the_limit_that_admits_the_model() {
     let v = report_json(ELIGIBLE, &["--max-temps", needed]);
     assert_eq!(v["eligible"], true, "{v}");
 }
+
+/// The GPU searches check a cfg's VIEW, except where a temporal property needs each concrete
+/// successor and the recorded graph holds one state a view
+#[test]
+fn a_view_blocks_only_the_temporal_checks_under_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = dir.path().join("Seen.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Seen ----\nEXTENDS Naturals\nVARIABLES x, h\nInit == x = 0 /\\ h = 0\n\
+         Next == x' = (x + 1) % 3 /\\ h' \\in 0..1\nOnlyX == x\nLow == x < 3\n\
+         Ends == <>(x = 2)\n====\n",
+    )
+    .expect("write the spec");
+    let cfg = spec.with_extension("cfg");
+    let (spec, cfg) = (spec.to_str().unwrap(), cfg.to_str().unwrap());
+    let base = "INIT Init\nNEXT Next\nVIEW OnlyX\nINVARIANT Low\n";
+    std::fs::write(cfg, base).expect("write the cfg");
+    let v = report_json(spec, &[cfg]);
+    assert_eq!(
+        (&v["eligible"], &v["blockers"]),
+        (&json!(true), &json!([])),
+        "{v}"
+    );
+    std::fs::write(cfg, format!("{base}PROPERTY Ends\n")).expect("write the cfg");
+    let v = report_json(spec, &[cfg]);
+    assert_eq!(v["eligible"], false, "{v}");
+    let blockers = v["blockers"].as_array().expect("blockers");
+    let kinds: Vec<_> = blockers.iter().map(|b| &b["kind"]).collect();
+    assert_eq!(kinds, ["liveness"], "{v}");
+}

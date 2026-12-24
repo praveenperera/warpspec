@@ -84,7 +84,7 @@ fn stopped(out: &Output) {
     let v = harness::json(out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["kind"], "runner", "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
     assert_eq!(v["error"]["reason"], "unsupported", "{v}");
     for key in [
         "stats",
@@ -404,7 +404,7 @@ fn interval_and_enumeration_matrix() {
                     assert_eq!(v["result"], "violation");
                     assert_eq!(v["violation"]["property"], "Inv");
                     assert_eq!(harness::counts(&v), (2, 2, 2), "{v}");
-                    assert_eq!(v["stats"]["queue"], 0);
+                    assert_eq!(harness::closing(&v)["queue"], 0);
                     assert_eq!(
                         v["prints"],
                         json!(prints.lines().collect::<Vec<_>>()),
@@ -599,9 +599,9 @@ fn compare_control(
                 "{backend} {body}\n{cfg}\n{v}"
             );
             if let Some((generated, distinct)) = totals {
-                assert_eq!(v["stats"]["generated"], generated, "{v}");
-                assert_eq!(v["stats"]["distinct"], distinct, "{v}");
-                assert_eq!(v["stats"]["queue"], 0, "{v}");
+                assert_eq!(harness::closing(&v)["generated"], generated, "{v}");
+                assert_eq!(harness::closing(&v)["distinct"], distinct, "{v}");
+                assert_eq!(harness::closing(&v)["queue"], 0, "{v}");
                 if let Some(log) = &log {
                     assert!(log.contains(&format!("{generated} states generated, {distinct} distinct states found, 0 states left on queue.")),"{log}");
                 }
@@ -777,7 +777,7 @@ fn text_can_determine_the_verdict_and_endpoints() {
         Some((2, 1)),
         |v, a| {
             x_rows(v, a, &["{}", "1..2"]);
-            assert_eq!(v["stats"]["depth"], 1);
+            assert_eq!(harness::closing(v)["depth"], 1);
             assert_eq!(v["trace"][1]["pruned"], true);
         },
     );

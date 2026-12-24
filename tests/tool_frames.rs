@@ -220,6 +220,73 @@ Next == x' = x
     }
 }
 
+/// A check refused before it answers leaves each `-userFile` as it was and creates none, and
+/// one whose startup printed gives the last file those prints
+#[test]
+fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let cfg = "INIT Init\nNEXT Next\nALIAS A\n";
+    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> x]";
+    for (prints, kept) in [
+        ("", None),
+        ("ASSUME PrintT(\"start\")\n", Some("\"start\"\n")),
+    ] {
+        let spec = fixture(dir.path(), &format!("{prints}{body}"), cfg);
+        fs::write(file("old.log"), "old").unwrap();
+        let _ = fs::remove_file(file("new.log"));
+        let out = run(&[
+            "tlc",
+            "-tool",
+            "-userFile",
+            file("old.log").to_str().unwrap(),
+            "-userFile",
+            file("new.log").to_str().unwrap(),
+            "-dump",
+            "dot",
+            file("graph").to_str().unwrap(),
+            &spec,
+        ]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let text = |name: &str| fs::read_to_string(file(name)).ok();
+        assert_eq!(text("new.log").as_deref(), kept);
+        let old = if kept.is_some() { "" } else { "old" };
+        assert_eq!(text("old.log").as_deref(), Some(old));
+        assert_eq!(text("graph.dot"), None);
+    }
+}
+
+/// An unwitnessed `_POSSIBLE` predicate has its own message, code 2780, and a false
+/// POSTCONDITION 2404
+#[test]
+fn a_false_final_check_uses_its_kinds_own_frame() {
+    for (spec, cfg, frame, start) in [
+        (
+            "Possible",
+            "PossibleState.cfg",
+            "2780:1",
+            "The _POSSIBLE predicate Never at line 14, col 10 to line 14, col 14 of module Possible",
+        ),
+        (
+            "Post",
+            "PostFalse.cfg",
+            "2404:1",
+            "Postcondition Miscounted at ",
+        ),
+    ] {
+        let spec = format!("tests/specs/tlc/{spec}");
+        let out = run(&["tlc", "-tool", "-config", cfg, &spec]);
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(10), "{text}");
+        let events = parse(text);
+        let at = events.iter().position(|e| *e == Event::Start(frame));
+        let Some(Event::Payload(first)) = at.and_then(|at| events.get(at + 1)) else {
+            panic!("no {frame}: {text}");
+        };
+        assert!(first.starts_with(start), "{text}");
+    }
+}
+
 #[test]
 fn runtime_events_survive_compiled_cpu_preferences() {
     let dir = tempfile::tempdir().unwrap();
@@ -871,6 +938,12 @@ fn module_fixture(dir: &Path, body: &str, cfg: &str) -> String {
     path.to_str().unwrap().to_owned()
 }
 
+/// The totals where a failure stopped the interpreter's search, whose statistics are withheld
+fn stopped_at(report: &serde_json::Value) -> &serde_json::Value {
+    assert!(report["stats"].is_null(), "{report}");
+    &report["stopped_bfs"]
+}
+
 fn json_check(spec: &str, exit: i32) -> serde_json::Value {
     let out = run(&[
         "check",
@@ -941,7 +1014,12 @@ fn postconditions_follow_each_counterexample_and_preserve_its_exit() {
                 report["postcondition"]["printed"],
                 serde_json::json!([r#"<<"post", 2>>"#])
             );
-            assert_eq!(report["stats"]["distinct"], 2);
+            // a temporal violation comes after the whole search, whose statistics stand
+            let totals = match cfg {
+                "Next PROPERTY Live" => &report["stats"],
+                _ => stopped_at(&report),
+            };
+            assert_eq!(totals["distinct"], 2);
             assert_eq!(
                 report["prints"].as_array().unwrap().last().unwrap(),
                 r#"<<"post", 2>>"#
@@ -1950,7 +2028,7 @@ fn evaluation_errors_answer_with_tlcs_exit_and_counts() {
         assert_totals(&text, generated, distinct, queued, 1);
         let report = json_check(&spec, 75);
         assert_eq!(report["result"], "error", "{report}");
-        let stats = &report["stats"];
+        let stats = stopped_at(&report);
         assert_eq!(
             (&stats["generated"], &stats["distinct"], &stats["queue"]),
             (&generated.into(), &distinct.into(), &queued.into()),
@@ -2017,7 +2095,7 @@ fn tools_own_errors_checking_an_initial_state_stop_before_the_next() {
             assert_totals(&text, 1, distinct, queued, 1);
             let report = json_check(&spec, 75);
             assert_eq!(report["result"], "error", "{report}");
-            let stats = &report["stats"];
+            let stats = stopped_at(&report);
             assert_eq!(
                 (&stats["generated"], &stats["distinct"], &stats["queue"]),
                 (&1.into(), &distinct.into(), &queued.into()),
@@ -2132,7 +2210,7 @@ fn placed_failure(spec: &str, stack: &str, totals: (u64, u64, u64)) {
         ("distinct", distinct),
         ("queue", queued),
     ] {
-        assert_eq!(report["stats"][field], count, "{field}: {report}");
+        assert_eq!(stopped_at(&report)[field], count, "{field}: {report}");
     }
 }
 
@@ -2396,7 +2474,7 @@ fn printable_operands_stop_at_the_first_initial_state() {
         let report = json_check(&spec, 75);
         assert_eq!(report["result"], "error", "{report}");
         for field in ["generated", "distinct", "queue"] {
-            assert_eq!(report["stats"][field], 1, "{expr}: {report}");
+            assert_eq!(stopped_at(&report)[field], 1, "{expr}: {report}");
         }
     }
 }

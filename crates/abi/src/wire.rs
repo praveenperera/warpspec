@@ -1347,6 +1347,10 @@ pub enum StopTag {
     Kind(crate::StopKind),
     /// A reason emitted instead of the kind on stderr
     Reason(StopDisposition),
+    /// Startup or the compiler refused the spec before any search ran. It is unsupported as
+    /// [`StopDisposition::Unsupported`] is, but of the generation kind, since a runner's
+    /// refusal comes from a search
+    Declined,
 }
 
 impl StopTag {
@@ -1375,8 +1379,10 @@ impl StopTag {
         match reason {
             None => Some(Self::Kind(kind)),
             Some(reason) => {
-                let tag = Self::Reason(StopDisposition::from_wire(reason)?);
-                (tag.kind() == kind).then_some(tag)
+                let reason = StopDisposition::from_wire(reason)?;
+                [Self::Reason(reason), Self::Declined]
+                    .into_iter()
+                    .find(|tag| tag.kind() == kind && tag.reason() == Some(reason))
             }
         }
     }
@@ -1385,7 +1391,9 @@ impl StopTag {
     pub const fn kind(self) -> crate::StopKind {
         match self {
             Self::Kind(kind) => kind,
-            Self::Reason(StopDisposition::InitEncoding) => crate::StopKind::Generation,
+            Self::Reason(StopDisposition::InitEncoding) | Self::Declined => {
+                crate::StopKind::Generation
+            }
             Self::Reason(
                 StopDisposition::Fault | StopDisposition::Unsupported | StopDisposition::Unsettled,
             ) => crate::StopKind::Runner,
@@ -1397,6 +1405,7 @@ impl StopTag {
         match self {
             Self::Kind(_) => None,
             Self::Reason(reason) => Some(reason),
+            Self::Declined => Some(StopDisposition::Unsupported),
         }
     }
 
@@ -1405,6 +1414,7 @@ impl StopTag {
         match self {
             Self::Kind(kind) => kind.as_wire(),
             Self::Reason(reason) => reason.as_wire(),
+            Self::Declined => StopDisposition::Unsupported.as_wire(),
         }
     }
 }

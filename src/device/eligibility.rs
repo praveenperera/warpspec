@@ -1,5 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CpuOnly, Path, Plan, execute};
+use super::{CpuOnly, Path, Plan, ViewOrder, execute};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -11,8 +11,8 @@ use crate::{
 use serde::Serialize;
 use std::{convert::Infallible, time::Instant};
 use warpspec_abi::stop::StopKind;
-use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
+use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
 };
@@ -23,6 +23,7 @@ use warpspec_interp::{
 use warpspec_lir::{
     Blocker,
     gpu::{Kind, SubjectKind},
+    meta::ViewMode,
 };
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,11 +66,24 @@ enum Outcome {
     CpuFallback,
 }
 
+/// How far a check got on the GPU before what kept it off
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The model itself has no GPU search, whatever the machine or the options
+    Compile,
+    /// No GPU search keeps the order the check must follow under the cfg's VIEW
+    Order,
+    /// An option, the device or the search refused it
+    Run,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Decline {
     backend: Platform,
     outcome: Outcome,
     blockers: [Blocker; 1],
+    #[serde(skip)]
+    stage: Stage,
 }
 
 impl Decline {
@@ -81,18 +95,26 @@ impl Decline {
         self.outcome == Outcome::CpuFallback
     }
 
-    pub(crate) fn stop_kind(&self) -> StopKind {
-        match self.blockers[0].kind {
-            Kind::Device => StopKind::GpuUnavailable,
-            Kind::KernelCompile => StopKind::Build,
-            Kind::Capacity => StopKind::Capacity,
-            Kind::WideInteger { .. }
-            | Kind::UnsupportedConstruct
-            | Kind::Liveness
-            | Kind::Mode
-            | Kind::CpuOnlyBuiltin
-            | Kind::InternedHandle
-            | Kind::PrunedChecks => StopKind::Runner,
+    /// How a report names this refusal, which leaves a check no answer
+    pub(crate) fn stop_tag(&self) -> StopTag {
+        match (&self.blockers[0].kind, self.stage) {
+            (Kind::Device, _) => StopTag::Kind(StopKind::GpuUnavailable),
+            (Kind::KernelCompile, _) => StopTag::Kind(StopKind::Build),
+            (Kind::Capacity, _) => StopTag::Kind(StopKind::Capacity),
+            (
+                Kind::WideInteger { .. }
+                | Kind::UnsupportedConstruct
+                | Kind::Liveness
+                | Kind::Mode
+                | Kind::CpuOnlyBuiltin
+                | Kind::InternedHandle
+                | Kind::PrunedChecks,
+                stage,
+            ) => match stage {
+                Stage::Compile => StopTag::Declined,
+                Stage::Order => StopTag::Kind(StopKind::Usage),
+                Stage::Run => StopTag::Reason(StopDisposition::Unsupported),
+            },
         }
     }
 
@@ -102,11 +124,14 @@ impl Decline {
     }
 
     pub(crate) fn note(&self) -> String {
-        format!(
-            "note: {} GPU ineligible ({}); falling back to CPU",
-            self.backend.label(),
-            self.blockers[0].reason
-        )
+        let reason = &self.blockers[0].reason;
+        match self.stage {
+            Stage::Order => format!("checking on one CPU thread: {reason}"),
+            Stage::Compile | Stage::Run => format!(
+                "note: {} GPU ineligible ({reason}); falling back to CPU",
+                self.backend.label()
+            ),
+        }
     }
 }
 
@@ -128,7 +153,8 @@ fn or_cpu(mut why: Blocker) -> Blocker {
 }
 
 pub(super) fn mode(cuda: Option<CudaBackend>, why: &str, output: &mut report::Output) -> Stop {
-    refuse(platform(cuda), or_cpu(cpu_blocker(Kind::Mode, why)), output)
+    let why = or_cpu(cpu_blocker(Kind::Mode, why));
+    refuse(platform(cuda), why, Stage::Run, output)
 }
 
 pub(super) fn mode_without_cpu(
@@ -139,23 +165,33 @@ pub(super) fn mode_without_cpu(
     refuse(
         platform(cuda),
         Blocker::new(Kind::Mode, why.to_owned(), ""),
+        Stage::Run,
         output,
     )
 }
 
-fn refuse(backend: Platform, why: Blocker, output: &mut report::Output) -> Stop {
-    let stop = Stop::Unsupported(why.reason.clone());
+fn refuse(backend: Platform, why: Blocker, stage: Stage, output: &mut report::Output) -> Stop {
+    let stop = Stop::Unsupported(match stage {
+        Stage::Order => format!("--gpu with --threads 1 is not supported: {}", why.reason),
+        Stage::Compile | Stage::Run => why.reason.clone(),
+    });
     output.decline = Some(Decline {
         backend,
         outcome: Outcome::Refused,
         blockers: [why],
+        stage,
     });
     stop
 }
 
 enum Attempt<T> {
     Claim(T),
+    /// An option, the device or the search refused the check
     Declined(Blocker),
+    /// The model has no GPU search, found before a device ran any of its code
+    Uncompiled(Blocker),
+    /// The check must follow one worker's order under the cfg's VIEW, for this reason
+    Ordered(Blocker),
     // broken evidence or an internal device/claim defect stops in both forced and automatic modes
     Damaged(String),
 }
@@ -169,19 +205,23 @@ fn settle_attempt<S, T>(
     on_claim: impl FnOnce(S, T) -> Result<report::Completion, Stop>,
     on_fallback: impl FnOnce(S, &mut report::Output) -> Result<report::Completion, Stop>,
 ) -> Result<report::Completion, Stop> {
-    match attempt {
-        Attempt::Claim(claim) => on_claim(state, claim),
-        Attempt::Damaged(message) => Ok(report::Completion::RunnerFault(message)),
-        Attempt::Declined(why) if forced => Err(refuse(backend, or_cpu(why), output)),
-        Attempt::Declined(why) => {
-            output.decline = Some(Decline {
-                backend,
-                outcome: Outcome::CpuFallback,
-                blockers: [or_cpu(why)],
-            });
-            on_fallback(state, output)
-        }
+    let (why, stage) = match attempt {
+        Attempt::Claim(claim) => return on_claim(state, claim),
+        Attempt::Damaged(message) => return Ok(report::Completion::RunnerFault(message)),
+        Attempt::Declined(why) => (why, Stage::Run),
+        Attempt::Uncompiled(why) => (why, Stage::Compile),
+        Attempt::Ordered(why) => (why, Stage::Order),
+    };
+    if forced {
+        return Err(refuse(backend, or_cpu(why), stage, output));
     }
+    output.decline = Some(Decline {
+        backend,
+        outcome: Outcome::CpuFallback,
+        blockers: [or_cpu(why)],
+        stage,
+    });
+    on_fallback(state, output)
 }
 
 /// Where a check runs first
@@ -265,12 +305,11 @@ pub(super) fn dispatch_walks<'a>(
             |ready, output| on_cpu(ready, Cpu::Auto, output),
         )
     };
-    let blocked = cpu_option
-        .map(cpu_only)
-        .or_else(|| behavior_files(&ready))
-        .or_else(|| walk_runtime(&ready));
-    if let Some(why) = blocked {
+    if let Some(why) = cpu_option.map(cpu_only).or_else(|| behavior_files(&ready)) {
         return unanswered(Attempt::Declined(why), ready, output);
+    }
+    if let Some(why) = walk_runtime(&ready) {
+        return unanswered(Attempt::Uncompiled(why), ready, output);
     }
     let target = match target(cuda) {
         Ok(target) => target,
@@ -280,17 +319,17 @@ pub(super) fn dispatch_walks<'a>(
         Ok(s) => s.clone(),
         Err(e) => {
             let why = unsupported(e);
-            return unanswered(Attempt::Declined(why), ready, output);
+            return unanswered(Attempt::Uncompiled(why), ready, output);
         }
     };
     let input = match snapshot.compiler_input(CompileRequest::verdict(CompileTarget::Gpu)) {
         Ok(i) => i,
-        Err(e) => return unanswered(Attempt::Declined(unsupported(e)), ready, output),
+        Err(e) => return unanswered(Attempt::Uncompiled(unsupported(e)), ready, output),
     };
-    if let Some(why) = view(&input).or_else(|| walk_liveness(&input)) {
-        return unanswered(Attempt::Declined(why), ready, output);
+    if let Some(why) = walk_view(&input).or_else(|| walk_liveness(&input)) {
+        return unanswered(Attempt::Uncompiled(why), ready, output);
     }
-    let package = match compiled(&input, opts) {
+    let package = match compiled(&input, opts, output) {
         Ok(package) => package,
         Err(attempt) => return unanswered(attempt, ready, output),
     };
@@ -299,6 +338,8 @@ pub(super) fn dispatch_walks<'a>(
             .accept_walk(&w.bound, &package, w.init_generated, w.claim)
             .map(report::Completion::finished),
         Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
+        Attempt::Uncompiled(why) => unanswered(Attempt::Uncompiled(why), ready, output),
+        Attempt::Ordered(why) => unanswered(Attempt::Ordered(why), ready, output),
         Attempt::Damaged(message) => unanswered(Attempt::Damaged(message), ready, output),
     }
 }
@@ -347,7 +388,7 @@ fn walks<'run, 's>(
     };
     // walk admission reads no device, so its refusal names the walk rather than a missing GPU
     if !model.meta.walkable_init() {
-        return classify_device_stop(DeviceStop::Walk(WalkDecline::Initial));
+        return Attempt::Uncompiled(unsupported(WalkDecline::Initial));
     }
     match on_device(
         target,
@@ -355,7 +396,7 @@ fn walks<'run, 's>(
         request,
         ConstraintNames::default(),
         cache,
-        || {},
+        |_| {},
         output,
     ) {
         Ok(claim) => Attempt::Claim(Walked {
@@ -375,11 +416,11 @@ fn on_device<T>(
     request: Request,
     constraints: ConstraintNames,
     cache: Option<&crate::cache::Store>,
-    starts: impl FnOnce(),
+    starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Attempt<T>> {
     probe_device(target.into()).map_err(Attempt::Declined)?;
-    starts();
+    starts(output);
     let started = Instant::now();
     let session = match target {
         Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
@@ -407,12 +448,42 @@ pub(super) fn walk_liveness(input: &CompilerInput<'_>) -> Option<Blocker> {
     Some(cpu_blocker(Kind::Liveness, why).about(SubjectKind::Property, property))
 }
 
-pub(super) fn view(input: &CompilerInput<'_>) -> Option<Blocker> {
+pub(super) fn walk_view(input: &CompilerInput<'_>) -> Option<Blocker> {
     input
         .plan
         .view
         .is_some()
-        .then(|| unsupported("GPU search does not support VIEW"))
+        .then(|| unsupported(ViewMode::Simulate.why()))
+}
+
+/// Why no GPU search can check temporal properties of `input` under the cfg's VIEW, if it has
+/// one: they need each concrete successor, and the recorded graph holds one state a view
+pub(super) fn view_liveness(input: &CompilerInput<'_>, temporal: bool) -> Option<Blocker> {
+    input.plan.view.as_ref().filter(|_| temporal)?;
+    Some(cpu_blocker(
+        Kind::Liveness,
+        "temporal properties under the cfg's VIEW need each concrete successor, and the GPU \
+         searches record one state for each view",
+    ))
+}
+
+/// Why no GPU search can check `input` in the order the command line asks for: a level's states
+/// are expanded in parallel, so which one stands for a view is any of several workers'
+pub(super) fn view_order(input: &CompilerInput<'_>, order: ViewOrder) -> Option<Blocker> {
+    match (order, input.plan.view.is_some()) {
+        (ViewOrder::Queue, true) => Some(
+            Blocker::new(
+                Kind::Mode,
+                "one worker under the cfg's VIEW keeps the first state of each view in TLC's \
+                 queue order, which the GPU searches, expanding a level's states in parallel, \
+                 do not",
+                "drop --threads 1 to accept any order TLC's several workers could take, or drop \
+                 --gpu to check in one worker's order on the CPU",
+            )
+            .about(SubjectKind::Flag, "--threads"),
+        ),
+        (ViewOrder::Queue | ViewOrder::Free, _) => None,
+    }
 }
 
 pub(super) fn finalizer_registers() -> Blocker {
@@ -431,11 +502,16 @@ pub(super) fn live_spill() -> Blocker {
 fn compiled<T>(
     input: &CompilerInput<'_>,
     opts: CompileOptions,
+    output: &mut report::Output,
 ) -> Result<CompiledPackage, Attempt<T>> {
-    pipeline::compile(input, opts).map_err(|error| match super::lower_decline(error) {
-        Ok(reason) => Attempt::Declined(compile_error(reason)),
-        Err(stop) => Attempt::Damaged(stop.message().into_owned()),
-    })
+    let generating = Instant::now();
+    let package =
+        pipeline::compile(input, opts).map_err(|error| match super::lower_decline(error) {
+            Ok(reason) => Attempt::Uncompiled(compile_error(reason)),
+            Err(stop) => Attempt::Damaged(stop.message().into_owned()),
+        })?;
+    output.generated(&package, generating.elapsed());
+    Ok(package)
 }
 
 pub(super) fn dispatch(
@@ -457,7 +533,7 @@ pub(super) fn dispatch(
         Attempt::Declined(live_spill())
     } else {
         match target(cuda) {
-            Ok(target) => attempt(&ready, target, opts, &mut engines, output),
+            Ok(target) => attempt(&ready, target, plan.view_order, opts, &mut engines, output),
             Err(why) => Attempt::Declined(why),
         }
     };
@@ -578,42 +654,40 @@ pub(super) fn constraint_names(
 fn attempt<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
+    order: ViewOrder,
     opts: CompileOptions,
     engines: &mut super::Engines<'_>,
     output: &mut report::Output,
 ) -> Attempt<BoundClaim<'a>> {
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
-        Err(e) => return Attempt::Declined(unsupported(e)),
+        Err(e) => return Attempt::Uncompiled(unsupported(e)),
     };
     let input = match snapshot.compiler_input(CompileRequest::verdict(CompileTarget::Gpu)) {
         Ok(i) => i,
-        Err(e) => return Attempt::Declined(unsupported(e)),
+        Err(e) => return Attempt::Uncompiled(unsupported(e)),
     };
     // check cheap obligation/feature blockers before probing hardware or compiling GPU code
-    if let Some(why) = view(&input) {
-        return Attempt::Declined(why);
+    if let Some(why) = view_liveness(&input, ready.has_liveness()) {
+        return Attempt::Uncompiled(why);
+    }
+    if let Some(why) = view_order(&input, order) {
+        return Attempt::Ordered(why);
     }
     let Some(registers) = ready.prove_unused() else {
-        return Attempt::Declined(finalizer_registers());
+        return Attempt::Uncompiled(finalizer_registers());
     };
     let Some(seen) = ready.prove_unused() else {
-        return Attempt::Declined(finalizer_seen_states());
+        return Attempt::Uncompiled(finalizer_seen_states());
     };
     let constraints = match constraint_names(input.constraint_names()) {
         Ok(c) => c,
-        Err(b) => return Attempt::Declined(b),
+        Err(b) => return Attempt::Uncompiled(b),
     };
-    let package = match compiled(&input, opts) {
+    let package = match compiled(&input, opts, output) {
         Ok(package) => package,
         Err(attempt) => return attempt,
     };
-    let Some(model) = package.lir() else {
-        return Attempt::Damaged(Mismatch::Package.to_string());
-    };
-    if model.meta.view {
-        return Attempt::Declined(unsupported("GPU search does not support VIEW"));
-    }
     let Some(bound) = ready.bind_input(&input) else {
         return Attempt::Damaged("compiler input belongs to another run".into());
     };
@@ -623,7 +697,7 @@ fn attempt<'a>(
         Err(e) => return Attempt::Damaged(e.message().into_owned()),
     };
     // the GPU takes the check from here, so tier 0's probe stops searching beside it
-    let starts = || engines.tier0.give_up();
+    let starts = |output: &mut report::Output| engines.tier0.promote(output);
     let cache = engines.cache;
     let claim = match on_device(
         target,
@@ -861,8 +935,9 @@ mod tests {
                 backend: Platform::Cuda,
                 outcome: Outcome::Refused,
                 blockers: [b],
+                stage: Stage::Run,
             };
-            assert_eq!(decline.stop_kind(), expected_stop_kind);
+            assert_eq!(decline.stop_tag().kind(), expected_stop_kind);
         }
         let Attempt::Declined(cap) = classify_claim_stop::<()>(&ClaimStop::Capacity {
             limit: CapacityKind::TableFull,
@@ -885,8 +960,9 @@ mod tests {
             backend: Platform::Cuda,
             outcome: Outcome::Refused,
             blockers: [enc],
+            stage: Stage::Run,
         };
-        assert_eq!(decline.stop_kind(), StopKind::Runner);
+        assert_eq!(decline.stop_tag().kind(), StopKind::Runner);
     }
 
     #[test]
@@ -960,11 +1036,11 @@ mod tests {
                 );
                 let decline = output.decline.as_ref().unwrap();
                 assert_eq!(decline.backend, backend);
-                assert_eq!(decline.stop_kind(), StopKind::Runner);
+                assert_eq!(decline.stop_tag().kind(), StopKind::Runner);
                 if forced {
                     assert!(decline.is_refused());
                     assert!(matches!(result, Err(Stop::Unsupported(_))));
-                    assert_eq!(decline.stop_kind().exit_code(), 1);
+                    assert_eq!(decline.stop_tag().kind().exit_code(), 1);
                 } else {
                     assert!(decline.is_fallback());
                     let Ok(report::Completion::Answer(report::Answer::Finished(done))) = result

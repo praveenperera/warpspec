@@ -2087,7 +2087,7 @@ fn a_register_write_does_not_reclassify_the_failing_expansion() {
         let (code, v) = check(backend);
         assert_eq!(code, Some(14), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "assert", "{backend}: {v}");
-        let totals = &v["stats"];
+        let totals = harness::continued_stop(&v);
         assert_eq!(totals["generated"], 2, "{backend}: {v}");
         assert_eq!(totals["distinct"], 2, "{backend}: {v}");
         assert_eq!(totals["queue"], 0, "{backend}: {v}");

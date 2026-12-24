@@ -204,7 +204,7 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
                     Tlc::Successor(255, "int_overflow", &trace)
                 };
                 let report = assert_report(&at, code, report, &expected);
-                let counts = &report["stats"];
+                let counts = crate::harness::closing(&report);
                 assert_eq!(counts["generated"], 1, "{at}: {report}");
                 assert_eq!(counts["distinct"], 1, "{at}: {report}");
                 assert_eq!(counts["depth"], 1, "{at}: {report}");

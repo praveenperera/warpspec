@@ -152,6 +152,8 @@ Init == x = 0 /\\ y = 0 /\\ h = 0
 Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y /\\ h' = 0
         \\/ y < 3 /\\ y' = y + 1 /\\ x' = x /\\ h' = 1
 Pos == <<x, y>>
+Low == x + y < 4
+Ends == <>(x = 3 /\\ y = 3)
 ====
 ";
     const STEPS_CFG: &str = "INIT Init\nNEXT Next\nVIEW Pos\nCHECK_DEADLOCK FALSE\n";
@@ -198,8 +200,12 @@ Pos == <<x, y>>
         v
     }
 
+    /// The totals of a finished search, or those where a failure stopped the compiled one
     fn counts(v: &Value) -> Value {
-        let s = &v["stats"];
+        let s = match &v["stats"] {
+            Value::Null => &v["compiled_bfs"],
+            stats => stats,
+        };
         json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
     }
 
@@ -516,9 +522,8 @@ Safe == d < 12
         }
     }
 
-    /// A VIEW fingerprints the projection, so states with one view are one; the CLI declines
-    /// a VIEW on the GPU, so the Metal kernels run it from the verified module, and the compact
-    /// set, which cannot keep a view, refuses it
+    /// A VIEW fingerprints the projection, so states with one view are one, from the verified
+    /// module and through the CLI. The compact set, which cannot keep a view, refuses it
     #[test]
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn view_projection() {
@@ -530,6 +535,42 @@ Safe == d < 12
         assert_eq!(totals(&out.totals), (25, 16, 7));
         assert_eq!(out.device, gpu().name());
         assert!(compact::run(&model, &compact_options(1024, None)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(dir.path(), "Steps", STEPS, STEPS_CFG);
+        let v = report(&mut cli(&spec, dir.path()), 0);
+        assert_eq!(counts(&v), json!([25, 16, 7, 0]));
+        let low = format!("{STEPS_CFG}INVARIANT Low\n");
+        let spec = write(dir.path(), "Steps", STEPS, &low);
+        let v = report(&mut cli(&spec, dir.path()), 12);
+        assert_eq!(v["violation"]["property"], "Low", "{v}");
+        let at: Vec<_> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| &s["vars"])
+            .collect();
+        assert_eq!(at.len(), 5, "{v}");
+        assert_eq!(at[0], &json!({"x": 0, "y": 0, "h": 0}), "{v}");
+        for pair in at.windows(2) {
+            let n = |vars: &Value, k: &str| vars[k].as_u64().unwrap();
+            let [from, to] = [pair[0], pair[1]].map(|s| (n(s, "x"), n(s, "y")));
+            let want = match n(pair[1], "h") {
+                0 => (from.0 + 1, from.1),
+                _ => (from.0, from.1 + 1),
+            };
+            assert_eq!(to, want, "{v}");
+        }
+
+        // a temporal check needs each concrete successor, which no GPU search keeps under a VIEW
+        let live = format!("{STEPS_CFG}PROPERTY Ends\n");
+        let spec = write(dir.path(), "Steps", STEPS, &live);
+        let v = json_of(&mut cli(&spec, dir.path()), 1);
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+            "{v}"
+        );
+        assert!(v["stats"].is_null(), "{v}");
     }
 
     /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps

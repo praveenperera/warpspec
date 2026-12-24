@@ -498,8 +498,8 @@ Next == x < 2 /\ {next}
             for backend in ENGINES {
                 let (code, v) = check(&spec, &cfg, backend, &[]);
                 assert_eq!(code, Some(exit), "{backend} {next}: {v}");
-                assert_eq!(v["stats"]["init"], n);
-                assert_eq!(v["stats"]["init_generated"], n);
+                assert_eq!(crate::harness::closing(&v)["init"], n);
+                assert_eq!(crate::harness::closing(&v)["init_generated"], n);
                 if exit == 75 {
                     assert_eq!(counts(&v), (n + 1, n + 1, 2));
                     assert_eq!(v["error"]["kind"], "next_evaluation");

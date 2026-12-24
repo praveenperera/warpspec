@@ -66,7 +66,7 @@ fn action_let_rereads_tlcget_across_tlcset_while_expression_let_caches() {
             tier0: violated,
             compiled: violated,
             // compact/spill refuse specs that write TLC registers
-            compact: Tlc::Stopped("runner"),
+            compact: Tlc::Stopped("generation"),
         },
     );
     assert_promoted("LetGetAfterSet", &violated);
@@ -77,7 +77,7 @@ fn action_let_rereads_tlcget_across_tlcset_while_expression_let_caches() {
         &Expect {
             tier0: passed,
             compiled: passed,
-            compact: Tlc::Stopped("runner"),
+            compact: Tlc::Stopped("generation"),
         },
     );
     assert_promoted("LetExprGetCached", &passed);

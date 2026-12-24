@@ -1817,7 +1817,7 @@ fn a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats() {
         let at = format!("{name} {backend}: {v}");
         assert_eq!(code, Some(1), "{at}");
         assert_eq!(v["result"], "stopped", "{at}");
-        assert_eq!(v["error"]["kind"], "runner", "{at}");
+        assert_eq!(v["error"]["kind"], crate::harness::refusal_kind(&v), "{at}");
         assert_eq!(v["error"]["reason"], "unsupported", "{at}");
         assert!(v["stats"].is_null(), "{at}");
         assert!(v["trace"].is_null(), "{at}");

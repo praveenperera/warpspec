@@ -897,7 +897,7 @@ Show == [flag |-> x, props |-> TLCGet("spec").impliedtemporals]
             let cfg = format!("SPECIFICATION {spec}\nPROPERTY Prop\nALIAS Show\n");
             let (code, v) = check(dir.path(), "AliasLoop", tla, &cfg, b, &[]);
             assert_eq!(code, Some(1), "{b} {spec}: {v}");
-            assert_eq!(v["error"]["kind"], "generation");
+            assert_eq!(v["error"]["kind"], crate::harness::refusal_kind(&v), "{v}");
             assert_eq!(v["result"], "stopped");
             for field in ["lasso_trace", "trace", "violation", "stats"] {
                 assert!(v[field].is_null(), "{field}: {v}");

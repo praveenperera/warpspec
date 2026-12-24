@@ -452,7 +452,7 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
         let trace = [json!({"x": "2", "n": "3"}), json!({"x": "0", "n": "3"})];
         let want = Answer::violated("I", (3, 4, 2), &trace).printing(&["[Seen |-> 1]"]);
         assert_answer(b, code, &v, &want);
-        assert_eq!(v["stats"]["queue"], 2, "{b}: {v}");
+        assert_eq!(crate::harness::closing(&v)["queue"], 2, "{b}: {v}");
         assert_eq!(
             v["postcondition"]["printed"],
             json!(["[Seen |-> 1]"]),
@@ -1331,12 +1331,13 @@ Prop == x = 0
             let out = run(&args);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
-            assert_eq!(v["stats"]["init_generated"], 2, "{backend}: {v}");
-            assert_eq!(v["stats"]["distinct"], 2, "{backend}: {v}");
-            assert_eq!(v["stats"]["init"], 2, "{backend}: {v}");
-            assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
-            assert_eq!(v["stats"]["queue"], 2, "{backend}: {v}");
-            assert_eq!(v["stats"]["depth"], 1, "{backend}: {v}");
+            let totals = crate::harness::closing(&v);
+            assert_eq!(totals["init_generated"], 2, "{backend}: {v}");
+            assert_eq!(totals["distinct"], 2, "{backend}: {v}");
+            assert_eq!(totals["init"], 2, "{backend}: {v}");
+            assert_eq!(totals["generated"], 2, "{backend}: {v}");
+            assert_eq!(totals["queue"], 2, "{backend}: {v}");
+            assert_eq!(totals["depth"], 1, "{backend}: {v}");
             if exit == 75 {
                 assert_eq!(v["violations"].as_array().unwrap().len(), 2, "{v}");
                 assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0);

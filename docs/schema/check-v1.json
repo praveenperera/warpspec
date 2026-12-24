@@ -85,7 +85,7 @@
     "gpu_ineligible": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/gpu_ineligible" }]
     },
-    "model": { "type": ["string", "null"], "description": "A one-line summary of the generated model" },
+    "model": { "type": ["string", "null"], "description": "A one-line summary of the generated model a compiled search ran; null when the interpreter answered and on a check that compiled none" },
     "cache": {
       "description": "The cache entry the answer's compiled code came from; null when the check cached nothing, when the interpreter answered, and on every stopped report",
       "oneOf": [
@@ -124,7 +124,7 @@
       "properties": {
         "outcome": {
           "enum": ["checked", "promoted", "declined", "fallback", "refused"],
-          "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither could"
+          "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither could, and the check stopped"
         },
         "reason": { "type": "string", "description": "Why it was not checked" },
         "seconds": { "$ref": "#/$defs/seconds" }
@@ -464,7 +464,7 @@
       "properties": {
         "kind": {
           "enum": [
-            "assumption", "evaluation", "view_evaluation",
+            "assumption", "evaluation",
             "int_overflow", "int_error", "number_too_big",
             "assert", "next_evaluation", "composed_evaluation", "incomplete_successor",
             "init_evaluation", "possible_evaluation", "no_next_action", "action_property_assert",
@@ -532,7 +532,8 @@
       "properties": {
         "reason": { "enum": ["unsupported", "unsettled", "init_encoding", "fault"], "description": "Why this backend could not give an answer, independent of the diagnostic message" },
         "kind": {
-          "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"]
+          "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"],
+          "description": "generation: startup or the compiler refused the spec before any search ran; runner: the engine that searched stopped it"
         },
         "message": { "type": "string" },
         "hint": { "type": ["string", "null"] }

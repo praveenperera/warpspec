@@ -1049,7 +1049,7 @@ fn check_limit(case: &LimitCase, backend: &str) {
     match gives {
         Answers => {
             assert_eq!(out.status.code(), Some(case.exit), "{at}");
-            let s = &v["stats"];
+            let s = harness::closing(&v);
             let counts = (
                 s["generated"].as_u64(),
                 s["distinct"].as_u64(),
@@ -1078,7 +1078,7 @@ fn check_limit(case: &LimitCase, backend: &str) {
         Declines => {
             assert_eq!(out.status.code(), Some(1), "{at}");
             assert_eq!(v["result"], "stopped", "{at}");
-            assert_eq!(v["error"]["kind"], "runner", "{at}");
+            assert_eq!(v["error"]["kind"], "generation", "{at}");
             assert_eq!(v["error"]["reason"], "unsupported", "{at}");
             for field in ["stats", "trace", "violation", "simulation"] {
                 assert!(v[field].is_null(), "{field}: {at}");
