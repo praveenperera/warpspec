@@ -4,18 +4,25 @@ mod continued;
 mod dfid;
 mod diagnostics;
 mod dump;
+mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
 mod simulate;
 mod stop;
+mod totals;
 use crate::dispatch::{CheckEffects, Engine, Path};
 
 use crate::progress::{self, Human, Reporter, Search};
 use crate::request::{Backend, Cpu, Mode, Request};
-pub(crate) use answer::{Answer, Diff, Resolved};
+pub(crate) use answer::{Answer, Diff, Resolved, false_check, init_replay};
 use serde_json::{Value, json};
-use std::{process::ExitCode, sync::Arc, time::Instant};
-pub(crate) use stop::{OverflowPath, overflow, usage};
+use std::{
+    process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+pub(crate) use stop::{OverflowPath, overflow, uncompiled, usage};
+use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_interp::{LiveEffects, ReadyRun, Stop};
 
 pub(crate) enum Completion {
@@ -27,6 +34,41 @@ pub(crate) enum Completion {
         name: String,
         limit: warpspec_gen::pipeline::types::EncodingLimit,
     },
+    /// The compiler declined the spec and nothing else could answer
+    Declined(Declined),
+}
+
+/// Why no engine answered a spec the compiler declined
+pub(crate) struct Declined {
+    /// The compiler's reason
+    pub(crate) why: String,
+    /// Why the interpreter gave no answer either, none where the command line rules it out
+    pub(crate) interpreter: Option<Unanswered>,
+}
+
+/// Why the interpreter gave no answer to a spec the compiler declined
+pub(crate) enum Unanswered {
+    /// The options need a compiled search, so it never ran
+    Barred(String),
+    /// It does not support what the check needs
+    Refused(String),
+}
+
+/// Why a check that gives no answer stopped
+#[derive(Clone, Copy)]
+enum Halt<'a> {
+    /// Neither the compiler nor the interpreter supports the spec, for this reason
+    Unsupported(&'a str),
+    /// Anything else, such as a fault or a stop once compiled code ran
+    Other(&'a str),
+}
+
+/// How tier 0's probe left the check to another engine, with why
+pub(crate) enum Outrun {
+    /// It passed a limit, or was still searching when the compiled model was ready
+    Promoted(String),
+    /// It cannot evaluate the spec, or met an error only the check's own run may report
+    Declined(String),
 }
 
 struct Invocation {
@@ -61,7 +103,13 @@ pub(crate) struct Output {
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     pub(crate) checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
     pub(crate) handles: bool,
+    /// The model the check compiled last
+    model: Option<model::Model>,
+    no_deadlock: bool,
+    stage: Stage,
     path: Option<Started>,
+    /// What came of a probe the check did not adopt, and the seconds it ran
+    outrun: Option<(Outrun, f64)>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
@@ -86,7 +134,48 @@ pub(crate) struct Output {
     trace_limit: Option<u64>,
 }
 
+/// How far a check got, which says who a refusal comes from
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// The command line, before the spec is read
+    #[default]
+    Options,
+    /// Reading the spec and evaluating its constants, before any engine is chosen
+    Startup,
+    /// Checking it on an engine
+    Search,
+}
+
+/// Whether a report shows a counterexample it holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceDisplay {
+    Shown,
+    /// `--no-trace` hides every one
+    Hidden,
+    /// It has more states than `--trace-limit` allows
+    Limited(u64),
+}
+
+impl TraceDisplay {
+    /// Why the report leaves out a trace the command line asked to see when short enough
+    fn omitted(self) -> Option<&'static str> {
+        match self {
+            Self::Shown | Self::Hidden => None,
+            Self::Limited(_) => Some("trace exceeds --trace-limit"),
+        }
+    }
+}
+
 impl Output {
+    /// How a counterexample of `states` states is shown
+    fn trace_display(&self, states: u64) -> TraceDisplay {
+        match self.trace_limit {
+            _ if self.no_trace => TraceDisplay::Hidden,
+            Some(limit) if states > limit => TraceDisplay::Limited(limit),
+            Some(_) | None => TraceDisplay::Shown,
+        }
+    }
+
     /// Keeps the file size limit an error from here until the report is done
     pub(crate) fn report_size_limit(&mut self) {
         self.limit.get_or_insert_with(dump::LimitErrors::new);
@@ -110,6 +199,89 @@ impl Output {
     /// The check adopted tier 0's probe, which took `path` from `started`
     pub(crate) fn adopt_at(&mut self, path: Path, started: Instant) {
         self.answered_by(path, started, Answerer::Tier0Probe);
+    }
+
+    /// Records that the check goes on to `stage`
+    pub(crate) fn reached(&mut self, stage: Stage) {
+        self.stage = stage;
+    }
+
+    /// Records a probe started at `started` that left the check to another engine
+    pub(crate) fn outrun(&mut self, how: Outrun, started: Instant) {
+        self.outrun = Some((how, started.elapsed().as_secs_f64()));
+    }
+
+    /// What the tier-0 interpreter did in this check, none where it did not run. `stopped` says
+    /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
+    /// a refusal or the probe before that run is named
+    fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
+        let (outcome, reason, seconds) = match (&self.path, stopped) {
+            (
+                Some(Started {
+                    path: Path::Interpreter,
+                    at,
+                    ..
+                }),
+                None,
+            ) => ("checked", None, at.elapsed().as_secs_f64()),
+            (
+                Some(Started {
+                    path: Path::Fallback(why),
+                    at,
+                    ..
+                }),
+                None,
+            ) => ("fallback", Some(why.as_str()), at.elapsed().as_secs_f64()),
+            (
+                Some(Started {
+                    path: Path::Fallback(_),
+                    at,
+                    ..
+                }),
+                Some(Halt::Unsupported(stop)),
+            ) => ("refused", Some(stop), at.elapsed().as_secs_f64()),
+            (
+                Some(Started {
+                    path: Path::Interpreter,
+                    at,
+                    by: Answerer::Tier0Probe,
+                }),
+                Some(Halt::Unsupported(stop) | Halt::Other(stop)),
+            ) => ("declined", Some(stop), at.elapsed().as_secs_f64()),
+            // the interpreter's own run stopped the check, so the stop's reason is its own
+            (
+                Some(Started {
+                    path: Path::Interpreter,
+                    by: Answerer::Check,
+                    ..
+                }),
+                Some(_),
+            ) => return None,
+            // a probe that ran before the engine that stopped the check
+            (
+                Some(Started {
+                    path: Path::Fallback(_),
+                    ..
+                }),
+                Some(Halt::Other(_)),
+            )
+            | (
+                Some(Started {
+                    path: Path::Compiled(_) | Path::Device(..),
+                    ..
+                })
+                | None,
+                _,
+            ) => match self.outrun.as_ref()? {
+                (Outrun::Promoted(why), s) => ("promoted", Some(why.as_str()), *s),
+                (Outrun::Declined(why), s) => ("declined", Some(why.as_str()), *s),
+            },
+        };
+        let mut tier0 = json!({"outcome":outcome,"seconds":seconds});
+        if let Some(reason) = reason {
+            tier0["reason"] = json!(reason);
+        }
+        Some(tier0)
     }
 
     fn answered_by(&mut self, path: Path, at: Instant, by: Answerer) {
@@ -137,6 +309,27 @@ impl Output {
             None => Human::for_stderr(),
         };
         self.progress = Some(Reporter::start(render, cadence));
+    }
+
+    /// Records the model the compiler took `generate` to make for the search that follows
+    pub(crate) fn generated(&mut self, package: &CompiledPackage, generate: Duration) {
+        self.model = model::Model::of(package, self.no_deadlock, generate);
+    }
+
+    /// Records that `build` went into the model's native code, which is no part of a search
+    /// already started
+    pub(crate) fn spent_building(&mut self, build: Duration) {
+        if let Some(model) = &mut self.model {
+            model.build = build;
+        }
+        if let Some(started) = &mut self.path {
+            started.at += build;
+        }
+    }
+
+    /// How long a search may run before the check shows its first counts, where it shows any
+    pub(crate) fn first_report(&self) -> Option<Duration> {
+        self.progress.as_ref().map(Reporter::first)
     }
 
     /// Ends the live reports, so nothing they show comes after the answer begins
@@ -192,7 +385,11 @@ impl Output {
             decline: None,
             tlc: None,
             progress: None,
+            model: None,
+            no_deadlock: r.options.no_deadlock,
+            stage: Stage::Options,
             path: None,
+            outrun: None,
             handles: false,
             checkpoint: None,
             cache: None,
@@ -251,6 +448,7 @@ impl Output {
             Ok(Completion::Encoding { name, limit }) => {
                 stop::encoding(&self, &startup, name, limit)
             }
+            Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
             Err(stop) => stop::show(&self, stop, startup, None),
         }
     }
@@ -273,13 +471,16 @@ impl Output {
             "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
             "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
             "backend":null,"cpu_backend":null,"threads":null,"device":null,
-            "stats":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
+            "stats":null,"stopped_bfs":null,"compiled_bfs":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
             "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":self.decline,"model":null,
             "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":null,
             "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
             "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
         });
         if result != "stopped" {
+            if let Some(tier0) = self.tier0(None) {
+                out["tier0"] = tier0;
+            }
             out["checkpoint"] = json!(self.checkpoint);
             if let Some(index) = self.index {
                 out["runner"] = json!({"index":index});
@@ -315,6 +516,13 @@ impl Output {
                     // a stopped report takes no answer, the probe's included
                     Answerer::Tier0Probe if result == "stopped" => {}
                     Answerer::Tier0Probe => out["speculative"] = json!("tier0"),
+                }
+                if matches!(path, Path::Device(..) | Path::Compiled(_))
+                    && let Some(model) = &self.model
+                {
+                    out["model"] = json!(model.summary);
+                    out["timings"]["generate_s"] = json!(model.generate.as_secs_f64());
+                    out["timings"]["build_s"] = json!(model.build.as_secs_f64());
                 }
                 let cpu = match path {
                     Path::Device(backend, name) => {
@@ -369,12 +577,36 @@ impl Completion {
     pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
         Self::Answer(Answer::Settled(Box::new(report)))
     }
+    /// The stop of a check whose only engine is the compiler, which declined it for `why`
+    pub(crate) fn declined(why: String) -> Self {
+        Self::Declined(Declined {
+            why,
+            interpreter: None,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
+
+    /// The report `test` publishes on stdout in a process of its own, where `var` is `value`
+    fn child_report(test: &str, var: &str, value: &str) -> Value {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("report::tests::{test}"), "--nocapture"])
+            .env(var, value)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let start = text.find('{').expect("a stopped report");
+        serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap()
+    }
 
     #[test]
     fn a_fault_keeps_only_its_startup_output() {
@@ -398,23 +630,7 @@ mod tests {
             );
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "report::tests::a_fault_keeps_only_its_startup_output",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let start = text.find('{').expect("a stopped report");
-        let report = serde_json::Deserializer::from_str(&text[start..])
-            .into_iter::<Value>()
-            .next()
-            .unwrap()
-            .unwrap();
+        let report = child_report("a_fault_keeps_only_its_startup_output", CHILD, "1");
         assert_eq!(report["result"], "stopped");
         assert_eq!(report["exit_code"], 1);
         assert_eq!(report["error"]["kind"], "runner");
@@ -430,6 +646,94 @@ mod tests {
             "postcondition",
         ] {
             assert!(report[key].is_null(), "{report}");
+        }
+    }
+
+    /// `tier0` says `refused` only where the compiler and then the interpreter lack what the spec
+    /// needs. A stop after compiled code ran, a limit and a fault are the engine's own
+    #[test]
+    fn only_a_spec_neither_engine_supports_is_refused_by_tier_0() {
+        const CHILD: &str = "WARPSPEC_TEST_FALLBACK_STOP";
+        type Run = fn() -> Result<Completion, Stop>;
+        fn unsupported() -> Stop {
+            Stop::Unsupported("no interpreter".into())
+        }
+        fn declined(stop: Stop) -> Result<Completion, Stop> {
+            crate::dispatch::neither("no compiler".into(), stop)
+        }
+        let both = "no interpreter. Compilation stopped because no compiler";
+        let cases: [(&str, Run, Value, &str, Value); 6] = [
+            (
+                "declined",
+                || declined(unsupported()),
+                json!(["generation", "unsupported"]),
+                both,
+                json!(["refused", both]),
+            ),
+            (
+                "ran",
+                || Err(unsupported()),
+                json!(["runner", "unsupported"]),
+                "no interpreter",
+                json!([null, null]),
+            ),
+            (
+                "fault",
+                || declined(Stop::Fault("damaged".into())),
+                json!(["runner", "fault"]),
+                "damaged",
+                json!([null, null]),
+            ),
+            (
+                "limit",
+                || declined(Stop::Limit("out of time".into())),
+                json!(["capacity", null]),
+                "out of time",
+                json!([null, null]),
+            ),
+            (
+                "memory",
+                || declined(Stop::Memory("out of memory".into())),
+                json!(["capacity", null]),
+                "out of memory",
+                json!([null, null]),
+            ),
+            (
+                "probed",
+                || declined(Stop::Memory("out of memory".into())),
+                json!(["capacity", null]),
+                "out of memory",
+                json!(["promoted", "the probe passed its limit"]),
+            ),
+        ];
+        if let Some(name) = std::env::var_os(CHILD) {
+            let (_, run, ..) = cases.iter().find(|c| *c.0 == *name).unwrap();
+            let mut output = Output {
+                json: true,
+                ..Default::default()
+            };
+            output.reached(Stage::Search);
+            if name == "probed" {
+                let why = "the probe passed its limit".into();
+                output.outrun(Outrun::Promoted(why), Instant::now());
+            }
+            output.start(Path::Fallback("no compiler".into()));
+            let effects = CheckEffects::new().unwrap();
+            assert_eq!(output.show(run(), Vec::new(), &effects), ExitCode::FAILURE);
+            return;
+        }
+        for (name, _, kind, message, tier0) in cases {
+            let report = child_report(
+                "only_a_spec_neither_engine_supports_is_refused_by_tier_0",
+                CHILD,
+                name,
+            );
+            let error = &report["error"];
+            assert_eq!(report["result"], "stopped", "{name}: {report}");
+            assert_eq!(json!([error["kind"], error["reason"]]), kind, "{name}");
+            assert_eq!(error["message"], message, "{name}");
+            let found = &report["tier0"];
+            assert_eq!(json!([found["outcome"], found["reason"]]), tier0, "{name}");
         }
     }
 

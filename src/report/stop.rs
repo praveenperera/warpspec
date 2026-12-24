@@ -1,5 +1,5 @@
 //! Stops start with an empty report, never a partially published answer
-use super::Output;
+use super::{Declined, Halt, Output, Stage, Unanswered};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::{
@@ -71,6 +71,30 @@ pub(super) fn fault(
     )
 }
 
+/// The message of a check the interpreter cannot take over for `reason`, once the compiled
+/// pipeline stopped for `why`
+pub(crate) fn uncompiled(reason: &str, why: &str) -> String {
+    format!("{reason}. Compilation stopped because {why}")
+}
+
+/// The stop of a check no engine answered once the compiler declined it
+pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>]) -> ExitCode {
+    let Declined { why, interpreter } = stop;
+    let (message, evidence) = match &interpreter {
+        Some(Unanswered::Refused(reason)) => (uncompiled(reason, &why), Evidence::Unsupported),
+        Some(Unanswered::Barred(reason)) => (uncompiled(reason, &why), Evidence::None),
+        None => (why, Evidence::None),
+    };
+    publish(
+        output,
+        StopTag::Declined,
+        &message,
+        output.hint,
+        startup,
+        evidence,
+    )
+}
+
 pub(super) fn show(
     output: &Output,
     stop: Stop,
@@ -107,7 +131,14 @@ fn shown(
                 Evidence::Invariant(name),
             );
         }
-        Stop::Unsupported(_) => (StopTag::Reason(StopDisposition::Unsupported), startup),
+        Stop::Unsupported(_) => {
+            let tag = match output.stage {
+                // no engine was asked yet, so the refusal is of the spec, as a compiler's is
+                Stage::Startup => StopTag::Declined,
+                Stage::Options | Stage::Search => StopTag::Reason(StopDisposition::Unsupported),
+            };
+            (tag, startup)
+        }
         Stop::MaybeEval(_) => (StopTag::Reason(StopDisposition::Unsettled), startup),
         Stop::Spec(_) => (StopTag::Kind(StopKind::Spec), startup),
         Stop::NumberTooBig { site, numeral } => {
@@ -141,13 +172,10 @@ fn shown(
         Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), startup),
     };
     let mut hint = output.hint;
-    if tag == StopTag::Reason(StopDisposition::Unsupported)
+    if tag.reason() == Some(StopDisposition::Unsupported)
         && let Some(decline) = output.decline.as_ref().filter(|d| d.is_refused())
     {
-        let kind = decline.stop_kind();
-        if kind != StopKind::Runner {
-            tag = StopTag::Kind(kind);
-        }
+        tag = decline.stop_tag();
         hint = decline.hint();
     }
     publish(
@@ -180,11 +208,20 @@ fn publish(
         };
         let mut out = output.envelope(result, kind.exit_code(), prints);
         out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
+        let halt = match evidence {
+            Evidence::Unsupported => Halt::Unsupported(message),
+            _ => Halt::Other(message),
+        };
+        if result == "stopped"
+            && let Some(tier0) = output.tier0(Some(halt))
+        {
+            out["tier0"] = tier0;
+        }
         if let Some(reason) = tag.reason() {
             out["error"]["reason"] = json!(reason);
         }
         match evidence {
-            Evidence::None => {}
+            Evidence::None | Evidence::Unsupported => {}
             Evidence::Invariant(name) => out["error"]["invariant"] = json!(name),
             Evidence::Post(post) => out["postcondition"] = post,
             Evidence::Overflow(overflow) => overflow.write(output, &mut out),
@@ -214,9 +251,14 @@ fn publish(
 enum Evidence {
     Invariant(String),
     None,
+    /// The interpreter ran once the compiler declined the spec, and does not support it either
+    Unsupported,
     Post(Value),
     Overflow(Overflow),
-    Encoding { name: String, limit: EncodingLimit },
+    Encoding {
+        name: String,
+        limit: EncodingLimit,
+    },
 }
 
 pub(super) fn encoding(
@@ -324,15 +366,9 @@ impl Overflow {
     }
 
     fn write(self, output: &Output, out: &mut Value) {
-        let s = self.stats;
         out["error"]["invariant"] = json!(self.name);
         out["error"]["cause"] = Value::Null;
-        out["compiled_bfs"] = json!({"generated":s.generated,"distinct":s.distinct,"queue":s.queue,
-            "depth":s.depth,"init":null});
-        if let Some(init) = s.init {
-            out["compiled_bfs"]["init"] = json!(init.distinct);
-            out["compiled_bfs"]["init_generated"] = json!(init.generated);
-        }
+        out["compiled_bfs"] = super::totals::at_stop(&self.stats);
         if !output.no_trace {
             out["trace"] = self.path.json["trace"].clone();
         }

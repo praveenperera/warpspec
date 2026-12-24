@@ -1,21 +1,47 @@
 //! Publish a result only after the interpreter finishes all checks
 use super::diagnostics::{Diagnostics, WrittenDump};
-use super::{Output, Staged, lines, stop};
+use super::totals::{self, Search};
+use super::{Output, Staged, TraceDisplay, lines, stop};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
-use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
+use warpspec_abi::trace_recovery::{
+    InvariantSite, RecoveryFailureKind, RecoveryPhase, TraceFailure, TraceRecoveryOutcome,
+};
 use warpspec_interp::{
-    CheckMessages, FinalReport, InitReported, PostconditionHeld, PostconditionOutcome,
-    Postconditions, PropertyKind, StartupReport, Stats, Stop, Trace, Verdict,
+    CheckMessages, FinalReport, InitDiagnostic, InitReported, PostconditionHeld,
+    PostconditionOutcome, Postconditions, PropertyKind, StartupReport, Stats, Stop, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
 pub(crate) enum Answer {
     Settled(Box<StartupReport>),
     Finished(Box<FinalReport>),
+}
+
+/// What TLC met as it rebuilt `trace`'s last step, by its name in `trace_rebuild`; none where
+/// it rebuilt the step, or prints another in its place and goes on
+fn rebuild_error(trace: &Trace) -> Option<&'static str> {
+    let outcome = trace.recovery.as_ref()?.decided.outcome();
+    let TraceRecoveryOutcome::FailedLikeTlc(failure) = outcome else {
+        return None;
+    };
+    if failure.phase() != RecoveryPhase::FinalActionRebuild {
+        return None;
+    }
+    match failure.kind() {
+        RecoveryFailureKind::NullSuccessor => Some("null_successor"),
+        RecoveryFailureKind::RecoveredNull => Some("recovered_null"),
+        RecoveryFailureKind::EvalFault(raised) => Some(raised.as_wire()),
+        RecoveryFailureKind::TooManyNextStates => Some("too_many_next_states"),
+        RecoveryFailureKind::NoMatchingInitialState
+        | RecoveryFailureKind::NoMatchingTransition
+        | RecoveryFailureKind::PrunedByConstraint
+        | RecoveryFailureKind::PrunedSymmetryTwin
+        | RecoveryFailureKind::ActionSplitAmbiguous => None,
+    }
 }
 
 pub(super) fn number_too_big(
@@ -43,7 +69,36 @@ pub(super) fn number_too_big(
     ExitCode::from(255)
 }
 
+/// What TLC reports of a check that evaluated to FALSE. The `_POSSIBLE` one names only the
+/// first predicate no state witnessed
+pub(crate) fn false_check(p: &PostconditionOutcome) -> String {
+    let (name, at) = (&p.name, &p.at);
+    match p.kind {
+        CheckKind::Possible => format!(
+            "The _POSSIBLE predicate {name} at {at} was never witnessed.\n\
+             Others may be unwitnessed too; only witnessed predicates appear with a\n\
+             non-zero count in the record printed above.\n\
+             See https://explain.tlapl.us/possible-conditions for additional details."
+        ),
+        CheckKind::Postcondition | CheckKind::TraceDump => {
+            format!("Postcondition {name} at {at} is false.")
+        }
+    }
+}
+
 impl Answer {
+    /// How many states the counterexample has, a lasso's stem and cycle each once
+    fn trace_states(&self) -> u64 {
+        let Self::Finished(r) = self else { return 0 };
+        match (&r.report.verdict, &r.report.trace) {
+            (Verdict::LivenessViolated { lasso, .. }, _) => lasso.stem + lasso.cycle,
+            (_, Some(t)) => t.json["trace"]
+                .as_array()
+                .map_or(0, |rows| rows.len() as u64),
+            (_, None) => 0,
+        }
+    }
+
     pub(crate) fn simulation(&self) -> Option<&warpspec_interp::Simulation> {
         match self {
             Self::Settled(_) => None,
@@ -117,17 +172,49 @@ impl Answer {
     }
 
     pub(crate) fn prints(&self) -> impl Iterator<Item = &Vec<String>> {
-        let before = match self {
-            Self::Settled(r) => &r.prints,
-            Self::Finished(r) => &r.report.prints,
+        let (before, replayed) = match self {
+            Self::Settled(r) => (&r.prints, [].as_slice()),
+            Self::Finished(r) => {
+                let report = &r.report;
+                let replayed = init_replay(&report.verdict, report.init_diagnostic.as_ref());
+                (&report.prints, replayed)
+            }
         };
         before
             .iter()
+            .chain(replayed)
             .chain(self.events().iter().filter_map(printed))
             .chain(match self {
                 Self::Settled(_) => [].iter(),
                 Self::Finished(r) => r.report.liveness_prints.iter(),
             })
+    }
+}
+
+/// What Init printed again after it raised, as TLC evaluates it a second time before it reports
+/// the error. A pass that only places a failing check on an initial state repeats prints the
+/// answer has, so those are published once
+pub(crate) fn init_replay<'a>(
+    verdict: &Verdict,
+    diagnostic: Option<&'a InitDiagnostic>,
+) -> &'a [Vec<String>] {
+    let raised = matches!(
+        verdict,
+        Verdict::InitError {
+            at: warpspec_interp::InitStep::Predicate,
+            ..
+        }
+    );
+    match diagnostic {
+        Some(
+            InitDiagnostic::Predicate { prints, .. } | InitDiagnostic::Evaluation { prints, .. },
+        ) if raised => prints,
+        Some(
+            InitDiagnostic::Predicate { .. }
+            | InitDiagnostic::Evaluation { .. }
+            | InitDiagnostic::Fingerprint { .. },
+        )
+        | None => &[],
     }
 }
 
@@ -301,6 +388,22 @@ fn has_counterexample(verdict: &Verdict) -> bool {
     )
 }
 
+/// Whether TLC found no successor as it rebuilt the trace's last step, so that it prints only
+/// the states before it while the report keeps the whole path the search found
+fn lacks_final_step(trace: &Trace) -> bool {
+    use RecoveryFailureKind::{NullSuccessor, RecoveredNull};
+    trace.recovery.as_ref().is_some_and(|recovery| {
+        matches!(
+            recovery.decided.outcome(),
+            TraceRecoveryOutcome::FailedLikeTlc(failure)
+                if failure.phase() == RecoveryPhase::FinalActionRebuild
+                    && matches!(failure.kind(), NullSuccessor | RecoveredNull)
+        )
+    })
+}
+
+/// Checks that each state has the row TLC prints for it, and gives the JSON states their ALIAS.
+/// A state TLC does not print has no ALIAS, so it keeps its variables and no `unaliased`
 fn prepare_rows(
     verdict: &mut Verdict,
     trace: Option<&mut Trace>,
@@ -331,8 +434,10 @@ fn prepare_rows(
         }
     } else {
         let trace = trace.ok_or_else(invalid)?;
+        let unrebuilt = lacks_final_step(trace);
         let states = &mut trace.json["trace"];
-        if states.as_array().ok_or_else(invalid)?.len() != scheduled {
+        let found = states.as_array().ok_or_else(invalid)?.len();
+        if scheduled != found && !(unrebuilt && scheduled < found) {
             return Err(invalid());
         }
         if json && let Some(rows) = rows {
@@ -803,9 +908,10 @@ impl Answer {
             Ok(transcript) => transcript,
             Err(error) => return stop::fault(output, error, &startup),
         };
+        let display = output.trace_display(self.trace_states());
         let trace = if output.tlc.is_none()
             && !output.json
-            && !output.no_trace
+            && display == TraceDisplay::Shown
             && (self.alias().is_some()
                 || has_counterexample(self.verdict())
                 || self.simulation().is_some())
@@ -960,15 +1066,22 @@ impl Resolved<'_> {
             }
             Publication::Primary => {}
         }
-        if let Verdict::Continued(items) = v {
-            super::continued::json(&mut out, items, output, &self.message, self.stats.as_ref());
-            return out;
-        }
         if let Some(s) = &self.stats {
-            out["stats"] = stats(s);
+            totals::write(&mut out, output, v, s);
             if let Some(dfid) = output.dfid {
                 out["stats"]["dfid"] = dfid.json(self, s);
             }
+        }
+        if let Verdict::Continued(items) = v {
+            super::continued::json(&mut out, items, output, &self.message, Search::of(v));
+            return out;
+        }
+        let display = output.trace_display(a.trace_states());
+        if let Some(why) = display.omitted() {
+            out["notes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(format!("no counterexample trace: {why}")));
         }
         if output.continued.is_some() && matches!(v, Verdict::Passed) {
             out["violations"] = json!([]);
@@ -999,16 +1112,21 @@ impl Resolved<'_> {
             }
             if let Verdict::LivenessViolated { property, lasso } = v {
                 out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
-                if !output.no_trace {
+                if display == TraceDisplay::Shown {
                     out["lasso_trace"] = lasso.json.clone();
                 }
             }
         }
-        if !output.no_trace
-            && let Answer::Finished(r) = a
+        if let Answer::Finished(r) = a
             && let Some(t) = &r.report.trace
         {
-            out["trace"] = t.json["trace"].clone();
+            if display == TraceDisplay::Shown {
+                out["trace"] = t.json["trace"].clone();
+            }
+            // what TLC printed is part of the answer whether or not the trace is shown
+            if let Some(met) = rebuild_error(t) {
+                out["trace_rebuild"] = json!(met);
+            }
         }
         out
     }
@@ -1022,13 +1140,16 @@ impl Resolved<'_> {
             println!("Running depth-first search on the CPU (1 thread).");
         }
         if let Verdict::Continued(items) = a.verdict() {
-            super::continued::text(items, output);
+            super::continued::text(items, output, Search::of(a.verdict()));
         } else if (output.dfid.is_none() && matches!(self.disposition, Publication::Primary))
             || !matches!(a.verdict(), Verdict::Passed)
         {
             println!("{}", self.message);
         }
-        if !output.no_trace
+        let display = output.trace_display(a.trace_states());
+        if let Some(why) = display.omitted() {
+            println!("No counterexample trace: {why}.");
+        } else if display == TraceDisplay::Shown
             && let Answer::Finished(r) = a
         {
             if let Verdict::LivenessViolated { lasso, .. } = a.verdict() {
@@ -1044,9 +1165,7 @@ impl Resolved<'_> {
         for p in a.checks() {
             match &p.held {
                 PostconditionHeld::True | PostconditionHeld::Refused(_) => {}
-                PostconditionHeld::False => {
-                    println!("Postcondition {} at {} is false.", p.name, p.at)
-                }
+                PostconditionHeld::False => println!("{}", false_check(p)),
                 PostconditionHeld::Failed { message, .. } => println!(
                     "Evaluating postcondition {} at {} failed.\n{message}",
                     p.name, p.at
@@ -1135,6 +1254,99 @@ mod tests {
         assert_eq!(lasso.json["stem"][0]["vars"], json!({"count":3}));
         assert_eq!(lasso.json["cycle"][0]["vars"], json!({"count":4}));
         assert_eq!(lasso.json["cycle"][0]["unaliased"], raw);
+    }
+
+    /// The recovery of a trace to a failing successor of an initial state, whose last step TLC
+    /// rebuilds as `first` and its worker as `worker`
+    fn rebuilt(
+        first: RecoveryFailureKind,
+        worker: warpspec_abi::trace_recovery::StepEvidence,
+    ) -> warpspec_interp::RecoveredTrace {
+        use warpspec_abi::trace_recovery::{
+            EffectEvidence, ExpandedState, PassEvidence, PathEvidence, RecoveryContext,
+            RecoveryObservation, SpecFeatures, StateSource, StepEvidence, StorageMode,
+            TraceDisplayPolicy, decide_recovery, plan_trace_recovery,
+        };
+        let plan = plan_trace_recovery(&RecoveryContext {
+            mode: CheckMode::Bfs,
+            storage: StorageMode::Exact,
+            engine_states: StateSource::HeldState,
+            features: SpecFeatures::default(),
+            failure: TraceFailure::Invariant(InvariantSite::Successor(ExpandedState::Initial)),
+            display: TraceDisplayPolicy::Full,
+        });
+        let last = |final_step| PassEvidence {
+            final_step,
+            ..PassEvidence::NOT_REQUIRED
+        };
+        let seen = RecoveryObservation {
+            path: PathEvidence::SearchStates,
+            effects: EffectEvidence::ReplayedAsTlc,
+            first: last(StepEvidence::FailsLikeTlc(first)),
+            second: PassEvidence::NOT_REQUIRED,
+        };
+        let decided = decide_recovery(&plan, seen);
+        warpspec_interp::RecoveredTrace {
+            decided: decided.with_worker(last(worker)).unwrap_or(decided),
+            rebuild_error: None,
+        }
+    }
+
+    #[test]
+    fn a_step_tlc_cannot_rebuild_stays_in_the_json_trace() {
+        use warpspec_abi::RaisedKind;
+        use warpspec_abi::trace_recovery::StepEvidence::{Clean, FailsLikeTlc};
+        use warpspec_interp::{AliasedTrace, DisplayKind, DisplayRow, ShownState};
+        let state = |x: u32| json!({"vars":{"x":x},"tla":{"x":x.to_string()}});
+        let missed = RecoveryFailureKind::NullSuccessor;
+        let raised = RecoveryFailureKind::EvalFault(RaisedKind::Module);
+        for (first, worker, name, kept) in [
+            (missed, FailsLikeTlc(missed), "null_successor", true),
+            (missed, Clean, "recovered_null", true),
+            (raised, Clean, RaisedKind::Module.as_wire(), false),
+        ] {
+            let mut trace = Trace {
+                recovery: Some(rebuilt(first, worker)),
+                text: "raw".into(),
+                json: json!({"trace":[state(0), state(1)]}),
+            };
+            assert_eq!(rebuild_error(&trace), Some(name));
+            let original = trace.clone();
+            let mut rows = |alias, scheduled| {
+                let done = prepare_rows(
+                    &mut Verdict::Deadlock,
+                    Some(&mut trace),
+                    alias,
+                    scheduled,
+                    true,
+                );
+                (done.is_ok(), trace.json.clone())
+            };
+            assert_eq!(rows(None, 1), (kept, original.json.clone()), "{name}");
+            assert_eq!(rows(None, 2), (true, original.json.clone()), "{name}");
+            assert_eq!(rows(None, 3), (false, original.json.clone()), "{name}");
+            // the state TLC does not print keeps its own variables
+            let alias = AliasedTrace {
+                name: "Show".into(),
+                rows: vec![DisplayRow {
+                    kind: DisplayKind::Record,
+                    shown: ShownState {
+                        text: "count = 3".into(),
+                        vars: json!({"count":3}),
+                        tla: json!({"count":"3"}),
+                    },
+                }],
+            };
+            let (done, shown) = rows(Some(&alias), 1);
+            assert_eq!(done, kept, "{name}");
+            if kept {
+                assert_eq!(shown["trace"][0]["vars"], json!({"count":3}), "{name}");
+                assert_eq!(shown["trace"][0]["unaliased"], state(0), "{name}");
+                assert_eq!(shown["trace"][1], state(1), "{name}");
+            } else {
+                assert_eq!(shown, original.json, "{name}");
+            }
+        }
     }
 
     /// The exit a verdict answers with, which every verdict here has

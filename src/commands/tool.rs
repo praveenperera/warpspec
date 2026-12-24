@@ -1,6 +1,6 @@
 //! TLC's message stream, emitted only after report finalization
 use crate::progress::{Cadence, Render, Search, Tick, grouped};
-use crate::report::{Answer, Diff, Resolved};
+use crate::report::{Answer, Diff, Resolved, false_check, init_replay};
 use std::{
     fmt::Display,
     fs::File,
@@ -8,14 +8,14 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 use warpspec_abi::{
     check_order::KeepCallStack,
-    finalization::OutputEvent,
+    finalization::{CheckKind, OutputEvent},
     stop::StopKind,
     trace_recovery::{InvariantSite, TraceFailure},
     wire::{StopDisposition, StopTag},
@@ -76,18 +76,95 @@ pub(crate) struct UserFiles {
     pub(crate) last: PathBuf,
 }
 
+/// The `-userFile`s once opened. TLC empties each as it creates it, which waits here until the
+/// check answers or prints, so one that is refused leaves every file as it was
+struct OpenedFiles {
+    earlier: Vec<OpenedFile>,
+    last: OpenedFile,
+    /// Set once the files are this run's, emptied and ready for its prints
+    taken: OnceLock<()>,
+}
+
+struct OpenedFile {
+    path: PathBuf,
+    file: UserFile,
+    /// Whether opening it made the file
+    made: bool,
+}
+
+impl OpenedFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let made = File::create_new(path);
+        let (file, made) = match made {
+            Ok(file) => (file, true),
+            // a failure here is the open's own, which also reports why no file could be made
+            Err(_) => {
+                let mut options = File::options();
+                (
+                    options
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(path)?,
+                    false,
+                )
+            }
+        };
+        Ok(Self {
+            path: path.into(),
+            file: UserFile::new(file)?,
+            made,
+        })
+    }
+}
+
+impl OpenedFiles {
+    fn open(files: &UserFiles) -> io::Result<Self> {
+        let earlier = files.earlier.iter().map(|path| OpenedFile::open(path));
+        Ok(Self {
+            earlier: earlier.collect::<io::Result<_>>()?,
+            last: OpenedFile::open(&files.last)?,
+            taken: OnceLock::new(),
+        })
+    }
+
+    /// Makes the files this run's, emptied as TLC leaves them before it prints
+    fn take(&self) -> io::Result<&UserFile> {
+        if self.taken.get().is_none() {
+            for opened in self.earlier.iter().chain([&self.last]) {
+                opened.file.empty()?;
+            }
+            self.taken.get_or_init(|| ());
+        }
+        Ok(&self.last.file)
+    }
+}
+
+impl Drop for OpenedFiles {
+    fn drop(&mut self) {
+        if self.taken.get().is_some() {
+            return;
+        }
+        for opened in self.earlier.iter().chain([&self.last]) {
+            if opened.made {
+                // one that stays is empty, which no reader takes for prints
+                let _ = std::fs::remove_file(&opened.path);
+            }
+        }
+    }
+}
+
 /// Where the spec's prints go
 enum UserLog {
     /// No `-userFile`: standard output
     Console,
-    /// `-userFile`s not created yet, as a command that stops before it runs leaves them
+    /// `-userFile`s not opened yet, as a command that stops before it runs leaves them
     /// untouched
     Named(UserFiles),
-    /// The last `-userFile`, created
-    Open(UserFile),
+    Open(OpenedFiles),
 }
 
-/// Where a command's prints go once its `-userFile`s are created
+/// Where a command's prints go once its `-userFile`s are open
 pub(crate) enum UserOutput {
     Console,
     File,
@@ -102,8 +179,15 @@ enum UserFile {
 }
 
 impl UserFile {
-    fn create(path: &Path) -> io::Result<Self> {
-        let file = File::create(path)?;
+    /// Empties a regular file
+    fn empty(&self) -> io::Result<()> {
+        match self {
+            Self::Regular(file) => file.set_len(0),
+            Self::Stream(_) => Ok(()),
+        }
+    }
+
+    fn new(file: File) -> io::Result<Self> {
         Ok(if file.metadata()?.is_file() {
             Self::Regular(file)
         } else {
@@ -191,7 +275,7 @@ impl Transcript<'_> {
     /// Commits the check's other writes with the prints the `-userFile` has yet to take,
     /// which a regular file keeps only when `commit` succeeds
     pub(crate) fn commit_user(&self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-        let UserLog::Open(file) = &self.printer.user else {
+        let UserLog::Open(files) = &self.printer.user else {
             return commit();
         };
         let prepared = &self.prepared;
@@ -206,7 +290,7 @@ impl Transcript<'_> {
                 _ => None,
             }))
             .skip(live.unwrap_or(0));
-        file.write(prints, commit)
+        files.take()?.write(prints, commit)
     }
 
     pub(crate) fn emit(self) -> ExitCode {
@@ -269,16 +353,15 @@ impl Printer {
         };
         (Box::new(live), cadence)
     }
-    /// Creates the `-userFile`s, once the command has passed the checks that can stop it
-    /// before it runs, so a stopped command leaves them untouched
-    pub(crate) fn create_user_files(&mut self) -> Result<UserOutput, ExitCode> {
+    /// Opens the `-userFile`s, once the command has passed the checks that can stop it before
+    /// it runs, so one that names a file TLC could not create stops here
+    pub(crate) fn open_user_files(&mut self) -> Result<UserOutput, ExitCode> {
         let UserLog::Named(files) = &self.user else {
             return Ok(UserOutput::Console);
         };
-        let earlier: io::Result<Vec<_>> = files.earlier.iter().map(File::create).collect();
-        match earlier.and_then(|_| UserFile::create(&files.last)) {
-            Ok(file) => {
-                self.user = UserLog::Open(file);
+        match OpenedFiles::open(files) {
+            Ok(files) => {
+                self.user = UserLog::Open(files);
                 Ok(UserOutput::File)
             }
             Err(_) => Err(bad_command(
@@ -351,9 +434,19 @@ impl Printer {
         );
         ExitCode::from(code)
     }
-    fn write_user<'a>(&self, prints: impl IntoIterator<Item = &'a Vec<String>>) -> io::Result<()> {
+    /// Writes what the spec printed to the `-userFile`, which stays as it was where that is
+    /// nothing
+    fn write_user(&self, prints: &[Vec<String>]) -> io::Result<()> {
         match &self.user {
-            UserLog::Open(file) => file.write(prints, || Ok(())),
+            UserLog::Open(files) if !prints.is_empty() => files.take()?.write(prints, || Ok(())),
+            UserLog::Open(_) | UserLog::Console | UserLog::Named(_) => Ok(()),
+        }
+    }
+
+    /// Empties the `-userFile`s for a stop that is TLC's own
+    fn take_user_files(&self) -> io::Result<()> {
+        match &self.user {
+            UserLog::Open(files) => files.take().map(drop),
             UserLog::Console | UserLog::Named(_) => Ok(()),
         }
     }
@@ -378,7 +471,10 @@ impl Printer {
     ) -> ExitCode {
         if self.printed().head.is_none() {
             self.preamble();
-            if let Err(e) = self.write_user(prints) {
+            if let Err(e) = self
+                .take_user_files()
+                .and_then(|()| self.write_user(prints))
+            {
                 return self.write_fault(e);
             }
             self.start(&[], None);
@@ -399,6 +495,9 @@ impl Printer {
         message: &str,
     ) -> ExitCode {
         self.preamble();
+        if let Err(e) = self.take_user_files() {
+            return self.write_fault(e);
+        }
         let id = match site {
             warpspec_interp::NumeralSite::Cfg => {
                 self.opening(None);
@@ -415,6 +514,9 @@ impl Printer {
 
     pub(crate) fn config_error(&self, kind: ErrorKind, message: &str) -> ExitCode {
         self.preamble();
+        if let Err(e) = self.take_user_files() {
+            return self.write_fault(e);
+        }
         self.opening(None);
         self.stream.emit(kind.tlc_code(), 1, message);
         let code = StopKind::Config.exit_code();
@@ -436,7 +538,11 @@ impl Printer {
         }
         // a stop reports only what startup printed, which a live head already did
         let prints = prints.get(live.unwrap_or(0)..).unwrap_or_default();
-        if let Err(e) = self.write_user(prints) {
+        let taken = match kind {
+            StopKind::Spec => self.take_user_files(),
+            _ => Ok(()),
+        };
+        if let Err(e) = taken.and_then(|()| self.write_user(prints)) {
             return self.write_fault(e);
         }
         if self.simulation_seed.is_some() && kind != StopKind::Spec {
@@ -1044,6 +1150,9 @@ impl<'a> PreparedTranscript<'a> {
                     } else {
                         self.emit(1000, 1, "TLC could not recover the next state.");
                     }
+                    // TLC prints no state past the one it could not rebuild, though the trace the
+                    // search found may hold more
+                    rows.by_ref().for_each(drop);
                 }
                 OutputEvent::Checking => {
                     self.post_start = Some(self.events.len());
@@ -1454,9 +1563,11 @@ impl<'a> PreparedTranscript<'a> {
     fn stack(
         &mut self,
         verdict: &Verdict,
-        init: Option<&InitDiagnostic>,
+        init: Option<&'a InitDiagnostic>,
         replay: Option<&EvaluationDiagnostic>,
     ) {
+        // an Init that raised prints again before TLC reports the stack it placed
+        self.prints(init_replay(verdict, init));
         let diagnostic = match verdict {
             Verdict::NextError {
                 message,
@@ -1552,9 +1663,12 @@ impl<'a> PreparedTranscript<'a> {
         match &p.held {
             PostconditionHeld::True => {}
             PostconditionHeld::False => self.emit(
-                2404,
+                match p.kind {
+                    CheckKind::Possible => 2780,
+                    CheckKind::Postcondition | CheckKind::TraceDump => 2404,
+                },
                 1,
-                format_args!("Postcondition {} at {} is false.", p.name, p.at),
+                false_check(p),
             ),
             PostconditionHeld::Failed { message, .. } => self.nested(
                 2405,
@@ -2076,7 +2190,6 @@ fn utc(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_abi::finalization::CheckKind;
 
     fn prepare(
         verdict: &Verdict,
@@ -2101,7 +2214,7 @@ mod tests {
     fn a_failed_commit_keeps_what_the_user_file_already_held() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("prints.log");
-        let user = UserFile::create(&path).unwrap();
+        let user = UserFile::new(File::create(&path).unwrap()).unwrap();
         let line = |s: &str| vec![vec![s.to_owned()]];
         let text = || std::fs::read_to_string(&path).unwrap();
 

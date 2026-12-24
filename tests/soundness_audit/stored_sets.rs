@@ -549,11 +549,11 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
 /// against that set in Next (`LazyNext`) and in the CONSTRAINT (`LazyConstraint`), exit 75,
 /// where going on took the `ELSE` branch to an integer past 32 bits (exit 255). TLC's ALIAS
 /// (`LazyAlias`) finds `{} \in s` and prints `x = TRUE` (exit 12), where going on reached
-/// the `Assert`: it refuses the ALIAS and prints the variables. The same holds where the
-/// first check that fails raises TLC's error: testing the model value `m` against `SUBSET {1}`
-/// in Next (`SubsetNext`) and in the CONSTRAINT (`SubsetConstraint`) raises it in TLC (exit
-/// 75), before the `ELSE` branch's overflow. A VIEW (`ViewSubset`) lists a set read from a
-/// variable, as TLC prints it once fingerprinted. TLC 2.19's answers, from `tla2tools.jar`
+/// the `Assert`. The same holds where the first check that fails raises TLC's error: testing
+/// the model value `m` against `SUBSET {1}` in Next (`SubsetNext`) and in the CONSTRAINT
+/// (`SubsetConstraint`) raises it in TLC (exit 75), before the `ELSE` branch's overflow. A
+/// VIEW (`ViewSubset`) lists a set read from a variable, as TLC prints it once fingerprinted.
+/// TLC 2.19's answers, from `tla2tools.jar`
 #[test]
 fn an_evaluation_over_a_printed_state_stops_where_the_model_does() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -628,20 +628,8 @@ A == [v |-> v, x |-> IF {} \in s THEN TRUE ELSE Assert(FALSE, "unexpected")]"#
         assert_eq!(v["result"], "violation", "{at}: {v}");
         let trace = v["trace"].as_array().expect("trace");
         assert_eq!(trace.len(), 2, "{at}: {v}");
-        if tier0_on(at) {
-            // tier 0 passes no stored_sets record, so the ALIAS reads the printed set listed
-            // and computes TLC's exact aliased state (`x = TRUE`)
-            assert!(v["alias"]["error"].is_null(), "{at}: {v}");
-            assert_eq!(trace[1]["tla"], json!({"v": "1", "x": "TRUE"}), "{at}: {v}");
-        } else {
-            let why = v["alias"]["error"].as_str().unwrap_or_default();
-            assert!(why.contains("stops on its own limit"), "{at}: {v}");
-            assert_eq!(
-                trace[1]["tla"],
-                json!({"v": "1", "s": "{{}, {1}, {2}}"}),
-                "{at}: {v}"
-            );
-        }
+        assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+        assert_eq!(trace[1]["tla"], json!({"v": "1", "x": "TRUE"}), "{at}: {v}");
     });
 
     let name = "ViewSubset";

@@ -44,7 +44,7 @@ use warpspec_interp::{
 
 use crate::cache::key::Sources;
 use crate::dispatch::{CheckEffects, Path};
-use crate::report::{self, Completion};
+use crate::report::{self, Completion, Outrun};
 use crate::request::{Backend, Cpu, Request};
 use crate::runner::runtime::Probe;
 
@@ -239,6 +239,34 @@ impl Found {
     }
 }
 
+/// How a probe that ended with `why` left the check to its compiled pipeline
+fn outrun(why: &ProbeFailure) -> Outrun {
+    fn limit(stop: &Stop) -> bool {
+        match stop {
+            Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
+            Stop::Startup { stop, .. } => limit(stop),
+            Stop::Unsupported(_)
+            | Stop::MaybeEval(_)
+            | Stop::Fault(_)
+            | Stop::InvariantLevel { .. }
+            | Stop::Spec(_)
+            | Stop::NumberTooBig { .. }
+            | Stop::Config(_)
+            | Stop::ConfigFile(..)
+            | Stop::MissingNext
+            | Stop::ConstantCheck { .. } => false,
+        }
+    }
+    match why {
+        ProbeFailure::Reuse(why) => {
+            Outrun::Declined(format!("the check needs what a probe may not do: {why:?}"))
+        }
+        ProbeFailure::Cancelled => Outrun::Promoted("the check gave the probe up".into()),
+        ProbeFailure::Stopped(stop) if limit(stop) => Outrun::Promoted(stop.message().into()),
+        ProbeFailure::Stopped(stop) => Outrun::Declined(stop.message().into()),
+    }
+}
+
 /// Tier 0's probe for one check, from its start until the check adopts its answer through the
 /// check's one effect gate or gives it up. Dropping the race gives the probe up
 pub(crate) struct Race {
@@ -275,7 +303,7 @@ impl Race {
             Ok(result) => result,
             // still running past its head start, it races the native build
             Err(RecvTimeoutError::Timeout) => return None,
-            Err(RecvTimeoutError::Disconnected) => return self.lost(),
+            Err(RecvTimeoutError::Disconnected) => return self.lost(output),
         };
         self.settle(result, Path::Interpreter, output)
     }
@@ -287,20 +315,29 @@ impl Race {
         match running.answer.try_recv() {
             Ok(result) => self.settle(result, Path::Interpreter, output),
             Err(TryRecvError::Empty) => {
-                self.give_up();
+                self.promote(output);
                 None
             }
-            Err(TryRecvError::Disconnected) => self.lost(),
+            Err(TryRecvError::Disconnected) => self.lost(output),
         }
     }
 
     /// The compiled pipeline declined the spec for `why`, which the interpreter answers: what
-    /// the probe found once it ends, none where it found nothing
+    /// the probe found once it ends, none where it found nothing. A check that shows progress
+    /// waits no longer than its first report takes, since only its own run gives counts
     pub(crate) fn fallback(&mut self, why: &str, output: &mut report::Output) -> Option<Settled> {
         let running = self.probe.as_ref()?;
-        match running.answer.recv() {
+        let ended = match output.first_report() {
+            Some(first) => running.answer.recv_timeout(first),
+            None => (running.answer.recv()).map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match ended {
             Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
-            Err(_) => self.lost(),
+            Err(RecvTimeoutError::Timeout) => {
+                self.give_up();
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => self.lost(output),
         }
     }
 
@@ -316,6 +353,14 @@ impl Race {
         let Running {
             started, inputs, ..
         } = self.probe.take()?;
+        // stands unless the check adopts the probe's answer
+        output.outrun(
+            match &result {
+                Ok(_) => Outrun::Declined("the check could not adopt the probe's answer".into()),
+                Err(why) => outrun(why),
+            },
+            started,
+        );
         let found = Found::of(result)?;
         // the probe loaded the spec apart from the check's own run, so its finding stands only
         // where no source changed while either loaded it
@@ -334,12 +379,23 @@ impl Race {
     }
 
     /// The probe's thread ended without an answer
-    fn lost(&mut self) -> Option<Settled> {
-        self.probe = None;
+    fn lost(&mut self, output: &mut report::Output) -> Option<Settled> {
+        let running = self.probe.take()?;
+        let why = "the probe ended without an answer".into();
+        output.outrun(Outrun::Declined(why), running.started);
         None
     }
 
-    /// Gives the probe up, as a search the check runs elsewhere starts, such as a GPU's
+    /// Gives the probe up as the search that answers the check starts, compiled or on a GPU
+    pub(crate) fn promote(&mut self, output: &mut report::Output) {
+        if let Some(running) = &self.probe {
+            let why = "still searching when the compiled model was ready".into();
+            output.outrun(Outrun::Promoted(why), running.started);
+        }
+        self.give_up();
+    }
+
+    /// Gives up a probe the check has no use for, whatever it would find
     pub(crate) fn give_up(&mut self) {
         if let Some(running) = self.probe.take() {
             running.cancel.cancel();

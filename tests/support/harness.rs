@@ -246,9 +246,10 @@ pub fn json(o: &Output) -> Value {
     Value::Object(report)
 }
 
-/// distinct, generated and depth from a JSON report
+/// distinct, generated and depth from a JSON report that gives an answer, where its search
+/// finished or where a failure stopped it
 pub fn counts(v: &Value) -> (u64, u64, u64) {
-    let s = &v["stats"];
+    let s = closing(v);
     (
         s["distinct"].as_u64().expect("distinct"),
         s["generated"].as_u64().expect("generated"),
@@ -405,7 +406,28 @@ pub fn wait_for_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
     }
 }
 
-/// The only counts in a continued report that stopped on a failure
+/// The totals a check that gives an answer closed with: its statistics where the search
+/// finished, else the counts where a failure stopped it
+pub fn closing(v: &Value) -> &Value {
+    if v["stats"].is_null() {
+        continued_stop(v)
+    } else {
+        &v["stats"]
+    }
+}
+
+/// The kind of a typed refusal: `generation` where startup or the compiler refused the spec,
+/// even if the interpreter then refused it too, and `runner` where an engine the report names
+/// had begun its search
+pub fn refusal_kind(v: &Value) -> &'static str {
+    if v["cpu_backend"].is_null() || v["tier0"]["outcome"] == "refused" {
+        "generation"
+    } else {
+        "runner"
+    }
+}
+
+/// The only counts in a report that stopped on a failure, continued or not
 pub fn continued_stop(v: &Value) -> &Value {
     assert!(v["stats"].is_null(), "{v}");
     match (&v["compiled_bfs"], &v["stopped_bfs"]) {

@@ -198,8 +198,12 @@ Pos == <<x, y>>
         v
     }
 
+    /// The totals of a finished search, or those where a failure stopped the compiled one
     fn counts(v: &Value) -> Value {
-        let s = &v["stats"];
+        let s = match &v["stats"] {
+            Value::Null => &v["compiled_bfs"],
+            stats => stats,
+        };
         json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
     }
 
@@ -530,6 +534,17 @@ Safe == d < 12
         assert_eq!(totals(&out.totals), (25, 16, 7));
         assert_eq!(out.device, gpu().name());
         assert!(compact::run(&model, &compact_options(1024, None)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(dir.path(), "Steps", STEPS, STEPS_CFG);
+        let v = json_of(&mut cli(&spec, dir.path()), 1);
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            "{v}"
+        );
+        assert!(v["stats"].is_null(), "{v}");
     }
 
     /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps

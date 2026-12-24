@@ -810,7 +810,8 @@ impl SuiteStop {
                 StopDisposition::InitEncoding
                 | StopDisposition::Unsupported
                 | StopDisposition::Unsettled,
-            ) => true,
+            )
+            | StopTag::Declined => true,
             // older releases gave their refusals these kinds without a reason
             StopTag::Kind(StopKind::Usage | StopKind::Runner) => match policy {
                 CorpusPolicy::Strict => false,
@@ -842,7 +843,7 @@ impl SuiteStop {
             return false;
         }
         match self.0 {
-            // the kind older releases gave a refusal, which no current stop has
+            // the bare kind older releases gave a refusal, where current ones add the reason
             StopTag::Kind(StopKind::Generation) => return true,
             // the one capacity stop the rules may allow, for a parallel replay
             StopTag::Kind(StopKind::RecountLimit) => return recount,
@@ -4475,6 +4476,7 @@ mod tests {
             ("runner:unsupported", true, true, true),
             ("runner:unsettled", false, true, true),
             ("generation:init_encoding", true, true, true),
+            ("generation:unsupported", true, true, true),
             ("runner:fault", false, false, false),
         ] {
             let stop = SuiteStop::parse(label).unwrap();

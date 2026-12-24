@@ -13,8 +13,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use harness::{
-    AUTO_COLD, SelectCpu, cache_dir, counts, gen_cmd, json, repo, run, stdout, target, tier0,
-    warpspec,
+    AUTO_COLD, SelectCpu, cache_dir, closing, counts, gen_cmd, json, repo, run, stdout, target,
+    tier0, warpspec,
 };
 
 #[test]
@@ -396,7 +396,7 @@ fn a_model_that_writes_registers_is_never_searched_out_of_order() {
     ] {
         declined_then_answered(
             spec,
-            ("runner", "the compilation is granted no effects"),
+            ("generation", "the compilation is granted no effects"),
             0,
             want,
         );
@@ -530,7 +530,7 @@ fn a_printing_model_is_never_spilled_out_of_order() {
     // Next's PrintT calls ahead of Inv's PrintT calls
     let v = declined_then_answered(
         "tests/specs/SpillPrint.tla",
-        ("runner", "identity-sensitive"),
+        ("generation", "identity-sensitive"),
         0,
         (5, 5, 3),
     );
@@ -728,7 +728,7 @@ fn a_register_writers_successor_is_checked_as_next_generates_it() {
     // checked before Next goes on, which TLC does and a table with no room for it would not
     let v = declined_then_answered(
         "tests/specs/RegisterRoom.tla",
-        ("runner", "TLCGet reads TLC's registers"),
+        ("generation", "TLCGet reads TLC's registers"),
         12,
         (17, 17, 2),
     );
@@ -742,7 +742,7 @@ fn inits_later_error_stops_the_check() {
     // 75): a compiled search keeps the states Init made and must not expand Next from them
     let v = declined_then_answered(
         "tests/specs/tlc/InitFaultPasses.tla",
-        ("runner", "an Init that stops with an error"),
+        ("generation", "an Init that stops with an error"),
         75,
         (1, 1, 1),
     );
@@ -3805,11 +3805,24 @@ fn recursion_walking_state_data_matches_tlc() {
     assert_eq!(counts(&v), (36, 469, 3));
 }
 /// The VIEW fails on Init's second state (ViewEvalErrorInit), or on its first, so that no
-/// initial state is kept (ViewEvalErrorNat): TLC's exit 75, named for the view rather than for
-/// a successor's encoding, which wider ints cannot fix
+/// initial state is kept (ViewEvalErrorNat): TLC's exit 75, message and counts
 #[test]
 fn view_error_on_an_initial_state_exits_75() {
-    for cfg in ["ViewEvalErrorInit", "ViewEvalErrorNat"] {
+    for (cfg, backend, message, tlc) in [
+        (
+            "ViewEvalErrorInit",
+            "rustc",
+            "Attempted to apply function:\n(0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)\n\
+             to argument 4, which is not in the domain of the function.",
+            (1, 2, 1),
+        ),
+        (
+            "ViewEvalErrorNat",
+            AUTO_COLD,
+            "TLC has found a state in which the value of a variable contains Nat",
+            (0, 1, 1),
+        ),
+    ] {
         let out = run(&[
             "check",
             "specs/regress/ViewEvalError.tla",
@@ -3817,16 +3830,14 @@ fn view_error_on_an_initial_state_exits_75() {
             "--cpu",
             "--json",
             "--cpu-backend",
-            "rustc",
+            backend,
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{cfg}: {v}");
         assert_eq!(v["result"], "error", "{cfg}");
-        assert_eq!(v["error"]["kind"], "view_evaluation", "{cfg}");
-        assert_eq!(
-            v["error"]["message"], "Error: Evaluating the cfg's VIEW on an initial state failed.",
-            "{cfg}"
-        );
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{cfg}");
+        assert_eq!(v["error"]["message"], message, "{cfg}");
+        assert_eq!(counts(&v), tlc, "{cfg}: {v}");
         assert!(
             !v["error"]["hint"].to_string().contains("--int-bits"),
             "{cfg}: {v}"
@@ -4203,13 +4214,11 @@ fn view_specs_match_tlc_on_every_backend() {
         .map(|(a, x, y, h)| (a.into(), x.into(), y.into(), h.into()));
         assert_eq!(steps, want, "{backend}: {v}");
 
-        // an error evaluating the view stops where TLC does: after Init, or on a successor,
-        // where the model cannot tell TLC's error from its own limit and so stops on it (exit
-        // 1); an invariant an initial state before the failing view violates comes first
+        // an error evaluating the view stops where TLC does, after Init or on a successor; an
+        // invariant an initial state before the failing view violates comes first
         for (cfg, code, kind) in [
-            ("ViewEvalErrorInit", 75, Some("view_evaluation")),
-            ("ViewEvalErrorNat", 75, Some("view_evaluation")),
-            ("ViewEvalError", 1, Some("encoding_overflow")),
+            ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+            ("ViewEvalError", 75, Some("next_evaluation")),
             ("ViewEvalErrorInitInv", 12, None),
         ] {
             let cfg_path = format!("specs/regress/{cfg}.cfg");
@@ -4250,7 +4259,7 @@ fn view_specs_match_tlc_on_every_backend() {
         .concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "view_evaluation", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
     }
 }
 
@@ -4278,7 +4287,6 @@ fn view_collapses_states_with_one_view() {
         )
     );
     assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert!(v["notes"].to_string().contains("VIEW"), "{v}");
     // a cold check on the default backend runs the VIEW on the tier-0 interpreter, with
     // TLC's counts
     let v = json(
@@ -5962,9 +5970,9 @@ State 6: <Send>
     }
 
     #[test]
-    fn gpu_trace_limit_counts_every_copy_of_a_successor() {
-        // TLC counts x' = 1 once for each i, so the level holds three successors before
-        // they are deduplicated, and the CPU runner needs a limit of 3 to keep them
+    fn a_trace_past_its_limit_is_left_out_of_a_gpu_answer() {
+        // the limit counts the trace's own states, not the three copies of x' = 1 its last
+        // level generates
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             dir.path().join("Repeats.tla"),
@@ -5979,28 +5987,20 @@ State 6: <Send>
         let spec = dir.path().join("Repeats.tla");
         let spec = spec.to_str().expect("utf-8 temp dir");
 
-        let short = run(&["check", spec, "--gpu", "--json", "--trace-limit", "2"]);
+        let short = run(&["check", spec, "--gpu", "--json", "--trace-limit", "1"]);
         assert_eq!(short.status.code(), Some(12), "{}", stdout(&short));
         let v = json(&short);
         assert_eq!(v["backend"], "metal");
         assert!(v["trace"].is_null(), "{v}");
         let notes = v["notes"].as_array().expect("notes");
         assert!(
-            notes.iter().any(|note| note.as_str().is_some_and(|s| {
-                s.starts_with("the GPU trace search could not settle")
-                    && s.contains("passed --trace-limit (2 states)")
-                    && s.ends_with("the CPU runner settles it")
-            })),
-            "{v}"
-        );
-        assert!(
             notes.contains(&Value::from(
-                "no counterexample trace: the trace search passed --trace-limit (2)"
+                "no counterexample trace: trace exceeds --trace-limit"
             )),
             "{v}"
         );
 
-        let enough = run(&["check", spec, "--gpu", "--json", "--trace-limit", "3"]);
+        let enough = run(&["check", spec, "--gpu", "--json", "--trace-limit", "2"]);
         assert_eq!(enough.status.code(), Some(12), "{}", stdout(&enough));
         let v = json(&enough);
         let steps = v["trace"].as_array().expect("trace");
@@ -11183,7 +11183,7 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
     ]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(75), "{v}");
-    assert_eq!(v["error"]["kind"], "view_evaluation", "{v}");
+    assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
     // the plain search's verdict, TLC's: Live holds, and Settles fails
@@ -13809,7 +13809,7 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(12), "{sizing:?}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{sizing:?}: {v}");
             assert_eq!(counts(&v), (4397, 4397, 2), "{sizing:?}: {v}");
-            assert_eq!(v["stats"]["queue"], 3796, "{sizing:?}: {v}");
+            assert_eq!(closing(&v)["queue"], 3796, "{sizing:?}: {v}");
             let trace: Vec<_> = v["trace"]
                 .as_array()
                 .expect("a trace")
@@ -13889,7 +13889,7 @@ mod runtime_builtins {
         );
         // TLC 2026.11.28 stops at 8 generated, 8 distinct, 0 queued, depth 8
         assert_eq!(counts(&v), (8, 8, 8), "{v}");
-        assert_eq!(v["stats"]["queue"], 0, "{v}");
+        assert_eq!(closing(&v)["queue"], 0, "{v}");
         declines("RuntimeLevelBound", &[], Decline::RegisterOrder);
 
         let cfg = ["specs/regress/RuntimeLevelBoundCon.cfg"];

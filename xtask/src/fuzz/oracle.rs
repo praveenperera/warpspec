@@ -1148,18 +1148,17 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             CpuBackend::Jit | CpuBackend::Rustc => true,
         };
     run.before_stop = report.invariants_before_stop;
-    let totals = if run.before_stop.is_some() {
-        match (&raw["compiled_bfs"], &raw["stopped_bfs"]) {
-            (v @ Value::Object(_), Value::Null) | (Value::Null, v @ Value::Object(_)) => v,
-            _ => {
-                return Run::new(
-                    Outcome::Fault,
-                    "missing or ambiguous interrupted search counts",
-                );
-            }
+    // a failure that stopped the search leaves its counts under who counted them, one alone
+    let totals = match (&raw["stats"], &raw["compiled_bfs"], &raw["stopped_bfs"]) {
+        (Value::Null, v @ Value::Object(_), Value::Null)
+        | (Value::Null, Value::Null, v @ Value::Object(_)) => v,
+        (v, Value::Null, Value::Null) if run.before_stop.is_none() => v,
+        _ => {
+            return Run::new(
+                Outcome::Fault,
+                "missing or ambiguous interrupted search counts",
+            );
         }
-    } else {
-        &raw["stats"]
     };
     run.evidence = match Evidence::warpspec(raw, totals) {
         Ok(evidence) => evidence,

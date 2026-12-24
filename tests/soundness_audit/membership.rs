@@ -1351,7 +1351,11 @@ Inv == [i \in 2..1 |-> x] \notin [a: {0}]
         let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"],
+            crate::harness::refusal_kind(&v),
+            "{backend}: {v}"
+        );
         assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
         assert!(
             v["stats"].is_null() && v["trace"].is_null(),

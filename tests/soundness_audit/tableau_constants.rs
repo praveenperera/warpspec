@@ -446,7 +446,11 @@ fn xs(trace: &Value) -> Vec<i64> {
 pub(super) fn refused(code: Option<i32>, v: &Value, at: &str) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
-    assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+    assert_eq!(
+        v["error"]["kind"],
+        crate::harness::refusal_kind(v),
+        "{at}: {v}"
+    );
     assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
     for field in [
         "stats",

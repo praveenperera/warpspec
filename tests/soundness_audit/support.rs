@@ -382,7 +382,7 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::Unsupported => {
             assert_eq!(code, Some(1), "{at}");
             assert_eq!(v["result"], "stopped", "{at}");
-            assert_eq!(v["error"]["kind"], "runner", "{at}");
+            assert_eq!(v["error"]["kind"], crate::harness::refusal_kind(&v), "{at}");
             assert_eq!(v["error"]["reason"], "unsupported", "{at}");
             for answer in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
                 assert!(v[answer].is_null(), "{answer} is part of an answer: {at}");

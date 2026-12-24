@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A failure that stops the search puts its counts in `stopped_bfs` (interpreter) or `compiled_bfs` (compiled search) of `--json` and leaves `stats` null, as in 0.4.0. `tier0`, `model`, `timings.generate_s` and `timings.build_s` are filled in again.
+- A spec refused before any search ran, at startup or by the compiler, stops with `error.kind: "generation"` again. `runner` now names only a stop by the engine that ran the search.
+- `--compact` under a `VIEW` is refused before the search.
+- `--trace-limit N` works without `--continue` again. A trace longer than N states is left out, and the report says so.
+- An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780 under `warpspec tlc -tool`, instead of the text of a false `POSTCONDITION`.
+- `warpspec tlc -userFile` leaves the file as it was when the check is refused. It was emptied before.
+- Live progress shows the interpreter's counts soon after the compiler declines a spec. The search could run to its end with no progress before.
+- `check --json` names in `trace_rebuild` the error TLC meets when it rebuilds the last step, also under `--no-trace`.
+- When Init fails, `prints` and `warpspec tlc` include what Init prints as TLC evaluates it again to place the error.
+- `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`, and left out the effects of evaluating it again.
 - `--dump-trace-json` and `--dump-trace-tla` write a file whole or not at all. A check stopped by a failed write leaves what the path held before, with no partial file.
 - `--simulate`, `--generate` and `--replay` run on Metal and CUDA again. A seed gives the same behaviors, counts and counterexample as on the CPU. Automatic selection tries the GPU first, and `--gpu` stops with the reason if it cannot walk the model.
 - Temporal checks under active `SYMMETRY` use the full graph and keep reduced safety counts. The former orbit-check option is a usage error. With `VIEW` as well, use `--skip-liveness` for safety alone. The JSON `symmetry_liveness` object no longer lists unsafe alternatives.

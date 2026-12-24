@@ -398,7 +398,7 @@ fn assignment_enumeration_conditional_keeps_the_selected_walk() {
         if matches!(backend, "jit" | "rustc") {
             assert_eq!(code, Some(1), "{backend}: {v}");
             assert_eq!(v["result"], "stopped", "{backend}: {v}");
-            assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
             assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
             assert!(v["stats"].is_null(), "{backend}: {v}");
         } else {

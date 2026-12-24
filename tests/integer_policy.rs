@@ -1,5 +1,8 @@
 //! One signed integer policy from config loading through trace and postcondition evaluation
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use serde_json::Value;
 use std::{fs, process::Command};
 
@@ -325,9 +328,9 @@ fn runtime_integer_limits_in_next_and_invariant() {
                         },
                         "{v}"
                     );
-                    assert_eq!(v["stats"]["distinct"], 2, "{v}");
+                    assert_eq!(harness::closing(v)["distinct"], 2, "{v}");
                     assert_eq!(
-                        v["stats"]["generated"],
+                        harness::closing(v)["generated"],
                         if invariant { 2 } else { 3 },
                         "{v}"
                     );
@@ -413,7 +416,7 @@ fn wide_fingerprint_interval_has_a_policy_specific_outcome() {
     java_check("TLCExt", expr, false, 1);
     let v = java_check("TLCExt", expr, true, 75);
     assert_eq!(v["result"], "error", "{v}");
-    assert_eq!(v["stats"]["generated"], 0, "{v}");
+    assert_eq!(v["stopped_bfs"]["generated"], 0, "{v}");
 }
 
 #[test]
@@ -453,14 +456,19 @@ Next == UNCHANGED x
 #[test]
 fn bag_counts_and_set_sizes_use_the_selected_range() {
     for (expr, tlc, math_stop, tlc_stop) in [
-        ("BagCardinality(<<2147483647, 1>>)", 255, "runner", "runner"),
+        (
+            "BagCardinality(<<2147483647, 1>>)",
+            255,
+            "generation",
+            "generation",
+        ),
         (
             "CopiesIn(1, <<2147483647>> (+) <<1>>)",
             255,
-            "runner",
-            "runner",
+            "generation",
+            "generation",
         ),
-        ("Cardinality(0..2147483647)", 75, "runner", "capacity"),
+        ("Cardinality(0..2147483647)", 75, "generation", "capacity"),
         ("Cardinality(SUBSET (1..31))", 75, "capacity", "capacity"),
         (
             "Cardinality([1..31 -> BOOLEAN])",
@@ -479,7 +487,7 @@ fn bag_counts_and_set_sizes_use_the_selected_range() {
                 assert_eq!(v["error"]["kind"], kind, "{v}");
                 assert_eq!(v["result"], "stopped", "{v}");
                 assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
-                if kind == "runner" {
+                if kind == "generation" {
                     unsupported(v);
                 }
             } else if compat {
@@ -494,8 +502,8 @@ fn bag_counts_and_set_sizes_use_the_selected_range() {
                     },
                     "{v}"
                 );
-                assert_eq!(v["stats"]["generated"], 1, "{v}");
-                assert_eq!(v["stats"]["distinct"], 1, "{v}");
+                assert_eq!(v["stopped_bfs"]["generated"], 1, "{v}");
+                assert_eq!(v["stopped_bfs"]["distinct"], 1, "{v}");
                 assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
             } else {
                 assert_eq!(v["exit_code"], 0, "{expr} {v}");
@@ -549,9 +557,9 @@ Inv == IF y = 0 THEN x = 0 ELSE 2147483647 + 1 > 0
                 assert_eq!(trace.len(), length, "{v}");
                 assert_eq!(trace[length - 1]["pruned"], true, "{v}");
                 if length == 2 {
-                    assert_eq!(v["stats"]["distinct"], 1, "{v}");
-                    assert_eq!(v["stats"]["generated"], 2, "{v}");
-                    assert_eq!(v["stats"]["depth"], 1, "{v}");
+                    assert_eq!(harness::closing(v)["distinct"], 1, "{v}");
+                    assert_eq!(harness::closing(v)["generated"], 2, "{v}");
+                    assert_eq!(harness::closing(v)["depth"], 1, "{v}");
                     assert_eq!(trace[0]["vars"], serde_json::json!({"x":0, "y":0}), "{v}");
                 } else {
                     assert!(v["stats"].is_null(), "{v}");

@@ -555,7 +555,7 @@ impl Stopped {
             )
             | StopTag::Reason(StopDisposition::Fault) => Self::Fault,
             StopTag::Reason(StopDisposition::InitEncoding) => Self::InitEncoding,
-            StopTag::Reason(StopDisposition::Unsupported) => Self::Unsupported,
+            StopTag::Reason(StopDisposition::Unsupported) | StopTag::Declined => Self::Unsupported,
             StopTag::Reason(StopDisposition::Unsettled) => Self::Unsettled,
         }
     }
@@ -1085,7 +1085,7 @@ mod tests {
     fn a_reason_beside_another_kind_is_a_fault() {
         for (kind, reason, expected) in [
             ("runner", "unsupported", Stopped::Unsupported),
-            ("generation", "unsupported", Stopped::Fault),
+            ("generation", "unsupported", Stopped::Unsupported),
             ("usage", "unsupported", Stopped::Fault),
             ("runner", "unsettled", Stopped::Unsettled),
             ("generation", "unsettled", Stopped::Fault),

@@ -180,7 +180,7 @@ fn the_liveness_pass_reports_the_safety_failure_it_stops_at() {
 
 /// The report's distinct and generated counts
 fn totals(v: &Value) -> (u64, u64) {
-    let s = &v["stats"];
+    let s = crate::harness::closing(v);
     (
         s["distinct"]
             .as_u64()

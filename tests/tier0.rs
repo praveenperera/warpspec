@@ -1311,7 +1311,7 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
     .expect("run warpspec interp");
     let v = json(&forced);
     assert_eq!(forced.status.code(), Some(1), "SeqEmptyEq interp: {v}");
-    assert_eq!(v["error"]["kind"], "generation", "SeqEmptyEq interp: {v}");
+    assert_eq!(v["error"]["kind"], "runner", "SeqEmptyEq interp: {v}");
     for env in [None, Some(("WARPSPEC_TIER0_MAX_STATES", "0"))] {
         let mut cmd = tier0(&[
             "check",
@@ -1868,7 +1868,7 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
     .expect("run warpspec interp");
     let iv = json(&interp);
     assert_eq!(interp.status.code(), Some(1), "{iv}");
-    assert_eq!(iv["error"]["kind"], "generation", "{iv}");
+    assert_eq!(iv["error"]["kind"], "runner", "{iv}");
 
     let auto_json = tier0(&[
         "check",
@@ -2065,13 +2065,57 @@ fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
     let message = v["error"]["message"].as_str().expect("a message");
     assert!(message.contains("near its limit of 1536 MiB"), "{v}");
     // the default backend promotes the search, the generator refuses it, and the interpreter
-    // that checks it in the generator's place stops too, leaving the refusal standing
+    // that checks it in the generator's place stops too. It supports the spec, so the stop is
+    // for memory and not a refusal
     let (code, v) = check("auto");
     assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert_eq!(outcome(&v), "refused", "{v}");
-    let reason = v["tier0"]["reason"].as_str().expect("a reason");
-    assert!(reason.contains("near its limit of 1536 MiB"), "{v}");
+    assert_eq!(v["error"]["kind"], "capacity", "{v}");
+    assert!(v["error"]["reason"].is_null(), "{v}");
+    assert_ne!(outcome(&v), "refused", "{v}");
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("near its limit of 1536 MiB"), "{v}");
+}
+
+/// The compiler declines OneBig, and the interpreter that walks it instead has no room for a
+/// larger value than OneBig's. It supports the spec, so the stop is for memory and not a refusal
+#[cfg(target_os = "linux")]
+#[test]
+fn a_declined_walk_past_the_memory_it_may_hold_is_no_refusal() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let s = dir.path().join("OneBig.tla");
+    let read = |ext| std::fs::read_to_string(format!("{DIR}/OneBig.{ext}")).expect("read OneBig");
+    std::fs::write(s.with_extension("cfg"), read("cfg")).expect("write the cfg");
+    let walk = |backend: &str, entries: &str| {
+        std::fs::write(&s, read("tla").replace("2500000", entries)).expect("write the spec");
+        let path = s.to_str().expect("utf-8 temp dir");
+        let mut cmd = tier0(&["check", path, "--simulate", "--cpu", "--no-cache", "--json"]);
+        cmd.args([
+            "--num-traces",
+            "1",
+            "--depth",
+            "1",
+            "--cpu-backend",
+            backend,
+        ]);
+        // a walk maps the interpreter's whole 256 MiB stack, which must fit for it to start
+        harness::limit_address_space(&mut cmd, 1024 << 20);
+        let out = cmd.output().expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    // with room for the value, the walk the compiler declined is the interpreter's
+    let (code, v) = walk("auto", "2500000");
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(outcome(&v), "fallback", "{v}");
+    for backend in ["interp", "auto"] {
+        let (code, v) = walk(backend, "20000000");
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "capacity", "{backend}: {v}");
+        assert!(v["error"]["reason"].is_null(), "{backend}: {v}");
+        assert_ne!(outcome(&v), "refused", "{backend}: {v}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        // the value either nears the limit or fails to grow
+        assert!(message.contains(" MiB "), "{backend}: {v}");
+    }
 }
 
 /// Checks `name`, whose one state passes as TLC's does with 1 distinct state, 2 generated and

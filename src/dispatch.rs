@@ -12,6 +12,7 @@ use crate::{
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     process::ExitCode,
+    time::Instant,
 };
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
@@ -74,6 +75,8 @@ struct Plan {
     cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
     graph: Option<&'static str>,
+    /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
+    draws_graph: bool,
 }
 
 /// An option only a CPU search has, which keeps a check off the GPU
@@ -112,8 +115,11 @@ impl CpuOnly {
 }
 
 impl Plan {
-    fn interpreter(&self, decline: Option<&str>) -> Result<(), Stop> {
-        let reason = if matches!(self.storage.table, Keys::Compact(_))
+    /// Why the interpreter cannot search for this check whatever the spec, if anything
+    fn needs_compiled(&self) -> Option<&'static str> {
+        if self.storage.checkpoint.active() {
+            Some("checkpoint recovery requires a compiled CPU search")
+        } else if matches!(self.storage.table, Keys::Compact(_))
             || self.storage.spill.is_some()
             || self.storage.frontier.is_some()
         {
@@ -122,14 +128,20 @@ impl Plan {
             Some("WARPSPEC_LIVE_SPILL_RAM requires a compiled CPU search, whose graph can spill")
         } else {
             None
-        };
-        if let Some(reason) = reason {
-            return Err(Stop::Unsupported(match decline {
-                Some(why) => format!("{reason}. Compilation stopped because {why}"),
-                None => reason.into(),
-            }));
         }
-        Ok(())
+    }
+
+    /// Why no engine can check `ready`'s spec under these options, if anything
+    fn refuses(&self, ready: &ReadyRun<'_, LiveEffects>) -> Option<String> {
+        if matches!(self.storage.table, Keys::Compact(_)) && ready.has_view() {
+            return Some(warpspec_lir::meta::ViewMode::Compact.why().into());
+        }
+        (self.draws_graph && ready.has_alias()).then(|| {
+            "a DOT state graph under the cfg's ALIAS is not supported: TLC labels each node with \
+             the ALIAS's value, evaluating it once more for each state, and this graph holds the \
+             variables"
+                .into()
+        })
     }
 
     /// Whether an effect-free run of the interpreter beside this check can answer in its
@@ -139,8 +151,7 @@ impl Plan {
         matches!(r.mode, Mode::Bfs)
             && self.graph.is_none()
             && r.dumps.traces().next().is_none()
-            && !self.storage.checkpoint.active()
-            && self.interpreter(None).is_ok()
+            && self.needs_compiled().is_none()
     }
 }
 
@@ -172,17 +183,14 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint,
         checkpoint_interval,
         recover,
-        trace_limit,
+        // omits long traces from the report, which changes no search
+        trace_limit: _,
         build_only: _,
         gpu_report: _,
     } = &r.features;
     for (requested, flag) in [
         (*install_nvrtc, "--install-nvrtc"),
         (gpu_device.is_some(), "--gpu-device"),
-        (
-            trace_limit.is_some() && !matches!(r.mode, Mode::Continue),
-            "--trace-limit",
-        ),
     ] {
         if requested {
             return Err(Refusal::Feature(flag));
@@ -276,6 +284,11 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         spills_graph: false,
         cpu_only,
         graph,
+        draws_graph: r
+            .dumps
+            .state
+            .as_ref()
+            .is_some_and(|d| matches!(d.format, interp::DumpFormat::Dot { .. })),
     })
 }
 
@@ -314,7 +327,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     }
     // nothing shares the printer before its search starts
     if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
-        match tlc.create_user_files() {
+        match tlc.open_user_files() {
             Ok(crate::tlc::tool::UserOutput::Console) => {}
             // live progress writes startup's prints to it during the search
             Ok(crate::tlc::tool::UserOutput::File) => output.report_size_limit(),
@@ -374,6 +387,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let mut race = tier0::Race::begin(&r, plan.probed(&r), &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
+    output.reached(report::Stage::Startup);
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -397,7 +411,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 }
             }
             StartupOutcome::Ready(ready) => {
+                output.reached(report::Stage::Search);
                 startup_prints = ready.startup_prints();
+                if let Some(why) = plan.refuses(&ready) {
+                    race.give_up();
+                    return Ok(report::Completion::declined(why));
+                }
                 output.report_progress(&ready);
                 output.dfid = plan.depth.map(|bound| report::Dfid {
                     bound,
@@ -488,12 +507,12 @@ fn interpret(
     why: Option<String>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    if plan.storage.checkpoint.active() {
-        return Err(Stop::Unsupported(why.unwrap_or_else(|| {
-            "checkpoint recovery requires a compiled CPU search".into()
-        })));
+    if let Some(reason) = plan.needs_compiled() {
+        return Err(Stop::Unsupported(match why {
+            Some(why) => report::uncompiled(reason, &why),
+            None => reason.into(),
+        }));
     }
-    plan.interpreter(why.as_deref())?;
     output.start(why.map_or(Path::Interpreter, Path::Fallback));
     let mut counts = progress::Interpreter::start(output.tlc.as_ref().map(|t| t.framed()));
     let searched = ready.search_with(|c| counts.record(&c));
@@ -502,9 +521,27 @@ fn interpret(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
+/// Why a compiled CPU engine gives no answer the interpreter may give in its place
 enum Retry {
+    /// Refused before any of the model's code ran
+    Declined(String),
+    /// The runner's own refusal, once its code ran
     Unsupported(String),
     Limit(String),
+}
+
+/// What a check reports once the compiler declined its spec for `why` and the interpreter
+/// stopped with `stop`. The compiler's refusal stands where the interpreter also lacks what the
+/// check needs. Any other stop is the check's own, a limit or full memory too: the interpreter
+/// supports the spec, and more room could answer it
+pub(crate) fn neither(why: String, stop: Stop) -> Result<report::Completion, Stop> {
+    match stop {
+        Stop::Unsupported(reason) => Ok(report::Completion::Declined(report::Declined {
+            why,
+            interpreter: Some(report::Unanswered::Refused(reason)),
+        })),
+        stop => Err(stop),
+    }
 }
 
 enum Policy {
@@ -527,18 +564,30 @@ impl Policy {
         tier0: &mut tier0::Race,
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
-        let reason = match reason {
-            Retry::Unsupported(why) => Stop::Unsupported(why),
-            Retry::Limit(why) => Stop::Limit(why),
-        };
         if !self.permits_fallback() {
-            return Err(reason);
+            return match reason {
+                Retry::Declined(why) => Ok(report::Completion::declined(why)),
+                Retry::Unsupported(why) => Err(Stop::Unsupported(why)),
+                Retry::Limit(why) => Err(Stop::Limit(why)),
+            };
         }
-        let why = reason.message().into_owned();
+        let (why, uncompiled) = match reason {
+            Retry::Declined(why) => (why, true),
+            Retry::Unsupported(why) | Retry::Limit(why) => (why, false),
+        };
         if let Some(settled) = tier0.fallback(&why, output) {
             return settled;
         }
-        interpret(ready, plan, Some(why), output)
+        if uncompiled && let Some(reason) = plan.needs_compiled() {
+            return Ok(report::Completion::Declined(report::Declined {
+                why,
+                interpreter: Some(report::Unanswered::Barred(reason.into())),
+            }));
+        }
+        match interpret(ready, plan, Some(why.clone()), output) {
+            Err(stop) if uncompiled => neither(why, stop),
+            done => done,
+        }
     }
 }
 
@@ -565,6 +614,24 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
     }
 }
 
+/// The answer Init's states alone settle where the compiler declined the spec for `why`, which
+/// stands once every initial state passes
+fn initial_only(
+    ready: ReadyRun<'_, LiveEffects>,
+    why: String,
+    output: &mut report::Output,
+) -> Result<report::Completion, Stop> {
+    let (run, exit) = match ready.initial_only(why.clone()) {
+        Ok(found) => found,
+        Err(Stop::Unsupported(stop)) if stop == why => {
+            return Ok(report::Completion::declined(why));
+        }
+        Err(stop) => return neither(why, stop),
+    };
+    output.start(Path::Interpreter);
+    Ok(report::Completion::finished(run.finish(exit)?))
+}
+
 fn execute(
     ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
@@ -578,7 +645,7 @@ fn execute(
         Cpu::Interp => return interpret(ready, plan, None, output),
         // a compiled search hands its whole graph over once it ends, which costs memory for
         // every step, where the interpreter writes each step as it takes it
-        Cpu::Auto if plan.graph.is_some() && plan.interpreter(None).is_ok() => {
+        Cpu::Auto if plan.graph.is_some() && plan.needs_compiled().is_none() => {
             let why = plan.graph.map(|flag| {
                 let flag = if output.tlc.is_some() {
                     tlc_flag(flag)
@@ -594,7 +661,7 @@ fn execute(
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
     let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
-        policy.decline(ready, plan, Retry::Unsupported(why), tier0, output)
+        policy.decline(ready, plan, Retry::Declined(why), tier0, output)
     };
     if ready.continue_needs_interpreter() {
         return fallback(
@@ -616,22 +683,14 @@ fn execute(
         Ok(i) => i,
         Err(e) => return fallback(ready, e.to_string(), tier0, output),
     };
+    let generating = Instant::now();
     let mut package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
         Err(error) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
             DeclineReason::InitialEvaluation => {
-                let stop_past_init = if plan.storage.checkpoint.active() {
-                    Some("checkpoint recovery requires a compiled CPU search".to_string())
-                } else {
-                    plan.interpreter(None)
-                        .err()
-                        .map(|stop| stop.message().into_owned())
-                };
-                if let Some(why) = stop_past_init {
-                    let (run, exit) = ready.initial_only(why)?;
-                    output.start(Path::Interpreter);
-                    return Ok(report::Completion::finished(run.finish(exit)?));
+                if let Some(why) = plan.needs_compiled() {
+                    return initial_only(ready, why.into(), output);
                 }
                 tier0.give_up();
                 return interpret(ready, plan, None, output);
@@ -653,16 +712,15 @@ fn execute(
             }
             d @ (DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnsupportedFeature { .. })
-                if (!policy.permits_fallback() || plan.interpreter(None).is_err())
+                if (!policy.permits_fallback() || plan.needs_compiled().is_some())
                     && ready.checks_initial_registers() =>
             {
-                let (run, exit) = ready.initial_only(d.to_string())?;
-                output.start(Path::Interpreter);
-                return Ok(report::Completion::finished(run.finish(exit)?));
+                return initial_only(ready, d.to_string(), output);
             }
             d => return fallback(ready, d.to_string(), tier0, output),
         },
     };
+    output.generated(&package, generating.elapsed());
     let model = package
         .lir()
         .ok_or_else(|| Stop::Fault("probe in verdict search".into()))?;
@@ -711,7 +769,7 @@ fn execute(
         return settled;
     }
     // a package or request the runner refuses never ran any of the model's code
-    let prepared = match prepare(engine, &package, &request, warm, keyed.as_ref()) {
+    let prepared = match prepare(engine, &package, &request, warm, keyed.as_ref(), output) {
         Ok(prepared) => prepared,
         Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
@@ -755,7 +813,8 @@ fn execute(
     }
     if let Some((which, path)) = invariant_overflow(&claim, &package)? {
         if policy.permits_fallback() {
-            return fallback(ready, "invariant encoding overflow".into(), tier0, output);
+            let why = Retry::Limit("invariant encoding overflow".into());
+            return policy.decline(ready, plan, why, tier0, output);
         }
         if matches!(claim.outcome(), SearchExit::Dfid(_)) {
             return Err(Stop::Limit(
@@ -775,7 +834,8 @@ fn execute(
                 .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
                 .collect::<Result<Vec<_>, _>>()
             else {
-                return fallback(ready, "noncanonical startup register".into(), tier0, output);
+                let why = Retry::Unsupported("noncanonical startup register".into());
+                return policy.decline(ready, plan, why, tier0, output);
             };
             CompiledRegisters::Supplied(entries)
         }
@@ -865,7 +925,9 @@ fn prepare(
     request: &ClaimRequest,
     warm: Option<CachedImage>,
     keyed: Option<&crate::cache::Keyed<'_>>,
+    output: &mut report::Output,
 ) -> Result<Prepared, Run> {
+    let building = Instant::now();
     match engine {
         Engine::Jit => {
             let mut used = None;
@@ -875,6 +937,9 @@ fn prepare(
                 Some(artifact)
             };
             let jit = JitRun::with_image(package, request, image)?;
+            if !used.as_ref().is_some_and(|code| code.hit) {
+                output.spent_building(building.elapsed());
+            }
             Ok(Prepared::Jit(Box::new(jit), used))
         }
         Engine::Rustc => Ok(Prepared::Rustc(rustc::prepare(package, request)?)),
@@ -913,7 +978,11 @@ fn run(
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
+                let building = Instant::now();
                 let held = keyed.runner(&source).map_err(failed)?;
+                if !held.code.hit {
+                    output.spent_building(building.elapsed());
+                }
                 let exit = run(&held.runner, &cwd).map_err(failed)?;
                 output.cached(Some(held.code.clone()));
                 return Ok(exit);
@@ -922,6 +991,7 @@ fn run(
             // building the same code can remove or replace while it runs
             let work = crate::cache::RunnerDir::open(cache).map_err(failed)?;
             let scratch = tempfile::tempdir().map_err(|e| failed(e.into()))?;
+            let building = Instant::now();
             let runner = source
                 .build_into(work.path(), |built, _| {
                     let exe = scratch
@@ -931,6 +1001,7 @@ fn run(
                     Ok(exe)
                 })
                 .map_err(failed)?;
+            output.spent_building(building.elapsed());
             run(&runner, &cwd).map_err(failed)
         }
     }

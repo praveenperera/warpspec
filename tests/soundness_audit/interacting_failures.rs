@@ -126,7 +126,7 @@ fn a_substituted_definition_writes_its_register_at_each_use() {
             let refused = match run {
                 Run::AutoCold | Run::AutoWarm | Run::Interp => None,
                 _ if named => Some("generation"),
-                Run::JitCompact | Run::JitSpill => Some("runner"),
+                Run::JitCompact | Run::JitSpill => Some("generation"),
                 Run::Jit | Run::Rustc => None,
             };
             if let Some(kind) = refused {
@@ -309,7 +309,7 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{flags:?} on {run:?}: {v}");
             if compiled(run) {
-                assert_stop(&at, code, &v, "runner", EFFECTS_REFUSED, false);
+                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
                 continue;
             }
             assert_eq!(code, Some(11), "{at}");
@@ -333,7 +333,7 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{what} on {run:?}: {v}");
             if compiled(run) {
-                assert_stop(&at, code, &v, "runner", EFFECTS_REFUSED, false);
+                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
                 continue;
             }
             assert_eq!(code, Some(11), "{at}");
@@ -468,7 +468,7 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
                     assert_stop(&at, code, &v, "usage", only, false);
                 }
                 _ if compiled(run) && what != "_POSSIBLE" => {
-                    assert_stop(&at, code, &v, "runner", EFFECTS_REFUSED, false);
+                    assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
                 }
                 _ if deadlock => {
                     assert_eq!(code, Some(11), "{at}");
@@ -688,7 +688,7 @@ fn the_alias_replays_the_startup_draw() {
             // which the compact set does not do, so these stop after only the startup print
             Run::JitCompact | Run::JitSpill => {
                 assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
                 assert!(v["trace"].is_null() && v["compiled_bfs"].is_null(), "{at}");
             }
             // the steps print tuples, whose text TLC builds from their Java class

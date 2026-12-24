@@ -335,6 +335,8 @@ impl Cadence {
 
 /// Runs the background thread that shows progress, until it drops
 pub(crate) struct Reporter {
+    /// How long into a search its first report comes
+    first: Duration,
     done: Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
@@ -440,7 +442,15 @@ impl Reporter {
                 let _ = finished.send(());
             })
             .ok();
-        Self { done, thread }
+        Self {
+            first: cadence.first,
+            done,
+            thread,
+        }
+    }
+
+    pub(crate) fn first(&self) -> Duration {
+        self.first
     }
 
     /// Shows `text` before the reports end. A caller that reads stdout first may leave stderr

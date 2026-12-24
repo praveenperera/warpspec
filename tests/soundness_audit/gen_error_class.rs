@@ -765,7 +765,10 @@ fn membership_error_class_and_unknown_fail_closed_unknown_within_cap() {
         if want_result == "error" {
             assert_eq!(xs(&v), [0, 1], "UnknownSmall on {label}: {v}");
         } else {
-            assert_eq!(v["error"]["kind"], "runner", "UnknownSmall on {label}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "generation",
+                "UnknownSmall on {label}: {v}"
+            );
         }
     }
 }

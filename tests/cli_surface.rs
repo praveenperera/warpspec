@@ -190,7 +190,6 @@ fn unsupported_requests_stop_without_search_results() {
         &["--build-only", "--simulate"],
         &["--build-only", "--gpu"],
         &["--build-only", "--cpu-backend", "interp"],
-        &["--trace-limit", "4", "--dump-dot", "x.dot"],
     ] {
         let r = run(check(&dir).args(flags), 1);
         assert_eq!(r["result"], "stopped", "{flags:?}");
@@ -201,6 +200,33 @@ fn unsupported_requests_stop_without_search_results() {
         }
     }
     assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
+}
+
+/// `--trace-limit` hides a counterexample with more states than it and keeps the rest of the
+/// answer, on every engine and without `--continue`
+#[test]
+fn a_trace_past_its_limit_keeps_the_answer() {
+    let dir = graph_model("Three");
+    for backend in ["interp", "jit"] {
+        let at = |limit: &str| {
+            let args = ["--cpu-backend", backend, "--trace-limit", limit];
+            run(check(&dir).args(args), 12)
+        };
+        let whole = at("1000");
+        let states = whole["trace"].as_array().expect("a trace").len();
+        assert_eq!(states, 3, "{whole}");
+        assert_eq!(at("3")["trace"], whole["trace"], "{backend}");
+        let short = at("2");
+        assert!(short["trace"].is_null(), "{short}");
+        assert_eq!(short["violation"], whole["violation"], "{short}");
+        assert_eq!(short["stopped_bfs"], whole["stopped_bfs"], "{short}");
+        assert!(
+            short["notes"].as_array().unwrap().contains(&json!(
+                "no counterexample trace: trace exceeds --trace-limit"
+            )),
+            "{short}"
+        );
+    }
 }
 
 /// The names in the model's directory, in order
@@ -295,8 +321,9 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                     let rows = r["coverage"].as_array().unwrap().iter();
                     rows.map(|a| a[k].as_u64().unwrap()).sum::<u64>()
                 };
-                assert_eq!(r["stats"]["distinct"], sum("distinct"), "{cpu}: {r}");
-                assert_eq!(r["stats"]["generated"], sum("generated"), "{cpu}: {r}");
+                let totals = harness::closing(&r);
+                assert_eq!(totals["distinct"], sum("distinct"), "{cpu}: {r}");
+                assert_eq!(totals["generated"], sum("generated"), "{cpu}: {r}");
                 let holds = if key == "dump_dot" {
                     json!({"path":"out","nodes":graph.0,"edges":graph.1})
                 } else {
@@ -443,7 +470,7 @@ fn a_check_that_stops_leaves_no_dump() {
     for stop in [
         // a table too small for the search
         &["--fp128", "--cpu-backend", "interp", "--spill", "s"][..],
-        &["--trace-limit", "9"],
+        &["--cpu-backend", "interp", "--compact", "20"],
     ] {
         let r = run(check(&dir).args(args).args(stop), 1);
         assert_eq!(r["result"], "stopped");
@@ -765,12 +792,13 @@ Post == PrintT(Total)
             let one = check(&["--threads", "1"], 12);
             let default = check(&[], 12);
             assert_eq!(one["result"], "violation", "{one}");
-            assert_eq!(one["stats"]["distinct"], 3076, "{one}");
+            let [one_stop, default_stop] = [&one, &default].map(harness::continued_stop);
+            assert_eq!(one_stop["distinct"], 3076, "{one}");
             for key in ["result", "prints", "postcondition", "trace"] {
                 assert_eq!(default[key], one[key], "{engine} {finalizer} {key}");
             }
             for key in ["generated", "distinct", "queue"] {
-                assert_eq!(default["stats"][key], one["stats"][key], "{engine} {key}");
+                assert_eq!(default_stop[key], one_stop[key], "{engine} {key}");
             }
             let two = check(&["--threads", "2"], 1);
             assert_eq!(two["error"]["reason"], "unsupported", "{two}");
@@ -961,9 +989,7 @@ fn storage_preserves_a_violation_on_a_pruned_successor() {
             }
             let r = run(&mut cmd, 12);
             assert_eq!(r["cpu_backend"], cpu);
-            assert_eq!(r["stats"]["generated"], 66, "{r}");
-            assert_eq!(r["stats"]["distinct"], 64);
-            assert_eq!(r["stats"]["depth"], 2);
+            assert_eq!(harness::counts(&r), (64, 66, 2), "{r}");
             assert_eq!(r["violation"]["property"], "Inv");
             assert_eq!(
                 r["trace"]
@@ -1149,6 +1175,57 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
     assert_eq!(settled_gpu["prints"], json!(["\"startup\""]));
 }
 
+/// A cfg on a pipe reads as empty the second time, so a refusal that depends on the cfg must
+/// come from what startup read
+#[cfg(unix)]
+#[test]
+fn a_cfg_that_reads_only_once_keeps_its_refusals() {
+    use std::{io::Write, process::Stdio};
+    let dir = model();
+    let spec = "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+                Next == x' = (x + 1) % 3\nShown == [y |-> x]\nSeen == x\n====\n";
+    fs::write(dir.path().join("Ring.tla"), spec).unwrap();
+    let base = "INIT Init\nNEXT Next\n";
+    let piped = |cfg: &str, args: &[&str], code| {
+        let mut cmd = check(&dir);
+        cmd.arg("/dev/stdin").args(args).env("WARPSPEC_NO_GPU", "1");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(cfg.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let dot = ["--dump-dot", "graph.dot"];
+    let cases = [
+        (
+            "ALIAS Shown\n",
+            &dot[..],
+            "a DOT state graph under the cfg's ALIAS is not supported",
+        ),
+        (
+            "VIEW Seen\n",
+            &["--compact", "16"],
+            "--compact under the cfg's VIEW is not supported",
+        ),
+    ];
+    for (line, args, why) in cases {
+        let v = piped(&format!("{base}{line}"), args, 1);
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(why), "{message}");
+        assert!(!dir.path().join("graph.dot").exists());
+        // the same options answer without the cfg line that refuses them
+        let v = piped(base, args, 0);
+        assert_eq!(v["stats"]["distinct"], 3, "{v}");
+        let _ = fs::remove_file(dir.path().join("graph.dot"));
+    }
+}
+
 #[test]
 fn environment_policies_cannot_be_silently_ignored() {
     let dir = model();
@@ -1261,11 +1338,7 @@ Bad == IF x = {x} THEN {expr} = 1 ELSE TRUE
                     check(&dir).args(["--cpu", "--continue", "--cpu-backend", backend]),
                     75,
                 );
-                let totals = if earlier.is_empty() && site == "CONSTRAINT" {
-                    &report["stats"]
-                } else {
-                    harness::continued_stop(&report)
-                };
+                let totals = harness::continued_stop(&report);
                 assert_eq!(totals["generated"], generated, "{report}");
                 assert_eq!(totals["distinct"], 2, "{report}");
                 assert_eq!(totals["queue"], 2, "{report}");

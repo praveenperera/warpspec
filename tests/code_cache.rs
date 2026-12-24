@@ -55,7 +55,7 @@ fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
     fs::write(root.join("M.cfg"), "INIT Init NEXT Next INVARIANT Good\n").unwrap();
     let (exit, result) = check(&[]);
     assert_eq!(exit, Some(12), "{result}");
-    assert_eq!(result["stats"]["generated"], 2);
+    assert_eq!(result["compiled_bfs"]["generated"], 2);
     assert_eq!(result["trace"][1]["vars"]["x"], 1);
     assert_eq!(entries().len(), 4);
     assert_eq!(check(&["--no-cache"]).0, exit);
