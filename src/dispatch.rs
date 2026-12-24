@@ -532,19 +532,16 @@ enum Retry {
 
 /// What a check reports once the compiler declined its spec for `why` and the interpreter
 /// stopped with `stop`. The compiler's refusal stands where the interpreter also lacks what the
-/// check needs. A stop on the spec, the cfg or the options is the check's own either way
+/// check needs. Any other stop is the check's own, a limit or full memory too: the interpreter
+/// supports the spec, and more room could answer it
 pub(crate) fn neither(why: String, stop: Stop) -> Result<report::Completion, Stop> {
-    let interpreter = match stop {
-        Stop::Unsupported(_) => report::Unanswered::Refused(stop.message().into_owned()),
-        Stop::Limit(_) | Stop::Memory(_) => {
-            report::Unanswered::Exhausted(stop.message().into_owned())
-        }
-        stop => return Err(stop),
-    };
-    Ok(report::Completion::Declined(report::Declined {
-        why,
-        interpreter: Some(interpreter),
-    }))
+    match stop {
+        Stop::Unsupported(reason) => Ok(report::Completion::Declined(report::Declined {
+            why,
+            interpreter: Some(report::Unanswered::Refused(reason)),
+        })),
+        stop => Err(stop),
+    }
 }
 
 enum Policy {

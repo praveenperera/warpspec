@@ -82,9 +82,7 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
     let Declined { why, interpreter } = stop;
     let (message, evidence) = match &interpreter {
         Some(Unanswered::Refused(reason)) => (uncompiled(reason, &why), Evidence::Unsupported),
-        Some(Unanswered::Barred(reason) | Unanswered::Exhausted(reason)) => {
-            (uncompiled(reason, &why), Evidence::None)
-        }
+        Some(Unanswered::Barred(reason)) => (uncompiled(reason, &why), Evidence::None),
         None => (why, Evidence::None),
     };
     publish(

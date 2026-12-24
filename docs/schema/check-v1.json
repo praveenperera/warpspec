@@ -119,12 +119,12 @@
     "runner_log": { "type": "array", "items": { "type": "string" } },
     "tier0": {
       "type": "object",
-      "description": "What the tier-0 interpreter did in this check; absent when it did not run, and on a check its own run stopped unless the outcome is refused",
+      "description": "What the tier-0 interpreter did in this check; absent when it did not run. Where its own run stopped the check, only the refused outcome names that run, and any other is of a probe before it",
       "required": ["outcome", "seconds"],
       "properties": {
         "outcome": {
           "enum": ["checked", "promoted", "declined", "fallback", "refused"],
-          "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither could, and the check stopped"
+          "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither supports the spec, and the check stopped"
         },
         "reason": { "type": "string", "description": "Why it was not checked" },
         "seconds": { "$ref": "#/$defs/seconds" }

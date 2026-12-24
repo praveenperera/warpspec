@@ -52,8 +52,6 @@ pub(crate) enum Unanswered {
     Barred(String),
     /// It does not support what the check needs
     Refused(String),
-    /// It ran out of a limit or memory
-    Exhausted(String),
 }
 
 /// Why a check that gives no answer stopped
@@ -213,9 +211,9 @@ impl Output {
         self.outrun = Some((how, started.elapsed().as_secs_f64()));
     }
 
-    /// What the tier-0 interpreter did in this check, none where it did not run or where the
-    /// stop is its own. `stopped` says why a check that gives no answer stopped, which no
-    /// interpreter run checked
+    /// What the tier-0 interpreter did in this check, none where it did not run. `stopped` says
+    /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
+    /// a refusal or the probe before that run is named
     fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
         let (outcome, reason, seconds) = match (&self.path, stopped) {
             (
@@ -250,7 +248,7 @@ impl Output {
                 }),
                 Some(Halt::Unsupported(stop) | Halt::Other(stop)),
             ) => ("declined", Some(stop), at.elapsed().as_secs_f64()),
-            // the interpreter's own run stopped the check, so the stop's reason is its
+            // the interpreter's own run stopped the check, so the stop's reason is its own
             (
                 Some(Started {
                     path: Path::Interpreter,
@@ -258,15 +256,16 @@ impl Output {
                     ..
                 }),
                 Some(_),
-            )
-            | (
+            ) => return None,
+            // a probe that ran before the engine that stopped the check
+            (
                 Some(Started {
                     path: Path::Fallback(_),
                     ..
                 }),
                 Some(Halt::Other(_)),
-            ) => return None,
-            (
+            )
+            | (
                 Some(Started {
                     path: Path::Compiled(_) | Path::Device(..),
                     ..
@@ -663,7 +662,7 @@ mod tests {
             crate::dispatch::neither("no compiler".into(), stop)
         }
         let both = "no interpreter. Compilation stopped because no compiler";
-        let cases: [(&str, Run, Value, &str, Value); 4] = [
+        let cases: [(&str, Run, Value, &str, Value); 6] = [
             (
                 "declined",
                 || declined(unsupported()),
@@ -687,10 +686,24 @@ mod tests {
             ),
             (
                 "limit",
-                || declined(Stop::Limit("no interpreter".into())),
-                json!(["generation", "unsupported"]),
-                both,
+                || declined(Stop::Limit("out of time".into())),
+                json!(["capacity", null]),
+                "out of time",
                 json!([null, null]),
+            ),
+            (
+                "memory",
+                || declined(Stop::Memory("out of memory".into())),
+                json!(["capacity", null]),
+                "out of memory",
+                json!([null, null]),
+            ),
+            (
+                "probed",
+                || declined(Stop::Memory("out of memory".into())),
+                json!(["capacity", null]),
+                "out of memory",
+                json!(["promoted", "the probe passed its limit"]),
             ),
         ];
         if let Some(name) = std::env::var_os(CHILD) {
@@ -700,6 +713,10 @@ mod tests {
                 ..Default::default()
             };
             output.reached(Stage::Search);
+            if name == "probed" {
+                let why = "the probe passed its limit".into();
+                output.outrun(Outrun::Promoted(why), Instant::now());
+            }
             output.start(Path::Fallback("no compiler".into()));
             let effects = CheckEffects::new().unwrap();
             assert_eq!(output.show(run(), Vec::new(), &effects), ExitCode::FAILURE);
