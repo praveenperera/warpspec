@@ -265,7 +265,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
 | `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects every `--checkpoint-interval` seconds (default 300) and on Ctrl-C or SIGTERM (exit 3). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
-| `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level |
+| `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level. Without `--compact`, a check of an initial-state or `[][A]_v` property ignores `--slots` |
 | `--fp128` | Keep both fingerprint words, including when the index spills. Incompatible with `--compact`, `--no-dense-bitmap`, `--simulate` and `--generate` |
 | `--no-dense-bitmap` | Use a narrow fingerprint table even when a bitmap can represent every packed state. Incompatible with `--compact` |
 | `--spill DIR` | Move the visited index into sorted runs under DIR once the resident index reaches the budget or a compact set fills. `--spill-ram BYTES` sets the budget, which defaults to half the available memory |

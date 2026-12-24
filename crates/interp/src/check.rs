@@ -4314,8 +4314,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn keep(&mut self, node: Node) -> R<u32> {
         let index = self.nodes.len();
         if let Some(bound) = self.prog.slots
-            && self.props.init_props.is_empty()
-            && self.props.action_props.is_empty()
+            && self.props.bounded_by_slots()
             && index as u64 >= bound.max
         {
             // the table the search by orbits filled no further is the compiled checker's,

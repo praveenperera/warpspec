@@ -718,7 +718,11 @@ fn execute(
     if let Some(settled) = tier0.before_search(output) {
         return settled;
     }
-    let mut exit = match run(prepared, &plan.storage, cache, keyed.as_ref(), output) {
+    let mut storage = plan.storage.clone();
+    if !matches!(storage.table, Keys::Compact(_)) && !ready.bounded_by_slots() {
+        storage.slots = None;
+    }
+    let mut exit = match run(prepared, &storage, cache, keyed.as_ref(), output) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
@@ -742,7 +746,7 @@ fn execute(
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        if matches!(stop.reason, ClaimStop::Capacity { .. }) && plan.storage.slots.is_some() {
+        if matches!(stop.reason, ClaimStop::Capacity { .. }) && storage.slots.is_some() {
             output.hint = Some("Increase --slots or use a growing table");
         }
         let reason = claim_decline(engine, &stop.reason)?;

@@ -168,6 +168,13 @@ pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, St
 }
 
 impl<'p> ResolvedProps<'p> {
+    /// Whether a fixed fingerprint table (`--slots`) bounds the search. It does not when an
+    /// initial-state or `[][A]_v` PROPERTY is checked: a full table would stop the run before
+    /// the step that fails
+    pub(crate) fn bounded_by_slots(&self) -> bool {
+        self.init_props.is_empty() && self.action_props.is_empty()
+    }
+
     pub(crate) fn invariant(&mut self, name: &str, expr: &'p Expr) {
         self.invariants.push(ScopedProp {
             name: name.into(),

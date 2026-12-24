@@ -857,12 +857,14 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
 
 #[test]
 fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
-    // the plain search checks [][A]_v PROPERTIES, but the liveness pass reports them and takes
-    // no --slots, so two slots for three states stop neither run (nor tier 0) as they would a
-    // safety check
-    for (label, use_tier0) in [("compiled", false), ("tier0", true)] {
+    // two slots hold fewer states than the three the spec has. A search that checks a step
+    // PROPERTY is not bounded by --slots on any CPU backend, nor on tier 0, and one that
+    // checks only an invariant is
+    let backends = ["auto", "jit", "rustc", "interp"].map(Some);
+    for backend in backends.into_iter().chain([None]) {
+        let label = backend.unwrap_or("tier0");
         let check = |cfg: &str| {
-            let args = [
+            let mut args = vec![
                 "check",
                 "tests/specs/StepSlots.tla",
                 cfg,
@@ -871,13 +873,15 @@ fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
                 "2",
                 "--json",
             ];
-            let out = if use_tier0 {
-                tier0(&args)
+            let out = match backend {
+                Some(backend) => {
+                    args.extend(["--cpu-backend", backend]);
+                    run(&args)
+                }
+                None => tier0(&args)
                     .arg("--no-cache")
                     .output()
-                    .expect("run warpspec")
-            } else {
-                run(&args)
+                    .expect("run warpspec"),
             };
             (out.status.code(), json(&out))
         };
@@ -895,6 +899,14 @@ fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
         let (code, v) = check("tests/specs/StepSlotsFine.cfg");
         assert_eq!(code, Some(0), "{label}: {v}");
         assert_eq!(v["stats"]["distinct"], 3, "{label}: {v}");
+        if let Some("jit" | "rustc") = backend {
+            assert_eq!(v["cpu_backend"], label, "{v}");
+        }
+
+        let (code, v) = check("tests/specs/StepSlotsInv.cfg");
+        assert_eq!(code, Some(1), "{label}: {v}");
+        assert_eq!(v["result"], "stopped", "{label}: {v}");
+        assert_eq!(v["error"]["kind"], "capacity", "{label}: {v}");
     }
 }
 
@@ -12403,6 +12415,13 @@ fn comparable(mut v: Value) -> Value {
         }
     }
     strip(&mut v);
+    // the first note names the backend the command asked for
+    if let Some(notes) = v.get_mut("notes").and_then(Value::as_array_mut) {
+        notes.retain(|n| {
+            !n.as_str()
+                .is_some_and(|n| n.starts_with("Requested backend: "))
+        });
+    }
     if let Some(r) = v.get_mut("runner").and_then(Value::as_object_mut) {
         r.remove("spec");
         // the fingerprint table is sized from the memory free when the run starts

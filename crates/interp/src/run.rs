@@ -681,6 +681,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.phase.started.plan.is_some()
     }
 
+    /// Whether a fixed fingerprint table (`--slots`) bounds this run's search
+    pub fn bounded_by_slots(&self) -> bool {
+        self.phase.started.props.bounded_by_slots()
+    }
+
     /// Whether the continued search needs checks or effects absent from the wire history
     pub fn continue_needs_interpreter(&self) -> bool {
         self.prog.continue_search.is_some()
