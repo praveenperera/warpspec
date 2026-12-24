@@ -1,0 +1,53 @@
+{
+  "tool": "warpspec",
+  "version": "0.5.0",
+  "schema_version": 1,
+  "result": "ok",
+  "exit_code": 0,
+  "mode": "exhaustive",
+  "spec": "specs/bench/GridView.tla",
+  "cfg": "specs/bench/GridView.cfg",
+  "backend": "cpu",
+  "cpu_backend": "jit",
+  "threads": 2,
+  "device": null,
+  "stats": {
+    "generated": 896762,
+    "distinct": 226981,
+    "depth": 181,
+    "queue": 0,
+    "init": 1,
+    "init_generated": 1,
+    "widest_level": 0,
+    "seconds": 12.417816699,
+    "distinct_per_s": 18278.65602318632,
+    "generated_per_s": 72215.7543259771
+  },
+  "simulation": null,
+  "violation": null,
+  "trace": null,
+  "lasso_trace": null,
+  "error": null,
+  "notes": [
+    "Requested backend: CPU (jit)"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": null,
+  "cache": null,
+  "checkpoint": null,
+  "runner_log": [],
+  "runner": {
+    "index": {
+      "kind": "narrow"
+    }
+  },
+  "auto_widen": null,
+  "timings": {
+    "generate_s": 0,
+    "build_s": 0,
+    "run_s": 3.474538596,
+    "search_s": 12.417816699,
+    "total_s": 12.431302237
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "tool": "warpspec",
+  "schema_version": 1,
+  "version": "0.4.0",
+  "result": "ok",
+  "exit_code": 0,
+  "mode": "simulate",
+  "spec": "specs/bench/Grid.tla",
+  "cfg": "specs/bench/Grid.cfg",
+  "backend": "cpu",
+  "cpu_backend": "jit",
+  "threads": 2,
+  "device": null,
+  "stats": null,
+  "stopped_bfs": null,
+  "compiled_bfs": null,
+  "simulation": {
+    "seed": 1,
+    "traces": 200,
+    "depth": 100,
+    "traces_completed": 200,
+    "states_generated": 100000,
+    "max_depth_reached": 100,
+    "mean_depth": 100.0,
+    "failing_trace": null,
+    "seconds": 0.003085572,
+    "states_per_s": 32408901.81788012
+  },
+  "violation": null,
+  "trace": null,
+  "lasso_trace": null,
+  "error": null,
+  "notes": [
+    "a: Next steps past the invariant's 0..36; encoded as 0..37 so the violation is checked",
+    "b: Next steps past the invariant's 0..36; encoded as 0..37 so the violation is checked",
+    "c: Next steps past the invariant's 0..36; encoded as 0..37 so the violation is checked",
+    "d: Next steps past the invariant's 0..36; encoded as 0..37 so the violation is checked"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": "1 words, 5 slots, 1 initial states, deadlock check true, 0 liveness checks",
+  "cache": {
+    "key": "cc33fec6526f07379aaf",
+    "inputs_hit": false,
+    "hit": false,
+    "dir": null
+  },
+  "timings": {
+    "generate_s": 0.028762806,
+    "build_s": 0.002133957,
+    "run_s": 0.005286446,
+    "search_s": 0.003085572,
+    "total_s": 0.040219344
+  },
+  "checkpoint": null,
+  "runner_log": [],
+  "runner": {
+    "spec": "model",
+    "mode": "simulate",
+    "generated_model": true,
+    "state_bytes": 8,
+    "init": 1,
+    "seconds": 0.003085572,
+    "simulation": {
+      "seed": 1,
+      "traces": 200,
+      "depth": 100,
+      "traces_completed": 200,
+      "states_generated": 100000,
+      "max_depth_reached": 100,
+      "mean_depth": 100.0,
+      "states_per_s": 32408901.81788012,
+      "failing_trace": null
+    },
+    "extra": {
+      "threads": 2,
+      "inline": false,
+      "generate": false
+    }
+  },
+  "auto_widen": null
+}

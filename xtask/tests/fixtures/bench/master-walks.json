@@ -1,0 +1,52 @@
+{
+  "tool": "warpspec",
+  "version": "0.5.0",
+  "schema_version": 1,
+  "result": "ok",
+  "exit_code": 0,
+  "mode": "simulate",
+  "spec": "specs/bench/Grid.tla",
+  "cfg": "specs/bench/Grid.cfg",
+  "backend": "cpu",
+  "cpu_backend": "jit",
+  "threads": 2,
+  "device": null,
+  "stats": null,
+  "simulation": {
+    "seed": 1,
+    "traces": 200,
+    "depth": 100,
+    "traces_completed": 200,
+    "states_generated": 20001,
+    "temporal_checks": 0,
+    "max_depth_reached": 100,
+    "mean_depth": 100.0,
+    "failing_trace": null,
+    "seconds": 4.240919442,
+    "states_per_s": 4716.194276627809,
+    "init": 1,
+    "init_generated": 1
+  },
+  "violation": null,
+  "trace": null,
+  "lasso_trace": null,
+  "error": null,
+  "notes": [
+    "Requested backend: CPU (jit)"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": null,
+  "cache": null,
+  "checkpoint": null,
+  "runner_log": [],
+  "runner": null,
+  "auto_widen": null,
+  "timings": {
+    "generate_s": 0,
+    "build_s": 0,
+    "run_s": 0.090542785,
+    "search_s": 4.240919442,
+    "total_s": 4.247525037
+  }
+}

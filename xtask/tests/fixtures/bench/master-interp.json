@@ -1,0 +1,49 @@
+{
+  "tool": "warpspec",
+  "version": "0.5.0",
+  "schema_version": 1,
+  "result": "ok",
+  "exit_code": 0,
+  "mode": "exhaustive",
+  "spec": "specs/bench/Phases.tla",
+  "cfg": "specs/bench/Phases.cfg",
+  "backend": "cpu",
+  "cpu_backend": "interp",
+  "threads": 2,
+  "device": null,
+  "stats": {
+    "generated": 88180,
+    "distinct": 15504,
+    "depth": 76,
+    "queue": 0,
+    "init": 1,
+    "init_generated": 1,
+    "widest_level": 521,
+    "seconds": 4.075337327,
+    "distinct_per_s": 3804.3476541886766,
+    "generated_per_s": 21637.472661658765
+  },
+  "simulation": null,
+  "violation": null,
+  "trace": null,
+  "lasso_trace": null,
+  "error": null,
+  "notes": [
+    "Requested backend: CPU (interp)"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": null,
+  "cache": null,
+  "checkpoint": null,
+  "runner_log": [],
+  "runner": null,
+  "auto_widen": null,
+  "timings": {
+    "generate_s": 0,
+    "build_s": 0,
+    "run_s": 4.0771668,
+    "search_s": 4.075337327,
+    "total_s": 4.083361799
+  }
+}

@@ -85,12 +85,14 @@ pub enum Cmd {
         #[arg(long, env = "TLA2TOOLS_JAR")]
         jar: Option<PathBuf>,
     },
-    /// Profile both one-worker PaxosCommit checkers with Callgrind
+    /// Profile one-worker PaxosCommit checks with `warpspec check` and tla-mc under Callgrind
     ProfilePaxos {
+        /// Where the reports go [default: _scratch/paxos-profile]
         #[arg(long)]
         out: Option<PathBuf>,
+        /// The warpspec binary [default: this checkout's target/release/warpspec]
         #[arg(long)]
-        host: Option<PathBuf>,
+        warpspec: Option<PathBuf>,
     },
     /// The cuda-oxide toolchain and the PTX and host builds
     #[command(subcommand)]
@@ -108,7 +110,7 @@ pub enum Cmd {
     /// Run, time, profile and collect oracle counts from TLC
     #[command(subcommand)]
     Tlc(TlcCommand),
-    /// CPU benchmark arms: the hand-compiled and generated checkers and tla-mc
+    /// Benchmark `warpspec check` against a pinned release, or run the engine microbenchmarks
     #[command(subcommand)]
     Bench(BenchCommand),
     /// Scan TLA+ specs and TLC configs for the features a new checker must support
@@ -929,7 +931,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::PcalOracle { spec, output, jar } => {
             crate::maintenance::oracle(&root, &spec, &output, jar)?
         }
-        Cmd::ProfilePaxos { out, host } => crate::profile::run(&root, out, host)?,
+        Cmd::ProfilePaxos { out, warpspec } => crate::profile::run(&root, out, warpspec)?,
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,

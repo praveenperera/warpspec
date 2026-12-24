@@ -1,0 +1,139 @@
+# The models `cargo xtask bench cli` times, with the answer each must give (docs/benchmarks.md).
+# TLC with one worker gives the same totals, except for the simulation, which has none to match.
+# `quick` cases also run on pull requests.
+#
+# A model the candidate may answer without the JIT needs a written reason:
+#
+#   [[jit_exception]]
+#   cfg = "specs/regress/Example.cfg"
+#   reason = "why the JIT refuses it"
+
+[[case]]
+name = "grid"
+spec = "specs/bench/Grid.tla"
+cfg = "specs/bench/Grid.cfg"
+quick = true
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1874161, generated = 9168194, depth = 145 }
+
+[[case]]
+name = "paxos-commit"
+spec = "specs/paxos_commit/PaxosCommit.tla"
+cfg = "specs/paxos_commit/PaxosCommit.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1321761, generated = 16959159, depth = 28 }
+
+[[case]]
+name = "ewd998"
+spec = "specs/ewd998/EWD998.tla"
+cfg = "specs/ewd998/EWD998_N3_safety.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1520618, generated = 11238019, depth = 59 }
+
+[[case]]
+name = "lamport-mutex"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "specs/lamport_mutex/MCLamportMutex.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 724274, generated = 2729079, depth = 61 }
+
+[[case]]
+name = "view"
+spec = "specs/bench/GridView.tla"
+cfg = "specs/bench/GridView.cfg"
+quick = true
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 226981, generated = 896762, depth = 181 }
+
+[[case]]
+name = "symmetry"
+spec = "specs/bench/Phases.tla"
+cfg = "specs/bench/Phases.cfg"
+quick = true
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 15504, generated = 88180, depth = 76 }
+
+[[case]]
+name = "compact"
+spec = "specs/bench/Grid.tla"
+cfg = "specs/bench/Grid.cfg"
+storage = { kind = "compact", buckets = 1048576 }
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1874161, generated = 9168194, depth = 145 }
+
+# small enough that both versions write runs to disk
+[[case]]
+name = "spill"
+spec = "specs/bench/Grid.tla"
+cfg = "specs/bench/Grid.cfg"
+storage = { kind = "spill", buckets = 65536, ram_bytes = 8388608 }
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1874161, generated = 9168194, depth = 145 }
+
+[[case]]
+name = "liveness"
+spec = "specs/bench/Rounds.tla"
+cfg = "specs/bench/Rounds.cfg"
+quick = true
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 68921, generated = 201722, depth = 121 }
+
+[[case]]
+name = "simulation"
+spec = "specs/bench/Grid.tla"
+cfg = "specs/bench/Grid.cfg"
+walks = { traces = 20000, depth = 100, seed = 1 }
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { traces_completed = 20000, max_depth_reached = 100 }
+
+# exactly one behavior reaches the failure, so its trace is fixed
+[[case]]
+name = "deep-failure"
+spec = "specs/bench/DeepFailure.tla"
+cfg = "specs/bench/DeepFailure.cfg"
+quick = true
+[case.expect]
+result = "violation"
+exit_code = 12
+violation = { property = "NotReached" }
+totals = { distinct = 192016, generated = 192016, depth = 3001 }
+trace = { states = 3001, sha256 = "fc88c791f2a0cbc00e90b6d4decb5226097a8e7ac0a4ab4cf1061cfa2d19452c" }
+
+[[case]]
+name = "wide-row"
+spec = "specs/bench/WideRow.tla"
+cfg = "specs/bench/WideRow.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 63001, generated = 188502, depth = 501 }
+
+[[case]]
+name = "tiny-levels"
+spec = "specs/bench/TinyLevels.tla"
+cfg = "specs/bench/TinyLevels.cfg"
+quick = true
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 20001, generated = 60000, depth = 10001 }

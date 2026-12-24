@@ -239,11 +239,71 @@ The interpreter generates about 0.3 to 1.1 million states a second, and a cold c
 
 ## Reproducing
 
-Verify the built-in model snapshots and run a CPU benchmark:
+### The CLI against v0.4.0
+
+`cargo xtask bench cli` times the `warpspec check` command people run, against a pinned earlier release. It needs Linux and two release binaries.
+
+```bash
+gh release download v0.4.0 -R praveenperera/warpspec -p 'warpspec-v0.4.0-x86_64-unknown-linux-gnu.tar.gz' -D v0.4.0
+tar -xzf v0.4.0/*.tar.gz -C v0.4.0
+cargo build --release --bin warpspec
+cargo xtask bench cli --baseline v0.4.0/warpspec            # every case, report only
+cargo xtask bench cli --baseline v0.4.0/warpspec --gate     # exit 1 when a limit is passed
+cargo xtask bench cli --baseline v0.4.0/warpspec --case grid --rounds 3
+```
+
+The command refuses a baseline whose SHA-256 is not the pinned one. For another release or platform, pass `--baseline-tag` and `--baseline-sha256`. `--candidate` picks a binary other than `target/release/warpspec`.
+
+Every run is `warpspec check SPEC CFG --json --cpu --cpu-backend jit --threads N`, plus the case's storage or simulation flags. The two binaries alternate, and the one that goes first changes each round. A run counts only if it gives the expected answer on the JIT.
+
+| Measurement | Source |
+| --- | --- |
+| Search time | `timings.run_s` of a run with a warm cache |
+| Process time | The same run, timed from outside |
+| Peak memory | The largest resident size the kernel recorded for the process |
+| Cold compile time | `timings.total_s` minus `run_s`, with an empty cache |
+
+`timings.search_s` is not compared. In v0.4.0 it starts with the compiled search, but from v0.5 it starts before the model is compiled. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. The kernel's peak for a process also covers the benchmark tool that started it, so a peak of a few MiB can read high.
+
+The cases and their expected answers are in `specs/bench/cases.toml`. A case whose files are missing is an error.
+
+| Case | Covers |
+| --- | --- |
+| `grid` | 1,874,161 states on the default storage |
+| `paxos-commit`, `ewd998`, `lamport-mutex` | Protocols with 0.7 to 1.5 million states |
+| `view`, `symmetry` | A `VIEW` and a `SYMMETRY` set of 120 permutations |
+| `compact`, `spill` | The grid with `--compact`, and with runs spilled to disk |
+| `liveness`, `simulation` | A property under weak fairness, and 20,000 random behaviors |
+| `deep-failure` | An invariant that fails after 3,000 steps, with its exact trace |
+| `wide-row`, `tiny-levels` | States over 1,000 bits wide, and 10,001 levels of at most two states |
+
+With `--gate` the command fails when:
+
+- the verdict, counts or trace of either binary differ from the expected answer
+- the candidate no longer runs a case on the JIT, unless `cases.toml` gives a reason. A reason never covers a crash or a timeout
+- the highest thread count is slower than the lowest on a search over 50 ms
+- search or process time passes 1.10x the baseline (`--max-search-ratio`)
+- peak memory passes 1.10x (`--max-rss-ratio`)
+- cold compile time passes 1.25x (`--max-compile-ratio`)
+
+A time fails only outside the spread of the runs: neither median may lie in the other's range, and they must differ by more than 5 ms. Without `--gate` the same failures are listed and the command exits 0. The measurements go to `target/bench-cli/report.json`. The command waits up to 10 minutes for a load under 2 and says so if the machine stayed busy.
+
+`cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries and lists the models that stopped running on the JIT.
+
+The `CLI benchmark` workflow runs the small case set on pull requests that touch the CPU search or its code generation, with a 1.5x time limit because shared runners are noisy. It reports and does not block.
+
+### Engine microbenchmarks
+
+`cargo xtask bench cpu` and `cargo xtask bench lm-cpu-suite` time hand-written EWD998 and LamportMutex models inside `warpspec-host`. No spec is parsed or compiled, so they measure the search engine alone and cannot show a regression in `warpspec check`.
+
+`cargo xtask profile-paxos` runs PaxosCommit through `warpspec check` and tla-mc under Callgrind.
+
+### Models and corpus
+
+Verify the built-in model snapshots:
 
 ```bash
 cargo xtask gen models --check
-cargo run --release --manifest-path crates/host/Cargo.toml -- gen-cpu-bfs --model pc_r3 --slots 1800000000 --threads 24
 ```
 
 For the Hanoi trace, verification copies only `MC.tla`, `MC.cfg`, `Hanoi.tla` and `Bits.tla` from the pinned example into a temporary directory. Running the generator directly in the original directory still fails because it contains the local Java override `Bits.class`.

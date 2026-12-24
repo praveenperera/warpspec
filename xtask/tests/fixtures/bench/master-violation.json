@@ -1,0 +1,80 @@
+{
+  "tool": "warpspec",
+  "version": "0.5.0",
+  "schema_version": 1,
+  "result": "violation",
+  "exit_code": 12,
+  "mode": "exhaustive",
+  "spec": "specs/bench/DeepFailure.tla",
+  "cfg": "specs/bench/DeepFailure.cfg",
+  "backend": "cpu",
+  "cpu_backend": "jit",
+  "threads": 2,
+  "device": null,
+  "stats": {
+    "generated": 192016,
+    "distinct": 192016,
+    "depth": 3001,
+    "queue": 63,
+    "init": 64,
+    "init_generated": 64,
+    "widest_level": 64,
+    "seconds": 9.643550832,
+    "distinct_per_s": 19911.337985883496,
+    "generated_per_s": 19911.337985883496
+  },
+  "simulation": null,
+  "violation": {
+    "property": "NotReached"
+  },
+  "trace": [
+    {
+      "action": "Initial predicate",
+      "state": 1,
+      "tla": {
+        "lane": "15",
+        "step": "0"
+      },
+      "vars": {
+        "lane": 15,
+        "step": 0
+      }
+    },
+    {
+      "action": "Next",
+      "state": 2,
+      "tla": {
+        "lane": "16",
+        "step": "1"
+      },
+      "vars": {
+        "lane": 16,
+        "step": 1
+      }
+    }
+  ],
+  "lasso_trace": null,
+  "error": null,
+  "notes": [
+    "Requested backend: CPU (jit)"
+  ],
+  "prints": [],
+  "gpu_ineligible": null,
+  "model": null,
+  "cache": null,
+  "checkpoint": null,
+  "runner_log": [],
+  "runner": {
+    "index": {
+      "kind": "bitmap"
+    }
+  },
+  "auto_widen": null,
+  "timings": {
+    "generate_s": 0,
+    "build_s": 0,
+    "run_s": 5.497749439,
+    "search_s": 9.643550832,
+    "total_s": 9.650345693
+  }
+}
