@@ -1,6 +1,5 @@
-//! The GPU liveness pass, one thread's share of each step: shared by the kernels
-//! (kernels/src/lib.rs), which run each step as a kernel, and the host (host/src/fair.rs),
-//! which runs the same steps on CPU threads to cross-check them against the CPU liveness pass
+//! The coloring liveness pass, one thread's share of each step: the driver
+//! (host/src/fair.rs) runs the steps on CPU threads
 //!
 //! Recording. The search gives each new state a dense id by bumping a counter and stores the
 //! state at that index, so the states of one BFS level are a contiguous id range. Every step,
@@ -31,8 +30,7 @@
 //! where A is enabled. A component that fails strong fairness only for want of such an edge
 //! loses its states where A is enabled and the rest is decomposed again
 
-/// Relaxed atomic operations on raw pointers: `core::sync::atomic` on the host and the
-/// device's atomics in the kernels
+/// Relaxed atomic operations on raw pointers
 pub trait At {
     /// # Safety
     /// Every pointer below must be valid and only ever accessed atomically while threads run
@@ -77,8 +75,7 @@ pub mod ctl {
     pub const EDGES: usize = 1;
     /// Initial states recorded so far
     pub const INITS: usize = 2;
-    /// Generated states, and those that passed the constraints; `GEN_ALL..=ERR` is laid out
-    /// as the kernels' warp-reduced counters expect: three sums, then error bits
+    /// Generated states, and those that passed the constraints
     pub const GEN_ALL: usize = 3;
     pub const GEN_IN: usize = 4;
     pub const ERR: usize = 6;
@@ -157,8 +154,8 @@ impl Need {
     }
 }
 
-/// Everything the steps read and write, as raw addresses and sizes, so that one kernel
-/// signature (a pointer to this, the thread count and two scalars) serves every step
+/// Everything the steps read and write, as raw addresses and sizes, so that one signature
+/// (a pointer to this, the thread index and two scalars) serves every step
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Desc {
@@ -218,13 +215,6 @@ pub struct Desc {
 }
 
 impl Desc {
-    /// # Safety
-    /// `p` must point to a `Desc`
-    #[inline(always)]
-    pub unsafe fn read(p: *const u64) -> Desc {
-        unsafe { core::ptr::read(p as *const Desc) }
-    }
-
     #[inline(always)]
     fn ctl(&self, i: usize) -> *mut u64 {
         (self.ctl as *mut u64).wrapping_add(i)
@@ -1112,7 +1102,7 @@ pub unsafe fn seek_step<A: At>(d: &Desc, e: u64, round: u64, need: u64) {
     }
 }
 
-/// The sweeps, each one kernel launch over threads, as the host and the kernels name them
+/// The sweeps, each one launch over threads
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Sweep {
@@ -1136,29 +1126,6 @@ pub enum Sweep {
 }
 
 impl Sweep {
-    /// The kernel that runs this step
-    pub const fn kernel(self) -> &'static str {
-        match self {
-            Sweep::Resolve => "lv_resolve",
-            Sweep::ReachInit => "lv_reach_init",
-            Sweep::ReachStep => "lv_reach_step",
-            Sweep::LabInit => "lv_lab_init",
-            Sweep::ColInit => "lv_col_init",
-            Sweep::ColStep => "lv_col_step",
-            Sweep::MarkInit => "lv_mark_init",
-            Sweep::MarkStep => "lv_mark_step",
-            Sweep::Settle => "lv_settle",
-            Sweep::FlagsClear => "lv_flags_clear",
-            Sweep::FlagsCell => "lv_flags_cell",
-            Sweep::FlagsEdge => "lv_flags_edge",
-            Sweep::Verdict => "lv_verdict",
-            Sweep::Prune => "lv_prune",
-            Sweep::Start => "lv_start",
-            Sweep::SeekInit => "lv_seek_init",
-            Sweep::SeekStep => "lv_seek_step",
-        }
-    }
-
     /// Runs one thread of this step
     ///
     /// # Safety

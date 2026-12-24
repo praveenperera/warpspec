@@ -731,8 +731,8 @@ pub enum SinkCall {
     Pruned(Box<Expr>),
     /// A bool: whether the sink checks the successors the CONSTRAINT or ACTION_CONSTRAINT
     /// prunes, which guards the whole check so a sink that skips them neither runs it nor lets
-    /// it hide a wide fork. Every backend's sink checks them but a Rust runner's with
-    /// `Sink::PRUNED` false, as cuda-oxide's kernels have without `warpspec_gpu_pruned_checks`
+    /// it hide a wide fork. Every backend's sink checks them but a Rust one with
+    /// `Sink::PRUNED` false
     ChecksPruned,
     /// An event of a trace walk ([`crate::traced`]), whose sink is the trace's rather than the
     /// search's: a bool, true when the sink stops the walk

@@ -1,12 +1,10 @@
 //! The host's side of the spill tier (`--spill`): its command-line flags, the `Shape` a
 //! generated model gives the shared level loop (warpspec-store's `spill`), the checkpoint
-//! format the loop saves through, and the two engines it drives, the CPU twins of the kernels
-//! (`cpu.rs`) and the kernels themselves (`gpu.rs`). docs/architecture.md, "Spilling to host
-//! memory and disk", has the design
+//! format the loop saves through, and the engine it drives here, the CPU twin of the GPU
+//! backends' kernels (`cpu.rs`). docs/architecture.md, "Spilling to host memory and disk", has
+//! the design
 
 pub(crate) mod cpu;
-#[cfg(feature = "gpu")]
-pub(crate) mod gpu;
 
 use std::path::PathBuf;
 
@@ -61,18 +59,6 @@ pub fn parse_bytes(s: &str) -> Result<u64, String> {
         _ => (t, 0),
     };
     num.replace('_', "").parse::<u64>().ok().and_then(|n| n.checked_mul(1 << shift)).ok_or_else(|| format!("expected a byte count such as 512M or 64G, not {s:?}"))
-}
-
-/// The fingerprints of the states `words` holds, across `threads`
-#[cfg(feature = "gpu")]
-pub(crate) fn fingerprints<P: Spec<Fp = u64>>(words: &[u64], threads: usize) -> Vec<u64> {
-    let n = words.len() / P::W;
-    let part = n.div_ceil(tier::workers(n, threads)).max(1);
-    let pieces: Vec<Vec<u64>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = words.chunks(part * P::W).map(|c| sc.spawn(move || c.chunks_exact(P::W).map(|s| P::fp(&P::load(s))).collect())).collect();
-        hs.into_iter().map(|h| h.join().expect("fingerprint worker panicked")).collect()
-    });
-    pieces.concat()
 }
 
 /// Runs the shared level loop on `eng` for the model `P`, as `tier::search` describes,

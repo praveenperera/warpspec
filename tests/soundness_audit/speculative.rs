@@ -61,7 +61,7 @@ const CFG: &str = "INIT Init\nNEXT Next\nCONSTRAINT Shallow\n";
 /// How the default backend reaches the CPU. A GPU route never reaches a GPU: the model goes
 /// to the CPU for the CONSTRAINT before anything is built for it, and no device is visible
 #[derive(Clone, Copy, Debug)]
-enum Route<'a> {
+enum Route {
     /// No GPU (`WARPSPEC_NO_GPU`): the CPU's generation beside the probe is the check's
     /// candidate
     NoGpu,
@@ -69,87 +69,6 @@ enum Route<'a> {
     /// generation and generates for itself
     #[cfg_attr(all(target_os = "macos", feature = "metal"), allow(dead_code))]
     GpuAtOnce,
-    /// A GPU taken through cuda-oxide stand-ins whose toolchain probe outlasts the CPU's
-    /// generation, which has finished when the GPU drops it
-    #[cfg_attr(not(unix), allow(dead_code))]
-    GpuAfterSlowProbe(&'a SlowOxide),
-}
-
-/// The cuda-oxide toolchain the backend probes, as stand-ins: a `rustc` whose pinned
-/// toolchain answers its sysroot after a pause and runs the real one otherwise, a
-/// `cargo-oxide` that fails, and the llc and libdevice files the probe looks for
-#[derive(Debug)]
-#[cfg_attr(not(unix), allow(dead_code))]
-struct SlowOxide {
-    _dir: tempfile::TempDir,
-    path: std::ffi::OsString,
-    cuda: std::path::PathBuf,
-}
-
-#[cfg(unix)]
-impl SlowOxide {
-    fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (bin, sysroot, cuda) = (
-            dir.path().join("bin"),
-            dir.path().join("sysroot"),
-            dir.path().join("cuda"),
-        );
-        let real_rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|d| d.join("rustc"))
-            .find(|p| p.is_file())
-            .expect("rustc on PATH");
-        let vv = Command::new(&real_rustc)
-            .arg("-vV")
-            .output()
-            .expect("rustc -vV");
-        let host = String::from_utf8_lossy(&vv.stdout)
-            .lines()
-            .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
-            .expect("a host triple");
-        for d in [
-            &bin,
-            &sysroot.join(format!("lib/rustlib/{host}/bin")),
-            &cuda.join("nvvm/libdevice"),
-        ] {
-            std::fs::create_dir_all(d).expect("create dir");
-        }
-        std::fs::write(sysroot.join(format!("lib/rustlib/{host}/bin/llc")), "").expect("llc");
-        std::fs::write(cuda.join("nvvm/libdevice/libdevice.10.bc"), "").expect("libdevice");
-        let pins = std::fs::read_to_string(
-            crate::harness::repo().join("crates/kernels/rust-toolchain.toml"),
-        )
-        .expect("read crates/kernels/rust-toolchain.toml");
-        let pin = pins
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("channel = "))
-            .map(|v| format!("+{}", v.trim_matches('"')))
-            .expect("a channel in kernels/rust-toolchain.toml");
-        // a tiny spec generates in well under the pause
-        let rustc = format!(
-            "if [ \"$1\" = '{pin}' ]; then\n  case \"$2 $3\" in\n    '--print sysroot') sleep 3; echo '{}'; exit 0;;\n    '-vV ') echo 'host: {host}'; exit 0;;\n  esac\n  exit 1\nfi\nexec '{}' \"$@\"\n",
-            sysroot.display(),
-            real_rustc.display()
-        );
-        for (tool, body) in [("cargo-oxide", "exit 1\n".to_string()), ("rustc", rustc)] {
-            let script = bin.join(tool);
-            std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("write stand-in");
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod stand-in");
-        }
-        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        )))
-        .expect("PATH");
-        SlowOxide {
-            _dir: dir,
-            path,
-            cuda,
-        }
-    }
 }
 
 /// `warpspec check` of `spec` under the default backend in `dir`, where the spec's file names
@@ -177,12 +96,6 @@ fn command(dir: &Path, spec: &Path, route: Route, backend: &str, json_out: bool)
         Route::GpuAtOnce => cmd
             .env_remove("WARPSPEC_NO_GPU")
             .env("WARPSPEC_ARCH", "sm_120"),
-        Route::GpuAfterSlowProbe(oxide) => cmd
-            .env_remove("WARPSPEC_NO_GPU")
-            .env("WARPSPEC_ARCH", "sm_120")
-            .env("WARPSPEC_CUDA_BACKEND", "oxide")
-            .env("PATH", &oxide.path)
-            .env("CUDA_HOME", &oxide.cuda),
     };
     cmd
 }
@@ -196,14 +109,10 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
     let (spec, _) = write_spec(dir.path(), name, spec_tla, CFG);
     let rows = dir.path().join("rows.csv");
     let out_json = dir.path().join("out.json");
-    #[cfg(unix)]
-    let oxide = SlowOxide::new();
     let mut routes = vec![Route::NoGpu];
-    // a Metal build checks on Metal, which reads neither WARPSPEC_ARCH nor the CUDA stand-ins
+    // a Metal build checks on Metal, which reads no WARPSPEC_ARCH
     if !cfg!(all(target_os = "macos", feature = "metal")) {
         routes.push(Route::GpuAtOnce);
-        #[cfg(unix)]
-        routes.push(Route::GpuAfterSlowProbe(&oxide));
     }
     for route in routes {
         for backend in EVERY_BACKEND {

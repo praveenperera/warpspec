@@ -1,5 +1,5 @@
 //! The CPU engine: the compact search's level table and compact set in host memory, standing in
-//! for the device ones, so `gen-cpu-bfs --spill` runs the level loop `gen-gpu-bfs --spill` runs
+//! for device ones, so `gen-cpu-bfs --spill` runs the level loop the GPU backends run
 
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;

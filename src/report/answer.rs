@@ -613,7 +613,7 @@ pub(super) fn stats(s: &Stats) -> Value {
         generated: s.generated,
         distinct: s.distinct,
     });
-    let rate = |n: u64| (s.seconds > 0.).then(|| n as f64 / s.seconds);
+    let rate = |n: u64| (s.seconds > 0.).then_some(n as f64 / s.seconds);
     json!({"generated":s.generated,"distinct":s.distinct,"depth":s.depth,"queue":s.queue,
         "init":init.distinct,"init_generated":init.generated,"widest_level":s.widest_level,
         "seconds":s.seconds,"distinct_per_s":rate(s.distinct),"generated_per_s":rate(s.generated)})

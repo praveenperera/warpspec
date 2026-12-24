@@ -233,12 +233,8 @@ fn c_model_simulates_like_the_compiled_model() {
 }
 
 #[test]
-fn model_libraries_are_cpu_only_and_checked() {
-    let lib = build("diehard_gpu", &[]);
-    let (ok, _, stderr) = host(&["gen-gpu-bfs", "--lib", lib.to_str().unwrap()]);
-    assert!(!ok);
-    assert!(stderr.contains("runs only models compiled into the runner") || stderr.contains("built without the gpu feature"), "{stderr}");
-
+fn model_libraries_are_checked() {
+    let lib = build("diehard_checked", &[]);
     let (ok, _, stderr) = host(&["gen-cpu-bfs", "--lib", fixtures().join("diehard.c").to_str().unwrap()]);
     assert!(!ok);
     assert!(stderr.contains("load model library"), "{stderr}");

@@ -1,5 +1,5 @@
-//! Drivers for hand-compiled LamportMutex: a multi-threaded CPU BFS and a GPU BFS that
-//! share one successor function (host/src/shared/lamport.rs) and one fingerprint-set design
+//! The driver for hand-compiled LamportMutex: a multi-threaded CPU BFS over its successor
+//! function (host/src/shared/lamport.rs) and a fingerprint set
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -37,7 +37,7 @@ impl LmArgs {
     }
 }
 
-/// Open-addressing set of nonzero 64-bit fingerprints, the CPU twin of the kernel's set
+/// Open-addressing set of nonzero 64-bit fingerprints
 struct FpTable(Box<[AtomicU64]>);
 
 impl FpTable {
@@ -189,91 +189,4 @@ pub fn cpu_bfs(p: Params, inline: bool, threads: usize, slots: u64) -> Result<Va
 
     let secs = start.elapsed().as_secs_f64();
     Ok(summary("cpu", &p, &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline})))
-}
-
-#[cfg(feature = "gpu")]
-pub mod gpu {
-    use super::*;
-    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
-    use cudarc::nvrtc::Ptx;
-
-    // the cuda-oxide kernels' PTX beside this crate, which build.rs finds
-    const PTX: &str = include_str!(env!("WARPSPEC_KERNELS_PTX"));
-    const BLOCK: u32 = 256;
-
-    fn cfg(threads: u64) -> LaunchConfig {
-        LaunchConfig { grid_dim: (threads.div_ceil(BLOCK as u64).max(1) as u32, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
-    }
-
-    pub fn bfs(p: Params, inline: bool, slots: u64, frontier: u64, levels: bool) -> Result<Value> {
-        let t_setup = Instant::now();
-        let ctx = CudaContext::new(0)?;
-        let stream = ctx.default_stream();
-        let module = ctx.load_module(Ptx::from_src(PTX))?;
-        let expand_fn = module.load_function(if inline { "lamport_expand_inline" } else { "lamport_expand" })?;
-        let mut table = stream.alloc_zeros::<u64>(crate::buf_len(slots, 1)?)?;
-        let mut cur = stream.alloc_zeros::<u64>(crate::buf_len(frontier, W)?)?;
-        let mut next = stream.alloc_zeros::<u64>(crate::buf_len(frontier, W)?)?;
-        let mut next_len = stream.alloc_zeros::<u64>(1)?;
-        let mut stats = stream.alloc_zeros::<u64>(4)?;
-        stream.synchronize()?;
-        let setup_s = t_setup.elapsed().as_secs_f64();
-
-        // Init is one state; seeding it from the host keeps the device to one kernel
-        let start = Instant::now();
-        let init = model::init_state(&p);
-        let fp = model::fingerprint(&init);
-        let i0 = model::slot_of(fp, slots) as usize;
-        stream.memcpy_htod(&[fp], &mut table.slice_mut(i0..i0 + 1))?;
-        stream.memcpy_htod(&init, &mut next.slice_mut(0..W))?;
-        stream.memcpy_htod(&[1u64], &mut next_len)?;
-        stream.memcpy_htod(&[1u64, 1, 1, 0], &mut stats)?;
-        if !model::invariants_hold(&init, &p) {
-            bail!("initial state violates an invariant");
-        }
-
-        let start_levels = Instant::now();
-        let mut tot = Totals::default();
-        let mut per_level = Vec::new();
-        loop {
-            let n_cur = stream.clone_dtoh(&next_len)?[0];
-            let st = stream.clone_dtoh(&stats)?;
-            check_err(st[3])?;
-            if n_cur > frontier {
-                return Err(color_eyre::Report::new(crate::HostStop::capacity(
-                    warpspec_abi::CapacityKind::FrontierOverflow,
-                    format!("frontier overflow: {n_cur} > {frontier}"),
-                )));
-            }
-
-            if n_cur == 0 {
-                tot.gen_all = st[0];
-                tot.gen_in = st[1];
-                tot.distinct = st[2];
-                break;
-            }
-
-            tot.depth += 1;
-            tot.widest = tot.widest.max(n_cur);
-            std::mem::swap(&mut cur, &mut next);
-            stream.memset_zeros(&mut next_len)?;
-            let t_level = Instant::now();
-            let mut l = stream.launch_builder(&expand_fn);
-            l.arg(&cur).arg(&n_cur).arg(&mut next).arg(&mut next_len).arg(&frontier).arg(&mut table).arg(&slots).arg(&mut stats);
-            l.arg(&p.n).arg(&p.max_clock).arg(&p.max_nat);
-            // SAFETY: argument list matches lamport_expand; cur holds n_cur states of W words
-            unsafe { l.launch(cfg(n_cur)) }?;
-            if levels {
-                stream.synchronize()?;
-                let ms = t_level.elapsed().as_secs_f64() * 1e3;
-                eprintln!("level {} states {} ms {:.3}", tot.depth, n_cur, ms);
-                per_level.push(json!([tot.depth, n_cur, ms]));
-            }
-        }
-
-        let secs = start.elapsed().as_secs_f64();
-        let levels_s = start_levels.elapsed().as_secs_f64();
-        let dev = ctx.name()?;
-        Ok(summary("gpu", &p, &tot, secs, json!({"device": dev, "inline": inline, "slots": slots, "frontier": frontier, "setup_s": setup_s, "levels_s": levels_s, "levels": per_level})))
-    }
 }

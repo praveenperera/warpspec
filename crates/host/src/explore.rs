@@ -1580,437 +1580,6 @@ fn search<P: Spec>(
 #[cfg(test)]
 mod test_support;
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::*;
-    use crate::checkpoint::CheckpointArgs;
-    use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec_64};
-    use crate::spill::SpillArgs;
-
-    #[test]
-    fn parallel_rows_retain_the_family_cursor_before_each_build() {
-        use crate::generated::{OrderedWalk, Registry};
-        use super::test_support::{Models, family::Params};
-        assert_eq!(Models::NAMES, &["family", "pruned"]);
-        let state = Params::init()[0];
-        let storage = Storage { workers: std::num::NonZeroUsize::new(2), ..Default::default() };
-        let mut rows = OrderedRows::new::<Params>(&storage, crate::check_order::CheckMode::Bfs);
-        let mut states = States::<Params>::new(None).unwrap();
-        states.push(&state).unwrap();
-        states.push(&state).unwrap();
-        rows.prepare::<Params>(&states, 0..2).unwrap();
-        assert_eq!(rows.ready.len(), 2);
-        let mut expected = Vec::new();
-        let end = Params::ordered_builds(&state, &mut |b| {
-            expected.push((b.slot, b.cursor.to_vec(), b.copies));
-            false
-        });
-        assert!(matches!(end, OrderedWalk::Walked(n) if n > 0));
-        assert_eq!(&expected[..2], &[(0, vec![0], 1), (0, vec![1], 1)]);
-        for _ in 0..2 {
-            let mut actual = Vec::new();
-            assert_eq!(rows.walk::<Params>(&state, &mut |b| {
-                actual.push((b.slot, b.cursor.to_vec(), b.copies));
-                false
-            }), end);
-            assert_eq!(actual, expected);
-        }
-        rows.prepare::<Params>(&states, 0..2).unwrap();
-        for row in &mut rows.ready {
-            row.end = OrderedWalk::Malformed;
-        }
-        assert_eq!(rows.walk::<Params>(&state, &mut |_| true), OrderedWalk::Walked(1));
-        assert_eq!(rows.walk::<Params>(&state, &mut |_| false), OrderedWalk::Malformed);
-    }
-
-    #[test]
-    fn automatic_storage_stays_in_memory_and_respects_the_model_key() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage::default();
-        let dense = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage, Numbering::KeysAlone).unwrap();
-        assert!(matches!(dense.index, Index::Bitmap(..)));
-        assert_eq!(dense.policy.spill, None);
-        let storage = Storage { table: Table::Exact, ..storage };
-        let exact = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage, Numbering::KeysAlone).unwrap();
-        assert!(matches!(exact.index, Index::NarrowSet(_)));
-        assert_eq!(exact.policy.spill, None);
-    }
-
-    #[test]
-    fn generated_child_round_trips_every_storage_option() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        use std::process::Command;
-        for table in [Table::Automatic, Table::Exact, Table::Wide, Table::Compact(16.try_into().unwrap())] {
-            for spill in [None, Some((PathBuf::from("spill files"), 0))] {
-                let storage = Storage {
-                    checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true, live_dir: Some("live files".into()),
-                };
-                let mut cmd = Command::new("runner");
-                storage.configure(&mut cmd);
-                let args = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(ToOwned::to_owned);
-                assert_eq!(Storage::child(args).unwrap(), storage);
-            }
-        }
-        for (text, valid) in [("0", false), ("15", false), ("16", true), ("4294967296", true), ("4294967297", false)] {
-            let parsed = Storage::child(["runner", "--compact", text].map(Into::into));
-            assert_eq!(parsed.is_ok(), valid, "{text}");
-        }
-    }
-
-    #[test]
-    fn copies_pruned_across_actions_can_hide_a_cap_failure() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        type P = crate::generated::trace_diehard::Params;
-        let successor = Succ { slot: 0, at: 0, mult: 2, before_failure: 2, t: (), fp: (), inv: 0 };
-        let state = Expanded {
-            fp: (), gen_all: 4, gen_in: 2, failed: 0, failed_gen: None, pruned_err: 0,
-            pruned_inv: 0, dead: false, first: 0, len: 1, pruned_first: 0, pruned_len: 0,
-        };
-        let successors = [successor];
-        let rebuild = |cap| rebuild_cap(P::meta(), &successors, &state, Some(0), cap);
-        assert_eq!(rebuild(1), Rebuild::TooManyNextStates);
-        assert_eq!(rebuild(3), Rebuild::Unknown);
-        assert_eq!(rebuild(4), Rebuild::Clean);
-    }
-
-    fn run_model(model: &str, threads: usize, diag: &DiagArgs) -> Value {
-        let args = GenArgs {
-            model: Some(model.into()),
-            lib: None,
-            installed: false,
-            inline: false,
-            skip_liveness: false,
-            no_deadlock: false,
-            fp128: false,
-            liveness_engine: Default::default(),
-            live_caps: Default::default(),
-            trace: TraceArgs {
-                trace: false,
-                no_trace: true,
-                trace_limit: 1 << 20,
-                counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE,
-            },
-        };
-        let (spill, ck, auto) = (SpillArgs::default(), CheckpointArgs::default(), AutoArgs::default());
-        let bfs = CpuBfs {
-            args: &args,
-            threads,
-            slots: None,
-            dense: true,
-            compact: None,
-            spill: &spill,
-            auto: &auto,
-            live_dir: None,
-            ck: &ck,
-            diag,
-        };
-        with_spec_64::<Models, _>(&args, bfs).unwrap().unwrap()
-    }
-
-    fn totals(v: &Value) -> [u64; 5] {
-        [
-            "distinct",
-            "generated_all",
-            "generated_in_model",
-            "depth",
-            "widest_level",
-        ]
-        .map(|k| v[k].as_u64().unwrap())
-    }
-
-    /// (action, distinct, generated) per row
-    fn rows(v: &Value) -> Vec<(String, u64, u64)> {
-        v["coverage"]["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| {
-                (
-                    r["action"].as_str().unwrap().to_string(),
-                    r["distinct"].as_u64().unwrap(),
-                    r["generated"].as_u64().unwrap(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn coverage_of_ewd998_matches_tlc_and_the_plain_search() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let plain = run_model("ewd998_n3", 4, &DiagArgs::default());
-        assert!(plain.get("coverage").is_none());
-        let cov = DiagArgs {
-            dump_dot: None,
-            coverage: true,
-            ..DiagArgs::default()
-        };
-        let one = run_model("ewd998_n3", 1, &cov);
-        let four = run_model("ewd998_n3", 4, &cov);
-        // TLC 2026.11.28, one worker: 11238019 generated, 1520618 distinct, depth 59, and its
-        // StateConstraint coverage line 9631005:11238019 counts the successors it kept
-        assert_eq!(totals(&one), totals(&plain));
-        assert_eq!(totals(&four), totals(&plain));
-        assert_eq!(
-            &totals(&plain)[..4],
-            &[1_520_618, 11_238_019, 9_631_005, 59]
-        );
-
-        // which action meets a state first follows the search order, which is the same for
-        // any thread count
-        let r = rows(&four);
-        assert_eq!(r, rows(&one));
-        // TLC's -coverage generated counts, less the 1607014 of SendMsg's that the
-        // CONSTRAINT pruned, whose action this model, written before the ordered walk, does
-        // not name
-        let generated: Vec<(&str, u64)> = r.iter().map(|(a, _, g)| (a.as_str(), *g)).collect();
-        assert_eq!(
-            generated,
-            [
-                ("Init", 192),
-                ("InitiateProbe", 1_541_940),
-                ("PassToken", 373_492),
-                ("SendMsg", 4_246_146 - 1_607_014),
-                ("RecvMsg", 2_953_176),
-                ("Deactivate", 2_123_073)
-            ]
-        );
-        assert_eq!(four["coverage"]["constraint_pruned"], 1_607_014);
-        assert_eq!(four["coverage"]["constraint_pruned_unplaced"], 1_607_014);
-        assert_eq!(r.iter().map(|(_, d, _)| d).sum::<u64>(), 1_520_618);
-        // TLC credits Init and InitiateProbe with these; the other actions' split depends on
-        // the order Init's states are listed in, which differs from TLC's
-        assert_eq!((r[0].1, r[1].1), (192, 1464));
-    }
-
-    #[test]
-    fn a_pruned_successor_counts_under_the_action_that_generated_it() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        use super::test_support::pruned::Params;
-        // Next steps from x = 0 to 1, which Keep keeps, and to 2, which it prunes
-        let init = Params::init()[0];
-        let slots = pruned_slots::<Params>(&init, 1).expect("the ordered walk names it");
-        assert_eq!(slots.iter().map(|(_, n)| n).sum::<u64>(), 1);
-        // a count the walk does not explain is credited to no action
-        assert_eq!(pruned_slots::<Params>(&init, 2), None);
-
-        let mut cov = Coverage::new::<Params>();
-        let mut dump = Dump { w: None, witness: None, first: FirstStop::Clear };
-        search::<Params>(false, false, 1, false, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap();
-        assert_eq!(
-            cov.json(),
-            json!({
-                "actions": [
-                    {"action": "Init", "distinct": 1, "generated": 1},
-                    {"action": "Next", "distinct": 1, "generated": 2},
-                ],
-                "constraint_pruned": 1,
-                "constraint_pruned_unplaced": 0,
-            })
-        );
-    }
-
-    /// A dump's states, each with whether it is initial
-    type Nodes = Vec<(i64, bool)>;
-    /// A dump's transitions, each with its action
-    type Edges = Vec<(i64, i64, String)>;
-
-    /// The nodes and edges of a dump, checking each line is one this writer makes
-    fn parse_dot(text: &str) -> (Nodes, Edges) {
-        let body = text.strip_prefix("strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n").unwrap().strip_suffix("}\n}\n").unwrap();
-        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
-        for line in body.lines() {
-            if line.starts_with("{rank = same; ") && line.ends_with(";}") {
-                continue;
-            }
-
-            let (head, attrs) = line
-                .split_once(" [label=\"")
-                .unwrap_or_else(|| panic!("not a node or edge: {line}"));
-            match head.split_once(" -> ") {
-                Some((a, b)) => {
-                    let label = attrs
-                        .strip_suffix("\",color=\"black\",fontcolor=\"black\"];")
-                        .unwrap();
-                    edges.push((a.parse().unwrap(), b.parse().unwrap(), label.to_string()));
-                }
-                None => {
-                    let init = attrs.ends_with("\",style = filled]");
-                    assert!(init || attrs.ends_with("\"];"), "{line}");
-                    nodes.push((head.parse().unwrap(), init));
-                }
-            }
-        }
-
-        (nodes, edges)
-    }
-
-    #[test]
-    fn dump_holds_every_state_and_transition() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let dir = std::env::temp_dir().join(format!("warpspec-dump-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for model in ["german_control", "voting", "ewd998big_n2"] {
-            let dot = dir.join(format!("{model}.dot"));
-            let v = run_model(
-                model,
-                4,
-                &DiagArgs {
-                    dump_dot: Some(dot.clone()),
-                    coverage: true,
-                    ..DiagArgs::default()
-                },
-            );
-            let plain = run_model(model, 4, &DiagArgs::default());
-            assert_eq!(totals(&v), totals(&plain), "{model}");
-            let text = std::fs::read_to_string(&dot).unwrap();
-            let (nodes, edges) = parse_dot(&text);
-            let [distinct, _, gen_in, ..] = totals(&v);
-            // a state once, an edge per successor the CONSTRAINT kept besides Init's states
-            assert_eq!(nodes.len() as u64, distinct, "{model}");
-            let inits = v["init"].as_u64().unwrap();
-            assert_eq!(edges.len() as u64, gen_in - inits, "{model}");
-            assert_eq!(
-                nodes.iter().filter(|n| n.1).count() as u64,
-                rows(&v)[0].1,
-                "{model}"
-            );
-            let known: HashSet<i64> = nodes.iter().map(|n| n.0).collect();
-            assert!(
-                edges
-                    .iter()
-                    .all(|(a, b, l)| known.contains(a) && known.contains(b) && !l.is_empty()),
-                "{model}"
-            );
-            assert_eq!(v["dump_dot"]["nodes"], distinct);
-            assert_eq!(v["dump_dot"]["edges"], edges.len() as u64);
-            // a level of several chunks is split across the threads, and the file is the same
-            // as one thread writes
-            if model == "ewd998big_n2" {
-                assert!(totals(&v)[4] > (CHUNK * 4) as u64);
-            }
-            let one = dir.join(format!("{model}-1.dot"));
-            run_model(
-                model,
-                1,
-                &DiagArgs {
-                    dump_dot: Some(one.clone()),
-                    coverage: false,
-                    ..DiagArgs::default()
-                },
-            );
-            assert!(std::fs::read(&one).unwrap() == text.as_bytes(), "{model}");
-            // the plain dump lists the same states, numbered in the order the DOT meets them
-            let states = dir.join(format!("{model}.dump"));
-            let s = run_model(
-                model,
-                4,
-                &DiagArgs {
-                    dump_states: Some(states.clone()),
-                    ..DiagArgs::default()
-                },
-            );
-            assert_eq!(s["dump_states"]["states"], distinct, "{model}");
-            let listed = std::fs::read_to_string(&states).unwrap();
-            let heads: Vec<&str> = listed.lines().filter(|l| l.starts_with("State ")).collect();
-            assert_eq!(heads.len() as u64, distinct, "{model}");
-            assert_eq!((heads[0], heads[heads.len() - 1]), ("State 1:", &*format!("State {distinct}:")), "{model}");
-            assert!(listed.ends_with("\n\n"), "{model}");
-            // the coverage counts the same transitions
-            assert_eq!(
-                rows(&v)[1..].iter().map(|r| r.2).sum::<u64>(),
-                edges.len() as u64,
-                "{model}"
-            );
-        }
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn small_batches_write_the_same_dump_and_coverage() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        type P = crate::generated::ewd998big_n2::Params;
-        let dir = std::env::temp_dir().join(format!("warpspec-batch-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let whole = dir.join("whole.dot");
-        let v = run_model(
-            "ewd998big_n2",
-            4,
-            &DiagArgs {
-                dump_dot: Some(whole.clone()),
-                coverage: true,
-                ..DiagArgs::default()
-            },
-        );
-        // a budget of one byte merges each level a chunk a worker at a time
-        let small = dir.join("small.dot");
-        let mut cov = Coverage::new::<P>();
-        let mut dump = Dump {
-            w: Some(DumpWriter::create(&small, Format::Dot { labels: true, colorize: false }).unwrap()),
-            witness: None,
-            first: FirstStop::Clear,
-        };
-        let Ended::Done(out) =
-            search::<P>(false, P::meta().check_deadlock, 4, false, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap()
-        else {
-            panic!("ewd998big_n2 has no violation");
-        };
-        dump.w.unwrap().finish().unwrap();
-        assert!(totals(&v)[4] > (CHUNK * 4) as u64);
-        assert_eq!(totals(&out), totals(&v));
-        assert_eq!(cov.json(), v["coverage"]);
-        assert!(std::fs::read(&small).unwrap() == std::fs::read(&whole).unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn liveness_model_reports_coverage_with_its_verdict() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let v = run_model(
-            "live_stayslow",
-            2,
-            &DiagArgs {
-                dump_dot: None,
-                coverage: true,
-                ..DiagArgs::default()
-            },
-        );
-        assert_eq!(v["status"], "liveness_violated");
-        let r = rows(&v);
-        assert_eq!(r[0], ("Init".to_string(), 1, 1));
-        assert_eq!(
-            r.iter().map(|x| x.1).sum::<u64>(),
-            v["distinct"].as_u64().unwrap()
-        );
-    }
-
-    #[test]
-    fn repeated_successors_pair_with_their_slots() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let mut got = Vec::new();
-        // slot 0 builds [1] twice; slot 1 builds [2] once and slot 2 three times, as
-        // MultiLabel's A and B do; slot 3 builds [3]
-        align(
-            &[[1u64], [1], [2], [2], [2], [2], [3]],
-            &[1, 2, 3, 4, 5, 6, 7],
-            &[(0, [1]), (0, [1]), (1, [2]), (2, [2]), (2, [2]), (2, [2]), (3, [3])],
-            |k, m, t| got.push((k, m, t[0])),
-        )
-        .unwrap();
-        assert_eq!(got, [(0, 2, 1), (1, 1, 2), (2, 3, 2), (3, 1, 3)]);
-        // slot 0's cursor builds [1], a pruned successor at place 2, then [1] again, as
-        // WitnessCursorGap's `\E i \in 1..n` does: the two copies stay apart
-        got.clear();
-        align(&[[1u64], [1]], &[1, 3], &[(0, [1]), (0, [1])], |k, m, t| got.push((k, m, t[0]))).unwrap();
-        assert_eq!(got, [(0, 1, 1), (0, 1, 1)]);
-        assert!(align(&[[1u64]], &[1], &[(0, [2])], |_, _, _| {}).is_err());
-        assert!(align(&[[1u64], [2]], &[1, 2], &[(0, [1])], |_, _, _| {}).is_err());
-    }
-}
-
 /// A bucket count representable by the compact set geometry
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BucketCount(u64);
@@ -2504,5 +2073,436 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
             OrderedWalk::Walked(n) if n != visited || n == u32::MAX => OrderedWalk::Malformed,
             end => end,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::checkpoint::CheckpointArgs;
+    use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec_64};
+    use crate::spill::SpillArgs;
+
+    #[test]
+    fn parallel_rows_retain_the_family_cursor_before_each_build() {
+        use crate::generated::{OrderedWalk, Registry};
+        use super::test_support::{Models, family::Params};
+        assert_eq!(Models::NAMES, &["family", "pruned"]);
+        let state = Params::init()[0];
+        let storage = Storage { workers: std::num::NonZeroUsize::new(2), ..Default::default() };
+        let mut rows = OrderedRows::new::<Params>(&storage, crate::check_order::CheckMode::Bfs);
+        let mut states = States::<Params>::new(None).unwrap();
+        states.push(&state).unwrap();
+        states.push(&state).unwrap();
+        rows.prepare::<Params>(&states, 0..2).unwrap();
+        assert_eq!(rows.ready.len(), 2);
+        let mut expected = Vec::new();
+        let end = Params::ordered_builds(&state, &mut |b| {
+            expected.push((b.slot, b.cursor.to_vec(), b.copies));
+            false
+        });
+        assert!(matches!(end, OrderedWalk::Walked(n) if n > 0));
+        assert_eq!(&expected[..2], &[(0, vec![0], 1), (0, vec![1], 1)]);
+        for _ in 0..2 {
+            let mut actual = Vec::new();
+            assert_eq!(rows.walk::<Params>(&state, &mut |b| {
+                actual.push((b.slot, b.cursor.to_vec(), b.copies));
+                false
+            }), end);
+            assert_eq!(actual, expected);
+        }
+        rows.prepare::<Params>(&states, 0..2).unwrap();
+        for row in &mut rows.ready {
+            row.end = OrderedWalk::Malformed;
+        }
+        assert_eq!(rows.walk::<Params>(&state, &mut |_| true), OrderedWalk::Walked(1));
+        assert_eq!(rows.walk::<Params>(&state, &mut |_| false), OrderedWalk::Malformed);
+    }
+
+    #[test]
+    fn automatic_storage_stays_in_memory_and_respects_the_model_key() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let storage = Storage::default();
+        let dense = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage, Numbering::KeysAlone).unwrap();
+        assert!(matches!(dense.index, Index::Bitmap(..)));
+        assert_eq!(dense.policy.spill, None);
+        let storage = Storage { table: Table::Exact, ..storage };
+        let exact = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage, Numbering::KeysAlone).unwrap();
+        assert!(matches!(exact.index, Index::NarrowSet(_)));
+        assert_eq!(exact.policy.spill, None);
+    }
+
+    #[test]
+    fn generated_child_round_trips_every_storage_option() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        use std::process::Command;
+        for table in [Table::Automatic, Table::Exact, Table::Wide, Table::Compact(16.try_into().unwrap())] {
+            for spill in [None, Some((PathBuf::from("spill files"), 0))] {
+                let storage = Storage {
+                    checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
+                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true, live_dir: Some("live files".into()),
+                };
+                let mut cmd = Command::new("runner");
+                storage.configure(&mut cmd);
+                let args = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(ToOwned::to_owned);
+                assert_eq!(Storage::child(args).unwrap(), storage);
+            }
+        }
+        for (text, valid) in [("0", false), ("15", false), ("16", true), ("4294967296", true), ("4294967297", false)] {
+            let parsed = Storage::child(["runner", "--compact", text].map(Into::into));
+            assert_eq!(parsed.is_ok(), valid, "{text}");
+        }
+    }
+
+    #[test]
+    fn copies_pruned_across_actions_can_hide_a_cap_failure() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        type P = crate::generated::trace_diehard::Params;
+        let successor = Succ { slot: 0, at: 0, mult: 2, before_failure: 2, t: (), fp: (), inv: 0 };
+        let state = Expanded {
+            fp: (), gen_all: 4, gen_in: 2, failed: 0, failed_gen: None, pruned_err: 0,
+            pruned_inv: 0, dead: false, first: 0, len: 1, pruned_first: 0, pruned_len: 0,
+        };
+        let successors = [successor];
+        let rebuild = |cap| rebuild_cap(P::meta(), &successors, &state, Some(0), cap);
+        assert_eq!(rebuild(1), Rebuild::TooManyNextStates);
+        assert_eq!(rebuild(3), Rebuild::Unknown);
+        assert_eq!(rebuild(4), Rebuild::Clean);
+    }
+
+    fn run_model(model: &str, threads: usize, diag: &DiagArgs) -> Value {
+        let args = GenArgs {
+            model: Some(model.into()),
+            lib: None,
+            installed: false,
+            inline: false,
+            skip_liveness: false,
+            no_deadlock: false,
+            fp128: false,
+            liveness_engine: Default::default(),
+            live_caps: Default::default(),
+            trace: TraceArgs {
+                trace: false,
+                no_trace: true,
+                trace_limit: 1 << 20,
+                counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE,
+            },
+        };
+        let (spill, ck, auto) = (SpillArgs::default(), CheckpointArgs::default(), AutoArgs::default());
+        let bfs = CpuBfs {
+            args: &args,
+            threads,
+            slots: None,
+            dense: true,
+            compact: None,
+            spill: &spill,
+            auto: &auto,
+            live_dir: None,
+            ck: &ck,
+            diag,
+        };
+        with_spec_64::<Models, _>(&args, bfs).unwrap().unwrap()
+    }
+
+    fn totals(v: &Value) -> [u64; 5] {
+        [
+            "distinct",
+            "generated_all",
+            "generated_in_model",
+            "depth",
+            "widest_level",
+        ]
+        .map(|k| v[k].as_u64().unwrap())
+    }
+
+    /// (action, distinct, generated) per row
+    fn rows(v: &Value) -> Vec<(String, u64, u64)> {
+        v["coverage"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["action"].as_str().unwrap().to_string(),
+                    r["distinct"].as_u64().unwrap(),
+                    r["generated"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn coverage_of_ewd998_matches_tlc_and_the_plain_search() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let plain = run_model("ewd998_n3", 4, &DiagArgs::default());
+        assert!(plain.get("coverage").is_none());
+        let cov = DiagArgs {
+            dump_dot: None,
+            coverage: true,
+            ..DiagArgs::default()
+        };
+        let one = run_model("ewd998_n3", 1, &cov);
+        let four = run_model("ewd998_n3", 4, &cov);
+        // TLC 2026.11.28, one worker: 11238019 generated, 1520618 distinct, depth 59, and its
+        // StateConstraint coverage line 9631005:11238019 counts the successors it kept
+        assert_eq!(totals(&one), totals(&plain));
+        assert_eq!(totals(&four), totals(&plain));
+        assert_eq!(
+            &totals(&plain)[..4],
+            &[1_520_618, 11_238_019, 9_631_005, 59]
+        );
+
+        // which action meets a state first follows the search order, which is the same for
+        // any thread count
+        let r = rows(&four);
+        assert_eq!(r, rows(&one));
+        // TLC's -coverage generated counts, less the 1607014 of SendMsg's that the
+        // CONSTRAINT pruned, whose action this model, written before the ordered walk, does
+        // not name
+        let generated: Vec<(&str, u64)> = r.iter().map(|(a, _, g)| (a.as_str(), *g)).collect();
+        assert_eq!(
+            generated,
+            [
+                ("Init", 192),
+                ("InitiateProbe", 1_541_940),
+                ("PassToken", 373_492),
+                ("SendMsg", 4_246_146 - 1_607_014),
+                ("RecvMsg", 2_953_176),
+                ("Deactivate", 2_123_073)
+            ]
+        );
+        assert_eq!(four["coverage"]["constraint_pruned"], 1_607_014);
+        assert_eq!(four["coverage"]["constraint_pruned_unplaced"], 1_607_014);
+        assert_eq!(r.iter().map(|(_, d, _)| d).sum::<u64>(), 1_520_618);
+        // TLC credits Init and InitiateProbe with these; the other actions' split depends on
+        // the order Init's states are listed in, which differs from TLC's
+        assert_eq!((r[0].1, r[1].1), (192, 1464));
+    }
+
+    #[test]
+    fn a_pruned_successor_counts_under_the_action_that_generated_it() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        use super::test_support::pruned::Params;
+        // Next steps from x = 0 to 1, which Keep keeps, and to 2, which it prunes
+        let init = Params::init()[0];
+        let slots = pruned_slots::<Params>(&init, 1).expect("the ordered walk names it");
+        assert_eq!(slots.iter().map(|(_, n)| n).sum::<u64>(), 1);
+        // a count the walk does not explain is credited to no action
+        assert_eq!(pruned_slots::<Params>(&init, 2), None);
+
+        let mut cov = Coverage::new::<Params>();
+        let mut dump = Dump { w: None, witness: None, first: FirstStop::Clear };
+        search::<Params>(false, false, 1, false, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap();
+        assert_eq!(
+            cov.json(),
+            json!({
+                "actions": [
+                    {"action": "Init", "distinct": 1, "generated": 1},
+                    {"action": "Next", "distinct": 1, "generated": 2},
+                ],
+                "constraint_pruned": 1,
+                "constraint_pruned_unplaced": 0,
+            })
+        );
+    }
+
+    /// A dump's states, each with whether it is initial
+    type Nodes = Vec<(i64, bool)>;
+    /// A dump's transitions, each with its action
+    type Edges = Vec<(i64, i64, String)>;
+
+    /// The nodes and edges of a dump, checking each line is one this writer makes
+    fn parse_dot(text: &str) -> (Nodes, Edges) {
+        let body = text.strip_prefix("strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n").unwrap().strip_suffix("}\n}\n").unwrap();
+        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+        for line in body.lines() {
+            if line.starts_with("{rank = same; ") && line.ends_with(";}") {
+                continue;
+            }
+
+            let (head, attrs) = line
+                .split_once(" [label=\"")
+                .unwrap_or_else(|| panic!("not a node or edge: {line}"));
+            match head.split_once(" -> ") {
+                Some((a, b)) => {
+                    let label = attrs
+                        .strip_suffix("\",color=\"black\",fontcolor=\"black\"];")
+                        .unwrap();
+                    edges.push((a.parse().unwrap(), b.parse().unwrap(), label.to_string()));
+                }
+                None => {
+                    let init = attrs.ends_with("\",style = filled]");
+                    assert!(init || attrs.ends_with("\"];"), "{line}");
+                    nodes.push((head.parse().unwrap(), init));
+                }
+            }
+        }
+
+        (nodes, edges)
+    }
+
+    #[test]
+    fn dump_holds_every_state_and_transition() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let dir = std::env::temp_dir().join(format!("warpspec-dump-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for model in ["german_control", "voting", "ewd998big_n2"] {
+            let dot = dir.join(format!("{model}.dot"));
+            let v = run_model(
+                model,
+                4,
+                &DiagArgs {
+                    dump_dot: Some(dot.clone()),
+                    coverage: true,
+                    ..DiagArgs::default()
+                },
+            );
+            let plain = run_model(model, 4, &DiagArgs::default());
+            assert_eq!(totals(&v), totals(&plain), "{model}");
+            let text = std::fs::read_to_string(&dot).unwrap();
+            let (nodes, edges) = parse_dot(&text);
+            let [distinct, _, gen_in, ..] = totals(&v);
+            // a state once, an edge per successor the CONSTRAINT kept besides Init's states
+            assert_eq!(nodes.len() as u64, distinct, "{model}");
+            let inits = v["init"].as_u64().unwrap();
+            assert_eq!(edges.len() as u64, gen_in - inits, "{model}");
+            assert_eq!(
+                nodes.iter().filter(|n| n.1).count() as u64,
+                rows(&v)[0].1,
+                "{model}"
+            );
+            let known: HashSet<i64> = nodes.iter().map(|n| n.0).collect();
+            assert!(
+                edges
+                    .iter()
+                    .all(|(a, b, l)| known.contains(a) && known.contains(b) && !l.is_empty()),
+                "{model}"
+            );
+            assert_eq!(v["dump_dot"]["nodes"], distinct);
+            assert_eq!(v["dump_dot"]["edges"], edges.len() as u64);
+            // a level of several chunks is split across the threads, and the file is the same
+            // as one thread writes
+            if model == "ewd998big_n2" {
+                assert!(totals(&v)[4] > (CHUNK * 4) as u64);
+            }
+            let one = dir.join(format!("{model}-1.dot"));
+            run_model(
+                model,
+                1,
+                &DiagArgs {
+                    dump_dot: Some(one.clone()),
+                    coverage: false,
+                    ..DiagArgs::default()
+                },
+            );
+            assert!(std::fs::read(&one).unwrap() == text.as_bytes(), "{model}");
+            // the plain dump lists the same states, numbered in the order the DOT meets them
+            let states = dir.join(format!("{model}.dump"));
+            let s = run_model(
+                model,
+                4,
+                &DiagArgs {
+                    dump_states: Some(states.clone()),
+                    ..DiagArgs::default()
+                },
+            );
+            assert_eq!(s["dump_states"]["states"], distinct, "{model}");
+            let listed = std::fs::read_to_string(&states).unwrap();
+            let heads: Vec<&str> = listed.lines().filter(|l| l.starts_with("State ")).collect();
+            assert_eq!(heads.len() as u64, distinct, "{model}");
+            assert_eq!((heads[0], heads[heads.len() - 1]), ("State 1:", &*format!("State {distinct}:")), "{model}");
+            assert!(listed.ends_with("\n\n"), "{model}");
+            // the coverage counts the same transitions
+            assert_eq!(
+                rows(&v)[1..].iter().map(|r| r.2).sum::<u64>(),
+                edges.len() as u64,
+                "{model}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn small_batches_write_the_same_dump_and_coverage() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        type P = crate::generated::ewd998big_n2::Params;
+        let dir = std::env::temp_dir().join(format!("warpspec-batch-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let whole = dir.join("whole.dot");
+        let v = run_model(
+            "ewd998big_n2",
+            4,
+            &DiagArgs {
+                dump_dot: Some(whole.clone()),
+                coverage: true,
+                ..DiagArgs::default()
+            },
+        );
+        // a budget of one byte merges each level a chunk a worker at a time
+        let small = dir.join("small.dot");
+        let mut cov = Coverage::new::<P>();
+        let mut dump = Dump {
+            w: Some(DumpWriter::create(&small, Format::Dot { labels: true, colorize: false }).unwrap()),
+            witness: None,
+            first: FirstStop::Clear,
+        };
+        let Ended::Done(out) =
+            search::<P>(false, P::meta().check_deadlock, 4, false, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap()
+        else {
+            panic!("ewd998big_n2 has no violation");
+        };
+        dump.w.unwrap().finish().unwrap();
+        assert!(totals(&v)[4] > (CHUNK * 4) as u64);
+        assert_eq!(totals(&out), totals(&v));
+        assert_eq!(cov.json(), v["coverage"]);
+        assert!(std::fs::read(&small).unwrap() == std::fs::read(&whole).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn liveness_model_reports_coverage_with_its_verdict() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let v = run_model(
+            "live_stayslow",
+            2,
+            &DiagArgs {
+                dump_dot: None,
+                coverage: true,
+                ..DiagArgs::default()
+            },
+        );
+        assert_eq!(v["status"], "liveness_violated");
+        let r = rows(&v);
+        assert_eq!(r[0], ("Init".to_string(), 1, 1));
+        assert_eq!(
+            r.iter().map(|x| x.1).sum::<u64>(),
+            v["distinct"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn repeated_successors_pair_with_their_slots() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let mut got = Vec::new();
+        // slot 0 builds [1] twice; slot 1 builds [2] once and slot 2 three times, as
+        // MultiLabel's A and B do; slot 3 builds [3]
+        align(
+            &[[1u64], [1], [2], [2], [2], [2], [3]],
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[(0, [1]), (0, [1]), (1, [2]), (2, [2]), (2, [2]), (2, [2]), (3, [3])],
+            |k, m, t| got.push((k, m, t[0])),
+        )
+        .unwrap();
+        assert_eq!(got, [(0, 2, 1), (1, 1, 2), (2, 3, 2), (3, 1, 3)]);
+        // slot 0's cursor builds [1], a pruned successor at place 2, then [1] again, as
+        // WitnessCursorGap's `\E i \in 1..n` does: the two copies stay apart
+        got.clear();
+        align(&[[1u64], [1]], &[1, 3], &[(0, [1]), (0, [1])], |k, m, t| got.push((k, m, t[0]))).unwrap();
+        assert_eq!(got, [(0, 1, 1), (0, 1, 1)]);
+        assert!(align(&[[1u64]], &[1], &[(0, [2])], |_, _, _| {}).is_err());
+        assert!(align(&[[1u64], [2]], &[1, 2], &[(0, [1])], |_, _, _| {}).is_err());
     }
 }

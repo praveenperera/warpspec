@@ -1,9 +1,9 @@
 //! Hand-compiled LamportMutex (tlaplus/Examples specifications/lamport_mutex)
 //!
-//! One `no_std` source shared by the cuda-oxide kernel crate and the CPU checker. Unlike
-//! EWD998, a state does not fit in one word: it holds nested functions, sets and nine to
-//! sixteen FIFO channels of message records, so it packs into eight u64 words (64 bytes)
-//! and the visited set stores a 64-bit fingerprint of those words, as TLC does
+//! The successor function the CPU checker explores with. Unlike EWD998, a state does not fit
+//! in one word: it holds nested functions, sets and nine to sixteen FIFO channels of message
+//! records, so it packs into eight u64 words (64 bytes) and the visited set stores a 64-bit
+//! fingerprint of those words, as TLC does
 //!
 //! The layout is fixed for N <= 4 and derived from the types alone, the way a compiler
 //! could lay it out from TypeOK plus a sequence-length bound: every field gets the width
@@ -20,7 +20,6 @@
 //! A channel is a 2-bit length and up to three 6-bit messages, head first; a message is
 //! a 2-bit type (1 req, 2 ack, 3 rel) and a 4-bit clock. Three is the capacity because
 //! BoundedNetwork says Len <= 3; an Append past it is reported as an encoding overflow
-#![allow(dead_code)]
 
 pub const MAX_N: u32 = 4;
 /// Words per state
@@ -55,7 +54,7 @@ pub trait Sink {
 /// Repeats a block for each process index 0..MAX_N below `n`, with the index a literal
 ///
 /// Every field offset then folds to a constant, so the state stays in registers instead
-/// of an array indexed at run time, which the GPU would put in local memory
+/// of an array indexed at run time
 macro_rules! for_proc {
     ($n:expr, $p:ident, $body:block) => {
         {
@@ -340,10 +339,9 @@ fn build(s: &State, t: &mut State, k: u32, p: &Params) -> u32 {
 /// Every successor of `s` under Next
 ///
 /// Each enabled action instance is one bit of a mask; the loop builds one successor per
-/// bit and emits it from a single call site, so on the GPU a warp's lanes fingerprint
-/// and insert together however their actions differ. Only the fields an action changes
-/// are checked against ClockConstraint: `s` already satisfies it, because TLC never
-/// explores a state outside the constraint
+/// bit and emits it from a single call site. Only the fields an action changes are checked
+/// against ClockConstraint: `s` already satisfies it, because TLC never explores a state
+/// outside the constraint
 #[inline(always)]
 pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) {
     let mut m = enabled(s, p);
@@ -362,8 +360,8 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) {
 
 /// Every successor of `s` under Next, with the emit code inlined at each action
 ///
-/// The ablation of `successors`: on the GPU every action instance gets its own copy of
-/// fingerprinting and insertion, so a warp runs each copy its lanes need one after another
+/// The ablation of `successors`: every action instance gets its own copy of fingerprinting and
+/// insertion
 #[inline(always)]
 pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) {
     let n = p.n;

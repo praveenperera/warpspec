@@ -56,7 +56,6 @@ pub(crate) enum Cpu {
 pub(crate) enum CudaBackend {
     Ptx,
     Nvrtc,
-    Oxide,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -174,8 +173,7 @@ fn cuda_backend(env: &impl Fn(&str) -> Option<OsString>) -> Result<Option<CudaBa
     match value.as_str() {
         "ptx" => Ok(Some(CudaBackend::Ptx)),
         "nvrtc" => Ok(Some(CudaBackend::Nvrtc)),
-        "oxide" => Ok(Some(CudaBackend::Oxide)),
-        _ => Err(format!("{KEY}={value:?} is none of nvrtc, ptx and oxide")),
+        _ => Err(format!("{KEY}={value:?} is neither nvrtc nor ptx")),
     }
 }
 
@@ -644,16 +642,16 @@ impl Check {
         };
         let backend = if self.gpu {
             Backend::Gpu {
-                cuda: cuda_backend(&env).map_err(&err)?,
+                cuda: cuda_backend(&env).map_err(err)?,
             }
         } else {
-            let cpu = cpu_backend(self.cpu_backend, &env).map_err(&err)?;
+            let cpu = cpu_backend(self.cpu_backend, &env).map_err(err)?;
             if self.cpu {
                 Backend::Cpu(cpu)
             } else {
                 Backend::Automatic {
                     cpu,
-                    cuda: cuda_backend(&env).map_err(&err)?,
+                    cuda: cuda_backend(&env).map_err(err)?,
                 }
             }
         };
@@ -684,7 +682,7 @@ impl Check {
             Some(n) => (n, WorkerChoice::Requested),
             // DFID has one worker, so only a count it was given is one it ignores
             None if matches!(mode, Mode::Dfid(_)) => (NonZeroU32::MIN, WorkerChoice::Automatic),
-            None => (one_per_core().map_err(&err)?, WorkerChoice::Automatic),
+            None => (one_per_core().map_err(err)?, WorkerChoice::Automatic),
         };
         let table = match (self.slots, self.compact) {
             (level_slots, Some(buckets)) => Table::Compact {
@@ -694,10 +692,10 @@ impl Check {
             (Some(n), None) => Table::Fixed(n),
             (None, None) => Table::Growing,
         };
-        let live_spill_ram = live_spill_ram(&env).map_err(&err)?;
+        let live_spill_ram = live_spill_ram(&env).map_err(err)?;
         let cache =
-            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(&err)?;
-        let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(&err)?;
+            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(err)?;
+        let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(err)?;
         if self.no_trace {
             dumps.drop_traces();
         }

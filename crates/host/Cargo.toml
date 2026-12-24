@@ -1,6 +1,6 @@
 [package]
 name = "warpspec-host"
-description = "The CPU and CUDA search drivers warpspec builds each generated model's runner against"
+description = "The CPU search drivers warpspec builds each generated model's runner against"
 # spelled out rather than inherited: this crate builds outside the warpspec workspace, from the
 # copy `warpspec check` writes under its cache
 version = "0.5.0"
@@ -14,11 +14,11 @@ build = "build.rs"
 # the tests and their fixtures serve only this repository
 include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/include/*.h", "/src/**/*.rs"]
 
-# the siblings build.rs reads when this crate builds inside a warpspec tree, and only then:
-# the repository's generated models and the cuda-oxide kernels' PTX; cargo xtask package-check
-# holds every other read outside the crate to be a blocker
+# the sibling build.rs reads when this crate builds inside a warpspec tree, and only then: the
+# repository's generated models; cargo xtask package-check holds every other read outside the
+# crate to be a blocker
 [package.metadata.warpspec]
-siblings = ["../../model/gen", "../kernels/ptx"]
+siblings = ["../../model/gen"]
 
 [workspace]
 
@@ -32,9 +32,6 @@ name = "warpspec-host"
 path = "src/main.rs"
 
 [features]
-# the GPU path embeds kernels/ptx/tla_gpu.sm_120.ptx, so build the PTX first; build.rs finds it
-# beside this crate, so a crate from crates.io, with no kernels beside it, cannot use it
-gpu = ["dep:cudarc"]
 # loads models built outside the runner through the model ABI (src/model_abi.rs, gen-cpu-bfs
 # --lib), at the cost of compiling the CPU drivers once per state width
 dynamic = ["dep:libloading"]
@@ -46,8 +43,7 @@ sweep = []
 # warpspec check builds its CPU runners with it
 lean = []
 
-# generated models inline their pruned-state checks, and the GPU drivers run them, only under
-# RUSTFLAGS="--cfg warpspec_gpu_pruned_checks"
+# the hash-bound model snapshots (model/gen) carry attributes under this cfg, which no build sets
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(warpspec_gpu_pruned_checks)"] }
 
@@ -68,7 +64,6 @@ warpspec-store = { path = "../store", version = "=0.5.0" }
 warpspec-trace = { path = "../trace", version = "=0.5.0" }
 warpspec-tableau = { path = "../tableau", version = "=0.5.0", default-features = false }
 libloading = { version = "0.9", optional = true }
-cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }
 
 # pausing at a checkpoint on SIGINT and SIGTERM, or on Ctrl-C and Ctrl-Break, and saving it
 # durably

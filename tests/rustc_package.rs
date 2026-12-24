@@ -556,7 +556,6 @@ fn the_runtime_extracts_outside_the_checkout_and_refuses_a_changed_tree() {
     ] {
         assert!(tree.root().join(rel).is_file(), "{rel}");
     }
-    assert!(!tree.root().join("kernels").exists());
     // every manifest and the lock name their siblings by relative path inside the tree
     let repo = env!("CARGO_MANIFEST_DIR");
     for rel in [

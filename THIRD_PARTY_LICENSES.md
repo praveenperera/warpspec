@@ -40,10 +40,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Committed PTX (Apache-2.0)
-
-`crates/kernels/ptx/tla_gpu.sm_120.ptx` is compiler output built from `crates/kernels/` together with the `cuda-device` crate of [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust) at `8d82548`, which is licensed under Apache-2.0 (full text under [Apache License 2.0](#apache-license-20)). It is not built into the binaries.
-
 ## Built into the binaries
 
 ### TLA+ modules and the SANY port (MIT, BSD-2-Clause)
@@ -345,7 +341,7 @@ Copyright notices are retained in src/* files where relevant.
 
 ### Apache License 2.0
 
-Applies, with the LLVM exception that follows, to the crates licensed under `Apache-2.0 WITH LLVM-exception`. Also covers the `cuda-device` crate the committed PTX was built with.
+Applies, with the LLVM exception that follows, to the crates licensed under `Apache-2.0 WITH LLVM-exception`.
 
 ```
                                  Apache License
@@ -664,10 +660,7 @@ authorization of the copyright holder.
 
 ## Fetched when `warpspec check` builds a runner (not included)
 
-`warpspec check` builds `host/`, and `kernels/` for GPU runs, from source on the user's machine, where Cargo downloads their dependencies. The binaries do not include them.
-
-- [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust) (Apache-2.0), a git dependency of `kernels/`.
-- The crates.io dependencies of `host/` and `kernels/`, such as `cudarc` (MIT OR Apache-2.0).
+`warpspec check` builds `host/` from source on the user's machine, where Cargo downloads its crates.io dependencies. The binaries do not include them.
 
 ## Tools used only for oracle runs (not included)
 

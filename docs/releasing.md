@@ -119,7 +119,7 @@ Before tagging or publishing by hand, run `cargo test --locked -p warpspec-gen -
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` and the cuda-oxide `crates/kernels/` crate aren't published, so a `warpspec` built from crates.io can't use `WARPSPEC_CUDA_BACKEND=oxide` (`warpspec doctor` says so).
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` isn't published.
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` rewrites every pin together with the versions, both lockfiles and the npm packages.
 

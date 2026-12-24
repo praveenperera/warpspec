@@ -57,9 +57,12 @@ fn check_spec(
     fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
     fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    // tier 0 answers models this small before a cold JIT is built, so with it on, the engine
+    // that answers depends on what the code cache already holds
     cmd.current_dir(dir.path())
         .args(["check", &format!("{name}.tla"), "--json"])
         .args(args)
+        .env("WARPSPEC_TIER0", "off")
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_CUDA_BACKEND")
         .env_remove("WARPSPEC_NO_GPU");
@@ -162,14 +165,15 @@ fn cpu_selection_bypasses_device_admission() {
         (&["--cpu-backend", "rustc"], "rustc"),
         (&["--cpu-backend", "interp"], "interp"),
     ] {
-        let r = check("", args, Some("oxide"), 0);
+        let r = check("", args, Some("nvrtc"), 0);
         assert_eq!(r["backend"], "cpu");
         assert_eq!(r["cpu_backend"], cpu);
         assert!(r["gpu_ineligible"].is_null());
         assert_eq!(r["stats"]["generated"], 4);
     }
-    // --cpu-backend auto still tries the GPU first and falls back on decline
-    let fallback = check("", &["--cpu-backend", "auto"], Some("oxide"), 0);
+    // --cpu-backend auto still tries the GPU first and falls back on decline, which --slots
+    // makes certain on every machine
+    let fallback = check("", &["--cpu-backend", "auto", "--slots", "1024"], None, 0);
     assert_eq!(fallback["backend"], "cpu");
     assert_eq!(fallback["cpu_backend"], "jit");
     assert_eq!(fallback["gpu_ineligible"]["outcome"], "cpu_fallback");
@@ -341,15 +345,16 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
             .args(args)
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env_remove("WARPSPEC_NO_GPU")
-            .env("WARPSPEC_CUDA_BACKEND", "oxide")
+            .env_remove("WARPSPEC_CUDA_BACKEND")
             .output()
             .unwrap()
     };
-    let fallback = run_text(&[]);
+    // only a CPU search takes --slots, so the GPU declines on every machine
+    let fallback = run_text(&["--slots", "1024"]);
     assert_eq!(fallback.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&fallback.stderr);
     assert!(
-        stderr.contains("GPU ineligible") && stderr.contains("oxide"),
+        stderr.contains("GPU ineligible") && stderr.contains("--slots"),
         "expected GPU fallback note on stderr: {stderr:?}"
     );
     // fallback note also appears on stderr when the CPU fallback itself stops
@@ -360,21 +365,21 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
         stop_stderr.contains("GPU ineligible") && stop_stderr.contains("--slots"),
         "expected GPU fallback note on stopped CPU fallback stderr: {stop_stderr:?}"
     );
-    let quiet = run_text(&["--quiet"]);
+    let quiet = run_text(&["--slots", "1024", "--quiet"]);
     assert_eq!(quiet.status.code(), Some(0));
     assert!(
         quiet.stderr.is_empty(),
         "expected --quiet to suppress stderr note: {:?}",
         String::from_utf8_lossy(&quiet.stderr)
     );
-    let refused = run_text(&["--gpu"]);
+    let refused = run_text(&["--gpu", "--slots", "1024"]);
     assert_eq!(refused.status.code(), Some(1));
     let refused_err = String::from_utf8_lossy(&refused.stderr);
     assert!(
         refused_err.contains("hint: run with --cpu"),
         "expected forced refusal hint on stderr: {refused_err:?}"
     );
-    let refused_json = check("", &["--gpu"], Some("oxide"), 1);
+    let refused_json = check("", &["--gpu", "--slots", "1024"], None, 1);
     assert_eq!(refused_json["error"]["hint"], "run with --cpu");
     // preflight refusals that CPU also refuses carry no misleading "run with --cpu" hint
     let no_cpu_hint = check("", &["--gpu", "--continue"], None, 1);
@@ -432,11 +437,11 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
 
 #[test]
 fn forced_refusal_and_automatic_fallback() {
-    for (cfg, cuda, kind) in [
-        ("", Some("oxide"), "mode"),
-        ("INVARIANT Inv\nPROPERTY Live", None, "liveness"),
+    for (cfg, extra, kind) in [
+        ("", &["--slots", "1024"][..], "mode"),
+        ("INVARIANT Inv\nPROPERTY Live", &[], "liveness"),
     ] {
-        let r = check(cfg, &["--gpu"], cuda, 1);
+        let r = check(cfg, &[&["--gpu"], extra].concat(), None, 1);
         assert_eq!(r["result"], "stopped");
         for key in [
             "backend",
@@ -451,7 +456,7 @@ fn forced_refusal_and_automatic_fallback() {
         }
         assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
         assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], kind, "{r}");
-        let fallback = check(cfg, &[], cuda, if cfg.is_empty() { 0 } else { 12 });
+        let fallback = check(cfg, extra, None, if cfg.is_empty() { 0 } else { 12 });
         assert_eq!(fallback["backend"], "cpu");
         assert_eq!(
             fallback["cpu_backend"],

@@ -988,14 +988,11 @@ fn fresh_param(base: &str, reserved: &HashSet<String>, used: &mut HashSet<String
     }
 }
 
-/// How rustc may compile an emitted function. The cuda-oxide kernels' PTX build refuses a
-/// `call`, so every function a kernel reaches is inlined into it, and `pruned`, with what only it
-/// reaches, is inlined only where the kernels check pruned states: on the CPU it stays cold and
-/// out of line
+/// How rustc may compile an emitted function. Every function the search's hot loop reaches is
+/// inlined into it; `pruned`, with what only it reaches, stays cold and out of line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Inline {
     Always,
-    WithGpuPrunedChecks,
     Free,
 }
 
@@ -1004,16 +1001,13 @@ impl Inline {
     fn attr(self) -> &'static str {
         match self {
             Inline::Always => "#[inline(always)]\n",
-            Inline::WithGpuPrunedChecks => {
-                "#[cfg_attr(warpspec_gpu_pruned_checks, inline(always))]\n"
-            }
             Inline::Free => "",
         }
     }
 }
 
-/// The module's functions the GPU kernels call, besides every liveness function
-const KERNEL_ENTRIES: [&str; 6] = [
+/// The module's functions the search calls, besides every liveness function
+const SEARCH_ENTRIES: [&str; 6] = [
     "successors",
     "invariants_hold",
     "fingerprint",
@@ -1022,12 +1016,11 @@ const KERNEL_ENTRIES: [&str; 6] = [
     "enabled",
 ];
 
-/// The check of a pruned successor, which a kernel reaches only under
-/// `warpspec_gpu_pruned_checks`
+/// The check of a successor the CONSTRAINT or ACTION_CONSTRAINT prunes
 const PRUNED_CHECK: &str = "pruned";
 
-/// Each function's [`Inline`] from the call graph: what a kernel entry reaches without passing
-/// through [`PRUNED_CHECK`] is inlined always, what only that check reaches is inlined with it
+/// Each function's [`Inline`] from the call graph: what a search entry reaches without passing
+/// through [`PRUNED_CHECK`] is inlined always, and the rest is left to rustc
 fn inline_policy(m: &Module) -> HashMap<&str, Inline> {
     /// The functions `f` calls
     fn callees(f: &Func) -> Vec<&str> {
@@ -1063,17 +1056,14 @@ fn inline_policy(m: &Module) -> HashMap<&str, Inline> {
     };
     let always = reach(
         &funcs,
-        KERNEL_ENTRIES.into_iter().chain(live).collect(),
+        SEARCH_ENTRIES.into_iter().chain(live).collect(),
         &HashSet::from([PRUNED_CHECK]),
     );
-    let pruned = reach(&funcs, vec![PRUNED_CHECK], &always);
     funcs
         .into_keys()
         .map(|n| {
             let how = if always.contains(n) {
                 Inline::Always
-            } else if pruned.contains(n) {
-                Inline::WithGpuPrunedChecks
             } else {
                 Inline::Free
             };

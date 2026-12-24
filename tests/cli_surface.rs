@@ -65,7 +65,7 @@ fn run(cmd: &mut Command, code: i32) -> Value {
 fn backend_selection() {
     let dir = model();
     // default automatic selection without --cpu or --cpu-backend
-    let default_run = run(check(&dir).env("WARPSPEC_CUDA_BACKEND", "oxide"), 0);
+    let default_run = run(check(&dir).env("WARPSPEC_NO_GPU", "1"), 0);
     assert_eq!(default_run["gpu_ineligible"]["outcome"], "cpu_fallback");
     assert_eq!(default_run["result"], "ok");
     assert_answered_by(&default_run, "auto");

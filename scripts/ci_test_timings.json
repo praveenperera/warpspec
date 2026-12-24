@@ -84,7 +84,6 @@
     "cpu_backends_agree_with_each_other_and_tlc": 121.33,
     "cpu_checks_never_touch_the_gpu_toolchain": 16.97,
     "cuda_backend_names_a_compiler": 0.01,
-    "cuda_oxide_refuses_a_model_with_pruned_checks": 23.31,
     "deadlock_exits_11": 0.15,
     "deadlock_outranks_an_overflow_in_the_same_level": 0.22,
     "direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend": 0.05,

@@ -2,8 +2,6 @@ tools/
 third_party/
 corpus/
 results/**/*.jfr
-# GPU queue job specs and logs, written by `cargo xtask submit gpu`
-jobs/
 _scratch/
 model/sweep/
 __pycache__/

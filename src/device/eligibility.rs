@@ -243,16 +243,12 @@ impl Route {
     }
 }
 
-/// The compiler and device a GPU run uses, or why the selected one gives none
-pub(super) fn target(cuda: Option<CudaBackend>) -> Result<Backend, Blocker> {
+/// The compiler and device a GPU run uses
+pub(super) fn target(cuda: Option<CudaBackend>) -> Backend {
     match (platform(cuda), cuda) {
-        (_, Some(CudaBackend::Oxide)) => {
-            Err(cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
-                .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"))
-        }
-        (Platform::Metal, _) => Ok(Backend::Metal),
-        (Platform::Cuda, Some(CudaBackend::Nvrtc)) => Ok(Backend::Cuda(CudaCompiler::Nvrtc)),
-        (Platform::Cuda, _) => Ok(Backend::Cuda(CudaCompiler::DirectPtx)),
+        (Platform::Metal, _) => Backend::Metal,
+        (Platform::Cuda, Some(CudaBackend::Nvrtc)) => Backend::Cuda(CudaCompiler::Nvrtc),
+        (Platform::Cuda, Some(CudaBackend::Ptx) | None) => Backend::Cuda(CudaCompiler::DirectPtx),
     }
 }
 
@@ -299,10 +295,7 @@ pub(super) fn dispatch_walks<'a>(
     if let Some(why) = walk_runtime(&ready) {
         return unanswered(Attempt::Uncompiled(why), ready, output);
     }
-    let target = match target(cuda) {
-        Ok(target) => target,
-        Err(why) => return unanswered(Attempt::Declined(why), ready, output),
-    };
+    let target = target(cuda);
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
@@ -499,10 +492,7 @@ pub(super) fn dispatch(
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(live_spill())
     } else {
-        match target(cuda) {
-            Ok(target) => attempt(&ready, target, opts, &mut engines, output),
-            Err(why) => Attempt::Declined(why),
-        }
+        attempt(&ready, target(cuda), opts, &mut engines, output)
     };
     settle_attempt(
         outcome,

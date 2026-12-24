@@ -1,13 +1,11 @@
-//! The GPU liveness pass (`--liveness-engine coloring`): the state graph recorded during the
+//! The coloring liveness pass (`--liveness-engine coloring`): the state graph recorded during the
 //! search, then per liveness check a product reachability search, a coloring decomposition
 //! into strongly connected components, the fairness verdicts and a lasso, all as data-parallel
-//! steps (host/src/shared/fair.rs). `gen-gpu-bfs` runs the steps as kernels; `gen-cpu-bfs` runs the same
-//! steps on CPU threads, which is how they are checked against the CPU pass
-//! (host/src/liveness.rs) without a GPU. `--liveness-engine cross` runs both CPU passes and
-//! fails unless they agree
+//! steps (host/src/shared/fair.rs) on CPU threads. `--liveness-engine cross` runs it beside
+//! the Tarjan pass (host/src/liveness.rs) and fails unless they agree
 //!
-//! Both drivers share this file's level loop, check loop and lasso search through `Dev`, and
-//! every lasso is checked against the recorded graph before it is reported
+//! The level loop, check loop and lasso search reach the steps through `Dev`, and every lasso
+//! is checked against the recorded graph before it is reported
 
 use std::alloc::{Layout, alloc_zeroed};
 use std::collections::{HashMap, HashSet};
@@ -26,7 +24,7 @@ use crate::generated::{
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
 
-// Compile-time lock between the kernel-shared `shared/fair.rs` error bits and `warpspec-abi`
+// Compile-time lock between the `shared/fair.rs` error bits and `warpspec-abi`
 const _: () = {
     assert!(fairstep::ERR_INVARIANT == warpspec_abi::ERR_INVARIANT);
     assert!(fairstep::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
@@ -40,12 +38,12 @@ const _: () = {
 /// Where the coloring pass runs its steps
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LiveEngine {
-    /// The CPU pass: Tarjan's algorithm over the graph `gen-cpu-bfs` records
+    /// Tarjan's algorithm over the graph `gen-cpu-bfs` records
     #[default]
     Tarjan,
-    /// The GPU pass: on the GPU under `gen-gpu-bfs`, on CPU threads under `gen-cpu-bfs`
+    /// The coloring decomposition, as data-parallel steps on CPU threads
     Coloring,
-    /// `gen-cpu-bfs` only: both, failing unless they agree on the verdict, the property and
+    /// Both, failing unless they agree on the verdict, the property and
     /// the counts
     Cross,
 }
@@ -289,7 +287,7 @@ impl GraphView<'_> {
     }
 }
 
-/// The buffers and steps of one run, on CPU threads or on the GPU
+/// The buffers and steps of one run
 pub trait Dev {
     /// Adds the model's initial states
     fn seed(&mut self) -> Result<()>;
@@ -1348,7 +1346,7 @@ impl<P: Spec<Fp = u64>> Dev for CpuDev<P> {
     }
 }
 
-/// `gen-cpu-bfs --liveness-engine coloring`: the GPU pass's steps on CPU threads
+/// `gen-cpu-bfs --liveness-engine coloring`: the pass's steps on CPU threads
 pub fn cpu<P: Spec<Fp = u64>>(
     inline: bool,
     threads: usize,
@@ -1424,396 +1422,6 @@ pub fn cross<P: Spec<Fp = u64>>(
             "checker error: liveness cross-check: the CPU pass stopped with \"{a}\" but the coloring pass ended {}",
             b["status"]
         ),
-    }
-}
-
-// ---------------------------------------------------------------- the GPU
-
-/// The steps as kernels on GPU 0 (`gen-gpu-bfs --liveness-engine coloring`)
-#[cfg(feature = "gpu")]
-pub mod gpu {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use cudarc::driver::{
-        CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
-    };
-    use cudarc::nvrtc::Ptx;
-
-    use super::*;
-    use crate::generated::gpu::cfg;
-
-    /// A device buffer's address, which the descriptor carries
-    fn addr<T>(b: &CudaSlice<T>, stream: &Arc<CudaStream>) -> u64 {
-        let (p, _sync) = b.device_ptr(stream);
-        p
-    }
-
-    /// A device buffer's length; `buf_len` with room for one element when empty
-    fn len<T>(n: u64, words: u64, what: &str) -> Result<usize> {
-        Ok(buf_len::<T>(n, words, what)?.max(1))
-    }
-
-    /// What the host keeps of the recorded graph once it checks a lasso
-    #[derive(Default)]
-    struct HostGraph {
-        src: Vec<u32>,
-        dst: Vec<u32>,
-        sbits: Vec<u64>,
-        ebits: Vec<u64>,
-        init: Vec<u32>,
-    }
-
-    /// The steps on the GPU, over device buffers
-    pub struct GpuDev<P: Spec<Fp = u64>> {
-        stream: Arc<CudaStream>,
-        kernels: HashMap<&'static str, CudaFunction>,
-        lseed: CudaFunction,
-        lexpand: CudaFunction,
-        table: CudaSlice<u64>,
-        ids: CudaSlice<u32>,
-        states: CudaSlice<u64>,
-        sbits: CudaSlice<u64>,
-        src: CudaSlice<u32>,
-        dref: CudaSlice<u64>,
-        dst: Option<CudaSlice<u32>>,
-        ebits: CudaSlice<u64>,
-        init: CudaSlice<u32>,
-        init_states: CudaSlice<u64>,
-        ctl: CudaSlice<u64>,
-        fair: CudaSlice<u32>,
-        tab: Vec<CudaSlice<u32>>,
-        tacc: Option<CudaSlice<u64>>,
-        cells: Vec<CudaSlice<u32>>,
-        flags: Option<CudaSlice<u64>>,
-        desc: CudaSlice<u64>,
-        d: Desc,
-        host: Option<HostGraph>,
-        launches: u64,
-        _p: PhantomData<P>,
-    }
-
-    impl<P: Spec<Fp = u64>> GpuDev<P> {
-        pub fn new(ctx: &Arc<CudaContext>, ptx: Ptx, slots: u64, caps: &LiveCaps) -> Result<Self> {
-            check_slots(slots)?;
-            let stream = ctx.default_stream();
-            let module = ctx.load_module(ptx)?;
-            let mut kernels = HashMap::new();
-            for s in STEPS {
-                kernels.insert(s.kernel(), module.load_function(s.kernel())?);
-            }
-            let lseed = module.load_function(&format!("{}_lseed", P::meta().name))?;
-            let lexpand = module.load_function(&format!("{}_lexpand", P::meta().name))?;
-            let (sw, ew) = (
-                words(P::meta().live.state_atoms) as u64,
-                words(P::meta().live.step_atoms) as u64,
-            );
-            let init = P::init();
-            let init_words: Vec<u64> = init
-                .iter()
-                .flat_map(|s| s.as_ref().iter().copied())
-                .collect();
-            let mut init_states = stream.alloc_zeros::<u64>(init_words.len().max(1))?;
-            if !init_words.is_empty() {
-                stream.memcpy_htod(&init_words, &mut init_states.slice_mut(0..init_words.len()))?;
-            }
-            let mut ctl = vec![0u64; ctl::LEN];
-            for i in ctl::MINS {
-                ctl[i] = ctl::NONE;
-            }
-            let fair: Vec<u32> = P::meta().live.fair
-                .iter()
-                .flat_map(|&(s, e, a)| [s as u32, e, a])
-                .collect();
-            let mut dev = GpuDev {
-                table: stream.alloc_zeros::<u64>(len::<u64>(slots, 1, "--slots")?)?,
-                ids: stream.alloc_zeros::<u32>(len::<u32>(slots, 1, "--slots")?)?,
-                states: stream.alloc_zeros::<u64>(len::<u64>(
-                    caps.live_states,
-                    P::W as u64,
-                    "--live-states",
-                )?)?,
-                sbits: stream.alloc_zeros::<u64>(len::<u64>(
-                    caps.live_states,
-                    sw,
-                    "--live-states",
-                )?)?,
-                src: stream.alloc_zeros::<u32>(len::<u32>(caps.live_edges, 1, "--live-edges")?)?,
-                dref: stream.alloc_zeros::<u64>(len::<u64>(caps.live_edges, 1, "--live-edges")?)?,
-                dst: None,
-                ebits: stream.alloc_zeros::<u64>(len::<u64>(
-                    caps.live_edges,
-                    ew,
-                    "--live-edges",
-                )?)?,
-                init: stream.alloc_zeros::<u32>(init.len().max(1))?,
-                init_states,
-                ctl: stream.clone_htod(&ctl)?,
-                fair: stream.clone_htod(if fair.is_empty() {
-                    &[0u32][..]
-                } else {
-                    &fair[..]
-                })?,
-                tab: Vec::new(),
-                tacc: None,
-                cells: Vec::new(),
-                flags: None,
-                desc: stream.alloc_zeros::<u64>(size_of::<Desc>() / 8)?,
-                d: Desc {
-                    cap: slots,
-                    cap_states: caps.live_states,
-                    w: P::W as u64,
-                    sw,
-                    ew,
-                    cap_edges: caps.live_edges,
-                    n_fair: P::meta().live.fair.len() as u64,
-                    ..Desc::default()
-                },
-                host: None,
-                launches: 0,
-                stream,
-                kernels,
-                lseed,
-                lexpand,
-                _p: PhantomData,
-            };
-            dev.point()?;
-            Ok(dev)
-        }
-
-        /// Points the descriptor at the buffers and uploads it
-        fn point(&mut self) -> Result<()> {
-            let s = &self.stream;
-            let d = &mut self.d;
-            d.table = addr(&self.table, s);
-            d.ids = addr(&self.ids, s);
-            d.states = addr(&self.states, s);
-            d.sbits = addr(&self.sbits, s);
-            d.src = addr(&self.src, s);
-            d.dref = addr(&self.dref, s);
-            d.dst = self.dst.as_ref().map_or(0, |b| addr(b, s));
-            d.ebits = addr(&self.ebits, s);
-            d.init = addr(&self.init, s);
-            d.ctl = addr(&self.ctl, s);
-            d.fair = addr(&self.fair, s);
-            if let [tinit, tlo, tlits, tso, tsucc] = &self.tab[..] {
-                d.tinit = addr(tinit, s);
-                d.tlo = addr(tlo, s);
-                d.tlits = addr(tlits, s);
-                d.tso = addr(tso, s);
-                d.tsucc = addr(tsucc, s);
-            }
-            d.tacc = self.tacc.as_ref().map_or(0, |b| addr(b, s));
-            if let [dist, pr, lab, col, mark, comp] = &self.cells[..] {
-                d.dist = addr(dist, s);
-                d.par = addr(pr, s);
-                d.lab = addr(lab, s);
-                d.col = addr(col, s);
-                d.mark = addr(mark, s);
-                d.comp = addr(comp, s);
-            }
-            d.flags = self.flags.as_ref().map_or(0, |b| addr(b, s));
-            // SAFETY: Desc is repr(C) and all u64 fields
-            let words = unsafe {
-                std::slice::from_raw_parts(d as *const Desc as *const u64, size_of::<Desc>() / 8)
-            };
-            self.stream.memcpy_htod(words, &mut self.desc)?;
-            Ok(())
-        }
-
-        fn launch(&mut self, f: &CudaFunction, n: u64, a: u64, b: u64) -> Result<()> {
-            let mut l = self.stream.launch_builder(f);
-            l.arg(&self.desc).arg(&n).arg(&a).arg(&b);
-            // SAFETY: every step and recording kernel takes (descriptor, threads, a, b), and
-            // the descriptor points at this dev's buffers
-            unsafe { l.launch(cfg(n)) }?;
-            self.launches += 1;
-            Ok(())
-        }
-
-        fn get<T: cudarc::driver::DeviceRepr + Default + Copy>(
-            stream: &Arc<CudaStream>,
-            b: &CudaSlice<T>,
-            i: u64,
-        ) -> Result<T> {
-            let i = i as usize;
-            Ok(stream.clone_dtoh(&b.slice(i..i + 1))?[0])
-        }
-    }
-
-    /// Every step, for loading their kernels
-    const STEPS: [Sweep; 17] = [
-        Sweep::Resolve,
-        Sweep::ReachInit,
-        Sweep::ReachStep,
-        Sweep::LabInit,
-        Sweep::ColInit,
-        Sweep::ColStep,
-        Sweep::MarkInit,
-        Sweep::MarkStep,
-        Sweep::Settle,
-        Sweep::FlagsClear,
-        Sweep::FlagsCell,
-        Sweep::FlagsEdge,
-        Sweep::Verdict,
-        Sweep::Prune,
-        Sweep::Start,
-        Sweep::SeekInit,
-        Sweep::SeekStep,
-    ];
-
-    impl<P: Spec<Fp = u64>> Dev for GpuDev<P> {
-        fn seed(&mut self) -> Result<()> {
-            let f = self.lseed.clone();
-            let a = addr(&self.init_states, &self.stream);
-            self.launch(&f, P::init().len() as u64, a, 0)
-        }
-
-        fn expand(&mut self, lo: u64, hi: u64) -> Result<()> {
-            let f = self.lexpand.clone();
-            self.launch(&f, hi - lo, lo, 0)
-        }
-
-        fn resolve(&mut self, n_states: u64, n_edges: u64, n_init: u64) -> Result<()> {
-            self.dst = Some(
-                self.stream
-                    .alloc_zeros::<u32>(len::<u32>(n_edges, 1, "edges")?)?,
-            );
-            self.d.n_states = n_states;
-            self.d.n_edges = n_edges;
-            self.d.n_init = n_init;
-            self.point()?;
-            self.run(Sweep::Resolve, n_edges, 0, 0)?;
-            // the slot references are spent; their memory goes to the product
-            self.dref = self.stream.alloc_zeros::<u64>(1)?;
-            self.point()
-        }
-
-        fn product(&mut self, t: &Tableau) -> Result<()> {
-            let cells = self.d.n_states * t.k;
-            let fw = Flags::words(t.n_acc, P::meta().live.fair.len() as u64);
-            // the last check's arrays go before this one's are made
-            self.cells.clear();
-            self.flags = None;
-            for _ in 0..6 {
-                self.cells.push(
-                    self.stream
-                        .alloc_zeros::<u32>(len::<u32>(cells, 1, "product")?)?,
-                );
-            }
-            self.flags = Some(self.stream.alloc_zeros::<u64>(len::<u64>(
-                cells,
-                fw,
-                "product flags",
-            )?)?);
-            let up = |v: &[u32]| {
-                self.stream
-                    .clone_htod(if v.is_empty() { &[0u32][..] } else { v })
-            };
-            self.tab = vec![
-                up(&t.init)?,
-                up(&t.lo)?,
-                up(&t.lits)?,
-                up(&t.so)?,
-                up(&t.succ)?,
-            ];
-            self.tacc = Some(self.stream.clone_htod(&t.acc)?);
-            self.d.k = t.k;
-            self.d.accw = t.accw;
-            self.d.n_acc = t.n_acc;
-            self.d.fw = fw;
-            self.point()
-        }
-
-        fn run(&mut self, step: Sweep, n: u64, a: u64, b: u64) -> Result<()> {
-            let f = self.kernels[step.kernel()].clone();
-            self.launch(&f, n, a, b)
-        }
-
-        fn ctl(&mut self) -> Result<Vec<u64>> {
-            Ok(self.stream.clone_dtoh(&self.ctl)?)
-        }
-
-        fn set_ctl(&mut self, i: usize, v: u64) -> Result<()> {
-            self.stream
-                .memcpy_htod(&[v], &mut self.ctl.slice_mut(i..i + 1))?;
-            Ok(())
-        }
-
-        fn par(&mut self, v: u64) -> Result<u32> {
-            Self::get(&self.stream, &self.cells[1], v)
-        }
-
-        fn col(&mut self, v: u64) -> Result<u32> {
-            Self::get(&self.stream, &self.cells[3], v)
-        }
-
-        fn flags(&mut self, i: u64) -> Result<u64> {
-            Self::get(
-                &self.stream,
-                self.flags.as_ref().expect("a product is set up"),
-                i,
-            )
-        }
-
-        fn graph(&mut self) -> Result<GraphView<'_>> {
-            let (n, m, ni) = (
-                self.d.n_states as usize,
-                self.d.n_edges as usize,
-                self.d.n_init as usize,
-            );
-            let (sw, ew) = (self.d.sw as usize, self.d.ew as usize);
-            if self.host.is_none() {
-                let s = &self.stream;
-                let dst = self.dst.as_ref().expect("the recording is resolved");
-                self.host = Some(HostGraph {
-                    src: s.clone_dtoh(&self.src.slice(0..m))?,
-                    dst: s.clone_dtoh(&dst.slice(0..m))?,
-                    sbits: s.clone_dtoh(&self.sbits.slice(0..n * sw))?,
-                    ebits: s.clone_dtoh(&self.ebits.slice(0..m * ew))?,
-                    init: s.clone_dtoh(&self.init.slice(0..ni))?,
-                });
-            }
-            let h = self.host.as_ref().expect("just set");
-            Ok(GraphView {
-                src: &h.src,
-                dst: &h.dst,
-                sbits: &h.sbits,
-                ebits: &h.ebits,
-                init: &h.init,
-                sw,
-                ew,
-            })
-        }
-
-        fn launches(&self) -> u64 {
-            self.launches
-        }
-
-        fn pruned_checks(&self) -> PrunedChecks {
-            PrunedChecks::GPU
-        }
-    }
-
-    /// `gen-gpu-bfs --liveness-engine coloring`; `generated::gpu_liveness` has refused the
-    /// arguments it cannot run
-    pub fn run<P: Spec<Fp = u64>>(ptx: Ptx, slots: u64, caps: &LiveCaps, decode: bool, deadlock: bool) -> Result<Value> {
-        let t_setup = Instant::now();
-        let ctx = CudaContext::new(0)?;
-        let mut dev = GpuDev::<P>::new(&ctx, ptx, slots, caps)?;
-        dev.stream.synchronize()?;
-        let setup_s = t_setup.elapsed().as_secs_f64();
-        let mut out = super::run::<P, _>(
-            &mut dev,
-            "gpu-coloring-liveness",
-            caps,
-            slots,
-            decode,
-            deadlock,
-            json!(ctx.name()?),
-        )?;
-        out["extra"]["setup_s"] = json!(setup_s);
-        Ok(out)
     }
 }
 
@@ -2047,37 +1655,6 @@ mod tests {
             .expect("the pruned step fails within 16 levels");
         assert_eq!(action, (0, false));
         assert_eq!(firsts::<P>(depth, PrunedChecks::Unchecked, true).expect("no atom leaves the encoding").action, None);
-    }
-
-    #[test]
-    fn gpu_coloring_refuses_pruned_checks_the_kernels_skip() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        use crate::generated::{GenArgs, GpuLiveness, TraceArgs, WithModel};
-        let args = GenArgs {
-            model: None,
-            lib: None,
-            inline: false,
-            skip_liveness: false,
-            no_deadlock: false,
-            fp128: false,
-            installed: false,
-            liveness_engine: LiveEngine::Coloring,
-            live_caps: LiveCaps::DEFAULT,
-            trace: TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE },
-        };
-        let gpu = |checks| GpuLiveness { args: &args, compact: None, slots: 1 << 16, checks };
-        let e = gpu(PrunedChecks::Unchecked)
-            .run::<pruned_seq_prop::Params>()
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            e,
-            "pruned_seq_prop's CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which these kernels skip (built without --cfg warpspec_gpu_pruned_checks); run gen-cpu-bfs, or pass --skip-liveness"
-        );
-        assert!(gpu(PrunedChecks::Checked).run::<pruned_seq_prop::Params>().unwrap());
-        // a model with no pruned checks loses nothing to kernels that skip them
-        assert!(!live_counter::Params::meta().pruned_checks);
-        assert!(gpu(PrunedChecks::Unchecked).run::<live_counter::Params>().unwrap());
     }
 
     #[test]

@@ -4501,122 +4501,9 @@ fn cuda_backend_names_a_compiler() {
     assert_eq!(v["result"], "stopped", "{v}");
     assert_eq!(v["error"]["kind"], "usage", "{v}");
     assert_eq!(
-        v["error"]["message"], "WARPSPEC_CUDA_BACKEND=\"clang\" is none of nvrtc, ptx and oxide",
+        v["error"]["message"], "WARPSPEC_CUDA_BACKEND=\"clang\" is neither nvrtc nor ptx",
         "{v}"
     );
-}
-
-/// cuda-oxide's kernels skip the checks TLC makes on pruned states, so a model that has them
-/// stops `--gpu` and checks on the CPU by default, where only a pruned state fails Inv. The
-/// refusal comes from the model, so a stand-in toolchain that only answers the backend's
-/// probes takes the real one's place, and the test runs where cuda-oxide is not installed
-#[test]
-#[cfg(all(unix, not(all(target_os = "macos", feature = "metal"))))]
-fn cuda_oxide_refuses_a_model_with_pruned_checks() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // a cargo-oxide that records any call and fails, a rustc that answers the pinned
-    // toolchain's sysroot and host probes and runs the real one otherwise, the llc and
-    // libdevice files the probes look for, and an arch, so no GPU is probed. The directory
-    // sits in the target directory, so the CPU runner's cargo build stays on its disk
-    let dir = tempfile::tempdir_in(target()).expect("temp dir");
-    let (bin, sysroot, cuda) = (
-        dir.path().join("bin"),
-        dir.path().join("sysroot"),
-        dir.path().join("cuda"),
-    );
-    let calls = dir.path().join("oxide-calls");
-    let real_rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("rustc"))
-        .find(|p| p.is_file())
-        .expect("rustc on PATH");
-    let vv = Command::new(&real_rustc)
-        .arg("-vV")
-        .output()
-        .expect("rustc -vV");
-    let host = String::from_utf8_lossy(&vv.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
-        .expect("a host triple");
-    for d in [
-        &bin,
-        &sysroot.join(format!("lib/rustlib/{host}/bin")),
-        &cuda.join("nvvm/libdevice"),
-    ] {
-        std::fs::create_dir_all(d).expect("create dir");
-    }
-    std::fs::write(sysroot.join(format!("lib/rustlib/{host}/bin/llc")), "").expect("write llc");
-    std::fs::write(cuda.join("nvvm/libdevice/libdevice.10.bc"), "").expect("write libdevice");
-    // the toolchain kernels/rust-toolchain.toml pins, which the backend probes
-    let pins = std::fs::read_to_string(repo().join("crates/kernels/rust-toolchain.toml"))
-        .expect("read kernels/rust-toolchain.toml");
-    let pin = pins
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("channel = "))
-        .map(|v| format!("+{}", v.trim_matches('"')))
-        .expect("a channel in kernels/rust-toolchain.toml");
-    let rustc = format!(
-        "if [ \"$1\" = '{pin}' ]; then\n  case \"$2 $3\" in\n    '--print sysroot') echo '{}'; exit 0;;\n    '-vV ') echo 'host: {host}'; exit 0;;\n  esac\n  echo rustc \"$@\" >> '{}'; exit 1\nfi\nexec '{}' \"$@\"\n",
-        sysroot.display(),
-        calls.display(),
-        real_rustc.display()
-    );
-    let oxide = format!("echo cargo-oxide \"$@\" >> '{}'\nexit 1\n", calls.display());
-    for (tool, body) in [("cargo-oxide", oxide), ("rustc", rustc)] {
-        let script = bin.join(tool);
-        std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("write stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod stand-in");
-    }
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .expect("PATH");
-    let cache = dir.path().join("cache");
-    let run = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args([
-                "check",
-                "specs/regress/PrunedChecks.tla",
-                "specs/regress/PrunedChecksAction.cfg",
-                "--json",
-                "--no-trace",
-            ])
-            .args(extra)
-            .arg("--cache-dir")
-            .arg(&cache)
-            .env("WARPSPEC_CUDA_BACKEND", "oxide")
-            .env("WARPSPEC_ARCH", "sm_120")
-            .env("PATH", &path)
-            .env("CUDA_HOME", &cuda)
-            .env_remove("WARPSPEC_NO_GPU")
-            .stdin(std::process::Stdio::null())
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        (out.status.code(), json(&out))
-    };
-    let reason = "ACTION_CONSTRAINT StepOk prunes states TLC still checks (Inv), which cuda-oxide's kernels skip";
-    let (code, v) = run(&["--gpu"]);
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "usage", "{v}");
-    let off = &v["gpu_ineligible"];
-    assert_eq!(off["outcome"], "refused", "{v}");
-    assert_eq!(off["blockers"][0]["kind"], "pruned_checks", "{v}");
-    assert_eq!(off["blockers"][0]["reason"], reason, "{v}");
-    // the default backend never runs cargo or rustc, so it never takes cuda-oxide
-    let (code, v) = run(&[]);
-    assert_eq!(code, Some(12), "{v}");
-    assert_eq!(v["backend"], "cpu", "{v}");
-    assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-    assert_eq!(
-        v["gpu_ineligible"]["blockers"][0]["reason"],
-        "WARPSPEC_CUDA_BACKEND=oxide builds the model with cargo and rustc, which the default backend never runs",
-        "{v}"
-    );
-    // the backend took the stand-ins for cuda-oxide, and built nothing with them
-    assert!(!calls.exists(), "{:?}", std::fs::read_to_string(&calls));
 }
 
 /// A `--gpu --build-only` check for sm_120 on the default CUDA backend (a test sets
@@ -10391,40 +10278,20 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 fn cpu_checks_never_touch_the_gpu_toolchain() {
     use std::os::unix::fs::PermissionsExt;
 
-    // GPU tools first on PATH that record any call and fail, a rustc that does the same for
-    // the toolchain the kernels pin and runs the real one otherwise, and an arch
-    // that would otherwise make a GPU build go ahead without probing a GPU. The directory
-    // sits in the target directory, so the nested cargo build stays on its disk
+    // GPU tools first on PATH that record any call and fail, and an arch that would otherwise
+    // make a GPU build go ahead without probing a GPU. The directory sits in the target
+    // directory, so the nested cargo build stays on its disk
     let dir = tempfile::tempdir_in(target()).expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).expect("create bin");
     let calls = dir.path().join("gpu-calls");
-    let real_rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("rustc"))
-        .find(|p| p.is_file())
-        .expect("rustc on PATH");
-    let pins = std::fs::read_to_string(repo().join("crates/kernels/rust-toolchain.toml"))
-        .expect("read kernels/rust-toolchain.toml");
-    let gpu_toolchain = pins
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("channel = "))
-        .map(|v| v.trim_matches('"'))
-        .expect("a channel in kernels/rust-toolchain.toml");
-    let rustc = format!(
-        "case \"$1\" in +{gpu_toolchain}) echo rustc \"$@\" >> '{}'; exit 1;; esac\nexec '{}' \"$@\"\n",
-        calls.display(),
-        real_rustc.display()
-    );
-    for (tool, body) in [
-        ("cargo-oxide", None),
-        ("nvidia-smi", None),
-        ("nvcc", None),
-        ("rustc", Some(rustc)),
-    ] {
+    for tool in ["nvidia-smi", "nvcc"] {
         let script = bin.join(tool);
-        let body = body
-            .unwrap_or_else(|| format!("echo {tool} \"$@\" >> '{}'\nexit 1\n", calls.display()));
-        std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("write fake tool");
+        let body = format!(
+            "#!/bin/sh\necho {tool} \"$@\" >> '{}'\nexit 1\n",
+            calls.display()
+        );
+        std::fs::write(&script, body).expect("write fake tool");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake tool");
     }
@@ -10482,15 +10349,7 @@ fn cpu_checks_never_touch_the_gpu_toolchain() {
     );
     let gpu_files: Vec<_> = files_under(&cache)
         .into_iter()
-        .filter(|p| {
-            let p = p.strip_prefix(&cache).expect("under the cache");
-            p.components().any(|c| {
-                matches!(
-                    c.as_os_str().to_str(),
-                    Some("kernels" | "gpu-src" | "ptx-out" | "target-oxide")
-                )
-            }) || p.extension().is_some_and(|e| e == "ptx")
-        })
+        .filter(|p| p.extension().is_some_and(|e| e == "ptx" || e == "cubin"))
         .collect();
     assert!(
         gpu_files.is_empty(),

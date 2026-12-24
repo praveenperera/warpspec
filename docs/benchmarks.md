@@ -196,10 +196,10 @@ A model's reference counts come from, in order: a single-worker TLC v1.8.0 log i
 
 ## GPU verification
 
-The CPU results above were also checked on a GPU of a different generation: an NVIDIA L40S (48 GB, Ada, sm_89) on Modal (424 s in the container), running PTX built for sm_89 with `GPU_VERIFY_MAX_BYTES=250000`. Results are in `results/gpu/modal-l40s/`.
+The CPU results above were also checked on a GPU of a different generation: an NVIDIA L40S (48 GB, Ada, sm_89) on Modal (424 s in the container). That run used an earlier Rust-to-PTX kernel build, since removed, and left out models over 250 KB of generated Rust. Results are in `results/gpu/modal-l40s/`.
 
 - All 104 tlaplus/Examples configurations under 250 KB of generated Rust reproduced the CPU results on the GPU: 95 against TLC reference counts and 9 by the invariant TLC names, with 0 mismatches. All 35 regression fixtures under 250 KB also matched TLC on the GPU (30 by exact counts and 5 by matching evaluation error).
-- All 21 configurations of the benchmark suite in `cargo xtask verify gpu-suite` matched TLC reference counts with both the mask-loop and `--inline` successor code, and `compute-sanitizer` memcheck was clean on all 20 runs it covers.
+- All 21 configurations of the benchmark suite at the time matched TLC reference counts with both the mask-loop and `--inline` successor code, and `compute-sanitizer` memcheck was clean on all 20 runs it covers.
 - `MCKVSSafetyLarge` gave 594,616,815 / 13,385,471,536 / 30 in 4.90 s, matching the RTX 5090.
 - PaxosCommit RM = 3 took 4.80 s with the enabled-mask loop (vs 40.23 s `--inline`, 8.4×), against 3.65 s on the RTX 5090.
 
@@ -324,15 +324,3 @@ cargo xtask verify sweep-check              # results/gen/sweep-check.tsv
 ```
 
 Each model runs once on the auto-sized table (no `--slots`). `--auto-ram 1M` (`SWEEP_AUTO_RAM`) gives every run a 1 MiB budget, so any model past a few tens of thousands of states moves to the compact set and spills to files partway through, into `results/gen/sweep-check-autospill.tsv`; `--spill BUCKETS` forces the `--compact --spill` tier instead.
-
-GPU timing and regression runs: after `cargo xtask build gpu` (or with `TLAGPU_BIN` set), run `cargo xtask verify gpu-suite <tag> <phases>`, where `gencheck`, `genbench`, `genpc`, `kvs` and `sym` are the phases for generated models and `spill` checks the `--spill` tier (forced flushes, file runs and span reruns against TLC, then PaxosCommit R=3 and EWD998 N=4 at pending ≤ 5 with hot tiers a quarter to a third of their states), and `genlive` checks the GPU liveness pass. Results land in `results/gpu/<tag>/`.
-
-GPU verification of the corpus. Build the bundle on a CPU machine with cuda-oxide installed, then run it on the GPU machine:
-
-```bash
-cargo xtask verify gpu-build --arch sm_89   # ~/.cache/tla-gpu/gpu-verify.tgz
-# on the GPU machine
-tar xzf gpu-verify.tgz && gpu-verify/xtask verify gpu-run
-# or on Modal, one L40S, with a 20-minute cap
-cargo xtask verify gpu-modal
-```

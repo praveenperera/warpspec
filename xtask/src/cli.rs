@@ -3,20 +3,18 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::Result;
 
 use crate::bench::host::RepoRoot;
 use crate::bench::{self, BenchCommand};
-use crate::build::{self, Arch};
 use crate::fuzz::{self, FuzzCommand};
 use crate::generate::{self, ModelsOpts};
-use crate::gpu_run::{self, CudaSanitizers, LmOpts, Phases, SuiteOpts};
 use crate::package_check;
 use crate::package_smoke;
 use crate::ptx_sweep::{self, PtxSweepOpts};
@@ -25,8 +23,7 @@ use crate::scan::{self, ScanArgs};
 use crate::submit::{self, SubmitCommand};
 use crate::tlc::{self, TlcCommand};
 use crate::util;
-use crate::verify::bundle::{self, BuildOpts, MaxBytes};
-use crate::verify::compact::{self, CompactOpts, DirectHost, ModelSpec};
+use crate::verify::compact::{self, CompactOpts, ModelSpec};
 use crate::verify::conformance::{self, ConformanceOpts, SuiteTarget};
 use crate::verify::handoff::{self, AuditFilter, HandoffOpts};
 use crate::verify::pcal_parity;
@@ -95,13 +92,10 @@ pub enum Cmd {
         #[arg(long)]
         warpspec: Option<PathBuf>,
     },
-    /// The cuda-oxide toolchain and the PTX and host builds
-    #[command(subcommand)]
-    Build(BuildCmd),
     /// Generator runs over model/gen and the corpus
     #[command(subcommand)]
     Gen(GenCmd),
-    /// Checks against TLC on the CPU and the GPU
+    /// Checks against TLC, the test suites and repository structure
     #[command(subcommand)]
     Verify(VerifyCmd),
     /// Run reproducible side-by-side conformance gates (`--suite`, `--pstack` and/or
@@ -116,7 +110,7 @@ pub enum Cmd {
     Bench(BenchCommand),
     /// Scan TLA+ specs and TLC configs for the features a new checker must support
     ScanFeatures(ScanArgs),
-    /// Submit CPU tasks and GPU queue jobs through homebased
+    /// Submit CPU tasks through homebased
     #[command(subcommand)]
     Submit(SubmitCommand),
     /// Differential testing against TLC and Apalache with FuzzTLA
@@ -168,30 +162,6 @@ pub enum Cmd {
         #[arg(long)]
         allow_new: bool,
     },
-}
-
-/// `cargo xtask build`
-#[derive(Debug, Subcommand)]
-pub enum BuildCmd {
-    /// Print the cuda-oxide environment as shell exports (`eval "$(cargo xtask build env)"`)
-    Env {
-        /// Also report, on stderr, which pieces of the toolchain are missing
-        #[arg(long)]
-        check: bool,
-    },
-    /// Install cargo-oxide at the pinned cuda-rust commit under the project CARGO_HOME
-    InstallOxide,
-    /// Build cargo-oxide's codegen backend into the project CARGO_HOME (no kernels)
-    OxideSetup,
-    /// Build kernels/ to kernels/ptx/tla_gpu.<ARCH>.ptx plus ptxas -v stats and tool versions
-    Ptx {
-        /// The arch to build for
-        #[arg(default_value = "sm_120")]
-        arch: Arch,
-    },
-    /// Build the sm_120 PTX and the GPU host binary (CPU only: run it as a homebased task
-    /// before the GPU job, never inside one)
-    Gpu,
 }
 
 /// `cargo xtask gen`
@@ -279,9 +249,6 @@ pub enum VerifyCmd {
     TlcSuite(TlcSuiteArgs),
     /// Check the compact visited set against the 8-byte table
     Compact {
-        /// Run gen-gpu-bfs instead of gen-cpu-bfs
-        #[arg(long)]
-        gpu: bool,
         /// Use at least 2^28 buckets, the big runs' fixed 40-bit layout
         #[arg(long)]
         wide: bool,
@@ -290,33 +257,10 @@ pub enum VerifyCmd {
         load: f64,
         /// The host binary
         host: PathBuf,
-        /// Models as NAME[:SLOTS[:FRONTIER]]
+        /// Models as NAME[:SLOTS]
         #[arg(required = true)]
         models: Vec<ModelSpec>,
     },
-    /// Build the sharded GPU verification bundle (CPU only)
-    GpuBuild(GpuBuildArgs),
-    /// Run an unpacked bundle on the GPU box: every corpus model, then the regression phases
-    GpuRun {
-        /// The unpacked bundle (default: the directory holding this binary)
-        #[arg(long)]
-        bundle: Option<PathBuf>,
-    },
-    /// Run the bundle on one Modal L40S
-    GpuModal {
-        /// The bundle archive (default ~/.cache/tla-gpu/gpu-verify.tgz)
-        #[arg(long, env = "GPU_VERIFY_BUNDLE")]
-        bundle: Option<PathBuf>,
-        /// Where the results go (default results/gpu/modal-l40s)
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// compute-sanitizer tools the bundle's regression gates run the host under:
-        /// memcheck,racecheck,synccheck, or initcheck where the list names it
-        #[arg(long, env = "GPU_SANITIZERS", default_value_t = CudaSanitizers::default())]
-        sanitizers: CudaSanitizers,
-    },
-    /// One GPU-queue job of benchmark and regression phases
-    GpuSuite(SuiteArgs),
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
@@ -792,60 +736,6 @@ pub struct TlcSuiteArgs {
     pub baseline: Option<PathBuf>,
 }
 
-/// `cargo xtask verify gpu-build`
-#[derive(Debug, Args)]
-pub struct GpuBuildArgs {
-    /// The bundle directory; gpu-verify.tgz goes next to it (default ~/.cache/tla-gpu/gpu-verify)
-    #[arg(long, env = "GPU_VERIFY_OUT")]
-    pub out: Option<PathBuf>,
-    /// The PTX arch; sm_89 also runs on an L40S, an H100 or a 5090
-    #[arg(long, env = "GPU_VERIFY_ARCH", default_value = "sm_120")]
-    pub arch: Arch,
-    /// Skip models whose generated Rust is larger than this many bytes, or `unlimited`
-    #[arg(long, env = "GPU_VERIFY_MAX_BYTES", default_value_t = MaxBytes::default())]
-    pub max_bytes: MaxBytes,
-    /// The most generated Rust one PTX shard compiles
-    #[arg(long, default_value_t = 4_000_000)]
-    pub shard_max_bytes: u64,
-    /// PTX shards built at once, beside the base PTX and host build
-    #[arg(long, default_value_t = 4)]
-    pub jobs: usize,
-    /// The generator's cargo target directory
-    #[arg(long, env = "GEN_TARGET")]
-    pub gen_target: Option<PathBuf>,
-}
-
-/// `cargo xtask verify gpu-suite`
-#[derive(Debug, Args)]
-pub struct SuiteArgs {
-    /// The results directory's name under results/gpu
-    pub tag: String,
-    /// Comma-separated phases: check,bench,size,sizeprobe,n5,ncu,fp,hostfp,pciediag,pcie,
-    /// lmcheck,lmbench,lmbig,lmncu,compact,gencheck,genbench,genbig,sizetest,kvs,sym,genncu,genpc,spill,
-    /// genlive
-    #[arg(default_value = "check,bench,fp")]
-    pub phases: Phases,
-    /// The host binary (default ~/.cache/tla-gpu/target-host-gpu/release/warpspec-host)
-    #[arg(long, env = "TLAGPU_BIN")]
-    pub bin: Option<PathBuf>,
-    /// Run only the dry pass; GPU_RUN_DRY=1 does the same
-    #[arg(long)]
-    pub dry_only: bool,
-    /// lmbig's --slots
-    #[arg(long, env = "LM_SLOTS", default_value_t = LmOpts::default().slots)]
-    pub lm_slots: u64,
-    /// lmbig's --frontier
-    #[arg(long, env = "LM_FRONTIER", default_value_t = LmOpts::default().frontier)]
-    pub lm_frontier: u64,
-    /// lmncu's ncu --launch-skip
-    #[arg(long, env = "LM_NCU_SKIP", default_value_t = LmOpts::default().ncu_skip)]
-    pub lm_ncu_skip: u64,
-    /// compute-sanitizer tools each sanitizer gate runs the host under:
-    /// memcheck,racecheck,synccheck, or initcheck where the list names it
-    #[arg(long, env = "GPU_SANITIZERS", default_value_t = CudaSanitizers::default())]
-    pub sanitizers: CudaSanitizers,
-}
-
 fn code(ok: bool) -> ExitCode {
     if ok {
         ExitCode::SUCCESS
@@ -856,18 +746,6 @@ fn code(ok: bool) -> ExitCode {
 
 /// Runs a parsed command line
 pub fn run(cli: Cli) -> Result<ExitCode> {
-    // gpu-run inside an unpacked bundle has no checkout around it
-    if let Cmd::Verify(VerifyCmd::GpuRun { bundle }) = &cli.cmd {
-        let bundle = match bundle {
-            Some(b) => b.clone(),
-            None => std::env::current_exe()?
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default(),
-        };
-        return Ok(code(bundle::gpu_run(&bundle)?));
-    }
-
     // a release record names its own files and is checked where the release assets are
     if let Cmd::Verify(VerifyCmd::ReleaseRecord(cmd)) = &cli.cmd {
         let accepted = match cmd {
@@ -1011,16 +889,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             bench::run(&repo, command)?;
         }
         Cmd::Submit(command) => {
-            let repo = RepoRoot::resolve(Some(root))?;
-            submit::run(&repo, command)?;
+            submit::run(command)?;
         }
-        Cmd::Build(b) => match b {
-            BuildCmd::Env { check } => return Ok(code(build::env(&root, check)?)),
-            BuildCmd::InstallOxide => build::install_oxide(&root)?,
-            BuildCmd::OxideSetup => build::oxide_setup(&root)?,
-            BuildCmd::Ptx { arch } => build::ptx(&root, &arch)?,
-            BuildCmd::Gpu => build::gpu(&root)?,
-        },
         Cmd::Gen(g) => match g {
             GenCmd::Models {
                 gen_bin,
@@ -1227,74 +1097,21 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 })));
             }
             VerifyCmd::Compact {
-                gpu,
                 wide,
                 load,
                 host,
                 models,
             } => {
-                let mut runner = DirectHost {
-                    bin: host,
-                    args_only: std::env::var_os("TLAGPU_ARGS_ONLY").is_some(),
-                };
                 let (lines, bad) =
-                    compact::compact_check(&mut runner, &CompactOpts { gpu, wide, load }, &models)?;
+                    compact::compact_check(&host, &CompactOpts { wide, load }, &models)?;
                 for l in &lines {
                     util::say(l);
                 }
 
                 return Ok(code(bad == 0));
             }
-            VerifyCmd::GpuBuild(a) => {
-                let opts = BuildOpts {
-                    out: a.out.unwrap_or(cache.join("gpu-verify")),
-                    arch: a.arch,
-                    max_bytes: a.max_bytes,
-                    shard_max_bytes: a.shard_max_bytes,
-                    jobs: a.jobs,
-                    gen_target: a.gen_target.unwrap_or(cache.join("target-gen")),
-                };
-                bundle::gpu_build(&root, &opts)?;
-            }
-            VerifyCmd::GpuRun { .. } | VerifyCmd::ReleaseRecord(_) => {
+            VerifyCmd::ReleaseRecord(_) => {
                 unreachable!("handled before the root is needed")
-            }
-            VerifyCmd::GpuModal {
-                bundle,
-                out,
-                sanitizers,
-            } => {
-                return Ok(code(bundle::gpu_modal(
-                    &root,
-                    bundle.as_deref(),
-                    out.as_deref(),
-                    &sanitizers,
-                )?));
-            }
-            VerifyCmd::GpuSuite(a) => {
-                let opts = SuiteOpts {
-                    root: root.clone(),
-                    tag: a.tag,
-                    phases: a.phases,
-                    bin: match a.bin {
-                        Some(b) => b,
-                        None => gpu_run::default_bin()?,
-                    },
-                    // only 1, as the script's test, so GPU_RUN_DRY=0 or 2 still runs the job
-                    dry_only: a.dry_only
-                        || std::env::var_os("GPU_RUN_DRY").is_some_and(|v| v == "1"),
-                    lm: LmOpts {
-                        slots: a.lm_slots,
-                        frontier: a.lm_frontier,
-                        ncu_skip: a.lm_ncu_skip,
-                    },
-                    sanitizers: a.sanitizers,
-                };
-                if opts.tag.is_empty() {
-                    bail!("the tag names results/gpu/<tag>; it can't be empty");
-                }
-
-                return Ok(code(gpu_run::suite(&opts)?));
             }
             VerifyCmd::Stress(a) => {
                 let opts = StressOpts {
