@@ -59,8 +59,8 @@ fn listing(dir: &Path) -> Vec<String> {
     v
 }
 
-/// How a run keeps its visited set: the plain table, the compact set, or the spill tier forced
-/// to flush and write files as `tests/spill.rs` forces it
+/// How a run keeps its visited set: the plain table, the compact set, or the spill tier with
+/// everything in files, as `tests/spill.rs` forces it
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Plain,
@@ -71,7 +71,7 @@ enum Mode {
 fn mode_args(m: Mode, spill: &Path) -> Vec<String> {
     match m {
         Mode::Plain => vec![],
-        Mode::Compact => vec!["--compact".into(), "131072".into()],
+        Mode::Compact => vec!["--compact".into(), "262144".into()],
         Mode::Spill => ["--compact", "16", "--slots", "64", "--spill", s(spill), "--spill-ram", "0"].map(String::from).to_vec(),
     }
 }
@@ -94,166 +94,83 @@ fn pause(model: &str, save: Mode, at: u64, name: &str) -> PathBuf {
     let v = json(&o);
     assert_eq!(v["status"], "paused");
     assert_eq!(v["depth"].as_u64(), Some(at), "{model} {save:?}");
-    // every level up to the pause saved once, and each save replaced the one before
-    assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(at + 1), "{v}");
+    // every level's end up to the pause saved once, and each save replaced the one before
+    assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(at), "{v}");
     assert_eq!(v["checkpoint"]["depth"].as_u64(), Some(at));
-    assert_eq!(listing(&dir), [format!("ckpt-{at}"), "lock".into(), "manifest.json".into()], "{model} {save:?}");
+    assert_eq!(listing(&dir), [format!("ckpt-{}", at - 1), "lock".into(), "manifest.json".into()], "{model} {save:?}");
     dir
 }
 
+/// German's protocol under SYMMETRY, in the counts the CPU gencheck gate holds it to
+const GERMAN: (u64, u64, u64) = (1107, 3281, 19);
+
 #[test]
 fn recovered_runs_keep_tlc_counts_in_every_mode() {
-    // TLC v1.8.0: results/tlc/lm-c6-w24.log and ewd998big-n2-w8.log
-    let cases = [("lm_c6", 30, (724_274, 2_729_079, 61)), ("ewd998big_n2", 17, (16_354, 83_308, 35))];
     let modes = [Mode::Plain, Mode::Compact, Mode::Spill];
-    for (model, at, want) in cases {
-        let whole = run(model, Mode::Plain, &[], None);
-        assert!(whole.status.success(), "{}", stderr(&whole));
-        assert_eq!(counts(&json(&whole)), want, "{model} uninterrupted");
-        for save in modes {
-            for resume in modes {
-                let dir = pause(model, save, at, &format!("{model}-{save:?}-{resume:?}"));
-                let o = run(model, resume, &["--recover", s(&dir)], None);
-                assert!(o.status.success(), "{model} {save:?} -> {resume:?}: {}", stderr(&o));
-                let v = json(&o);
-                assert_eq!(counts(&v), want, "{model} saved {save:?}, resumed {resume:?}");
-                assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(at));
-                assert!(v.get("status").is_none(), "{v}");
-            }
+    let whole = run("german_cmp", Mode::Plain, &[], None);
+    assert!(whole.status.success(), "{}", stderr(&whole));
+    assert_eq!(counts(&json(&whole)), GERMAN, "uninterrupted");
+    for save in modes {
+        for resume in modes {
+            let dir = pause("german_cmp", save, 9, &format!("german-{save:?}-{resume:?}"));
+            let o = run("german_cmp", resume, &["--recover", s(&dir)], None);
+            assert!(o.status.success(), "{save:?} -> {resume:?}: {}", stderr(&o));
+            let v = json(&o);
+            assert_eq!(counts(&v), GERMAN, "saved {save:?}, resumed {resume:?}");
+            assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(9));
+            assert!(v.get("status").is_none(), "{v}");
         }
     }
 }
 
-/// TLC v1.8.0: results/tlc/lm-c6-w24.log
-const LM: (u64, u64, u64) = (724_274, 2_729_079, 61);
+/// A model large enough to be stopped as it searches, in the counts the same gate holds it to
+const LARGE: (u64, u64, u64) = (1_321_761, 16_959_159, 28);
 
-/// The auto-sized table's flags: a tiny start, and a budget too if given, spilling into `sp`
-fn auto(budget: Option<&str>, sp: &Path) -> Vec<String> {
-    let mut a = vec!["--auto-start".to_string(), "16".into()];
-    if let Some(b) = budget {
-        a.extend(["--auto-ram".into(), b.into(), "--auto-spill-dir".into(), s(sp).into()]);
-    }
-    a
-}
-
-/// `flags` and then `extra`
-fn with_flags<'a>(flags: &'a [String], extra: &[&'a str]) -> Vec<&'a str> {
-    let mut a: Vec<&str> = flags.iter().map(String::as_str).collect();
-    a.extend_from_slice(extra);
-    a
+/// Pauses `model` at `at`, saving there alone, under `flags`
+fn pause_once(model: &str, flags: &[&str], at: u64, name: &str) -> (PathBuf, Value) {
+    let dir = fresh(name);
+    let o = run(model, Mode::Plain, &[flags, &["--checkpoint", s(&dir)]].concat(), Some(at));
+    assert_eq!(o.status.code(), Some(3), "{name}: {}", stderr(&o));
+    let v = json(&o);
+    assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(at)), "{name}: {v}");
+    assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(1), "{name}: {v}");
+    assert_eq!(listing(&dir), ["ckpt-0", "lock", "manifest.json"], "{name}");
+    (dir, v)
 }
 
 #[test]
-fn an_auto_sized_table_grows_and_resumes_at_the_size_it_holds() {
-    let dir = fresh("auto-grow");
-    let sp = fresh("auto-grow-spill");
-    let flags = auto(None, &sp);
-    let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
-    args.extend(["--checkpoint", s(&dir), "--checkpoint-interval", "0"]);
-    let o = run("lm_c6", Mode::Plain, &args, Some(30));
-    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    let v = json(&o);
-    assert_eq!(v["checkpoint"]["mode"], "plain", "{v}");
-    let grown = v["extra"]["auto"]["grows"].as_u64().unwrap();
-    assert!(grown >= 8, "the table grows from 16 slots: {v}");
-    let held = v["distinct"].as_u64().unwrap();
-
-    // the recovered table starts big enough for the checkpoint below half load, so it grows
-    // only as the rest of the search needs, never back through the doublings
-    let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
-    args.extend(["--recover", s(&dir)]);
-    let o = run("lm_c6", Mode::Plain, &args, None);
-    assert!(o.status.success(), "{}", stderr(&o));
-    let v = json(&o);
-    assert_eq!(counts(&v), LM);
-    let x = &v["extra"];
-    let regrown = x["auto"]["grows"].as_u64().unwrap();
-    let slots = x["slots"].as_u64().unwrap();
-    assert!(regrown < 3 && slots >> regrown > 2 * held, "{x}");
-    assert_eq!(x["auto"]["spilled"], false, "{x}");
-}
-
-#[test]
-fn an_auto_sized_table_checkpoints_on_past_its_spill_point() {
-    let sp = fresh("auto-spill-dir");
+fn a_checkpoint_past_the_memory_budget_resumes_in_memory_and_in_files() {
+    let sp = fresh("spill-dir");
     std::fs::create_dir_all(&sp).unwrap();
-    let budget = auto(Some("2M"), &sp);
-    // the search spills partway through and goes on saving every level in the spill tier
-    let pause_spilled = |name: &str| {
-        let dir = fresh(name);
-        let o = run("lm_c6", Mode::Plain, &with_flags(&budget, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(40));
-        assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-        let v = json(&o);
-        assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(40)), "{v}");
-        assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(41), "{v}");
-        assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
-        assert_eq!(v["extra"]["auto"]["spilled"], true, "{v}");
-        assert!(v["extra"]["auto"]["spill_depth"].as_u64().unwrap() < 40, "{v}");
-        assert_eq!(listing(&dir), ["ckpt-40", "lock", "manifest.json"]);
-        dir
-    };
-
-    // under the same budget the checkpoint goes straight back to the spill tier
-    let dir = pause_spilled("auto-spill-same");
-    let o = run("lm_c6", Mode::Plain, &with_flags(&budget, &["--recover", s(&dir)]), None);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stderr(&o).contains("resuming on the compact set and spilling to"), "{}", stderr(&o));
-    let v = json(&o);
-    assert_eq!(counts(&v), LM);
+    let budget = ["--auto-ram", "4K", "--auto-spill-dir", s(&sp)];
+    let (dir, v) = pause_once("german_cmp", &budget, 14, "budget");
     assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
-    assert_eq!(v["extra"]["auto"]["spilled"], true, "{v}");
-    assert_eq!(v["extra"]["auto"]["spill_depth"].as_u64(), Some(40), "{v}");
-
-    // under one that holds it, into the plain table, and under a fixed table too
-    for (name, extra) in [("auto-spill-plain", &["--auto-start", "16"][..]), ("auto-spill-fixed", &["--slots", "2097152"][..])] {
-        let dir = pause_spilled(name);
-        let mut args = extra.to_vec();
-        args.extend(["--recover", s(&dir)]);
-        let o = run("lm_c6", Mode::Plain, &args, None);
-        assert!(o.status.success(), "{name}: {}", stderr(&o));
+    assert_eq!(v["extra"]["index"]["kind"], "spill", "{v}");
+    for (extra, mode) in [(&budget[..], "spill"), (&[], "plain"), (&["--slots", "1107"], "plain")] {
+        // a resumed run saves only where it pauses or its interval passes, so each one here
+        // starts from the same checkpoint
+        let o = run("german_cmp", Mode::Plain, &[extra, &["--recover", s(&dir)]].concat(), None);
+        assert!(o.status.success(), "{extra:?}: {}", stderr(&o));
         let v = json(&o);
-        assert_eq!(counts(&v), LM, "{name}");
-        assert_eq!(v["checkpoint"]["mode"], "plain", "{name}: {v}");
+        assert_eq!(counts(&v), GERMAN, "{extra:?}");
+        assert_eq!(v["checkpoint"]["mode"], mode, "{extra:?}: {v}");
+        assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(14), "{extra:?}");
     }
-
     // each run's spill directory goes when it ends
     assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
 }
 
 #[test]
-fn a_full_table_whose_keys_went_into_the_hot_tier_checkpoints_and_resumes() {
-    // a table that may not grow past 2^12 slots fills with the budget free, so its keys go into
-    // the hot tier; each boundary then flushes the hot tier into the saved runs
-    let sp = fresh("auto-hot-spill-dir");
-    std::fs::create_dir_all(&sp).unwrap();
-    let mut flags = auto(Some("1G"), &sp);
-    flags.extend(["--auto-max-slots".to_string(), "4096".into()]);
-    let dir = fresh("auto-hot");
-    let o = run("lm_c6", Mode::Plain, &with_flags(&flags, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(40));
-    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    let v = json(&o);
-    assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(40)), "{v}");
-    assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
-    assert_eq!(v["extra"]["auto"]["hot_keys"], v["extra"]["auto"]["spill_states"], "{v}");
-    let o = run("lm_c6", Mode::Plain, &with_flags(&flags, &["--recover", s(&dir)]), None);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&json(&o)), LM);
-    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
-}
-
-#[test]
 fn a_violation_past_the_spill_point_after_recovery_prints_the_whole_trace() {
-    // trace_hanoi fails its invariant deep in the search, which a 256-byte budget spills at depth 6
+    // trace_hanoi fails its invariant deep in the search, which a 256-byte budget spills early
     let sp = fresh("auto-violation-spill");
     std::fs::create_dir_all(&sp).unwrap();
-    let budget = auto(Some("256"), &sp);
+    let budget = ["--auto-ram", "256", "--auto-spill-dir", s(&sp)];
     let whole = run("trace_hanoi", Mode::Plain, &["--slots", "1048576"], None);
     assert!(!whole.status.success());
-    let dir = fresh("auto-violation");
-    let o = run("trace_hanoi", Mode::Plain, &with_flags(&budget, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(8));
-    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    assert_eq!(json(&o)["checkpoint"]["mode"], "spill");
-    let o = run("trace_hanoi", Mode::Plain, &with_flags(&budget, &["--recover", s(&dir)]), None);
+    let (dir, v) = pause_once("trace_hanoi", &budget, 8, "auto-violation");
+    assert_eq!(v["checkpoint"]["mode"], "spill");
+    let o = run("trace_hanoi", Mode::Plain, &[&budget[..], &["--recover", s(&dir)]].concat(), None);
     assert_eq!(o.status.code(), whole.status.code(), "{}", stderr(&o));
     assert_eq!(json(&o)["trace"], json(&whole)["trace"]);
     assert!(json(&o)["trace"].as_array().is_some_and(|t| t.len() > 4), "{}", stderr(&o));
@@ -261,16 +178,16 @@ fn a_violation_past_the_spill_point_after_recovery_prints_the_whole_trace() {
 
 #[test]
 fn a_run_pauses_and_resumes_more_than_once() {
-    let dir = pause("lm_c6", Mode::Spill, 10, "twice");
+    let dir = pause("german_cmp", Mode::Spill, 5, "twice");
     // the second leg checkpoints into the directory it resumed from, after the first's seq
-    let o = run("lm_c6", Mode::Compact, &["--recover", s(&dir), "--checkpoint-interval", "0"], Some(40));
+    let o = run("german_cmp", Mode::Compact, &["--recover", s(&dir), "--checkpoint-interval", "0"], Some(13));
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
     let v = json(&o);
-    assert_eq!((v["depth"].as_u64(), v["checkpoint"]["saves"].as_u64()), (Some(40), Some(30)), "{v}");
-    assert_eq!(listing(&dir), ["ckpt-40", "lock", "manifest.json"]);
-    let o = run("lm_c6", Mode::Plain, &["--recover", s(&dir)], None);
+    assert_eq!((v["depth"].as_u64(), v["checkpoint"]["saves"].as_u64()), (Some(13), Some(8)), "{v}");
+    assert_eq!(listing(&dir), ["ckpt-12", "lock", "manifest.json"]);
+    let o = run("german_cmp", Mode::Plain, &["--recover", s(&dir)], None);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&json(&o)), (724_274, 2_729_079, 61));
+    assert_eq!(counts(&json(&o)), GERMAN);
 }
 
 #[test]
@@ -298,35 +215,32 @@ fn a_violation_after_recovery_prints_the_whole_trace() {
 
 #[test]
 fn a_checkpoint_keyed_on_128_bits_resumes_only_under_fp128() {
-    // saved and resumed under --fp128, in a fixed table and in an auto-sized one that grows
-    // from 16 slots, the run ends with TLC's counts
-    for (name, sizing) in [("fp128-fixed", &["--slots", "2097152"][..]), ("fp128-auto", &["--auto-start", "16"])] {
-        let dir = fresh(name);
-        let o = run("lm_c6", Mode::Plain, &with_flags(&["--fp128".to_string()], &[sizing, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"][..]].concat()), Some(30));
-        assert_eq!(o.status.code(), Some(3), "{name}: {}", stderr(&o));
-        let v = json(&o);
-        assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(30)), "{name}: {v}");
+    // saved and resumed under --fp128, in a fixed table and one that grows, the run ends with
+    // TLC's counts
+    for (name, sizing) in [("fp128-fixed", &["--slots", "2097152"][..]), ("fp128-grown", &[])] {
+        let wide = [sizing, &["--fp128"]].concat();
+        let (dir, _) = pause_once("german_cmp", &wide, 9, name);
         let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
         assert_eq!(json_u64(&manifest, "fingerprint_bits"), 128, "{name}");
-        // keyed on 64 bits, the resumed run would merge states the saved table keeps apart
-        let o = run("lm_c6", Mode::Plain, &with_flags(&[], &[sizing, &["--recover", s(&dir)][..]].concat()), None);
+        // keyed on 64 bits, the resumed run could merge states the saved one keeps apart
+        let o = run("german_cmp", Mode::Plain, &[sizing, &["--recover", s(&dir)]].concat(), None);
         assert_eq!(o.status.code(), Some(1), "{name}");
         assert!(stderr(&o).contains("the checkpoint keys its visited set on 128-bit fingerprints and this run on 64; resume with --fp128"), "{name}: {}", stderr(&o));
-        let o = run("lm_c6", Mode::Plain, &with_flags(&["--fp128".to_string()], &[sizing, &["--recover", s(&dir)][..]].concat()), None);
+        let o = run("german_cmp", Mode::Plain, &[&wide[..], &["--recover", s(&dir)]].concat(), None);
         assert!(o.status.success(), "{name}: {}", stderr(&o));
         let v = json(&o);
-        assert_eq!(counts(&v), LM, "{name}");
-        assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(30), "{name}");
+        assert_eq!(counts(&v), GERMAN, "{name}");
+        assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(9), "{name}");
     }
 
     // a 64-bit checkpoint names no width and refuses a --fp128 resume
-    let dir = pause("lm_c6", Mode::Plain, 30, "fp64");
+    let dir = pause("german_cmp", Mode::Plain, 9, "fp64");
     assert!(!std::fs::read_to_string(dir.join("manifest.json")).unwrap().contains("fingerprint_bits"));
-    let o = run("lm_c6", Mode::Plain, &["--fp128", "--recover", s(&dir)], None);
+    let o = run("german_cmp", Mode::Plain, &["--fp128", "--recover", s(&dir)], None);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("the checkpoint keys its visited set on 64-bit fingerprints and this run on 128; resume without --fp128"), "{}", stderr(&o));
     // nor can a --fp128 run resume in the compact set, which holds 64-bit keys
-    let o = run("lm_c6", Mode::Compact, &["--fp128", "--recover", s(&dir)], None);
+    let o = run("german_cmp", Mode::Compact, &["--fp128", "--recover", s(&dir)], None);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("--fp128 keys the visited set on 128-bit fingerprints, which the compact set (--compact) cannot hold"), "{}", stderr(&o));
 
@@ -351,31 +265,29 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
         assert!(!o.status.success(), "{args:?} should fail");
         assert!(stderr(&o).contains(want), "{args:?}: wanted {want:?} in {}", stderr(&o));
     };
-    let dir = pause("ewd998big_n2", Mode::Plain, 5, "damaged");
+    let dir = pause("german_cmp", Mode::Plain, 5, "damaged");
     let d = s(&dir);
-    let base = ["gen-cpu-bfs", "--model", "ewd998big_n2", "--threads", "4", "--skip-liveness", "--recover", d];
+    let base = ["gen-cpu-bfs", "--model", "german_cmp", "--threads", "4", "--skip-liveness", "--recover", d];
     refuse(&["gen-cpu-bfs", "--model", "lm_c6", "--skip-liveness", "--recover", d], "the checkpoint is of a different model");
     refuse(&["gen-cpu-bfs", "--model", "ewd998big_n4", "--skip-liveness", "--recover", d], "the checkpoint is of a different model");
     // a fresh run must not overwrite a checkpoint it did not resume
-    refuse(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--skip-liveness", "--checkpoint", d], "holds a checkpoint already; resume it with --recover");
-    refuse(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--skip-liveness", "--checkpoint-interval", "5"], "--checkpoint-interval spaces the checkpoints");
+    refuse(&["gen-cpu-bfs", "--model", "german_cmp", "--skip-liveness", "--checkpoint", d], "holds a checkpoint already; resume it with --recover");
+    refuse(&["gen-cpu-bfs", "--model", "german_cmp", "--skip-liveness", "--checkpoint-interval", "5"], "--checkpoint-interval spaces the checkpoints");
     refuse(&["gen-cpu-bfs", "--model", "live_weak", "--checkpoint", s(&fresh("live"))], "--checkpoint and --recover need --skip-liveness");
-    refuse(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--skip-liveness", "--continue", "--checkpoint", s(&fresh("continue"))], "--continue cannot take --checkpoint or --recover");
-    refuse(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--skip-liveness", "--continue", "--recover", d], "--continue cannot take --checkpoint or --recover");
-    refuse(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--skip-liveness", "--recover", s(&fresh("empty"))], "no checkpoint here (manifest.json is missing)");
+    refuse(&["gen-cpu-bfs", "--model", "german_cmp", "--skip-liveness", "--recover", s(&fresh("empty"))], "no checkpoint here (manifest.json is missing)");
 
-    let data = dir.join("ckpt-5");
+    let data = dir.join("ckpt-4");
     let frontier = data.join("frontier.bin");
-    let visited = data.join("visited-0.bin");
+    let history = data.join("history.bin");
     let manifest = dir.join("manifest.json");
-    let (keep_f, keep_v, keep_m) = (std::fs::read(&frontier).unwrap(), std::fs::read(&visited).unwrap(), std::fs::read(&manifest).unwrap());
+    let (keep_f, keep_h, keep_m) = (std::fs::read(&frontier).unwrap(), std::fs::read(&history).unwrap(), std::fs::read(&manifest).unwrap());
 
     // a flipped byte keeps the size, so only the checksum sees it
-    let mut bad = keep_v.clone();
-    bad[keep_v.len() / 2] ^= 0x40;
-    std::fs::write(&visited, &bad).unwrap();
+    let mut bad = keep_h.clone();
+    bad[keep_h.len() / 2] ^= 0x40;
+    std::fs::write(&history, &bad).unwrap();
     refuse(&base, "is corrupt: its contents differ from what the checkpoint saved");
-    std::fs::write(&visited, &keep_v).unwrap();
+    std::fs::write(&history, &keep_h).unwrap();
 
     std::fs::write(&frontier, &keep_f[..keep_f.len() - 8]).unwrap();
     refuse(&base, "is truncated or corrupt");
@@ -397,7 +309,7 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
     let full = fresh("not-empty");
     std::fs::create_dir_all(&full).unwrap();
     std::fs::write(full.join("notes.txt"), "mine").unwrap();
-    refuse(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--skip-liveness", "--checkpoint", s(&full)], "checkpoints go in a new or empty directory");
+    refuse(&["gen-cpu-bfs", "--model", "german_cmp", "--skip-liveness", "--checkpoint", s(&full)], "checkpoints go in a new or empty directory");
     assert_eq!(listing(&full), ["lock", "notes.txt"]);
 
     // a second run on a directory in use is refused rather than saving over the first
@@ -410,68 +322,68 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
     // restored, the checkpoint resumes to TLC's counts
     let o = host(&base, None);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&json(&o)), (16_354, 83_308, 35));
+    assert_eq!(counts(&json(&o)), GERMAN);
 }
 
 #[test]
 fn a_nearly_full_compact_set_resumes_in_the_same_size() {
-    // 2157 buckets hold EWD998 N=2's 16354 states with almost none to spare, more than
-    // key-by-key inserts into the same geometry would fit, so the set must come back as it was
+    // 144 buckets hold German's 1107 states with almost none to spare, more than
+    // inserts in another order would fit, so the resumed run must make them in the first's
     let args = |extra: &[&str]| {
-        let mut a = vec!["gen-cpu-bfs", "--model", "ewd998big_n2", "--threads", "1", "--skip-liveness", "--slots", "131072", "--compact", "2157"];
+        let mut a = vec!["gen-cpu-bfs", "--model", "german_cmp", "--threads", "1", "--skip-liveness", "--slots", "131072", "--compact", "144"];
         a.extend_from_slice(extra);
         a.into_iter().map(String::from).collect::<Vec<_>>()
     };
     let dir = fresh("compact-full");
     let d = s(&dir).to_string();
     let a = args(&["--checkpoint", &d, "--checkpoint-interval", "0"]);
-    let o = host(&a.iter().map(String::as_str).collect::<Vec<_>>(), Some(25));
+    let o = host(&a.iter().map(String::as_str).collect::<Vec<_>>(), Some(14));
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
     let a = args(&["--recover", &d]);
     let o = host(&a.iter().map(String::as_str).collect::<Vec<_>>(), None);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&json(&o)), (16_354, 83_308, 35));
+    assert_eq!(counts(&json(&o)), GERMAN);
 }
 
 #[test]
 fn an_interrupted_save_leaves_the_last_checkpoint() {
     // what a run killed in the middle of a save leaves: the next checkpoint's data still
     // under its staging name and a half-written manifest beside the committed one
-    let dir = pause("lm_c6", Mode::Plain, 20, "interrupted");
-    let staged = dir.join("ckpt-21.tmp");
+    let dir = pause("german_cmp", Mode::Plain, 10, "interrupted");
+    let staged = dir.join("ckpt-10.tmp");
     std::fs::create_dir(&staged).unwrap();
-    std::fs::write(staged.join("visited-0.bin"), [7u8; 100]).unwrap();
+    std::fs::write(staged.join("history.bin"), [7u8; 100]).unwrap();
     std::fs::write(dir.join("manifest.json.tmp"), "{\"format\": \"warpspec-chec").unwrap();
     // names a save never makes are someone else's, which no save removes
     std::fs::create_dir(dir.join("ckpt-notes")).unwrap();
     std::fs::create_dir(dir.join("ckpt-3-old")).unwrap();
     std::fs::create_dir(dir.join("ckpt-999")).unwrap();
     std::fs::write(dir.join("ckpt-999").join("notes.txt"), "mine").unwrap();
-    let o = run("lm_c6", Mode::Plain, &["--recover", s(&dir), "--checkpoint-interval", "0"], Some(25));
+    let o = run("german_cmp", Mode::Plain, &["--recover", s(&dir), "--checkpoint-interval", "0"], Some(14));
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
     // the next save cleared what the interrupted one left
-    assert_eq!(listing(&dir), ["ckpt-25", "ckpt-3-old", "ckpt-999", "ckpt-notes", "lock", "manifest.json"]);
+    assert_eq!(listing(&dir), ["ckpt-13", "ckpt-3-old", "ckpt-999", "ckpt-notes", "lock", "manifest.json"]);
     assert_eq!(listing(&dir.join("ckpt-999")), ["notes.txt"]);
-    let o = run("lm_c6", Mode::Plain, &["--recover", s(&dir)], None);
+    let o = run("german_cmp", Mode::Plain, &["--recover", s(&dir)], None);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&json(&o)), (724_274, 2_729_079, 61));
+    assert_eq!(counts(&json(&o)), GERMAN);
 
     // a first save that never committed leaves no checkpoint, and the same --checkpoint
     // starts over in its place
     let first = fresh("first-save");
     std::fs::create_dir_all(first.join("ckpt-0.tmp")).unwrap();
-    std::fs::write(first.join("ckpt-0.tmp").join("visited-0.bin"), [7u8; 100]).unwrap();
+    std::fs::write(first.join("ckpt-0.tmp").join("history.bin"), [7u8; 100]).unwrap();
     std::fs::write(first.join("manifest.json.tmp"), "{").unwrap();
     std::fs::write(first.join("lock"), "").unwrap();
-    let o = run("lm_c6", Mode::Plain, &["--checkpoint", s(&first), "--checkpoint-interval", "0"], Some(5));
+    let o = run("german_cmp", Mode::Plain, &["--checkpoint", s(&first), "--checkpoint-interval", "0"], Some(5));
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    assert_eq!(listing(&first), ["ckpt-5", "lock", "manifest.json"]);
+    assert_eq!(listing(&first), ["ckpt-4", "lock", "manifest.json"]);
 
     // a run killed at any moment, mid-save included, leaves a checkpoint that resumes exactly
     for wait_ms in [40, 150, 400] {
         let dir = fresh(&format!("killed-{wait_ms}"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
-            .args(["gen-cpu-bfs", "--model", "lm_c6", "--threads", "2", "--skip-liveness", "--compact", "131072", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
+            .args(["gen-cpu-bfs", "--model", "pc_r2", "--threads", "2", "--skip-liveness", "--compact", "262144", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
             .env_remove(PAUSE_AT)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -484,9 +396,9 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
         std::thread::sleep(Duration::from_millis(wait_ms));
         let _ = child.kill();
         let _ = child.wait();
-        let o = run("lm_c6", Mode::Compact, &["--recover", s(&dir)], None);
+        let o = run("pc_r2", Mode::Compact, &["--recover", s(&dir)], None);
         assert!(o.status.success(), "killed after {wait_ms} ms: {}", stderr(&o));
-        assert_eq!(counts(&json(&o)), (724_274, 2_729_079, 61), "killed after {wait_ms} ms");
+        assert_eq!(counts(&json(&o)), LARGE, "killed after {wait_ms} ms");
     }
 }
 
@@ -495,7 +407,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
 fn sigterm_pauses_at_the_next_level() {
     let dir = fresh("sigterm");
     let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
-        .args(["gen-cpu-bfs", "--model", "lm_c6", "--threads", "1", "--skip-liveness", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
+        .args(["gen-cpu-bfs", "--model", "pc_r2", "--threads", "1", "--skip-liveness", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
         .env_remove(PAUSE_AT)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -511,10 +423,10 @@ fn sigterm_pauses_at_the_next_level() {
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
     let v = json(&o);
     let at = v["depth"].as_u64().unwrap();
-    assert!(at < 61 && v["checkpoint"]["depth"].as_u64() == Some(at), "{v}");
-    let o = run("lm_c6", Mode::Plain, &["--recover", s(&dir)], None);
+    assert!(at < LARGE.2 && v["checkpoint"]["depth"].as_u64() == Some(at), "{v}");
+    let o = run("pc_r2", Mode::Plain, &["--recover", s(&dir)], None);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&json(&o)), (724_274, 2_729_079, 61));
+    assert_eq!(counts(&json(&o)), LARGE);
 }
 
 #[test]

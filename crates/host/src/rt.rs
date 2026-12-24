@@ -839,11 +839,10 @@ pub fn pr_end(_tok: u64, _on: bool) -> u64 {
     TOK
 }
 
-/// A continued search runs on one worker, which can differ from the reporting thread
+/// The lines a replay prints, held back until it is known to be TLC's
 #[derive(Default)]
 pub(crate) struct PrintLog {
     lines: Vec<String>,
-    marks: Vec<(usize, warpspec_abi::check_order::ContinueFailure)>,
 }
 
 static PRINT_LOG: Mutex<Option<PrintLog>> = Mutex::new(None);
@@ -852,8 +851,7 @@ static COLLECTING: AtomicBool = AtomicBool::new(false);
 impl PrintLog {
     pub(crate) fn into_lines(self) -> Vec<String> { self.lines }
 
-    pub(crate) fn collect<T>(enabled: bool, run: impl FnOnce() -> T) -> (T, Self) {
-        if !enabled { return (run(), Self::default()); }
+    pub(crate) fn collect<T>(run: impl FnOnce() -> T) -> (T, Self) {
         struct Capture;
         impl Drop for Capture {
             fn drop(&mut self) {
@@ -870,25 +868,6 @@ impl PrintLog {
         (result, log)
     }
 
-    pub(crate) fn mark(failure: warpspec_abi::check_order::ContinueFailure) {
-        if COLLECTING.load(Ordering::Acquire) && let Some(log) = PRINT_LOG.lock().unwrap().as_mut() {
-            log.marks.push((log.lines.len(), failure));
-        }
-    }
-
-    /// Insert each verified walk at the failure, before the search prints again
-    pub(crate) fn emit(self, mut walks: BTreeMap<warpspec_abi::check_order::ContinueFailure, Self>) {
-        let mut lines = self.lines.into_iter();
-        let mut previous = 0;
-        for (position, failure) in self.marks {
-            for line in lines.by_ref().take(position - previous) { print_line(&line); }
-            previous = position;
-            if let Some(walk) = walks.remove(&failure) {
-                for line in walk.lines { print_line(&line); }
-            }
-        }
-        for line in lines { print_line(&line); }
-    }
 }
 
 /// Keep a diagnostic print private or send a complete message to the parent
@@ -913,20 +892,6 @@ impl RecoveryEffects {
 
     pub(crate) fn active(self) -> bool {
         !self.through.is_empty() || !self.init().is_empty()
-    }
-
-    /// Continued violations have no worker walk. The deepest occurrence includes
-    /// every recovery phase any shorter trace of this kind can reach
-    pub(crate) fn active_for_repeated_check(self, depth: u64) -> bool {
-        use warpspec_abi::trace_recovery::{ExpandedState, FinalActionRebuild, InvariantSite, StateSource, TraceFailure, recovery_requirements};
-        let site = match depth {
-            1 => InvariantSite::InitialState,
-            2 => InvariantSite::Successor(ExpandedState::Initial),
-            _ => InvariantSite::Successor(ExpandedState::Reached),
-        };
-        let walk = recovery_requirements(crate::check_order::CheckMode::Continue, TraceFailure::Invariant(site), Default::default());
-        (walk.tlc_states() == StateSource::RecoveredFromFingerprint && self.active())
-            || (walk.final_action() == FinalActionRebuild::RebuildFromParent && !self.through.is_empty())
     }
 
     pub(crate) fn recover_init(self) -> bool {
@@ -1436,7 +1401,7 @@ mod tests {
             // an unnumbered read sees this expansion's write, afresh each time
             (before, first, reg_get(0, 1))
         };
-        let (result, log) = PrintLog::collect(true, || {
+        let (result, log) = PrintLog::collect(|| {
             let result = run();
             let saved = ExpansionReads::current();
             reg_set(true, 0, 1, 77);
@@ -1569,7 +1534,7 @@ mod tests {
                 (rebuilt, other.join().unwrap())
             })
         };
-        let ((rebuilt, seen), log) = PrintLog::collect(true, || beside(|| {
+        let ((rebuilt, seen), log) = PrintLog::collect(|| beside(|| {
             let token = pr_begin(true, 0);
             let token = pr_int(token, true, 1);
             pr_end(token, true);
@@ -1584,7 +1549,7 @@ mod tests {
         assert_eq!(snapshot(), BTreeMap::new());
         // a halted search stays halted for every worker through a rebuild
         halt();
-        let ((rebuilt, seen), log) = PrintLog::collect(true, || beside(halted));
+        let ((rebuilt, seen), log) = PrintLog::collect(|| beside(halted));
         assert_eq!(rebuilt, Some((BTreeMap::from([(3, 9)]), true)));
         assert!(seen);
         assert!(log.into_lines().is_empty());
@@ -1602,7 +1567,7 @@ mod tests {
         assert!(quiet.is_err());
         assert_eq!(muted(), Mute::Off);
         // the search prints again once the check unwound
-        let ((), log) = PrintLog::collect(true, || {
+        let ((), log) = PrintLog::collect(|| {
             let token = pr_begin(true, 0);
             let token = pr_int(token, true, 4);
             pr_end(token, true);
@@ -1672,7 +1637,7 @@ mod tests {
             pr_end(token, true);
         }
         begin();
-        let (found, log) = PrintLog::collect(true, || (start_prints(writes), start_prints(prints)));
+        let (found, log) = PrintLog::collect(|| (start_prints(writes), start_prints(prints)));
         assert_eq!(found, (false, true));
         // nothing printed, set or kept for the search to do
         assert!(log.into_lines().is_empty());

@@ -558,16 +558,13 @@ Inv == {inv}
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("moving to the compact set and spilling"),
-        "expected a spill:\n{stderr}"
-    );
     let text = stdout(&out);
     let summary: Value = text
         .lines()
         .last()
         .and_then(|l| serde_json::from_str(l).ok())
         .unwrap_or_else(|| panic!("summary JSON: {text}"));
+    assert_eq!(summary["extra"]["index"]["kind"], "spill", "{summary}");
     assert_eq!(
         (
             summary["distinct"].as_u64(),

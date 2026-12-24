@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use warpspec_abi::trace_recovery::{self as tr, ExpandedState, TraceFailure, EvalErrorSite, RecoveryPhase, StepEvidence, RecoveryFailureKind};
 use warpspec_abi::check_order::CheckMode;
-use crate::generated::{TraceArgs, TraceRebuild, ExpandFrom, Failed, Fault, FpKey, GenSink, InitReplay, InvFailure, NextOverflow, OverflowAction, Spec, Stage};
+use crate::generated::{TraceArgs, TraceRebuild, ExpandFrom, Failed, Fault, FpKey, GenSink, InitReplay, InvFailure, NextOverflow, OverflowAction, Raised, Spec, Stage};
 use warpspec_trace::{End as SharedEnd, Expand, Expansion, Goal, Keep, PrunedEnd as SharedPruned, PrunedKid, Reached as SearchReached, Seen, States, reconstruct_goals};
 
 /// The kind of a compound TLA+ value, as a model's `trace::Kind`
@@ -427,18 +427,6 @@ impl Reach {
     }
 }
 
-/// Whether TLC surely rebuilds a trace's last step, from `from` to the successor slot `k`
-/// builds. TLC finds that successor (`TLCTrace.printTrace` through `Tool.getState`) by
-/// generating Next's actions one after another, each in full and without CONSTRAINT or
-/// ACTION_CONSTRAINT, up to the one that builds it, into a `StateVec` that takes at most
-/// `cap` successors: an error building any of them, or more than `cap` successors of one,
-/// fails the rebuild with that error. False where the model cannot tell. Next runs again at
-/// `from`'s TLC level `level`, from the registers `regs` its expansion started with, printing
-/// nothing and leaving the registers as they were
-pub(crate) fn rebuilds_last_step<P: Spec>(from: &P::St, regs: &ExpandFrom, level: u64, k: u32, cap: u64) -> bool {
-    crate::rt::at_level(level, || action_fits::<P>(from, regs, k, cap)) == StepEvidence::Clean
-}
-
 fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> StepEvidence {
     let names = P::meta().slot_names;
     match regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked)) {
@@ -446,6 +434,10 @@ fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> St
         NextOverflow::Action(OverflowAction::Slot { slot, .. }) if Reach::in_model(P::meta(), slot, k) == Reach::Skipped => {}
         NextOverflow::Action(OverflowAction::Slot { slot, site, .. }) if Reach::in_model(P::meta(), slot, k).exceeds_cap(site, cap) =>
             return StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates),
+        // the action TLC builds raises before it has its successors
+        NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })
+            if Reach::in_model(P::meta(), slot, k) == Reach::Built && let Some(raised) = Raised::of(Some(fault)) =>
+            return StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault(raised.kind())),
         NextOverflow::Action(_) | NextOverflow::Unknown => return StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
     }
     #[derive(Default)]
@@ -558,7 +550,7 @@ pub(crate) fn unsupported(e: color_eyre::Report) -> crate::HostStop {
 /// The search owns plain BFS's observation of the final action. Continued search must
 /// check the action again before it can group failures
 pub(crate) enum SearchRecovery {
-    Bfs(Option<TraceRebuild>, tr::StorageMode, tr::DeadlockAfterError),
+    Bfs(tr::StorageMode, tr::DeadlockAfterError),
     Continue(tr::StorageMode, tr::DeadlockAfterError),
 }
 
@@ -589,7 +581,7 @@ pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t:
         };
     }
     let after = if stop.then_deadlocked { tr::DeadlockAfterError::Reported } else { tr::DeadlockAfterError::NotReported };
-    let decision = decide_path::<P>(p, inv, t, SearchRecovery::Bfs(stop.rebuild, storage, after), overflow);
+    let decision = decide_path::<P>(p, inv, t, SearchRecovery::Bfs(storage, after), overflow);
     let Some(lines) = diagnostic::<P>(p, t, checks, &decision, stop.keep_call_stack, || overflow) else {
         return tr::TraceEmission::StopUnresolved(tr::UnresolvedRecoveryReason::EffectsNotReplayed);
     };
@@ -605,7 +597,8 @@ pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t:
             RecoveryFailureKind::RecoveredNull => *rebuild = Some(TraceRebuild::RecoveredNull),
             RecoveryFailureKind::NullSuccessor => *rebuild = Some(TraceRebuild::NullSuccessor),
             RecoveryFailureKind::TooManyNextStates => *rebuild = Some(TraceRebuild::TooManyNextStates),
-            RecoveryFailureKind::EvalFault(_) | RecoveryFailureKind::NoMatchingInitialState
+            RecoveryFailureKind::EvalFault(kind) => *rebuild = Some(TraceRebuild::Raised(kind.into())),
+            RecoveryFailureKind::NoMatchingInitialState
             | RecoveryFailureKind::NoMatchingTransition | RecoveryFailureKind::PrunedByConstraint
             | RecoveryFailureKind::PrunedSymmetryTwin | RecoveryFailureKind::ActionSplitAmbiguous => {}
         }
@@ -685,7 +678,7 @@ fn diagnostic<P: Spec>(p: &Path<P::St>, t: TraceArgs, checks: PrunedChecks, deci
     })?;
     if matches!(origin, tr::ReplayOrigin::BeforeAdmission { recover_again: true }) {
         let search = SearchRecovery::Continue(decision.plan().context().storage, tr::DeadlockAfterError::NotReported);
-        let (again, trace) = crate::rt::PrintLog::collect(true, || decide::<P>(p, None, t, search));
+        let (again, trace) = crate::rt::PrintLog::collect(|| decide::<P>(p, None, t, search));
         if again.outcome() != decision.outcome() { return None; }
         lines.extend(trace.into_lines());
     }
@@ -764,16 +757,9 @@ impl<St: AsRef<[u64]>> GenSink<St> for DiagnosticPass<'_, St> {
     }
 }
 
-/// Under -continue the repeated error recovers its trace a second time
-pub(crate) fn continued_diagnostic<P: Spec>(p: &Path<P::St>, t: TraceArgs, decision: &tr::DecidedRecovery) -> Result<Vec<String>> {
-    let checks = PrunedChecks::Checked;
-    diagnostic::<P>(p, t, checks, decision, crate::check_order::KeepCallStack::Kept, || path_overflow::<P>(p, checks))
-        .ok_or_else(|| crate::HostStop::unresolved_recovery(tr::UnresolvedRecoveryReason::EffectsNotReplayed).into())
-}
-
 fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, search: SearchRecovery, overflow: Option<OverflowAction>) -> tr::DecidedRecovery {
     let (mode, storage, after) = match search {
-        SearchRecovery::Bfs(_, storage, after) => (CheckMode::Bfs, storage, after),
+        SearchRecovery::Bfs(storage, after) => (CheckMode::Bfs, storage, after),
         SearchRecovery::Continue(storage, after) => (CheckMode::Continue, storage, after),
     };
     let expanded = if p.fingerprint_steps().is_empty() { ExpandedState::Initial } else { ExpandedState::Reached };
@@ -827,17 +813,7 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
         pass.last_state = last.evidence(t.max_set_size);
     }
     if plan.performs(RecoveryPhase::FinalActionRebuild) {
-        pass.final_step = match search {
-            SearchRecovery::Bfs(Some(TraceRebuild::NullSuccessor | TraceRebuild::RecoveredNull), ..) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::NullSuccessor),
-            SearchRecovery::Bfs(Some(TraceRebuild::Raised(r)), ..) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault(r.kind())),
-            SearchRecovery::Bfs(Some(TraceRebuild::TooManyNextStates), ..) => {
-                StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates)
-            }
-            SearchRecovery::Bfs(Some(TraceRebuild::Unknown), ..) => StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
-            SearchRecovery::Bfs(None, ..) | SearchRecovery::Continue(..) => {
-                final_action::<P>(p, t.max_set_size, overflow)
-            }
-        };
+        pass.final_step = final_action::<P>(p, t.max_set_size, overflow);
     }
     let mut second = match plan.passes() {
         tr::RecoveryPasses::Once => tr::PassEvidence::NOT_REQUIRED,
@@ -984,19 +960,6 @@ pub enum RenderOutcome<T = Rendered> {
     Rendered(T),
     /// A pruned value has no printable representation
     Unprintable(Unprintable),
-}
-
-impl RenderOutcome {
-    /// Omit an unavailable display without discarding the search result
-    pub(crate) fn display(self) -> Option<Rendered> {
-        match self {
-            Self::Rendered(r) => Some(r),
-            Self::Unprintable(e) => {
-                eprintln!("no counterexample trace: {e}");
-                None
-            }
-        }
-    }
 }
 
 /// A variable of the successor a trace ends at that warpspec cannot print, which
@@ -1941,11 +1904,6 @@ pub(crate) fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::S
     }
 }
 
-/// Kept state `s` as TLC prints a state
-pub(crate) fn state_text<P: Spec>(s: &P::St) -> Result<String> {
-    Shown::Kept(s).text::<P>()
-}
-
 /// The values of every variable of kept state `s`, by name, as JSON and as TLA+ text
 pub(crate) fn vars_json<P: Spec>(s: &P::St) -> Result<(Value, Value)> {
     Shown::Kept(s).vars_json::<P>()
@@ -2542,6 +2500,17 @@ pub(crate) mod tests {
     use super::*;
     use crate::generated::{pruned_kept_trace, pruned_unshown, trace_deadinv, trace_deadlock, trace_diehard, trace_hanoi, trace_invdepths, trace_mcdieharder, trace_missionaries, trace_overflow, trace_pruned, trace_pruned_init, trace_rich, trace_samelevel, trace_twoinv, trace_values, trace_wideseq};
 
+    impl RenderOutcome {
+        /// The trace of a run whose every state prints
+        #[track_caller]
+        pub(crate) fn shown(self) -> Rendered {
+            match self {
+                Self::Rendered(r) => r,
+                Self::Unprintable(_) => panic!("a state that does not print"),
+            }
+        }
+    }
+
     /// One state of a TLC counterexample: the action into it and each variable's value
     #[derive(Debug)]
     pub(crate) struct TlcState {
@@ -2863,7 +2832,7 @@ pub(crate) mod tests {
             Want::Invariant(n) => Some(InvFailure::Violated(P::meta().invariant_names.iter().find(|x| **x == n).unwrap())),
             Want::Deadlock | Want::Overflow => None,
         };
-        let r = render::<P>(&path, inv, PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<P>(&path, inv, PrunedChecks::Checked).unwrap().shown();
         assert_eq!(r.json["trace"].as_array().unwrap().len(), path.states.len());
         assert!(r.text.contains(&format!("State {}: <", path.states.len())));
         path
@@ -2874,7 +2843,7 @@ pub(crate) mod tests {
         let _runtime = crate::rt::test_support::runtime_alone();
         let p = check::<trace_diehard::Params>(Want::Invariant("NotSolved"), "examples/diehard_diehard-w1.log", true);
         assert_eq!(p.states.len(), 7);
-        let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved")), PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved")), PrunedChecks::Checked).unwrap().shown();
         assert!(r.text.starts_with(
             "Error: Invariant NotSolved is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ big = 0\n/\\ small = 0\n\nState 2: <FillBigJug>\n/\\ big = 5\n"
         ));
@@ -2910,7 +2879,7 @@ pub(crate) mod tests {
     fn deadlock() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let p = check::<trace_deadlock::Params>(Want::Deadlock, "regress/trace_deadlock-w1.log", true);
-        let r = render::<trace_deadlock::Params>(&p, None, PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<trace_deadlock::Params>(&p, None, PrunedChecks::Checked).unwrap().shown();
         assert!(r.text.starts_with("Error: Deadlock reached.\nError: The behavior up to this point is:\n"));
         assert_eq!(r.json["violation"], json!({"kind": "deadlock", "name": null}));
         assert_eq!(r.json["trace"][2]["action"], json!("Acquire"));
@@ -3054,7 +3023,7 @@ pub(crate) mod tests {
         assert_eq!(P::meta().slot_names[*slot as usize], "Up(2)");
         assert!(path.states.iter().all(|s| P::invariants_hold(s) == 0));
 
-        let r = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap().shown();
         let steps = r.json["trace"].as_array().unwrap();
         let tlc = tlc_trace("regress/trace_pruned-w1.log");
         assert_eq!(steps.len(), 3);
@@ -3092,7 +3061,7 @@ pub(crate) mod tests {
             reconstruct::<P>(Target::Invariant(1), PrunedChecks::Checked, 1, 1 << 20).unwrap();
         assert!(path.states.is_empty());
         assert_eq!(path.pruned, Some(PrunedEnd::Init(0)));
-        let r = render::<P>(&path, Some(InvFailure::Violated("Low")), PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<P>(&path, Some(InvFailure::Violated("Low")), PrunedChecks::Checked).unwrap().shown();
         let log = std::fs::read_to_string(format!(
             "{}/../../results/tlc/regress/trace_pruned_init-w1.log",
             env!("CARGO_MANIFEST_DIR")
@@ -3126,7 +3095,7 @@ pub(crate) mod tests {
             );
         };
         assert_eq!(P::meta().slot_names[slot as usize], "Jump");
-        let r = render::<P>(&checked, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<P>(&checked, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap().shown();
         assert!(r.text.ends_with("State 2: <Jump>\nx = 3\n\n"), "{}", r.text);
 
         let unchecked =
@@ -3190,7 +3159,7 @@ pub(crate) mod tests {
         type P = trace_overflow::Params;
         let p = check::<P>(Want::Overflow, "regress/trace_overflow-w1.log", true);
         assert_eq!(p.states.len(), 3);
-        let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap().display().unwrap();
+        let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap().shown();
         assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
         assert!(r.text.ends_with("State 3: <Inc>\nx = 2\n\n"), "{}", r.text);
         assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));

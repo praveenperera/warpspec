@@ -1,5 +1,6 @@
 /* DieHard (specs' DieHard.tla) written by hand against the model ABI: two jugs of 5 and 3
- * gallons, TypeOK always, and NotSolved (big /= 4) when built with -DWS_NOT_SOLVED
+ * gallons, TypeOK always, and NotSolved (big /= 4) when built with -DWS_NOT_SOLVED. With
+ * -DWS_RAISE filling the small jug divides by zero where the big one holds 4 gallons
  *
  * A state is one word: big in bits 0..2, small in bits 3..4
  */
@@ -34,6 +35,17 @@ static uint64_t step(const uint64_t *s, uint32_t k) {
     }
 }
 
+/* whether the successor of slot k raises TLC's error */
+static bool raises(const uint64_t *s, uint32_t k) {
+#ifdef WS_RAISE
+    return k == 0 && big_of(s) == 4;
+#else
+    (void)s;
+    (void)k;
+    return false;
+#endif
+}
+
 static uint32_t init(void *ctx, ws_emit_state emit, void *user) {
     (void)ctx;
     uint64_t s = pack(0, 0);
@@ -45,7 +57,11 @@ static uint32_t successors(void *ctx, const uint64_t *s, ws_emit_successor emit,
     (void)ctx;
     for (uint32_t k = 0; k < SLOTS; k++) {
         uint64_t t = step(s, k);
-        emit(user, WS_SUCC_KEPT, &t);
+        if (raises(s, k)) {
+            emit(user, WS_SUCC_OVERFLOW, NULL);
+        } else {
+            emit(user, WS_SUCC_KEPT, &t);
+        }
     }
     return 0;
 }
@@ -54,9 +70,45 @@ static uint32_t traced_successors(void *ctx, const uint64_t *s, ws_emit_traced e
     (void)ctx;
     for (uint32_t k = 0; k < SLOTS; k++) {
         uint64_t t = step(s, k);
-        emit(user, k, &t);
+        if (!raises(s, k)) {
+            emit(user, k, &t);
+        }
     }
     return 0;
+}
+
+static uint32_t traced_ordered(void *ctx, const uint64_t *s, ws_emit_build emit, void *user) {
+    (void)ctx;
+    for (uint32_t k = 0; k < SLOTS; k++) {
+        uint64_t t = step(s, k);
+        /* an error TLC raises names site 0, and a kept successor none */
+        uint32_t stop = raises(s, k) ? emit(user, k, 1, 2, 2u | WS_FAULT_MODULE, 0, NULL, 0, &t)
+                                     : emit(user, k, 1, 0, 0, UINT64_MAX, NULL, 0, &t);
+        if (stop) {
+            return k + 1;
+        }
+    }
+    return SLOTS;
+}
+
+static uint32_t overflow_slot(void *ctx, const uint64_t *s) {
+    (void)ctx;
+    return raises(s, 0) ? 1 : 0;
+}
+
+static uint32_t overflow_fault(void *ctx, const uint64_t *s) {
+    (void)ctx;
+    return raises(s, 0) ? 2u | WS_FAULT_MODULE : 0;
+}
+
+static uint32_t overflow_next(void *ctx, const uint64_t *s, uint32_t *slot) {
+    *slot = 0;
+    return overflow_fault(ctx, s);
+}
+
+static uint64_t overflow_site(void *ctx, const uint64_t *s) {
+    (void)ctx;
+    return raises(s, 0) ? 1 : 0;
 }
 
 static uint32_t invariants_hold(void *ctx, const uint64_t *s) {
@@ -104,6 +156,9 @@ static const ws_model_meta meta = {
     .liveness = NULL,
 };
 
+/* each slot is an action of its own */
+static const uint32_t action_ids[] = {0, 1, 2, 3, 4, 5};
+
 static const ws_model_vtable vtable = {
     .abi_version = WS_ABI_VERSION,
     .meta = &meta,
@@ -113,6 +168,12 @@ static const ws_model_vtable vtable = {
     .traced_successors = traced_successors,
     .invariants_hold = invariants_hold,
     .decode_var = decode_var,
+    .overflow_slot = overflow_slot,
+    .overflow_fault = overflow_fault,
+    .overflow_site = overflow_site,
+    .overflow_next = overflow_next,
+    .tlc_action_ids = {action_ids, SLOTS},
+    .traced_ordered = traced_ordered,
 };
 
 WS_EXPORT const ws_model_vtable *warpspec_model_vtable(void) {

@@ -27,7 +27,7 @@ use eyre::{Report, Result, bail, eyre};
 mod discoveries;
 mod pages;
 
-pub use discoveries::DiscoveryRuns;
+pub use discoveries::{DiscoveryRuns, Entry, FindScratch};
 pub use pages::Pages;
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed

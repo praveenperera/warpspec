@@ -5,39 +5,32 @@
 //! expanded state, the invariant scan, error latching and the decoding of a pruned state's
 //! failure code. This module re-exports it and builds the drivers' walks over Init, their
 //! stop precedence within a level and the ordered replay of a level on top of it, so the
-//! exact, `--compact`, `--spill`, `--continue`, `--dfid`, `--simulate` and `--conform` runs
+//! exact, `--compact`, `--spill`, `--dfid`, `--simulate` and `--conform` runs
 //! and the liveness passes settle every stop the same way.
 
-mod states;
-mod trail;
-mod walk;
+pub(crate) mod trail;
+pub(crate) mod walk;
 
-pub(crate) use states::States;
-
-use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 pub use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, ErrorLatch, InitPropCheck, InitStep, InvariantScan,
-    KeepCallStack, ParentStep, PrunedCheck, PrunedRaise, ReplayCheck, ReplayFalse, SuccStep,
+    KeepCallStack, ParentStep, PrunedCheck, PrunedRaise, ReplayCheck, SuccStep,
     ViolatedCheck, check_init_props, is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
-use warpspec_abi::walk::EmissionCounter;
 
-use crate::explore::{Admitted, Numbering};
 use crate::generated::{
-    ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
-    InitError, InitStop, InvFailure, OverflowAction, Raised, RecountLimit, Spec, check,
-    counted_build, exploring_again, first_failure, mask_deadlock, node_reaches, overflow_build,
-    parse_inv_failure, recount_stop,
+    ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, GenSink, INIT_SUFFIX,
+    InitError, InitStop, InvFailure, OverflowAction, Raised, Spec, check,
+    counted_build, exploring_again, first_failure, node_reaches, overflow_build,
+    parse_inv_failure,
 };
 use crate::init_order::replay as replay_init;
-use crate::spill::{Faults, SeedChecks};
 use crate::trace::PrunedChecks;
-use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, check_err};
+use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 
 // ---------------------------------------------------------------------------
 // Invariant scanning and pruned-check folding
@@ -151,19 +144,6 @@ pub fn eval_init_props<P: Spec>(s: &P::St, bits: &mut [u64]) -> InitPropCheck {
             check_init_props(live.init, bits, err)
         }
     }
-}
-
-/// Whether initial state `s` fails a `PROPERTY`'s state-predicate conjunct or raises an error
-/// evaluating any state atom on `s`.
-pub fn initial_props_fail<P: Spec>(s: &P::St, bits: &mut [u64]) -> bool {
-    bits.fill(0);
-    let e = P::live_state(s, true, bits);
-    e != 0
-        || P::meta()
-            .live
-            .init
-            .iter()
-            .any(|&(_, a)| (bits[a as usize / 64] >> (a % 64)) & 1 == 0)
 }
 
 /// The `live_state` code of the first ordinary temporal atom that raises on initial state `s`
@@ -972,15 +952,6 @@ pub fn check_post_init_stop<P: Spec>() -> Result<()> {
     Err(Report::new(InitError { stop, cutoff }))
 }
 
-/// Post-walk Init error for `--continue`, which stops on a later Init or `CONSTRAINT` error
-/// once every earlier state has been checked (VIEW is refused under `--continue`).
-pub fn post_init_continue_error<P: Spec>() -> Option<&'static str> {
-    match P::meta().init_error {
-        Some(InitStop::Eval(m) | InitStop::Constraint(m)) => Some(m),
-        Some(InitStop::View) | None => None,
-    }
-}
-
 /// Checks and admits Init's states in TLC's order, calling `admit` for each kept state between
 /// Init's effects. Stops at the first failure or `Admit::Full`, halting runtime effects on a
 /// stop, else finishes remaining Init effects and records starting registers.
@@ -1075,19 +1046,13 @@ pub fn first_init_safety_failure<P: Spec>(
 }
 
 /// Stops an out-of-order search (compact, spill, GPU) at the first failure in Init's order
-/// before seeding its own set, returning whether the seed still needs to check invariants.
-pub fn stop_init_first<P: Spec>(gate: Gate) -> Result<SeedChecks> {
-    let (stop, seed) = match gate {
-        Gate::Effects => (check_init_safety::<P>(), SeedChecks::Checked),
-        Gate::Muted(checks) => (
-            first_init_safety_failure::<P>(checks, Candidates::Distinct),
-            SeedChecks::Check,
-        ),
+/// before seeding its own set.
+pub fn stop_init_first<P: Spec>(gate: Gate) -> Result<()> {
+    let stop = match gate {
+        Gate::Effects => check_init_safety::<P>(),
+        Gate::Muted(checks) => first_init_safety_failure::<P>(checks, Candidates::Distinct),
     };
-    match stop {
-        Some(stop) => crate::generated::check_init::<P>(stop).map(|()| seed),
-        None => Ok(seed),
-    }
+    stop.map_or(Ok(()), crate::generated::check_init::<P>)
 }
 
 /// First initial state in Init's order whose `PROPERTY` initial predicates fail or raise.
@@ -1297,93 +1262,6 @@ pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
     })
 }
 
-/// How the walk over Init ends under `--continue`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ContinueInitEnd {
-    /// Every initial state was generated and checked.
-    Done,
-    /// A fatal invariant error or overflow on the state at this place stopped Init there.
-    Fatal(u32),
-    /// Every initial state passed without a fatal error, then a later branch of Init raised.
-    Raised(&'static str),
-    /// The fixed table ran out of slots at this place in Init's order.
-    Full(u32),
-}
-
-/// Result of walking Init under `--continue`.
-pub(crate) struct ContinueInitWalk<St> {
-    pub end: ContinueInitEnd,
-    pub kept: Vec<St>,
-    pub gen_in: u64,
-}
-
-/// Walks Init in TLC's order under `--continue`: checks every invariant on each kept initial
-/// state (`InvariantScan::AllUntilFatal`) and each pruned initial state, stopping immediately
-/// only on a fatal invariant failure (`INV_EVAL_ERROR | INV_OVERFLOW`) or a full fixed table.
-pub(crate) fn walk_init_continue<P: Spec>(
-    table: Option<&FpTable<P::Fp>>,
-    mut on_failure: impl FnMut(u32, u32),
-) -> ContinueInitWalk<P::St> {
-    let mut seen = FpSet::default();
-    let mut end = ContinueInitEnd::Done;
-    let mut kept = Vec::new();
-    let mut gen_in = 0u64;
-    for (at, item) in replay_init::<P>(CheckMode::Continue) {
-        let stops = match item {
-            Item::Kept(i) => {
-                let s = &P::init()[i];
-                gen_in += 1;
-                let fp = P::fp(s);
-                let new = match table {
-                    None => seen.insert(fp),
-                    Some(t) => match t.insert::<P>(fp) {
-                        0 => false,
-                        1 => true,
-                        _ => {
-                            end = ContinueInitEnd::Full(at);
-                            break;
-                        }
-                    },
-                };
-                if !new {
-                    continue;
-                }
-                kept.push(*s);
-                scan_invariants::<P>(s, CheckMode::Continue.invariant_scan(true), |code, _| {
-                    on_failure(at, code);
-                })
-            }
-            Item::Pruned(j) => match PrunedCheck::parse(P::meta().init_pruned[j]) {
-                PrunedCheck::Invariant { code, fatal } => {
-                    on_failure(at, code);
-                    fatal
-                }
-                PrunedCheck::Truncated | PrunedCheck::Property { .. } => false,
-            },
-        };
-        if stops {
-            end = ContinueInitEnd::Fatal(at);
-            break;
-        }
-    }
-    if end == ContinueInitEnd::Done
-        && let Some(m) = post_init_continue_error::<P>()
-    {
-        end = ContinueInitEnd::Raised(m);
-    }
-    match end {
-        ContinueInitEnd::Fatal(_) | ContinueInitEnd::Full(_) if P::meta().runtime.is_some() => {
-            crate::rt::halt();
-        }
-        ContinueInitEnd::Fatal(_) | ContinueInitEnd::Full(_) => {}
-        ContinueInitEnd::Done | ContinueInitEnd::Raised(_) => {
-            crate::rt::start_rest();
-            crate::rt::started();
-        }
-    }
-    ContinueInitWalk { end, kept, gen_in }
-}
-
 /// Failure during DFID's Init walk.
 pub(crate) enum DfidInitStop<St> {
     Invariant { code: u32, state: St },
@@ -1451,48 +1329,6 @@ pub(crate) fn rank_safety_cause<P: Spec>(err: u64, inv: u32) -> Result<Option<Ca
     })
 }
 
-/// Whether a full table stops a sink's later checks: runtime operators (out-of-order effects),
-/// `SYMMETRY`, or `VIEW` (a state with no slot might alias one dropped earlier).
-#[inline(always)]
-pub(crate) fn full_stops<P: Spec>(err: u64) -> bool {
-    let meta = P::meta();
-    err & ERR_TABLE_FULL != 0 && (meta.runtime.is_some() || meta.symmetry || meta.view)
-}
-
-/// Where a sink stands with failures once a fixed table may have filled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Late {
-    /// Table has room: failures belong to the level directly.
-    Open,
-    /// Table is full and no failure has occurred past it yet.
-    First,
-    /// Nothing more counts: the first late failure is settled, or the model stops on full.
-    Settled,
-}
-
-impl Late {
-    #[inline(always)]
-    pub(crate) fn of<P: Spec>(err: u64, late: Faults) -> Self {
-        if err & ERR_TABLE_FULL == 0 {
-            Self::Open
-        } else if full_stops::<P>(err) || late.err & SPEC_ERRORS != 0 {
-            Self::Settled
-        } else {
-            Self::First
-        }
-    }
-}
-
-/// Weighs failures before a full table ahead of any late failure met past it.
-#[inline(always)]
-pub(crate) fn weigh(err: u64, inv: u32, late: Faults) -> (u64, u32) {
-    if err & SPEC_ERRORS != 0 {
-        (err, inv)
-    } else {
-        (err | late.err, first_failure(inv, late.inv))
-    }
-}
-
 /// The safety failure a one-worker search meets first in a level, where TLC stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SafetyStop {
@@ -1547,7 +1383,7 @@ pub(crate) struct LevelStop {
     pub replay: Option<ReplaySeen>,
 }
 
-/// Result of replaying a failing level on one worker in TLC's BFS order.
+/// Result of searching from Init on one worker in TLC's BFS order.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StopReplay {
     /// Replaying met this first failure and its TLC totals.
@@ -1558,41 +1394,6 @@ pub(crate) enum StopReplay {
     NoFailure,
 }
 
-/// Settles a failing level past Init using one-worker TLC replay `find`.
-pub(crate) fn settle_level_stop<P: Spec>(
-    err: u64,
-    inv: u32,
-    multi_inv: bool,
-    find: impl FnOnce() -> StopReplay,
-) -> Result<()> {
-    if rank_safety_cause::<P>(err, inv)?.is_none() {
-        return check_err(err);
-    }
-    match find() {
-        StopReplay::Found(found) => {
-            crate::progress::stopped(Some(found.at));
-            found.stop.check::<P>(err, inv).map_err(|e| with_replay(e, found.stop, found.replay))
-        }
-        StopReplay::TooLarge => {
-            Err(RecountLimit::new(warpspec_abi::check_order::recount_ambiguous(err, multi_inv)).into())
-        }
-        StopReplay::NoFailure => {
-            crate::progress::stopped(None);
-            check::<P>(err, inv)
-        }
-    }
-}
-
-/// `e`, a stop the one-worker search placed at `stop`, carrying what TLC's replay met there
-pub(crate) fn with_replay(mut e: Report, stop: SafetyStop, replay: Option<ReplaySeen>) -> Report {
-    if let (SafetyStop::Invariant(code), Some(r)) = (stop, replay)
-        && let Some(s) = e.downcast_mut::<crate::generated::Stopped>()
-    {
-        s.replay = Some((code, r));
-    }
-    e
-}
-
 /// `e`, a stop the one-worker search placed, carrying what TLC's liveness step on the state
 /// it stopped expanding did to `keepCallStack`
 pub(crate) fn with_keep_call_stack(mut e: Report, keep: KeepCallStack) -> Report {
@@ -1600,38 +1401,6 @@ pub(crate) fn with_keep_call_stack(mut e: Report, keep: KeepCallStack) -> Report
         s.keep_call_stack = keep;
     }
     e
-}
-
-/// Shared level-boundary stop gate for the spill tier (`spill::search` and `spill::resume`):
-/// enforces Init check -> post-Init `init_error` on the seed level, then caches one-worker
-/// `recount_stop` across repeated checks of a later failing level.
-pub(crate) struct SpillLevelGate {
-    at_init: Cell<bool>,
-    found: OnceCell<StopReplay>,
-    deadlock: bool,
-}
-
-impl SpillLevelGate {
-    pub(crate) fn new(at_init: bool, deadlock: bool) -> Self {
-        Self {
-            at_init: Cell::new(at_init),
-            found: OnceCell::new(),
-            deadlock,
-        }
-    }
-
-    pub(crate) fn check_level<P: Spec>(&self, err: u64, inv: u32) -> Result<()> {
-        let err = mask_deadlock(err, self.deadlock);
-        if !self.at_init.get() {
-            return settle_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
-                self.found.get_or_init(|| recount_stop::<P>(self.deadlock)).clone()
-            });
-        }
-        check::<P>(err, inv)?;
-        check_post_init_stop::<P>()?;
-        self.at_init.set(false);
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1656,7 +1425,7 @@ pub(crate) enum Replay<St> {
 /// What ended TLC's replay in a one-worker search
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayEnd<St> {
-    /// A false invariant or `[][A]_v` conjunct, where that ends it (`ReplayFalse::Ends`)
+    /// A false invariant or `[][A]_v` conjunct
     False(ViolatedCheck),
     /// An invariant raised on a successor not yet seen that the constraints keep, with its code
     Invariant { code: u32, to: St },
@@ -1814,8 +1583,6 @@ pub(crate) const fn deadlock_on_simulation(n: u32, kept_empty: bool, deadlock: b
     (n == 0 || kept_empty) && deadlock
 }
 
-pub(crate) use warpspec_abi::check_order::{ContinueFailure, is_continue_fatal, rank_continue};
-
 // ---------------------------------------------------------------------------
 // Unified TLC stop-totals accounting
 // ---------------------------------------------------------------------------
@@ -1876,82 +1643,14 @@ impl LevelTotals {
 
 use crate::trace::FpSet;
 
-/// Items in the order a search first met them, each once, as TLC reports the failures it
-/// goes on past
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FirstMet<T>(Vec<(T, bool)>);
-
-impl<T> Default for FirstMet<T> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<T: PartialEq> FirstMet<T> {
-    /// Adds `t` unless it was met before, and says whether it was new
-    pub(crate) fn insert(&mut self, t: T) -> bool {
-        if let Some((_, repeated)) = self.0.iter_mut().find(|(x, _)| *x == t) {
-            *repeated = true;
-            return false;
-        }
-        self.0.push((t, false));
-        true
-    }
-
-    pub(crate) fn contains(&self, t: &T) -> bool {
-        self.position(t).is_some()
-    }
-
-    pub(crate) fn repeated(&self, t: &T) -> bool {
-        self.0.iter().any(|(x, repeated)| x == t && *repeated)
-    }
-
-    /// Where `t` was first met among the others, if it was
-    pub(crate) fn position(&self, t: &T) -> Option<usize> {
-        self.iter().position(|x| x == t)
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.0.iter().map(|(x, _)| x)
-    }
-
-    /// Preserve repeats within a level as well as across levels
-    pub(crate) fn merge<U: PartialEq>(&mut self, level: &FirstMet<U>, map: impl Fn(&U) -> T) {
-        for (value, repeated) in &level.0 {
-            if self.insert(map(value)) && *repeated {
-                self.insert(map(value));
-            }
-        }
-    }
-}
-
-impl<T: PartialEq> Extend<T> for FirstMet<T> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for t in items {
-            self.insert(t);
-        }
-    }
-}
-
 /// Policy configuring [`OrderedStep`] for each sequential CPU mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepConfig {
     pub deadlock: bool,
     pub pruned_checks: PrunedChecks,
     pub action_props: bool,
-    pub replay_on_inv_eval_error: bool,
-    /// What a false check does to the replay: it ends it, or under `--continue` the replay
-    /// goes past it
-    pub replay_false: ReplayFalse,
-    pub stop_on_false_invariant: bool,
-    pub track_uncounted_fork: bool,
-    pub resolve_overflow: bool,
     pub keep_next: bool,
     pub collect_cur_next: bool,
-    /// TLC's `-continue` checks a state for a deadlock even after an error computing its
-    /// successors, as `Worker.run` does once `doNextFailed` returns, where it stops at the
-    /// deadlock if Next generated no successor first
-    pub deadlock_after_raise: bool,
 }
 
 impl StepConfig {
@@ -1961,14 +1660,8 @@ impl StepConfig {
             deadlock,
             pruned_checks: PrunedChecks::Checked,
             action_props: false,
-            replay_on_inv_eval_error: true,
-            replay_false: ReplayFalse::Ends,
-            stop_on_false_invariant: true,
-            track_uncounted_fork: false,
-            resolve_overflow: true,
             keep_next,
             collect_cur_next: false,
-            deadlock_after_raise: false,
         }
     }
 
@@ -1978,14 +1671,8 @@ impl StepConfig {
             deadlock,
             pruned_checks: PrunedChecks::Checked,
             action_props: true,
-            replay_on_inv_eval_error: true,
-            replay_false: ReplayFalse::Ends,
-            stop_on_false_invariant: true,
-            track_uncounted_fork: false,
-            resolve_overflow: true,
             keep_next: false,
             collect_cur_next: true,
-            deadlock_after_raise: false,
         }
     }
 
@@ -1995,31 +1682,8 @@ impl StepConfig {
             deadlock,
             pruned_checks,
             action_props: true,
-            replay_on_inv_eval_error: true,
-            replay_false: ReplayFalse::Ends,
-            stop_on_false_invariant: true,
-            track_uncounted_fork: false,
-            resolve_overflow: true,
             keep_next: true,
             collect_cur_next: true,
-            deadlock_after_raise: false,
-        }
-    }
-
-    /// Sequential one-worker `--continue` fatal-stop counter (`continue_check::stopping_totals`).
-    pub(crate) const fn continue_fatal(deadlock: bool) -> Self {
-        Self {
-            deadlock,
-            pruned_checks: PrunedChecks::Checked,
-            action_props: false,
-            replay_on_inv_eval_error: true,
-            replay_false: ReplayFalse::PassesOver,
-            stop_on_false_invariant: false,
-            track_uncounted_fork: true,
-            resolve_overflow: false,
-            keep_next: true,
-            collect_cur_next: false,
-            deadlock_after_raise: deadlock,
         }
     }
 }
@@ -2066,30 +1730,14 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     pub unqueued: u64,
     building: bool,
     uncounted: bool,
-    pub uncounted_fork: bool,
     overflowed: bool,
     replay: Replay<P::St>,
     pub stop: Option<OrderedStop<P::St>>,
-    /// Non-fatal false invariant codes seen before stopping, in the order the search met
-    /// them (used when `!cfg.stop_on_false_invariant`, i.e. `--continue`)
-    pub nonfatal_invs: FirstMet<u32>,
-    /// Each of `nonfatal_invs` first met on a kept successor, with that successor, in the
-    /// order met, so a trace to it can be checked against the state TLC's trace ends at
-    pub nonfatal_kept: Vec<(u32, P::St)>,
-    /// The kept successor whose invariant stopped the search, which `-continue` classifies its
-    /// own error on
-    pub stop_state: Option<P::St>,
     /// Whether TLC's replay kept a new state
     replay_kept: bool,
     /// The new states counted and those never queued when TLC's replay began, which its
     /// totals keep where its liveness step leaves no replay to run
     pre_replay: Option<(u64, u64)>,
-    /// `gen_all` as the current state's expansion began
-    state_gen_start: u64,
-    /// The current state's expansion stopped at a failed build before Next generated any
-    /// successor, with deadlock checking, which TLC's `-continue` then also finds deadlocked
-    /// (`cfg.deadlock_after_raise`) where the build raised one of its own errors
-    pub deadlock_after_raise: bool,
 }
 
 impl<P: Spec, FNew, FFp, FNextFp> OrderedStep<P, FNew, FFp, FNextFp>
@@ -2127,17 +1775,11 @@ where
             unqueued: 0,
             building: false,
             uncounted: false,
-            uncounted_fork: false,
             overflowed: false,
             replay: Replay::Off,
             stop: None,
-            nonfatal_invs: FirstMet::default(),
-            nonfatal_kept: Vec::new(),
-            stop_state: None,
             replay_kept: false,
             pre_replay: None,
-            state_gen_start: 0,
-            deadlock_after_raise: false,
         }
     }
 
@@ -2146,7 +1788,6 @@ where
     pub(crate) fn begin_state(&mut self, cur: P::St, cur_id: u32) {
         self.cur = cur;
         self.cur_id = cur_id;
-        self.state_gen_start = self.gen_all;
         if self.cfg.collect_cur_next {
             self.cur_next.clear();
             self.cur_next_fps.clear();
@@ -2189,15 +1830,14 @@ where
         let Some(fail) = eval_action_props::<P>(&self.cur, t, &mut self.step_bits) else {
             return;
         };
-        match (fail, self.cfg.replay_false) {
-            (ActionFail::Error(index), _) => {
+        match fail {
+            ActionFail::Error(index) => {
                 let fault = Fault::from_code(P::step_fault(&self.cur, t));
                 self.end_replay(ReplayEnd::ActionProperty { index, fault });
             }
-            (ActionFail::Violated(_), ReplayFalse::Ends) => {
+            ActionFail::Violated(_) => {
                 self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
             }
-            (ActionFail::Violated(_), ReplayFalse::PassesOver) => {}
         }
     }
 
@@ -2263,23 +1903,6 @@ where
         })
     }
 
-    /// The failure in the ordered continue replay, before `finish_state` clears the flag.
-    /// A pruned truncation stops before any later failed build in this expansion
-    pub(crate) fn continue_build(&self, s: &P::St, from: &ExpandFrom) -> Option<OverflowAction> {
-        if self.cfg.resolve_overflow || !matches!(self.stop, Some(OrderedStop::Safety(SafetyStop::Overflow))) {
-            return None;
-        }
-        if !self.overflowed {
-            return Some(OverflowAction::Slot {
-                slot: warpspec_abi::NO_SLOT,
-                fault: Fault::Overflow,
-                site: Some(warpspec_abi::TRUNCATED_SITE),
-                stage: crate::generated::Stage::Next,
-            });
-        }
-        overflow_build::<P>(s, from)
-    }
-
     /// Runs post-`P::successors` stop-precedence checks for `s` (deadlock after overflow /
     /// invariant / action checks, and overflow resolution into `Raised` vs `Overflow` with
     /// `gen_all` reconciliation).
@@ -2287,22 +1910,11 @@ where
         if n == 0 && self.cfg.deadlock && self.stop.is_none() {
             self.stop = Some(OrderedStop::Safety(SafetyStop::Deadlock));
         }
-        // a failed build undoes its own count, so an unchanged count means none came first,
-        // though `n` counts the build; whether TLC raised it before generating the successor
-        // is the build's to tell
-        if self.cfg.deadlock_after_raise
-            && self.gen_all == self.state_gen_start
-            && matches!(self.stop, Some(OrderedStop::Safety(SafetyStop::Overflow)))
-        {
-            self.deadlock_after_raise = true;
-        }
         // a build TLC counted before it failed (an incomplete successor, or a CONSTRAINT or
-        // ACTION_CONSTRAINT error) counts in every mode, though only some resolve the stop
+        // ACTION_CONSTRAINT error) counts
         if std::mem::take(&mut self.overflowed) {
             let (stop, counts) = SafetyStop::of_overflow::<P>(s, from);
-            if self.cfg.resolve_overflow {
-                self.stop = Some(OrderedStop::Safety(stop));
-            }
+            self.stop = Some(OrderedStop::Safety(stop));
             if std::mem::take(&mut self.uncounted) && counts {
                 self.gen_all += 1;
             }
@@ -2426,37 +2038,20 @@ where
             self.added += 1;
             let c = P::invariants_hold(t);
             if c != 0 {
-                let fatal = is_fatal_invariant(c);
+                self.unqueued += 1;
                 if replaying {
-                    match (fatal, self.cfg.replay_false) {
-                        (true, _) => {
-                            self.unqueued += 1;
-                            self.end_replay(ReplayEnd::Invariant { code: c, to: *t });
-                            return;
-                        }
-                        (false, ReplayFalse::Ends) => {
-                            self.unqueued += 1;
-                            self.end_replay(ReplayEnd::False(ViolatedCheck::Invariant));
-                            return;
-                        }
-                        // `-continue` reports it and queues the state as it goes on
-                        (false, ReplayFalse::PassesOver) => {
-                            self.nonfatal_invs.insert(c);
-                        }
-                    }
-                } else if self.cfg.stop_on_false_invariant || fatal {
-                    self.unqueued += 1;
+                    self.end_replay(if is_fatal_invariant(c) {
+                        ReplayEnd::Invariant { code: c, to: *t }
+                    } else {
+                        ReplayEnd::False(ViolatedCheck::Invariant)
+                    });
+                } else {
                     self.stop = Some(OrderedStop::Safety(SafetyStop::Invariant(c)));
-                    self.stop_state = Some(*t);
-                    if self.cfg.replay_on_inv_eval_error {
-                        self.pre_replay = Some((self.added, self.unqueued));
-                        self.replay = Replay::after::<P>(c);
-                        self.replay_failing_step(t);
-                    }
-                    return;
-                } else if self.nonfatal_invs.insert(c) {
-                    self.nonfatal_kept.push((c, *t));
+                    self.pre_replay = Some((self.added, self.unqueued));
+                    self.replay = Replay::after::<P>(c);
+                    self.replay_failing_step(t);
                 }
+                return;
             }
         }
         if self.cfg.action_props
@@ -2465,29 +2060,22 @@ where
             let fault = matches!(fail, ActionFail::Error(_))
                 .then(|| Fault::from_code(P::step_fault(&self.cur, t)))
                 .flatten();
-            match (replaying, fail, self.cfg.replay_false) {
-                (false, _, _) => {
-                    self.unqueued += u64::from(added);
-                    self.record_stop(OrderedStop::Action {
-                        fail,
-                        src_id: self.cur_id,
-                        to: StepTo::Kept(*t),
-                        fault,
-                    });
-                    return;
-                }
-                (true, ActionFail::Error(index), _) => {
-                    self.unqueued += u64::from(added);
+            self.unqueued += u64::from(added);
+            match (replaying, fail) {
+                (false, _) => self.record_stop(OrderedStop::Action {
+                    fail,
+                    src_id: self.cur_id,
+                    to: StepTo::Kept(*t),
+                    fault,
+                }),
+                (true, ActionFail::Error(index)) => {
                     self.end_replay(ReplayEnd::ActionProperty { index, fault });
-                    return;
                 }
-                (true, ActionFail::Violated(_), ReplayFalse::Ends) => {
-                    self.unqueued += u64::from(added);
+                (true, ActionFail::Violated(_)) => {
                     self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
-                    return;
                 }
-                (true, ActionFail::Violated(_), ReplayFalse::PassesOver) => {}
             }
+            return;
         }
         if replaying && added {
             self.replay_kept = true;
@@ -2503,8 +2091,6 @@ where
             if std::mem::take(&mut self.building) {
                 self.gen_all -= 1;
                 self.uncounted = true;
-            } else if self.cfg.track_uncounted_fork {
-                self.uncounted_fork = true;
             }
             self.stop = Some(OrderedStop::Safety(SafetyStop::Overflow));
             return;
@@ -2536,8 +2122,8 @@ where
                 } else {
                     ActionFail::Violated(index)
                 };
-                match (replaying, error, self.cfg.replay_false) {
-                    (false, _, _) => {
+                match (replaying, error) {
+                    (false, _) => {
                         let error = error.map(pruned_fault);
                         self.record_stop(OrderedStop::Action {
                             fail,
@@ -2548,33 +2134,23 @@ where
                     }
                     // a pruned check's code tells a false Assert apart, but no standard module's
                     // error from TLC's own
-                    (true, Some(raise), _) => self.end_replay(ReplayEnd::ActionProperty {
+                    (true, Some(raise)) => self.end_replay(ReplayEnd::ActionProperty {
                         index,
                         fault: match raise {
                             PrunedRaise::Eval => None,
                             PrunedRaise::Assert | PrunedRaise::Overflow => Some(pruned_fault(raise)),
                         },
                     }),
-                    (true, None, ReplayFalse::Ends) => {
+                    (true, None) => {
                         self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
                     }
-                    (true, None, ReplayFalse::PassesOver) => {}
                 }
             }
             PrunedCheck::Invariant { code, fatal } => match (replaying, fatal) {
                 (true, true) => self.end_replay(ReplayEnd::PrunedInvariant { code }),
-                (true, false) => match self.cfg.replay_false {
-                    ReplayFalse::Ends => self.end_replay(ReplayEnd::False(ViolatedCheck::Invariant)),
-                    // a state the constraint drops is still checked, so `-continue` reports it
-                    ReplayFalse::PassesOver => {
-                        self.nonfatal_invs.insert(code);
-                    }
-                },
-                (false, _) if self.cfg.stop_on_false_invariant || fatal => {
-                    self.record_stop(OrderedStop::Safety(SafetyStop::Invariant(code)));
-                }
+                (true, false) => self.end_replay(ReplayEnd::False(ViolatedCheck::Invariant)),
                 (false, _) => {
-                    self.nonfatal_invs.insert(code);
+                    self.record_stop(OrderedStop::Safety(SafetyStop::Invariant(code)));
                 }
             },
             PrunedCheck::Truncated => {
@@ -2588,1471 +2164,6 @@ where
     }
 }
 
-/// Record admissions in generation order, not in fingerprint table order
-pub(crate) struct Discoveries<P: Spec> {
-    pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
-    /// What the liveness pass used, where the search recorded a graph for one
-    pub(crate) liveness: Option<warpspec_abi::wire::LivenessStats>,
-    states: States<P>,
-    pub(crate) checkpoint: Option<crate::checkpoint::Session>,
-}
-
-impl<P: Spec> Discoveries<P> {
-    pub(crate) fn new(storage: &crate::Storage) -> Result<Self> {
-        Ok(Self {
-            states: States::new(storage.state_spill().as_ref())?,
-            index: None,
-            liveness: None,
-            checkpoint: None,
-        })
-    }
-
-    pub(crate) fn into_words(self) -> Result<Vec<Vec<u64>>> {
-        (0..self.states.len()).map(|id| self.states.words(id)).collect()
-    }
-
-    fn admit(&mut self, index: &mut crate::explore::ClaimIndex, mode: CheckMode, state: P::St)
-        -> Result<Admitted, crate::explore::IndexStop>
-    {
-        let admitted = index.admit::<P>(&self.states, &state)?;
-        match admitted {
-            // TLC's random depth-first order picks which state stands for a merged class,
-            // so no verdict of this search's own representative is TLC's
-            Admitted::Repeat(discovery) if mode == CheckMode::Dfid && P::meta().view => {
-                let discovery = numbered(discovery)?;
-                if self.states.words(discovery as usize)? != state.as_ref()[..P::words()] {
-                    return Err(crate::explore::IndexStop::MergedView);
-                }
-            }
-            Admitted::Repeat(_) => {}
-            Admitted::New => self.states.push(&state)?,
-        }
-        Ok(admitted)
-    }
-}
-
-/// The discovery a repeat stands for, in a search whose index numbers them
-fn numbered(discovery: Option<u64>) -> Result<u64> {
-    discovery.ok_or_else(|| color_eyre::eyre::eyre!("an index of keys alone has no discovery numbers"))
-}
-
-/// A state the constraints kept, as a claim that lists every row holds it
-fn kept_candidate<P: Spec>(state: &P::St, admitted: Admitted) -> Result<warpspec_abi::wire::claim::Candidate> {
-    use warpspec_abi::wire::claim::{Admission, Candidate};
-    let admission = match admitted {
-        Admitted::New => Admission::New,
-        Admitted::Repeat(discovery) => Admission::Seen { discovery: numbered(discovery)? },
-    };
-    Ok(Candidate { state: state.as_ref()[..P::words()].to_vec(), admission })
-}
-
-fn occurrence<St>(
-    action: u32,
-    emission: u64,
-    build: &crate::generated::OrderedBuild<'_, St>,
-    copy: u32,
-) -> warpspec_abi::wire::claim::Occurrence {
-    warpspec_abi::wire::claim::Occurrence { action, emission, slot: build.slot, cursor: build.cursor.to_vec(), copy }
-}
-
-/// The occurrences of the row being expanded: counted, and listed where the claim holds
-/// every row
-struct RowLog {
-    emitted: u64,
-    /// Those the constraints kept
-    kept: u64,
-    listed: Option<Vec<warpspec_abi::wire::claim::Emission>>,
-}
-
-impl RowLog {
-    fn new(listed: bool) -> Self {
-        Self { emitted: 0, kept: 0, listed: listed.then(Vec::new) }
-    }
-
-    /// Counts an occurrence, `kept` where the constraints kept its state
-    fn push(
-        &mut self,
-        kept: bool,
-        emission: impl FnOnce() -> Result<warpspec_abi::wire::claim::Emission>,
-    ) -> Result<()> {
-        self.emitted += 1;
-        self.kept += u64::from(kept);
-        if let Some(listed) = &mut self.listed {
-            listed.push(emission()?);
-        }
-        Ok(())
-    }
-}
-
-fn violations<P: Spec>(
-    mode: CheckMode,
-    initial: bool,
-    state: &P::St,
-) -> Result<Vec<(warpspec_abi::wire::claim::Check, warpspec_abi::wire::claim::Predicate)>> {
-    use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
-    use warpspec_abi::wire::claim::{Check, Predicate};
-    let mut codes = Vec::new();
-    scan_invariants::<P>(state, mode.invariant_scan(initial), |code, _| {
-        codes.push(code)
-    });
-    codes
-        .into_iter()
-        .map(|code| {
-            let decoded = decode_inv_code(code)
-                .ok_or_else(|| color_eyre::eyre::eyre!("invalid invariant code"))?;
-            let predicate = match decoded.kind {
-                InvFailureKind::Violated => Predicate::Violated {},
-                // a value past the compiled encoding is no verdict of TLC's: the run stops on it
-                InvFailureKind::Overflow => Predicate::EncodingOverflow {},
-                // the code of a raised invariant keeps no exception class
-                InvFailureKind::EvalError => Predicate::Unclassified {},
-            };
-            let name = P::meta()
-                .invariant_names
-                .get(decoded.index)
-                .ok_or_else(|| color_eyre::eyre::eyre!("missing invariant"))?;
-            let which = Check {
-                index: u32::try_from(decoded.index)?,
-                name: (*name)
-                    .to_owned()
-                    .try_into()
-                    .map_err(|e: &'static str| color_eyre::eyre::eyre!(e))?,
-            };
-            Ok((which, predicate))
-        })
-        .collect()
-}
-
-/// A successor's failed invariant, as a claim states it
-fn invariant_check(
-    which: warpspec_abi::wire::claim::Check,
-    fate: warpspec_abi::check_order::Fate,
-    predicate: warpspec_abi::wire::claim::Predicate,
-) -> warpspec_abi::wire::claim::SuccessorCheck {
-    use warpspec_abi::wire::claim::{Predicate, SuccessorCheck};
-    match predicate {
-        Predicate::Unclassified {} => SuccessorCheck::Unclassified { which, fate, later: Vec::new() },
-        Predicate::Violated {} | Predicate::EncodingOverflow {} | Predicate::Raised { .. } => {
-            SuccessorCheck::Invariant { which, fate, predicate }
-        }
-    }
-}
-
-/// The successors `parent` generates after its first `listed`, up to a build that raises, with
-/// what the search made of each. None from a model whose effects a second expansion repeats
-fn later_successors<P: Spec>(
-    states: &States<P>,
-    table: &crate::explore::ClaimIndex,
-    parent: &P::St,
-    listed: u64,
-) -> Result<Vec<warpspec_abi::wire::claim::Later>> {
-    use std::collections::HashMap;
-    use crate::generated::BuildOutcome;
-    use warpspec_abi::wire::claim::{Later, Standing};
-    if P::meta().runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
-        return Ok(Vec::new());
-    }
-    if P::meta().runtime.is_some() {
-        crate::rt::expand_begin();
-    }
-    let mut met = 0u64;
-    let mut later: Vec<(P::St, bool)> = Vec::new();
-    P::ordered_builds(parent, &mut |b| {
-        let kept = match b.outcome {
-            BuildOutcome::Kept => true,
-            BuildOutcome::Pruned { .. } => false,
-            BuildOutcome::Failed { .. } | BuildOutcome::Fork => return true,
-        };
-        for _ in 0..b.copies {
-            met += 1;
-            if met > listed {
-                later.push((*b.state, kept));
-            }
-        }
-        false
-    });
-    let mut known: HashMap<_, Option<u64>> =
-        later.iter().filter(|l| l.1).map(|(state, _)| (table.key::<P>(state), None)).collect();
-    // the index of a passing search need not say which discovery holds a key
-    if !known.is_empty() {
-        for (id, state) in states.range(0..states.len()).enumerate() {
-            if let Some(found) = known.get_mut(&table.key::<P>(&state?)) {
-                *found = Some(id as u64);
-            }
-        }
-    }
-    let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
-    later
-        .iter()
-        .map(|(state, kept)| {
-            let standing = match known.get(&table.key::<P>(state)).copied().flatten() {
-                _ if !kept => Standing::Pruned {},
-                None => Standing::New {},
-                Some(discovery) => Standing::Repeats { discovery, representative: states.words(discovery as usize)? },
-            };
-            Ok(Later { state: words(state), standing })
-        })
-        .collect()
-}
-
-const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
-
-/// What stops a claim's expansion row at an ordered build
-enum RowStop {
-    Storage(crate::explore::IndexStop),
-    /// A failure the claim states as TLC's answer
-    Fault(warpspec_abi::wire::claim::ExpansionFault),
-    /// A value outside the state encoding, at its site
-    Encoding(std::num::NonZeroU64),
-    /// A new kept successor whose invariant left the encoding in a continued search, which
-    /// has no exit that ends at it
-    Unchecked,
-    /// Invalid evidence from the runner
-    Damaged(&'static str),
-    /// Evidence the claim cannot carry
-    Refusal(&'static str),
-}
-
-impl RowStop {
-    fn encoding(site: u64) -> Self {
-        std::num::NonZeroU64::new(site).map_or(Self::Damaged("invalid encoding site"), Self::Encoding)
-    }
-}
-
-/// How evaluating a PROPERTY's predicate failed, as a claim states it: `None` where the value
-/// left the compiled encoding, which is no answer of TLC's
-fn raised_predicate(fault: Option<Fault>) -> Result<Option<warpspec_abi::wire::claim::Predicate>, &'static str> {
-    use warpspec_abi::wire::claim::{Fault as ClaimFault, Predicate};
-    match fault {
-        Some(Fault::Overflow) => Ok(None),
-        fault => match raised_name(fault) {
-            Some(raised) if raised != RaisedKind::Unknown => {
-                Ok(Some(Predicate::Raised { fault: ClaimFault { site: 0, raised } }))
-            }
-            _ => Err("missing property fault evidence"),
-        },
-    }
-}
-
-/// The check a claim names by its place in a model's list
-fn named_check(index: usize, name: &str) -> Option<warpspec_abi::wire::claim::Check> {
-    Some(warpspec_abi::wire::claim::Check {
-        index: u32::try_from(index).ok()?,
-        name: name.to_owned().try_into().ok()?,
-    })
-}
-
-/// The stop a step makes that fails a PROPERTY's `[][A]_v` conjunct, to a successor of `fate`
-fn failed_step<P: Spec>(
-    fail: ActionFail,
-    fate: warpspec_abi::check_order::Fate,
-    fault: impl FnOnce() -> Option<Fault>,
-) -> RowStop {
-    use warpspec_abi::wire::claim::{ExpansionFault, Predicate, SuccessorCheck};
-    let (k, predicate) = match fail {
-        ActionFail::Violated(k) => (k, Predicate::Violated {}),
-        ActionFail::Error(k) => match raised_predicate(fault()) {
-            Ok(Some(p)) => (k, p),
-            Ok(None) => return RowStop::encoding(warpspec_abi::NO_SITE),
-            Err(why) => return RowStop::Refusal(why),
-        },
-    };
-    let which = P::meta().live.action.get(k).and_then(|(name, _)| named_check(k, name));
-    match which {
-        Some(which) => RowStop::Fault(ExpansionFault::Check(SuccessorCheck::ActionProperty { which, fate, predicate })),
-        None => RowStop::Damaged("missing action property"),
-    }
-}
-
-/// The initial-state PROPERTY an initial state fails first, `None` where they all hold
-fn initial_property<P: Spec>(
-    state: &P::St,
-    fate: warpspec_abi::check_order::Fate,
-    bits: &mut [u64],
-) -> Result<Option<warpspec_abi::wire::claim::InitialCheck>, RowStop> {
-    use warpspec_abi::wire::claim::{InitialCheck, Predicate};
-    let live = &P::meta().live;
-    if live.init.is_empty() {
-        return Ok(None);
-    }
-    let (k, predicate) = match eval_init_props::<P>(state, bits) {
-        InitPropCheck::Holds => return Ok(None),
-        InitPropCheck::Violated(k) => (k, Predicate::Violated {}),
-        InitPropCheck::Error(code) => {
-            let Some(k) = live.init.iter().position(|&(_, a)| a + 1 == code) else {
-                return Err(RowStop::Damaged("invalid initial property code"));
-            };
-            match raised_predicate(Fault::from_code(P::atom_fault(state, state, code - 1))) {
-                Ok(Some(p)) => (k, p),
-                Ok(None) => return Err(RowStop::encoding(warpspec_abi::NO_SITE)),
-                Err(why) => return Err(RowStop::Refusal(why)),
-            }
-        }
-    };
-    let which = named_check(k, live.init[k].0).ok_or(RowStop::Damaged("missing initial property"))?;
-    Ok(Some(InitialCheck::Property { which, fate, predicate }))
-}
-
-/// The temporal atom that raised and how, as a claim states them
-fn raised_atom<P: Spec>(
-    raised: &AtomRaised<P::St>,
-) -> Result<(warpspec_abi::wire::claim::Check, warpspec_abi::wire::claim::Fault), RowStop> {
-    use warpspec_abi::wire::claim::Predicate;
-    let index = raised.base::<P>() + raised.code as usize - 1;
-    let which = named_check(index, atom_name::<P>(raised.base::<P>(), raised.code))
-        .ok_or(RowStop::Damaged("missing temporal atom"))?;
-    match raised_predicate(raised.fault::<P>()) {
-        Ok(Some(Predicate::Raised { fault })) => Ok((which, fault)),
-        Ok(None) => Err(RowStop::encoding(warpspec_abi::NO_SITE)),
-        Ok(Some(_)) => Err(RowStop::Damaged("invalid temporal atom fault")),
-        Err(why) => Err(RowStop::Refusal(why)),
-    }
-}
-
-/// The temporal step from discovery `source` to a state of `words`: the first successor
-/// generated with them, else the stuttering step. `None` where neither reaches them
-fn edge_to(
-    history: &warpspec_abi::wire::claim::History,
-    source: usize,
-    from: &[u64],
-    words: &[u64],
-) -> Option<warpspec_abi::wire::claim::Edge> {
-    use warpspec_abi::wire::claim::Edge;
-    let row = history.row_of(source as u64)?;
-    let real = row.emissions.iter().find(|e| e.candidate.admission.kept() && e.candidate.state == words);
-    match real {
-        Some(e) => Some(Edge::Real { occurrence: e.occurrence.clone() }),
-        None => (from == words).then_some(Edge::Stutter {}),
-    }
-}
-
-/// The Init occurrence that found discovery `id`, an initial state
-fn root_of(history: &warpspec_abi::wire::claim::History, id: usize) -> Option<u64> {
-    use warpspec_abi::wire::claim::Admission;
-    let mut found = history.roots.iter().enumerate().filter(|(_, r)| r.admission == Admission::New);
-    found.nth(id).map(|(at, _)| at as u64)
-}
-
-/// A stop the host itself makes on a model it cannot check, as the claim's refusal; any
-/// other error stays one
-fn refused(e: Report) -> Result<warpspec_abi::wire::claim::SearchExit> {
-    use warpspec_abi::StopReason;
-    match e.downcast::<crate::HostStop>() {
-        Ok(stop) => match stop.reason {
-            StopReason::Unsupported | StopReason::NeedSkipLiveness => Ok(crate::generated::claim_refusal(
-                stop.message,
-                warpspec_abi::wire::claim::Progress::Unavailable,
-            )),
-            _ => Err(stop.into()),
-        },
-        Err(e) => Err(e),
-    }
-}
-
-/// The stop a pruned successor's failing check `code` makes, as the device boundary settles
-/// it: a violated invariant is TLC's answer, a sequence cut short or an invariant outside the
-/// encoding an encoding limit, and anything else evidence the claim does not carry
-fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
-    use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
-    use warpspec_abi::check_order::Fate;
-    use warpspec_abi::wire::claim::{Check, ExpansionFault, Predicate};
-    let Some(check) = PrunedCheck::from_code(code) else {
-        return RowStop::Damaged("invalid pruned check code");
-    };
-    let code = match check {
-        PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE),
-        PrunedCheck::Property { index, error } => {
-            let fail = if error.is_some() { ActionFail::Error(index) } else { ActionFail::Violated(index) };
-            return failed_step::<P>(fail, Fate::Pruned, || error.map(pruned_fault));
-        }
-        PrunedCheck::Invariant { code, .. } => code,
-    };
-    let Some(decoded) = decode_inv_code(code) else {
-        return RowStop::Damaged("invalid pruned check code");
-    };
-    let predicate = match decoded.kind {
-        InvFailureKind::Overflow if mode == CheckMode::Continue => {
-            return RowStop::Refusal("missing continued pruned invariant evidence");
-        }
-        InvFailureKind::Violated => Predicate::Violated {},
-        // a value past the compiled encoding is no verdict of TLC's: the run stops on it
-        InvFailureKind::Overflow => Predicate::EncodingOverflow {},
-        InvFailureKind::EvalError => Predicate::Unclassified {},
-    };
-    {
-            let which = P::meta()
-                .invariant_names
-                .get(decoded.index)
-                .and_then(|name| {
-                    Some(Check {
-                        index: u32::try_from(decoded.index).ok()?,
-                        name: (*name).to_owned().try_into().ok()?,
-                    })
-                });
-            match which {
-                Some(which) => {
-                    // the simulator has not run the constraint when it checks the invariant
-                    let fate = if matches!(mode, CheckMode::Simulate | CheckMode::Generate) {
-                        Fate::Kept
-                    } else {
-                        Fate::Pruned
-                    };
-                    RowStop::Fault(ExpansionFault::Check(invariant_check(which, fate, predicate)))
-                }
-                None => RowStop::Damaged("missing invariant"),
-            }
-    }
-}
-
-/// The stop a failed build makes, by the rules the GPU ordered records follow: an encoding
-/// limit names a site table entry or none, an error Next raises names its own sentinel or
-/// table entry, one a constraint raises may also name the successor it was evaluated on, and a
-/// successor left unassigned, an unknown fault or a site its fault never carries is evidence
-/// the claim does not carry
-fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Occurrence) -> RowStop {
-    use warpspec_abi::wire::claim::{ConstraintKind, ExpansionFault, Fault as ClaimFault};
-    use warpspec_abi::{FaultKind, SiteRef, classify_site};
-    let Some(kind) = FaultKind::from_code(fault) else {
-        return RowStop::Damaged("unknown build fault");
-    };
-    let constraint = ConstraintKind::of(kind.stage());
-    let classified = classify_site(site);
-    match (kind.raised(), classified) {
-        (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
-        (None, SiteRef::Table(_) | SiteRef::None) => RowStop::encoding(site),
-        (
-            None,
-            SiteRef::EvalError
-            | SiteRef::Composed
-            | SiteRef::Generated
-            | SiteRef::Fork
-            | SiteRef::Truncated,
-        ) => RowStop::Damaged("invalid encoding limit site"),
-        (Some(RaisedKind::Unknown), _) => RowStop::Refusal("missing raised fault evidence"),
-        (
-            Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)),
-            SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed | SiteRef::Generated,
-        ) if constraint.is_some() || classified != SiteRef::Generated => {
-            let fault = ClaimFault { site, raised };
-            RowStop::Fault(match constraint {
-                Some(constraint) => ExpansionFault::Constraint { occurrence, constraint, fault },
-                None => ExpansionFault::Next { occurrence, fault },
-            })
-        }
-        // an error on a successor already generated counts it, which a fault before
-        // generation does not; NO_SITE, fork and truncated belong to other records
-        (
-            Some(RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined),
-            _,
-        ) => RowStop::Damaged("invalid raised fault site"),
-    }
-}
-
-/// Where TLC's liveness step on discovery `source`, a state `from`, raised, as a claim states it
-fn raised_step<P: Spec>(
-    history: &warpspec_abi::wire::claim::History,
-    source: usize,
-    from: &P::St,
-    raised: &AtomRaised<P::St>,
-) -> Result<warpspec_abi::wire::claim::RaisedStep, RowStop> {
-    let (atom, fault) = raised_atom::<P>(raised)?;
-    let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
-    let on = match raised.on {
-        AtomOn::State(t) | AtomOn::Step(_, t) => words(&t),
-    };
-    let edge = edge_to(history, source, &words(from), &on)
-        .ok_or(RowStop::Damaged("a temporal atom raised on no successor"))?;
-    Ok(warpspec_abi::wire::claim::RaisedStep { edge, atom, fault })
-}
-
-/// TLC's liveness step on discovery `source`, a state `from`, over `kept`, the successors the
-/// constraints kept, of which `found` are new
-fn liveness_step<P: Spec>(
-    recorder: &mut crate::liveness::claim::Recorder<P>,
-    found: &[P::St],
-    source: usize,
-    from: &P::St,
-    initial: bool,
-    kept: &[(u32, P::St)],
-) -> Result<crate::liveness::claim::Next<P::St>> {
-    for state in found {
-        // a raised atom of a later state waits for TLC's step on the state that found it
-        recorder.admit(state, false)?;
-    }
-    for (id, t) in kept {
-        recorder.alias(*id, t)?;
-    }
-    recorder.expanded(u32::try_from(source)?, from, initial, kept)
-}
-
-/// The path through discoveries `ids`, whose words are `states`, from an initial state, by the
-/// first successors that reach them
-fn finite_path(
-    history: &warpspec_abi::wire::claim::History,
-    ids: &[u32],
-    states: &[Vec<u64>],
-) -> Option<warpspec_abi::wire::claim::Path> {
-    use warpspec_abi::wire::claim::{Edge, Initial, Path, Step};
-    let first = *ids.first()? as usize;
-    let mut steps = Vec::with_capacity(ids.len() - 1);
-    for (source, step) in ids.iter().zip(states.windows(2)) {
-        let Edge::Real { occurrence } = edge_to(history, *source as usize, &step[0], &step[1])? else {
-            return None;
-        };
-        steps.push(Step { occurrence, state: step[1].clone() });
-    }
-    Some(Path { initial: Initial { ordinal: root_of(history, first)?, state: states.first()?.clone() }, steps })
-}
-
-/// The product walk of a fair accepting cycle, whose nodes' states are `states`. A step from
-/// a state to itself is claimed as stuttering, which every behavior may do whether or not
-/// Next makes it
-fn lasso_claim(
-    history: &warpspec_abi::wire::claim::History,
-    property: &str,
-    cycle: &crate::liveness::claim::Cycle,
-    states: &[Vec<u64>],
-) -> Option<warpspec_abi::wire::claim::Lasso> {
-    use warpspec_abi::wire::claim::{Acceptance, Edge, Lasso, Node};
-    let next = |i: usize| if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 };
-    let mut nodes = Vec::with_capacity(cycle.nodes.len());
-    for (i, &(id, tableau)) in cycle.nodes.iter().enumerate() {
-        let (state, to) = (states.get(i)?, next(i));
-        let edge = if cycle.nodes[to].0 == id { Edge::Stutter {} } else { edge_to(history, id as usize, state, states.get(to)?)? };
-        nodes.push(Node { state: state.clone(), tableau, edge });
-    }
-    let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
-    Some(Lasso {
-        property: named_check(cycle.check, property)?,
-        initial: root_of(history, cycle.nodes.first()?.0 as usize)?,
-        nodes,
-        close_to: cycle.close as u64,
-        acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
-    })
-}
-
-/// The history a stopped search claims: the rows it listed, or where it kept a `trail`, its
-/// `last` row and the rows that expanded and discovered `sources`, made again
-fn search_evidence<P: Spec>(
-    seen: &Discoveries<P>,
-    table: &mut crate::explore::ClaimIndex,
-    trail: Option<&trail::Trail>,
-    last: trail::Last,
-    listed: warpspec_abi::wire::claim::History,
-    sources: impl IntoIterator<Item = u64>,
-) -> Result<warpspec_abi::wire::claim::History> {
-    match trail {
-        None => Ok(listed),
-        Some(trail) => trail::Evidence::new(trail, &seen.states, table, last).history(listed.roots, sources),
-    }
-}
-
-/// Rows an ordered search expands between two progress counts
-const PROGRESS_ROWS: usize = 256;
-
-/// Whether the search's claim lists every row it expands. Another breadth-first search makes
-/// the rows its stop needs again, which takes a model that answers alike when asked again
-fn whole_history<P: Spec>(request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> bool {
-    use warpspec_abi::wire::claim::Search;
-    let effects = P::meta().runtime.is_some_and(|rt| rt.one_worker || rt.prints);
-    match request.search {
-        Search::Bfs => storage.graph || storage.checkpoint.active() || effects,
-        // every event of a continued search names its row, and a depth-first one expands a
-        // state at several depths
-        Search::Continue | Search::Dfid { .. } => true,
-        Search::Simulate(_) | Search::Generate(_) => false,
-    }
-}
-
-pub(crate) fn original_search<P: Spec>(
-    seen: &mut Discoveries<P>,
-    request: &warpspec_abi::wire::claim::Request,
-    storage: &crate::Storage,
-) -> Result<warpspec_abi::wire::claim::SearchExit> {
-    let numbering = if whole_history::<P>(request, storage) || request.liveness {
-        Numbering::Numbered
-    } else {
-        Numbering::KeysAlone
-    };
-    let mut table = crate::explore::ClaimIndex::new::<P>(storage, numbering)?;
-    let result = search_indexed(seen, request, storage, &mut table)?;
-    seen.index = Some(table.summary());
-    Ok(result)
-}
-
-fn search_indexed<P: Spec>(
-    seen: &mut Discoveries<P>,
-    request: &warpspec_abi::wire::claim::Request,
-    storage: &crate::Storage,
-    table: &mut crate::explore::ClaimIndex,
-) -> Result<warpspec_abi::wire::claim::SearchExit> {
-    use crate::generated::{InitEffects, rt_begin};
-    use color_eyre::eyre::eyre;
-    use warpspec_abi::check_order::{Fate, InitBatch};
-    use warpspec_abi::search_counts::{
-        BfsFrontier, BreadthFirst, ExpansionDelta, InitPrefix, VisitEnd, WalkStats,
-    };
-    use warpspec_abi::wire::claim::{
-        Admission, BfsExit, Candidate, ContinueExit, DfidExit, Emission, EngineStop, Event,
-        Expansion, ExpansionExit, ExpansionFault, FatalEvent, FinishedCounts, History, InitExit,
-        InitFault, InitTail, Initial, InitialCheck, Predicate, Progress, Search, SearchExit,
-        FiniteTemporalExit, LassoExit, SimulationExit, Stop, StoppedStep, SuccessorCheck, TemporalNextExit,
-        TemporalStatus, Visit, WalkEnd, WalkInit,
-    };
-    use crate::generated::{BuildOutcome, OrderedWalk};
-    use crate::liveness::claim::{Generated, Next, Recorder};
-    let mode = request.search.mode();
-    let meta = P::meta();
-    seen.checkpoint = crate::checkpoint::Session::claim::<P>(&storage.checkpoint, request)?;
-    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
-    // recovery installs the saved arena first. A fresh run seeds here, before Init
-    if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
-        return Err(eyre!("cannot initialize the model arena: {why}"));
-    }
-    let capacity = |stop| match stop {
-        crate::explore::IndexStop::Error(e) => Err(e),
-        crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
-            reason: Stop::Capacity { limit }, progress: Progress::Unavailable,
-        })),
-        crate::explore::IndexStop::MergedView => Ok(crate::generated::claim_refusal(
-            "--dfid under the cfg's VIEW merged distinct states, whose representative depends on TLC's discovery order",
-            Progress::Unavailable,
-        )),
-    };
-    let damaged = |why: &'static str| SearchExit::Stopped(EngineStop {
-        reason: Stop::Internal { message: why.to_owned().try_into().expect("nonempty fault") },
-        progress: Progress::Unavailable,
-    });
-    let batch = mode.init_batch() == InitBatch::Whole;
-    use crate::generated::claim_refusal as refusal;
-    if request.liveness != meta.live.checks_temporal() {
-        return Err(eyre!("the request and the model disagree about temporal checks"));
-    }
-    if meta.live.on {
-        let why = match request.search {
-            Search::Continue => Some("PROPERTIES under --continue"),
-            Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),
-            Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
-            // a recovered search would hold no graph of the levels before it
-            Search::Bfs if request.liveness && storage.checkpoint.active() => {
-                Some("temporal PROPERTIES of a checkpointed search")
-            }
-            Search::Bfs | Search::Dfid { .. } => None,
-        };
-        if let Some(why) = why {
-            return Ok(refusal(why, Progress::BeforeInit));
-        }
-    }
-    let mut live = match request.liveness.then(|| storage.live_spill().and_then(|s| Recorder::<P>::new(&s))) {
-        None => None,
-        Some(Ok(recorder)) => Some(recorder),
-        Some(Err(e)) => return refused(e),
-    };
-    let mut property_bits = vec![0u64; meta.live.state_atoms.max(meta.live.step_atoms).div_ceil(64).max(1)];
-    if batch && meta.init_error.is_some() {
-        return Ok(refusal("incomplete Init batch", Progress::Unavailable));
-    }
-    if let Search::Dfid { max_set_size, .. } = request.search
-        && meta.init_generated > max_set_size.get()
-    {
-        return Ok(refusal(
-            "depth-first initial states exceed max-set-size",
-            Progress::Unavailable,
-        ));
-    }
-    rt_begin::<P>(
-        1,
-        if batch {
-            InitEffects::InitFirst
-        } else {
-            InitEffects::InOrder
-        },
-    )?;
-    let mut history = History {
-        roots: vec![],
-        rows: vec![],
-    };
-    let mut events = Vec::new();
-    let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
-    use crate::init_order::ClaimRoot;
-    use warpspec_abi::wire::claim::UnkeyedInit;
-    let init_failure = |checked: Vec<Candidate>, earlier: Vec<Event>, ordinal: u64, failure: InitialCheck| -> Result<SearchExit> {
-        let tail = if batch {
-            InitTail::Batch {
-                remaining: meta
-                    .init_generated
-                    .checked_sub(ordinal + 1)
-                    .ok_or_else(|| eyre!("invalid Init batch"))?,
-            }
-        } else {
-            InitTail::Immediate
-        };
-        let exit = InitExit { checked, tail, failure: InitFault::Check(failure) };
-        Ok(if batch {
-            SearchExit::Dfid(DfidExit::InitFailure(exit))
-        } else if mode == CheckMode::Continue {
-            SearchExit::Continue(ContinueExit::Interrupted { earlier, terminal: Box::new(FatalEvent::Init(exit)) })
-        } else {
-            SearchExit::Bfs(BfsExit::InitFailure(exit))
-        })
-    };
-    let stopped = |stop: RowStop, progress: Progress| match stop {
-        RowStop::Encoding(site) => Ok(SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site }, progress })),
-        RowStop::Damaged(why) => Ok(damaged(why)),
-        RowStop::Refusal(why) => Ok(refusal(why, progress)),
-        RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Unchecked => Err(eyre!("invalid property stop")),
-    };
-    let mut root_ids = std::collections::HashMap::new();
-    for (position, (at, item)) in crate::init_order::claim_roots::<P>(mode).enumerate() {
-        let ordinal = u64::from(at);
-        // histories require every root, but a walk names the failing state by its
-        // original place in the batch, including any passing pruned states before it
-        if !walk && ordinal != position as u64 {
-            return Ok(refusal(
-                "missing Init occurrence",
-                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
-            ));
-        }
-        let (state, fate) = match item {
-            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Fate::Kept),
-            ClaimRoot::Listed(Item::Pruned(_)) => return Ok(refusal(
-                "missing pruned Init state",
-                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
-            )),
-            ClaimRoot::Unkeyed(UnkeyedInit::Pruned { state, .. }) => {
-                if !meta.view || state.len() != P::words() {
-                    return Ok(damaged("invalid pruned initial row"));
-                }
-                let mut padded = vec![0; P::W];
-                padded[..P::words()].copy_from_slice(&state);
-                history.roots.push(Candidate { state, admission: Admission::Pruned });
-                (P::load(&padded), Fate::Pruned)
-            }
-            ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault, .. }) => {
-                if !meta.view || meta.init_error != Some(InitStop::View) || ordinal + 1 != meta.init_generated {
-                    return Ok(damaged("invalid initial VIEW failure"));
-                }
-                if mode != CheckMode::Bfs {
-                    return Ok(refusal("unsupported initial VIEW failure", Progress::Unavailable));
-                }
-                history.roots.push(Candidate { state, admission: Admission::BeforeInsertion });
-                return Ok(SearchExit::Bfs(BfsExit::InitFailure(InitExit {
-                    checked: history.roots,
-                    tail: InitTail::Immediate,
-                    failure: InitFault::Check(InitialCheck::View { fault }),
-                })));
-            }
-        };
-        if !walk && fate == Fate::Kept {
-            table.start_row(seen.states.len());
-            let mut admitted = match seen.admit(table, mode, state) {
-                Ok(admitted) => admitted,
-                Err(stop) => return capacity(stop),
-            };
-            // a claim always lists every root, so a repeated one needs its number
-            let key = table.key::<P>(&state);
-            match admitted {
-                Admitted::New => {
-                    root_ids.insert(key, seen.states.len() as u64 - 1);
-                }
-                Admitted::Repeat(None) => admitted = Admitted::Repeat(root_ids.get(&key).copied()),
-                Admitted::Repeat(Some(_)) => {}
-            }
-            history.roots.push(kept_candidate::<P>(&state, admitted)?);
-            if let Admitted::Repeat(discovery) = admitted {
-                if let Some(recorder) = &mut live {
-                    recorder.alias(u32::try_from(numbered(discovery)?)?, &state)?;
-                }
-                continue;
-            }
-            if let Some(recorder) = &mut live
-                && let Some(raised) = recorder.admit(&state, true)?
-            {
-                return match raised_atom::<P>(&raised) {
-                    Ok((which, fault)) => init_failure(history.roots, events, ordinal, InitialCheck::Atom { which, fault }),
-                    Err(stop) => stopped(stop, crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
-                };
-            }
-        }
-        let Ok(checks) = violations::<P>(mode, true, &state) else {
-            return Ok(damaged("invalid initial invariant evidence"));
-        };
-        for (which, predicate) in checks {
-            let failure = InitialCheck::Invariant {
-                which,
-                fate,
-                predicate,
-            };
-            match request.search {
-                // a continued search records no encoding limit that ends it
-                Search::Continue if predicate == (Predicate::EncodingOverflow {}) => {
-                    return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
-                }
-                // a walk's replay reads only a false invariant
-                Search::Generate(_) | Search::Simulate(_) if predicate == (Predicate::Unclassified {}) => {
-                    return Ok(refusal("missing initial invariant evidence", Progress::Unavailable));
-                }
-                Search::Continue if predicate == (Predicate::Violated {}) => {
-                    events.push(Event::Initial { ordinal, failure });
-                }
-                Search::Bfs | Search::Dfid { .. } | Search::Continue => return init_failure(history.roots, events, ordinal, failure),
-                Search::Generate(_) | Search::Simulate(_) => {
-                    return Ok(SearchExit::Simulate(SimulationExit {
-                        stats: WalkStats {
-                            initial: meta.init_generated,
-                            generated: meta.init_generated,
-                            completed_walks: 0,
-                            max_depth_reached: 0,
-                            total_depth: 0,
-                        },
-                        end: WalkEnd::Init(WalkInit::Check {
-                            initial: Initial {
-                                ordinal,
-                                state: state.as_ref()[..P::words()].to_vec(),
-                            },
-                            failure,
-                        }),
-                    }));
-                }
-            }
-        }
-        match initial_property::<P>(&state, fate, &mut property_bits) {
-            Ok(None) => {}
-            Ok(Some(failure)) => return init_failure(history.roots, events, ordinal, failure),
-            Err(stop) => return stopped(stop, crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
-        }
-    }
-    drop(root_ids);
-    if meta.runtime.is_some() {
-        crate::rt::start_rest();
-        crate::rt::started();
-    }
-    if let Some(recorder) = &mut live {
-        recorder.start()?;
-    }
-    if batch && walk && meta.init_generated == 0 {
-        return Ok(SearchExit::Simulate(SimulationExit {
-            stats: WalkStats {
-                initial: meta.init_generated,
-                generated: meta.init_generated,
-                completed_walks: 0,
-                max_depth_reached: 0,
-                total_depth: 0,
-            },
-            end: WalkEnd::EmptyInit,
-        }));
-    }
-    if let Search::Simulate(w) | Search::Generate(w) = &request.search
-        && meta.runtime.is_none() && meta.live.action.is_empty()
-        && meta.init_error.is_none() && meta.init_generated == P::init().len() as u64
-    {
-        return walk::search::<P>(w, mode, request.deadlock);
-    }
-    if meta.init_error.is_some() || meta.init_generated != history.roots.len() as u64 || walk {
-        return Ok(refusal(
-            "missing search evidence after Init",
-            crate::init_order::claim_progress::<P>(
-                mode,
-                history.roots.len() as u64,
-                seen.states.len(),
-            ),
-        ));
-    }
-    let prefix = InitPrefix {
-        emitted: meta.init_generated,
-        inserted: seen.states.len() as u64,
-    };
-    let mut totals = prefix.close().ok_or_else(|| eyre!("invalid Init counts"))?;
-    let mut frontier = BreadthFirst::begin(prefix);
-    let mut level_end = seen.states.len();
-    let mut level = 1u64;
-    let (mut dfid, dfid_max_set_size) = match request.search {
-        Search::Dfid {
-            bound,
-            max_set_size,
-        } => (
-            Some(crate::dfid::Iterations::begin(bound, level_end, prefix.emitted)?),
-            Some(max_set_size.get()),
-        ),
-        _ => (None, None),
-    };
-    table.start_level(level_end);
-    let mut widest = level_end as u64;
-    let mut generated_in = prefix.emitted;
-    if let Some(saved) = resume {
-        use color_eyre::eyre::ensure;
-        let mut level_start = 0;
-        let prior = saved.history()?;
-        ensure!(prior.roots == history.roots, "checkpoint Init differs");
-        for row in prior.rows {
-            let index = history.rows.len();
-            ensure!(
-                row.parent == index as u64 && index < level_end && row.visit == Visit::Dequeue,
-                "invalid checkpoint parent"
-            );
-            let before = seen.states.len();
-            table.start_row(before);
-            for e in &row.emissions {
-                let candidate = &e.candidate;
-                ensure!(candidate.state.len() == P::words(), "invalid checkpoint state width");
-                let mut words = candidate.state.clone();
-                words.resize(P::W, 0);
-                let state = P::load(&words);
-                for i in 0..meta.var_names.len() {
-                    P::decode_var(&state, i)?;
-                }
-                if candidate.admission != Admission::Pruned {
-                    generated_in =
-                        generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
-                    let restored = match seen.admit(table, mode, state) {
-                        Ok(admitted) => kept_candidate::<P>(&state, admitted)?,
-                        Err(stop) => return capacity(stop),
-                    };
-                    ensure!(restored == *candidate, "inconsistent checkpoint discovery");
-                }
-            }
-            let delta = ExpansionDelta::from_visit(
-                row.emissions.len() as u64,
-                0,
-                (seen.states.len() - before) as u64,
-                VisitEnd::Settled,
-            )
-            .ok_or_else(|| eyre!("invalid checkpoint expansion"))?;
-            totals = frontier
-                .as_mut()
-                .and_then(|f| f.expand(delta))
-                .ok_or_else(|| eyre!("invalid checkpoint counters"))?;
-            history.rows.push(row);
-            if history.rows.len() == level_end {
-                level_start = level_end;
-                level_end = seen.states.len();
-                table.start_level(level_end);
-                level = level.checked_add(1).ok_or_else(|| eyre!("checkpoint depth overflow"))?;
-                widest = widest.max(totals.queue);
-            }
-        }
-        ensure!(
-            saved.tot.depth == level
-                && saved.tot.init == prefix.inserted
-                && saved.tot.distinct == totals.distinct
-                && saved.tot.gen_all == totals.generated
-                && saved.states == totals.queue
-                && totals.queue > 0
-                && history.rows.len() == level_start
-                && saved.tot.widest == widest
-                && saved.tot.gen_in == generated_in
-                && totals.diameter == level,
-            "checkpoint counters differ from the search history"
-        );
-        let mut pending = seen.states.range(history.rows.len()..seen.states.len());
-        saved.read_frontier(P::W, |words| {
-            for state in words.chunks_exact(P::W) {
-                ensure!(
-                    pending.next().transpose()?.as_ref().map(AsRef::as_ref) == Some(state),
-                    "checkpoint frontier differs from its history"
-                );
-            }
-            Ok(())
-        })?;
-        ensure!(pending.next().is_none(), "incomplete checkpoint frontier");
-    }
-    // counts to make rows again from, where the claim does not list every row
-    let mut trail = (!whole_history::<P>(request, storage)).then(trail::Trail::default);
-    let mut last = trail::Last { row: 0, emitted: 0 };
-    let mut expanded = history.rows.len();
-    let mut boundary = true;
-    let mut rows = crate::explore::OrderedRows::new::<P>(storage, mode);
-    loop {
-        let (index, visit) = if let Some(iterations) = &mut dfid {
-            let Some(next) = iterations.next() else { break };
-            table.start_level(iterations.level_start());
-            next
-        } else if expanded < seen.states.len() {
-            (expanded, Visit::Dequeue)
-        } else {
-            break;
-        };
-        if dfid.is_none() && index == level_end {
-            boundary = true;
-            level_end = seen.states.len();
-            table.start_level(level_end);
-            level = level
-                .checked_add(1)
-                .ok_or_else(|| eyre!("level overflow"))?;
-        }
-        if boundary && let Some(trail) = &mut trail {
-            trail.level(BfsFrontier {
-                initial: prefix.emitted,
-                generated: totals.generated,
-                distinct: totals.distinct,
-                width: ((level_end - index) as u64).try_into()?,
-                level: level.try_into()?,
-            });
-        }
-        if boundary && let Some(ck) = &mut seen.checkpoint {
-            use warpspec_abi::wire::claim::Checkpoint;
-            let current = index..level_end;
-            widest = widest.max(current.len() as u64);
-            let counts = crate::Totals {
-                init: prefix.inserted,
-                gen_all: totals.generated,
-                gen_in: generated_in,
-                distinct: totals.distinct,
-                depth: level,
-                widest,
-            };
-            if ck.boundary(&counts, |stage| {
-                stage.history(&history)?;
-                stage.frontier(P::W, |out| {
-                    for state in seen.states.range(current.clone()) {
-                        out.put(state?.as_ref())?;
-                    }
-                    Ok(())
-                })
-            })? {
-                return Ok(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
-                    sequence: ck.sequence()?,
-                    frontier: BfsFrontier {
-                        initial: prefix.emitted,
-                        generated: totals.generated,
-                        distinct: totals.distinct,
-                        width: (current.len() as u64).try_into()?,
-                        level: level.try_into()?,
-                    },
-                })));
-            }
-        }
-        // a report shows each level as it starts, and a wide one as it goes on
-        if boundary || expanded.is_multiple_of(PROGRESS_ROWS) {
-            crate::progress::publish(match &dfid {
-                Some(iterations) => iterations.progress(),
-                None => crate::progress::Snapshot::Bfs {
-                    depth: level,
-                    generated: totals.generated,
-                    distinct: totals.distinct,
-                    queue: totals.queue,
-                    init: Some(prefix.inserted),
-                    init_generated: Some(prefix.emitted),
-                },
-            });
-        }
-        boundary = false;
-        if let Visit::Iteration { depth, .. } = visit { level = depth.get(); }
-        if meta.runtime.is_some() {
-            crate::rt::set_level(level);
-            crate::rt::expand_begin();
-        }
-        let state = seen.states.get(index)?;
-        let before = seen.states.len();
-        table.start_row(before);
-        if let Some(trail) = &mut trail {
-            trail.expanding(index as u64, totals.generated, totals.distinct);
-        }
-        let mut visit = visit;
-        let mut log = RowLog::new(trail.is_none());
-        let mut stop = None;
-        let mut built = 0u64;
-        let mut failed_action = None;
-        let mut action_state: Option<(u32, u64)> = None;
-        let mut replay = EmissionCounter::default();
-        // the kept successors, for the liveness graph
-        let mut kept: Vec<(u32, P::St)> = Vec::new();
-        let mut found: Vec<P::St> = Vec::new();
-        if dfid.is_none() { rows.prepare::<P>(&seen.states, index..level_end)?; }
-        let walk = rows.walk::<P>(&state, &mut |b| {
-            if b.copies == 0 {
-                stop = Some(RowStop::Damaged("malformed original build evidence"));
-                return true;
-            }
-            built = built.saturating_add(u64::from(b.copies));
-            if built >= u64::from(u32::MAX) {
-                stop = Some(RowStop::Damaged("missing original build evidence"));
-                return true;
-            }
-            let Some(action) = meta
-                .tlc_action_ids
-                .get(b.slot as usize)
-                .copied()
-                .filter(|a| *a != warpspec_abi::NO_SLOT)
-            else {
-                stop = Some(RowStop::Damaged("missing TLC action evidence"));
-                return true;
-            };
-            if let Some(limit) = dfid_max_set_size
-                && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
-            {
-                let count = match &mut action_state {
-                    Some((prev, n)) if *prev == action => {
-                        *n = n.saturating_add(u64::from(b.copies));
-                        *n
-                    }
-                    slot => {
-                        *slot = Some((action, u64::from(b.copies)));
-                        u64::from(b.copies)
-                    }
-                };
-                if count > limit {
-                    stop = Some(RowStop::Refusal(
-                        "depth-first action exceeds max-set-size",
-                    ));
-                    return true;
-                }
-            }
-            // DFID builds the entire action vector before checking its first element
-            if let Some(failed) = failed_action {
-                if action != failed {
-                    return true;
-                }
-                // a slot's walk ends at a build that raised, so its later successors are unknown
-                if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
-                    stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
-                    return true;
-                }
-                if let Visit::Iteration { unchecked, .. } = &mut visit {
-                    *unchecked += u64::from(b.copies);
-                }
-                return false;
-            }
-            match b.outcome {
-                BuildOutcome::Kept => {
-                    for copy in 0..b.copies {
-                        let Some(number) = replay.number(action) else {
-                            stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
-                            return true;
-                        };
-                        let admitted = match seen.admit(table, mode, *b.state) {
-                            Ok(admitted) => admitted,
-                            Err(error) => {
-                                stop = Some(RowStop::Storage(error));
-                                return true;
-                            }
-                        };
-                        let new = admitted == Admitted::New;
-                        let emission = log.emitted;
-                        if let Err(e) = log.push(true, || Ok(Emission {
-                            occurrence: occurrence(action, number, &b, copy),
-                            candidate: kept_candidate::<P>(b.state, admitted)?,
-                        })) {
-                            stop = Some(RowStop::Storage(e.into()));
-                            return true;
-                        }
-                        if request.liveness {
-                            let discovery = match admitted {
-                                Admitted::New => Some(seen.states.len() as u64 - 1),
-                                Admitted::Repeat(discovery) => discovery,
-                            };
-                            let Some(id) = discovery.and_then(|id| u32::try_from(id).ok()) else {
-                                stop = Some(RowStop::Refusal("a liveness graph of over 2^32 states"));
-                                return true;
-                            };
-                            kept.push((id, *b.state));
-                            if new { found.push(*b.state); }
-                        }
-                        let checks = if new { violations::<P>(mode, false, b.state) } else { Ok(vec![]) };
-                        let Ok(checks) = checks else {
-                            stop = Some(RowStop::Damaged("invalid successor invariant evidence"));
-                            return true;
-                        };
-                        for (which, predicate) in checks {
-                            let overflow = predicate == (Predicate::EncodingOverflow {});
-                            if overflow && mode == CheckMode::Continue {
-                                // a continued search records no stop that ends it
-                                stop = Some(RowStop::Unchecked);
-                                return true;
-                            }
-                            let failure = invariant_check(which, Fate::Kept, predicate);
-                            if mode == CheckMode::Continue && predicate == (Predicate::Violated {}) {
-                                events.push(Event::Successor {
-                                    row: index as u64,
-                                    emission,
-                                    failure,
-                                });
-                            } else {
-                                stop = Some(RowStop::Fault(ExpansionFault::Check(failure)));
-                                if let Visit::Iteration { unchecked, .. } = &mut visit {
-                                    *unchecked = u64::from(b.copies - copy - 1);
-                                    failed_action = Some(action);
-                                    return false;
-                                }
-                                return true;
-                            }
-                        }
-                        // TLC checks a `[][A]_v` PROPERTY on every step, to a new state after
-                        // its invariants
-                        if let Some(fail) = eval_action_props::<P>(&state, b.state, &mut property_bits) {
-                            stop = Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
-                                Fault::from_code(P::step_fault(&state, b.state))
-                            }));
-                            if let Visit::Iteration { unchecked, .. } = &mut visit {
-                                *unchecked = u64::from(b.copies - copy - 1);
-                                failed_action = Some(action);
-                                return false;
-                            }
-                            return true;
-                        }
-                    }
-                    false
-                }
-                BuildOutcome::Pruned { code } => {
-                    for copy in 0..b.copies {
-                        let Some(number) = replay.number(action) else {
-                            stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
-                            return true;
-                        };
-                        if let Err(e) = log.push(false, || Ok(Emission {
-                            occurrence: occurrence(action, number, &b, copy),
-                            candidate: Candidate {
-                                state: b.state.as_ref()[..P::words()].to_vec(),
-                                admission: Admission::Pruned,
-                            },
-                        })) {
-                            stop = Some(RowStop::Storage(e.into()));
-                            return true;
-                        }
-                        // every pruned copy is checked, even when the preceding one failed
-                        if code != 0 {
-                            let failure = pruned_failure::<P>(mode, code);
-                            match failure {
-                                RowStop::Fault(ExpansionFault::Check(
-                                    failure @ SuccessorCheck::Invariant { predicate: Predicate::Violated {}, .. },
-                                )) if mode == CheckMode::Continue => {
-                                    events.push(Event::Successor {
-                                        row: index as u64,
-                                        emission: log.emitted - 1,
-                                        failure,
-                                    });
-                                    continue;
-                                }
-                                failure => stop = Some(failure),
-                            }
-                            if let Visit::Iteration { unchecked, .. } = &mut visit {
-                                *unchecked = u64::from(b.copies - copy - 1);
-                                failed_action = Some(action);
-                                return false;
-                            }
-                            return true;
-                        }
-                    }
-                    false
-                }
-                BuildOutcome::Failed { fault, site } => {
-                    stop = Some(match replay.next(action, b.slot, b.cursor, 0) {
-                        Some(occurrence) => {
-                            let raised = warpspec_abi::FaultKind::from_code(fault)
-                                .filter(|kind| !kind.is_pruning())
-                                .and_then(|kind| kind.raised())
-                                .filter(|r| *r != RaisedKind::Unknown);
-                            if meta.view && site == warpspec_abi::GENERATED_SITE
-                                && let Some(raised) = raised
-                            {
-                                if let Err(e) = log.push(true, || Ok(Emission {
-                                    occurrence,
-                                    candidate: Candidate {
-                                        state: b.state.as_ref()[..P::words()].to_vec(),
-                                        admission: Admission::BeforeInsertion,
-                                    },
-                                })) {
-                                    stop = Some(RowStop::Storage(e.into()));
-                                    return true;
-                                }
-                                RowStop::Fault(ExpansionFault::Check(SuccessorCheck::View {
-                                    fault: warpspec_abi::wire::claim::Fault { site, raised },
-                                }))
-                            } else {
-                                failed_build(fault, site, occurrence)
-                            }
-                        }
-                        None => RowStop::Damaged(ACTIONS_OUT_OF_ORDER),
-                    });
-                    // DFID checks a constraint once the action's vector is complete, and the
-                    // slot's walk ends at the build that raised
-                    if dfid_max_set_size.is_some()
-                        && matches!(stop, Some(RowStop::Fault(ExpansionFault::Constraint { .. })))
-                    {
-                        stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
-                    }
-                    true
-                }
-                BuildOutcome::Fork => {
-                    stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE));
-                    true
-                }
-            }
-        });
-        let emitted = log.emitted;
-        let inserted = (seen.states.len() - before) as u64;
-        generated_in = generated_in.checked_add(log.kept).ok_or_else(|| eyre!("generated count overflow"))?;
-        last = trail::Last { row: index as u64, emitted };
-        expanded += 1;
-        if let Some(emissions) = log.listed {
-            history.rows.push(Expansion { parent: index as u64, visit, emissions });
-        }
-        let count = match walk {
-            OrderedWalk::Walked(count) => count,
-            OrderedWalk::Missing => return Ok(damaged("missing original build evidence")),
-            OrderedWalk::Malformed => return Ok(damaged("malformed original build evidence")),
-        };
-        // a saturated count can hide builds the walk never reported
-        if count == u32::MAX || u64::from(count) != built {
-            return Ok(damaged("missing original build evidence"));
-        }
-        // pruned successors count as generated, so only a row with no emission deadlocks
-        if stop.is_none() && emitted == 0 && request.deadlock {
-            stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
-        }
-        match stop {
-            None => {}
-            Some(RowStop::Storage(error)) => return capacity(error),
-            Some(RowStop::Fault(mut failure)) => {
-                if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
-                    *later = later_successors(&seen.states, table, &state, emitted)?;
-                }
-                if let (Search::Dfid { .. }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
-                    let last = history.rows.last().expect("failed row");
-                    if last.emissions.last().is_some_and(|e| e.occurrence.action == occurrence.action)
-                    {
-                        return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
-                    }
-                }
-                history = search_evidence(seen, table, trail.as_ref(), last, history, [])?;
-                let step = match &mut live {
-                    None => None,
-                    Some(recorder) => {
-                        let next = match liveness_step(recorder, &found, index, &state, (index as u64) < prefix.inserted, &kept) {
-                            Ok(next) => next,
-                            Err(e) => return refused(e),
-                        };
-                        seen.liveness = Some(recorder.stats());
-                        Some(match next {
-                            Next::Passed => StoppedStep::Passed,
-                            Next::Atom(raised) => match raised_step::<P>(&history, index, &state, &raised) {
-                                Ok(raised) => StoppedStep::Raised(raised),
-                                Err(stop) => return stopped(stop, Progress::Unavailable),
-                            },
-                            Next::Safety { .. } => {
-                                return Ok(refusal(
-                                    "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
-                                    Progress::Unavailable,
-                                ));
-                            }
-                        })
-                    }
-                };
-                let exit = ExpansionExit { history, failure, step };
-                return Ok(if dfid.is_some() {
-                    SearchExit::Dfid(DfidExit::ExpansionFailure(exit))
-                } else if mode == CheckMode::Continue {
-                    SearchExit::Continue(ContinueExit::Interrupted {
-                        earlier: events,
-                        terminal: Box::new(FatalEvent::Expansion(exit)),
-                    })
-                } else {
-                    SearchExit::Bfs(BfsExit::ExpansionFailure(exit))
-                });
-            }
-            Some(RowStop::Unchecked) => {
-                let delta =
-                    ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Inserted);
-                let progress = delta.filter(|_| dfid.is_none())
-                    .and_then(|d| frontier.as_mut()?.expand(d))
-                    .map_or(Progress::Unavailable, Progress::WorkerStop);
-                return Ok(refusal("missing successor invariant evidence", progress));
-            }
-            Some(RowStop::Encoding(site)) => {
-                let delta = ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Settled);
-                let progress = delta.filter(|_| dfid.is_none())
-                    .and_then(|d| frontier.as_mut()?.expand(d))
-                    .filter(|counts| counts.reachable())
-                    .map_or(Progress::Unavailable, Progress::WorkerStop);
-                return Ok(SearchExit::Stopped(EngineStop {
-                    reason: Stop::Encoding { site },
-                    progress,
-                }));
-            }
-            Some(RowStop::Damaged(why)) => return Ok(damaged(why)),
-            Some(RowStop::Refusal(why)) => return Ok(refusal(why, Progress::Unavailable)),
-        }
-        if let Some(recorder) = &mut live {
-            let next = match liveness_step(recorder, &found, index, &state, (index as u64) < prefix.inserted, &kept) {
-                Ok(next) => next,
-                Err(e) => return refused(e),
-            };
-            match next {
-                Next::Passed => {}
-                Next::Atom(raised) => {
-                    history = search_evidence(seen, table, trail.as_ref(), last, history, [])?;
-                    let raised = match raised_step::<P>(&history, index, &state, &raised) {
-                        Ok(raised) => raised,
-                        Err(stop) => return stopped(stop, Progress::Unavailable),
-                    };
-                    seen.liveness = Some(recorder.stats());
-                    return Ok(SearchExit::Bfs(BfsExit::TemporalNext(TemporalNextExit { history, raised })));
-                }
-                Next::Safety { check, path } => {
-                    let property = named_check(check, meta.live.checks[check].0)
-                        .ok_or_else(|| eyre!("missing temporal property"))?;
-                    let status = if expanded < seen.states.len() {
-                        TemporalStatus::Partial
-                    } else {
-                        TemporalStatus::Complete
-                    };
-                    // the last state of a path has no step from it
-                    let sources = path[..path.len().saturating_sub(1)].iter().map(|&id| u64::from(id));
-                    history = search_evidence(seen, table, trail.as_ref(), last, history, sources)?;
-                    let states = path.iter().map(|&id| seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                    let path = finite_path(&history, &path, &states)
-                        .ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
-                    seen.liveness = Some(recorder.stats());
-                    let exit = FiniteTemporalExit { history, property, path, status };
-                    return Ok(SearchExit::Bfs(BfsExit::SafetyTemporal(exit)));
-                }
-            }
-        }
-        if let Some(iterations) = &mut dfid {
-            iterations.expanded(index, history.rows.last().expect("just pushed"))?;
-            continue;
-        }
-        let delta = ExpansionDelta::from_visit(emitted, 0, inserted, VisitEnd::Settled)
-            .ok_or_else(|| eyre!("invalid expansion counts"))?;
-        totals = frontier
-            .as_mut()
-            .and_then(|f| f.expand(delta))
-            .ok_or_else(|| eyre!("invalid BFS counts"))?;
-    }
-    if let Some(recorder) = live {
-        let pruned = history.roots.iter().filter(|c| c.admission == Admission::Pruned).count() as u64;
-        let generated = Generated { all: totals.generated, kept: generated_in - pruned };
-        let threads = storage.workers.map_or(1, std::num::NonZeroUsize::get);
-        let (cycle, stats) = match recorder.finish(threads, generated) {
-            Ok(finished) => finished,
-            Err(e) => return refused(e),
-        };
-        seen.liveness = Some(stats);
-        if let Some(cycle) = cycle {
-            let sources = cycle.nodes.iter().map(|&(id, _)| u64::from(id));
-            history = search_evidence(seen, table, trail.as_ref(), last, history, sources)?;
-            let states = cycle.nodes.iter().map(|&(id, _)| seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-            let lasso = lasso_claim(&history, meta.live.checks[cycle.check].0, &cycle, &states)
-                .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
-            return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit { history, lasso, status: TemporalStatus::Complete })));
-        }
-    }
-    Ok(if let Some(iterations) = dfid {
-        SearchExit::Dfid(iterations.finish())
-    } else if mode == CheckMode::Continue {
-        SearchExit::Continue(ContinueExit::Finished {
-            violations: events,
-            counts: FinishedCounts::Recorded(history),
-        })
-    } else {
-        SearchExit::Bfs(if storage.graph {
-            BfsExit::Recorded(history)
-        } else {
-            BfsExit::Finished { totals, roots: prefix.inserted }
-        })
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Comprehensive unit tests covering every TLC check-order & stop-precedence edge case
 // ---------------------------------------------------------------------------
@@ -4060,6 +2171,7 @@ fn search_indexed<P: Spec>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::{self, Discoveries};
     use crate::generated::{
         FAULT_ACTION_CONSTRAINT, FAULT_CONSTRAINT, InitReplay, LiveMeta, ModelCode, SpecMeta,
     };
@@ -4418,49 +2530,6 @@ mod tests {
     }
 
     #[test]
-    fn continue_init_walk_accumulates_nonfatal_pruned_and_kept_failures() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let mut hits = Vec::new();
-        let walk = walk_init_continue::<MockModel>(None, |at, code| hits.push((at, code)));
-        assert_eq!(walk.end, ContinueInitEnd::Done);
-        // Kept(0) ([10]) and Kept(2) ([20]) are distinct; Kept(1) ([11]) shares orbit with Kept(0).
-        assert_eq!(walk.kept, vec![[10], [20]]);
-        assert_eq!(walk.gen_in, 3);
-        // Place 0: Pruned(0) fails InvB (2); Place 3: Kept(2) fails both InvA (1) and InvC (3).
-        assert_eq!(hits, vec![(0, 2), (3, 1), (3, 3)]);
-    }
-
-    #[test]
-    fn continue_ranking_and_fatal_precedence() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let mut fs = vec![
-            ContinueFailure::Deadlock,
-            ContinueFailure::Overflow,
-            ContinueFailure::Invariant(2 | INV_EVAL),
-            ContinueFailure::Invariant(3),
-            ContinueFailure::Invariant(1 | INV_OVF),
-            ContinueFailure::Invariant(1),
-        ];
-        fs.sort_by_key(|&f| rank_continue(f));
-        assert_eq!(
-            fs,
-            vec![
-                ContinueFailure::Invariant(1),
-                ContinueFailure::Invariant(3),
-                ContinueFailure::Invariant(2 | INV_EVAL),
-                ContinueFailure::Invariant(1 | INV_OVF),
-                ContinueFailure::Overflow,
-                ContinueFailure::Deadlock,
-            ]
-        );
-        assert!(!is_continue_fatal(ContinueFailure::Invariant(1)));
-        assert!(is_continue_fatal(ContinueFailure::Invariant(2 | INV_EVAL)));
-        assert!(is_continue_fatal(ContinueFailure::Invariant(1 | INV_OVF)));
-        assert!(is_continue_fatal(ContinueFailure::Overflow));
-        assert!(is_continue_fatal(ContinueFailure::Deadlock));
-    }
-
-    #[test]
     fn pruned_checks_fold_into_a_safety_search_and_name_the_hosts_faults() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let (mut err, mut inv) = (0, 0);
@@ -4638,30 +2707,6 @@ mod tests {
     }
 
     #[test]
-    fn ordered_step_continue_fatal_records_nonfatal_before_fatal_stop() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        // State 107 emits [20] (non-fatal InvA) then [21] (fatal EvalError InvB).
-        let mut seen = FpSet::default();
-        let mut step = OrderedStep::<MockModel, _, _, _>::new(
-            StepConfig::continue_fatal(true),
-            [107],
-            |fp| seen.insert(fp),
-            MockModel::fingerprint,
-            |_, fp| fp,
-        );
-        let from = ExpandFrom::now::<MockModel>();
-        let n = MockModel::successors(&[107], false, &mut step);
-        step.finish_state(&[107], n, &from);
-        assert!(matches!(
-            step.stop,
-            Some(OrderedStop::Safety(SafetyStop::Invariant(c))) if c == (2 | INV_EVAL)
-        ));
-        assert_eq!(step.nonfatal_invs.iter().copied().collect::<Vec<_>>(), vec![1]);
-        assert_eq!(step.next, vec![[20]]);
-        assert_eq!((step.gen_all, step.added, step.unqueued), (2, 2, 1));
-    }
-
-    #[test]
     fn deadlock_and_overflow_precedence_helpers() {
         let _runtime = crate::rt::test_support::runtime_alone();
         // Exhaustive / DFID: overflow outranks deadlock; all-pruned (n > 0) is NOT deadlock.
@@ -4707,16 +2752,6 @@ mod tests {
         assert_eq!(
             rank_safety_cause::<MockModel>(ERR_ENCODING, 0).unwrap(),
             Some(Cause::Overflow)
-        );
-
-        // Fixed-table late failure weighing: pre-full failures beat late failures.
-        assert_eq!(
-            weigh(ERR_INVARIANT | ERR_TABLE_FULL, 2, Faults { err: ERR_DEADLOCK, inv: 0 }),
-            (ERR_INVARIANT | ERR_TABLE_FULL, 2)
-        );
-        assert_eq!(
-            weigh(ERR_TABLE_FULL, 0, Faults { err: ERR_INVARIANT, inv: 1 }),
-            (ERR_TABLE_FULL | ERR_INVARIANT, 1)
         );
     }
 
@@ -4891,61 +2926,6 @@ mod tests {
             let init_err = err.downcast_ref::<InitError>().expect("InitError");
             assert_eq!(init_err.cutoff, Cutoff { generated: 2, distinct: 1 });
         }
-
-        // --continue post-walk error: Eval and Constraint report message; View returns None.
-        assert_eq!(
-            post_init_continue_error::<MockInitStop<0>>(),
-            Some("Evaluating Init failed: div0")
-        );
-        assert_eq!(
-            post_init_continue_error::<MockInitStop<1>>(),
-            Some("Evaluating Init failed: constraint")
-        );
-        assert_eq!(post_init_continue_error::<MockInitStop<2>>(), None);
-    }
-
-    #[test]
-    fn spill_level_gate_enforces_init_stop_before_level_one() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let gate = SpillLevelGate::new(true, true);
-        let err = gate.check_level::<MockInitStop<1>>(0, 0).unwrap_err();
-        assert!(err.downcast_ref::<InitError>().is_some());
-    }
-
-    #[test]
-    fn too_large_replay_marks_mixed_and_table_full_levels_ambiguous() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let ambiguous = |err: u64, inv: u32, multi_inv: bool, sym: bool| -> bool {
-            let e = if sym {
-                settle_level_stop::<MockModel>(err, inv, multi_inv, || StopReplay::TooLarge)
-                    .unwrap_err()
-            } else {
-                settle_level_stop::<MockInitStop<0>>(err, inv, multi_inv, || StopReplay::TooLarge)
-                    .unwrap_err()
-            };
-            e.downcast_ref::<RecountLimit>()
-                .expect("RecountLimit")
-                .ambiguous
-        };
-
-        // Single spec error without table overflow is unambiguous unless multiple invariants apply.
-        assert!(!ambiguous(ERR_DEADLOCK, 0, false, false));
-        assert!(!ambiguous(ERR_ENCODING, 0, false, false));
-        assert!(!ambiguous(ERR_INVARIANT, 1, false, false));
-        assert!(ambiguous(ERR_INVARIANT, 1, true, false));
-
-        // Any two distinct spec error kinds leave TLC's first failure unknown.
-        assert!(ambiguous(ERR_DEADLOCK | ERR_INVARIANT, 1, false, false));
-        assert!(ambiguous(ERR_DEADLOCK | ERR_ENCODING, 0, false, false));
-        assert!(ambiguous(ERR_INVARIANT | ERR_ENCODING, 1, false, false));
-
-        // A full table beside any spec error may have skipped or masked an earlier failure,
-        // both under full_stops (SYMMETRY/VIEW/runtime) and on plain multi-worker tables.
-        for sym in [false, true] {
-            assert!(ambiguous(ERR_TABLE_FULL | ERR_DEADLOCK, 0, false, sym));
-            assert!(ambiguous(ERR_TABLE_FULL | ERR_ENCODING, 0, false, sym));
-            assert!(ambiguous(ERR_TABLE_FULL | ERR_INVARIANT, 1, false, sym));
-        }
     }
 
     /// The claim search over ordered builds a test scripts: x = 0 is the one initial state,
@@ -5036,7 +3016,8 @@ mod tests {
             }
 
             fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
-                unreachable!("the claim search walks ordered builds")
+                // only the first state has successors, and the search walks those in order
+                0
             }
 
             // x = 9 violates Inv
@@ -5176,7 +3157,7 @@ mod tests {
                 seen_states: false,
                 search,
             };
-            original_search::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
+            search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
         }
 
         fn settle(builds: Vec<(u32, u32, BuildOutcome, u64)>) -> SearchExit {
@@ -5307,7 +3288,7 @@ mod tests {
             );
             assert!(matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Kept, .. }) if which.name.as_str() == "Inv"));
             // actions out of order, or a slot naming none, cannot be replayed
-            assert_eq!(damage(&settle(vec![(1, 1, KEPT, 1), (0, 1, KEPT, 2)])), ACTIONS_OUT_OF_ORDER);
+            assert_eq!(damage(&settle(vec![(1, 1, KEPT, 1), (0, 1, KEPT, 2)])), search::row::ACTIONS_OUT_OF_ORDER);
             assert_eq!(damage(&settle(vec![(2, 1, KEPT, 1)])), "missing TLC action evidence");
             assert_eq!(damage(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
         }
@@ -5327,7 +3308,7 @@ mod tests {
                 seen_states: false,
                 search: Search::Bfs,
             };
-            original_search::<Scripted<true>>(&mut Discoveries::new(storage).unwrap(), &request, storage).unwrap()
+            search::run::<Scripted<true>>(&mut Discoveries::new(storage).unwrap(), &request, storage).unwrap()
         }
 
         #[test]
@@ -5415,7 +3396,8 @@ mod tests {
                     })
                 );
             }
-            assert_eq!(damage(&pruned(PRUNED_PROP | 1)), "missing action property");
+            // the search asks for no PROPERTY, so one that a pruned step fails stops nothing
+            assert!(matches!(pruned(PRUNED_PROP | 1), SearchExit::Bfs(BfsExit::Finished { .. })));
             assert_eq!(damage(&pruned(PRUNED_PROP)), "invalid pruned check code");
             assert_eq!(damage(&pruned(2)), "missing invariant");
             // a pruned successor reports its first violation for every copy
@@ -5506,7 +3488,7 @@ mod tests {
                 seen_states: false,
                 search: Search::Bfs,
             };
-            let exit = original_search::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
+            let exit = search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
             assert_eq!(damage(&exit), "malformed original build evidence");
         }
 

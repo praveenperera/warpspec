@@ -10,6 +10,7 @@
 //! models (model/gen) itself, as [`generated::Models`], when it is built in a checkout
 
 pub use checkpoint::CheckpointArgs;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -25,15 +26,11 @@ mod ewd998;
 
 use ewd998::{Params, Sink};
 
+mod bfs;
 pub mod check_order;
 mod checkpoint;
 pub mod conform;
-mod continue_check;
-mod coverage;
 mod dfid;
-pub mod dump;
-mod explore;
-pub use explore::{BucketCount, Storage, Table as StorageTable};
 mod fair;
 pub mod generated;
 pub mod init_order;
@@ -42,12 +39,14 @@ mod liveness;
 use warpspec_store::memory;
 pub mod progress;
 pub mod rt;
+mod search;
 mod simulate;
 #[cfg(feature = "dynamic")]
 pub mod model_abi;
 mod spill;
+mod storage;
+pub use storage::{BucketCount, Storage, Table as StorageTable, default_ram};
 pub mod trace;
-mod witness;
 
 pub use color_eyre::eyre::Result as ModelResult;
 /// The error a generated model's decoders give
@@ -118,22 +117,20 @@ enum Cmd {
         model: generated::GenArgs,
         #[arg(long, default_value_t = 24, value_parser = parse_threads)]
         threads: usize,
-        /// Fingerprint-set slots (8 bytes each, 16 under --fp128), a fixed table that stops the
-        /// run with `table full` once full; with --compact, the per-level table's [default:
-        /// 2^27]. Without either, the table starts at 2^20 slots, doubles at half load, and past
-        /// --auto-ram moves to the compact set and spills to files, under --checkpoint and
-        /// --continue too
+        /// The most states the fingerprint table holds, which stops the run with `table full`
+        /// past them; with --compact, the most one level holds. Without either, the table grows
+        /// as the search does and past --auto-ram goes on in files, under --checkpoint too
         #[arg(long)]
-        slots: Option<u64>,
+        slots: Option<std::num::NonZeroU64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
         /// (store/src/cset.rs; 12 states a bucket at >= 2^28 buckets) instead of 8-byte slots
         #[arg(long)]
-        compact: Option<u64>,
+        compact: Option<BucketCount>,
         #[command(flatten)]
         spill: spill::SpillArgs,
         #[command(flatten)]
-        auto: generated::AutoArgs,
-        /// Keep the auto-sized fingerprint table even for a model whose one packed word is its
+        auto: bfs::AutoArgs,
+        /// Keep the growing fingerprint table even for a model whose one packed word is its
         /// own key, which otherwise searches with a dense bitmap of one bit per word
         #[arg(long)]
         no_dense_bitmap: bool,
@@ -142,15 +139,9 @@ enum Cmd {
         /// default cache]
         #[arg(long, value_name = "DIR", hide = true)]
         live_spill_dir: Option<std::path::PathBuf>,
-        /// Keep searching past every invariant violation, deadlock and encoding overflow, as
-        /// TLC's -continue does, and report each kind with a trace to its first state
-        #[arg(long = "continue")]
-        continue_search: bool,
         // boxed to keep this variant near the others' size on every target
         #[command(flatten)]
         checkpoint: Box<checkpoint::CheckpointArgs>,
-        #[command(flatten)]
-        diag: explore::DiagArgs,
     },
     /// Depth-first iterative deepening of a generated model on one CPU thread, TLC's `-dfid`
     GenCpuDfid {
@@ -190,46 +181,19 @@ impl Cmd {
             Cmd::LmCpuBfs { model, .. } => {
                 model.params()?;
             }
-            Cmd::GenCpuBfs { model, slots, compact, spill, continue_search, checkpoint, auto, diag, .. } => {
-                // without --compact, --spill spills the liveness pass, which the run checks the
-                // model has
-                check_gen::<M>(model, *compact, &spill::SpillArgs::default())?;
-                // the compact set and the spill tier store 64-bit keys only
-                if model.fp128 && compact.is_some() {
-                    let mode = if spill.spill.is_some() { "the spill tier (--compact with --spill)" } else { "the compact set (--compact)" };
-                    return Err(generated::fp128_refused(mode));
-                }
-                if *continue_search && (compact.is_some() || spill.spill.is_some()) {
-                    bail!("--continue keeps the visited set in the fingerprint table; it cannot take --compact or --spill");
-                }
-                // --continue's search keeps every failure's trace state, which no checkpoint saves
-                if *continue_search && checkpoint.active() {
-                    bail!("--continue cannot take --checkpoint or --recover; checkpoints save the search that stops at its first failure");
-                }
-                if diag.any() && (compact.is_some() || spill.spill.is_some()) {
-                    bail!("--dump-dot and --coverage keep their own visited set; they do not combine with --compact or --spill");
-                }
-                if diag.any() && *continue_search {
-                    bail!("--dump-dot and --coverage stop at the first violation; they do not combine with --continue");
-                }
-                // the labeled search writes its dump and coverage as it goes, which no checkpoint saves
-                if diag.any() && checkpoint.active() {
-                    bail!("--dump-dot and --coverage cannot take --checkpoint or --recover; checkpoints save the plain search");
-                }
-                // the labeled search's visited set grows as it needs, with no fixed or budgeted table
-                if diag.any() && (slots.is_some() || auto.auto_ram.is_some() || auto.auto_spill_dir.is_some()) {
-                    bail!("--dump-dot and --coverage keep their own visited set; they do not combine with --slots, --auto-ram or --auto-spill-dir");
+            Cmd::GenCpuBfs { model, checkpoint, .. } => {
+                check_model::<M>(model)?;
+                if model.inline {
+                    bail!("--inline names the ablation's emit code, which the search does not run");
                 }
                 checkpoint.validate()?;
-                auto.config()?;
             }
             Cmd::GenCpuDfid { model, .. } => check_model::<M>(model)?,
             // a random walk and a trace's conformance keep no visited set to key on 128 bits,
             // so the flag would do nothing there
             Cmd::GenCpuSimulate { model, .. } if model.fp128 => return Err(generated::fp128_refused("simulation")),
             Cmd::GenCpuConform { model, .. } if model.fp128 => return Err(generated::fp128_refused("trace conformance")),
-            Cmd::GenCpuSimulate { model, .. } => check_gen::<M>(model, None, &spill::SpillArgs::default())?,
-            Cmd::GenCpuConform { model, .. } => check_model::<M>(model)?,
+            Cmd::GenCpuSimulate { model, .. } | Cmd::GenCpuConform { model, .. } => check_model::<M>(model)?,
         }
 
         Ok(())
@@ -246,20 +210,6 @@ fn check_model<M: Registry>(model: &generated::GenArgs) -> Result<()> {
 
     if cfg!(feature = "lean") && model.inline {
         bail!("--inline runs the ablation, which a lean build leaves out");
-    }
-
-    Ok(())
-}
-
-/// A generated model's name, its compact set's bucket count, and the spill tier that needs it
-fn check_gen<M: Registry>(model: &generated::GenArgs, compact: Option<u64>, spill: &spill::SpillArgs) -> Result<()> {
-    check_model::<M>(model)?;
-    if let Some(nb) = compact {
-        BucketCount::try_from(nb)?;
-    }
-
-    if spill.spill.is_some() && compact.is_none() {
-        bail!("--spill keeps the hot tier of the visited set in the compact set; it needs --compact");
     }
 
     Ok(())
@@ -729,9 +679,6 @@ fn runner_stop(e: &color_eyre::Report) -> warpspec_abi::wire::RunnerStop {
         message: Some("missing model predicate name".into()),
         ..RunnerStop::new(StopReason::RunnerError)
     };
-    if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
-        return runner_stop(d.inner());
-    }
     if let Some(stop) = e.downcast_ref::<generated::Stopped>() {
         let raised_on = match stop.raised_on {
             generated::RaisedOn::Unknown => RaisedOn::Unknown,
@@ -763,9 +710,6 @@ fn runner_stop(e: &color_eyre::Report) -> warpspec_abi::wire::RunnerStop {
             generated::InitStop::View => RunnerStop::new(StopReason::InitViewError),
             generated::InitStop::Eval(m) | generated::InitStop::Constraint(m) => RunnerStop { message: Some(m.into()), ..RunnerStop::new(StopReason::InitEvalError) },
         };
-    }
-    if let Some(r) = e.downcast_ref::<generated::RecountLimit>() {
-        return RunnerStop { message: Some(r.to_string()), ambiguous: Some(r.ambiguous), ..RunnerStop::new(StopReason::RecountLimit) };
     }
     if let Some(h) = e.downcast_ref::<HostStop>() {
         let mut out = RunnerStop::new(h.reason);
@@ -888,23 +832,14 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
             } else if let Some(err) = e.downcast_ref::<generated::InitError>() {
                 // TLC's totals after a later Init branch or VIEW error inside Init
                 send(json!({"stopped_bfs": err.cutoff.stopped_bfs(), "runner_stop": stop_json}), false)?;
-            } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
-                // what --dump-dot and --coverage measured before another error stopped the run
-                let mut out = d.diagnostics.clone();
-                if let Some(o) = out.as_object_mut() {
-                    o.insert("runner_stop".into(), stop_json);
-                }
-                send(out, false)?;
             } else {
                 // a recovery refusal explains the stop without replacing the last
-                // compiled checkpoint. A recount past its limit has no totals
+                // compiled checkpoint
                 let mut out = json!({"runner_stop": stop_json});
                 if let Some(reason) = e.downcast_ref::<HostStop>().and_then(|h| h.recovery) {
                     out["trace_recovery"] = recovery_json(reason);
                 }
-                if e.downcast_ref::<generated::RecountLimit>().is_none()
-                    && let Some(at) = progress::last_level()
-                {
+                if let Some(at) = progress::last_level() {
                     out["stopped_bfs"] = at;
                 }
                 send(out, false)?;
@@ -932,14 +867,12 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
     Ok(match cmd {
         Cmd::CpuBfs { model, threads, slots } => cpu_bfs(model.params()?, threads, slots)?,
         Cmd::LmCpuBfs { model, threads, slots } => lamport::cpu_bfs(model.params()?, model.inline, threads, slots)?,
-        Cmd::GenCpuBfs { model, threads, slots, continue_search: true, auto, .. } => {
-            let sizing = match slots {
-                Some(s) => generated::Sizing::Fixed(s),
-                None => generated::Sizing::Auto(auto.config()?),
-            };
-            generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, sizing: &sizing })??
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, checkpoint, auto, no_dense_bitmap, live_spill_dir } => {
+            // `parse_threads` gives at least one
+            let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
+            let bfs = bfs::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint };
+            generated::with_plain_spec::<M, _>(&model, bfs)??
         }
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, no_dense_bitmap, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec_64::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
         Cmd::GenCpuConform { model, conform } => conform::reply(generated::with_spec_64::<M, _>(&model, conform::Conform { args: &model, conform: &conform })?)?,

@@ -368,8 +368,7 @@ typedef struct {
     /* version 21, optional: the ordered walk over state, which emits every enabled build in the
        order successors makes them until emit returns nonzero; returns the copies it counted
        through the last build it emitted, saturating at UINT32_MAX. The runner checks each build
-       from inside emit. Without it the runner's claim search stops at the first state it
-       would expand */
+       from inside emit. Without it the runner refuses the safety search */
     uint32_t (*traced_ordered)(void *ctx, const uint64_t *state, ws_emit_build emit, void *user);
 } ws_model_vtable;
 

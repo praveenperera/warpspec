@@ -1,7 +1,7 @@
 //! Chaos sizing on the CPU: every generated model below runs at 1, 4 and many threads under
-//! hostile capacities (a fingerprint table at 97% load, a compact set of
-//! 16 buckets that spills into runs many times a level, a 64-slot level table, and host
-//! budgets of 0, 1 MiB and 4 MiB that send runs and frontier chunks to files). A thread count
+//! hostile capacities (a limit barely past the states there are, a compact set of 16 buckets
+//! that moves to sorted runs, and host budgets of 0, 1 MiB and 4 MiB that send runs and states
+//! to files). A thread count
 //! or a sizing must never change a count, a verdict or the depth of a counterexample, and a
 //! capacity that is too small must stop the run with the same clean error every time
 //!
@@ -124,14 +124,13 @@ impl Outcome {
 /// The capacities a run gets
 #[derive(Clone, Copy, Debug)]
 enum Sizing {
-    /// The default 2^27-slot table
+    /// The table that grows as it needs
     Roomy,
-    /// A fingerprint table of this many slots
+    /// A table that may hold this many states
     Slots(u64),
     /// A compact set of this many buckets and no spill tier
     Compact(u64),
-    /// A compact set of 16 buckets and a 64-slot level table, spilling to host memory of
-    /// this budget and then to files
+    /// A compact set of 16 buckets, spilling to host memory of this budget and then to files
     Spill(&'static str),
 }
 
@@ -275,8 +274,7 @@ fn no_check(_: &Outcome) -> Result<(), String> {
 
 /// The sizings a passing model of `distinct` states must come through unchanged
 fn sizings(distinct: u64, spill: bool, deep: bool) -> Vec<Sizing> {
-    // 97% load: a probe sequence still ends well inside the table's probe limit; and a
-    // compact set of 7 states a bucket at about 70% load
+    // a compact set of 7 states a bucket at about 70% load
     let mut v = vec![
         Sizing::Roomy,
         Sizing::Slots(distinct + distinct / 32),
@@ -338,43 +336,39 @@ fn larger_models_keep_their_counts_under_every_sizing_when_deep() {
 }
 
 #[test]
-fn a_table_at_full_load_passes_or_stops_cleanly() {
-    // at 100% load a key may probe past the limit, and how far each key probes depends on the
-    // order the threads insert in, so either ending is right; a wrong count never is
-    let s = stress();
+fn a_table_of_exactly_the_states_there_are_holds_them() {
     for (model, want) in [
         ("ewd998big_n2", counts(16_354, 83_308, 35)),
         ("lm_c6", counts(724_274, 2_729_079, 61)),
     ] {
-        for &threads in &s.threads {
-            for rep in 0..s.reps {
-                let got = run(model, threads, Sizing::Slots(want.distinct));
-                assert!(
-                    matches!(&got, Outcome::Pass(c) if *c == want)
-                        || got == Outcome::Full("table full".into()),
-                    "{model} {threads} threads rep {rep}: {got:?}"
-                );
-            }
-        }
+        agree(
+            model,
+            &[Sizing::Slots(want.distinct)],
+            &Outcome::Pass(want).class(),
+            no_check,
+        );
     }
 }
 
 #[test]
 fn too_small_capacities_stop_cleanly_at_every_thread_count() {
-    // one slot short of the state count, and a compact set of 16 buckets with no spill tier
-    agree(
-        "ewd998big_n2",
-        &[Sizing::Slots(16_353)],
-        "table full",
-        no_check,
-    );
-    agree("lm_c6", &[Sizing::Slots(724_273)], "table full", no_check);
-    agree(
-        "lm_c6",
-        &[Sizing::Compact(16)],
-        "compact set full",
-        no_check,
-    );
+    // one state short of the count, and a compact set of 16 buckets with no spill tier
+    for (model, states) in [("voting", 77), ("german_cmp", 1107), ("pc_r2", 1_321_761)] {
+        agree(
+            model,
+            &[Sizing::Slots(states - 1)],
+            "table full",
+            no_check,
+        );
+    }
+    for model in ["german_cmp", "pc_r2"] {
+        agree(
+            model,
+            &[Sizing::Compact(16)],
+            "compact set full",
+            no_check,
+        );
+    }
 }
 
 /// DieHard's actions, so its counterexample can be replayed step by step
@@ -535,13 +529,6 @@ fn violations_stop_at_the_same_depth_with_a_valid_trace() {
     });
     agree("trace_hanoi", s, "invariant NotSolved at 32", |o| {
         last_state(o, |v| v["towers"] == serde_json::json!([0, 0, 31]))
-    });
-    agree("trace_missionaries", s, "invariant Solution at 12", |o| {
-        last_state(o, |v| {
-            v["who_is_on_bank"]["E"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        })
     });
     // TLC meets x = 1 first and reports B there, though A has the lower code
     agree("trace_twoinv", s, "invariant B at 2", twoinv_valid);

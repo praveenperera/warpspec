@@ -8,8 +8,8 @@
  *
  * Version 12 numbers each effect by the place in Init's order of the state after it, here 0
  * for both. -DABI_V11 stamps the table version 11, whose effect numbers say nothing of Init's
- * order: the second write is numbered 1, past x = 0's place, and that version's runner did
- * every effect before the first check */
+ * order: the second write is numbered 1, past x = 0's place, and a runner does every effect
+ * before the first check. It has no ordered walk either, which the breadth-first search needs */
 #include "model_abi.h"
 
 static const ws_runtime *rt;
@@ -58,6 +58,15 @@ static uint32_t traced(void *ctx, const uint64_t *x, ws_emit_traced emit, void *
     return 0;
 }
 
+#ifndef ABI_V11
+static uint32_t ordered(void *ctx, const uint64_t *x, ws_emit_build emit, void *user) {
+    (void)ctx;
+    const uint64_t y = step(x);
+    emit(user, 0, 1, 0, 0, UINT64_MAX, NULL, 0, &y);
+    return 1;
+}
+#endif
+
 static uint32_t invariants(void *ctx, const uint64_t *x) {
     (void)ctx;
 #ifdef WS_REACH_TWO
@@ -91,9 +100,20 @@ static const ws_model_meta meta = {
     .invariant_names = invs,
     .n_invariants = 1,
 };
-static const ws_model_runtime runtime = {.install = install, .start = start, .one_worker = true};
+static const ws_model_runtime runtime = {
+    .install = install,
+    .start = start,
+    .one_worker = true,
+#ifndef ABI_V11
+    /* both writes come before Init, and neither Init nor Next touches a register, so TLC
+     * recovers a trace without doing them again */
+    .recovery_known = true,
+    .seeds = 2,
+#endif
+};
 #ifndef ABI_V11
 static const uint32_t init_at[] = {0};
+static const uint32_t action_ids[] = {0};
 #endif
 static const ws_model_vtable model = {
 #ifdef ABI_V11
@@ -101,6 +121,8 @@ static const ws_model_vtable model = {
 #else
     .abi_version = WS_ABI_VERSION,
     .init_at = {init_at, 1},
+    .tlc_action_ids = {action_ids, 1},
+    .traced_ordered = ordered,
 #endif
     .meta = &meta,
     .init = init,

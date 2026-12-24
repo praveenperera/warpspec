@@ -15,9 +15,8 @@ use warpspec_abi::wire::claim::{
     Admission, Candidate, Emission, Expansion, History, Occurrence, Passed, Visit,
 };
 
-use super::States;
-use crate::explore::ClaimIndex;
 use crate::generated::{BuildOutcome, Spec};
+use crate::search::{Discovered, Visited};
 
 /// Rows between two counts: a stop expands up to this many again for each state of its path
 const SPACING: u64 = 256;
@@ -32,7 +31,7 @@ struct Mark {
 
 /// What a search records as it goes
 #[derive(Default)]
-pub(super) struct Trail {
+pub(crate) struct Trail {
     marks: Vec<Mark>,
     /// Each level, and the widest one before it
     levels: Vec<(BfsFrontier, u64)>,
@@ -40,21 +39,21 @@ pub(super) struct Trail {
 
 /// The last row a search expanded
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Last {
-    pub(super) row: u64,
+pub(crate) struct Last {
+    pub(crate) row: u64,
     /// The occurrences the search met in it
-    pub(super) emitted: u64,
+    pub(crate) emitted: u64,
 }
 
 impl Trail {
     /// A level starts with these counts
-    pub(super) fn level(&mut self, level: BfsFrontier) {
+    pub(crate) fn level(&mut self, level: BfsFrontier) {
         let widest = self.levels.last().map_or(0, |(l, widest)| l.width.get().max(*widest));
         self.levels.push((level, widest));
     }
 
     /// The search expands `row` next
-    pub(super) fn expanding(&mut self, row: u64, generated: u64, distinct: u64) {
+    pub(crate) fn expanding(&mut self, row: u64, generated: u64, distinct: u64) {
         if row.is_multiple_of(SPACING) {
             self.marks.push(Mark { row, generated, distinct });
         }
@@ -97,10 +96,10 @@ impl<St> Remade<St> {
 type Segment<S> = (usize, Vec<Rc<Remade<S>>>);
 
 /// Makes a stopped search's rows again
-pub(super) struct Evidence<'a, P: Spec> {
+pub(crate) struct Evidence<'a, P: Spec> {
     trail: &'a Trail,
-    states: &'a States<P>,
-    index: &'a mut ClaimIndex,
+    states: &'a Discovered<P>,
+    index: &'a Visited,
     last: Last,
     /// The rows from one mark to the next, which a path that steps back through the levels
     /// often meets again
@@ -108,10 +107,10 @@ pub(super) struct Evidence<'a, P: Spec> {
 }
 
 impl<'a, P: Spec> Evidence<'a, P> {
-    pub(super) fn new(
+    pub(crate) fn new(
         trail: &'a Trail,
-        states: &'a States<P>,
-        index: &'a mut ClaimIndex,
+        states: &'a Discovered<P>,
+        index: &'a Visited,
         last: Last,
     ) -> Self {
         Self { trail, states, index, last, segment: None }
@@ -119,7 +118,7 @@ impl<'a, P: Spec> Evidence<'a, P> {
 
     /// The history that carries the last row, the rows that expanded `sources` and the rows
     /// that discovered each of their states
-    pub(super) fn history(mut self, roots: Vec<Candidate>, sources: impl IntoIterator<Item = u64>) -> Result<History> {
+    pub(crate) fn history(mut self, roots: Vec<Candidate>, sources: impl IntoIterator<Item = u64>) -> Result<History> {
         let trail = self.trail;
         let initial = roots.iter().filter(|c| c.admission == Admission::New).count() as u64;
         let mut wanted: BTreeSet<u64> = sources.into_iter().chain([self.last.row]).collect();
@@ -285,7 +284,7 @@ impl<'a, P: Spec> Evidence<'a, P> {
             if found.contains_key(&key) || missing.contains(&key) {
                 continue;
             }
-            match self.index.find::<P>(self.states, key)? {
+            match self.index.find::<P>(key)? {
                 Some(id) => {
                     found.insert(key, id);
                 }
@@ -316,8 +315,8 @@ mod tests {
         Admission, BfsExit, ExitClaim, Expansion, History, Request, Search, SearchExit, Visit,
     };
 
-    use crate::check_order::{Discoveries, original_search};
     use crate::generated::{self, Spec};
+    use crate::search::{self, Discoveries};
     use crate::{Storage, StorageTable};
 
     fn claim<P: Spec>(storage: &Storage, liveness: bool) -> ExitClaim {
@@ -333,7 +332,7 @@ mod tests {
             search: Search::Bfs,
         };
         let mut seen = Discoveries::<P>::new(storage).unwrap();
-        let exit = original_search::<P>(&mut seen, &request, storage).unwrap();
+        let exit = search::run::<P>(&mut seen, &request, storage).unwrap();
         ExitClaim::new(request, exit).unwrap_or_else(|e| panic!("{}: {e:?}", P::meta().name))
     }
 

@@ -2,20 +2,18 @@
 //! boundaries, at most every `--checkpoint-interval` seconds and whenever SIGINT or SIGTERM
 //! asks the run to pause, and `--recover DIR` continues a saved search to the end
 //!
-//! A checkpoint is what a level boundary holds: the totals, the visited set as fingerprints
-//! and the next level's states, packed in the model's own words each (`Spec::words`, without
-//! the padding a model the drivers run at a wider width has). The fingerprints do not depend
-//! on how the run kept them, so a checkpoint of the plain table, of the compact set or of the
-//! spill tier's runs resumes under any of the three, and a generated model's checkpoint
-//! resumes whether rustc or Cranelift compiled the model. `DIR/manifest.json` names the one valid
-//! checkpoint; its data sits in `DIR/ckpt-<seq>/`, written first under a `.tmp` name, synced
-//! and renamed, before a new manifest replaces the old one by a rename. A run killed while it
-//! saves leaves the last committed checkpoint whole, and the next save removes what it left.
-//! One run at a time holds `DIR/lock`. The manifest carries its own checksum and the model's
-//! identity (a hash of its generated code, which covers the spec, the cfg and every generator
-//! flag, and its layout), and `--recover` refuses a checkpoint of another model. The compact
-//! set is saved bucket for bucket, so it comes back exactly as it was when the bucket count is
-//! the same, and decodes to fingerprints for any other set. Counterexample traces need nothing
+//! A checkpoint is what a level boundary holds: the totals, the history of every state expanded
+//! so far and the next level's states, packed in the model's own words each (`Spec::words`,
+//! without the padding a model the drivers run at a wider width has). The run that resumes
+//! makes the history's discoveries again, so a checkpoint does not depend on how the run that
+//! saved it kept them, and a generated model's checkpoint resumes whether rustc or Cranelift
+//! compiled the model. `DIR/manifest.json` names the one valid checkpoint; its data sits in
+//! `DIR/ckpt-<seq>/`, written first under a `.tmp` name, synced and renamed, before a new
+//! manifest replaces the old one by a rename. A run killed while it saves leaves the last
+//! committed checkpoint whole, and the next save removes what it left. One run at a time holds
+//! `DIR/lock`. The manifest carries its own checksum and the model's identity (a hash of its
+//! generated code, which covers the spec, the cfg and every generator flag, and its layout),
+//! and `--recover` refuses a checkpoint of another model. Counterexample traces need nothing
 //! saved: as in every run, the trace search explores the model again from Init (`trace.rs`)
 
 use std::fs::{self, File};
@@ -29,18 +27,13 @@ use serde_json::{Value, json};
 use warpspec_abi::wire::VisitedIndex;
 
 use crate::Totals;
-use crate::cset;
-use crate::generated::{CSet, FpKey, FpTable, InternHooks, ModelCode, Spec, par_over};
-use crate::spill::{as_bytes, as_bytes_mut, decode};
+use crate::generated::{InternHooks, ModelCode, Spec};
+use warpspec_store::spill::{as_bytes, as_bytes_mut};
 
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = "lock";
 const FORMAT: &str = "warpspec-checkpoint";
 const VERSION: u64 = 1;
-/// The format version of a checkpoint whose visited set holds 128-bit keys
-/// ([`Kind::WideKeys`]): a runner that reads only version 1 refuses it rather than take each
-/// key's two words for two 64-bit fingerprints
-const WIDE_VERSION: u64 = 2;
 /// The interned-value arena's snapshot in a data directory, for a model whose states hold
 /// handles into it
 const ARENA: &str = "arena.bin";
@@ -83,29 +76,12 @@ impl CheckpointArgs {
     }
 }
 
-/// How the run keeps its visited set, recorded for the report; any of them resumes any other
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Plain,
-    Compact,
-    Spill,
-}
-
-impl Mode {
-    fn of(index: VisitedIndex) -> Self {
-        match index {
-            VisitedIndex::Bitmap | VisitedIndex::Narrow | VisitedIndex::Wide => Mode::Plain,
-            VisitedIndex::Compact => Mode::Compact,
-            VisitedIndex::Spill { .. } => Mode::Spill,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Mode::Plain => "plain",
-            Mode::Compact => "compact",
-            Mode::Spill => "spill",
-        }
+/// The report's name for how a run kept its visited set; any of them resumes any other
+fn mode(index: VisitedIndex) -> &'static str {
+    match index {
+        VisitedIndex::Bitmap | VisitedIndex::Narrow | VisitedIndex::Wide => "plain",
+        VisitedIndex::Compact => "compact",
+        VisitedIndex::Spill { .. } => "spill",
     }
 }
 
@@ -154,10 +130,11 @@ fn source_hash(src: &[u8]) -> u64 {
 }
 
 /// What must match between the run that saved a checkpoint and the one that resumes it;
-/// `deadlock` is whether the run checks deadlock, which `--no-deadlock` turns off. Nothing in
+/// `deadlock` is whether the run checks deadlock, which `--no-deadlock` turns off, and `bits`
+/// the width of the keys that tell its states apart. Nothing in
 /// it depends on how the model was compiled (its name in the runner, or the width the drivers
 /// pad its states to), so a generated model's checkpoint resumes under any CPU backend
-fn identity<P: Spec>(deadlock: bool) -> Value {
+fn identity<P: Spec>(deadlock: bool, bits: u64) -> Value {
     let mut id = json!({
         "source_hash": format!("{:016x}", match P::meta().code {
             ModelCode::Generated(src) => source_hash(src),
@@ -173,9 +150,8 @@ fn identity<P: Spec>(deadlock: bool) -> Value {
     if P::meta().symmetry {
         id["symmetry_frontier_order"] = json!("bfs-1-worker");
     }
-    // a 64-bit run writes nothing new, so a checkpoint saved before `--fp128` still resumes
-    if P::Fp::BITS != 64 {
-        id[FINGERPRINT_BITS] = json!(P::Fp::BITS);
+    if bits != 64 {
+        id[FINGERPRINT_BITS] = json!(bits);
     }
     id
 }
@@ -261,81 +237,9 @@ impl Out {
     }
 }
 
-/// How a segment of the visited set holds its fingerprints
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// Distinct fingerprints in no order
-    Keys,
-    /// Distinct 128-bit fingerprints in no order, two words a key, low word first
-    WideKeys,
-    /// Distinct fingerprints in ascending order, as a spill run holds them
-    Sorted,
-    /// The words of a compact set of this many buckets, which `cset::Geo::keys` decodes
-    Buckets(u64),
-}
-
-impl Kind {
-    /// Words one key of such a segment takes once read
-    pub(crate) fn key_words(self) -> usize {
-        match self {
-            Kind::WideKeys => 2,
-            Kind::Keys | Kind::Sorted | Kind::Buckets(_) => 1,
-        }
-    }
-}
-
-/// One file of the visited set
-#[derive(Clone, Debug)]
-pub(crate) struct Segment {
-    entry: Entry,
-    pub(crate) kind: Kind,
-}
-
-impl Segment {
-    /// Words the file holds: one a key, or `cset::WORDS` a bucket
-    pub(crate) fn words(&self) -> u64 {
-        self.entry.words
-    }
-
-    fn to_json(&self) -> Value {
-        let mut v = self.entry.to_json();
-        match self.kind {
-            Kind::Keys => v["kind"] = json!("keys"),
-            Kind::WideKeys => v["kind"] = json!("keys128"),
-            Kind::Sorted => v["kind"] = json!("sorted"),
-            Kind::Buckets(nb) => {
-                v["kind"] = json!("buckets");
-                v["buckets"] = json!(nb);
-            }
-        }
-
-        v
-    }
-
-    fn parse(v: &Value) -> Option<Self> {
-        let entry = Entry::parse(v)?;
-        let kind = match v.get("kind")?.as_str()? {
-            "keys" => Kind::Keys,
-            "keys128" if entry.words % 2 == 0 => Kind::WideKeys,
-            "sorted" => Kind::Sorted,
-            "buckets" => {
-                let nb = v.get("buckets")?.as_u64()?;
-                if !(cset::MIN_NB..=1 << 32).contains(&nb) || entry.words != nb * cset::WORDS as u64 {
-                    return None;
-                }
-
-                Kind::Buckets(nb)
-            }
-            _ => return None,
-        };
-        Some(Self { entry, kind })
-    }
-}
-
 /// A checkpoint's data, written into its staging directory
 pub(crate) struct Stage {
     dir: PathBuf,
-    visited: Vec<Segment>,
     frontier: Option<(Entry, u64)>,
     history: Option<Entry>,
     /// The model's own words per state, which the frontier saves of each state
@@ -352,14 +256,6 @@ impl Stage {
             file.put(&[u64::from_le_bytes(*word)])?;
         }
         self.history = Some(file.finish()?);
-        Ok(())
-    }
-
-    /// Writes one segment of the visited set through `f`
-    pub(crate) fn visited(&mut self, kind: Kind, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
-        let mut out = Out::create(&self.dir, format!("visited-{}.bin", self.visited.len()))?;
-        f(&mut out)?;
-        self.visited.push(Segment { entry: out.finish()?, kind });
         Ok(())
     }
 
@@ -393,9 +289,8 @@ pub(crate) struct Loaded {
     data: PathBuf,
     seq: u64,
     pub(crate) tot: Totals,
-    visited: Vec<Segment>,
     frontier: Entry,
-    history: Option<Entry>,
+    history: Entry,
     pub(crate) states: u64,
     /// The model's own words per state, which the frontier holds of each
     words: usize,
@@ -408,46 +303,11 @@ impl Loaded {
     /// Read the committed search prefix only after installing the arena
     pub(crate) fn history(&self) -> Result<warpspec_abi::wire::claim::History> {
         let mut bytes = Vec::new();
-        let entry = self.history.as_ref().ok_or_else(|| eyre!("missing checkpoint history"))?;
-        self.read_entry(entry, |words| {
+        self.read_entry_in(&self.history, BLOCK, |words| {
             bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
             Ok(())
         })?;
         Ok(serde_json::from_slice(&bytes)?)
-    }
-
-    pub(crate) fn segments(&self) -> &[Segment] {
-        &self.visited
-    }
-
-    /// Calls `f` with the words of `seg` in blocks of whole buckets, then checks they are what
-    /// was saved
-    pub(crate) fn read(&self, seg: &Segment, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        self.read_entry(&seg.entry, f)
-    }
-
-    /// Calls `f` with the 64-bit fingerprints of `seg` in blocks, decoding a compact set's
-    /// buckets; a segment of 128-bit keys is refused, as no 64-bit set can hold them
-    pub(crate) fn read_keys(&self, seg: &Segment, threads: usize, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        if seg.kind.key_words() != 1 {
-            bail!("--recover {}: the checkpoint's visited set holds 128-bit fingerprints, which this run's set does not; resume with --fp128", self.from.display());
-        }
-        self.read_keys_of(seg, threads, f)
-    }
-
-    /// Calls `f` with the keys of `seg` in blocks of whole keys, `seg.kind.key_words()` words
-    /// each, decoding a compact set's buckets
-    fn read_keys_of(&self, seg: &Segment, threads: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        let words = seg.kind.key_words();
-        let Kind::Buckets(nb) = seg.kind else { return self.read_entry_in(&seg.entry, BLOCK / words * words, f) };
-        let g = cset::Geo::new(nb);
-        let mut j0 = 0;
-        self.read(seg, |words| {
-            let n = (words.len() / cset::WORDS) as u64;
-            let keys = decode(&g, j0, n, |b| std::array::from_fn(|k| words[(b - j0) as usize * cset::WORDS + k]), threads);
-            j0 += n;
-            f(&keys)
-        })
     }
 
     /// Calls `f` with the frontier's packed states, `w` words each with the words past the
@@ -469,10 +329,6 @@ impl Loaded {
             }
             f(&wide)
         })
-    }
-
-    fn read_entry(&self, e: &Entry, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        self.read_entry_in(e, BLOCK, f)
     }
 
     fn read_entry_in(&self, e: &Entry, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
@@ -518,9 +374,6 @@ pub(crate) struct Session {
     pause_at: Option<u64>,
     saves: u64,
     save_s: f64,
-    /// How the run keeps its visited set; None for a claim search, whose saved history is the
-    /// same under any index and whose index can still move to disk ([`Session::claim_summary`])
-    mode: Option<Mode>,
     identity: Value,
     /// The model's own words per state
     words: usize,
@@ -742,7 +595,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
 
     let version = m.get("version").and_then(Value::as_u64);
     match version {
-        Some(VERSION | WIDE_VERSION) => {}
+        Some(VERSION) => {}
         v => return Err(bad(&format!("checkpoint format version {} is not this build's {VERSION}", v.map_or("?".to_string(), |v| v.to_string())))),
     }
 
@@ -764,10 +617,15 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         _ => return Err(bad(&format!("{MANIFEST} is corrupt: its {FINGERPRINT_BITS} is not a width"))),
     }
     if let Some(obj) = id.as_object() {
-        // the model's own identity first: the deadlock check differs only between runs of one
-        // model
-        let (run, model): (Vec<_>, Vec<_>) = obj.iter().filter(|(k, _)| *k != FINGERPRINT_BITS).partition(|(k, _)| *k == "check_deadlock");
-        for (k, want) in model.into_iter().chain(run) {
+        // what a reader can tell two models apart by comes before the hash of their code, and
+        // the deadlock check, which differs only between runs of one model, comes last
+        let mut fields: Vec<_> = obj.iter().filter(|(k, _)| *k != FINGERPRINT_BITS).collect();
+        fields.sort_by_key(|(k, _)| match k.as_str() {
+            "source_hash" => 1,
+            "check_deadlock" => 2,
+            _ => 0,
+        });
+        for (k, want) in fields {
             let got = saved.get(k).unwrap_or(&Value::Null);
             if got != want {
                 let why = match k.as_str() {
@@ -781,6 +639,10 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         }
     }
 
+    if m.get("frontier").is_some_and(|f| f.get("history").is_none()) {
+        return Err(bad("the checkpoint is of an earlier release, whose searches saved no history of their discoveries; start a fresh check"));
+    }
+
     let parse = || -> Option<(Loaded, bool)> {
         let body: CheckpointManifest = serde_json::from_value(body).ok()?;
         let t = body.totals;
@@ -791,11 +653,6 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
             return None;
         }
 
-        let visited = body.visited.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
-        // the version says whether the keys are 128-bit, and so does every segment
-        if version != Some(version_of(&visited)) {
-            return None;
-        }
         let f = &body.frontier;
         Some((
             Loaded {
@@ -804,9 +661,8 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
                 data: dir.join(data),
                 seq: body.seq,
                 tot,
-                visited,
                 frontier: Entry::parse(f)?,
-                history: if id.get("claim").is_some() { Some(Entry::parse(f.get("history")?)?) } else { None },
+                history: Entry::parse(f.get("history")?)?,
                 states: f.get("states")?.as_u64()?,
                 words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
                 seconds: body.milliseconds as f64 / 1000.0,
@@ -825,7 +681,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
 
     // a truncated or missing file fails here, before the run starts; contents are checked as
     // they are read
-    for e in l.visited.iter().map(|s| &s.entry).chain([&l.frontier]).chain(&l.history) {
+    for e in [&l.frontier, &l.history] {
         let path = l.data.join(&e.name);
         let len = fs::metadata(&path).map_err(|err| bad(&format!("{}: {err}", path.display())))?.len();
         if Some(len) != e.words.checked_mul(8) {
@@ -839,9 +695,10 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
 impl Session {
     /// The run's checkpointing, or None without `--checkpoint` or `--recover`; loads the
     /// checkpoint `--recover` names and catches SIGINT and SIGTERM. `deadlock` is whether the
-    /// run checks deadlock, which must match the run that saved the checkpoint
-    pub(crate) fn open<P: Spec>(args: &CheckpointArgs, mode: Mode, deadlock: bool) -> Result<Option<Self>> {
-        Self::identified::<P>(args, Some(mode), identity::<P>(deadlock))
+    /// run checks deadlock and `wide` whether it tells states apart by 128-bit fingerprints,
+    /// which must both match the run that saved the checkpoint
+    pub(crate) fn open<P: Spec>(args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
+        Self::identified::<P>(args, identity::<P>(deadlock, if wide { 128 } else { 64 }))
     }
 
     /// The packed artifact identifies both the code and its seed across CPU engines
@@ -861,10 +718,10 @@ impl Session {
             bail!("checkpoint recovery requires a CPU safety search without runtime effects");
         }
         let id = json!({"state_words":P::words(),"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
-        Self::identified::<P>(args, None, id)
+        Self::identified::<P>(args, id)
     }
 
-    fn identified<P: Spec>(args: &CheckpointArgs, mode: Option<Mode>, id: Value) -> Result<Option<Self>> {
+    fn identified<P: Spec>(args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
@@ -927,7 +784,6 @@ impl Session {
             pause_at,
             saves: 0,
             save_s: 0.0,
-            mode,
             identity: id,
             words: P::words(),
             intern,
@@ -942,18 +798,6 @@ impl Session {
     /// The checkpoint to resume from, once
     pub(crate) fn take_resume(&mut self) -> Option<Loaded> {
         self.resume.take()
-    }
-
-    /// The checkpoint the run will resume from, before it is taken, which sizes what the run
-    /// keeps its visited set in
-    pub(crate) fn resuming(&self) -> Option<&Loaded> {
-        self.resume.as_ref()
-    }
-
-    /// Records that the run now keeps its visited set as `mode` says, as an auto-sized search
-    /// does once it moves to the spill tier
-    pub(crate) fn set_mode(&mut self, mode: Mode) {
-        self.mode = Some(mode);
     }
 
     /// What the level boundary at `depth` does: pause when a signal or the testing hook asks,
@@ -998,7 +842,7 @@ impl Session {
         }
 
         fs::create_dir(&tmp).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
-        let mut st = Stage { dir: tmp.clone(), visited: Vec::new(), frontier: None, history: None, words: self.words };
+        let mut st = Stage { dir: tmp.clone(), frontier: None, history: None, words: self.words };
         write(&mut st)?;
         let (frontier, states) = st.frontier.take().ok_or_else(|| eyre!("checker error: a checkpoint without its frontier"))?;
         // the saved states name values by handle, so the arena goes with them; at a level
@@ -1020,13 +864,13 @@ impl Session {
         rename(&tmp, &data, &self.dir)?;
         let mut fr = frontier.to_json();
         fr["states"] = json!(states);
-        if let Some(h) = st.history { fr["history"] = h.to_json(); }
+        fr["history"] = st.history.ok_or_else(|| eyre!("checker error: a checkpoint without its history"))?.to_json();
         let mut manifest = serde_json::to_value(CheckpointManifest {
-            format: FORMAT.into(), version: version_of(&st.visited), seq: self.seq,
-            data: name.clone().try_into().expect("checkpoint directory"), mode: self.mode.map(|m| m.name().into()),
+            format: FORMAT.into(), version: VERSION, seq: self.seq,
+            data: name.clone().try_into().expect("checkpoint directory"), mode: None,
             identity: self.identity.clone(),
             totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
-            visited: st.visited.iter().map(Segment::to_json).collect(),
+            visited: Vec::new(),
             frontier: fr, intern: arena,
             milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
         })?;
@@ -1058,22 +902,11 @@ impl Session {
         self.seq.checked_sub(1).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
-    /// Adds the checkpointing report to a run's summary, marking it paused when it stopped at
-    /// a boundary
-    pub(crate) fn report(&self, mut out: Value, paused: bool) -> Value {
-        self.summary().attach(&mut out, paused);
-        out
-    }
-
-    /// The checkpointing report of a claim search that ended with its visited set in `index`
-    pub(crate) fn claim_summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
-        warpspec_abi::wire::CheckpointReport { mode: Some(Mode::of(index).name().into()), ..self.summary() }
-    }
-
-    fn summary(&self) -> warpspec_abi::wire::CheckpointReport {
+    /// The checkpointing report of a search that ended with its visited set in `index`
+    pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
-            depth: self.saved_depth, mode: self.mode.map(|m| m.name().into()),
+            depth: self.saved_depth, mode: Some(mode(index).into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
@@ -1106,202 +939,6 @@ fn restore_arena(l: &Loaded, intern: Option<InternHooks>) -> Result<()> {
         }
         (Some(_), None) => Err(bad(format!("{MANIFEST} has no interned-value arena, which this model's states need"))),
         (None, Some(_)) => Err(bad(format!("{MANIFEST} saved an interned-value arena, which this model has none of"))),
-    }
-}
-
-/// The format version of a checkpoint whose visited set is `visited`: [`WIDE_VERSION`] when it
-/// holds 128-bit keys, which a runner of 64-bit keys alone must refuse
-fn version_of(visited: &[Segment]) -> u64 {
-    if visited.iter().any(|s| s.kind == Kind::WideKeys) { WIDE_VERSION } else { VERSION }
-}
-
-/// Saves the plain table's keys as one segment, `K::WORDS` words a key
-pub(crate) fn put_table<K: FpKey>(st: &mut Stage, t: &FpTable<K>) -> Result<()> {
-    st.visited(if K::WORDS == 1 { Kind::Keys } else { Kind::WideKeys }, |out| {
-        let mut buf = Vec::with_capacity(BLOCK);
-        let mut w = [0u64; 2];
-        for k in t.keys() {
-            k.put(&mut w);
-            buf.extend_from_slice(&w[..K::WORDS]);
-            if buf.len() + K::WORDS > BLOCK {
-                out.put(&buf)?;
-                buf.clear();
-            }
-        }
-
-        out.put(&buf)
-    })
-}
-
-/// Saves the compact set's buckets as they are, as one segment
-pub(crate) fn put_cset(st: &mut Stage, v: &CSet) -> Result<()> {
-    st.visited(Kind::Buckets(v.g.nb), |out| {
-        let mut buf = Vec::with_capacity(BLOCK);
-        for c in v.w.chunks(BLOCK) {
-            buf.clear();
-            buf.extend(c.iter().map(|w| w.load(Ordering::Relaxed)));
-            out.put(&buf)?;
-        }
-
-        Ok(())
-    })
-}
-
-/// Saves a level kept as vectors of states
-pub(crate) fn put_states<P: Spec>(st: &mut Stage, cur: &[Vec<P::St>]) -> Result<()> {
-    st.frontier(P::W, |out| {
-        let mut buf = Vec::with_capacity(BLOCK);
-        for s in cur.iter().flatten() {
-            buf.extend_from_slice(s.as_ref());
-            if buf.len() >= BLOCK {
-                out.put(&buf)?;
-                buf.clear();
-            }
-        }
-
-        out.put(&buf)
-    })
-}
-
-/// Saves a packed level's states, `put_states` for the plain search's frontier; every block
-/// is whole, as a checkpoint is taken before a level is expanded
-pub(crate) fn put_packed<P: Spec>(st: &mut Stage, cur: &warpspec_store::packed::Level) -> Result<()> {
-    st.frontier(P::W, |out| {
-        let mut buf = Vec::with_capacity(BLOCK);
-        let mut one = vec![0u64; P::W];
-        for m in &cur.blocks {
-            let b = m.lock().unwrap_or_else(|e| e.into_inner());
-            b.each(P::W, &mut one, |s| buf.extend_from_slice(s));
-            if buf.len() >= BLOCK {
-                out.put(&buf)?;
-                buf.clear();
-            }
-        }
-
-        out.put(&buf)
-    })
-}
-
-/// Puts every saved key into the plain table
-pub(crate) fn restore_table<P: Spec>(l: &Loaded, t: &FpTable<P::Fp>, threads: usize) -> Result<()> {
-    let words = <P::Fp as FpKey>::WORDS;
-    for seg in l.segments() {
-        // the identity's width matched, so a segment of the other width is a corrupt manifest
-        if seg.kind.key_words() != words {
-            bail!("--recover {}: a segment of the visited set holds {}-bit keys where this run keys on {} bits", l.from.display(), 64 * seg.kind.key_words(), <P::Fp as FpKey>::BITS);
-        }
-        l.read_keys_of(seg, threads, |keys| {
-            // a zero word is an empty slot's, and a wide slot with a zero high word reads as
-            // one an insert has not finished, which a probe for its low word would wait on
-            if keys.contains(&0) {
-                bail!("--recover {}: a segment of the visited set holds a zero fingerprint word, which no state hashes to", l.from.display());
-            }
-            let keys: Vec<P::Fp> =keys.chunks_exact(words).map(<P::Fp as FpKey>::get).collect();
-            let full: u64 = par_over(&[keys], threads, || 0u64, |full, &k| *full += u64::from(t.insert::<P>(k) == 2)).into_iter().sum();
-            if full > 0 {
-                return Err(color_eyre::Report::new(crate::HostStop::capacity(
-                    warpspec_abi::CapacityKind::TableFull,
-                    format!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.cap()),
-                )));
-            }
-
-            Ok(())
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Puts every saved fingerprint into the compact set, which starts empty: a saved compact set
-/// of the same geometry comes back word for word, so it holds what it held however full it
-/// was, and anything else is inserted key by key; keys repeat only across segments
-pub(crate) fn restore_cset(l: &Loaded, v: &CSet, threads: usize) -> Result<()> {
-    for (i, seg) in l.segments().iter().enumerate() {
-        if i == 0 && seg.kind == Kind::Buckets(v.g.nb) {
-            let mut at = 0;
-            l.read(seg, |words| {
-                for (a, &w) in v.w[at..at + words.len()].iter().zip(words) {
-                    a.store(w, Ordering::Relaxed);
-                }
-
-                at += words.len();
-                Ok(())
-            })?;
-            continue;
-        }
-
-        l.read_keys(seg, threads, |keys| {
-            // a segment's keys are distinct, so the inserts after this filter race only with
-            // each other on distinct keys, as `CSet::add` needs
-            let fresh: Vec<u64> = par_over(&[keys], threads, Vec::new, |f: &mut Vec<u64>, &k| {
-                if !v.has(k) {
-                    f.push(k);
-                }
-            })
-            .concat();
-            let lost: u64 = par_over(&[fresh], threads, || 0u64, |lost, &k| *lost += u64::from(!v.add(k))).into_iter().sum();
-            if lost > 0 {
-                return Err(color_eyre::Report::new(crate::HostStop::capacity(
-                    warpspec_abi::CapacityKind::CompactSetFull,
-                    format!("checker error: compact set full: the checkpoint's {} states do not fit in {} buckets; raise --compact or add --spill", l.tot.distinct, v.g.nb),
-                )));
-            }
-
-            Ok(())
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Stops `restore_packed` once the frontier it packs passes the bytes it may take
-#[derive(Debug)]
-struct PastBudget;
-
-impl std::fmt::Display for PastBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the checkpoint's frontier passes the memory budget")
-    }
-}
-
-impl std::error::Error for PastBudget {}
-
-/// The saved frontier packed as the plain search keeps its levels (`put_packed` saved it whole),
-/// or None once the bytes it packs to pass `most`, where reading it stops
-pub(crate) fn restore_packed<P: Spec>(l: &Loaded, most: u64) -> Result<Option<warpspec_store::packed::Level>> {
-    let mut p = warpspec_store::packed::Packer::new(P::W);
-    let read = l.read_frontier(P::W, |words| {
-        for s in words.chunks_exact(P::W) {
-            p.push(s);
-        }
-        if p.held() > most {
-            return Err(color_eyre::eyre::Report::new(PastBudget));
-        }
-
-        Ok(())
-    });
-    match read {
-        Ok(()) => Ok(Some(warpspec_store::packed::Level::new(p.finish().0))),
-        Err(e) if e.downcast_ref::<PastBudget>().is_some() => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// The saved frontier as one vector of states
-pub(crate) fn restore_states<P: Spec>(l: &Loaded) -> Result<Vec<Vec<P::St>>> {
-    let mut states = Vec::with_capacity(l.states as usize);
-    l.read_frontier(P::W, |words| {
-        states.extend(words.chunks_exact(P::W).map(P::load));
-        Ok(())
-    })?;
-    Ok(vec![states])
-}
-
-/// `out`, with the checkpointing report when the run has one
-pub(crate) fn reported(ck: Option<Session>, out: Value, paused: bool) -> Value {
-    match ck {
-        Some(ck) => ck.report(out, paused),
-        None => out,
     }
 }
 
@@ -1372,7 +1009,7 @@ mod tests {
             CheckpointArgs { checkpoint: Some(PathBuf::new()), ..Default::default() },
             CheckpointArgs { recover: Some(PathBuf::from("   ")), ..Default::default() },
         ] {
-            let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("blank path");
+            let err = Session::open::<P>(&args, true, false).err().expect("blank path");
             assert_eq!(err.to_string(), "checkpoint directory cannot be blank");
         }
     }
@@ -1390,8 +1027,7 @@ mod tests {
         let data_name = "ckpt-0";
         let data = dir.join(data_name);
         fs::create_dir_all(&data).expect("data dir");
-        // one visited key and one frontier state (matching DieHard's 1-word state)
-        let key: u64 = 0x1234_5678_9abc_def0;
+        // one history word and one frontier state (matching DieHard's 1-word state)
         let state: u64 = 0;
         let write_words = |path: &Path, words: &[u64]| -> String {
             let mut sum = Sum::new();
@@ -1399,9 +1035,9 @@ mod tests {
             fs::write(path, as_bytes(words)).expect("write words");
             format!("{:016x}", sum.0)
         };
-        let v_sum = write_words(&data.join("visited-0.bin"), &[key]);
+        let h_sum = write_words(&data.join("history.bin"), &[0]);
         let f_sum = write_words(&data.join("frontier.bin"), &[state]);
-        let id = identity::<P>(true);
+        let id = identity::<P>(true, 64);
         let write_manifest = |totals: Value| {
             let mut m = json!({
                 "format": FORMAT,
@@ -1411,8 +1047,8 @@ mod tests {
                 "data": data_name,
                 "identity": id,
                 "totals": totals,
-                "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
-                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1},
+                "visited": [],
+                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1, "history": {"file": "history.bin", "words": 1, "sum": h_sum}},
                 "milliseconds": 10,
             });
             let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
@@ -1423,14 +1059,14 @@ mod tests {
         // missing `init` (v1 checkpoint from base)
         write_manifest(json!({"generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
         let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
-        let mut sess = Session::open::<P>(&args, Mode::Plain, true).expect("open legacy checkpoint").expect("active");
+        let mut sess = Session::open::<P>(&args, true, false).expect("open legacy checkpoint").expect("active");
         let loaded = sess.take_resume().expect("resume");
         assert_eq!(loaded.tot.init, 1);
         drop(sess);
 
         // malformed `init` must be rejected as corrupt
         write_manifest(json!({"init": "bad", "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
-        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("malformed init fails");
+        let err = Session::open::<P>(&args, true, false).err().expect("malformed init fails");
         assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1444,8 +1080,8 @@ mod tests {
         let _runtime = crate::rt::test_support::runtime_alone();
         type NonSym = crate::generated::trace_diehard::Params;
         type Sym = crate::generated::voting::Params;
-        assert!(identity::<NonSym>(true).get("symmetry_frontier_order").is_none());
-        let sym_id = identity::<Sym>(true);
+        assert!(identity::<NonSym>(true, 64).get("symmetry_frontier_order").is_none());
+        let sym_id = identity::<Sym>(true, 64);
         assert_eq!(sym_id.get("symmetry_frontier_order"), Some(&json!("bfs-1-worker")));
 
         let dir = std::env::temp_dir().join(format!("warpspec-ck-sym-order-{}", std::process::id()));
@@ -1460,7 +1096,7 @@ mod tests {
             fs::write(path, as_bytes(words)).expect("write words");
             format!("{:016x}", sum.0)
         };
-        let v_sum = write_words(&data.join("visited-0.bin"), &[0x1234_5678_9abc_def0]);
+        let h_sum = write_words(&data.join("history.bin"), &[0]);
         let f_sum = write_words(&data.join("frontier.bin"), &vec![0u64; w]);
 
         // Pre-fix manifest: same model identity except `symmetry_frontier_order` is absent
@@ -1474,8 +1110,8 @@ mod tests {
             "data": data_name,
             "identity": old_id,
             "totals": {"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1},
-            "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
-            "frontier": {"file": "frontier.bin", "words": w, "sum": f_sum, "states": 1},
+            "visited": [],
+            "frontier": {"file": "frontier.bin", "words": w, "sum": f_sum, "states": 1, "history": {"file": "history.bin", "words": 1, "sum": h_sum}},
             "milliseconds": 10,
         });
         let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
@@ -1483,7 +1119,7 @@ mod tests {
         fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
 
         let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
-        let err = Session::open::<Sym>(&args, Mode::Plain, true).err().expect("pre-fix symmetry checkpoint must be refused");
+        let err = Session::open::<Sym>(&args, true, false).err().expect("pre-fix symmetry checkpoint must be refused");
         assert!(format!("{err:#}").contains("deterministic SYMMETRY frontier ordering"), "{err:#}");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1522,7 +1158,7 @@ mod tests {
     fn a_checkpoint_resumes_only_on_the_code_that_saved_it() {
         let _runtime = crate::rt::test_support::runtime_alone();
         type P = crate::generated::trace_diehard::Params;
-        let id = identity::<P>(true);
+        let id = identity::<P>(true, 64);
         let ModelCode::Generated(src) = P::meta().code else { panic!("trace_diehard is generated") };
         assert_eq!(src, include_str!("../../../model/gen/trace_diehard.rs").as_bytes());
         assert_eq!(id["source_hash"], json!(format!("{:016x}", source_hash(src))));
@@ -1539,7 +1175,7 @@ mod tests {
             fs::write(path, as_bytes(words)).expect("write words");
             format!("{:016x}", sum.0)
         };
-        let v_sum = write_words(&data.join("visited-0.bin"), &[0x1234_5678_9abc_def0]);
+        let h_sum = write_words(&data.join("history.bin"), &[0]);
         let f_sum = write_words(&data.join("frontier.bin"), &[0]);
         let write_manifest = |identity: &Value| {
             let mut m = json!({
@@ -1550,8 +1186,8 @@ mod tests {
                 "data": data_name,
                 "identity": identity,
                 "totals": {"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1},
-                "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
-                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1},
+                "visited": [],
+                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1, "history": {"file": "history.bin", "words": 1, "sum": h_sum}},
                 "milliseconds": 10,
             });
             m["checksum"] = Value::String(format!("{:016x}", fnv(canonical(&m).as_bytes())));
@@ -1560,7 +1196,7 @@ mod tests {
         let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
 
         write_manifest(&id);
-        let mut sess = Session::open::<P>(&args, Mode::Plain, true).expect("open checkpoint").expect("active");
+        let mut sess = Session::open::<P>(&args, true, false).expect("open checkpoint").expect("active");
         let loaded = sess.take_resume().expect("resume");
         assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 0));
         drop(sess);
@@ -1570,13 +1206,13 @@ mod tests {
         other["source_hash"] = json!(format!("{:016x}", source_hash(edited.as_bytes())));
         assert_ne!(other, id);
         write_manifest(&other);
-        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("other code is refused");
+        let err = Session::open::<P>(&args, true, false).err().expect("other code is refused");
         assert!(format!("{err:#}").contains("the checkpoint is of a different model"), "{err:#}");
 
         let mut wide = id.clone();
         wide[FINGERPRINT_BITS] = json!(128);
         write_manifest(&wide);
-        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("another width is refused");
+        let err = Session::open::<P>(&args, true, false).err().expect("another width is refused");
         assert!(format!("{err:#}").contains("resume with --fp128"), "{err:#}");
 
         let _ = fs::remove_dir_all(&dir);

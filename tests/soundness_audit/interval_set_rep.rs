@@ -1806,7 +1806,7 @@ Start == x # 0 \/ TLCSet("exit", TRUE)
         let (code, v) = check(&p, &c, "jit", &opts);
         if next == "Next" && inv == "Late" {
             assert_eq!(code, Some(12), "{v}");
-            assert_eq!(v["runner"]["extra"]["auto"]["spilled"], true, "{v}");
+            assert_eq!(v["runner"]["index"]["kind"], "spill", "{v}");
             assert_eq!(counts(&v), (600, 601, 600), "{v}");
             assert_eq!(v["trace"][550]["vars"]["x"], 550, "{v}");
             continue;

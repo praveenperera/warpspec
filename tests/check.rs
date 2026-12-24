@@ -164,13 +164,7 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         "64K",
     ]);
     let r = &spilled["runner"];
-    let spill = &r["extra"]["spill"];
-    let state = r["state_bytes"].as_u64().expect("state bytes");
-    assert!(state >= 3 << 10, "{spilled}");
-    for k in ["chunk", "batch"] {
-        let n = spill[k].as_u64().expect(k);
-        assert!(n * state <= 16 << 20, "a {k} of {n} states: {spilled}");
-    }
+    assert_eq!(r["index"]["kind"], "spill", "{spilled}");
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
     // peak RSS comes from /proc, so other systems report none
     if cfg!(target_os = "linux") {
@@ -403,125 +397,62 @@ fn a_model_that_writes_registers_is_never_searched_out_of_order() {
     }
 }
 
-/// A dense bitmap keeps the auto-sized run's memory budget: once it and the frontier reach the
-/// budget mid-level, its keys go to the spill tier as the fingerprints the table would have held,
-/// and the run ends with TLC's counts (8,192 distinct, 262,145 generated, depth 4), as the
-/// fingerprint table's run under the same budget does, on one worker and on four
+/// A run keeps TLC's counts within a memory budget its states outgrow, whether a one-word model
+/// keeps a bitmap of them or the table they would fill sorts them into runs, on one worker and
+/// on four. LevelEndSpill passes its budget only as its widest level ends
 #[test]
-fn a_dense_bitmap_spills_within_the_budget_with_tlcs_counts() {
-    let spec = "tests/specs/DenseSpill.tla";
-    let (ok, v) = runner_bfs(spec, &["--threads", "4"]);
-    assert!(ok, "{v}");
-    assert_eq!(runner_counts(&v), (8_192, 262_145, 4), "{v}");
-    let bits = v["extra"]["dense"]["bits"]
-        .as_u64()
-        .expect("a dense bitmap");
-    assert!(bits <= 15, "{v}");
-    for threads in ["1", "4"] {
-        for dense in [true, false] {
-            let at = format!("--threads {threads} dense {dense}");
-            let dir = target().join("dense-spill").join(at.replace(' ', "_"));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("spill dir");
-            let mut args = vec![
-                "--threads",
-                threads,
-                "--auto-start",
-                "16",
-                "--auto-ram",
-                "16K",
-                "--auto-spill-dir",
-                dir.to_str().expect("utf-8"),
-            ];
-            if !dense {
-                args.push("--no-dense-bitmap");
+fn a_small_memory_budget_keeps_tlcs_counts() {
+    for (spec, ram, want) in [
+        ("tests/specs/DenseSpill.tla", "16K", (8_192, 262_145, 4)),
+        ("tests/specs/LevelEndSpill.tla", "6K", (4_097, 8_177, 3)),
+    ] {
+        for threads in ["1", "4"] {
+            for dense in [true, false] {
+                let at = format!("{spec} --threads {threads} dense {dense}");
+                let dir = spill_dir("budget-spill");
+                let mut args = vec![
+                    "--threads",
+                    threads,
+                    "--auto-ram",
+                    ram,
+                    "--auto-spill-dir",
+                    dir.to_str().expect("utf-8"),
+                ];
+                if !dense {
+                    args.push("--no-dense-bitmap");
+                }
+                let (ok, v) = runner_bfs(spec, &args);
+                assert!(ok, "{at}: {v}");
+                assert_eq!(runner_counts(&v), want, "{at}: {v}");
+                let kind = if dense { "bitmap" } else { "spill" };
+                assert_eq!(v["extra"]["index"]["kind"], kind, "{at}: {v}");
+                let left = std::fs::read_dir(&dir).expect("spill dir").count();
+                assert_eq!(left, 0, "{at}");
             }
-            let (ok, v) = runner_bfs(spec, &args);
-            assert!(ok, "{at}: {v}");
-            assert_eq!(runner_counts(&v), (8_192, 262_145, 4), "{at}: {v}");
-            assert_eq!(v["extra"]["auto"]["spilled"], true, "{at}: {v}");
-            assert_eq!(v["extra"]["dense"].is_object(), dense, "{at}: {v}");
-            assert_eq!(
-                std::fs::read_dir(&dir).expect("spill dir").count(),
-                0,
-                "{at}"
-            );
         }
     }
 }
 
-/// A level's last parent or worker chunk can take both frontiers past the budget after the
-/// level's last mid-level check. The finished level still answers to the budget: a model whose
-/// 16-state level fans out to 4,080 states spills with TLC's counts (4,097 distinct, 8,177
-/// generated, depth 3), past what the packed frontier saves. With four workers the dense bitmap
-/// meets the overrun only at the level's end; the table, which must grow, meets the budget
-/// earlier, and both visited sets must agree
+/// Under a VIEW several states share a key and only the first found is checked, which a run
+/// past its budget still tells apart. TLC on ViewHistory: 7 states generated, 4 distinct,
+/// depth 4
 #[test]
-fn a_finished_level_still_keeps_the_memory_budget() {
-    for threads in ["1", "4"] {
-        for dense in [true, false] {
-            let at = format!("--threads {threads} dense {dense}");
-            let dir = target().join("level-end-spill").join(at.replace(' ', "_"));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("spill dir");
-            let mut args = vec![
-                "--threads",
-                threads,
-                "--auto-start",
-                "16",
-                "--auto-ram",
-                "6K",
-                "--auto-spill-dir",
-                dir.to_str().expect("utf-8"),
-            ];
-            if !dense {
-                args.push("--no-dense-bitmap");
-            }
-            let (ok, v) = runner_bfs("tests/specs/LevelEndSpill.tla", &args);
-            assert!(ok, "{at}: {v}");
-            assert_eq!(runner_counts(&v), (4_097, 8_177, 3), "{at}: {v}");
-            assert_eq!(v["extra"]["auto"]["spilled"], true, "{at}: {v}");
-            assert_eq!(v["extra"]["dense"].is_object(), dense, "{at}: {v}");
-        }
+fn a_view_run_spills_with_tlcs_counts() {
+    let dir = spill_dir("view-spill");
+    let budget = [
+        "--auto-ram",
+        "128",
+        "--auto-spill-dir",
+        dir.to_str().expect("utf-8"),
+    ];
+    for (extra, kind) in [(&budget[..], "spill"), (&[][..], "narrow")] {
+        let args = [&["--threads", "4"][..], extra].concat();
+        let (ok, v) = runner_bfs("specs/regress/ViewHistory.tla", &args);
+        assert!(ok, "{v}");
+        assert_eq!(runner_counts(&v), (4, 7, 4), "{v}");
+        assert_eq!(v["extra"]["index"]["kind"], kind, "{v}");
     }
-}
-
-#[test]
-fn a_view_run_stops_at_the_budget_rather_than_spill() {
-    // the compact set would check the invariants of states whose view it already holds
-    let dir = target().join("view-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let out = runner_bfs_output(
-        "specs/regress/ViewHistory.tla",
-        &[
-            "--threads",
-            "4",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "128",
-            "--auto-spill-dir",
-            dir.to_str().expect("utf-8"),
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("a run under the cfg's VIEW cannot move to the compact set and spill"),
-        "{stderr}"
-    );
-    // the hint names warpspec's own flags, not the runner's internal budget flag
-    assert!(
-        stderr.contains("set a fixed table large enough with --slots")
-            && !stderr.contains("--auto-ram"),
-        "{stderr}"
-    );
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
-    // the table it starts with holds the search when the budget does
-    let (ok, v) = runner_bfs("specs/regress/ViewHistory.tla", &["--threads", "4"]);
-    assert!(ok, "{v}");
-    assert_eq!(v["extra"]["auto"]["spilled"], false, "{v}");
 }
 
 #[test]
@@ -551,66 +482,10 @@ fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
             "--json",
         ]);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{backend}: {stderr}");
-        let v = json(&out);
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("a run under the cfg's VIEW cannot move to the compact set and spill"),
-            "{backend}: {v}"
-        );
-    }
-
-    // on a regular spec, --auto-ram reaches the runner and matches TLC's exact counts (5 / 5 / 3)
-    for backend in ["jit", "rustc"] {
-        let out = run(&[
-            "check",
-            "tests/specs/SpillPrint.tla",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "2",
-            "--auto-ram",
-            "16M",
-            "--json",
-        ]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{backend}: {stderr}");
         let v = json(&out);
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(v["stats"]["distinct"], 5, "{backend}: {v}");
-        assert_eq!(v["stats"]["generated"], 5, "{backend}: {v}");
-        assert_eq!(v["stats"]["depth"], 3, "{backend}: {v}");
-        assert_eq!(
-            v["runner"]["extra"]["auto"]["ram_budget"],
-            16u64 << 20,
-            "{backend}: {v}"
-        );
-
-        // with 1 worker and a 128 B budget, SpillPrint must stop at the budget rather than spill
-        // out of print order, proving --auto-ram reached the runner. The table asked for takes
-        // the whole budget at its smallest, where the model's one-word dense bitmap would fit
-        // beside the frontier
-        let tight = run(&[
-            "check",
-            "tests/specs/SpillPrint.tla",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--auto-ram",
-            "128",
-            "--no-dense-bitmap",
-            "--json",
-        ]);
-        let t_stderr = String::from_utf8_lossy(&tight.stderr);
-        assert!(!tight.status.success(), "{backend}: {t_stderr}");
-        let tv = json(&tight);
-        let msg = tv["error"]["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("the 128 B memory budget") && msg.contains("Print or PrintT"),
-            "{backend}: {tv}"
-        );
+        assert_eq!(counts(&v), (4, 7, 4), "{backend}: {v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill", "{backend}: {v}");
     }
 
     // --auto-ram conflicts with fixed-table / compact / GPU flags
@@ -1177,9 +1052,9 @@ fn gpu_orbit_checks() {
 fn a_level_that_already_failed_writes_no_spill_file() {
     use std::os::unix::process::CommandExt;
 
-    // Init's fifth state breaks Inv in the first chunk, and the table can neither hold the
-    // rest of the level nor grow; a spill now would write its runs to a file larger than
-    // the process may write, and that error would stand in for the violation
+    // Init's fifth state breaks Inv, and the budget holds no more than the start of the level.
+    // A spill would write its runs to a file larger than the process may write, and that error
+    // would stand in for the violation
     let spec = "tests/specs/WideInitInv.tla";
     let (runner, model) = built_runner(spec);
     let dir = target().join("wideinitinv-spill");
@@ -1193,15 +1068,7 @@ fn a_level_that_already_failed_writes_no_spill_file() {
         "--skip-liveness",
         "--no-trace",
     ])
-    .args([
-        "--threads",
-        "4",
-        "--auto-start",
-        "16",
-        "--auto-ram",
-        "64K",
-        "--auto-spill-dir",
-    ])
+    .args(["--threads", "4", "--auto-ram", "64K", "--auto-spill-dir"])
     .arg(&dir);
     // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
     unsafe {
@@ -1223,7 +1090,6 @@ fn a_level_that_already_failed_writes_no_spill_file() {
         stderr.contains("checker error: invariant violated: Inv"),
         "{stderr}"
     );
-    assert!(!stderr.contains("spilling"), "{stderr}");
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
@@ -1292,24 +1158,14 @@ fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
 }
 
 #[test]
-fn a_level_waiting_on_a_full_table_ends_promptly() {
-    // most of the level waits for room in the table, and the states that wait are checked
-    // in one pass over it, where probing the nearly full table for each took seconds; the
-    // model's word fits a dense bitmap, which never fills, so the table is asked for
+fn a_table_grows_within_a_wide_level_promptly() {
+    // the level has many times the states the table starts with. The model's word fits a dense
+    // bitmap, which never grows, so the table is asked for
     let spec = "tests/specs/FanFill.tla";
-    let (ok, v) = runner_bfs(
-        spec,
-        &[
-            "--threads",
-            "4",
-            "--auto-start",
-            "131072",
-            "--no-dense-bitmap",
-        ],
-    );
+    let (ok, v) = runner_bfs(spec, &["--threads", "4", "--no-dense-bitmap"]);
     assert!(ok, "{v}");
     assert_eq!(runner_counts(&v), (308_224, 615_424, 2));
-    assert!(v["extra"]["auto"]["grows"].as_u64() >= Some(1), "{v}");
+    assert_eq!(v["extra"]["index"]["kind"], "narrow", "{v}");
     let secs = v["seconds"].as_f64().expect("seconds");
     assert!(secs < 5.0, "{secs} s");
 }

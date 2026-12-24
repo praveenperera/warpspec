@@ -38,13 +38,7 @@ pub fn policy(mut storage: Storage, memory: Memory) -> color_eyre::Result<Storag
             );
             Some((std::env::temp_dir(), bytes))
         }
-        Memory::Spill { dir, ram } => {
-            let bytes = match ram {
-                Some(bytes) => bytes,
-                None => warpspec_host::generated::AutoArgs::default().config()?.ram,
-            };
-            Some((dir, bytes))
-        }
+        Memory::Spill { dir, ram } => Some((dir, ram.unwrap_or_else(warpspec_host::default_ram))),
     };
     Ok(storage)
 }

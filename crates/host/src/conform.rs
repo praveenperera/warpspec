@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use warpspec_abi::check_order::PrunedCheck;
 use warpspec_abi::MULT_MAX;
 
-use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, WithModel, in_order, parse_inv_failure, rt_begin, writes_registers};
+use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, WithModel, parse_inv_failure, rt_begin, writes_registers};
 use crate::trace;
 use observe::{FalsePredicate, Observation, RawLog, first_action_note, mixed_violation_note, undecidable_note};
 
@@ -499,7 +499,7 @@ impl<P: Spec> Engine<'_, P> {
                 if b.slot as usize >= P::meta().slot_names.len() || !(1..=MULT_MAX).contains(&b.copies) {
                     bail!("invalid successor slot or copy count");
                 }
-                if b.copies > 1 && in_order::<P>(1).is_some() {
+                if b.copies > 1 && P::meta().runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
                     bail!(MatchStop::Incomplete("cannot repeat an effectful successor".into()));
                 }
                 generated = generated.checked_add(b.copies)

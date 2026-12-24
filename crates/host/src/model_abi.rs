@@ -1946,6 +1946,18 @@ impl<const W: usize> Spec for DynamicSpec<W> {
 
     fn fp128_support() -> Result<()> { fp128_support::<W>() }
 
+    fn ordered_support() -> Result<()> {
+        let meta = Self::meta();
+        if model::<W>().traced_ordered.is_some() {
+            // a build whose action is unknown has no place among TLC's failures
+            if meta.tlc_action_ids.is_empty() && !meta.slot_names.is_empty() {
+                return Err(crate::HostStop::unsupported("the model library has no tlc_action_ids (model ABI version 18), which tell the actions of Next apart; rebuild it with this warpspec").into());
+            }
+            return Ok(());
+        }
+        Err(crate::HostStop::unsupported("the model library has no traced_ordered (model ABI version 21), the walk that settles which failure TLC meets first; rebuild it with this warpspec").into())
+    }
+
     #[inline]
     fn fingerprint(s: &[u64; W]) -> u64 {
         let l = model::<W>();
@@ -2364,9 +2376,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::checkpoint::CheckpointArgs;
-    use crate::generated::{self, Cause, GenArgs, Stopped, TraceArgs};
-    use crate::spill::SpillArgs;
+    use crate::bfs::test_support::breadth_first;
+    use crate::generated::{self, Cause, GenArgs, ReplayArgs, Stopped, WithModel, with_plain_installed};
 
     /// The model ABI's view of a compiled-in model `P`, so a run through `DynamicSpec` can be
     /// held against the run of `P` itself
@@ -2850,18 +2861,7 @@ mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn args(model: Option<&str>, lib: bool) -> GenArgs {
-        GenArgs {
-            model: model.map(str::to_string),
-            lib: lib.then(|| "bridge".into()),
-            installed: false,
-            inline: false,
-            skip_liveness: false,
-            no_deadlock: false,
-            fp128: false,
-            liveness_engine: Default::default(),
-            live_caps: Default::default(),
-            trace: TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE },
-        }
+        GenArgs { model: model.map(str::to_string), lib: lib.then(|| "bridge".into()), ..crate::bfs::test_support::args("") }
     }
 
     /// A run's result with its timings left out, or the way it stopped
@@ -2870,8 +2870,9 @@ mod tests {
             match v {
                 Value::Object(m) => {
                     // the liveness arrays' bytes depend, past a violation, on how many checks
-                    // the parallel workers had started before it stopped them
-                    m.retain(|k, _| !(k == "seconds" || k.ends_with("_s") || k.ends_with("per_s") || k == "peak_rss" || k == "array_bytes"));
+                    // the parallel workers had started before it stopped them, and the index on
+                    // what only a compiled-in model says of its key
+                    m.retain(|k, _| !(k == "seconds" || k.ends_with("_s") || k.ends_with("per_s") || k == "peak_rss" || k == "array_bytes" || k == "index"));
                     m.values_mut().for_each(strip);
                 }
                 Value::Array(xs) => xs.iter_mut().for_each(strip),
@@ -2890,8 +2891,14 @@ mod tests {
         }
     }
 
+    /// The breadth-first search of the model `args` names, on `threads` workers
+    fn search(args: &GenArgs, threads: usize, compact: Option<u64>) -> Result<Value> {
+        let compact = compact.map(|n| n.try_into().expect("a bucket count"));
+        with_plain_installed::<generated::Models, _>(args, crate::bfs::CpuBfs { compact, ..breadth_first(args, threads) })?
+    }
+
     /// `P` run compiled in and through the ABI at its own width and at `wide` words, with and
-    /// without its own fingerprint, must end the same way; and under `--continue`, `--dfid` and
+    /// without its own fingerprint, must end the same way; and under `--dfid` and
     /// a seeded `--simulate` too unless `bfs_only`, for a model whose whole state space is slow
     /// to search
     fn same<P: Spec>(compact: Option<u64>, wide: bool) {
@@ -2900,23 +2907,22 @@ mod tests {
 
     fn same_with<P: Spec>(compact: Option<u64>, wide: bool, bfs_only: bool) {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let spill = SpillArgs { spill: None, spill_ram: None };
         let name = P::meta().name;
-        let want = outcome(generated::cpu_run::<generated::Models>(&args(Some(name), false), 4, 1 << 23, compact, &spill, &CheckpointArgs::default()));
-        let t = args(None, true).trace;
-        // --continue and --dfid run the same model through their own drivers
+        let buckets = compact.map(|n| n.try_into().expect("a bucket count"));
+        let own = args(Some(name), false);
+        let want = outcome(crate::bfs::CpuBfs { compact: buckets, ..breadth_first(&own, 4) }.run::<P>());
+        // --dfid and --simulate run the same model through their own drivers
         // a fixed seed walks the same behaviors on one worker, so both runs see the same states
         let sim = crate::simulate::SimArgs { num_traces: 200, depth: 20, seed: Some(11), replay: None, refuse_draws: false };
         let safety = GenArgs { skip_liveness: true, ..args(None, true) };
         let others = (!bfs_only).then(|| {
             (
-                outcome(crate::continue_check::run::<P>(false, 4, &generated::Sizing::Fixed(1 << 23), t, P::meta().check_deadlock)),
                 outcome(crate::dfid::run::<P>(false, 6, true, P::meta().check_deadlock)),
                 outcome(crate::simulate::run::<P>(&safety, 1, &sim)),
             )
         });
         if let Some(runs) = &others {
-            for r in [&runs.0, &runs.1, &runs.2] {
+            for r in [&runs.0, &runs.1] {
                 assert!(!r.starts_with("error"), "{name}: {r}");
             }
         }
@@ -2927,30 +2933,28 @@ mod tests {
             }
             unsafe { install(vt, None, P::meta().code) }.unwrap();
             assert_eq!(installed_width(), width_for(P::W).unwrap());
-            let got = outcome(generated::cpu_run::<generated::Models>(&args(None, true), 4, 1 << 23, compact, &spill, &CheckpointArgs::default()));
+            let got = outcome(search(&args(None, true), 4, compact));
             assert_eq!(got, want, "{name} through the ABI (own fingerprint: {own_fp}, batch: {batch})");
             if compact.is_none() {
                 // keyed on 128 bits, through the library's `fingerprint_hi` or the runner's
                 // second hash of the words, at the power-of-two width `--fp128` runs at
                 let wide = GenArgs { fp128: true, ..args(None, true) };
-                let got = outcome(generated::cpu_run::<generated::Models>(&wide, 4, 1 << 23, None, &spill, &CheckpointArgs::default()));
+                let got = outcome(search(&wide, 4, None));
                 assert_eq!(got, want, "{name} --fp128 through the ABI (own fingerprint: {own_fp}, batch: {batch})");
                 if own_fp && !batch {
                     // a library with its own 64-bit fingerprint and no second one cannot key on 128 bits
                     let vt = Bridge::<P>::vtable(true).cast_mut();
                     unsafe { (*vt).fingerprint_hi = None };
                     unsafe { install(vt, None, P::meta().code) }.unwrap();
-                    let got = outcome(generated::cpu_run::<generated::Models>(&wide, 4, 1 << 23, None, &spill, &CheckpointArgs::default()));
+                    let got = outcome(search(&wide, 4, None));
                     assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
                     let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() };
-                    let refusal = with_dynamic!(D, crate::explore::ClaimIndex::new::<D>(&policy, crate::explore::Numbering::KeysAlone)).err().expect("no wide key");
+                    let refusal = with_dynamic!(D, crate::search::Visited::new::<D>(&policy, crate::search::Numbering::KeysAlone)).err().expect("no wide key");
                     assert_eq!(format!("error: {refusal}"), got);
                     unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
                 }
             }
-            if let Some((want_continue, want_dfid, want_sim)) = &others {
-                let got = outcome(with_dynamic!(D, crate::continue_check::run::<D>(false, 4, &generated::Sizing::Fixed(1 << 23), t, D::meta().check_deadlock)));
-                assert_eq!(&got, want_continue, "{name} --continue through the ABI (own fingerprint: {own_fp}, batch: {batch})");
+            if let Some((want_dfid, want_sim)) = &others {
                 let got = outcome(with_dynamic!(D, crate::dfid::run::<D>(false, 6, true, D::meta().check_deadlock)));
                 assert_eq!(&got, want_dfid, "{name} --dfid through the ABI (own fingerprint: {own_fp}, batch: {batch})");
                 let got = outcome(with_dynamic!(D, crate::simulate::run::<D>(&safety, 1, &sim)));
@@ -2959,11 +2963,9 @@ mod tests {
             if wide {
                 // a width past the model's own pads its states with zero words, up to the
                 // widest driver
-                let t = args(None, true).trace;
-                let none = CheckpointArgs::default();
-                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, P::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4, generated::ReplayArgs { storage: warpspec_abi::trace_recovery::StorageMode::Exact, deadlock: P::meta().check_deadlock, action_props: false }));
+                let want = outcome(breadth_first(&safety, 4).run::<P>());
                 for w in [9, MAX_WORDS] {
-                    let got = outcome(with_width!(w, D, generated::traced::<D>(generated::cpu_bfs_of::<D>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, D::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4, generated::ReplayArgs { storage: warpspec_abi::trace_recovery::StorageMode::Exact, deadlock: D::meta().check_deadlock, action_props: false })));
+                    let got = outcome(with_width!(w, D, breadth_first(&safety, 4).run::<D>()));
                     assert_eq!(got, want, "{name} padded to {w} words");
                 }
             }
@@ -3025,9 +3027,10 @@ mod tests {
     #[test]
     fn pruned_checks_and_traces_match() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        same::<generated::trace_pruned::Params>(None, true);
+        use crate::search::test_support::{family, pruned};
+        same::<pruned::Params>(None, true);
+        same::<family::Params>(None, false);
         same::<generated::trace_pruned_init::Params>(None, false);
-        same::<generated::pruned_kept_trace::Params>(None, false);
         same::<generated::spill_all_pruned::Params>(None, false);
     }
 
@@ -3049,18 +3052,18 @@ mod tests {
         // without it (version 1's or one that leaves it out) gives the path with no action
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::trace_overflow::Params;
-        let run = |args: &GenArgs| {
-            let spill = SpillArgs { spill: None, spill_ram: None };
-            let r = generated::cpu_run::<generated::Models>(args, 4, 1 << 16, None, &spill, &CheckpointArgs::default());
-            let stop = r.expect_err("the run stops").downcast::<Stopped>().expect("a stopped run");
-            assert_eq!(stop.cause, Cause::Overflow);
-            stop.trace.unwrap().display().expect("a trace")
-        };
-        let want = run(&args(Some(P::meta().name), false));
+        fn run<S: Spec>() -> trace::Rendered {
+            let args = args(None, true);
+            let stop = Err(crate::bfs::stopped(Cause::Overflow, None));
+            let r = generated::traced::<S>(stop, args.trace, trace::PrunedChecks::Checked, 4, ReplayArgs::of::<S>(&args));
+            r.expect_err("the run stops").downcast::<Stopped>().expect("a stopped run").trace.unwrap().shown()
+        }
+        type D = DynamicSpec<{ P::W }>;
+        let want = run::<P>();
         // the division by zero is an error TLC raises too, site 0
         assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));
         unsafe { install(Bridge::<P>::vtable(true), None, P::meta().code) }.unwrap();
-        let named = run(&args(None, true));
+        let named = run::<D>();
         assert_eq!(named.json["violation"], want.json["violation"]);
         assert_eq!(named.json["trace"], want.json["trace"]);
         assert_eq!(named.text, want.text);
@@ -3072,14 +3075,14 @@ mod tests {
             (*vt).overflow_site = Some(bad_overflow_site);
             install(vt, None, P::meta().code).unwrap();
         }
-        let old = run(&args(None, true));
+        let old = run::<D>();
         assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "error", "stage": "next"}));
         assert_eq!(old.text, want.text);
         let unnamed = |edit: &dyn Fn(&mut ModelVTable)| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
             edit(unsafe { &mut *vt });
             unsafe { install(vt, None, P::meta().code) }.unwrap();
-            let got = run(&args(None, true));
+            let got = run::<D>();
             assert_eq!(got.json["violation"], json!({"kind": "encoding overflow", "name": null}));
             assert_eq!(got.json["trace"], want.json["trace"]);
             assert!(got.text.starts_with("Error: Encoding overflow computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", got.text);
@@ -3170,8 +3173,7 @@ mod tests {
         let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::live_loop::Params;
-        let spill = SpillArgs { spill: None, spill_ram: None };
-        let run = |args: &GenArgs| outcome(generated::cpu_run::<generated::Models>(args, 2, 1 << 16, None, &spill, &CheckpointArgs::default()));
+        let run = |args: &GenArgs| outcome(search(args, 2, None));
         let want_live = run(&args(Some(P::meta().name), false));
         let want_safety = run(&GenArgs { skip_liveness: true, ..args(Some(P::meta().name), false) });
         // without the VIEW the same model runs the liveness pass
@@ -3204,34 +3206,32 @@ mod tests {
         assert!(got.contains("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported"), "{got}");
     }
 
-    /// A table before version 3 may report an overflow after the kept successors and each
-    /// slot's successor once, so the labeled search refuses it, while the plain search runs it
+    /// Failures are settled on the ordered walk, which a table before version 21 has none of, so
+    /// the search refuses one before it answers anything
     #[test]
-    fn labeled_search_needs_version_3() {
+    fn the_search_needs_the_ordered_walk() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::trace_diehard::Params;
-        let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };
-        let spill = SpillArgs { spill: None, spill_ram: None };
-        let want = outcome(generated::cpu_run::<generated::Models>(&args(Some(P::meta().name), false), 4, 1 << 16, None, &spill, &CheckpointArgs::default()));
-        let labeled = outcome(crate::explore::run::<P>(&args(Some(P::meta().name), false), 4, &diag, &|| crate::liveness::LiveSpill::auto(None)));
-        for version in [1, 2] {
+        let want = outcome(search(&args(Some(P::meta().name), false), 4, None));
+        for version in [1, 3, 20] {
             let vt = Bridge::<P>::vtable(true).cast_mut();
             unsafe { (*vt).abi_version = version };
             unsafe { install(vt, None, P::meta().code) }.unwrap();
-            let err = with_dynamic!(D, crate::explore::run::<D>(&args(None, true), 4, &diag, &|| crate::liveness::LiveSpill::auto(None))).expect_err("refused");
-            assert!(format!("{err:#}").contains("model ABI version 3 or later"), "version {version}: {err:#}");
-            let got = outcome(generated::cpu_run::<generated::Models>(&args(None, true), 4, 1 << 16, None, &spill, &CheckpointArgs::default()));
-            assert_eq!(got, want, "version {version}'s plain search");
+            let err = search(&args(None, true), 4, None).expect_err("refused");
+            let stop = err.downcast_ref::<crate::HostStop>().unwrap_or_else(|| panic!("version {version}: {err:#}"));
+            assert_eq!(stop.reason, warpspec_abi::StopReason::Unsupported, "version {version}");
+            assert!(stop.message.contains("model ABI version 21"), "version {version}: {err:#}");
         }
-        // version 3 itself, as a library built before the runtime table declares it, and this one
-        for version in [3, ABI_VERSION] {
-            let vt = Bridge::<P>::vtable(true).cast_mut();
-            unsafe { (*vt).abi_version = version };
-            unsafe { install(vt, None, P::meta().code) }.unwrap();
-            let got = outcome(with_dynamic!(D, crate::explore::run::<D>(&args(None, true), 4, &diag, &|| crate::liveness::LiveSpill::auto(None))));
-            assert_eq!(got, labeled, "the labeled search through version {version}");
-        }
+        let vt = Bridge::<P>::vtable(true).cast_mut();
+        unsafe { (*vt).tlc_action_ids = u32s(&[]) };
+        unsafe { install(vt, None, P::meta().code) }.unwrap();
+        let err = search(&args(None, true), 4, None).expect_err("refused");
+        let stop = err.downcast_ref::<crate::HostStop>().unwrap_or_else(|| panic!("{err:#}"));
+        assert_eq!(stop.reason, warpspec_abi::StopReason::Unsupported);
+        assert!(stop.message.contains("tlc_action_ids"), "{err:#}");
+        unsafe { install(Bridge::<P>::vtable(true), None, P::meta().code) }.unwrap();
+        assert_eq!(outcome(search(&args(None, true), 4, None)), want);
     }
 
     /// An `overflow_site` a table before version 10 cannot have; reading it would fail the run
@@ -3526,7 +3526,6 @@ mod tests {
             edit(unsafe { &mut *vt });
             unsafe { install(vt, None, ModelCode::Library(0)) }.unwrap();
         };
-        let spill = SpillArgs { spill: None, spill_ram: None };
 
         with(&|v| v.fingerprint = Some(zero_fingerprint));
         let msg = panic_of(|| {
@@ -3534,7 +3533,7 @@ mod tests {
         });
         assert!(msg.contains("fingerprint returned 0"), "{msg}");
         // a whole run stops too, rather than merging every state into one key
-        assert!(catch_unwind(AssertUnwindSafe(|| generated::cpu_run::<generated::Models>(&args(None, true), 2, 1 << 16, None, &spill, &CheckpointArgs::default()))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| search(&args(None, true), 2, None))).is_err());
 
         with(&|v| {
             v.fingerprint = None;
@@ -3581,7 +3580,7 @@ mod tests {
     /// A Next Assert after a pruning fault is certain only when the callback places
     /// it in the kept successor's slot
     #[test]
-    fn v14_absent_overflow_next_marks_trace_rebuild_unknown() {
+    fn v14_absent_overflow_next_leaves_the_trace_rebuild_unresolved() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -3680,18 +3679,27 @@ mod tests {
                 traced_ordered: None,
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
-            let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };
-            let err = crate::explore::run::<DynamicSpec<1>>(&args(None, true), 1, &diag, &|| crate::liveness::LiveSpill::auto(None))
-                .expect_err("must stop on invariant Inv");
-            let stopped = err.downcast::<crate::generated::Stopped>().expect("Stopped error");
-            stopped.rebuild
+            type D = DynamicSpec<1>;
+            let args = args(None, true);
+            let failure = generated::parse_inv_failure::<D>(1).unwrap();
+            let stop = Err(crate::bfs::stopped(Cause::Invariant { code: 1, failure }, None));
+            let err = generated::traced::<D>(stop, args.trace, trace::PrunedChecks::Checked, 1, ReplayArgs::of::<D>(&args)).expect_err("must stop on invariant Inv");
+            match err.downcast::<Stopped>() {
+                Ok(stopped) => Ok(stopped.rebuild),
+                Err(err) => Err(err.downcast::<crate::HostStop>().expect("a refusal").recovery),
+            }
         };
 
-        assert_eq!(run_case(14, &[0, 1, 2], Some(overflow_next::<0>)), Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert)));
-        assert_eq!(run_case(14, &[0, 1, 2], Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
-        assert_eq!(run_case(14, &[], None), Some(crate::generated::TraceRebuild::Unknown));
-        assert_eq!(run_case(ABI_VERSION, &[], Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
-        assert_eq!(run_case(ABI_VERSION, &[0, 1, 2], Some(overflow_next::<2>)), None);
+        // whether TLC rebuilds the last step hangs on an error the table cannot place
+        let unsettled = {
+            use warpspec_abi::trace_recovery::{RecoveryPhase, Uncertainty, UnresolvedRecoveryReason};
+            UnresolvedRecoveryReason::Uncertain(RecoveryPhase::FinalActionRebuild, Uncertainty::RaisedClass)
+        };
+        assert_eq!(run_case(14, &[0, 1, 2], Some(overflow_next::<0>)), Ok(Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert))));
+        assert_eq!(run_case(14, &[0, 1, 2], Some(overflow_next::<2>)), Err(Some(unsettled)));
+        assert_eq!(run_case(14, &[], None), Err(Some(unsettled)));
+        assert_eq!(run_case(ABI_VERSION, &[], Some(overflow_next::<2>)), Err(Some(unsettled)));
+        assert_eq!(run_case(ABI_VERSION, &[0, 1, 2], Some(overflow_next::<2>)), Ok(None));
     }
 
     #[test]
