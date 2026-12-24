@@ -1,0 +1,272 @@
+//! The JSON report, whose fields `docs/schema/check-v1.json` lists
+//!
+//! A report starts with no part of an answer. Only [`close_stop`] makes a `"stopped"` one, and it
+//! takes a [`StopTranscript`], so whatever a check had found when it stopped cannot reach it
+use super::render::lines;
+use super::stop::{StopCause, StopExtras};
+use super::transcript::{StopTranscript, check_prints};
+use super::{Answerer, Halt, Output, Started, TraceDisplay, answer::AnswerKind, totals};
+use crate::dispatch::{Engine, Path};
+use serde_json::{Value, json};
+use warpspec_gen::pipeline::types::EncodingLimit;
+
+/// A report that will hold an answer
+pub(super) fn answered<'a>(
+    output: &Output,
+    kind: &AnswerKind,
+    code: u8,
+    prints: impl IntoIterator<Item = &'a Vec<String>>,
+) -> Value {
+    let mut out = envelope(output, kind.as_wire(), code, prints);
+    out["cache"] = cache_entry(output);
+    out
+}
+
+/// A search saved in a checkpoint before it ended
+pub(super) fn paused(output: &Output, code: u8, startup: &[Vec<String>]) -> Value {
+    envelope(output, "paused", code, startup)
+}
+
+/// A model compiled into the cache with no search run
+pub(super) fn built(output: &Output) -> Value {
+    let mut out = envelope(output, "built", 0, []);
+    out["cache"] = cache_entry(output);
+    out
+}
+
+/// A numeral TLC could not read, which it reports as the spec's error
+pub(super) fn number_too_big(
+    output: &Output,
+    code: u8,
+    startup: &[Vec<String>],
+    (site, numeral, message): (&str, &str, &str),
+) -> Value {
+    let mut out = envelope(output, "error", code, startup);
+    out["error"] = json!({"kind":"number_too_big","invariant":null,"message":message,"hint":null,"numeral":numeral,"site":site});
+    out
+}
+
+/// The report of a check that stopped, with only what `transcript` allows it
+pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Value {
+    let stop = &transcript.stop;
+    let (kind, message) = (stop.tag.kind(), stop.message);
+    let (result, halt) = match &stop.cause {
+        StopCause::InvariantLevel(_) => ("error", None),
+        StopCause::NoEngine => ("stopped", Some(Halt::Unsupported(message))),
+        StopCause::Other | StopCause::Config { .. } | StopCause::Encoding { .. } => {
+            ("stopped", Some(Halt::Other(message)))
+        }
+    };
+    let mut out = envelope(output, result, kind.exit_code(), transcript.prints());
+    out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":stop.hint});
+    if let Some(tier0) = halt.and_then(|halt| output.tier0(Some(halt))) {
+        out["tier0"] = tier0;
+    }
+    if let Some(reason) = stop.tag.reason() {
+        out["error"]["reason"] = json!(reason);
+    }
+    match &stop.cause {
+        StopCause::Other | StopCause::NoEngine | StopCause::Config { .. } => {}
+        StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
+        StopCause::Encoding { name, limit } => {
+            let kind = match limit {
+                EncodingLimit::Integer { .. } => "int",
+                EncodingLimit::Sequence { .. } => "seq_len",
+                EncodingLimit::Set { .. } => "set_cap",
+            };
+            out["error"]["invariant"] = Value::Null;
+            out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
+        }
+    }
+    match &transcript.allowed {
+        // the prints of a full table are the envelope's
+        StopExtras::None | StopExtras::FullTable { .. } => {}
+        StopExtras::Checks(checks) => {
+            if let Some(post) =
+                super::render::json::checks(checks.post, check_prints(checks.events))
+            {
+                out["postcondition"] = post;
+            }
+        }
+        StopExtras::Overflow(overflow) => {
+            out["error"]["invariant"] = json!(overflow.name);
+            out["error"]["cause"] = Value::Null;
+            out["compiled_bfs"] = totals::at_stop(&overflow.stats);
+            let display = overflow.display(output);
+            if display == TraceDisplay::Shown {
+                out["trace"] = overflow.path.json["trace"].clone();
+            }
+            omitted(&mut out, display);
+        }
+    }
+    out
+}
+
+/// Notes a trace the report leaves out for its length
+pub(super) fn omitted(out: &mut Value, display: TraceDisplay) {
+    if let Some(why) = display.omitted() {
+        note(out, format!("no counterexample trace: {why}"));
+    }
+}
+
+pub(super) fn note(out: &mut Value, note: impl Into<Value>) {
+    if let Some(notes) = out["notes"].as_array_mut() {
+        notes.push(note.into());
+    }
+}
+
+/// The cache entry an answer's code came from; a stopped check reports none
+fn cache_entry(output: &Output) -> Value {
+    output.cache.as_ref().map_or(Value::Null, |c| {
+        // the pipeline compiles the model on every check, so only its code is ever cached
+        json!({"key":c.key.to_string(),"inputs_hit":false,"hit":c.hit,"dir":c.dir})
+    })
+}
+
+/// Every field a report must have, with how the check ran and no part of an answer
+fn envelope<'a>(
+    output: &Output,
+    result: &str,
+    code: u8,
+    prints: impl IntoIterator<Item = &'a Vec<String>>,
+) -> Value {
+    let mut out = json!({
+        "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
+        "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
+        "backend":null,"cpu_backend":null,"threads":null,"device":null,
+        "stats":null,"stopped_bfs":null,"compiled_bfs":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
+        "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":output.decline,"model":null,
+        "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":null,
+        "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
+        "total_s":output.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
+    });
+    if result != "stopped" {
+        if let Some(tier0) = output.tier0(None) {
+            out["tier0"] = tier0;
+        }
+        out["checkpoint"] = json!(output.checkpoint);
+        if let Some(index) = output.index {
+            out["runner"] = json!({"index":index});
+        }
+        if let Some(liveness) = &output.liveness {
+            out["runner"]["extra"] = json!({"liveness":liveness});
+        }
+    }
+    if let Some(mode) = output.usage_mode {
+        out["mode"] = json!(mode);
+    }
+    if let Some(r) = &output.request {
+        out["spec"] = json!(r.spec);
+        out["cfg"] = json!(r.cfg);
+        out["mode"] = json!(r.mode);
+        out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
+        if output.handles {
+            note(&mut out, "Interned values are held as handles");
+        }
+        if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {
+            note(&mut out, decline.note());
+        }
+        if let Some(Started { path, at, by }) = &output.path {
+            out["timings"]["run_s"] = json!(at.elapsed().as_secs_f64());
+            match by {
+                Answerer::Check => {}
+                // a stopped report takes no answer, the probe's included
+                Answerer::Tier0Probe if result == "stopped" => {}
+                Answerer::Tier0Probe => out["speculative"] = json!("tier0"),
+            }
+            if matches!(path, Path::Device(..) | Path::Compiled(_))
+                && let Some(model) = &output.model
+            {
+                out["model"] = json!(model.summary);
+                out["timings"]["generate_s"] = json!(model.generate.as_secs_f64());
+                out["timings"]["build_s"] = json!(model.build.as_secs_f64());
+            }
+            let cpu = match path {
+                Path::Device(backend, name) => {
+                    out["backend"] = json!(match backend {
+                        crate::device::Backend::Metal => "metal",
+                        crate::device::Backend::Cuda(_) => "gpu",
+                    });
+                    out["device"] = json!(name);
+                    return out;
+                }
+                Path::Compiled(Engine::Jit) => "jit",
+                Path::Compiled(Engine::Rustc) => "rustc",
+                Path::Interpreter => "interp",
+                Path::Fallback(why) => {
+                    note(&mut out, why.as_str());
+                    "interp"
+                }
+            };
+            out["backend"] = json!("cpu");
+            out["cpu_backend"] = json!(cpu);
+            if output.dfid.is_some() {
+                out["threads"] = json!(1);
+                if r.workers > 1 {
+                    note(
+                        &mut out,
+                        "--threads is ignored for DFID, which uses one worker",
+                    );
+                }
+            } else {
+                out["threads"] = json!(r.workers);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{CodeUse, key::Key};
+    use crate::report::{Invocation, stop::StopNotice};
+    use std::time::Instant;
+    use warpspec_abi::wire::{StopDisposition, StopTag};
+
+    /// Every interpreter fallback starts a new path, which drops the entry the JIT recorded,
+    /// and a stopped report names no entry even while the compiled path holds one
+    #[test]
+    fn only_the_answering_path_names_its_cache_entry() {
+        let mut output = Output {
+            json: true,
+            request: Some(Invocation {
+                spec: "S.tla".into(),
+                cfg: "S.cfg".into(),
+                mode: "exhaustive",
+                workers: 1,
+                requested: "CPU (auto)".into(),
+                started: Instant::now(),
+            }),
+            ..Default::default()
+        };
+        let key = "a".repeat(64);
+        output.start(Path::Compiled(Engine::Jit));
+        output.cached(Some(CodeUse {
+            key: Key::parse(&key).unwrap(),
+            hit: true,
+            dir: "/cache/v1/code".into(),
+        }));
+        let answered = |output: &Output| super::answered(output, &AnswerKind::Passed, 0, []);
+        assert_eq!(
+            answered(&output)["cache"],
+            json!({"key":key,"inputs_hit":false,"hit":true,"dir":"/cache/v1/code"})
+        );
+        let stop = StopNotice {
+            tag: StopTag::Reason(StopDisposition::Fault),
+            message: "damaged",
+            hint: None,
+            cause: StopCause::Other,
+        };
+        let transcript = StopTranscript::new(&[], StopExtras::None, stop);
+        let stopped = close_stop(&output, &transcript);
+        assert_eq!(stopped["result"], "stopped");
+        assert_eq!(stopped["cpu_backend"], "jit");
+        assert!(stopped["cache"].is_null(), "{stopped}");
+
+        output.start(Path::Fallback("the JIT runner stopped".into()));
+        let answered = answered(&output);
+        assert_eq!(answered["cpu_backend"], "interp");
+        assert!(answered["cache"].is_null(), "{answered}");
+    }
+}

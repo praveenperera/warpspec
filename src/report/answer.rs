@@ -1,18 +1,16 @@
-//! Publish a result only after the interpreter finishes all checks
-use super::diagnostics::{Diagnostics, WrittenDump};
-use super::totals::{self, Search};
-use super::{Output, Staged, TraceDisplay, lines, stop};
-use serde_json::{Value, json};
-use std::process::ExitCode;
-use warpspec_abi::check_order::CheckMode;
-use warpspec_abi::finalization::OutputEvent;
-use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
+//! What a finished check answers: its verdict, message, exit code and closing totals
+use super::diagnostics::WrittenDump;
+use super::stop::FinalChecks;
+use super::{Output, Staged};
+use serde_json::Value;
+use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
+use warpspec_abi::finalization::{Disposition, FinalizerField, OutputEvent};
 use warpspec_abi::trace_recovery::{
     InvariantSite, RecoveryFailureKind, RecoveryPhase, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_interp::{
-    CheckMessages, FinalReport, InitDiagnostic, InitReported, PostconditionHeld,
-    PostconditionOutcome, Postconditions, PropertyKind, StartupReport, Stats, Stop, Trace, Verdict,
+    CheckMessages, FinalReport, HeldWrite, PendingWrites, PostconditionHeld, PostconditionOutcome,
+    Postconditions, PropertyKind, StartupReport, Stats, Stop, Trace, TraceDump, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -21,74 +19,9 @@ pub(crate) enum Answer {
     Finished(Box<FinalReport>),
 }
 
-/// What TLC met as it rebuilt `trace`'s last step, by its name in `trace_rebuild`; none where
-/// it rebuilt the step, or prints another in its place and goes on
-fn rebuild_error(trace: &Trace) -> Option<&'static str> {
-    let outcome = trace.recovery.as_ref()?.decided.outcome();
-    let TraceRecoveryOutcome::FailedLikeTlc(failure) = outcome else {
-        return None;
-    };
-    if failure.phase() != RecoveryPhase::FinalActionRebuild {
-        return None;
-    }
-    match failure.kind() {
-        RecoveryFailureKind::NullSuccessor => Some("null_successor"),
-        RecoveryFailureKind::RecoveredNull => Some("recovered_null"),
-        RecoveryFailureKind::EvalFault(raised) => Some(raised.as_wire()),
-        RecoveryFailureKind::TooManyNextStates => Some("too_many_next_states"),
-        RecoveryFailureKind::NoMatchingInitialState
-        | RecoveryFailureKind::NoMatchingTransition
-        | RecoveryFailureKind::PrunedByConstraint
-        | RecoveryFailureKind::PrunedSymmetryTwin
-        | RecoveryFailureKind::ActionSplitAmbiguous => None,
-    }
-}
-
-pub(super) fn number_too_big(
-    output: &Output,
-    site: warpspec_interp::NumeralSite,
-    numeral: &str,
-    message: &str,
-    startup: &[Vec<String>],
-) -> ExitCode {
-    use warpspec_interp::NumeralSite;
-    if let Some(tlc) = &output.tlc {
-        return tlc.number_too_big(site, message);
-    }
-    let site = match site {
-        NumeralSite::Spec => "spec",
-        NumeralSite::Cfg => "cfg",
-    };
-    if output.json {
-        let mut out = output.envelope("error", 255, startup);
-        out["error"] = json!({"kind":"number_too_big","invariant":null,"message":message,"hint":null,"numeral":numeral,"site":site});
-        println!("{out}");
-    } else {
-        eprintln!("Error: {message}");
-    }
-    ExitCode::from(255)
-}
-
-/// What TLC reports of a check that evaluated to FALSE. The `_POSSIBLE` one names only the
-/// first predicate no state witnessed
-pub(crate) fn false_check(p: &PostconditionOutcome) -> String {
-    let (name, at) = (&p.name, &p.at);
-    match p.kind {
-        CheckKind::Possible => format!(
-            "The _POSSIBLE predicate {name} at {at} was never witnessed.\n\
-             Others may be unwitnessed too; only witnessed predicates appear with a\n\
-             non-zero count in the record printed above.\n\
-             See https://explain.tlapl.us/possible-conditions for additional details."
-        ),
-        CheckKind::Postcondition | CheckKind::TraceDump => {
-            format!("Postcondition {name} at {at} is false.")
-        }
-    }
-}
-
 impl Answer {
     /// How many states the counterexample has, a lasso's stem and cycle each once
-    fn trace_states(&self) -> u64 {
+    pub(super) fn trace_states(&self) -> u64 {
         let Self::Finished(r) = self else { return 0 };
         match (&r.report.verdict, &r.report.trace) {
             (Verdict::LivenessViolated { lasso, .. }, _) => lasso.stem + lasso.cycle,
@@ -110,37 +43,6 @@ impl Answer {
             Self::Settled(_) => None,
             Self::Finished(r) => r.finalized.alias.as_ref(),
         }
-    }
-
-    fn alias_warnings(&self) -> Vec<String> {
-        use warpspec_interp::DisplayKind;
-        let Some(alias) = self.alias() else {
-            return Vec::new();
-        };
-        let reasons = [
-            (DisplayKind::NonRecord, "is no record"),
-            (DisplayKind::EvalError, "raised an evaluation error"),
-        ];
-        reasons
-            .into_iter()
-            .filter_map(|(kind, reason)| {
-                let states = alias
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| row.kind == kind)
-                    .map(|(i, _)| (i + 1).to_string())
-                    .collect::<Vec<_>>();
-                if states.is_empty() {
-                    return None;
-                }
-                let states = states.join(", ");
-                Some(format!(
-                    "ALIAS {} {reason} on states {states}. These states show their variables.",
-                    alias.name
-                ))
-            })
-            .collect()
     }
 
     pub(crate) fn verdict(&self) -> &Verdict {
@@ -171,60 +73,33 @@ impl Answer {
         }
     }
 
-    pub(crate) fn prints(&self) -> impl Iterator<Item = &Vec<String>> {
-        let (before, replayed) = match self {
-            Self::Settled(r) => (&r.prints, [].as_slice()),
-            Self::Finished(r) => {
-                let report = &r.report;
-                let replayed = init_replay(&report.verdict, report.init_diagnostic.as_ref());
-                (&report.prints, replayed)
-            }
-        };
-        before
-            .iter()
-            .chain(replayed)
-            .chain(self.events().iter().filter_map(printed))
-            .chain(match self {
-                Self::Settled(_) => [].iter(),
-                Self::Finished(r) => r.report.liveness_prints.iter(),
-            })
-    }
-}
-
-/// What Init printed again after it raised, as TLC evaluates it a second time before it reports
-/// the error. A pass that only places a failing check on an initial state repeats prints the
-/// answer has, so those are published once
-pub(crate) fn init_replay<'a>(
-    verdict: &Verdict,
-    diagnostic: Option<&'a InitDiagnostic>,
-) -> &'a [Vec<String>] {
-    let raised = matches!(
-        verdict,
-        Verdict::InitError {
-            at: warpspec_interp::InitStep::Predicate,
-            ..
+    /// What the checks after the search found, for a report of the one that stopped the check
+    pub(super) fn final_checks(&self) -> FinalChecks<'_> {
+        FinalChecks {
+            post: self.post(),
+            events: self.events(),
         }
-    );
-    match diagnostic {
-        Some(
-            InitDiagnostic::Predicate { prints, .. } | InitDiagnostic::Evaluation { prints, .. },
-        ) if raised => prints,
-        Some(
-            InitDiagnostic::Predicate { .. }
-            | InitDiagnostic::Evaluation { .. }
-            | InitDiagnostic::Fingerprint { .. },
-        )
-        | None => &[],
+    }
+
+    /// Each action's counts, when the check was asked for them and searched
+    pub(super) fn coverage(&self) -> Option<&warpspec_interp::CoverageReport> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => r.report.coverage.as_ref(),
+        }
+    }
+
+    pub(super) fn trace_dumps(&self) -> &[TraceDump] {
+        match self {
+            Self::Settled(_) => &[],
+            Self::Finished(r) => &r.finalized.trace_dumps,
+        }
     }
 }
 
-fn printed(event: &OutputEvent<Vec<String>>) -> Option<&Vec<String>> {
-    if let OutputEvent::Print(values) = event {
-        Some(values)
-    } else {
-        None
-    }
-}
+/// The writes a finished check holds, which wait for its transcript: the spec's own and a
+/// simulation's behavior files
+pub(super) type Held = (PendingWrites, Vec<HeldWrite>);
 
 pub(crate) struct Resolved<'a> {
     pub(crate) answer: &'a Answer,
@@ -234,8 +109,10 @@ pub(crate) struct Resolved<'a> {
     pub(crate) warnings: Vec<String>,
     /// How far a trace prints only what each step changed, none for whole states
     pub(crate) diff: Option<Diff>,
-    result: AnswerKind,
-    disposition: Publication<'a>,
+    /// How a search that went on past its failures reports them, none for any other
+    pub(super) continued: Option<ContinueExitPolicy>,
+    pub(super) result: AnswerKind,
+    pub(super) disposition: Publication<'a>,
 }
 
 /// Which states TLC's `-difftrace` prints with only the variables that changed
@@ -277,7 +154,7 @@ pub(super) enum AnswerKind {
 }
 
 impl AnswerKind {
-    fn as_wire(&self) -> &'static str {
+    pub(super) fn as_wire(&self) -> &'static str {
         match self {
             Self::Passed => "ok",
             Self::Violation => "violation",
@@ -287,7 +164,8 @@ impl AnswerKind {
     }
 }
 
-enum Publication<'a> {
+/// What decided the exit code
+pub(super) enum Publication<'a> {
     Primary,
     Postcondition(&'a PostconditionOutcome),
     Resolution(String),
@@ -350,7 +228,22 @@ fn closing_stats(
                 | K::Deadlock => InitTotals::SoFar,
             }
         }
-        _ => InitTotals::SoFar,
+        Verdict::Passed
+        | Verdict::Violated { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::InitError {
+            at: InitStep::Predicate,
+            ..
+        }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. } => InitTotals::SoFar,
     };
     match totals {
         InitTotals::Unknown => return None,
@@ -378,7 +271,7 @@ fn prepare_trace(result: &mut FinalReport, json: bool) -> Result<(), Stop> {
     )
 }
 
-fn has_counterexample(verdict: &Verdict) -> bool {
+pub(super) fn has_counterexample(verdict: &Verdict) -> bool {
     matches!(
         verdict,
         Verdict::Violated { .. }
@@ -400,6 +293,13 @@ fn lacks_final_step(trace: &Trace) -> bool {
                     && matches!(failure.kind(), NullSuccessor | RecoveredNull)
         )
     })
+}
+
+/// Whether `shown` rows are what TLC prints of a trace of `found` states: one for each, or fewer
+/// where TLC could not rebuild the last step. The states without a row stay in the report as
+/// the search found them
+pub(super) fn covers_trace(trace: &Trace, shown: usize, found: usize) -> bool {
+    shown == found || (shown < found && lacks_final_step(trace))
 }
 
 /// Checks that each state has the row TLC prints for it, and gives the JSON states their ALIAS.
@@ -434,14 +334,12 @@ fn prepare_rows(
         }
     } else {
         let trace = trace.ok_or_else(invalid)?;
-        let unrebuilt = lacks_final_step(trace);
-        let states = &mut trace.json["trace"];
-        let found = states.as_array().ok_or_else(invalid)?.len();
-        if scheduled != found && !(unrebuilt && scheduled < found) {
+        let found = trace.json["trace"].as_array().ok_or_else(invalid)?.len();
+        if !covers_trace(trace, scheduled, found) {
             return Err(invalid());
         }
         if json && let Some(rows) = rows {
-            replace_rows(states, rows)?;
+            replace_rows(&mut trace.json["trace"], rows)?;
         }
     }
     Ok(())
@@ -497,11 +395,7 @@ impl VerdictOutcome {
     }
 }
 
-fn outcome(
-    v: &Verdict,
-    mode: CheckMode,
-    policy: Option<warpspec_abi::check_order::ContinueExitPolicy>,
-) -> VerdictOutcome {
+fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> VerdictOutcome {
     use VerdictOutcome as O;
     match v {
         Verdict::NoNextAction => O::answered(
@@ -608,117 +502,12 @@ fn outcome(
     }
 }
 
-pub(super) fn stats(s: &Stats) -> Value {
-    let init = s.init.unwrap_or(warpspec_interp::InitCount {
-        generated: s.generated,
-        distinct: s.distinct,
-    });
-    let rate = |n: u64| (s.seconds > 0.).then_some(n as f64 / s.seconds);
-    json!({"generated":s.generated,"distinct":s.distinct,"depth":s.depth,"queue":s.queue,
-        "init":init.distinct,"init_generated":init.generated,"widest_level":s.widest_level,
-        "seconds":s.seconds,"distinct_per_s":rate(s.distinct),"generated_per_s":rate(s.generated)})
-}
-
-fn error(v: &Verdict, message: &str) -> Value {
-    use warpspec_interp::{CheckError, NextCause};
-    use warpspec_trace::gen_meta::IntError;
-    use warpspec_value::ArithmeticFault;
-    let mut e = json!({"invariant":null,"message":message,"hint":null});
-    let kind = match v {
-        Verdict::NoNextAction => "no_next_action",
-        Verdict::Assumption { .. } => "assumption",
-        Verdict::SpecError { .. } => "spec_evaluation",
-        Verdict::InitError { .. } => "init_evaluation",
-        Verdict::InvariantError { invariant, .. } => {
-            e["invariant"] = json!(invariant);
-            "evaluation"
-        }
-        Verdict::LivenessError { atom, error, .. } => {
-            e["atom"] = json!(atom);
-            if matches!(error, TlcError::Assert(_)) {
-                "liveness_assert"
-            } else {
-                "liveness_evaluation"
-            }
-        }
-        Verdict::InitTemporalError { atom, .. } => {
-            e["invariant"] = json!(atom);
-            "temporal_evaluation"
-        }
-        Verdict::TemporalError { property, .. } => {
-            e["property"] = json!(property);
-            "temporal_evaluation"
-        }
-        Verdict::InitPropertyError { atom, .. } => {
-            e["property"] = json!(atom);
-            "property_evaluation"
-        }
-        Verdict::ActionPropertyError {
-            cause, property, ..
-        } => {
-            e["property"] = json!(property);
-            if cause.raised() == warpspec_abi::RaisedKind::Assert {
-                "action_property_assert"
-            } else {
-                "action_property_evaluation"
-            }
-        }
-        Verdict::NextError {
-            action,
-            cause,
-            message,
-            ..
-        } => {
-            e["action"] = json!(action);
-            if let CheckError::Raised(TlcError::Overflow(detail)) = message {
-                e["site"] = json!("next");
-                if let Some(IntError::Overflow { computing }) = IntError::parse(detail) {
-                    e["computing"] = json!(computing);
-                }
-            }
-            match cause {
-                NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
-                NextCause::Composed => "composed_evaluation",
-                NextCause::Incomplete => "incomplete_successor",
-                NextCause::Overflow | NextCause::ConstraintOverflow(_) => "int_overflow",
-                NextCause::Module | NextCause::ConstraintModule(_)
-                    if matches!(
-                        message,
-                        CheckError::Raised(TlcError::Arithmetic(ArithmeticFault::InvalidPower, _))
-                    ) =>
-                {
-                    e["site"] = json!("next");
-                    "int_error"
-                }
-                NextCause::Eval
-                | NextCause::Module
-                | NextCause::ConstraintNotBoolean(_)
-                | NextCause::ConstraintEval(_)
-                | NextCause::ConstraintModule(_) => "next_evaluation",
-            }
-        }
-        Verdict::Passed
-        | Verdict::Violated { .. }
-        | Verdict::Deadlock
-        | Verdict::PropertyViolated { .. }
-        | Verdict::LivenessViolated { .. }
-        | Verdict::Continued(_) => unreachable!(),
-    };
-    e["kind"] = json!(kind);
-    e
-}
-
-fn resolution(name: &str, failure: warpspec_abi::finalization::ResolutionFailure) -> String {
+pub(super) fn resolution(
+    name: &str,
+    failure: warpspec_abi::finalization::ResolutionFailure,
+) -> String {
     let (before, after) = failure.message_parts(FinalizerField::Postcondition);
     format!("{before}{name}{after}")
-}
-
-fn check_name(kind: CheckKind) -> &'static str {
-    match kind {
-        CheckKind::TraceDump => "trace_dump",
-        CheckKind::Possible => "possible",
-        CheckKind::Postcondition => "postcondition",
-    }
 }
 
 /// What a check that startup settled would report, for a run that has no answer of its own to give
@@ -734,7 +523,21 @@ pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
 }
 
 impl Answer {
-    fn resolve(&self, output: &Output) -> Result<Resolved<'_>, String> {
+    /// Checks that the counterexample's states and rows agree, before any row is shown or any
+    /// write is made, and gives up the writes the check holds. `aliased` gives the JSON states
+    /// their ALIAS
+    pub(super) fn prepare(&mut self, aliased: bool) -> Result<Option<Held>, Stop> {
+        let Self::Finished(r) = self else {
+            return Ok(None);
+        };
+        prepare_trace(r, aliased)?;
+        let writes = std::mem::take(&mut r.report.pending_writes);
+        let walks = r.simulation.as_mut();
+        let files = walks.map(|s| std::mem::take(&mut s.files));
+        Ok(Some((writes, files.unwrap_or_default())))
+    }
+
+    pub(super) fn resolve(&self, output: &Output) -> Result<Resolved<'_>, String> {
         let (mut code, mut result, message) =
             match outcome(self.verdict(), output.check_mode(), output.continued) {
                 VerdictOutcome::Answered {
@@ -814,173 +617,17 @@ impl Answer {
             disposition,
             stats,
             warnings: warnings(messages),
-            diff: None,
+            continued: output.continued,
+            diff: output
+                .diff_trace
+                .then(|| Diff::of(self.verdict(), output.dfid.is_some()))
+                .flatten(),
         })
-    }
-
-    fn post_json(&self) -> Option<Value> {
-        let error = match self.post() {
-            Postconditions::NotRun | Postconditions::None => return None,
-            Postconditions::Unresolved { name, failure, .. } => Some(resolution(name, *failure)),
-            Postconditions::OverIncompleteInit => {
-                Some("postcondition over incomplete Init".to_owned())
-            }
-            Postconditions::Ran { .. } => self.post().refusal().map(str::to_owned),
-        };
-        let checked: Vec<_> = self.checks().iter().map(|p| {
-            let (held, detail) = match &p.held {
-                PostconditionHeld::True => ("true", None),
-                PostconditionHeld::False => ("false", None),
-                PostconditionHeld::Failed {message,..} => ("failed", Some(message.to_string())),
-                PostconditionHeld::Refused(why) => ("refused", Some(why.clone())),
-            };
-            json!({"name":p.name,"location":p.at,"kind":check_name(p.kind),"outcome":held,"message":detail})
-        }).collect();
-        let prints = self
-            .events()
-            .iter()
-            .skip_while(|e| !matches!(e, OutputEvent::Checking))
-            .filter_map(printed);
-        Some(json!({"checked":checked,"printed":lines(prints),"error":error}))
-    }
-
-    pub(super) fn settle(
-        mut self,
-        output: &Output,
-        startup: Vec<Vec<String>>,
-        effects: &super::CheckEffects,
-        state_dump: Option<Staged>,
-    ) -> ExitCode {
-        if let Self::Finished(report) = &mut self
-            && let Err(error) = prepare_trace(report, output.json && !output.no_trace)
-        {
-            return stop::show(output, error, startup, None);
-        }
-        let writes = match &mut self {
-            Self::Settled(_) => None,
-            Self::Finished(r) => Some((
-                std::mem::take(&mut r.report.pending_writes),
-                r.simulation
-                    .as_mut()
-                    .map(|s| std::mem::take(&mut s.files))
-                    .unwrap_or_default(),
-            )),
-        };
-        // TLC reports a counterexample file it cannot write as a failed POSTCONDITION, which
-        // only its own message stream shows
-        if output.tlc.is_none()
-            && let Some(file) = self
-                .checks()
-                .iter()
-                .find(|p| p.kind == CheckKind::TraceDump)
-        {
-            let why = match &file.held {
-                PostconditionHeld::Failed { message } => message.to_string(),
-                _ => "its TLA+ module could not be written".into(),
-            };
-            let why = why.lines().last().unwrap_or_default();
-            return stop::fault(
-                output,
-                format!("cannot write the counterexample: {why}"),
-                &startup,
-            );
-        }
-        let mut resolved = match self.resolve(output) {
-            Ok(a) => a,
-            Err(why) => {
-                return stop::show(
-                    output,
-                    Stop::Unsupported(why),
-                    startup,
-                    if output.json { self.post_json() } else { None },
-                );
-            }
-        };
-        if output.diff_trace {
-            resolved.diff = Diff::of(self.verdict(), output.dfid.is_some());
-        }
-        let transcript = match output
-            .tlc
-            .as_ref()
-            .map(|tlc| tlc.prepare(&resolved))
-            .transpose()
-        {
-            Ok(transcript) => transcript,
-            Err(error) => return stop::fault(output, error, &startup),
-        };
-        let display = output.trace_display(self.trace_states());
-        let trace = if output.tlc.is_none()
-            && !output.json
-            && display == TraceDisplay::Shown
-            && (self.alias().is_some()
-                || has_counterexample(self.verdict())
-                || self.simulation().is_some())
-        {
-            match crate::tlc::tool::check_trace(&resolved) {
-                Ok(emit) => Some(emit),
-                Err(error) => return stop::fault(output, error, &startup),
-            }
-        } else {
-            None
-        };
-        let commit = || match writes {
-            Some((writes, files)) => effects.commit(writes, files).map_err(|e| {
-                std::io::Error::other(format!("cannot commit the check's writes: {e}"))
-            }),
-            None => Ok(()),
-        };
-        let finish = || match &transcript {
-            Some(t) => t.commit_user(commit),
-            None => commit(),
-        };
-        let dump = match self.commit_dump(state_dump, finish) {
-            Ok(dump) => dump,
-            Err(error) => return stop::fault(output, error.to_string(), &startup),
-        };
-        if let Some(transcript) = transcript {
-            return transcript.emit();
-        }
-        if !output.json
-            && let Some(sim) = self.simulation()
-        {
-            super::simulate::text(output, sim, resolved.code);
-        }
-        let diagnostics = Diagnostics {
-            coverage: self.coverage(),
-            dump,
-            traces: match &self {
-                Self::Settled(_) => &[],
-                Self::Finished(r) => &r.finalized.trace_dumps,
-            },
-        };
-        if let Some(emit) = trace {
-            for warning in self.alias_warnings() {
-                println!("Warning: {warning}");
-            }
-            emit();
-            diagnostics.text();
-        } else if output.json {
-            let mut out = resolved.json(output);
-            diagnostics.json(&mut out);
-            println!("{out}");
-        } else {
-            resolved.text(output);
-            diagnostics.text();
-        }
-        ExitCode::from(resolved.code)
-    }
-
-    /// Each action's counts, when the check was asked for them and searched
-    pub(crate) fn coverage(&self) -> Option<&warpspec_interp::CoverageReport> {
-        match self {
-            Self::Settled(_) => None,
-            Self::Finished(r) => r.report.coverage.as_ref(),
-        }
     }
 
     /// Puts the finished state dump at its destination, empty where the check ended before
     /// its search
-    fn commit_dump(
+    pub(super) fn commit_dump(
         &self,
         staged: Option<Staged>,
         finish: impl FnOnce() -> std::io::Result<()>,
@@ -1021,177 +668,12 @@ impl Resolved<'_> {
             None
         }
     }
-
-    fn json(&self, output: &Output) -> Value {
-        let a = self.answer;
-        let mut out = output.envelope(self.result.as_wire(), self.code, a.prints());
-        if let Answer::Finished(r) = a
-            && let Some(sym) = &r.report.under_symmetry
-        {
-            out["symmetry_liveness"] =
-                json!({"mode":"unreduced", "sound":true, "tableau_properties":sym.tableau});
-        }
-        out["cache"] = output.cache_entry();
-        if let Some(sim) = a.simulation() {
-            super::simulate::attach(&mut out, sim);
-        }
-        let setup = match a {
-            Answer::Settled(r) => &r.notes,
-            Answer::Finished(r) => &r.report.notes,
-        };
-        out["notes"].as_array_mut().unwrap().extend(
-            setup
-                .iter()
-                .chain(&self.warnings)
-                .cloned()
-                .map(Value::String),
-        );
-        if let Some(post) = a.post_json() {
-            out["postcondition"] = post;
-        }
-        if let Some(alias) = a.alias() {
-            out["alias"] = json!({"name":alias.name,"error":null,"warnings":a.alias_warnings()});
-        }
-        let v = a.verdict();
-        if let Some(s) = &self.stats {
-            out["timings"]["search_s"] = json!(s.seconds);
-        }
-        match &self.disposition {
-            Publication::Resolution(why) => {
-                out["error"] =
-                    json!({"kind":"spec_evaluation","message":why,"invariant":null,"hint":null});
-            }
-            Publication::Postcondition(check) => {
-                out["violation"] = json!({"kind":check_name(check.kind),"property":check.name});
-            }
-            Publication::Primary => {}
-        }
-        if let Some(s) = &self.stats {
-            totals::write(&mut out, output, v, s);
-            if let Some(dfid) = output.dfid {
-                out["stats"]["dfid"] = dfid.json(self, s);
-            }
-        }
-        if let Verdict::Continued(items) = v {
-            super::continued::json(&mut out, items, output, &self.message, Search::of(v));
-            return out;
-        }
-        let display = output.trace_display(a.trace_states());
-        if let Some(why) = display.omitted() {
-            out["notes"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(format!("no counterexample trace: {why}")));
-        }
-        if output.continued.is_some() && matches!(v, Verdict::Passed) {
-            out["violations"] = json!([]);
-        }
-        if !matches!(self.disposition, Publication::Postcondition(_)) {
-            if self.result == AnswerKind::Error && matches!(self.disposition, Publication::Primary)
-            {
-                out["error"] = error(v, &self.message);
-            }
-            if let Verdict::Violated { invariant } = v {
-                out["violation"] = json!({"property":invariant});
-            }
-            if let Verdict::PropertyViolated { kind, property } = v {
-                out["violation"] = json!({"kind":kind.name(),"property":property});
-            }
-            // TLC's second pass over Init reports a false check past the atom's error
-            if let Verdict::InitTemporalError {
-                reported: Some(check),
-                ..
-            } = v
-            {
-                out["violation"] = match check {
-                    InitReported::Invariant(name) => json!({"property":name}),
-                    InitReported::Property(name) => {
-                        json!({"kind":PropertyKind::Initial.name(),"property":name})
-                    }
-                };
-            }
-            if let Verdict::LivenessViolated { property, lasso } = v {
-                out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
-                if display == TraceDisplay::Shown {
-                    out["lasso_trace"] = lasso.json.clone();
-                }
-            }
-        }
-        if let Answer::Finished(r) = a
-            && let Some(t) = &r.report.trace
-        {
-            if display == TraceDisplay::Shown {
-                out["trace"] = t.json["trace"].clone();
-            }
-            // what TLC printed is part of the answer whether or not the trace is shown
-            if let Some(met) = rebuild_error(t) {
-                out["trace_rebuild"] = json!(met);
-            }
-        }
-        out
-    }
-
-    fn text(&self, output: &Output) {
-        let a = self.answer;
-        for p in a.prints() {
-            println!("{}", warpspec_interp::print_text(p));
-        }
-        if output.dfid.is_some() && !output.quiet {
-            println!("Running depth-first search on the CPU (1 thread).");
-        }
-        if let Verdict::Continued(items) = a.verdict() {
-            super::continued::text(items, output, Search::of(a.verdict()));
-        } else if (output.dfid.is_none() && matches!(self.disposition, Publication::Primary))
-            || !matches!(a.verdict(), Verdict::Passed)
-        {
-            println!("{}", self.message);
-        }
-        let display = output.trace_display(a.trace_states());
-        if let Some(why) = display.omitted() {
-            println!("No counterexample trace: {why}.");
-        } else if display == TraceDisplay::Shown
-            && let Answer::Finished(r) = a
-        {
-            if let Verdict::LivenessViolated { lasso, .. } = a.verdict() {
-                println!("{}", lasso.text);
-            }
-            if let Some(t) = &r.report.trace {
-                println!("{}", t.text);
-            }
-        }
-        if let Some(why) = self.resolution_error() {
-            println!("{why}");
-        }
-        for p in a.checks() {
-            match &p.held {
-                PostconditionHeld::True | PostconditionHeld::Refused(_) => {}
-                PostconditionHeld::False => println!("{}", false_check(p)),
-                PostconditionHeld::Failed { message, .. } => println!(
-                    "Evaluating postcondition {} at {} failed.\n{message}",
-                    p.name, p.at
-                ),
-            }
-        }
-        if let Some(s) = &self.stats {
-            if let Some(dfid) = output.dfid {
-                return dfid.totals(self, s);
-            }
-            println!(
-                "{} states generated, {} distinct states found, {} states left on queue.",
-                s.generated, s.distinct, s.queue
-            );
-            if output.continued.is_some() {
-                println!(
-                    "The depth of the complete state graph search is {}.",
-                    s.depth
-                );
-            }
-        }
-    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use warpspec_abi::check_order::KeepCallStack;
     use warpspec_interp::CheckError;
     use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt, NextCause, TableauError};
@@ -1310,7 +792,10 @@ mod tests {
                 text: "raw".into(),
                 json: json!({"trace":[state(0), state(1)]}),
             };
-            assert_eq!(rebuild_error(&trace), Some(name));
+            assert_eq!(
+                crate::report::render::json::rebuild_error(&trace),
+                Some(name)
+            );
             let original = trace.clone();
             let mut rows = |alias, scheduled| {
                 let done = prepare_rows(

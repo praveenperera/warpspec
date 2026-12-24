@@ -1,27 +1,80 @@
 //! Stops start with an empty report, never a partially published answer
-use super::{Declined, Halt, Output, Stage, Unanswered};
-use serde_json::{Value, json};
+use super::transcript::StopTranscript;
+use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
 use std::process::ExitCode;
 use warpspec_abi::{
+    finalization::OutputEvent,
     stop::StopKind,
     wire::{StopDisposition, StopTag},
 };
 use warpspec_gen::pipeline::types::EncodingLimit;
-use warpspec_interp::Stop;
+use warpspec_interp::{Postconditions, Stop};
+use warpspec_syntax::cfg::ErrorKind;
+
+/// Why a check stopped
+pub(crate) struct StopNotice<'a> {
+    pub(crate) tag: StopTag,
+    pub(crate) message: &'a str,
+    pub(super) hint: Option<&'a str>,
+    pub(crate) cause: StopCause<'a>,
+}
+
+/// What a stop is about where its tag does not say
+pub(crate) enum StopCause<'a> {
+    Other,
+    /// The interpreter ran once the compiler declined the spec, and does not support it either
+    NoEngine,
+    /// This INVARIANT is a temporal formula
+    InvariantLevel(&'a str),
+    Config {
+        fault: ConfigFault,
+        /// The constant-level INVARIANTs TLC warned of before it stopped
+        warned: &'a [String],
+    },
+    /// The value `name` left the compiled encoding
+    Encoding {
+        name: &'a str,
+        limit: EncodingLimit,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigFault {
+    /// A check the cfg names is a constant formula that cannot be checked
+    ConstantCheck,
+    MissingNext,
+    /// The file itself could not be read as a cfg
+    File(ErrorKind),
+    Other,
+}
+
+/// The evidence a stopped check may show beside why it stopped, which is never an answer's
+pub(super) enum StopExtras<'a> {
+    None,
+    /// The `_POSSIBLE` predicates and POSTCONDITIONs, one of which stopped the check
+    Checks(FinalChecks<'a>),
+    /// How far a compiled search came and the path it reached
+    Overflow(&'a Overflow),
+    /// Everything a search that filled its table had printed, startup's prints first
+    FullTable {
+        printed: &'a [Vec<String>],
+    },
+}
+
+/// What the checks after the search found and printed
+#[derive(Clone, Copy)]
+pub(super) struct FinalChecks<'a> {
+    pub(super) post: &'a Postconditions,
+    pub(super) events: &'a [OutputEvent<Vec<String>>],
+}
 
 pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
-    let _ = publish(
-        &Output {
-            json: true,
-            usage_mode: mode,
-            ..Default::default()
-        },
-        StopTag::Kind(StopKind::Usage),
-        message,
-        None,
-        &[],
-        Evidence::None,
-    );
+    let output = Output {
+        json: true,
+        usage_mode: mode,
+        ..Default::default()
+    };
+    let _ = unstarted(&output, message, None);
 }
 
 impl Output {
@@ -29,9 +82,7 @@ impl Output {
     /// the spec
     pub(crate) fn built(self) -> ExitCode {
         if self.json {
-            let mut out = self.envelope("built", 0, []);
-            out["cache"] = self.cache_entry();
-            println!("{out}");
+            println!("{}", super::draft::built(&self));
         } else {
             let kept = match &self.cache {
                 Some(_) => "",
@@ -43,16 +94,43 @@ impl Output {
     }
 }
 
-/// A check stopped before it began, on how it was run rather than on its spec
-pub(super) fn unstarted(output: &Output, message: &str, hint: Option<&str>) -> ExitCode {
+/// Publishes a stop that has nothing to show but what startup printed and why it stopped
+fn plain(
+    output: &Output,
+    tag: StopTag,
+    message: &str,
+    hint: Option<&str>,
+    startup: &[Vec<String>],
+    cause: StopCause<'_>,
+) -> ExitCode {
     publish(
         output,
-        StopTag::Kind(StopKind::Usage),
-        message,
-        hint,
-        &[],
-        Evidence::None,
+        startup,
+        StopExtras::None,
+        StopNotice {
+            tag,
+            message,
+            hint,
+            cause,
+        },
     )
+}
+
+fn publish(
+    output: &Output,
+    startup: &[Vec<String>],
+    allowed: StopExtras<'_>,
+    stop: StopNotice<'_>,
+) -> ExitCode {
+    output
+        .renderer()
+        .stop(&StopTranscript::new(startup, allowed, stop))
+}
+
+/// A check stopped before it began, on how it was run rather than on its spec
+pub(super) fn unstarted(output: &Output, message: &str, hint: Option<&str>) -> ExitCode {
+    let tag = StopTag::Kind(StopKind::Usage);
+    plain(output, tag, message, hint, &[], StopCause::Other)
 }
 
 /// A failed check operation never inherits the backend's refusal or any search evidence
@@ -61,14 +139,9 @@ pub(super) fn fault(
     error: impl std::fmt::Display,
     startup: &[Vec<String>],
 ) -> ExitCode {
-    publish(
-        output,
-        StopTag::Reason(StopDisposition::Fault),
-        &error.to_string(),
-        None,
-        startup,
-        Evidence::None,
-    )
+    let tag = StopTag::Reason(StopDisposition::Fault);
+    let error = error.to_string();
+    plain(output, tag, &error, None, startup, StopCause::Other)
 }
 
 /// The message of a check the interpreter cannot take over for `reason`, once the compiled
@@ -80,55 +153,67 @@ pub(crate) fn uncompiled(reason: &str, why: &str) -> String {
 /// The stop of a check no engine answered once the compiler declined it
 pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>]) -> ExitCode {
     let Declined { why, interpreter } = stop;
-    let (message, evidence) = match &interpreter {
-        Some(Unanswered::Refused(reason)) => (uncompiled(reason, &why), Evidence::Unsupported),
-        Some(Unanswered::Barred(reason)) => (uncompiled(reason, &why), Evidence::None),
-        None => (why, Evidence::None),
+    let (message, cause) = match &interpreter {
+        Some(Unanswered::Refused(reason)) => (uncompiled(reason, &why), StopCause::NoEngine),
+        Some(Unanswered::Barred(reason)) => (uncompiled(reason, &why), StopCause::Other),
+        None => (why, StopCause::Other),
     };
-    publish(
-        output,
-        StopTag::Declined,
-        &message,
-        output.hint,
-        startup,
-        evidence,
-    )
+    let tag = StopTag::Declined;
+    plain(output, tag, &message, output.hint, startup, cause)
+}
+
+pub(super) fn encoding(
+    output: &Output,
+    startup: &[Vec<String>],
+    name: &str,
+    limit: EncodingLimit,
+) -> ExitCode {
+    let tag = StopTag::Kind(StopKind::EncodingOverflow);
+    let message = format!("Encoding overflow: {name} {limit}");
+    let cause = StopCause::Encoding { name, limit };
+    plain(output, tag, &message, None, startup, cause)
 }
 
 pub(super) fn show(
     output: &Output,
-    stop: Stop,
-    startup: Vec<Vec<String>>,
-    post: Option<Value>,
+    stop: &Stop,
+    startup: &[Vec<String>],
+    allowed: StopExtras<'_>,
 ) -> ExitCode {
-    shown(output, stop, startup, &[], post)
+    shown(output, stop, startup, &[], allowed)
 }
 
 /// [`show`], once startup printed `startup` and warned of the constant-level INVARIANTs
 /// `warned`, which TLC's message stream shows before a stop on the cfg
-fn shown(
+fn shown<'a>(
     output: &Output,
-    stop: Stop,
-    startup: Vec<Vec<String>>,
+    stop: &'a Stop,
+    startup: &[Vec<String>],
     warned: &[String],
-    post: Option<Value>,
+    mut allowed: StopExtras<'a>,
 ) -> ExitCode {
-    let message = stop.message().into_owned();
-    let (mut tag, prints) = match stop {
+    let message = stop.message();
+    let config = |fault| {
+        (
+            StopTag::Kind(StopKind::Config),
+            StopCause::Config { fault, warned },
+        )
+    };
+    let (mut tag, cause) = match stop {
         Stop::Startup {
             stop,
             prints,
             warned,
-        } => return shown(output, *stop, prints, &warned, post),
-        Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), startup),
+        } => return shown(output, stop, prints, warned, allowed),
+        Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
-            return publish(
+            return plain(
                 output,
                 StopTag::Kind(StopKind::InvariantLevel),
                 &message,
                 Some("Check temporal formulas with PROPERTY."),
-                &startup,
-                Evidence::Invariant(name),
+                startup,
+                StopCause::InvariantLevel(name),
             );
         }
         Stop::Unsupported(_) => {
@@ -137,39 +222,27 @@ fn shown(
                 Stage::Startup => StopTag::Declined,
                 Stage::Options | Stage::Search => StopTag::Reason(StopDisposition::Unsupported),
             };
-            (tag, startup)
+            (tag, StopCause::Other)
         }
-        Stop::MaybeEval(_) => (StopTag::Reason(StopDisposition::Unsettled), startup),
-        Stop::Spec(_) => (StopTag::Kind(StopKind::Spec), startup),
+        Stop::MaybeEval(_) => (
+            StopTag::Reason(StopDisposition::Unsettled),
+            StopCause::Other,
+        ),
+        Stop::Spec(_) => (StopTag::Kind(StopKind::Spec), StopCause::Other),
         Stop::NumberTooBig { site, numeral } => {
-            return super::answer::number_too_big(output, site, &numeral, &message, &startup);
+            return output
+                .renderer()
+                .number_too_big(*site, numeral, &message, startup);
         }
-        Stop::ConstantCheck { .. } => {
-            if let Some(tlc) = &output.tlc {
-                return tlc.configuration(2230, &message, &startup, warned);
-            }
-            (StopTag::Kind(StopKind::Config), startup)
+        Stop::ConstantCheck { .. } => config(ConfigFault::ConstantCheck),
+        Stop::MissingNext => config(ConfigFault::MissingNext),
+        Stop::ConfigFile(kind, _) => config(ConfigFault::File(*kind)),
+        Stop::Config(_) => config(ConfigFault::Other),
+        Stop::TableFull(p) => {
+            allowed = StopExtras::FullTable { printed: &p.prints };
+            (StopTag::Kind(StopKind::Capacity), StopCause::Other)
         }
-        Stop::MissingNext => {
-            if let Some(tlc) = &output.tlc {
-                return tlc.configuration(2232, &message, &startup, warned);
-            }
-            (StopTag::Kind(StopKind::Config), startup)
-        }
-        Stop::ConfigFile(kind, _) => {
-            if let Some(tlc) = &output.tlc {
-                return tlc.config_error(kind, &message);
-            }
-            (StopTag::Kind(StopKind::Config), startup)
-        }
-        Stop::Config(_) => {
-            if let Some(tlc) = &output.tlc {
-                return tlc.configuration(5002, &message, &startup, warned);
-            }
-            (StopTag::Kind(StopKind::Config), startup)
-        }
-        Stop::TableFull(p) => (StopTag::Kind(StopKind::Capacity), p.prints),
-        Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), startup),
+        Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), StopCause::Other),
     };
     let mut hint = output.hint;
     if tag.reason() == Some(StopDisposition::Unsupported)
@@ -180,107 +253,21 @@ fn shown(
     }
     publish(
         output,
-        tag,
-        &message,
-        hint,
-        &prints,
-        post.map_or(Evidence::None, Evidence::Post),
-    )
-}
-
-fn publish(
-    output: &Output,
-    tag: StopTag,
-    message: &str,
-    hint: Option<&str>,
-    prints: &[Vec<String>],
-    evidence: Evidence,
-) -> ExitCode {
-    if let Some(tlc) = &output.tlc {
-        return tlc.stop(tag, message, prints);
-    }
-    let kind = tag.kind();
-    if output.json {
-        let result = if matches!(evidence, Evidence::Invariant(_)) {
-            "error"
-        } else {
-            "stopped"
-        };
-        let mut out = output.envelope(result, kind.exit_code(), prints);
-        out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
-        let halt = match evidence {
-            Evidence::Unsupported => Halt::Unsupported(message),
-            _ => Halt::Other(message),
-        };
-        if result == "stopped"
-            && let Some(tier0) = output.tier0(Some(halt))
-        {
-            out["tier0"] = tier0;
-        }
-        if let Some(reason) = tag.reason() {
-            out["error"]["reason"] = json!(reason);
-        }
-        match evidence {
-            Evidence::None | Evidence::Unsupported => {}
-            Evidence::Invariant(name) => out["error"]["invariant"] = json!(name),
-            Evidence::Post(post) => out["postcondition"] = post,
-            Evidence::Overflow(overflow) => overflow.write(output, &mut out),
-            Evidence::Encoding { name, limit } => {
-                let kind = match limit {
-                    EncodingLimit::Integer { .. } => "int",
-                    EncodingLimit::Sequence { .. } => "seq_len",
-                    EncodingLimit::Set { .. } => "set_cap",
-                };
-                out["error"]["invariant"] = Value::Null;
-                out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
-            }
-        }
-        println!("{out}");
-    } else {
-        for p in prints {
-            println!("{}", warpspec_interp::print_text(p));
-        }
-        eprintln!("{}: {message}", tag.as_wire());
-        if let Some(hint) = hint {
-            eprintln!("hint: {hint}");
-        }
-    }
-    ExitCode::from(kind.exit_code())
-}
-
-enum Evidence {
-    Invariant(String),
-    None,
-    /// The interpreter ran once the compiler declined the spec, and does not support it either
-    Unsupported,
-    Post(Value),
-    Overflow(Overflow),
-    Encoding {
-        name: String,
-        limit: EncodingLimit,
-    },
-}
-
-pub(super) fn encoding(
-    output: &Output,
-    startup: &[Vec<String>],
-    name: String,
-    limit: EncodingLimit,
-) -> ExitCode {
-    publish(
-        output,
-        StopTag::Kind(StopKind::EncodingOverflow),
-        &format!("Encoding overflow: {name} {limit}"),
-        None,
         startup,
-        Evidence::Encoding { name, limit },
+        allowed,
+        StopNotice {
+            tag,
+            message: &message,
+            hint,
+            cause,
+        },
     )
 }
 
 pub(crate) struct Overflow {
-    name: String,
-    stats: warpspec_interp::Stats,
-    path: warpspec_trace::Rendered,
+    pub(super) name: String,
+    pub(super) stats: warpspec_interp::Stats,
+    pub(super) path: warpspec_trace::Rendered,
 }
 
 /// The path to a state whose invariant left the compiled encoding, as the runner's claim
@@ -346,32 +333,20 @@ pub(crate) fn overflow(
 }
 
 impl Overflow {
-    pub(super) fn publish(self, output: &Output, startup: Vec<Vec<String>>) -> ExitCode {
-        let message = format!("Encoding overflow evaluating invariant {}", self.name);
-        if output.tlc.is_none() && !output.json && !output.no_trace {
-            for p in startup {
-                println!("{}", warpspec_interp::print_text(&p));
-            }
-            eprint!("{}", self.path.text);
-            return ExitCode::from(StopKind::EncodingOverflow.exit_code());
-        }
-        publish(
-            output,
-            StopTag::Kind(StopKind::EncodingOverflow),
-            &message,
-            None,
-            &startup,
-            Evidence::Overflow(self),
-        )
+    pub(super) fn publish(&self, output: &Output, startup: &[Vec<String>]) -> ExitCode {
+        let stop = StopNotice {
+            tag: StopTag::Kind(StopKind::EncodingOverflow),
+            message: &format!("Encoding overflow evaluating invariant {}", self.name),
+            hint: None,
+            cause: StopCause::Other,
+        };
+        publish(output, startup, StopExtras::Overflow(self), stop)
     }
 
-    fn write(self, output: &Output, out: &mut Value) {
-        out["error"]["invariant"] = json!(self.name);
-        out["error"]["cause"] = Value::Null;
-        out["compiled_bfs"] = super::totals::at_stop(&self.stats);
-        if !output.no_trace {
-            out["trace"] = self.path.json["trace"].clone();
-        }
+    /// How the path to the state is shown
+    pub(super) fn display(&self, output: &Output) -> TraceDisplay {
+        let states = self.path.json["trace"].as_array().map_or(0, Vec::len);
+        output.trace_display(states as u64)
     }
 }
 
@@ -379,6 +354,7 @@ impl Overflow {
 mod tests {
     use super::*;
     use crate::report::Completion;
+    use serde_json::{Value, json};
 
     #[test]
     fn json_and_tlc_publish_the_same_stop() {
@@ -453,6 +429,51 @@ mod tests {
                 line,
                 format!("{tag}: {}", error["message"].as_str().unwrap())
             );
+        }
+    }
+
+    #[test]
+    fn an_overflow_path_past_the_trace_limit_is_left_out() {
+        const CHILD: &str = "WARPSPEC_TEST_OVERFLOW_TRACE_LIMIT";
+        let state = |n: u64| json!({"state":n,"action":null,"vars":{"x":n},"tla":{"x":"0"}});
+        if let Ok(limit) = std::env::var(CHILD) {
+            let output = Output {
+                json: true,
+                trace_limit: Some(limit.parse().unwrap()),
+                ..Default::default()
+            };
+            let run = Ok(Completion::Overflow(Overflow {
+                name: "Inv".into(),
+                stats: Default::default(),
+                path: warpspec_trace::Rendered {
+                    text: String::new(),
+                    json: json!({"trace":[state(1), state(2)]}),
+                },
+            }));
+            let effects = crate::dispatch::CheckEffects::new().unwrap();
+            assert_eq!(output.show(run, vec![], &effects), ExitCode::FAILURE);
+            return;
+        }
+        let test = "report::stop::tests::an_overflow_path_past_the_trace_limit_is_left_out";
+        let why = "no counterexample trace: trace exceeds --trace-limit";
+        for (limit, trace, notes) in [
+            ("2", json!([state(1), state(2)]), json!([])),
+            ("1", Value::Null, json!([why])),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, limit)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            let report: Value = text
+                .lines()
+                .find_map(|line| serde_json::from_str(&line[line.find('{')?..]).ok())
+                .unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(report["error"]["kind"], "encoding_overflow", "{report}");
+            assert_eq!(report["trace"], trace, "{report}");
+            assert_eq!(report["notes"], notes, "{report}");
         }
     }
 }

@@ -40,6 +40,18 @@ impl Search {
     }
 }
 
+/// The totals of a search that ended as it reports them
+fn finished(s: &Stats) -> Value {
+    let init = s.init.unwrap_or(warpspec_interp::InitCount {
+        generated: s.generated,
+        distinct: s.distinct,
+    });
+    let rate = |n: u64| (s.seconds > 0.).then_some(n as f64 / s.seconds);
+    json!({"generated":s.generated,"distinct":s.distinct,"depth":s.depth,"queue":s.queue,
+        "init":init.distinct,"init_generated":init.generated,"widest_level":s.widest_level,
+        "seconds":s.seconds,"distinct_per_s":rate(s.distinct),"generated_per_s":rate(s.generated)})
+}
+
 /// The totals of a search a failure stopped, with `init` null while Init was not done
 pub(super) fn at_stop(s: &Stats) -> Value {
     let mut totals = json!({"generated":s.generated,"distinct":s.distinct,"depth":s.depth,
@@ -56,7 +68,7 @@ pub(super) fn at_stop(s: &Stats) -> Value {
 pub(super) fn write(out: &mut Value, output: &Output, verdict: &Verdict, s: &Stats) {
     // a depth-first search reports its counts with every verdict, as TLC does
     if output.dfid.is_some() || Search::of(verdict) == Search::Finished {
-        out["stats"] = super::answer::stats(s);
+        out["stats"] = finished(s);
         return;
     }
     let totals = at_stop(s);

@@ -1,0 +1,83 @@
+//! One renderer for each form a report takes
+//!
+//! A renderer decides how each item of a transcript is written, never where it comes
+use super::diagnostics::Diagnostics;
+use super::transcript::{OrderedTranscript, StopTranscript};
+use super::{TraceDisplay, answer::Resolved};
+use std::process::ExitCode;
+use warpspec_abi::finalization::CheckKind;
+use warpspec_interp::{NumeralSite, PostconditionOutcome, Stats, print_text};
+
+pub(super) mod json;
+pub(super) mod text;
+pub(crate) mod tlc;
+
+/// A check whose answer stands and whose files are written
+pub(super) struct Finished<'a> {
+    pub(super) resolved: &'a Resolved<'a>,
+    pub(super) transcript: &'a OrderedTranscript<'a>,
+    /// Whether the counterexample is shown, which TLC's message stream always does
+    pub(super) display: TraceDisplay,
+    pub(super) diagnostics: Diagnostics<'a>,
+}
+
+pub(super) trait Render {
+    fn answer(&self, finished: &Finished<'_>) -> ExitCode;
+
+    fn stop(&self, stop: &StopTranscript<'_>) -> ExitCode;
+
+    /// A numeral in the spec or cfg that TLC's integers cannot hold
+    fn number_too_big(
+        &self,
+        site: NumeralSite,
+        numeral: &str,
+        message: &str,
+        startup: &[Vec<String>],
+    ) -> ExitCode;
+}
+
+/// TLC's exit code for a numeral it cannot read
+const NUMBER_TOO_BIG: u8 = 255;
+
+/// Each line the spec printed
+pub(super) fn lines<'a>(prints: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<String> {
+    prints
+        .into_iter()
+        .flat_map(|p| print_text(p).lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
+fn print(values: &[String]) {
+    println!("{}", print_text(values));
+}
+
+/// What TLC reports of a check that evaluated to FALSE. The `_POSSIBLE` one names only the
+/// first predicate no state witnessed
+fn false_check(p: &PostconditionOutcome) -> String {
+    let (name, at) = (&p.name, &p.at);
+    match p.kind {
+        CheckKind::Possible => format!(
+            "The _POSSIBLE predicate {name} at {at} was never witnessed.\n\
+             Others may be unwitnessed too; only witnessed predicates appear with a\n\
+             non-zero count in the record printed above.\n\
+             See https://explain.tlapl.us/possible-conditions for additional details."
+        ),
+        CheckKind::Postcondition | CheckKind::TraceDump => {
+            format!("Postcondition {name} at {at} is false.")
+        }
+    }
+}
+
+fn totals(s: &Stats) -> String {
+    format!(
+        "{} states generated, {} distinct states found, {} states left on queue.",
+        s.generated, s.distinct, s.queue
+    )
+}
+
+fn deepest(s: &Stats) -> String {
+    format!(
+        "The depth of the complete state graph search is {}.",
+        s.depth
+    )
+}
