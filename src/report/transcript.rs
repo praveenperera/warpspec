@@ -4,7 +4,7 @@
 //! finalizers' checks and the totals, as TLC does. Every renderer and the `-userFile` read that
 //! order and none computes its own, so no two can disagree. A check that stops with no answer
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
-use super::answer::{Answer, Diff, Resolved};
+use super::answer::{Answer, Diff, Resolved, covers_trace};
 use super::stop::{StopExtras, StopNotice};
 use std::fmt::{self, Display, Formatter};
 use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
@@ -174,7 +174,8 @@ pub(crate) enum Failure<'a> {
     /// Init left a variable without a value
     InitIncomplete {
         message: String,
-        state: String,
+        /// The state, which a simulation does not record
+        state: Option<String>,
     },
     InitRaised {
         during: Raising<'a>,
@@ -702,7 +703,7 @@ impl<'a> Builder<'a> {
                 let row = rows.0.first().ok_or(TranscriptError::MissingRow)?;
                 self.failed(Failure::InitIncomplete {
                     message: message.clone(),
-                    state: row.variables.clone(),
+                    state: Some(row.variables.clone()),
                 });
             }
         }
@@ -1007,7 +1008,10 @@ impl<'a> Builder<'a> {
                 ..
             } => Failure::InitIncomplete {
                 message: message.to_owned(),
-                state: state()?,
+                state: match self.simulation {
+                    Some(_) => row.map(|row| row.variables.clone()),
+                    None => Some(state()?),
+                },
             },
             Verdict::InitError { message: error, .. }
             | Verdict::InvariantError {
@@ -1221,10 +1225,12 @@ impl<'a> States<'a> {
         Some(states)
     }
 
-    // read structured rows, never state boundaries inferred from user text
+    // read structured rows, never state boundaries inferred from user text. A state TLC could
+    // not rebuild has no ALIAS row: it keeps its variables, and the schedule never shows it
     fn with_trace(answer: &'a Answer, trace: Option<&'a Trace>) -> Option<Self> {
         let mut rows = Self(Vec::new());
-        let mut displayed = answer.alias().map(|alias: &AliasedTrace| alias.rows.iter());
+        let alias = answer.alias().map(|alias: &AliasedTrace| &alias.rows);
+        let mut displayed = alias.into_iter().flatten();
         let mut extend = |value: &'a serde_json::Value| {
             for row in value.as_array()? {
                 let number = row["state"].as_u64()?;
@@ -1232,8 +1238,7 @@ impl<'a> States<'a> {
                 if number != rows.0.len() as u64 + 1 {
                     return None;
                 }
-                let variables = if let Some(displayed) = &mut displayed {
-                    let row = displayed.next()?;
+                let variables = if let Some(row) = displayed.next() {
                     let mut text = row.shown.text.clone();
                     if !matches!(row.kind, warpspec_interp::DisplayKind::Formatted)
                         && !text.is_empty()
@@ -1278,23 +1283,40 @@ impl<'a> States<'a> {
             }
             extend(&lasso.json["stem"])?;
             extend(&lasso.json["cycle"])?;
+            if alias.is_some_and(|shown| shown.len() != rows.0.len()) {
+                return None;
+            }
         } else if let Some(t) = trace {
             extend(&t.json["trace"])?;
-        }
-        if displayed.is_some_and(|mut rows| rows.next().is_some()) {
+            if alias.is_some_and(|shown| !covers_trace(t, shown.len(), rows.0.len())) {
+                return None;
+            }
+        } else if alias.is_some_and(|shown| !shown.is_empty()) {
             return None;
         }
-        let needs_state = matches!(
-            answer.verdict(),
+        let needs_state = match answer.verdict() {
             Verdict::Violated { .. }
-                | Verdict::PropertyViolated { .. }
-                | Verdict::InitError {
-                    at: InitStep::Incomplete,
-                    ..
-                }
-                | Verdict::Deadlock
-                | Verdict::LivenessViolated { .. }
-        );
+            | Verdict::PropertyViolated { .. }
+            | Verdict::Deadlock
+            | Verdict::LivenessViolated { .. } => true,
+            Verdict::InitError {
+                at: InitStep::Incomplete,
+                ..
+            } => answer.simulation().is_none(),
+            Verdict::Passed
+            | Verdict::NoNextAction
+            | Verdict::Assumption { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::Continued(_) => false,
+        };
         (!rows.0.is_empty() || !needs_state).then_some(rows)
     }
 }
@@ -1302,7 +1324,10 @@ impl<'a> States<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Output;
+    use crate::report::render::json::rebuild_error;
     use warpspec_abi::finalization::CheckKind;
+    use warpspec_interp::FinalReport;
 
     fn prepare<'a>(
         verdict: &'a Verdict,
@@ -1391,6 +1416,98 @@ mod tests {
         assert!(live.count_init() && !live.count_init());
         assert_eq!(live.rest_prints(&answer).collect::<Vec<_>>(), [&later]);
         assert_eq!(live.rest(&answer).count(), 1);
+    }
+
+    /// The answer to a search that finds `x = 1` and whose register then stops the printer from
+    /// rebuilding that step: `next` decides whether the worker's own walk rebuilds it. The
+    /// ALIAS is on the one state the printer shows
+    fn unrebuilt(next: &str) -> Answer {
+        let dir = tempfile::tempdir().unwrap();
+        let [spec, cfg] = ["Unrebuilt.tla", "Unrebuilt.cfg"].map(|name| dir.path().join(name));
+        let module = format!(
+            "---- MODULE Unrebuilt ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+             ASSUME TLCSet(1, 0)\nInit == x = 0\nNext == x = 0 /\\ {next} /\\ x' = 1\n\
+             Inv == x = 0\nShown == [shown |-> x]\n====\n"
+        );
+        std::fs::write(&spec, module).unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Shown\n").unwrap();
+        let mut report =
+            warpspec_interp::check(&spec, &cfg, &Default::default(), Default::default()).unwrap();
+        Answer::Finished(Box::new(FinalReport {
+            finalized: report.finalized.take().unwrap(),
+            report,
+            simulation: None,
+        }))
+    }
+
+    #[test]
+    fn a_state_tlc_could_not_rebuild_has_no_alias_and_is_not_shown() {
+        for (next, rebuild) in [
+            ("TLCGet(1) = 0 /\\ TLCSet(1, 1)", "null_successor"),
+            (
+                "TLCSet(1, TLCGet(1) + 1) /\\ TLCGet(1) # 2",
+                "recovered_null",
+            ),
+        ] {
+            for json in [false, true] {
+                let mut answer = unrebuilt(next);
+                answer.prepare(json).unwrap();
+                let Answer::Finished(result) = &answer else {
+                    unreachable!()
+                };
+                let trace = result.report.trace.as_ref().unwrap();
+                let states = trace.json["trace"].as_array().unwrap();
+                assert_eq!(rebuild_error(trace), Some(rebuild));
+                assert_eq!((answer.alias().unwrap().rows.len(), states.len()), (1, 2));
+                let resolved = answer.resolve(&Output::default()).unwrap();
+                assert_eq!(resolved.code, 12);
+                let transcript = OrderedTranscript::of(&resolved).expect(rebuild);
+                let after_failure: Vec<_> = (transcript.items().iter())
+                    .skip_while(|i| !matches!(i, Item::Message(Message::Failed(_))))
+                    .collect();
+                assert!(
+                    matches!(
+                        &after_failure[..],
+                        [
+                            Item::Message(Message::Failed(Failure::Invariant("Inv"))),
+                            Item::Behavior(Behavior::Prefix),
+                            Item::Row(TraceRow { number: 1, variables, .. }),
+                            Item::Message(Message::Unrecovered(None)),
+                            Item::Summary(_),
+                        ] if variables == "shown = 0\n"
+                    ),
+                    "{rebuild}: {after_failure:?}"
+                );
+            }
+        }
+    }
+
+    /// Only a step TLC could not rebuild may leave a state without its ALIAS
+    #[test]
+    fn a_missing_or_extra_alias_row_is_no_transcript() {
+        let of = |edit: fn(&mut FinalReport)| {
+            let mut answer = unrebuilt("TLCGet(1) = 0 /\\ TLCSet(1, 1)");
+            answer.prepare(false).unwrap();
+            let Answer::Finished(result) = &mut answer else {
+                unreachable!()
+            };
+            edit(result);
+            let resolved = answer.resolve(&Output::default()).unwrap();
+            OrderedTranscript::of(&resolved).err()
+        };
+        assert_eq!(of(|_| {}), None);
+        // without a failed recovery, every state was rebuilt
+        assert_eq!(
+            of(|r| r.report.trace.as_mut().unwrap().recovery = None),
+            Some(TranscriptError::InvalidRow)
+        );
+        assert_eq!(
+            of(|r| {
+                let rows = &mut r.finalized.alias.as_mut().unwrap().rows;
+                rows.resize(3, rows[0].clone());
+            }),
+            Some(TranscriptError::InvalidRow)
+        );
     }
 
     #[test]

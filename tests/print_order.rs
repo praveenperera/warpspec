@@ -303,3 +303,159 @@ fn a_temporal_error_on_an_initial_state_shows_the_state() {
     assert_eq!(out.status.code(), Some(255), "{}", stdout(&out));
     assert!(stdout(&out).contains(raised), "{}", stdout(&out));
 }
+
+/// A simulation records no state for an Init that leaves a variable unset, so its message
+/// stands alone, and it still answers with TLC's exit
+#[test]
+fn a_simulation_answers_when_init_leaves_a_variable_unset() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let [spec, cfg] = ["Unset.tla", "Unset.cfg"].map(|name| {
+        let path = dir.path().join(name);
+        path.to_str().expect("a UTF-8 path").to_owned()
+    });
+    let module = "---- MODULE Unset ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\n\
+                  Init == PrintT(<<\"@\", \"init\">>) /\\ x = 0\n\
+                  Next == x' = x /\\ y' = y\n====\n";
+    std::fs::write(&spec, module).expect("write the spec");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write the cfg");
+    let check = ["check", &spec, &cfg, "--cpu", "--threads", "1"];
+    let check = [&check[..], &["--simulate", "--num-traces", "1"]].concat();
+    let out = run(&[&check[..], &["--json"]].concat());
+    let report = json(&out);
+    assert_eq!(out.status.code(), Some(255), "{report}");
+    assert_eq!(report["result"], "error", "{report}");
+    assert_eq!(report["error"]["kind"], "init_evaluation", "{report}");
+    assert_eq!(listed(&report["prints"]), ["init"], "{report}");
+    let said = "State is not completely specified by the initial predicate.\n";
+    let out = run(&check);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(255), "{text}");
+    assert_eq!(printed(&text), ["init"], "{text}");
+    assert!(text.contains(&format!("Error: {said}")), "{text}");
+    let out = run(&["tlc", "-tool", "-simulate", "num=1", "-config", &cfg, &spec]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(255), "{text}");
+    assert_eq!(printed(&text), ["init"], "{text}");
+    let frame = format!("@!@!@STARTMSG 2106:1 @!@!@\n{said}@!@!@ENDMSG 2106 @!@!@\n");
+    assert!(text.contains(&frame), "{text}");
+}
+
+/// A step the search takes once and TLC cannot take again as it prints the trace, since the
+/// step reads a register it wrote
+struct Unrebuilt {
+    step: &'static str,
+    /// What the JSON report calls it
+    rebuild: &'static str,
+    /// Whether TLC's worker rebuilds the step where its printer could not, and so goes on to
+    /// the POSTCONDITION
+    checked: bool,
+}
+
+const UNREBUILT: [Unrebuilt; 2] = [
+    Unrebuilt {
+        step: "TLCGet(1) = 0 /\\ TLCSet(1, 1)",
+        rebuild: "null_successor",
+        checked: false,
+    },
+    Unrebuilt {
+        step: "TLCSet(1, TLCGet(1) + 1) /\\ TLCGet(1) # 2",
+        rebuild: "recovered_null",
+        checked: true,
+    },
+];
+
+impl Unrebuilt {
+    /// The spec and a cfg that shows its states by `shown`
+    fn files(&self, dir: &Path, shown: &str) -> [String; 2] {
+        let module = format!(
+            "---- MODULE Unrebuilt ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+             ASSUME TLCSet(1, 0)\nInit == x = 0\nNext == x = 0 /\\ {} /\\ x' = 1\n\
+             Inv == x = 0\nShown == [shown |-> x]\nKey == x\n\
+             Done == PrintT(<<\"@\", \"post\">>) /\\ TLCGet(\"diameter\") > 0\n====\n",
+            self.step
+        );
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n{shown}\nPOSTCONDITION Done\n\
+             CHECK_DEADLOCK FALSE\n"
+        );
+        [("Unrebuilt.tla", module), ("Unrebuilt.cfg", cfg)].map(|(name, text)| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).expect("write the spec");
+            path.to_str().expect("a UTF-8 path").to_owned()
+        })
+    }
+
+    fn prints(&self) -> Vec<&'static str> {
+        if self.checked { vec!["post"] } else { vec![] }
+    }
+
+    /// Checks that `tlc -tool` shows the first state as `state` and then the lost step
+    fn assert_framed(&self, args: &[&str], state: &str) {
+        let out = run(&[&["tlc", "-tool", "-workers", "1"], args].concat());
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{}: {text}", self.rebuild);
+        let shown = format!(
+            "@!@!@STARTMSG 2217:4 @!@!@\n1: <Initial predicate>\n{state}\n\
+             @!@!@ENDMSG 2217 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@\n\
+             TLC could not recover the next state.\n@!@!@ENDMSG 1000 @!@!@\n"
+        );
+        assert!(text.contains(&shown), "{}: {text}", self.rebuild);
+        assert_eq!(text.matches("STARTMSG 2217:").count(), 1, "{text}");
+        assert_eq!(printed(&text), self.prints(), "{text}");
+    }
+}
+
+/// TLC prints the states before a step it cannot take again, each as its ALIAS. The JSON
+/// trace also keeps the state the search found, which has no ALIAS
+#[test]
+fn an_alias_shows_only_the_states_tlc_could_rebuild() {
+    for case in UNREBUILT {
+        let rebuild = case.rebuild;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let [spec, cfg] = &case.files(dir.path(), "ALIAS Shown");
+        let args = ["check", spec, cfg, "--cpu", "--threads", "1"];
+        let found = serde_json::json!([
+            {
+                "action":"Initial predicate", "state":1,
+                "vars":{"shown":0}, "tla":{"shown":"0"},
+                "unaliased":{"vars":{"x":0}, "tla":{"x":"0"}},
+            },
+            {"action":"Next", "state":2, "vars":{"x":1}, "tla":{"x":"1"}},
+        ]);
+        for (flags, trace) in [
+            (&["--json"][..], found),
+            (&["--json", "--no-trace"], serde_json::Value::Null),
+        ] {
+            let out = run(&[&args[..], flags].concat());
+            let report = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{rebuild}: {report}");
+            assert_eq!(report["result"], "violation", "{report}");
+            assert_eq!(report["violation"]["property"], "Inv", "{report}");
+            assert_eq!(report["trace_rebuild"], rebuild, "{report}");
+            assert_eq!(report["trace"], trace, "{rebuild} {flags:?}: {report}");
+            assert_eq!(report["stopped_bfs"]["distinct"], 2, "{report}");
+            assert_eq!(listed(&report["prints"]), case.prints(), "{report}");
+        }
+        let out = run(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{rebuild}: {text}");
+        let shown = "Error: Invariant Inv is violated.\n\
+                     Error: The behavior up to this point is:\n\
+                     State 1: <Initial predicate>\nshown = 0\n\n\
+                     Error: TLC could not recover the next state.\n";
+        assert!(text.contains(shown), "{rebuild}: {text}");
+        assert!(!text.contains("State 2"), "{rebuild}: {text}");
+        assert_eq!(printed(&text), case.prints(), "{text}");
+        case.assert_framed(&["-config", cfg, spec], "shown = 0\n");
+    }
+}
+
+/// `-view` prints the VIEW of the same states
+#[test]
+fn a_view_shows_only_the_states_tlc_could_rebuild() {
+    for case in UNREBUILT {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let [spec, cfg] = &case.files(dir.path(), "VIEW Key");
+        case.assert_framed(&["-view", "-config", cfg, spec], "0");
+    }
+}

@@ -147,7 +147,15 @@ impl Stream {
             ),
             Failure::NextRaised(error) => self.next(error),
             Failure::WalkRaised(error) => self.unexpected(EVAL, check_code(error), error),
-            Failure::InitIncomplete { message, state } => self.emit(
+            Failure::InitIncomplete { state: None, .. } => self.emit(
+                2106,
+                1,
+                "State is not completely specified by the initial predicate.",
+            ),
+            Failure::InitIncomplete {
+                message,
+                state: Some(state),
+            } => self.emit(
                 2102,
                 1,
                 format_args!("{message}\nWhile working on the initial state:\n{state}\n"),

@@ -295,6 +295,13 @@ fn lacks_final_step(trace: &Trace) -> bool {
     })
 }
 
+/// Whether `shown` rows are what TLC prints of a trace of `found` states: one for each, or fewer
+/// where TLC could not rebuild the last step. The states without a row stay in the report as
+/// the search found them
+pub(super) fn covers_trace(trace: &Trace, shown: usize, found: usize) -> bool {
+    shown == found || (shown < found && lacks_final_step(trace))
+}
+
 /// Checks that each state has the row TLC prints for it, and gives the JSON states their ALIAS.
 /// A state TLC does not print has no ALIAS, so it keeps its variables and no `unaliased`
 fn prepare_rows(
@@ -327,14 +334,12 @@ fn prepare_rows(
         }
     } else {
         let trace = trace.ok_or_else(invalid)?;
-        let unrebuilt = lacks_final_step(trace);
-        let states = &mut trace.json["trace"];
-        let found = states.as_array().ok_or_else(invalid)?.len();
-        if scheduled != found && !(unrebuilt && scheduled < found) {
+        let found = trace.json["trace"].as_array().ok_or_else(invalid)?.len();
+        if !covers_trace(trace, scheduled, found) {
             return Err(invalid());
         }
         if json && let Some(rows) = rows {
-            replace_rows(states, rows)?;
+            replace_rows(&mut trace.json["trace"], rows)?;
         }
     }
     Ok(())
