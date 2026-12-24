@@ -10,6 +10,9 @@ repository.workspace = true
 links = "warpspec_modules"
 build = "build.rs"
 
+[lints]
+workspace = true
+
 # the module sources sit beside this manifest, where the CLI embeds Bags.tla for the generator
 [lib]
 path = "lib.rs"

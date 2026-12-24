@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 warpspec-abi.workspace = true
 warpspec-cachefile = { workspace = true }

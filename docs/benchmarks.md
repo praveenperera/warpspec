@@ -296,7 +296,13 @@ The `CLI benchmark` workflow runs the small case set on pull requests that touch
 
 `cargo xtask bench cpu` and `cargo xtask bench lm-cpu-suite` time hand-written EWD998 and LamportMutex models inside `warpspec-host`. No spec is parsed or compiled, so they measure the search engine alone and cannot show a regression in `warpspec check`.
 
-`cargo xtask profile-paxos` runs PaxosCommit through `warpspec check` and tla-mc under Callgrind.
+`cargo xtask profile-paxos` runs PaxosCommit through `warpspec check` and tla-mc under Callgrind. It builds `warpspec` with the `profiling` profile, which is the release build with its symbols and debug info kept. Pass `--warpspec` to profile another binary; Callgrind names functions only where the binary keeps its symbols.
+
+Release builds are stripped. To use another profiler or read a backtrace, build with symbols:
+
+```bash
+cargo build --profile profiling --bin warpspec   # target/profiling/warpspec
+```
 
 ### Models and corpus
 
