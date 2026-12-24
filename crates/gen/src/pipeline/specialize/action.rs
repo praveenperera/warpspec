@@ -12,34 +12,36 @@
 //! a variable unassigned, else judged by each CONSTRAINT and then ACTION_CONSTRAINT in order,
 //! the first false one pruning it
 //!
-//! The analysis proves which continuations test a Boolean and which still branch
-//! after the last assignment, including TLC's warning setting
+//! [`application`] says which conjuncts test a Boolean and which still branch after the last
+//! assignment, including TLC's warning setting
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::rc::Rc;
 
-use crate::pipeline::analysis::{Application, OperatorCall};
+use crate::pipeline::analysis::{Application, OperatorCall, Target, application, target};
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{AfterAssigned, Walk};
 use warpspec_sema::hir::{Bind, Expr, ExprKind, VarId};
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
-use super::sets::{Stream, push_frames};
-use super::{Cover, Fails, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
-use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, Generated,
-    IterPlan, Judge, Sort,
+use super::sets::Stream;
+use super::value::static_domains;
+use super::{
+    Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool,
+    too_large, unsupported,
 };
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::core_ir::{
+    Action, Bound as PlanBound, CoreExpr, CoreVal, Domain, EffectPhase, Generated, IterPlan, Judge,
+    Stmt, each_action_stmt,
+};
 
-/// The region a walk builds, or why the check is declined
-type A = Result<Action, DeclineReason>;
+/// Members of an initial assignment from which one region for all of them is tried first
+const LOOPED: usize = 256;
 
-fn unsupported(why: &str) -> A {
-    Err(DeclineReason::UnsupportedFeature { why: why.into() })
-}
+/// The region a walk builds, or why the path stopped
+type A = R<Action>;
 
 /// One alternative, none, or a choice between several in order
 fn choose(mut alts: Vec<Action>) -> Action {
@@ -63,14 +65,9 @@ enum Cont<'a> {
 }
 
 impl<'a> Spec<'a> {
-    /// The region a value walk that stopped ends its path with
-    fn halted(&mut self, h: Halt) -> A {
-        self.fails(h).map(Fails::action)
-    }
-
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
-        self.rooted(e, env, Rc::new(Cont::Done), st)
+        self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
     }
 
     /// The search for a witness of `ENABLED act`, or `ENABLED <<act>>_sub`, from the current
@@ -89,114 +86,28 @@ impl<'a> Spec<'a> {
         let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
         let searching = std::mem::replace(&mut self.searching, true);
         let changing = std::mem::replace(&mut self.changing, false);
-        let search = self.rooted(act, env, k, st);
+        let search = self.region(|s| s.act(act, env, k, st));
         self.after_assigned = after;
         self.searching = searching;
         self.changing = changing;
         search
     }
 
-    /// The region of the action `e` followed by `k`, split over the current states its static
-    /// enumeration reads
-    fn rooted(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
-        let mut cases = Vec::new();
-        if st.mode == Mode::Next {
-            let mut count = 1usize;
-            let reads = self.applications.domain_reads.get(&e.id());
-            for i in 0..self.vars() {
-                let v = VarId::from_index(i);
-                let dynamic_read = self.var_sort(v) == Sort::Dynamic
-                    && self
-                        .applications
-                        .value_reads
-                        .get(&e.id())
-                        .is_some_and(|vs| vs.contains(&v));
-                if !reads.is_some_and(|vs| vs.contains(&v)) && !dynamic_read {
-                    continue;
-                }
-                if let Some(Some(Cover::Exact(values))) = self.generated.get(v.index())
-                    && !values.is_empty()
-                {
-                    count = count.saturating_mul(values.len());
-                    if count > 64 {
-                        return unsupported(
-                            "too many current states for static domain enumeration",
-                        );
-                    }
-                    cases.push((v, values.as_slice()));
-                }
-            }
-        }
-        self.region(|s| s.split_current(&cases, e, env, &k, st))
-    }
-
-    /// Branch on the pre-state, not on the name of a LET. A primed use of that
-    /// same definition still evaluates against the assignments on its own path
-    fn split_current(
-        &mut self,
-        cases: &[(VarId, &[CanonValue])],
-        e: &'a Expr,
-        env: &Env<'a>,
-        k: &Rc<Cont<'a>>,
-        st: St,
-    ) -> A {
-        let Some((&(v, values), rest)) = cases.split_first() else {
-            return self.act(e, env, k.clone(), st);
-        };
-        let branch = |s: &mut Self, value: &CanonValue| {
-            s.current.insert(v, value.clone());
-            let result = s.region(|s| s.split_current(rest, e, env, k, st.clone()));
-            s.current.remove(&v);
-            result
-        };
-        // the exact cover is exhaustive, so the last arm needs no test
-        let (last, others) = values.split_last().expect("nonempty exact cover");
-        let mut action = branch(self, last)?;
-        if !others.is_empty() {
-            let read = self.b.bind(CoreExpr::ReadVar(v), self.var_sort(v));
-            for value in others.iter().rev() {
-                // discriminate the proven alternatives by canonical identity, never by TLC's
-                // partial equality on values that may have different shapes
-                let cond = if self.var_sort(v) == Sort::Dynamic {
-                    self.b.bind(
-                        CoreExpr::Binary(
-                            CoreBinOp::Eq,
-                            read.clone(),
-                            CoreVal::Static(value.clone()),
-                        ),
-                        Sort::Bool,
-                    )
-                } else {
-                    match self.eq(read.clone(), CoreVal::Static(value.clone()), Some(e.id())) {
-                        Ok(c) => c,
-                        Err(h) => return self.halted(h),
-                    }
-                };
-                action = Action::If {
-                    cond,
-                    then: Box::new(branch(self, value)?),
-                    els: Box::new(action),
-                };
-            }
-        }
-        Ok(action)
-    }
-
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
-    /// gives
+    /// gives, or before the one a path that stopped ends with
     fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
-        self.b.open();
+        let entries = self.entries;
+        self.open();
         let r = f(self);
-        let stmts = self.b.close();
+        let r = r.or_else(|h| self.closed(h).map(Fails::action));
+        let stmts = self.close();
+        self.entries = entries;
         r.map(|a| prefix(stmts, a))
     }
 
-    /// An operator call's body walked as an action, one unfolding deeper
-    fn unfold_act(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
-        match self.unfold(|s| f(s).map_err(Halt::Decline)) {
-            Ok(a) => Ok(a),
-            Err(h) => self.halted(h),
-        }
+    /// [`Self::region`] for a path a run takes only where a condition known at run time holds
+    fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+        self.conditional(|s| s.region(f))
     }
 
     fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> A {
@@ -207,13 +118,8 @@ impl<'a> Spec<'a> {
                 let changing = std::mem::replace(&mut self.changing, self.searching);
                 let same = self.unchanged_value(v, env, &st);
                 self.changing = changing;
-                match same {
-                    Ok(same) => {
-                        let changed = self.not(same);
-                        self.guarded(changed, rest.clone(), st)
-                    }
-                    Err(h) => self.halted(h),
-                }
+                let changed = self.not(same?);
+                self.guarded(changed, rest.clone(), st)
             }
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
         }
@@ -236,82 +142,55 @@ impl<'a> Spec<'a> {
                 return unsupported("action outside a state walk");
             }
         };
-        // no step the search takes evaluates it, as where a conjunct before it always fails
-        if !self.applications.demanded(e.id()) {
-            return self.halted(Halt::Unreached(e.id()));
-        }
         let entry = walk.entry(&st.primed, Option::is_some);
-        let plan = self.applications.get(e.id(), entry)?;
-        match plan {
+        match application(self.input, e, entry)? {
+            Application::Walk => {}
             Application::Predicate | Application::Kept(_) => {
                 return self.guard_value(e, env, k, st);
             }
-            Application::Selected(selection) => {
-                let (body, inner) = match self.selected(e, selection, env, &st) {
-                    Ok(frame) => frame,
-                    Err(h) => return self.halted(h),
+            Application::Function(f, args) => {
+                let built = self.constructor(f, env);
+                self.applied_once(f, env, built.as_ref(), &st)?;
+                let Some(c) = built else {
+                    return self.guard_value(e, env, k, st);
                 };
-                return self.unfold_act(|s| s.act(body, &inner, k, st));
+                let entry = self.entry(c, args, env, &st, id)?;
+                let at = st.clone();
+                return self.entered(&entry, &at, |s, body, env| s.act(body, env, k, st));
             }
-            Application::EagerFunction(f, args) => {
-                let result = self
-                    .eager_function(f, args, env, &st, id)
-                    .and_then(|v| self.boolean(v, "an action", id));
-                return match result {
-                    Ok(v) => self.guarded(v, k, st),
-                    Err(h) => self.halted(h),
-                };
+            Application::KeptDomain {
+                op,
+                owner,
+                key,
+                body,
+            } => {
+                self.kept_once(body, &st)?;
+                let entry = self.kept_entry((op, owner), key, body, env, &st, id)?;
+                let at = st.clone();
+                return self.entered(&entry, &at, |s, body, env| s.act(body, env, k, st));
             }
-            Application::Walk => {}
-            Application::LazyOperator(call) => {
-                return match call {
-                    OperatorCall::Global(op, args) => {
-                        let (body, fenv) = match self.call_frame(&Callable::Global(*op), args, env)
-                        {
-                            Ok(f) => f,
-                            Err(h) => return self.halted(h),
-                        };
-                        self.unfold_act(|s| s.act(body, &fenv, k, st))
+            Application::Operator(OperatorCall::Global(op, args)) => {
+                return self.act_call(&Callable::Global(op), args, env, k, st);
+            }
+            Application::Operator(OperatorCall::Local(slot, args)) => {
+                return match lookup(env, slot) {
+                    Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
+                        self.no_let_effects(def)?;
+                        self.unfold(|s| s.act(&def.body, &at, k, st))
                     }
-                    OperatorCall::Local(slot, args) => match lookup(env, *slot) {
-                        Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                            if let Err(h) = self.no_let_effects(def) {
-                                return self.halted(h);
-                            }
-                            self.unfold_act(|s| s.act(&def.body, &at, k, st))
-                        }
-                        Some((Bound::Let(def), at)) => {
-                            let (body, fenv) =
-                                match self.call_frame(&Callable::Let(def, at), args, env) {
-                                    Ok(f) => f,
-                                    Err(h) => return self.halted(h),
-                                };
-                            self.unfold_act(|s| s.act(body, &fenv, k, st))
-                        }
-                        Some((Bound::Op(c), _)) => {
-                            let (body, fenv) = match self.call_frame(&c, args, env) {
-                                Ok(f) => f,
-                                Err(h) => return self.halted(h),
-                            };
-                            self.unfold_act(|s| s.act(body, &fenv, k, st))
-                        }
-                        Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => {
-                            self.act(x, &xenv, k, st)
-                        }
-                        Some((Bound::Val(_), _)) if args.is_empty() => {
-                            self.guard_value(e, env, k, st)
-                        }
-                        Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
-                            unsupported("an unresolved local action call")
-                        }
-                    },
+                    Some((Bound::Let(def), at)) => {
+                        self.act_call(&Callable::Let(def, at), args, env, k, st)
+                    }
+                    Some((Bound::Op(c), _)) => self.act_call(&c, args, env, k, st),
+                    Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => self.act(x, &xenv, k, st),
+                    Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
+                    Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
+                        unsupported("an unresolved local action call")
+                    }
                 };
             }
-            Application::Value
-            | Application::LazyDomain(_)
-            | Application::SelectSeq(..)
-            | Application::EagerOperands(..) => {
-                return unsupported("value without an action entry");
+            Application::Value | Application::Builtin(..) => {
+                return unsupported("a value without an action entry");
             }
         }
         match &e.kind {
@@ -335,16 +214,13 @@ impl<'a> Spec<'a> {
                 self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {
-                let c = match self.truth(c, env, &st, "an IF condition") {
-                    Ok(c) => c,
-                    Err(h) => return self.halted(h),
-                };
+                let c = self.truth(c, env, &st, "an IF condition")?;
                 match static_bool(&c) {
                     Some(true) => self.act(a, env, k, st),
                     Some(false) => self.act(b, env, k, st),
                     None => {
-                        let then = self.region(|s| s.act(a, env, k.clone(), st.clone()))?;
-                        let els = self.region(|s| s.act(b, env, k, st))?;
+                        let then = self.branch(|s| s.act(a, env, k.clone(), st.clone()))?;
+                        let els = self.branch(|s| s.act(b, env, k, st))?;
                         Ok(Action::If {
                             cond: c,
                             then: Box::new(then),
@@ -357,16 +233,13 @@ impl<'a> Spec<'a> {
             ExprKind::Implies(a, b) => {
                 // TLC walks the consequent only where the antecedent holds, and goes on with
                 // the path where it does not
-                let c = match self.truth(a, env, &st, "an implication") {
-                    Ok(c) => c,
-                    Err(h) => return self.halted(h),
-                };
+                let c = self.truth(a, env, &st, "an implication")?;
                 match static_bool(&c) {
                     Some(true) => self.act(b, env, k, st),
                     Some(false) => self.next_conj(k, st),
                     None => {
-                        let then = self.region(|s| s.act(b, env, k.clone(), st.clone()))?;
-                        let els = self.region(|s| s.next_conj(k, st))?;
+                        let then = self.branch(|s| s.act(b, env, k.clone(), st.clone()))?;
+                        let els = self.branch(|s| s.next_conj(k, st))?;
                         Ok(Action::If {
                             cond: c,
                             then: Box::new(then),
@@ -383,10 +256,8 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    if let Err(h) = self.no_let_effects(def) {
-                        return self.halted(h);
-                    }
-                    self.unfold_act(|s| s.act(&def.body, &at, k, st))
+                    self.no_let_effects(def)?;
+                    self.unfold(|s| s.act(&def.body, &at, k, st))
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
                     self.guard_value(e, env, k, st)
@@ -394,20 +265,14 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let x = match self.value(rhs, env, &st) {
-                        Ok(x) => x,
-                        Err(h) => return self.halted(h),
-                    };
+                    let x = self.value(rhs, env, &st)?;
                     self.assign(v, x, k, st)
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
             ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let s = match self.stream(set, env, &st) {
-                        Ok(s) => s,
-                        Err(h) => return self.halted(h),
-                    };
+                    let s = self.stream(set, env, &st)?;
                     self.assign_in(v, s, k, st)
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
@@ -416,10 +281,7 @@ impl<'a> Spec<'a> {
                 // `x' \subseteq S` assigns `x'` each subset of S, as `x' \in SUBSET S`
                 match self.target(&args[0], env, &st)? {
                     Some(v) if st.primed[v.index()].is_none() => {
-                        let s = match self.subsets(&args[1], env, &st, id) {
-                            Ok(s) => s,
-                            Err(h) => return self.halted(h),
-                        };
+                        let s = self.subsets(&args[1], env, &st, id)?;
                         self.assign_in(v, s, k, st)
                     }
                     Some(_) | None => self.guard_value(e, env, k, st),
@@ -427,18 +289,12 @@ impl<'a> Spec<'a> {
             }
             ExprKind::App(..) => unsupported("application without a function proof"),
             ExprKind::Unchanged(x) => {
-                let vars = match self.unchanged_vars(x, env) {
-                    Ok(v) => v,
-                    Err(h) => return self.halted(h),
-                };
+                let vars = self.unchanged_vars(x, env)?;
                 self.unchanged(vars, k, st, e)
             }
             ExprKind::SquareAct(a, v) => {
                 // `[A]_v` is `A \/ UNCHANGED v`
-                let vars = match self.unchanged_vars(v, env) {
-                    Ok(v) => v,
-                    Err(h) => return self.halted(h),
-                };
+                let vars = self.unchanged_vars(v, env)?;
                 let first = self.region(|s| s.act(a, env, k.clone(), st.clone()))?;
                 let second = self.region(|s| s.unchanged(vars, k, st, e))?;
                 Ok(Action::Choose(vec![first, second]))
@@ -481,72 +337,23 @@ impl<'a> Spec<'a> {
 
     /// The variable `lhs` assigns where it stands left of `=`, `\in` or `\subseteq`: `x'` in
     /// Next, `x` in Init, through labels, aliases and the argument a parameter names
-    fn target(
-        &self,
-        lhs: &'a Expr,
-        env: &Env<'a>,
-        st: &St,
-    ) -> Result<Option<VarId>, DeclineReason> {
-        self.target_at(lhs, env, st, 32)
-    }
-
-    fn target_at(
-        &self,
-        lhs: &'a Expr,
-        env: &Env<'a>,
-        st: &St,
-        depth: usize,
-    ) -> Result<Option<VarId>, DeclineReason> {
-        let Some(next) = depth.checked_sub(1) else {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "assignment target alias chain exceeds specialization depth limit".into(),
-            });
+    pub(super) fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<VarId>> {
+        let init = match st.mode {
+            Mode::Init => true,
+            Mode::Next => false,
+            Mode::State
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => return Ok(None),
         };
-        if !may_target_var(lhs) {
-            return Ok(None);
+        match target(self.input, lhs, init, env) {
+            Target::Variable(v) => Ok(Some(v)),
+            Target::Argument | Target::Nothing => Ok(None),
+            Target::Deep => unsupported("an assignment through a long chain of names"),
         }
-        match (&lhs.kind, st.mode) {
-            (ExprKind::Primed(v), Mode::Next) | (ExprKind::Var(v), Mode::Init) => Ok(Some(*v)),
-            (ExprKind::Prime(x), Mode::Next) => self.unprimed_var_at(x, env, next),
-            (ExprKind::Label(x), _) => self.target_at(x, env, st, next),
-            (ExprKind::Local(slot) | ExprKind::CallLocal(slot, _), _) => {
-                match (lookup(env, *slot), &lhs.kind) {
-                    (Some((Bound::Lazy(x, xenv), _)), _) => self.target_at(x, &xenv, st, next),
-                    (Some((Bound::Let(def), at)), ExprKind::Local(_)) if def.params.is_empty() => {
-                        self.target_at(&def.body, &at, st, next)
-                    }
-                    (Some((Bound::Let(def), at)), ExprKind::CallLocal(_, args))
-                        if def.params.is_empty() && args.is_empty() =>
-                    {
-                        self.target_at(&def.body, &at, st, next)
-                    }
-                    _ => Ok(None),
-                }
-            }
-            (ExprKind::Call(op, args), _) if args.is_empty() => {
-                let def = &self.input.program.ops[*op];
-                if def.params.is_empty() && !def.rec_fn {
-                    self.target_at(&def.body, &None, st, next)
-                } else {
-                    Ok(None)
-                }
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// The variable an expression primed as a whole stands for (`P'` for `P == x`)
-    fn unprimed_var_at(
-        &self,
-        x: &'a Expr,
-        env: &Env<'a>,
-        depth: usize,
-    ) -> Result<Option<VarId>, DeclineReason> {
-        let st = St {
-            mode: Mode::Init,
-            primed: Vec::new(),
-        };
-        self.target_at(x, env, &st, depth)
     }
 
     fn act_case(
@@ -561,26 +368,20 @@ impl<'a> Spec<'a> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
                 Some(o) => self.act(o, env, k, st),
-                None => {
-                    let h = self.raise(
-                        FaultCause::EvalError,
-                        "Attempted to evaluate a CASE with no conditions true".into(),
-                        Some(e.id()),
-                    );
-                    self.halted(h)
-                }
+                None => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to evaluate a CASE with no conditions true".into(),
+                    Some(e.id()),
+                ),
             };
         };
-        let c = match self.truth(p, env, &st, "a CASE guard") {
-            Ok(c) => c,
-            Err(h) => return self.halted(h),
-        };
+        let c = self.truth(p, env, &st, "a CASE guard")?;
         match static_bool(&c) {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
             None => {
-                let then = self.region(|s| s.act(x, env, k.clone(), st.clone()))?;
-                let els = self.region(|s| s.act_case(rest, other, env, k, st, e))?;
+                let then = self.branch(|s| s.act(x, env, k.clone(), st.clone()))?;
+                let els = self.branch(|s| s.act_case(rest, other, env, k, st, e))?;
                 Ok(Action::If {
                     cond: c,
                     then: Box::new(then),
@@ -596,7 +397,7 @@ impl<'a> Spec<'a> {
             Some(true) => self.next_conj(k, st),
             Some(false) => Ok(Action::Disabled),
             None => {
-                let then = self.region(|s| s.next_conj(k, st))?;
+                let then = self.branch(|s| s.next_conj(k, st))?;
                 Ok(Action::If {
                     cond: ok,
                     then: Box::new(then),
@@ -608,10 +409,21 @@ impl<'a> Spec<'a> {
 
     /// An action that is a value: its Boolean guards the rest of the path
     fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
-        match self.truth(e, env, &st, "an action") {
-            Ok(v) => self.guarded(v, k, st),
-            Err(h) => self.halted(h),
-        }
+        let v = self.truth(e, env, &st, "an action")?;
+        self.guarded(v, k, st)
+    }
+
+    /// The body of `c` applied to `args` walked as an action
+    fn act_call(
+        &mut self,
+        c: &Callable<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St,
+    ) -> A {
+        let at = st.clone();
+        self.called(c, args, env, &at, |s, body, env| s.act(body, env, k, st))
     }
 
     fn assign(&mut self, v: VarId, x: CoreVal, k: Rc<Cont<'a>>, mut st: St) -> A {
@@ -630,6 +442,15 @@ impl<'a> Spec<'a> {
                 Ok(choose(vec![a, b]))
             }
             Stream::Static(ms) => {
+                if st.mode == Mode::Init
+                    && ms.len() > LOOPED
+                    && let Some(each) = self.assign_each(v, &ms, &k, &st)?
+                {
+                    return Ok(each);
+                }
+                if ms.len() > MAX_UNROLL {
+                    return too_large("an assignment's members", Some(ms.len()), None);
+                }
                 let mut alts = Vec::with_capacity(ms.len());
                 for m in ms {
                     alts.push(
@@ -639,22 +460,60 @@ impl<'a> Spec<'a> {
                 Ok(choose(alts))
             }
             Stream::Dynamic(set) => {
-                let es = sorts::elem(&sorts::of(&set));
-                let elem = self.b.fresh_temp(es.clone());
-                let x = CoreVal::Dynamic(elem, es.clone());
-                self.loops += 1;
-                let body = self.region(|sp| sp.assign(v, x, k, st));
-                self.loops -= 1;
+                let (bound, x) = self.bound(Domain::Set(set));
+                let body = self.looped(|s| s.region(|s| s.assign(v, x, k, st)))?;
                 Ok(Action::ForEach {
                     plan: IterPlan {
-                        bounds: vec![PlanBound {
-                            elem,
-                            sort: es,
-                            domain: Domain::Set(set),
-                        }],
+                        bounds: vec![bound],
                     },
-                    body: Box::new(body?),
+                    body: Box::new(body),
                 })
+            }
+        }
+    }
+
+    /// The initial states that give `v` each of `ms`, as one region the walk of Init runs per
+    /// member. None where the rest of Init does more with the member than store it, which only
+    /// a region written for each member can
+    fn assign_each(
+        &mut self,
+        v: VarId,
+        ms: &[CanonValue],
+        k: &Rc<Cont<'a>>,
+        st: &St,
+    ) -> R<Option<Action>> {
+        let Ok(set) = self.tree.set(ms.to_vec()) else {
+            return Ok(None);
+        };
+        // the walk visits the set in its own order, which has to be the stream's
+        if super::members(&set).as_deref() != Some(ms) {
+            return Ok(None);
+        }
+        let set = CoreVal::Static(set);
+        let mark = self.b.mark();
+        let sort = sorts::elem(&sorts::of(&set));
+        let elem = self.b.fresh_temp(sort.clone());
+        let x = CoreVal::Dynamic(elem, sort.clone());
+        let body = self.region(|s| s.assign(v, x, k.clone(), st.clone()));
+        let mut plain = true;
+        if let Ok(body) = &body {
+            each_action_stmt(body, &mut |s| plain &= matches!(s, Stmt::Effect { .. }));
+        }
+        match body {
+            Ok(body) if plain => Ok(Some(Action::ForEach {
+                plan: IterPlan {
+                    bounds: vec![PlanBound {
+                        elem,
+                        sort,
+                        domain: Domain::Set(set),
+                    }],
+                },
+                body: Box::new(body),
+            })),
+            Err(h @ Halt::Halted(_)) => Err(h),
+            Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
+                self.forget(mark);
+                Ok(None)
             }
         }
     }
@@ -671,40 +530,36 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let sets = match self.bind_sets(binds, env, &st, id) {
-            Ok(s) => s,
-            Err(h) => return self.halted(h),
+        let domains = if st.mode == Mode::Next {
+            self.bind_domains(binds, env, &st, id)?
+        } else {
+            // Init runs over listed members alone
+            let sets = self.bind_sets(binds, env, &st, id)?;
+            sets.into_iter().map(Domain::Set).collect()
         };
-        match super::value::all_static(&sets) {
+        match static_domains(&domains) {
             Some(statics) => {
-                let contexts = match self.contexts(&statics) {
-                    Ok(c) => c,
-                    Err(h) => return self.halted(h),
-                };
+                let contexts = self.contexts(&statics)?;
                 let mut alts = Vec::with_capacity(contexts.len());
                 for ctx in contexts {
                     alts.push(self.region(|s| {
-                        let frames = match s.bind_frames(binds, &ctx, id) {
-                            Ok(f) => f,
-                            Err(h) => return s.halted(h),
-                        };
-                        let benv = push_frames(env, frames);
+                        let benv = s.bind_context(binds, &ctx, env, id)?;
                         s.act(body, &benv, k.clone(), st.clone())
                     })?);
                 }
                 Ok(choose(alts))
             }
             None => {
-                if binds.iter().any(|b| b.tuple) {
-                    return unsupported("a tuple bound over a set known only at run time");
-                }
-                let (plan, benv) = self.plan(sets.into_iter().map(Domain::Set).collect(), env);
-                self.loops += 1;
-                let r = self.region(|s| s.act(body, &benv, k, st));
-                self.loops -= 1;
+                let (plan, members) = self.plan(domains);
+                let body = self.looped(|s| {
+                    s.region(|s| {
+                        let benv = s.bind_members(binds, members, env, id)?;
+                        s.act(body, &benv, k, st)
+                    })
+                })?;
                 Ok(Action::ForEach {
                     plan,
-                    body: Box::new(r?),
+                    body: Box::new(body),
                 })
             }
         }
@@ -722,23 +577,14 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let sets = match self.bind_sets(binds, env, &st, id) {
-            Ok(s) => s,
-            Err(h) => return self.halted(h),
-        };
+        let sets = self.bind_sets(binds, env, &st, id)?;
         let Some(statics) = super::value::all_static(&sets) else {
             return unsupported("a universal action over a set known only at run time");
         };
-        let contexts = match self.contexts(&statics) {
-            Ok(c) => c,
-            Err(h) => return self.halted(h),
-        };
+        let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
         for ctx in &contexts {
-            match self.bind_frames(binds, ctx, id) {
-                Ok(frames) => envs.push(push_frames(env, frames)),
-                Err(h) => return self.halted(h),
-            }
+            envs.push(self.bind_context(binds, ctx, env, id)?);
         }
         let Some((first, rest)) = envs.split_first() else {
             return self.next_conj(k, st);
@@ -773,7 +619,7 @@ impl<'a> Spec<'a> {
                     self.unfold(|s| s.unchanged_vars(&def.body, &at))
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
-                    super::unsupported("UNCHANGED of an expression that is no tuple of variables")
+                    unsupported("UNCHANGED of an expression that is no tuple of variables")
                 }
             },
             ExprKind::Lit(_)
@@ -818,7 +664,7 @@ impl<'a> Spec<'a> {
             | ExprKind::Compose(..)
             | ExprKind::Enabled(_)
             | ExprKind::Temporal(..) => {
-                super::unsupported("UNCHANGED of an expression that is no tuple of variables")
+                unsupported("UNCHANGED of an expression that is no tuple of variables")
             }
         }
     }
@@ -831,16 +677,16 @@ impl<'a> Spec<'a> {
         let mut ok = self.bool(true);
         for v in vars {
             let sort = self.var_sort(v);
-            let cur = self.b.bind(CoreExpr::ReadVar(v), sort);
+            let cur = match self.fixed.get(&v) {
+                Some(x) => CoreVal::Static(x.clone()),
+                None => self.bind(CoreExpr::ReadVar(v), sort),
+            };
             match st.primed[v.index()].clone() {
                 None => st.primed[v.index()] = Some(cur),
                 // a variable assigned earlier on the path compares its value with the
                 // current one
                 Some(x) => {
-                    let eq = match self.eq(x, cur, Some(e.id())) {
-                        Ok(eq) => eq,
-                        Err(h) => return self.halted(h),
-                    };
+                    let eq = self.eq(x, cur, Some(e.id()))?;
                     ok = self.connect(true, ok, eq);
                 }
             }
@@ -855,14 +701,11 @@ impl<'a> Spec<'a> {
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
             return match st.mode {
-                Mode::Init => {
-                    let h = self.raise(
-                        FaultCause::EvalError,
-                        format!("The variable {name} was not initialized by the initial predicate"),
-                        None,
-                    );
-                    self.halted(h)
-                }
+                Mode::Init => self.fail(
+                    FaultCause::EvalError,
+                    format!("The variable {name} was not initialized by the initial predicate"),
+                    None,
+                ),
                 Mode::Next
                 | Mode::State
                 | Mode::Candidate
@@ -923,11 +766,7 @@ impl<'a> Spec<'a> {
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(
-        &mut self,
-        cs: &[(&'a Expr, FaultStage, Mode)],
-        state: &[CoreVal],
-    ) -> Result<Judge, DeclineReason> {
+    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return Ok(Judge::Keep);
         };
@@ -935,12 +774,13 @@ impl<'a> Spec<'a> {
             mode: *mode,
             primed: state.iter().cloned().map(Some).collect(),
         };
-        self.b.open();
+        let entries = self.entries;
+        self.open();
         let before = std::mem::replace(&mut self.stage, *stage);
         // a path that stops belongs to the constraint's stage, so its site is made in it
         let r = match self.truth(c, &None, &st, "a constraint") {
             Ok(v) => Ok(v),
-            Err(h) => Err(self.fails(h)),
+            Err(h) => Err(self.closed(h)),
         };
         self.stage = before;
         let j = match r {
@@ -948,9 +788,9 @@ impl<'a> Spec<'a> {
                 Some(true) => self.judge(rest, state),
                 Some(false) => Ok(Judge::Prune),
                 None => {
-                    self.b.open();
-                    let then = self.judge(rest, state);
-                    let stmts = self.b.close();
+                    self.open();
+                    let then = self.conditional(|s| s.judge(rest, state));
+                    let stmts = self.close();
                     then.map(|then| Judge::If {
                         cond: v,
                         then: Box::new(judge_prefix(stmts, then)),
@@ -960,62 +800,8 @@ impl<'a> Spec<'a> {
             },
             Err(f) => f.map(Fails::judge),
         };
-        let stmts = self.b.close();
+        let stmts = self.close();
+        self.entries = entries;
         j.map(|j| judge_prefix(stmts, j))
-    }
-}
-
-/// Whether `lhs` may name a variable it assigns left of `=`, `\in` or `\subseteq`: a superset of
-/// every form `Spec::target_at` resolves, so a caller that must not mistake an assignment for a
-/// test reads this one owner
-pub(super) fn may_target_var(lhs: &Expr) -> bool {
-    match &lhs.kind {
-        ExprKind::Var(_)
-        | ExprKind::Primed(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::Label(_)
-        | ExprKind::Local(_)
-        | ExprKind::CallLocal(..)
-        | ExprKind::Call(..)
-        | ExprKind::Let(..) => true,
-        ExprKind::Lit(_)
-        | ExprKind::Const(_)
-        | ExprKind::EvalError(_)
-        | ExprKind::Unsupported(_)
-        | ExprKind::Lambda(_)
-        | ExprKind::OpRef(_)
-        | ExprKind::Builtin(..)
-        | ExprKind::And(_)
-        | ExprKind::Or(_)
-        | ExprKind::Not(_)
-        | ExprKind::Implies(..)
-        | ExprKind::Equiv(..)
-        | ExprKind::Eq(..)
-        | ExprKind::Neq(..)
-        | ExprKind::In(..)
-        | ExprKind::NotIn(..)
-        | ExprKind::If(..)
-        | ExprKind::Case(..)
-        | ExprKind::Quant(..)
-        | ExprKind::Choose(..)
-        | ExprKind::SetEnum(_)
-        | ExprKind::SetFilter(..)
-        | ExprKind::SetMap(..)
-        | ExprKind::FuncCons(..)
-        | ExprKind::FuncSet(..)
-        | ExprKind::Record(_)
-        | ExprKind::RecordSet(_)
-        | ExprKind::Except(..)
-        | ExprKind::App(..)
-        | ExprKind::Field(..)
-        | ExprKind::Tuple(_)
-        | ExprKind::Product(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
-        | ExprKind::Temporal(..) => false,
     }
 }

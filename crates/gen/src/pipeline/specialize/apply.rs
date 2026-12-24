@@ -1,0 +1,377 @@
+//! Which body an application enters and how deep a recursive one goes
+//!
+//! TLC keeps `[x \in S |-> e]` unbuilt, so applying one tests the key and evaluates that one
+//! entry. The function an application names is followed through labels, arguments and
+//! definitions to such a constructor, and only its entry is entered; any other function is
+//! evaluated and applied as a value.
+//!
+//! A recursive definition is unfolded. Where the argument its calls shrink is known, so is the
+//! depth; otherwise the stored forms bound it, and a call past that many levels is a trap
+
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use warpspec_abi::FaultCause;
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
+
+use super::env::{Bound, Callable, Env, let_frame, lookup, push};
+use super::sets::SetVal;
+use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
+use crate::pipeline::analysis::{RecursionPlan, kept_domain};
+use crate::pipeline::core_ir::{CoreExpr, CoreUnOp, CoreVal, Sort};
+use crate::pipeline::types::DeclineReason;
+
+/// The constructor a function expression stands for
+pub(super) struct Constructor<'a> {
+    pub binds: &'a [Bind],
+    pub body: &'a Expr,
+    pub env: Env<'a>,
+    /// Whether TLC constructs it where it is applied, so that no earlier use built it
+    pub anew: bool,
+    /// How the definition that holds it recurses
+    plan: Option<RecursionPlan>,
+}
+
+/// The one body an application enters
+pub(super) struct Entry<'a> {
+    pub body: &'a Expr,
+    pub env: Env<'a>,
+    plan: Option<RecursionPlan>,
+}
+
+/// A recursive definition being unfolded
+pub(super) struct Level {
+    body: ExprId,
+    /// How many more calls the stored forms allow, none where its argument is known
+    left: Option<u32>,
+}
+
+/// What is known of the argument a recursive call shrinks
+enum Argument {
+    /// Its value
+    Known,
+    /// How many more calls its stored form allows
+    Bounded(u32),
+    /// Nothing that ends the calls
+    Open,
+    /// It is an operator, or evaluating it ends the path
+    Stops,
+}
+
+impl<'a> Spec<'a> {
+    /// The constructor `f` stands for, where it is one TLC holds unbuilt
+    pub(super) fn constructor(&self, f: &'a Expr, env: &Env<'a>) -> Option<Constructor<'a>> {
+        self.constructor_at(f, env, None, 32)
+    }
+
+    fn constructor_at(
+        &self,
+        f: &'a Expr,
+        env: &Env<'a>,
+        plan: Option<RecursionPlan>,
+        depth: u32,
+    ) -> Option<Constructor<'a>> {
+        let next = depth.checked_sub(1)?;
+        if let ExprKind::FuncCons(binds, body) = &f.kind {
+            return Some(Constructor {
+                binds,
+                body,
+                env: env.clone(),
+                anew: true,
+                plan,
+            });
+        }
+        if let ExprKind::Label(x) = &f.kind {
+            return self.constructor_at(x, env, plan, next);
+        }
+        if let ExprKind::Let(g, body) = &f.kind {
+            return self.constructor_at(body, &let_frame(g, env), plan, next);
+        }
+        if let ExprKind::Local(slot) = &f.kind {
+            let shared = match lookup(env, *slot)? {
+                (Bound::Lazy(x, xenv), _) => self.constructor_at(x, &xenv, None, next),
+                (Bound::Let(def), at)
+                    if def.params.is_empty() && !self.facts.effects.at(def.body.id()).any() =>
+                {
+                    let plan = self.facts.recursion.local(def);
+                    self.constructor_at(&def.body, &at, plan, next)
+                }
+                (Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
+            }?;
+            // TLC keeps what a name's first use evaluated
+            return Some(Constructor {
+                anew: false,
+                ..shared
+            });
+        }
+        if let ExprKind::Call(op, args) = &f.kind
+            && args.is_empty()
+            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+            && !self.facts.effects.op(*op).any()
+        {
+            let def = &self.input.program.ops[*op];
+            let plan = self.facts.recursion.op(*op);
+            if !def.params.is_empty() {
+                return None;
+            }
+            let c = self.constructor_at(&def.body, &None, plan, next)?;
+            // TLC evaluates a constant once, at startup
+            let anew = c.anew && !def.constant && !def.startup_reads_state;
+            return Some(Constructor { anew, ..c });
+        }
+        None
+    }
+
+    /// The entry of `c` at `args`, written in `env`: TLC's domains first, then the key, then
+    /// its test against them
+    pub(super) fn entry(
+        &mut self,
+        c: Constructor<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Entry<'a>> {
+        let mut domains = Vec::with_capacity(c.binds.len());
+        for b in c.binds {
+            // names bound over one set share the bound
+            if !b.shares_set || domains.is_empty() {
+                let domain = match self.kept_domains.get(&b.set.id()) {
+                    Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
+                    None => self.set_val(&b.set, &c.env, st)?,
+                };
+                domains.push(Some(domain));
+            } else {
+                domains.push(None);
+            }
+        }
+        let key = self.key(args, env, st, id)?;
+        let mut last = None;
+        let mut inner = c.env.clone();
+        if let [b] = c.binds {
+            let domain = domains.pop().flatten().expect("one bound has one domain");
+            self.in_domain(key.clone(), &domain, st, id)?;
+            let slots = self.bind_member(b, key, id)?;
+            inner = push(&inner, slots);
+        } else {
+            let mut parts = Vec::with_capacity(c.binds.len());
+            for (i, domain) in domains.into_iter().enumerate() {
+                let part = self.part(&key, i, c.binds.len(), id)?;
+                last = domain.or(last);
+                let domain = last.as_ref().expect("the first bound has a domain");
+                self.in_domain(part.clone(), domain, st, id)?;
+                parts.push(part);
+            }
+            for (b, part) in c.binds.iter().zip(parts) {
+                let slots = self.bind_member(b, part, id)?;
+                inner = push(&inner, slots);
+            }
+        }
+        Ok(Entry {
+            body: c.body,
+            env: inner,
+            plan: c.plan,
+        })
+    }
+
+    /// The entry `body` of the recursive function `owner` at `key`, tested against the one
+    /// domain startup kept
+    pub(super) fn kept_entry(
+        &mut self,
+        (op, owner): (OpId, OpId),
+        key: &'a Expr,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Entry<'a>> {
+        // TLC evaluates the domain once for every call the function makes to itself
+        let domain = match kept_domain(self.input, owner) {
+            Some(domain) => SetVal::Value(CoreVal::Static(domain)),
+            None => match &self.input.program.ops[owner] {
+                OpDef {
+                    params,
+                    constant: true,
+                    body:
+                        Expr {
+                            kind: ExprKind::FuncCons(binds, _),
+                            ..
+                        },
+                    ..
+                } if params.is_empty() && binds.len() == 1 && !binds[0].tuple => {
+                    self.set_val(&binds[0].set, &None, st)?
+                }
+                _ => return unsupported("a recursive function without one constant domain"),
+            },
+        };
+        let key = self.value(key, env, st)?;
+        self.in_domain(key.clone(), &domain, st, id)?;
+        Ok(Entry {
+            body,
+            env: push(&None, vec![Bound::Val(key)]),
+            plan: self.facts.recursion.op(op),
+        })
+    }
+
+    /// Part `i` of the key of a function of `n` bounds, TLC's error for no tuple of that many
+    pub(super) fn part(
+        &mut self,
+        key: &CoreVal,
+        i: usize,
+        n: usize,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let wrong = "Attempted to bind a value that is no tuple of as many parts";
+        if i == 0 {
+            let len = match key {
+                CoreVal::Static(c) => super::tuple_parts(c).map(|xs| xs.len()),
+                CoreVal::Dynamic(_, Sort::Tuple(xs)) => Some(xs.len()),
+                CoreVal::Dynamic(_, Sort::Seq(_)) => {
+                    let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, key.clone()), Sort::Int);
+                    let want = CoreVal::Static(self.tree.int(i32::try_from(n).unwrap_or(0)));
+                    let ok = self.eq(len, want, id)?;
+                    self.check(ok, FaultCause::EvalError, wrong.into(), id)?;
+                    Some(n)
+                }
+                CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
+            };
+            if len != Some(n) {
+                return self.fail(FaultCause::EvalError, wrong.into(), id);
+            }
+        }
+        let at = CoreVal::Static(self.tree.int(i32::try_from(i + 1).unwrap_or(i32::MAX)));
+        self.apply(key.clone(), at, id)
+    }
+
+    /// The names bound `b` gives the member `x`, a tuple bound's one per part
+    pub(super) fn bind_member(
+        &mut self,
+        b: &Bind,
+        x: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<Vec<Bound<'a>>> {
+        if !b.tuple {
+            return Ok(vec![Bound::Val(x)]);
+        }
+        let n = b.n as usize;
+        (0..n)
+            .map(|i| self.part(&x, i, n, id).map(Bound::Val))
+            .collect()
+    }
+
+    /// Runs `f` in the body of `entry`
+    pub(super) fn entered<T>(
+        &mut self,
+        entry: &Entry<'a>,
+        st: &St,
+        f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
+    ) -> R<T> {
+        self.recurse(entry.plan, entry.body, &entry.env, st, f)
+    }
+
+    /// Runs `f` in the body of `c` applied to `args`, which are written in `env`
+    pub(super) fn called<T>(
+        &mut self,
+        c: &Callable<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
+    ) -> R<T> {
+        let (body, inner) = self.call_frame(c, args, env)?;
+        let plan = match c {
+            Callable::Global(op) => self.facts.recursion.op(*op),
+            Callable::Let(def, _) => self.facts.recursion.local(def),
+            Callable::Lambda(..) => None,
+        };
+        self.recurse(plan, body, &inner, st, f)
+    }
+
+    fn recurse<T>(
+        &mut self,
+        plan: Option<RecursionPlan>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
+    ) -> R<T> {
+        let Some(plan) = plan else {
+            return self.unfold(|s| f(s, body, env));
+        };
+        let left = self.next_level(plan, body.id(), env, st)?;
+        self.levels.push(Level {
+            body: body.id(),
+            left,
+        });
+        let r = self.unfold(|s| f(s, body, env));
+        self.levels.pop();
+        r
+    }
+
+    /// How many more calls the body `id` may make, entered now with the arguments in `env`
+    fn next_level(
+        &mut self,
+        plan: RecursionPlan,
+        id: ExprId,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<u32>> {
+        let deep = |why: &str| {
+            Err(Halt::from(DeclineReason::UnboundedRecursion {
+                scc: Vec::new(),
+                why: why.into(),
+            }))
+        };
+        let outer = (self.levels.iter().rev().find(|l| l.body == id)).map(|l| l.left);
+        if let Some(Some(left)) = outer {
+            return match left.checked_sub(1) {
+                Some(left) => Ok(Some(left)),
+                None => deep("a call past the levels its stored argument can need"),
+            };
+        }
+        let slots = env.as_ref().map(|f| f.slots.clone()).unwrap_or_default();
+        let Some((param, _)) = plan.measure() else {
+            // arguments known at compile time may still end it
+            if outer.is_some() {
+                let mut known = false;
+                for slot in slots {
+                    known |= matches!(self.argument(slot, plan, st)?, Argument::Known);
+                }
+                if !known {
+                    return deep("a call whose arguments are all known only at run time");
+                }
+            }
+            return Ok(None);
+        };
+        let Some(slot) = slots.into_iter().nth(param) else {
+            return Ok(None);
+        };
+        match self.argument(slot, plan, st)? {
+            Argument::Known | Argument::Stops => Ok(None),
+            Argument::Bounded(n) if n < MAX_UNFOLD => Ok(Some(n)),
+            Argument::Bounded(_) | Argument::Open => {
+                deep("a call whose shrinking argument no stored form bounds")
+            }
+        }
+    }
+
+    /// What a trial walk, which leaves nothing behind, finds of the argument `slot`
+    fn argument(&mut self, slot: Bound<'a>, plan: RecursionPlan, st: &St) -> R<Argument> {
+        let of = |s: &mut Self, v: &CoreVal| match v {
+            CoreVal::Static(_) => Argument::Known,
+            CoreVal::Dynamic(..) => match s.levels(plan, v) {
+                Some(n) => Argument::Bounded(n),
+                None => Argument::Open,
+            },
+        };
+        match slot {
+            Bound::Val(v) => Ok(of(self, &v)),
+            Bound::Op(_) | Bound::Let(_) => Ok(Argument::Stops),
+            Bound::Lazy(x, xenv) => {
+                match self.trial(|s| s.value(x, &xenv, st).map(|v| of(s, &v))) {
+                    Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Argument::Stops),
+                    r @ (Ok(_) | Err(Halt::Halted(_))) => r,
+                }
+            }
+        }
+    }
+}

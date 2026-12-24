@@ -24,25 +24,28 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
-use warpspec_lir::ir::{ArenaFn, Int};
-use warpspec_sema::hir::VarId;
+use warpspec_lir::ir::{ArenaFn, Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 mod effect;
 
 pub use effect::write_text;
 
-use super::rep::{Keys, Kind, Rep, Universes, ints};
+use super::mask::{self, Bits, UniverseId};
+use super::parts::{Part, Parts, Vars};
+use super::rep::{Keys, Kind, Rep, SetRep, Universes, ints};
 use super::state::{Field, eq, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
+use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, Judge, SetOp, SetSource, Stmt, TempId,
@@ -55,6 +58,9 @@ use crate::pipeline::types::DeclineReason;
 pub fn one(outcome: u32) -> u32 {
     (1 << warpspec_abi::COUNT_SHIFT) | outcome
 }
+
+/// The most members a set computed at run time may have for its subsets to be listed
+const POWER_ROOM: u32 = 12;
 
 /// What the whole program's lowering shares
 pub struct Lowering<'m> {
@@ -71,6 +77,40 @@ pub struct Lowering<'m> {
     pub symmetry: Option<&'m Group>,
     /// The temporaries read only as the set of a membership test
     pub tested: &'m HashSet<TempId>,
+    /// The temporaries that are a state variable or an update of one
+    pub parts: &'m Parts,
+    /// The words of a state
+    pub words: u64,
+    /// Whether the caller still wants the module, asked as the walk emits
+    pub control: Polling<'m>,
+}
+
+/// A temporary as the walk reads it
+#[derive(Clone)]
+struct Held {
+    rep: Rep,
+    value: HeldValue,
+}
+
+#[derive(Clone)]
+enum HeldValue {
+    Local(StagedLocal),
+    /// The member of a listed universe at a position, whose parts the universe's tables give
+    /// where they are used, so a quantifier reads only the fields its body does
+    Member {
+        universe: UniverseId,
+        at: StagedLocal,
+        whole: StagedVal,
+    },
+}
+
+impl Held {
+    fn get(&self) -> StagedVal {
+        match &self.value {
+            HeldValue::Local(l) => l.get(),
+            HeldValue::Member { whole, .. } => whole.clone(),
+        }
+    }
 }
 
 /// A bound's domain as its loop reads it
@@ -101,6 +141,18 @@ pub struct ViewShape<'m> {
     pub alternatives: Option<&'m [CanonValue]>,
     pub field: Field,
     pub rep: Rep,
+}
+
+impl<'m> Lowering<'m> {
+    /// How each state variable is packed and read
+    fn vars(&self) -> Vars<'m> {
+        Vars {
+            fields: self.fields,
+            reps: self.var_reps,
+            u: self.u,
+            words: self.words as usize,
+        }
+    }
 }
 
 impl Lowering<'_> {
@@ -166,7 +218,13 @@ impl Lowering<'_> {
             )?),
             Rep::Int | Rep::Atom(_) => Ok(x.lt(y)?),
             Rep::Bool => Ok(x.logical_not()?.and(y)?),
-            Rep::Set(_) => bitmask_less(x, y),
+            Rep::Set(_) | Rep::Mask(_) => {
+                let (x, y) = (b.share("left", x)?, b.share("right", y)?);
+                match (Bits::of(rep, &x, u)?, Bits::of(rep, &y, u)?) {
+                    (Some(x), Some(y)) => Ok(x.less(y)?),
+                    _ => bug("a set of bits without words"),
+                }
+            }
             Rep::Seq(e, cap) | Rep::Members(e, cap) => {
                 let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
                 let less = b.let_val("less", m.clone().lt(n.clone())?)?;
@@ -224,7 +282,7 @@ impl Lowering<'_> {
             Rep::Fun(k, r) => {
                 // a domain is a set, compared as one before any value is
                 let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let domains = bitmask_less(m.clone(), n.clone())?;
+                let domains = bitmask_less(m.clone(), n.clone(), u)?;
                 let less = b.let_val("less", domains)?;
                 let keys = u64v(u.keys(*k).len() as u64);
                 carry(|held| {
@@ -354,12 +412,12 @@ pub struct Ctx<'m> {
     generated: bool,
     /// Whether the innermost ENABLED being searched found a step, past which TLC looks no further
     found: Option<TypedLocal<bool>>,
-    temps: HashMap<TempId, (StagedLocal, Rep)>,
-    /// The temporaries that hold a variable of the current state as it is
-    reads: HashMap<TempId, VarId>,
+    temps: HashMap<TempId, Held>,
     /// The function or sequence each unlisted domain is of, which its membership tests read
     /// instead of a list of its keys
     domains: HashMap<TempId, CoreVal>,
+    /// The members each set written out has, which a set of bits takes one by one
+    listed: HashMap<TempId, Rc<[CoreVal]>>,
 }
 
 pub(super) fn u64v(v: u64) -> StagedVal {
@@ -384,8 +442,8 @@ impl<'m> Ctx<'m> {
             generated: false,
             found: None,
             temps: HashMap::new(),
-            reads: HashMap::new(),
             domains: HashMap::new(),
+            listed: HashMap::new(),
         }
     }
 
@@ -408,6 +466,7 @@ impl<'m> Ctx<'m> {
     }
 
     fn stmt(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
+        self.l.control.tick()?;
         match s {
             Stmt::Let { dst, sort, def } => {
                 if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
@@ -417,17 +476,27 @@ impl<'m> Ctx<'m> {
                     self.domains.insert(*dst, f.clone());
                     return Ok(());
                 }
+                let member = match def {
+                    Def::Expr(CoreExpr::Val(v)) => self.member_of(v),
+                    Def::Expr(CoreExpr::First(set)) => self.first(b, set)?,
+                    Def::Expr(_) | Def::ReadRegister { .. } => None,
+                };
+                if self.l.parts.stays_packed(*dst) {
+                    return Ok(());
+                }
+                if let Some((universe, at)) = member {
+                    return self.bind_member(b, *dst, universe, at);
+                }
                 let rep = Rep::of(sort, self.u())?;
                 let v = match def {
                     Def::Expr(e) => self.expr(b, e, &rep)?,
                     Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
                 };
                 let local = b.let_val(&format!("v{}", dst.0), v)?;
-                match def {
-                    Def::Expr(CoreExpr::ReadVar(x)) => {
-                        self.reads.insert(*dst, *x);
-                    }
-                    Def::Expr(_) | Def::ReadRegister { .. } => {}
+                if let Def::Expr(CoreExpr::Set(set)) = def
+                    && let (SetSource::Listed(xs), Rep::Members(..)) = (&set.source, &rep)
+                {
+                    self.listed.insert(*dst, xs.clone().into());
                 }
                 self.bind(*dst, local, rep)
             }
@@ -528,10 +597,64 @@ impl<'m> Ctx<'m> {
 
     /// Records the local holding temporary `dst`, which no statement bound before
     fn bind(&mut self, dst: TempId, local: StagedLocal, rep: Rep) -> LR<()> {
-        match self.temps.insert(dst, (local, rep)) {
+        let value = HeldValue::Local(local);
+        self.hold(dst, Held { rep, value })
+    }
+
+    /// Records that `dst` is the member at `at` of `universe`
+    fn bind_member(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        dst: TempId,
+        universe: UniverseId,
+        at: StagedVal,
+    ) -> LR<()> {
+        let at = b.let_val(&format!("v{}", dst.0), at)?;
+        let listed = self.u().universe(universe);
+        let whole = listed.member(b, &at.get(), self.u())?;
+        let rep = listed.rep().clone();
+        let value = HeldValue::Member {
+            universe,
+            at,
+            whole,
+        };
+        self.hold(dst, Held { rep, value })
+    }
+
+    fn hold(&mut self, dst: TempId, held: Held) -> LR<()> {
+        match self.temps.insert(dst, held) {
             None => Ok(()),
             Some(_) => bug(format!("temporary {} bound twice", dst.0)),
         }
+    }
+
+    /// The universe `v` is a member of and its position there, where the walk knows them
+    fn member_of(&self, v: &CoreVal) -> Option<(UniverseId, StagedVal)> {
+        let CoreVal::Dynamic(t, _) = v else {
+            return None;
+        };
+        match &self.temps.get(t)?.value {
+            HeldValue::Member { universe, at, .. } => Some((*universe, at.get())),
+            HeldValue::Local(_) => None,
+        }
+    }
+
+    /// The first member of a set held as bits over a listed universe
+    fn first(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        set: &CoreVal,
+    ) -> LR<Option<(UniverseId, StagedVal)>> {
+        let rep = self.rep_of(set)?;
+        let Rep::Mask(id) = rep else {
+            return Ok(None);
+        };
+        let x = b.share("set", self.operand(set, &rep)?)?;
+        let Some(bits) = Bits::of(&rep, &x, self.u())? else {
+            return bug("a mask without words");
+        };
+        // the check before it rules out the empty set
+        Ok(Some((id, bits.first()?)))
     }
 
     /// Lowers `block`, handing the value it yields to `then` where it yields it
@@ -638,26 +761,29 @@ impl<'m> Ctx<'m> {
                 })
             });
         }
-        let Rep::Set(k) = set else {
+        let value = mask.get();
+        let Some(bits) = Bits::of(set, &value, self.u())? else {
             return bug("loop without a set domain");
         };
-        let n = self.u().values(*k).len() as u64;
-        let rep = scalar_rep(*k);
-        let mut x = self.clone();
+        let go = match until {
+            Some(Undecided { acc, open }) => Some(acc.get().eq(StagedVal::bool(open))?),
+            None => None,
+        };
+        let x = self.clone();
         carry(|held| {
-            b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(n), |b, i| {
-                let i = i.into_val();
-                let on = mask
-                    .get()
-                    .shift_right(i.clone())?
-                    .bit_and(u64v(1))?
-                    .ne(u64v(0))?;
-                b.if_then(on, |b| {
-                    let v = x.member(*k, &i)?;
-                    let local = b.let_val(&format!("v{}", elem.0), v)?;
-                    held.hold(x.bind(*elem, local, rep))?;
-                    held.hold(x.nest(b, inner, until, body))
-                })
+            mask::each(b, &bits, go.as_ref(), &value, &mut |b, at| {
+                let mut x = x.clone();
+                match set.as_set() {
+                    Some(SetRep::Mask(id)) => held.hold(x.bind_member(b, *elem, id, at))?,
+                    Some(SetRep::Bits(k)) => {
+                        let local = b.let_val(&format!("v{}", elem.0), x.member(k, &at)?)?;
+                        held.hold(x.bind(*elem, local, scalar_rep(k)))?;
+                    }
+                    Some(SetRep::Members(_)) | None => {
+                        return held.hold(bug("a set of bits without a universe"));
+                    }
+                }
+                held.hold(x.nest(b, inner, until, body))
             })
         })
     }
@@ -774,22 +900,65 @@ impl<'m> Ctx<'m> {
             .zip(self.l.var_reps)
             .enumerate()
         {
-            // a variable left as it is keeps its bits, and needs no check that they fit
             if let CoreVal::Dynamic(id, _) = v
-                && self.reads.get(id).is_some_and(|x| x.index() == i)
+                && self.updated(b, &t, *id, i)?
             {
-                field.copy(b, &t.place(), &self.s.get())?;
                 continue;
             }
-            let x = self.operand(v, rep)?;
-            let x = b.let_val(&format!("x{i}"), x)?;
-            let fits = field.fits(b, &x.get(), rep, self.u())?;
-            self.guard_fail(b, fits, None)?;
-            field.store(b, &t.place(), x.get(), rep, self.u())?;
+            self.assign(b, &t, field, rep, v, i)?;
         }
         self.count_generated(b)?;
         self.generated = true;
         Ok(())
+    }
+
+    /// Checks that `v` fits `field` of the successor `t` and stores it there
+    fn assign(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        t: &StagedLocal,
+        field: &Field,
+        rep: &Rep,
+        v: &CoreVal,
+        i: usize,
+    ) -> LR<()> {
+        let x = b.let_val(&format!("x{i}"), self.operand(v, rep)?)?;
+        let fits = field.fits(b, &x.get(), rep, self.u())?;
+        self.guard_fail(b, fits, None)?;
+        field.store(b, &t.place(), x.get(), rep, self.u())
+    }
+
+    /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
+    /// was, whose bits need no check, or with some entries replaced, which alone are checked
+    fn updated(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        t: &StagedLocal,
+        v: TempId,
+        i: usize,
+    ) -> LR<bool> {
+        match self.l.parts.def(v) {
+            Some(Part::Read { var, next: false }) if var.index() == i => {
+                self.l.fields[i].copy(b, &t.place(), &self.s.get())?;
+                Ok(true)
+            }
+            Some(Part::Update {
+                var,
+                base,
+                key,
+                value,
+            }) if var.index() == i => {
+                let Some((field, rep)) = self.l.vars().entry(*var, key) else {
+                    return bug("an update of an entry its variable does not pack");
+                };
+                if !self.updated(b, t, *base, i)? {
+                    return bug("an update of another variable");
+                }
+                self.assign(b, t, field, rep, value, i)?;
+                Ok(true)
+            }
+            Some(Part::Read { .. } | Part::Update { .. }) | None => Ok(false),
+        }
     }
 
     /// The constraints on a generated successor
@@ -926,7 +1095,6 @@ impl<'m> Ctx<'m> {
         let mut cx = self.clone();
         cx.generated = true;
         cx.temps.clear();
-        cx.reads.clear();
         carry(|k| {
             b.block(|b| {
                 cx.s = self.l.keyed(b, t.clone())?;
@@ -1035,7 +1203,7 @@ impl<'m> Ctx<'m> {
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
         let kind = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
-                Some(fs) => fs.fault,
+                Some(fs) => fs.fault(),
                 None => return bug("a check at an unknown site"),
             },
             None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
@@ -1106,7 +1274,7 @@ impl<'m> Ctx<'m> {
     fn rep_of(&self, v: &CoreVal) -> LR<Rep> {
         match v {
             CoreVal::Dynamic(t, _) => match self.temps.get(t) {
-                Some((_, r)) => Ok(r.clone()),
+                Some(held) => Ok(held.rep.clone()),
                 None => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => Ok(Rep::of(&sorts::of_value(c), self.u())?),
@@ -1116,7 +1284,7 @@ impl<'m> Ctx<'m> {
     /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
     fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         match v {
-            CoreVal::Dynamic(t, _) => match (self.temps.get(t), rep) {
+            CoreVal::Dynamic(t, _) => match (self.temps.get(t).map(|h| (h, &h.rep)), rep) {
                 (Some((l, r)), _) if r == rep => Ok(l.get()),
                 (Some((l, r @ Rep::Record(_))), Rep::Variants(rows)) => {
                     let Some(i) = rows.iter().position(|row| row == r) else {
@@ -1147,7 +1315,7 @@ impl<'m> Ctx<'m> {
                     let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
                     self.graph(&l.get(), keys, *k, e)
                 }
-                (Some(_), _) => self.l.no("an operand whose form differs from its use"),
+                (Some((_, r)), _) => self.l.no(format!("a value held as {r:?} used as {rep:?}")),
                 (None, _) => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
@@ -1194,7 +1362,8 @@ impl<'m> Ctx<'m> {
         match (a, b) {
             (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
                 match (self.rep_of(a)?, self.rep_of(b)?) {
-                    (Rep::Record(_), rb @ Rep::Variants(_)) => Ok(rb),
+                    (Rep::Record(_), rb @ Rep::Variants(_))
+                    | (Rep::Members(..), rb @ Rep::Mask(_)) => Ok(rb),
                     (ra, _) => Ok(ra),
                 }
             }
@@ -1326,23 +1495,26 @@ impl<'m> Ctx<'m> {
     /// length, without a list of the keys
     fn tests_keys(&self, f: &CoreVal) -> LR<bool> {
         Ok(match self.rep_of(f)? {
-            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) => true,
+            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) | Rep::Variants(_) => true,
             Rep::Fun(Keys::Compound(_), _)
             | Rep::Handle
             | Rep::Bool
             | Rep::Int
             | Rep::Atom(_)
             | Rep::Set(_)
+            | Rep::Mask(_)
             | Rep::Members(..)
             | Rep::Tuple(_)
-            | Rep::Record(_)
-            | Rep::Variants(_) => false,
+            | Rep::Record(_) => false,
         })
     }
 
     /// Whether `x` is a key of `f`, which [`Self::tests_keys`] allowed
     fn has_key(&self, b: &mut BlockBuilder<'_, '_>, f: &CoreVal, x: &CoreVal) -> LR<StagedVal> {
         let rep = self.rep_of(f)?;
+        if let Rep::Variants(rows) = &rep {
+            return self.has_field(b, f, rows, x);
+        }
         let held = self.operand(f, &rep)?;
         if let Rep::Seq(..) = rep {
             let i = self.int(x)?;
@@ -1355,6 +1527,61 @@ impl<'m> Ctx<'m> {
         let held = held.field(0)?;
         let (found, at) = self.key_position(b, x, keys)?;
         Ok(found.and(held.shift_right(at)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
+    }
+
+    /// Whether the variant record `f` of forms `rows` has the field `x` names
+    fn has_field(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        f: &CoreVal,
+        rows: &[Rep],
+        x: &CoreVal,
+    ) -> LR<StagedVal> {
+        // the alternatives each name is a field of
+        let mut names: BTreeMap<&str, u64> = BTreeMap::new();
+        for (tag, row) in rows.iter().enumerate() {
+            let Rep::Record(fields) = row else {
+                return bug("a variant that is no record");
+            };
+            if tag >= 64 {
+                return self.l.no("a record of more than 64 alternatives");
+            }
+            for (name, _) in fields {
+                *names.entry(name).or_default() |= 1 << tag;
+            }
+        }
+        let tag = match self.member_of(f) {
+            Some((id, at)) => self.u().universe(id).tag(b, &at)?,
+            None => self.operand(f, &Rep::Variants(rows.to_vec()))?.field(0)?,
+        };
+        let tag = b.share("tag", tag.cast(Int::U64)?)?;
+        let held = |tags: u64| match tags.count_ones() as usize == rows.len() {
+            true => Ok(StagedVal::bool(true)),
+            false => u64v(tags)
+                .shift_right(tag.clone())?
+                .bit_and(u64v(1))?
+                .ne(u64v(0)),
+        };
+        if let CoreVal::Static(c) = x {
+            let tags = match c.node() {
+                Node::Str(s) => names.get(s.as_str()).copied(),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            };
+            return Ok(tags.map_or(Ok(StagedVal::bool(false)), held)?);
+        }
+        let key = b.share("key", self.operand(x, &Rep::Atom(Kind::Str))?)?;
+        let mut any = StagedVal::bool(false);
+        for (name, tags) in names {
+            let hit = key.clone().eq(self.field_rank(name)?)?.and(held(tags)?)?;
+            any = b.share("held", any.or(hit)?)?;
+        }
+        Ok(any)
     }
 
     /// The value of `e` in the register form `rep`
@@ -1391,13 +1618,13 @@ impl<'m> Ctx<'m> {
                     if matches!(r, Rep::Members(..)) {
                         return Ok(self.operand(v, &r)?.field(0)?.cast(Int::I64)?);
                     }
-                    let Rep::Set(_) = r else {
-                        return self
+                    let x = b.share("set", self.operand(v, &r)?)?;
+                    match Bits::of(&r, &x, u)? {
+                        Some(bits) => Ok(bits.count()?),
+                        None => self
                             .l
-                            .no("Cardinality of a value that is no represented set");
-                    };
-                    let m = TypedVal::<u64>::from_val(self.operand(v, &r)?)?;
-                    Ok(m.count_ones().cast::<i64>().into_val())
+                            .no("Cardinality of a value that is no represented set"),
+                    }
                 }
                 CoreUnOp::Domain => match self.rep_of(v)? {
                     r @ Rep::Variants(_) => {
@@ -1440,6 +1667,20 @@ impl<'m> Ctx<'m> {
                         let mask = self.operand(v, &r)?.field(0)?;
                         match (rep, k) {
                             (Rep::Members(..), _) => expand_mask(b, mask, u.keys(k), rep, u),
+                            (Rep::Mask(id), _) => {
+                                let listed = u.universe(*id);
+                                let mut pairs = Vec::new();
+                                for (i, key) in u.keys(k).iter().enumerate() {
+                                    let Some(at) = listed.position(key) else {
+                                        return bug("a function key outside its sort's universe");
+                                    };
+                                    pairs.push((i, at));
+                                }
+                                let mask = b.share("keys", mask)?;
+                                let count = mask::words(listed.len());
+                                let words = mask::moved(&[mask], pairs.into_iter(), count)?;
+                                Ok(StagedVal::array(Ty::Int(Int::U64), words)?)
+                            }
                             (_, Keys::Scalar(_)) => Ok(mask),
                             (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
                         }
@@ -1466,24 +1707,44 @@ impl<'m> Ctx<'m> {
                             b.assign(out.place().field(0)?, n)?;
                             return Ok(out.get());
                         }
-                        let mut mask = u64v(0);
+                        // the word and bit each index has in a set of the form asked for
+                        let place = |i: CanonValue| match rep.as_set() {
+                            Some(SetRep::Mask(id)) => {
+                                let at = u.universe(id).position(&i)?;
+                                Some((at / 64, at % 64))
+                            }
+                            Some(SetRep::Bits(_)) => u.index(&i).map(|at| (0, at)),
+                            Some(SetRep::Members(_)) | None => None,
+                        };
+                        let count = match rep.as_set() {
+                            Some(SetRep::Mask(id)) => mask::words(u.universe(id).len()),
+                            Some(SetRep::Bits(_) | SetRep::Members(_)) | None => 1,
+                        };
+                        let mut words = vec![u64v(0); count];
                         for j in 1..=u64::from(cap) {
-                            let Some(g) = i32::try_from(j)
+                            let Some((word, bit)) = i32::try_from(j)
                                 .ok()
-                                .and_then(|j| self.u().index(&self.l.tree.int(j)))
+                                .and_then(|j| place(self.l.tree.int(j)))
                             else {
                                 return self.l.no("DOMAIN of a sequence past the integers held");
                             };
-                            let bit =
-                                StagedVal::select(u64v(j).le(n.clone())?, u64v(1 << g), u64v(0))?;
-                            mask = mask.bit_or(bit)?;
+                            let held =
+                                StagedVal::select(u64v(j).le(n.clone())?, u64v(1 << bit), u64v(0))?;
+                            words[word] = words[word].clone().bit_or(held)?;
                         }
-                        Ok(mask)
+                        match (rep, words.pop()) {
+                            (Rep::Set(_), Some(word)) => Ok(word),
+                            (_, last) => {
+                                words.extend(last);
+                                Ok(StagedVal::array(Ty::Int(Int::U64), words)?)
+                            }
+                        }
                     }
                     Rep::Bool
                     | Rep::Int
                     | Rep::Atom(_)
                     | Rep::Set(_)
+                    | Rep::Mask(_)
                     | Rep::Members(..)
                     | Rep::Tuple(_)
                     | Rep::Record(_) => self
@@ -1500,6 +1761,7 @@ impl<'m> Ctx<'m> {
                     | Rep::Int
                     | Rep::Atom(_)
                     | Rep::Set(_)
+                    | Rep::Mask(_)
                     | Rep::Members(..)
                     | Rep::Record(_)
                     | Rep::Variants(_)
@@ -1573,6 +1835,14 @@ impl<'m> Ctx<'m> {
             CoreExpr::Set(s) => self.set(b, &s.source, rep),
             CoreExpr::First(domain) => {
                 let r = self.rep_of(domain)?;
+                if let Rep::Set(k) = r {
+                    let x = b.share("set", self.operand(domain, &r)?)?;
+                    let Some(bits) = Bits::of(&r, &x, u)? else {
+                        return bug("a set of bits without words");
+                    };
+                    let at = b.share("at", bits.first()?)?;
+                    return Ok(self.member(k, &at)?);
+                }
                 let Rep::Members(e, _) = &r else {
                     return bug("CHOOSE over an unplaced set");
                 };
@@ -1598,6 +1868,7 @@ impl<'m> Ctx<'m> {
                 | Rep::Int
                 | Rep::Atom(_)
                 | Rep::Set(_)
+                | Rep::Mask(_)
                 | Rep::Members(..)
                 | Rep::Tuple(_)
                 | Rep::Record(_)
@@ -1621,6 +1892,7 @@ impl<'m> Ctx<'m> {
                 | Rep::Int
                 | Rep::Atom(_)
                 | Rep::Set(_)
+                | Rep::Mask(_)
                 | Rep::Members(..)
                 | Rep::Tuple(_)
                 | Rep::Record(_)
@@ -1727,16 +1999,219 @@ impl<'m> Ctx<'m> {
         })
     }
 
-    fn set(&self, b: &mut BlockBuilder<'_, '_>, source: &SetSource, rep: &Rep) -> LR<StagedVal> {
-        let Rep::Members(e, _) = rep else {
-            return bug("a set producer without member storage");
+    /// Whether some member of the universe of the bit sets of form `set` equals `x`, none where
+    /// every value of its form does, and its position
+    fn place(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &CoreVal,
+        set: &Rep,
+    ) -> LR<(Option<StagedVal>, StagedVal)> {
+        let id = match set.as_set() {
+            Some(SetRep::Bits(k)) => {
+                let (found, at) = self.position(b, x, k)?;
+                // every atom a register holds is in its kind's universe
+                let sure = matches!(x, CoreVal::Dynamic(..));
+                return Ok(((!sure).then_some(found), at));
+            }
+            Some(SetRep::Mask(id)) => id,
+            Some(SetRep::Members(_)) | None => return bug("a place in a set without bits"),
         };
+        if let CoreVal::Static(c) = x {
+            return Ok(match self.u().universe(id).position(c) {
+                Some(at) => (None, u64v(at as u64)),
+                None => (Some(StagedVal::bool(false)), u64v(0)),
+            });
+        }
+        if let Some((held, at)) = self.member_of(x)
+            && held == id
+        {
+            return Ok((None, at));
+        }
+        let rep = self.rep_of(x)?;
+        self.place_value(b, &rep, self.operand(x, &rep)?, set)
+    }
+
+    /// [`Self::place`] for the register value `x` of form `rep`
+    fn place_value(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: StagedVal,
+        set: &Rep,
+    ) -> LR<(Option<StagedVal>, StagedVal)> {
+        match set.as_set() {
+            Some(SetRep::Bits(_)) => Ok((None, x.cast(Int::U64)?)),
+            Some(SetRep::Mask(id)) => match self.u().universe(id).find(b, rep, x, self.u())? {
+                Some((found, at)) => Ok((Some(found), at)),
+                None => self
+                    .l
+                    .no("a set member of another form than its universe's"),
+            },
+            Some(SetRep::Members(_)) | None => bug("a place in a set without bits"),
+        }
+    }
+
+    /// Adds the member at a place to the bits of `out`, stopping the run where it has none
+    fn add(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        out: &StagedLocal,
+        rep: &Rep,
+        (found, at): (Option<StagedVal>, StagedVal),
+    ) -> LR<()> {
+        if let Some(found) = found {
+            self.guard_fail(b, found, None)?;
+        }
+        Ok(mask::add(b, rep, out, &at)?)
+    }
+
+    /// The set `v` in the form `rep` of bits, and whether every member of it has one, none
+    /// where that is certain
+    fn set_bits(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        v: &CoreVal,
+        rep: &Rep,
+    ) -> LR<(StagedVal, Option<StagedVal>)> {
+        let held = self.rep_of(v)?;
+        let (CoreVal::Dynamic(t, _), Rep::Members(elem, _), Rep::Mask(_)) = (v, &held, rep) else {
+            return Ok((b.share("bits", self.operand(v, rep)?)?, None));
+        };
+        let out = b.let_val("bits", rep.zero(self.u())?)?;
+        let inside = b.let_val("inside", StagedVal::bool(true))?;
+        let add = |b: &mut BlockBuilder<'_, '_>, (found, at): (Option<StagedVal>, StagedVal)| {
+            let Some(found) = found else {
+                return Ok(mask::add(b, rep, &out, &at)?);
+            };
+            Ok(b.if_else(
+                found,
+                |b| mask::add(b, rep, &out, &at),
+                |b| b.assign_local(&inside, StagedVal::bool(false)),
+            )?)
+        };
+        match self.listed.get(t) {
+            Some(xs) => {
+                for x in xs.iter() {
+                    let at = self.place(b, x, rep)?;
+                    add(b, at)?;
+                }
+            }
+            None => self.each_value(b, &held, &self.operand(v, &held)?, &|b, x| {
+                let at = self.place_value(b, elem, x, rep)?;
+                add(b, at)
+            })?,
+        }
+        Ok((out.get(), Some(inside.get())))
+    }
+
+    /// Puts the value of `x` in the set `out`
+    fn collect(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        out: &StagedLocal,
+        rep: &Rep,
+        x: &CoreVal,
+    ) -> LR<()> {
+        if let Rep::Members(e, _) = rep {
+            return self.insert(b, out, rep, self.operand(x, e)?);
+        }
+        let at = self.place(b, x, rep)?;
+        self.add(b, out, rep, at)
+    }
+
+    /// Puts the register value `x` of form `elem` in the set `out`
+    fn collect_value(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        out: &StagedLocal,
+        rep: &Rep,
+        elem: &Rep,
+        x: StagedVal,
+    ) -> LR<()> {
+        if let Rep::Members(..) = rep {
+            return self.insert(b, out, rep, x);
+        }
+        let at = self.place_value(b, elem, x, rep)?;
+        self.add(b, out, rep, at)
+    }
+
+    /// The form of a member of a set of form `rep`
+    fn elem_rep(&self, rep: &Rep) -> LR<Rep> {
+        match rep.as_set() {
+            Some(SetRep::Members(e)) => Ok(e.clone()),
+            Some(SetRep::Bits(k)) => Ok(scalar_rep(k)),
+            Some(SetRep::Mask(id)) => Ok(self.u().universe(id).rep().clone()),
+            None => bug("a member of a value that is no represented set"),
+        }
+    }
+
+    /// Runs `body` on each member of the set `x` of form `rep`, in order
+    fn each_value(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: &StagedVal,
+        body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+    ) -> LR<()> {
         let u = self.u();
+        if let Rep::Members(..) = rep {
+            return carry(|held| {
+                b.for_range_val("i", u64v(0), x.clone().field(0)?, |b, i| {
+                    held.hold(body(b, x.clone().field(1)?.index(i)?))
+                })
+            });
+        }
+        let Some(bits) = Bits::of(rep, x, u)? else {
+            return bug("the members of a value that is no represented set");
+        };
+        carry(|held| {
+            mask::each(b, &bits, None, x, &mut |b, at| {
+                let member = match rep.as_set() {
+                    Some(SetRep::Mask(id)) => u.universe(id).member(b, &at, u)?,
+                    Some(SetRep::Bits(k)) => self.member(k, &at)?,
+                    Some(SetRep::Members(_)) | None => {
+                        return held.hold(bug("a set of bits without a universe"));
+                    }
+                };
+                held.hold(body(b, member))
+            })
+        })
+    }
+
+    fn set(&self, b: &mut BlockBuilder<'_, '_>, source: &SetSource, rep: &Rep) -> LR<StagedVal> {
+        let u = self.u();
+        let elem = self.elem_rep(rep)?;
+        if let SetSource::Combine(op, x, y) = source
+            && !matches!(rep, Rep::Members(..))
+        {
+            // a member of one side outside the universe is in no other side, so only a result
+            // that would hold it has no form
+            let (left, inside) = self.set_bits(b, x, rep)?;
+            if let (Some(inside), SetOp::Union | SetOp::Difference) = (inside, op) {
+                self.guard_fail(b, inside, None)?;
+            }
+            let (right, inside) = self.set_bits(b, y, rep)?;
+            if let (Some(inside), SetOp::Union) = (inside, op) {
+                self.guard_fail(b, inside, None)?;
+            }
+            let (Some(left), Some(right)) = (Bits::of(rep, &left, u)?, Bits::of(rep, &right, u)?)
+            else {
+                return bug("a set of bits without words");
+            };
+            let joined = left.zip(right, |x, y| match op {
+                SetOp::Union => x.bit_or(y),
+                SetOp::Intersect => x.bit_and(y),
+                SetOp::Difference => x.bit_and(y.bit_not()?),
+            })?;
+            return Ok(joined.held()?);
+        }
+        let e = &elem;
         let out = b.let_val("set", rep.zero(u)?)?;
         match source {
             SetSource::Listed(xs) => {
                 for x in xs {
-                    self.insert(b, &out, rep, self.operand(x, e)?)?;
+                    self.collect(b, &out, rep, x)?;
                 }
             }
             SetSource::Combine(op, x, y) => {
@@ -1765,55 +2240,86 @@ impl<'m> Ctx<'m> {
             }
             SetSource::Flatten(v) => {
                 let r = self.rep_of(v)?;
+                if self.elem_rep(&r)? != *rep {
+                    return self.l.no("a union of sets of another form than its own");
+                }
                 let family = b.let_val("sets", self.operand(v, &r)?)?;
-                carry(|held| {
-                    b.for_range_val("i", u64v(0), family.get().field(0)?, |b, i| {
-                        let set = family.get().field(1)?.index(i)?;
-                        held.hold(self.extend(b, &out, rep, set))
-                    })
+                self.each_value(b, &r, &family.get(), &|b, set| {
+                    if let Rep::Members(..) = rep {
+                        return self.extend(b, &out, rep, set);
+                    }
+                    let set = b.share("part", set)?;
+                    let sofar = out.get();
+                    let (Some(x), Some(y)) = (Bits::of(rep, &sofar, u)?, Bits::of(rep, &set, u)?)
+                    else {
+                        return bug("a set of bits without words");
+                    };
+                    let joined = x.zip(y, |x, y| x.bit_or(y))?.held()?;
+                    Ok(b.assign_local(&out, joined)?)
                 })?;
             }
             SetSource::Power(v) => {
-                let set = b.let_val("base", self.operand(v, e)?)?;
-                let n = set.get().field(0)?;
-                self.guard_fail(b, n.clone().le(u64v(12))?, None)?;
+                // each subset is a mask over the base's members, listed first
+                let base = b.let_val("base", self.operand(v, e)?)?;
+                let r = self.elem_rep(e)?;
+                let cap = u64::from(POWER_ROOM);
+                let listed = b.let_val("listed", StagedVal::fill(r.zero(u)?, cap))?;
+                let n = b.let_val("n", u64v(0))?;
+                self.each_value(b, e, &base.get(), &|b, x| {
+                    self.guard_fail(b, n.get().lt(u64v(cap))?, None)?;
+                    b.assign(listed.place().index(n.get())?, x)?;
+                    Ok(b.assign_local(&n, n.get().wrapping_add(u64v(1))?)?)
+                })?;
                 carry(|held| {
-                    b.for_range_val(
-                        "mask",
-                        u64v(0),
-                        u64v(1).shift_left(n.clone())?,
-                        |b, mask| {
-                            let part = b.let_val("subset", e.zero(u)?)?;
-                            b.for_range_val("j", u64v(0), n, |b, j| {
-                                let present =
-                                    mask.shift_right(j.clone())?.bit_and(u64v(1))?.ne(u64v(0))?;
-                                b.if_then(present, |b| {
-                                    let item = set.get().field(1)?.index(j)?;
-                                    held.hold(self.insert(b, &part, e, item))
-                                })
-                            })?;
-                            held.hold(self.insert(b, &out, rep, part.get()))
-                        },
-                    )
+                    let end = u64v(1).shift_left(n.get())?;
+                    b.for_range_val("mask", u64v(0), end, |b, mask| {
+                        let part = b.let_val("subset", e.zero(u)?)?;
+                        b.for_range_val("j", u64v(0), n.get(), |b, j| {
+                            let present =
+                                mask.shift_right(j.clone())?.bit_and(u64v(1))?.ne(u64v(0))?;
+                            b.if_then(present, |b| {
+                                let x = listed.get().index(j)?;
+                                held.hold(self.collect_value(b, &part, e, &r, x))
+                            })
+                        })?;
+                        held.hold(self.collect_value(b, &out, rep, e, part.get()))
+                    })
                 })?;
             }
             SetSource::Comprehension { kind, plan, body } => {
                 let mut cx = self.clone();
                 cx.plan(b, &plan.bounds, None, &|cx, b| {
                     cx.block_then(b, body, &|cx, b, v| match kind {
-                        Collect::Map => cx.insert(b, &out, rep, cx.operand(v, e)?),
+                        Collect::Map => cx.collect(b, &out, rep, v),
                         Collect::Filter => {
                             let bound = &plan.bounds[0];
-                            let x =
-                                cx.operand(&CoreVal::Dynamic(bound.elem, bound.sort.clone()), e)?;
+                            let x = CoreVal::Dynamic(bound.elem, bound.sort.clone());
                             let keep = cx.boolean(v)?;
-                            carry(|held| b.if_then(keep, |b| held.hold(cx.insert(b, &out, rep, x))))
+                            carry(|held| {
+                                b.if_then(keep, |b| held.hold(cx.collect(b, &out, rep, &x)))
+                            })
                         }
                     })
                 })?;
             }
         }
         Ok(out.get())
+    }
+
+    /// Whether `x` and `y` are one member of a listed universe, none where the walk knows no
+    /// position of both
+    fn same_member(&self, x: &CoreVal, y: &CoreVal) -> LR<Option<StagedVal>> {
+        Ok(match (self.member_of(x), self.member_of(y), x, y) {
+            (Some((i, a)), Some((j, c)), ..) if i == j => Some(a.eq(c)?),
+            (Some((i, at)), None, _, CoreVal::Static(c))
+            | (None, Some((i, at)), CoreVal::Static(c), _) => {
+                match self.u().universe(i).position(c) {
+                    Some(p) => Some(at.eq(u64v(p as u64))?),
+                    None => None,
+                }
+            }
+            _ => None,
+        })
     }
 
     fn binary(
@@ -1828,14 +2334,36 @@ impl<'m> Ctx<'m> {
             O::Eq | O::Ne => {
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
+                let packed = match self.l.parts.compared(self.l.vars(), x, y) {
+                    Some(c) => {
+                        let t = self.t.as_ref().map(|t| t.get());
+                        c.emit(b, &self.s.get(), t.as_ref(), self.l.words)?
+                    }
+                    None => None,
+                };
+                if let Some(same) = match packed {
+                    Some(same) => Some(same),
+                    None => self.same_member(x, y)?,
+                } {
+                    return Ok(match op == O::Eq {
+                        true => same,
+                        false => same.logical_not()?,
+                    });
+                }
                 let r = self.pair_rep(x, y)?;
-                let r_eq = eq(
-                    b,
-                    &r,
-                    &self.operand(x, &r)?,
-                    &self.operand(y, &r)?,
-                    self.u(),
-                )?;
+                let r_eq = if let Rep::Mask(_) = &r {
+                    // a member outside the universe is in no set held as bits
+                    let (left, x_in) = self.set_bits(b, x, &r)?;
+                    let (right, y_in) = self.set_bits(b, y, &r)?;
+                    let same = eq(b, &r, &left, &right, self.u())?;
+                    [x_in, y_in]
+                        .into_iter()
+                        .flatten()
+                        .try_fold(same, StagedVal::and)?
+                } else {
+                    let (left, right) = (self.operand(x, &r)?, self.operand(y, &r)?);
+                    eq(b, &r, &left, &right, self.u())?
+                };
                 if op == O::Eq {
                     Ok(r_eq)
                 } else {
@@ -1892,19 +2420,28 @@ impl<'m> Ctx<'m> {
                     return self.has_key(b, f, x);
                 }
                 let r = self.rep_of(y)?;
+                if let (Rep::Mask(id), Some((held, at))) = (&r, self.member_of(x))
+                    && held == *id
+                {
+                    return Ok(mask::has(&r, self.operand(y, &r)?, &at)?);
+                }
                 if let Rep::Members(e, _) = &r {
                     let item = self.operand(x, e)?;
                     let set = b.let_val("haystack", self.operand(y, &r)?)?;
                     return self.contains(b, &set, &item, e);
                 }
-                let Rep::Set(k) = r else {
+                if !matches!(r, Rep::Set(_) | Rep::Mask(_)) {
                     return self
                         .l
                         .no("membership in a value that is no represented set");
-                };
-                let mask = self.operand(y, &r)?;
-                let (found, idx) = self.position(b, x, k)?;
-                Ok(found.and(mask.shift_right(idx)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
+                }
+                let set = self.operand(y, &r)?;
+                let (found, at) = self.place(b, x, &r)?;
+                let held = mask::has(&r, set, &at)?;
+                match found {
+                    Some(found) => Ok(found.and(held)?),
+                    None => Ok(held),
+                }
             }
             O::SubsetEq => {
                 let r = self.pair_rep(x, y)?;
@@ -1924,15 +2461,21 @@ impl<'m> Ctx<'m> {
                     })?;
                     return Ok(ok.get());
                 }
-                let Rep::Set(_) = r else {
-                    return self
+                let (left, inside) = self.set_bits(b, x, &r)?;
+                // a member of the right side outside the universe is in no left side
+                let (right, _) = self.set_bits(b, y, &r)?;
+                match (
+                    Bits::of(&r, &left, self.u())?,
+                    Bits::of(&r, &right, self.u())?,
+                ) {
+                    (Some(x), Some(y)) => {
+                        let within = x.zip(y, |x, y| x.bit_and(y.bit_not()?))?.none()?;
+                        Ok(inside.into_iter().try_fold(within, StagedVal::and)?)
+                    }
+                    _ => self
                         .l
-                        .no("\\subseteq of values that are no represented sets");
-                };
-                Ok(self
-                    .operand(x, &r)?
-                    .bit_and(self.operand(y, &r)?.bit_not()?)?
-                    .eq(u64v(0))?)
+                        .no("\\subseteq of values that are no represented sets"),
+                }
             }
             O::And => Ok(self.boolean(x)?.and(self.boolean(y)?)?),
             O::Or => Ok(self.boolean(x)?.or(self.boolean(y)?)?),
@@ -1949,9 +2492,26 @@ impl<'m> Ctx<'m> {
         k: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
+        let u = self.u();
+        if let (Some(Part::Read { var, next }), CoreVal::Static(key)) = (self.l.parts.part(f), k)
+            && let Some((field, r)) = self.l.vars().entry(*var, key)
+            && r == rep
+        {
+            let state = match (next, &self.t) {
+                (true, Some(t)) => t.get(),
+                (true, None) => return bug("a primed read outside an edge"),
+                (false, _) => self.s.get(),
+            };
+            return field.read(b, &state, r, u);
+        }
+        if let (Some((id, at)), CoreVal::Static(key)) = (self.member_of(f), k)
+            && let Node::Str(name) = key.node()
+            && let Some(x) = u.universe(id).field(b, name.as_str(), rep, &at, u)?
+        {
+            return Ok(x);
+        }
         let fr = self.rep_of(f)?;
         let fv = b.share("base", self.operand(f, &fr)?)?;
-        let u = self.u();
         match &fr {
             Rep::Handle => {
                 let key = self.arena(b, ArenaFn::Int, vec![self.int(k)?])?;
@@ -2106,9 +2666,10 @@ impl<'m> Ctx<'m> {
                     }
                 }
             }
-            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => self
-                .l
-                .no("an application of a value that is no represented function"),
+            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) | Rep::Members(..) => {
+                self.l
+                    .no("an application of a value that is no represented function")
+            }
         }
     }
 
@@ -2257,10 +2818,15 @@ impl<'m> Ctx<'m> {
                     Ok(StagedVal::tuple(parts))
                 }
             },
-            Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => {
-                self.l
-                    .no("EXCEPT on a value that is no represented function")
-            }
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Mask(_)
+            | Rep::Members(..) => self
+                .l
+                .no("EXCEPT on a value that is no represented function"),
         }
     }
 }
@@ -2282,6 +2848,7 @@ impl Ctx<'_> {
             | Rep::Int
             | Rep::Atom(_)
             | Rep::Set(_)
+            | Rep::Mask(_)
             | Rep::Members(..)
             | Rep::Tuple(_)
             | Rep::Record(_)
@@ -2371,20 +2938,11 @@ fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
     }
 }
 
-/// TLC's order on two bitmasks over one canonically sorted universe: smaller cardinality first,
-/// then the mask holding the smallest differing member
-fn bitmask_less(x: StagedVal, y: StagedVal) -> LR<StagedVal> {
-    let a = TypedVal::<u64>::from_val(x.clone())?
-        .count_ones()
-        .into_val();
-    let c = TypedVal::<u64>::from_val(y.clone())?
-        .count_ones()
-        .into_val();
-    let diff = x.clone().bit_xor(y)?;
-    let first = diff.clone().bit_and(u64v(0).wrapping_sub(diff)?)?;
-    Ok(StagedVal::select(
-        a.clone().eq(c.clone())?,
-        x.bit_and(first)?.ne(u64v(0))?,
-        a.lt(c)?,
-    )?)
+/// TLC's order on the domains of two functions over one list of keys
+fn bitmask_less(x: StagedVal, y: StagedVal, u: &Universes) -> LR<StagedVal> {
+    let rep = Rep::Set(Kind::Int);
+    match (Bits::of(&rep, &x, u)?, Bits::of(&rep, &y, u)?) {
+        (Some(x), Some(y)) => Ok(x.less(y)?),
+        _ => bug("a set of bits without words"),
+    }
 }

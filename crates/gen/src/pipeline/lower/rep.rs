@@ -7,22 +7,24 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
+use super::mask::{Universe, UniverseId, words};
+use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::{
     Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, FoldPlan,
-    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    FoldSource, Generated, IterPlan, Judge, SetOp, SetSource, Sort, Stmt, TempId, block_raises,
 };
-use crate::pipeline::specialize::sorts;
+use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
-/// The most members a represented set or function domain may have: one mask word
+/// The most keys a represented function may have, or atoms a one-word set: one mask word
 pub const MAX_UNIVERSE: usize = 64;
 
 fn check_universe(len: usize) -> Result<(), DeclineReason> {
@@ -30,7 +32,7 @@ fn check_universe(len: usize) -> Result<(), DeclineReason> {
         Ok(())
     } else {
         Err(unsupported(format!(
-            "a set or function over more than {MAX_UNIVERSE} values of one kind"
+            "a function over more than {MAX_UNIVERSE} values of one kind"
         )))
     }
 }
@@ -114,6 +116,8 @@ pub struct Universes {
     strs: Vec<CanonValue>,
     models: Vec<CanonValue>,
     compounds: Vec<Compounds>,
+    /// The universes sets are held as bits over, each after those its members' forms name
+    listed: Vec<Universe>,
     /// The longest sequence the layout or the model names; a longer one computed at run time
     /// stops the search with an encoding error
     pub seq_cap: u32,
@@ -128,16 +132,16 @@ impl Universes {
         program: &CoreProgram,
         layout: &LayoutPlan,
         tree: &Tree,
-        sequence_room: u32,
         names: &[String],
         compound: CompoundKeys,
         symmetry: Option<&Group>,
+        registers: &Registers,
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
         // a permutation may move a value the layout holds to one the model never names
         seen.extend(symmetry.into_iter().flat_map(Group::atoms).cloned());
         let mut fields = std::collections::BTreeSet::new();
-        let mut cap = sequence_room;
+        let mut cap = registers.joined;
         let mut rooms = SetRooms::default();
         let mut fun_keys = Vec::new();
         for var in layout
@@ -161,6 +165,7 @@ impl Universes {
         let mut seq_domains = false;
         let mut static_sorts = Vec::new();
         let mut constant_functions = Vec::new();
+        let mut constants = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
@@ -169,6 +174,7 @@ impl Universes {
                         static_sorts.push(sort.clone());
                     }
                     constant_functions.push(sort);
+                    constants.push(c.clone());
                     cap = cap.max(value_seq_cap(c));
                     rooms.constant(c);
                     function_keys(c, &mut fun_keys);
@@ -185,21 +191,25 @@ impl Universes {
                 function_keys(c, &mut fun_keys);
                 fun_keys.push(c.clone());
             }
-            Seen::Producer(sort, n) => rooms.reserve(sort, n, true),
-            Seen::Expr(CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1, true),
-            Seen::Expr(CoreExpr::Set(s)) => match &s.source {
-                SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1, true),
-                SetSource::Flatten(v) => rooms.reserve(&sorts::elem(&sorts::of(v)), 1, true),
+            Seen::Producer(sort, n) => rooms.reserve(sort, n),
+            Seen::Let(_, _, CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1),
+            Seen::Let(_, _, CoreExpr::Set(s)) => match &s.source {
+                SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1),
+                SetSource::Flatten(v) => rooms.reserve(&sorts::elem(&sorts::of(v)), 1),
                 SetSource::Comprehension { .. } | SetSource::Listed(_) | SetSource::Combine(..) => {
                 }
             },
-            Seen::Expr(CoreExpr::MakeSeq(vs)) => {
+            Seen::Let(_, _, CoreExpr::MakeSeq(vs)) => {
                 cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
             }
-            Seen::Expr(CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_)))) => {
+            Seen::Let(
+                _,
+                _,
+                CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_))),
+            ) => {
                 seq_domains = true;
             }
-            Seen::Expr(_) => {}
+            Seen::Let(..) | Seen::State(..) => {}
         });
         if seq_domains {
             check_universe(cap as usize)?;
@@ -255,6 +265,7 @@ impl Universes {
             strs: Vec::new(),
             models: Vec::new(),
             compounds: Vec::new(),
+            listed: Vec::new(),
             rooms,
             seq_cap: cap,
         };
@@ -312,13 +323,13 @@ impl Universes {
                         && u.keys(k).len() <= MAX_UNIVERSE
                     {
                         let n = u.keys(k).len() as u32;
-                        u.rooms.reserve(&Sort::Set(dom.clone()), n, false);
+                        u.rooms.reserve(&Sort::Set(dom.clone()), n);
                     }
                 }
                 Sort::Variants(rows) => {
                     let widest = rows.iter().map(|fields| fields.len()).max().unwrap_or(0);
                     let n = u32::try_from(widest).unwrap_or(u32::MAX);
-                    u.rooms.reserve(&Sort::Set(Box::new(Sort::Str)), n, false);
+                    u.rooms.reserve(&Sort::Set(Box::new(Sort::Str)), n);
                 }
                 Sort::Bottom
                 | Sort::Bool
@@ -332,7 +343,98 @@ impl Universes {
                 | Sort::Dynamic => {}
             }
         }
+        if compound == CompoundKeys::Indexed {
+            constants.append(&mut fun_keys);
+            u.list_sets(layout, constants, registers.set_integers.as_ref(), tree)?;
+        }
         Ok(u)
+    }
+
+    /// Lists the members of every sort some stored set of `layout` holds as bits: those the
+    /// layout gives it, and every value of the sort among `constants` or inside them
+    fn list_sets(
+        &mut self,
+        layout: &LayoutPlan,
+        constants: Vec<CanonValue>,
+        integers: Option<&BTreeSet<i32>>,
+        tree: &Tree,
+    ) -> Result<(), DeclineReason> {
+        let mut stored: Vec<(Sort, Vec<CanonValue>)> = Vec::new();
+        for var in layout
+            .schema
+            .vars
+            .iter()
+            .chain(layout.view.iter().flat_map(|v| &v.vars))
+        {
+            stored_bits(&var.sort, &var.repr, &mut |elem, universe| {
+                let atoms = Kind::of(elem).map(|k| k != Kind::Int && self.values(k).len() > 64);
+                if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) {
+                    return;
+                }
+                match stored.iter_mut().find(|(s, _)| s == elem) {
+                    Some((_, held)) => held.extend_from_slice(universe),
+                    None => stored.push((elem.clone(), universe.to_vec())),
+                }
+            });
+        }
+        // sets of integers are lists unless every integer any of them may hold is known
+        let mut listed_ints = false;
+        for var in &layout.schema.vars {
+            listed_ints |= lists_integers(&var.sort, &var.repr);
+        }
+        if let Some(ints) = integers.filter(|_| !listed_ints && layout.view.is_none()) {
+            let ints = ints.iter().map(|i| tree.int(*i));
+            let ints: Vec<_> = ints.chain(self.ints.iter().cloned()).collect();
+            stored.push((Sort::Int, ints));
+        }
+        if stored.is_empty() {
+            return Ok(());
+        }
+        // a member's own sets are held over a universe of its form, so that one comes first
+        stored.sort_by_key(|(s, _)| depth(s));
+        let mut parts = Vec::new();
+        if stored.iter().any(|(s, _)| Kind::of(s).is_none()) {
+            constants.iter().for_each(|c| nested(c, &mut parts));
+        }
+        parts.sort_by_cached_key(|v| format!("{v:?}"));
+        parts.dedup();
+        let parts: Vec<_> = parts.into_iter().map(|v| (sorts::of_value(v), v)).collect();
+        for (sort, mut values) in stored {
+            match Kind::of(&sort) {
+                Some(Kind::Int) => {}
+                Some(k) => values = self.values(k).to_vec(),
+                None => values.extend(
+                    (parts.iter())
+                        .filter(|(s, _)| sorts::join(&sort, s) == sort)
+                        .map(|(_, v)| (*v).clone()),
+                ),
+            }
+            let values = canonical(values, tree)?;
+            if values.is_empty() || values.len() > MAX_SET_BITS {
+                continue;
+            }
+            let rep = Rep::of(&sort, self)?;
+            let id = UniverseId(u32::try_from(self.listed.len()).unwrap_or(u32::MAX));
+            let universe = Universe::new(id, sort, rep, values, self)
+                .map_err(|e| unsupported(format!("a listed universe: {e}")))?;
+            self.listed.extend(universe);
+        }
+        Ok(())
+    }
+
+    /// The universe `id` names
+    pub fn universe(&self, id: UniverseId) -> &Universe {
+        &self.listed[id.0 as usize]
+    }
+
+    /// Adds the tables of every listed universe to the module that reads them
+    pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
+        self.listed.iter().try_for_each(|u| u.declare(out))
+    }
+
+    /// Every member of every listed universe
+    pub fn listed_values(&self) -> impl Iterator<Item = &CanonValue> {
+        self.listed.iter().flat_map(Universe::values)
     }
 
     pub(super) fn handle(&self, value: &CanonValue) -> BuildResult<u32> {
@@ -464,6 +566,84 @@ fn function_keys(v: &CanonValue, out: &mut Vec<CanonValue>) {
     }
 }
 
+/// Every value inside the constant `v`, itself included
+fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
+    out.push(v);
+    match v.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| nested(x, out)),
+        Node::Rec(fs) => fs.iter().for_each(|(_, x)| nested(x, out)),
+        Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
+            nested(k, out);
+            nested(x, out);
+        }),
+    }
+}
+
+/// How many sorts nest in `sort`
+fn depth(sort: &Sort) -> usize {
+    let below = match sort {
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => {
+            return 0;
+        }
+        Sort::Set(e) | Sort::Seq(e) => depth(e),
+        Sort::Tuple(xs) => xs.iter().map(depth).max().unwrap_or(0),
+        Sort::Record(fs) => fs.values().map(depth).max().unwrap_or(0),
+        Sort::Variants(rows) => (rows.iter())
+            .flat_map(|fs| fs.values().map(depth))
+            .max()
+            .unwrap_or(0),
+        Sort::Function { dom, range } => depth(dom).max(depth(range)),
+    };
+    below + 1
+}
+
+/// Calls `f` with the member sort and universe of every set of sort `s` stored as `r` that
+/// the layout holds as bits
+fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) {
+    match (s, r) {
+        (Sort::Set(e), VarRepr::BitSet { universe, .. }) => f(e, universe),
+        (Sort::Set(e), VarRepr::SparseSet { elem, .. })
+        | (Sort::Seq(e), VarRepr::Seq { elem, .. })
+        | (
+            Sort::Function { range: e, .. },
+            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+        ) => stored_bits(e, elem, f),
+        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+            xs.iter().zip(rs).for_each(|(s, r)| stored_bits(s, r, f))
+        }
+        (Sort::Record(fs), VarRepr::Record(rs)) => {
+            for (n, r) in rs {
+                if let Some(s) = fs.get(n) {
+                    stored_bits(s, r, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the layout stores a set of integers inside `s` as a list
+fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
+    match (s, r) {
+        (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
+            **e == Sort::Int || lists_integers(e, elem)
+        }
+        (Sort::Seq(e), VarRepr::Seq { elem, .. })
+        | (
+            Sort::Function { range: e, .. },
+            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+        ) => lists_integers(e, elem),
+        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+            xs.iter().zip(rs).any(|(s, r)| lists_integers(s, r))
+        }
+        (Sort::Record(fs), VarRepr::Record(rs)) => {
+            (rs.iter()).any(|(n, r)| fs.get(n).is_some_and(|s| lists_integers(s, r)))
+        }
+        _ => false,
+    }
+}
+
 /// Every key a layout's functions may have
 fn repr_keys(r: &VarRepr, out: &mut Vec<CanonValue>) {
     match r {
@@ -531,24 +711,22 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
     Ok(xs)
 }
 
-/// All values of one set sort share a register form, including conditional arms
+/// The most members a register set listing them holds, by sort. All values of one sort share
+/// a register form, including conditional arms
 #[derive(Default)]
-struct SetRooms(Vec<(Sort, u32, bool)>);
+struct SetRooms(Vec<(Sort, u32)>);
 
 impl SetRooms {
-    fn get(&self, sort: &Sort) -> (u32, bool) {
-        self.0
-            .iter()
-            .find(|(s, _, _)| s == sort)
-            .map_or((0, false), |(_, n, p)| (*n, *p))
+    fn get(&self, sort: &Sort) -> u32 {
+        (self.0.iter())
+            .find(|(s, _)| s == sort)
+            .map_or(0, |(_, n)| *n)
     }
 
-    fn reserve(&mut self, sort: &Sort, cap: u32, placed: bool) {
-        if let Some((_, n, p)) = self.0.iter_mut().find(|(s, _, _)| s == sort) {
-            *n = (*n).max(cap);
-            *p |= placed;
-        } else {
-            self.0.push((sort.clone(), cap, placed));
+    fn reserve(&mut self, sort: &Sort, cap: u32) {
+        match self.0.iter_mut().find(|(s, _)| s == sort) {
+            Some((_, n)) => *n = (*n).max(cap),
+            None => self.0.push((sort.clone(), cap)),
         }
     }
 
@@ -558,7 +736,6 @@ impl SetRooms {
                 self.reserve(
                     &sorts::of_value(c),
                     u32::try_from(xs.len()).unwrap_or(u32::MAX),
-                    false,
                 );
                 xs.iter().for_each(|v| self.constant(v));
             }
@@ -575,11 +752,11 @@ impl SetRooms {
     fn layout(&mut self, s: &Sort, r: &VarRepr) {
         match (s, r) {
             (Sort::Set(e), VarRepr::SparseSet { cap, elem }) => {
-                self.reserve(s, *cap, true);
+                self.reserve(s, *cap);
                 self.layout(e, elem);
             }
             (Sort::Set(_), VarRepr::BitSet { universe, .. }) => {
-                self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX), false)
+                self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX))
             }
             (Sort::Seq(e), VarRepr::Seq { elem, .. })
             | (
@@ -697,17 +874,20 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
 /// What a walk over a model's statements meets: a bound expression, or an operand with whether
 /// it stands where a set member or function key does
 pub enum Seen<'a> {
-    Expr(&'a CoreExpr),
+    /// The temporary a node is bound to, its sort and the node
+    Let(TempId, &'a Sort, &'a CoreExpr),
+    /// The value a successor gives a variable, which [`Seen::Val`] also visits
+    State(usize, &'a CoreVal),
     Producer(&'a Sort, u32),
     /// A constant key put into a function
     Key(&'a CanonValue),
     Val(&'a CoreVal, bool),
 }
 
-/// Calls `f` on every bound expression and every operand of `p`, with whether an operand
-/// stands where a set member or function key does
+/// Calls `f` on every bound expression and every operand a run evaluates, with whether an
+/// operand stands where a set member or function key does. Init's states are packed as the
+/// module is built, so no register holds a value of its walk
 pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
-    visit_action(&p.init, f);
     for s in &p.next {
         visit_action(&s.body, f);
     }
@@ -725,16 +905,87 @@ pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
+/// Whether evaluating `body` may stop the run: at a check the program makes, where the arena of
+/// interned values is full, or at a check the lowering adds because a register holds fewer
+/// entries than the value may have
+pub fn may_stop(body: &Block, u: &Universes) -> bool {
+    if u.seed.is_some() || block_raises(body) {
+        return true;
+    }
+    let mut stops = false;
+    visit_block(body, &mut |seen| {
+        stops |= match seen {
+            Seen::Let(_, _, e) => expr_may_stop(e),
+            // a value outside a listed universe has no bit there
+            Seen::Producer(Sort::Set(e), _) => u.listed.iter().any(|x| x.sort() == &**e),
+            Seen::Producer(..) | Seen::Key(_) | Seen::Val(..) | Seen::State(..) => false,
+        };
+    });
+    stops
+}
+
+/// Whether the lowering checks that the value of `e` fits its register
+fn expr_may_stop(e: &CoreExpr) -> bool {
+    match e {
+        CoreExpr::Set(set) => match &set.source {
+            SetSource::Listed(xs) => u32::try_from(xs.len()).map_or(true, |n| n > set.capacity),
+            // the result has no member its left operand, held in the same form, does not
+            SetSource::Combine(SetOp::Intersect | SetOp::Difference, ..) => false,
+            SetSource::Combine(SetOp::Union, ..)
+            | SetSource::Flatten(_)
+            | SetSource::Power(_)
+            | SetSource::Comprehension { .. } => true,
+        },
+        CoreExpr::Binary(op, ..) => match op {
+            CoreBinOp::Append | CoreBinOp::Concat => true,
+            CoreBinOp::Eq
+            | CoreBinOp::Ne
+            | CoreBinOp::Lt
+            | CoreBinOp::Le
+            | CoreBinOp::Gt
+            | CoreBinOp::Ge
+            | CoreBinOp::Add
+            | CoreBinOp::Sub
+            | CoreBinOp::Mul
+            | CoreBinOp::Div
+            | CoreBinOp::Mod
+            | CoreBinOp::Pow
+            | CoreBinOp::In
+            | CoreBinOp::SubsetEq
+            | CoreBinOp::And
+            | CoreBinOp::Or
+            | CoreBinOp::Apply
+            | CoreBinOp::Range => false,
+        },
+        // interned values stop where the arena is full, which `may_stop` asks of the module
+        CoreExpr::InternOp { .. }
+        | CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Select { .. }
+        | CoreExpr::First(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::Insert { .. } => false,
+    }
+}
+
 /// The temporaries of `p` read only as the set of a membership test
 pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
     let mut tests: HashMap<TempId, usize> = HashMap::new();
     let mut reads: HashMap<TempId, usize> = HashMap::new();
     visit_program(p, &mut |seen| match seen {
-        Seen::Expr(CoreExpr::Binary(CoreBinOp::In, _, CoreVal::Dynamic(set, _))) => {
+        Seen::Let(_, _, CoreExpr::Binary(CoreBinOp::In, _, CoreVal::Dynamic(set, _))) => {
             *tests.entry(*set).or_default() += 1;
         }
         Seen::Val(CoreVal::Dynamic(t, _), _) => *reads.entry(*t).or_default() += 1,
-        Seen::Expr(_) | Seen::Producer(..) | Seen::Key(_) | Seen::Val(CoreVal::Static(_), _) => {}
+        Seen::Let(..)
+        | Seen::State(..)
+        | Seen::Producer(..)
+        | Seen::Key(_)
+        | Seen::Val(CoreVal::Static(_), _) => {}
     });
     // a test's set is one of the operands read
     tests.retain(|t, n| reads.get(t) == Some(n));
@@ -767,7 +1018,10 @@ fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
             .flatten()
             .for_each(|v| f(Seen::Val(v, false))),
         Action::Generate(Generated::Complete { state, judge }) => {
-            state.iter().for_each(|v| f(Seen::Val(v, false)));
+            for (i, v) in state.iter().enumerate() {
+                f(Seen::Val(v, false));
+                f(Seen::State(i, v));
+            }
             visit_judge(judge, f);
         }
     }
@@ -804,9 +1058,9 @@ fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
 fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
     for s in stmts {
         match s {
-            Stmt::Let { sort, def, .. } => match def {
+            Stmt::Let { dst, sort, def } => match def {
                 Def::Expr(expr) => {
-                    f(Seen::Expr(expr));
+                    f(Seen::Let(*dst, sort, expr));
                     if let CoreExpr::Set(set) = expr {
                         f(Seen::Producer(sort, set.capacity));
                     }
@@ -904,6 +1158,8 @@ pub enum Rep {
     Atom(Kind),
     /// A mask over the element kind's universe
     Set(Kind),
+    /// The words of a mask over a listed universe
+    Mask(UniverseId),
     /// Live count and sorted unique elements, with a zero suffix
     Members(Box<Rep>, u32),
     Tuple(Vec<Rep>),
@@ -919,7 +1175,33 @@ pub enum Rep {
     Seq(Box<Rep>, u32),
 }
 
+/// A set's form and what its members are
+#[derive(Clone, Copy)]
+pub enum SetRep<'r> {
+    Bits(Kind),
+    Mask(UniverseId),
+    Members(&'r Rep),
+}
+
 impl Rep {
+    /// The form of a set, none for any other value
+    pub fn as_set(&self) -> Option<SetRep<'_>> {
+        match self {
+            Rep::Set(k) => Some(SetRep::Bits(*k)),
+            Rep::Mask(id) => Some(SetRep::Mask(*id)),
+            Rep::Members(e, _) => Some(SetRep::Members(e)),
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Seq(..) => None,
+        }
+    }
+
     /// The representation of sort `sort`, or why it has none
     pub fn of(sort: &Sort, u: &Universes) -> Result<Rep, DeclineReason> {
         // preflight the full array product before constructing padding or unrolling equality
@@ -940,14 +1222,16 @@ impl Rep {
             Sort::Str => Rep::Atom(Kind::Str),
             Sort::Model => Rep::Atom(Kind::Model),
             Sort::Set(e) => {
-                let (mut cap, produced) = u.rooms.get(sort);
-                if let Some(k) = Kind::of(e) {
-                    if k != Kind::Int && !produced && u.values(k).len() <= MAX_UNIVERSE {
-                        return Ok(Rep::Set(k));
-                    }
-                    if k == Kind::Int {
-                        cap = cap.max(u.seq_cap);
-                    }
+                let mut cap = u.rooms.get(sort);
+                match Kind::of(e) {
+                    Some(Kind::Int) => cap = cap.max(u.seq_cap),
+                    Some(k) if u.values(k).len() <= MAX_UNIVERSE => return Ok(Rep::Set(k)),
+                    Some(_) | None => {}
+                }
+                if let Some(at) = u.listed.iter().position(|x| x.sort() == &**e) {
+                    let n = words(u.listed[at].len()) as u64;
+                    width.charge(copies.saturating_mul(n))?;
+                    return Ok(Rep::Mask(UniverseId(at as u32)));
                 }
                 if cap > 4096 {
                     return Err(unsupported(format!("a set temporary of {cap} members")));
@@ -1038,6 +1322,10 @@ impl Rep {
             Rep::Int => Ty::Int(Int::I64),
             Rep::Handle | Rep::Atom(_) => Ty::Int(Int::U32),
             Rep::Set(_) => Ty::Int(Int::U64),
+            Rep::Mask(id) => Ty::Array(
+                Box::new(Ty::Int(Int::U64)),
+                words(u.universe(*id).len()) as u64,
+            ),
             Rep::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| x.ty(u)).collect()),
             Rep::Variants(rows) => Ty::Tuple(
                 std::iter::once(Ty::Int(Int::U32))
@@ -1063,6 +1351,9 @@ impl Rep {
             Rep::Int => StagedVal::i64(0),
             Rep::Handle | Rep::Atom(_) => StagedVal::u32(0),
             Rep::Set(_) => StagedVal::u64(0),
+            Rep::Mask(id) => {
+                StagedVal::fill(StagedVal::u64(0), words(u.universe(*id).len()) as u64)
+            }
             Rep::Tuple(xs) => {
                 StagedVal::tuple(xs.iter().map(|x| x.zero(u)).collect::<BuildResult<_>>()?)
             }
@@ -1112,102 +1403,6 @@ impl Rep {
             parts.push(if j == tag { value.clone() } else { r.zero(u)? });
         }
         Ok(StagedVal::tuple(parts))
-    }
-
-    /// The constant in this representation, or none for an incompatible shape
-    pub fn konst(&self, v: &CanonValue, u: &Universes) -> BuildResult<Option<StagedVal>> {
-        Ok(match (self, v.node()) {
-            (Rep::Handle, _) => Some(StagedVal::u32(u.handle(v)?)),
-            (Rep::Bool, Node::Bool(b)) => Some(StagedVal::bool(b)),
-            (Rep::Int, Node::Int(i)) => Some(StagedVal::i64(i64::from(i))),
-            (Rep::Atom(k), _) if Kind::of_value(v) == Some(*k) => {
-                u.index(v).map(index).transpose()?.map(StagedVal::u32)
-            }
-            (Rep::Set(k), Node::Set(xs)) => {
-                let mut mask = 0u64;
-                for x in xs {
-                    if Kind::of_value(x) != Some(*k) {
-                        return Ok(None);
-                    }
-                    let Some(i) = u.index(x) else { return Ok(None) };
-                    mask |= 1 << i;
-                }
-                Some(StagedVal::u64(mask))
-            }
-            (Rep::Tuple(rs), Node::Seq(xs)) if rs.len() == xs.len() => {
-                let mut parts = Vec::with_capacity(xs.len());
-                for (r, x) in rs.iter().zip(xs) {
-                    let Some(p) = r.konst(x, u)? else {
-                        return Ok(None);
-                    };
-                    parts.push(p);
-                }
-                Some(StagedVal::tuple(parts))
-            }
-            (Rep::Members(e, cap), Node::Set(xs)) | (Rep::Seq(e, cap), Node::Seq(xs)) => {
-                if xs.len() > *cap as usize {
-                    return Ok(None);
-                }
-                let mut parts = Vec::with_capacity(xs.len());
-                for x in xs {
-                    let Some(p) = e.konst(x, u)? else {
-                        return Ok(None);
-                    };
-                    parts.push(p);
-                }
-                Some(Rep::seq(e, *cap, parts, u)?)
-            }
-            (Rep::Variants(rows), Node::Rec(_)) => {
-                for (i, r) in rows.iter().enumerate() {
-                    if let Some(x) = r.konst(v, u)? {
-                        return Self::variant(rows, i, x, u).map(Some);
-                    }
-                }
-                None
-            }
-            (Rep::Record(fs), Node::Rec(xs)) if fs.len() == xs.len() => {
-                let by: BTreeMap<&str, &CanonValue> =
-                    xs.iter().map(|(n, x)| (n.as_str(), x)).collect();
-                let mut parts = Vec::with_capacity(fs.len());
-                for (n, r) in fs {
-                    let Some(x) = by.get(n.as_str()) else {
-                        return Ok(None);
-                    };
-                    let Some(p) = r.konst(x, u)? else {
-                        return Ok(None);
-                    };
-                    parts.push(p);
-                }
-                Some(StagedVal::tuple(parts))
-            }
-            (Rep::Fun(k, r), _) => {
-                let Some(graph) = graph(v, u) else {
-                    return Ok(None);
-                };
-                let n = u.keys(*k).len();
-                let mut mask = 0u64;
-                let mut vals: Vec<Option<StagedVal>> = vec![None; n];
-                for (key, x) in graph {
-                    let Some(i) = u.key_index(*k, &key) else {
-                        return Ok(None);
-                    };
-                    let Some(p) = r.konst(&x, u)? else {
-                        return Ok(None);
-                    };
-                    mask |= 1 << i;
-                    vals[i] = Some(p);
-                }
-                let elems = vals
-                    .into_iter()
-                    .map(|x| x.map_or_else(|| r.zero(u), Ok))
-                    .collect::<BuildResult<Vec<_>>>()?;
-                Some(StagedVal::tuple(vec![
-                    StagedVal::u64(mask),
-                    StagedVal::array(r.ty(u), elems)?,
-                ]))
-            }
-            _ => None,
-        })
     }
 }
 

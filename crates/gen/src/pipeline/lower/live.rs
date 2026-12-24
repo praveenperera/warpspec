@@ -19,10 +19,11 @@ use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
 
+use super::rep::may_stop;
 use super::stop::{LR, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
 use super::{U32, words_ty};
-use crate::pipeline::core_ir::{Block, LiveProgram, StateValue, block_raises};
+use crate::pipeline::core_ir::{Block, LiveProgram, StateValue};
 
 /// One evaluation of `live_state` that can stop it
 enum Step<'a> {
@@ -63,7 +64,7 @@ impl<'m> Atoms<'m> {
         let mut stops: Vec<bool> = Vec::with_capacity(live.state.len());
         for atom in &live.state {
             stops.push(match &atom.value {
-                StateValue::Eval(e) => can_stop(l, &e.body),
+                StateValue::Eval(e) => may_stop(&e.body, l.u),
                 StateValue::Compound(c) => c.parts.iter().any(|p| stops[atom_of(*p)]),
             });
         }
@@ -422,11 +423,6 @@ struct Edge {
     t: StagedLocal,
 }
 
-/// Whether evaluating `body` can stop: at a check, or where an interned value's arena is full
-fn can_stop(l: &Lowering<'_>, body: &Block) -> bool {
-    l.u.seed.is_some() || block_raises(body)
-}
-
 fn num(x: usize) -> Table {
     Int(x as u64)
 }
@@ -528,7 +524,7 @@ pub fn build(
                 let mut b = f.body();
                 let edge = Edge { s, t };
                 for k in atoms.live.first_action..ne {
-                    if can_stop(l, &atoms.live.step[k].eval.body) {
+                    if may_stop(&atoms.live.step[k].eval.body, l.u) {
                         held.hold(atoms.step(&mut b, &edge, Role::Fault, k, &|_, _| Ok(())))?;
                     }
                 }
@@ -555,7 +551,7 @@ pub fn build(
                     })?;
                 }
                 for (i, atom) in atoms.live.step.iter().enumerate() {
-                    if !can_stop(l, &atom.eval.body) {
+                    if !may_stop(&atom.eval.body, l.u) {
                         continue;
                     }
                     b.if_then(k.get().eq(at(ns + i)?)?, |b| {

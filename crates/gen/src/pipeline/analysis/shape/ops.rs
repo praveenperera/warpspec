@@ -1,0 +1,326 @@
+//! What the pure operators give on shapes: every value the operator has on operands of these
+//! shapes, where it has one, is in the shape it gives
+
+use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, text};
+use warpspec_sema::hir::BuiltinId;
+use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+
+impl Shapes<'_> {
+    /// The values of the built-in `b` on operands of `xs`
+    pub fn builtin(&mut self, b: BuiltinId, xs: &[ShapeId]) -> ShapeId {
+        use BuiltinId as B;
+        if let Some(vs) = self.known_all(xs)
+            && let Some(v) = self.computed(b, &vs)
+        {
+            return self.value(v);
+        }
+        match (b, xs) {
+            (B::Plus | B::Minus | B::Times | B::Div | B::Mod | B::Pow | B::Neg, _) => {
+                let spans: Option<Vec<Span>> = xs.iter().map(|x| self.span(*x)).collect();
+                match spans {
+                    Some(spans) => self.int(arithmetic(b, &spans)),
+                    None if xs.contains(&Shapes::BOTTOM) => Shapes::BOTTOM,
+                    None => self.int(Span::OPEN),
+                }
+            }
+            (B::Range, [lo, hi]) => {
+                let lo = self.span(*lo).and_then(|s| s.lo);
+                let hi = self.span(*hi).and_then(|s| s.hi);
+                let elem = self.int(Span { lo, hi });
+                self.set(elem, None)
+            }
+            (B::Union, [x, y]) => {
+                let (x, y) = (self.open(*x), self.open(*y));
+                match (self.get(x), self.get(y)) {
+                    (Shape::Set { elem: a, card: n }, Shape::Set { elem: b, card: m }) => {
+                        let (a, b) = (*a, *b);
+                        let card = n.zip(*m).and_then(|(n, m)| n.checked_add(m));
+                        let elem = self.join(a, b);
+                        self.set(elem, card)
+                    }
+                    _ => self.join(x, y),
+                }
+            }
+            (B::Intersect, [x, y]) => {
+                let (a, b) = (self.elem(*x), self.elem(*y));
+                let elem = self.meet(a, b);
+                let card = self.most(*x).into_iter().chain(self.most(*y)).min();
+                self.set(elem, card)
+            }
+            (B::SetMinus, [x, _]) => self.open(*x),
+            (B::Subset, [x]) => {
+                let set = self.open(*x);
+                self.set(set, None)
+            }
+            (B::BigUnion, [x]) => {
+                let sets = self.elem(*x);
+                let elem = self.elem(sets);
+                let card = self.most(*x).zip(self.most(sets));
+                self.set(elem, card.and_then(|(n, m)| n.checked_mul(m)))
+            }
+            (B::Domain, [f]) => {
+                let f = self.open(*f);
+                let keys = match self.get(f).clone() {
+                    Shape::Fun { keys, .. } => Some(keys.to_vec()),
+                    Shape::Tuple(xs) => (1i32..)
+                        .take(xs.len())
+                        .map(|i| Some(self.tree.int(i)))
+                        .collect(),
+                    Shape::Seq { len, .. } => {
+                        let elem = self.int(Span {
+                            lo: Some(1),
+                            hi: len.map(i64::from),
+                        });
+                        return self.set(elem, len);
+                    }
+                    Shape::Records(rows) => match &*rows {
+                        [row] => (row.0.iter())
+                            .map(|(n, _)| self.tree.str(self.tree.names().get(n)?).ok())
+                            .collect(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match keys.map(|k| self.tree.set(k)) {
+                    Some(Ok(v)) => self.value(v),
+                    Some(Err(_)) | None => self.set(Shapes::DYNAMIC, None),
+                }
+            }
+            (B::Boolean, _) => {
+                let elem = self.booleans();
+                self.set(elem, Some(2))
+            }
+            (B::Nat, _) => {
+                let elem = self.int(Span {
+                    lo: Some(0),
+                    hi: None,
+                });
+                self.set(elem, None)
+            }
+            (B::IntSet, _) => {
+                let elem = self.int(Span::OPEN);
+                self.set(elem, None)
+            }
+            (B::Seq, [x]) => {
+                let elem = self.elem(*x);
+                let seq = self.add(Shape::Seq { elem, len: None });
+                self.set(seq, None)
+            }
+            (B::Len | B::Cardinality, [x]) => {
+                let x = self.open(*x);
+                let hi = match self.get(x).clone() {
+                    Shape::Seq { len, .. } => len.map(i64::from),
+                    Shape::Tuple(xs) => {
+                        let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
+                        return self.int(Span::new(n, n));
+                    }
+                    Shape::Set { elem, card } => {
+                        let listed = self.count(elem).and_then(|n| i64::try_from(n).ok());
+                        match (card.map(i64::from), listed) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        }
+                    }
+                    _ => None,
+                };
+                self.int(Span { lo: Some(0), hi })
+            }
+            (B::Head, [x]) => self.run(*x).0,
+            (B::Tail | B::SubSeq, [x, ..]) => {
+                let (elem, len) = self.run(*x);
+                self.add(Shape::Seq { elem, len })
+            }
+            (B::Append, [x, y]) => {
+                let (elem, len) = self.run(*x);
+                let elem = self.join(elem, *y);
+                self.add(Shape::Seq {
+                    elem,
+                    len: len.and_then(|n| n.checked_add(1)),
+                })
+            }
+            (B::Concat, [x, y]) => {
+                let ((a, n), (b, m)) = (self.run(*x), self.run(*y));
+                let elem = self.join(a, b);
+                self.add(Shape::Seq {
+                    elem,
+                    len: n.zip(m).and_then(|(n, m)| n.checked_add(m)),
+                })
+            }
+            (B::Print, [_, v]) | (B::TlcEval, [v]) => *v,
+            (B::TlcGet, _) => self.int(Span::OPEN),
+            (
+                B::Lt
+                | B::Gt
+                | B::Le
+                | B::Ge
+                | B::Subseteq
+                | B::IsFiniteSet
+                | B::PrintT
+                | B::Assert
+                | B::TlcSet,
+                _,
+            ) => self.booleans(),
+            _ => Shapes::DYNAMIC,
+        }
+    }
+
+    /// The functions of `f` with the value at `key` one of `new`
+    pub fn updated(&mut self, f: ShapeId, key: ShapeId, new: ShapeId) -> ShapeId {
+        if let (Some(g), Some(k), Some(v)) = (self.known(f), self.known(key), self.known(new)) {
+            let updated = ops::except::<_, OpError>(self.tree, g, k, v);
+            return match updated {
+                Ok(v) => self.value(v),
+                Err(_) => f,
+            };
+        }
+        let f = self.open(f);
+        let shape = match self.get(f).clone() {
+            Shape::Fun { keys, range } => Shape::Fun {
+                keys,
+                range: self.join(range, new),
+            },
+            Shape::Seq { elem, len } => Shape::Seq {
+                elem: self.join(elem, new),
+                len,
+            },
+            Shape::Tuple(xs) => {
+                let span = self.span(key).unwrap_or(Span::OPEN);
+                let one = span.lo.filter(|_| span.lo == span.hi);
+                Shape::Tuple(
+                    (1i64..)
+                        .zip(xs.iter())
+                        .map(|(i, x)| match one {
+                            Some(k) if k == i => new,
+                            Some(_) => *x,
+                            None => self.join(*x, new),
+                        })
+                        .collect(),
+                )
+            }
+            Shape::Records(rows) => {
+                let at = self.known(key).and_then(text);
+                let rows = rows.iter().map(|row| {
+                    let fields = row.0.iter().map(|(n, s)| {
+                        let s = match &at {
+                            Some(t) if **t == **n => new,
+                            Some(_) => *s,
+                            None => self.join(*s, new),
+                        };
+                        (n.clone(), s)
+                    });
+                    Row(fields.collect())
+                });
+                Shape::Records(rows.collect())
+            }
+            Shape::Bottom => Shape::Bottom,
+            _ => Shape::Dynamic,
+        };
+        self.add(shape)
+    }
+
+    fn known_all(&self, xs: &[ShapeId]) -> Option<Vec<CanonValue>> {
+        xs.iter().map(|x| self.known(*x).cloned()).collect()
+    }
+
+    /// The element and the greatest length of the sequences `x` holds
+    pub fn run(&mut self, x: ShapeId) -> (ShapeId, Option<u32>) {
+        let x = self.open(x);
+        match self.get(x).clone() {
+            Shape::Seq { elem, len } => (elem, len),
+            Shape::Tuple(xs) => (
+                self.join_all(xs.iter().copied()),
+                u32::try_from(xs.len()).ok(),
+            ),
+            Shape::Bottom => (Shapes::BOTTOM, Some(0)),
+            _ => (Shapes::DYNAMIC, None),
+        }
+    }
+
+    /// The value of a pure built-in on known operands, none where it has another rule
+    fn computed(&self, b: BuiltinId, xs: &[CanonValue]) -> Option<CanonValue> {
+        use BuiltinId as B;
+        let t = self.tree;
+        let int = |i: usize| ops::as_int(t, xs.get(i)?).ok().map(i64::from);
+        let compared = |f: fn(&i64, &i64) -> bool| Some(t.bool(f(&int(0)?, &int(1)?)));
+        let count = |n: usize| i32::try_from(n).ok().map(|n| t.int(n));
+        match (b, xs) {
+            (B::Lt, [_, _]) => compared(i64::lt),
+            (B::Le, [_, _]) => compared(i64::le),
+            (B::Gt, [_, _]) => compared(i64::gt),
+            (B::Ge, [_, _]) => compared(i64::ge),
+            (B::Range, [_, _]) => {
+                let (lo, hi) = (int(0)?, int(1)?);
+                if hi.checked_sub(lo)? >= MAX_SET_BITS as i64 {
+                    return None;
+                }
+                let xs = (lo..=hi).map(|i| i32::try_from(i).ok().map(|i| t.int(i)));
+                t.set(xs.collect::<Option<_>>()?).ok()
+            }
+            (B::Union, [x, y]) => ops::union::<_, OpError>(t, x, y).ok(),
+            (B::Intersect, [x, y]) => ops::intersect::<_, OpError>(t, x, y).ok(),
+            (B::SetMinus, [x, y]) => ops::diff::<_, OpError>(t, x, y).ok(),
+            (B::Subseteq, [x, y]) => {
+                (ops::is_subseteq::<_, OpError>(t, x, y).ok()).map(|b| t.bool(b))
+            }
+            (B::Subset, [x]) if matches!(x.node(), Node::Set(xs) if xs.len() <= 12) => {
+                ops::subset::<_, OpError>(t, x).ok()
+            }
+            (B::BigUnion, [x]) => ops::big_union::<_, OpError>(t, x).ok(),
+            (B::Domain, [x]) => ops::domain::<_, OpError>(t, x).ok(),
+            (B::Cardinality, [x]) => count(ops::cardinality(t, x).ok()?),
+            (B::Len, [x]) => count(ops::len(t, x).ok()?),
+            (B::Head, [x]) => ops::head::<_, OpError>(t, x).ok(),
+            (B::Tail, [x]) => ops::tail::<_, OpError>(t, x).ok(),
+            (B::Append, [x, y]) => ops::append::<_, OpError>(t, x, y).ok(),
+            (B::Concat, [x, y]) => ops::concat::<_, OpError>(t, x, y).ok(),
+            (B::ColonGt, [x, y]) => t.function(vec![(x.clone(), y.clone())]).ok(),
+            (B::AtAt, [x, y]) => ops::merge_fcn::<_, OpError>(t, x, y).ok(),
+            _ => None,
+        }
+    }
+}
+
+fn arithmetic(b: BuiltinId, xs: &[Span]) -> Span {
+    use BuiltinId as B;
+    let both = |a: Option<i64>, b: Option<i64>, f: fn(i64, i64) -> Option<i64>| {
+        a.zip(b).and_then(|(a, b)| f(a, b))
+    };
+    let corners = |x: Span, y: Span, f: fn(i64, i64) -> Option<i64>| -> Span {
+        let all = [(x.lo, y.lo), (x.lo, y.hi), (x.hi, y.lo), (x.hi, y.hi)];
+        let all: Option<Vec<i64>> = all.into_iter().map(|(a, b)| both(a, b, f)).collect();
+        match all.as_deref() {
+            Some([first, rest @ ..]) => Span::new(
+                rest.iter().fold(*first, |a, b| a.min(*b)),
+                rest.iter().fold(*first, |a, b| a.max(*b)),
+            ),
+            Some([]) | None => Span::OPEN,
+        }
+    };
+    match (b, xs) {
+        (B::Plus, [x, y]) => Span {
+            lo: both(x.lo, y.lo, i64::checked_add),
+            hi: both(x.hi, y.hi, i64::checked_add),
+        },
+        (B::Minus, [x, y]) => Span {
+            lo: both(x.lo, y.hi, i64::checked_sub),
+            hi: both(x.hi, y.lo, i64::checked_sub),
+        },
+        (B::Neg, [x]) => Span {
+            lo: x.hi.and_then(i64::checked_neg),
+            hi: x.lo.and_then(i64::checked_neg),
+        },
+        (B::Times, [x, y]) if x.lo.is_some_and(|l| l >= 0) && y.lo.is_some_and(|l| l >= 0) => {
+            Span {
+                lo: both(x.lo, y.lo, i64::checked_mul),
+                hi: both(x.hi, y.hi, i64::checked_mul),
+            }
+        }
+        (B::Times, [x, y]) => corners(*x, *y, i64::checked_mul),
+        (B::Div, [x, y]) if y.lo.is_some_and(|l| l > 0) => corners(*x, *y, i64::checked_div_euclid),
+        (B::Mod, [_, y]) => Span {
+            lo: Some(0),
+            hi: y.hi.and_then(|h| h.checked_sub(1)),
+        },
+        _ => Span::OPEN,
+    }
+}

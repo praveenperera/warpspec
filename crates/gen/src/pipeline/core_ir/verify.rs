@@ -12,6 +12,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
@@ -20,16 +21,17 @@ use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
 };
-use warpspec_value::canon::{Node, Read, Reader};
+use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 
 use super::{
     Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
     Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
-    Judge, SetSource, Sort, StateValue, Stmt, TempId, each_operand,
+    Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
-use crate::pipeline::specialize::{Specialized, sorts};
+use crate::pipeline::specialize::{Registers, Specialized, sorts};
+use crate::pipeline::types::VarRepr;
 
 /// The highest invariant count whose codes stay clear of every flag `invariants_hold` and the
 /// pruned checks pack beside them
@@ -74,6 +76,10 @@ pub enum CoreVerifyError {
     StateRead,
     /// A fault site past the program's sites
     UnknownSite(FaultSiteId),
+    /// A site that stops a run without an answer and gives no reason
+    UnexplainedStop(FaultSiteId),
+    /// A stored set's universe whose members are not once each in TLC's order
+    Universe(String),
     /// A fault raised in a region of another stage
     WrongStage {
         site: FaultSiteId,
@@ -216,15 +222,21 @@ struct Verifier<'p> {
     effects: u64,
     /// How many run-time loops enclose the point
     loops: u32,
+    /// Proves an operation with no check before it total on what its operands may be
+    total: Total<'p>,
 }
+
+/// Whether a partial operation cannot fail on any value its operands may take, an application's
+/// key being in the set given with it
+type Total<'p> = &'p mut dyn FnMut(&CoreExpr, Option<&CanonValue>) -> bool;
 
 /// Verifies the region program `p` alone: its regions, temporaries, sites and effects
 pub fn verify_program(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
     p.verify_order()?;
-    verify_regions(p)
+    verify_regions(p, &mut |_, _| false)
 }
 
-fn verify_regions(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
+fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, CoreVerifyError> {
     let mut v = Verifier {
         p: &p,
         defined: HashSet::new(),
@@ -232,6 +244,7 @@ fn verify_regions(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
         scopes: vec![HashSet::new()],
         effects: 0,
         loops: 0,
+        total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
         return Err(CoreVerifyError::AbiRange(format!(
@@ -293,12 +306,18 @@ pub struct VerifiedCore<'i, 's> {
     pub(crate) budget: warpspec_lir::budget::NodeBudget,
     layout: Layout<'i, 's>,
     program: VerifiedProgram,
+    registers: Registers,
 }
 
 impl<'i, 's> VerifiedCore<'i, 's> {
     /// The layout the program was specialized for
     pub fn layout(&self) -> &Layout<'i, 's> {
         &self.layout
+    }
+
+    /// What the registers of the program hold, as far as the stored forms tell
+    pub(crate) fn registers(&self) -> &Registers {
+        &self.registers
     }
 
     /// The verified program and the facts lowering reads from it
@@ -475,16 +494,40 @@ impl CoreProgram {
     }
 }
 
+/// Whether every listed universe within `repr` is strictly ascending in TLC's order, which a
+/// walk over a set's bits relies on
+fn ordered_universes(repr: &VarRepr, tree: &Tree) -> bool {
+    match repr {
+        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => universe
+            .windows(2)
+            .all(|w| tree.cmp(&w[0], &w[1]) == Ok(Ordering::Less)),
+        VarRepr::SparseSet { elem, .. }
+        | VarRepr::Seq { elem, .. }
+        | VarRepr::Function { range: elem, .. } => ordered_universes(elem, tree),
+        VarRepr::Tuple(parts) => parts.iter().all(|r| ordered_universes(r, tree)),
+        VarRepr::Record(fields) => fields.iter().all(|(_, r)| ordered_universes(r, tree)),
+        VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Enum { .. } | VarRepr::Interned => true,
+    }
+}
+
 /// Verifies the program `s` was specialized into, keeping the layout it was written for
 pub fn verify_core<'i, 's>(
     s: Specialized<'i, 's>,
 ) -> Result<VerifiedCore<'i, 's>, CoreVerifyError> {
-    let (layout, program, budget) = s.into_parts();
+    let (layout, program, budget, mut stored) = s.into_parts();
     program.verify_startup(layout.input())?;
+    let tree = &layout.input().startup.tree;
+    for v in &layout.plan().schema.vars {
+        ordered_universes(&v.repr, tree)
+            .then_some(())
+            .ok_or_else(|| CoreVerifyError::Universe(v.name.clone()))?;
+    }
+    let registers = stored.registers(&program.temps);
     Ok(VerifiedCore {
+        registers,
         budget,
         layout,
-        program: verify_regions(program)?,
+        program: verify_regions(program, &mut |e, keys| stored.total(e, keys))?,
     })
 }
 
@@ -570,7 +613,11 @@ impl Verifier<'_> {
         if s.id != site {
             return Err(CoreVerifyError::UnknownSite(site));
         }
-        let stage = s.fault.stage();
+        // every stop without an answer says why
+        if matches!(s.cause, SiteCause::Fault(f) if f.is_encoding_limit()) {
+            return Err(CoreVerifyError::UnexplainedStop(site));
+        }
+        let stage = s.fault().stage();
         if !r.stage_ok(stage) {
             return Err(CoreVerifyError::WrongStage { site, stage });
         }
@@ -613,14 +660,17 @@ impl Verifier<'_> {
                             self.set_expr(*dst, sort, e, r)?;
                             // the check just before must prove the operation's own condition
                             // on its own operands
-                            let guarded = i.checked_sub(1).is_some_and(|j| {
-                                if let Stmt::Check { cond, .. } = &stmts[j] {
-                                    self.proves(cond, e)
-                                } else {
-                                    false
-                                }
-                            });
-                            if partial(e) && !guarded && !total_on(e) {
+                            let cond = match i.checked_sub(1).map(|j| &stmts[j]) {
+                                Some(Stmt::Check { cond, .. }) => Some(cond),
+                                _ => None,
+                            };
+                            let guarded = cond.is_some_and(|cond| self.proves(cond, e));
+                            let keys = cond.and_then(|cond| self.tested_keys(cond, e));
+                            if partial(e)
+                                && !guarded
+                                && !total_on(e)
+                                && !(self.total)(e, keys.as_ref())
+                            {
                                 return Err(CoreVerifyError::UnguardedPartial(*dst));
                             }
                             self.defs.insert(*dst, e.clone());
@@ -765,6 +815,18 @@ impl Verifier<'_> {
             | CoreExpr::Insert { .. }
             | CoreExpr::InternOp { .. } => false,
         }
+    }
+
+    /// The known set `cond` finds the key of the application `e` in
+    fn tested_keys(&self, cond: &CoreVal, e: &CoreExpr) -> Option<CanonValue> {
+        let (CoreVal::Dynamic(t, _), CoreExpr::Binary(CoreBinOp::Apply, _, k)) = (cond, e) else {
+            return None;
+        };
+        let Some(CoreExpr::Binary(CoreBinOp::In, x, CoreVal::Static(keys))) = self.defs.get(t)
+        else {
+            return None;
+        };
+        (x == k).then(|| keys.clone())
     }
 
     /// Whether `c` is `Cardinality(s)`

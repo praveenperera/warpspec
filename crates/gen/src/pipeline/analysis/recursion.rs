@@ -1,377 +1,311 @@
-//! How each recursive component of the call graph is compiled, read from the resolved
-//! program's structure and startup's values
+//! How each recursive definition is unfolded, read from its body alone
 //!
-//! A cycle is accepted only with a proven termination measure that decreases on every
-//! recursive edge; the rest is [`RecursionKind::Unsupported`], which the analysis declines.
-//! Closed or constant arguments alone are no measure (`F(n) == IF n = 0 THEN 0 ELSE F(n-1)`
-//! never ends from `F(-1)`), and neither is a finite domain alone (`f[n \in S] == f[n]`):
-//!
-//! - [`RecursionKind::FiniteDomain`]: a recursive function of one bound
-//!   (`f[n \in S] == ...`) whose domain startup computed and admitted, or a constant
-//!   definition's closed domain proven an exact finite set, and every one of whose
-//!   applications to itself passes `n - k` for a literal `k >= 1`: each call's argument is a
-//!   smaller integer that must still be in the finite domain, so the calls end
-//! - [`RecursionKind::LoopFoldable`]: one operator calling itself only in tail position, every
-//!   call shrinking the same parameter on one well-founded measure (`Tail(s)`,
-//!   `S \ {CHOOSE x \in S : P}`, or `n - k` where a guard bounds `n` below), so the call
-//!   lowers to a loop that ends where TLC's recursion ends
+//! A global operator, a recursive function and a recursive LET share one plan. The plan only
+//! says which argument every call of a definition makes smaller, so how many levels an
+//! argument known only at run time can need: the unfolding ends at that depth with a trap,
+//! so a plan that is wrong stops a run and never answers for it
 
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetGroup, Literal, LocalSlot, OpId};
+use warpspec_sema::hir::{
+    BuiltinId, Expr, ExprId, ExprKind, LetDef, LetGroup, Literal, LocalSlot, OpId,
+};
 use warpspec_sema::startup::CompilerInput;
+use warpspec_value::canon::CanonValue;
 
-use super::callgraph::{CallGraph, refs};
-use super::rules::kept_domain;
-use crate::pipeline::types::RecursionKind;
-
-/// How the component `scc` is compiled
-pub(crate) fn classify(
-    input: &CompilerInput<'_>,
-    graph: &CallGraph,
-    scc: &[OpId],
-) -> RecursionKind {
-    if !graph.is_cycle(scc) {
-        return RecursionKind::NonRecursive;
-    }
-    let ops = &input.program.ops;
-    let [id] = scc else {
-        return RecursionKind::Unsupported;
-    };
-    // a recursive function's cycle runs through its `f!app` helper alone, whose domain
-    // owner `f` sits outside it
-    if let Some(owner) = ops[*id].rec_dom_owner {
-        return match finite_domain(input, owner) && ranked_by_decrement(input, *id) {
-            true => RecursionKind::FiniteDomain,
-            false => RecursionKind::Unsupported,
-        };
-    }
-    if ops[*id].rec_fn {
-        return RecursionKind::Unsupported;
-    }
-    match loop_foldable(input, *id) {
-        true => RecursionKind::LoopFoldable,
-        false => RecursionKind::Unsupported,
-    }
+/// What a recursive definition's calls to itself do to its arguments
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecursionPlan {
+    /// Every call makes the argument `param` smaller
+    Shrinking { param: usize, by: Shrink },
+    /// As [`Self::Shrinking`], and every call is the last thing its caller does
+    Loop(LoopShape),
+    /// No argument is seen to shrink, so only arguments known at compile time unfold
+    General,
 }
 
-/// Whether every self-application in the body of the one-argument `f!app` helper `app`
-/// passes its argument less a literal at least one, through any LET alias of it
-fn ranked_by_decrement(input: &CompilerInput<'_>, app: OpId) -> bool {
-    let op = &input.program.ops[app];
-    let Some(owner) = op.rec_dom_owner else {
-        return false;
-    };
-    // a function of several bounds takes a tuple, which no integer measure ranks
-    let single = matches!(&input.program.ops[owner].body.kind,
-        ExprKind::FuncCons(binds, _) if matches!(binds.as_slice(), [b] if b.n == 1 && !b.tuple));
-    if !single || op.params != [0] {
-        return false;
-    }
-    let aliases = vec![LocalSlot { depth: 0, idx: 0 }];
-    decrements(app, &op.body, &aliases)
+/// How an argument shrinks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shrink {
+    /// `S \ T`, for a set
+    Set,
+    /// `Tail(s)`
+    Sequence,
+    /// `n - k` for a literal `k >= 1`
+    Integer,
 }
 
-/// Whether every reference to `app` in `e` is a call on an alias of its argument less a
-/// literal at least one, where `aliases` are the slots that hold the argument
-fn decrements(app: OpId, e: &Expr, aliases: &[LocalSlot]) -> bool {
-    let deeper = |extra: u32| -> Vec<LocalSlot> {
-        aliases
-            .iter()
-            .map(|s| LocalSlot {
-                depth: s.depth + extra,
-                idx: s.idx,
-            })
-            .collect()
-    };
-    match &e.kind {
-        ExprKind::Call(id, args) if *id == app => match args.as_slice() {
-            [a] => match &a.kind {
-                ExprKind::Builtin(BuiltinId::Minus, xs) => match xs.as_slice() {
-                    [n, k] => {
-                        matches!(n.kind, ExprKind::Local(s) if aliases.contains(&s))
-                            && lit_int(k).is_some_and(|k| k >= 1)
-                    }
-                    _ => false,
-                },
-                _ => false,
-            },
-            _ => false,
-        },
-        ExprKind::OpRef(id) if *id == app => false,
-        ExprKind::Let(g, body) => {
-            let mut inner = deeper(1);
-            for (idx, d) in g.defs.iter().enumerate() {
-                if !d.params.is_empty() {
-                    if !decrements(app, &d.body, &deeper(2)) {
-                        return false;
-                    }
-                    continue;
-                }
-                if !decrements(app, &d.body, &inner) {
-                    return false;
-                }
-                if matches!(d.body.kind, ExprKind::Local(s) if inner.contains(&s)) {
-                    inner.push(LocalSlot {
-                        depth: 0,
-                        idx: idx as u32,
-                    });
-                }
+/// The argument a tail-recursive definition counts down on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoopShape {
+    pub param: usize,
+    pub by: Shrink,
+}
+
+impl RecursionPlan {
+    /// The argument every call shrinks, where there is one
+    pub fn measure(self) -> Option<(usize, Shrink)> {
+        match self {
+            Self::Shrinking { param, by } | Self::Loop(LoopShape { param, by }) => {
+                Some((param, by))
             }
-            decrements(app, body, &inner)
-        }
-        // any other binder hides the argument behind a frame the measure does not follow
-        ExprKind::Quant(..)
-        | ExprKind::Choose(..)
-        | ExprKind::SetFilter(..)
-        | ExprKind::SetMap(..)
-        | ExprKind::FuncCons(..)
-        | ExprKind::Lambda(_)
-        | ExprKind::Except(..) => {
-            let mut out = BTreeSet::new();
-            refs(e, &mut out);
-            !out.contains(&app)
-        }
-        _ => {
-            let mut ok = true;
-            e.each_child(&mut |c| ok = ok && decrements(app, c, aliases));
-            ok
+            Self::General => None,
         }
     }
 }
 
-/// A fact a guard establishes on the path to a call: the condition, whether it held, and how
-/// many frames deep the operator's parameters were where it was stated
-struct Fact<'p> {
-    cond: &'p Expr,
-    held: bool,
-    depth: u32,
+/// The plan of every recursive definition the program has
+#[derive(Debug, Default)]
+pub(crate) struct RecursionPlans {
+    ops: HashMap<OpId, RecursionPlan>,
+    /// By the body of the LET definition
+    lets: HashMap<ExprId, RecursionPlan>,
 }
 
-/// How the self-calls of an operator's body sit
-#[derive(Default)]
-struct Tail {
-    /// Every self-call is in tail position
-    ok: bool,
-    /// The parameters every self-call so far shrinks, none before the first
-    measures: Option<BTreeSet<u32>>,
-    /// Self-calls found
-    calls: u32,
-    /// A path ends without calling itself
-    exits: bool,
-}
-
-fn loop_foldable(input: &CompilerInput<'_>, id: OpId) -> bool {
-    let op = &input.program.ops[id];
-    if op.params.is_empty() || op.params.iter().any(|&a| a > 0) {
-        return false;
+impl RecursionPlans {
+    pub fn of(input: &CompilerInput<'_>) -> Self {
+        let mut plans = Self::default();
+        for (id, op) in input.program.ops.iter() {
+            if op.recursive || op.rec_dom_owner.is_some() {
+                let plan = classify(Itself::Op(id), &op.body, op.params.len());
+                plans.ops.insert(id, plan);
+            }
+            plans.lets_in(&op.body);
+        }
+        plans
     }
-    let mut t = Tail {
-        ok: true,
-        ..Tail::default()
-    };
-    let mut facts = Vec::new();
-    tail(id, &op.body, &mut Vec::new(), &mut facts, &mut t);
-    t.ok && t.calls > 0 && t.exits && t.measures.is_some_and(|m| !m.is_empty())
+
+    fn lets_in(&mut self, e: &Expr) {
+        if let ExprKind::Let(g, _) = &e.kind {
+            for (idx, d) in g.defs.iter().enumerate().filter(|(_, d)| d.recursive) {
+                self.lets.insert(d.body.id(), local(idx, d));
+            }
+        }
+        e.each_child(&mut |c| self.lets_in(c));
+    }
+
+    /// The plan of the global operator `id`, none where it does not recurse
+    pub fn op(&self, id: OpId) -> Option<RecursionPlan> {
+        self.ops.get(&id).copied()
+    }
+
+    /// The plan of the LET definition `d`, none where it does not recurse
+    pub fn local(&self, d: &LetDef) -> Option<RecursionPlan> {
+        self.lets.get(&d.body.id()).copied()
+    }
 }
 
-fn calls_self(id: OpId, e: &Expr) -> bool {
-    let mut out = BTreeSet::new();
-    refs(e, &mut out);
-    out.contains(&id)
-}
-
-fn tail<'p>(
-    id: OpId,
-    e: &'p Expr,
-    frames: &mut Vec<&'p LetGroup>,
-    facts: &mut Vec<Fact<'p>>,
-    t: &mut Tail,
-) {
-    let depth = frames.len() as u32;
-    match &e.kind {
-        ExprKind::Label(x) => tail(id, x, frames, facts, t),
-        ExprKind::And(xs) | ExprKind::Or(xs) => {
-            let Some((last, prefix)) = xs.split_last() else {
-                t.exits = true;
-                return;
+/// The one domain TLC keeps for the recursive function `owner`, which every application is
+/// tested against
+pub(crate) fn kept_domain(input: &CompilerInput<'_>, owner: OpId) -> Option<CanonValue> {
+    match input.startup.rec_doms.get(owner.index())? {
+        Some(sets) => match sets.as_slice() {
+            [Ok(s)] => Some(s.clone()),
+            _ => None,
+        },
+        None => {
+            let op = &input.program.ops[owner];
+            let ExprKind::FuncCons(binds, _) = &op.body.kind else {
+                return None;
             };
-            if prefix.iter().any(|x| calls_self(id, x)) {
-                t.ok = false;
-                return;
-            }
-            t.exits |= !prefix.is_empty();
-            let before = facts.len();
-            // an action visits later disjuncts even when an earlier one held
-            if matches!(e.kind, ExprKind::And(_)) {
-                facts.extend(prefix.iter().map(|cond| Fact {
-                    cond,
-                    held: true,
-                    depth,
-                }));
-            }
-            tail(id, last, frames, facts, t);
-            facts.truncate(before);
-        }
-        ExprKind::If(c, a, b) => {
-            if calls_self(id, c) {
-                t.ok = false;
-                return;
-            }
-            for (branch, held) in [(a, true), (b, false)] {
-                facts.push(Fact {
-                    cond: c,
-                    held,
-                    depth,
-                });
-                tail(id, branch, frames, facts, t);
-                facts.pop();
-            }
-        }
-        ExprKind::Case(arms, other) => {
-            for (p, x) in arms {
-                if calls_self(id, p) {
-                    t.ok = false;
-                    return;
+            match binds.as_slice() {
+                [b] if b.n == 1
+                    && !b.tuple
+                    && op.startup.keeps_domain()
+                    && op.params.is_empty() =>
+                {
+                    constant(input, &b.set)
                 }
-                facts.push(Fact {
-                    cond: p,
-                    held: true,
-                    depth,
-                });
-                tail(id, x, frames, facts, t);
-                facts.pop();
-            }
-            match other {
-                Some(o) => tail(id, o, frames, facts, t),
-                // no arm matching is TLC's error, a path that ends
-                None => t.exits = true,
+                _ => None,
             }
         }
-        ExprKind::Let(g, body) => {
-            if g.defs.iter().any(|d| calls_self(id, &d.body)) {
-                t.ok = false;
-                return;
-            }
-            frames.push(g);
-            tail(id, body, frames, facts, t);
-            frames.pop();
-        }
-        ExprKind::Call(callee, args) if *callee == id => {
-            t.calls += 1;
-            let shrinks: BTreeSet<u32> = (0..args.len() as u32)
-                .filter(|&i| {
-                    shrinking(
-                        &args[i as usize],
-                        LocalSlot { depth, idx: i },
-                        facts,
-                        frames,
-                    )
-                })
-                .collect();
-            // one parameter must shrink on every call, or calls could trade off forever
-            t.measures = Some(match t.measures.take() {
-                None => shrinks,
-                Some(m) => m.intersection(&shrinks).copied().collect(),
-            });
-            if args.iter().any(|a| calls_self(id, a)) {
-                t.ok = false;
-            }
-        }
-        _ => match calls_self(id, e) {
-            true => t.ok = false,
-            false => t.exits = true,
-        },
     }
 }
 
-fn is_local(e: &Expr, p: LocalSlot) -> bool {
-    matches!(e.kind, ExprKind::Local(s) if s == p)
-}
-
-fn lit_int(e: &Expr) -> Option<i64> {
-    match e.kind {
-        ExprKind::Lit(Literal::Int(i)) => Some(i),
+/// The value startup kept for `e`, a name for a constant
+pub(super) fn constant(input: &CompilerInput<'_>, e: &Expr) -> Option<CanonValue> {
+    match &e.kind {
+        ExprKind::Label(x) => constant(input, x),
+        ExprKind::Const(c) => input.startup.cfg.get(c.index())?.as_ref().ok().cloned(),
+        ExprKind::Call(op, args) if args.is_empty() => {
+            let kept = input.startup.memos.get(op.index())?.as_ref()?;
+            kept.as_ref().ok().cloned()
+        }
         _ => None,
     }
 }
 
-/// Whether `a`, passed for parameter `p`, is strictly smaller than `p` on a well-founded
-/// measure under `facts`
-fn shrinking(a: &Expr, p: LocalSlot, facts: &[Fact<'_>], frames: &[&LetGroup]) -> bool {
-    match &a.kind {
-        ExprKind::Builtin(BuiltinId::Tail, xs) => matches!(xs.as_slice(), [s] if is_local(s, p)),
-        ExprKind::Builtin(BuiltinId::SetMinus, xs) => match xs.as_slice() {
-            [s, one] if is_local(s, p) => match &one.kind {
-                ExprKind::SetEnum(ys) => matches!(
-                    ys.as_slice(),
-                    [y] if chosen_from(y, p, frames)
-                ),
-                _ => false,
-            },
-            _ => false,
+/// How a definition's body names the definition itself
+#[derive(Clone, Copy)]
+enum Itself {
+    Op(OpId),
+    /// Slot `idx` of the LET frame just outside the definition's own names
+    Let {
+        idx: u32,
+        function: bool,
+    },
+}
+
+fn local(idx: usize, d: &LetDef) -> RecursionPlan {
+    let Ok(idx) = u32::try_from(idx) else {
+        return RecursionPlan::General;
+    };
+    let function = d.params.is_empty();
+    let itself = Itself::Let { idx, function };
+    match &d.body.kind {
+        ExprKind::FuncCons(binds, body) if function => match binds.as_slice() {
+            [b] if !b.tuple => classify(itself, body, 1),
+            _ => RecursionPlan::General,
         },
-        ExprKind::Builtin(BuiltinId::Minus, xs) => match xs.as_slice() {
-            [n, k] if is_local(n, p) && lit_int(k).is_some_and(|k| k >= 1) => {
-                facts.iter().any(|f| bounds_below(f, p.idx))
-            }
-            _ => false,
-        },
-        _ => false,
+        _ if function => RecursionPlan::General,
+        _ => classify(itself, &d.body, d.params.len()),
     }
 }
 
-/// A successful CHOOSE removes a member of the very set being reduced, including
-/// when a LET names it in an enclosing frame
-fn chosen_from(y: &Expr, mut p: LocalSlot, frames: &[&LetGroup]) -> bool {
-    let choice = if let ExprKind::Local(slot) = y.kind {
-        let Some(frame) = frames.iter().rev().nth(slot.depth as usize) else {
-            return false;
+/// The calls a body makes to its own definition
+struct Calls<'p> {
+    itself: Itself,
+    params: usize,
+    /// The frames opened inside the definition's own names, the LET groups among them
+    frames: Vec<Option<&'p LetGroup>>,
+    /// How each argument shrinks in every call so far, none before the first
+    shrinks: Option<Vec<Option<Shrink>>>,
+    /// Every call so far is in tail position
+    tail: bool,
+}
+
+fn classify(itself: Itself, body: &Expr, params: usize) -> RecursionPlan {
+    let mut calls = Calls {
+        itself,
+        params,
+        frames: Vec::new(),
+        shrinks: None,
+        tail: true,
+    };
+    calls.visit(body, true);
+    let measure = calls.shrinks.iter().flatten().enumerate();
+    match measure.filter_map(|(i, s)| Some((i, (*s)?))).next() {
+        Some((param, by)) if calls.tail => RecursionPlan::Loop(LoopShape { param, by }),
+        Some((param, by)) => RecursionPlan::Shrinking { param, by },
+        None => RecursionPlan::General,
+    }
+}
+
+impl<'p> Calls<'p> {
+    /// The arguments of `e`, where it applies the definition itself
+    fn call(&self, e: &'p Expr) -> Option<&'p [Expr]> {
+        let names = |slot: LocalSlot, applied: bool| {
+            matches!(self.itself, Itself::Let { idx, function }
+                if function == applied
+                    && slot.idx == idx
+                    && slot.depth as usize == self.frames.len() + 1)
         };
-        let Some(def) = frame.defs.get(slot.idx as usize) else {
-            return false;
-        };
-        if !def.params.is_empty() {
-            return false;
+        match &e.kind {
+            ExprKind::Call(op, args) => {
+                matches!(self.itself, Itself::Op(id) if id == *op).then_some(args)
+            }
+            ExprKind::CallLocal(slot, args) if names(*slot, false) => Some(args),
+            ExprKind::App(f, args) => {
+                matches!(f.kind, ExprKind::Local(slot) if names(slot, true)).then_some(args)
+            }
+            _ => None,
         }
-        p.depth -= slot.depth;
-        &def.body
-    } else {
-        y
-    };
-    matches!(&choice.kind, ExprKind::Choose(b, _) if !b.tuple && is_local(&b.set, p))
-}
-
-/// Whether a fact bounds the parameter `idx` below by a constant
-fn bounds_below(f: &Fact<'_>, idx: u32) -> bool {
-    let p = LocalSlot {
-        depth: f.depth,
-        idx,
-    };
-    let below = |c: &Expr, held: bool| match &c.kind {
-        ExprKind::Builtin(op, xs) => match (xs.as_slice(), op, held) {
-            ([x, k], BuiltinId::Gt | BuiltinId::Ge, true)
-            | ([x, k], BuiltinId::Lt | BuiltinId::Le, false) => {
-                is_local(x, p) && lit_int(k).is_some()
-            }
-            ([k, x], BuiltinId::Lt | BuiltinId::Le, true)
-            | ([k, x], BuiltinId::Gt | BuiltinId::Ge, false) => {
-                is_local(x, p) && lit_int(k).is_some()
-            }
-            _ => false,
-        },
-        _ => false,
-    };
-    match &f.cond.kind {
-        ExprKind::And(xs) if f.held => xs.iter().any(|x| below(x, true)),
-        ExprKind::Or(xs) if !f.held => xs.iter().any(|x| below(x, false)),
-        ExprKind::Not(x) => below(x, !f.held),
-        _ => below(f.cond, f.held),
     }
-}
 
-/// Whether the recursive function `id` ranges over one finite domain TLC keeps, which every
-/// evaluation reads alike
-fn finite_domain(input: &CompilerInput<'_>, id: OpId) -> bool {
-    kept_domain(input, id).is_some()
+    fn visit(&mut self, e: &'p Expr, tail: bool) {
+        if let Some(args) = self.call(e) {
+            self.tail &= tail;
+            let here: Vec<Option<Shrink>> = (0..self.params)
+                .map(|i| args.get(i).and_then(|a| self.shrink(a, i)))
+                .collect();
+            self.shrinks = Some(match self.shrinks.take() {
+                None => here,
+                Some(before) => (before.into_iter().zip(here))
+                    .map(|(a, b)| a.filter(|_| a == b))
+                    .collect(),
+            });
+            args.iter().for_each(|a| self.visit(a, false));
+            return;
+        }
+        match &e.kind {
+            ExprKind::Label(x) => self.visit(x, tail),
+            ExprKind::If(c, a, b) => {
+                self.visit(c, false);
+                self.visit(a, tail);
+                self.visit(b, tail);
+            }
+            ExprKind::Case(arms, other) => {
+                for (p, x) in arms {
+                    self.visit(p, false);
+                    self.visit(x, tail);
+                }
+                other.iter().for_each(|o| self.visit(o, tail));
+            }
+            ExprKind::Let(g, body) => {
+                self.frames.push(Some(g));
+                for d in &g.defs {
+                    let own = usize::from(!d.params.is_empty());
+                    self.within(own, &d.body);
+                }
+                self.visit(body, tail);
+                self.frames.pop();
+            }
+            ExprKind::Quant(_, binds, body)
+            | ExprKind::SetMap(body, binds)
+            | ExprKind::FuncCons(binds, body) => {
+                binds.iter().for_each(|b| self.visit(&b.set, false));
+                self.within(binds.len(), body);
+            }
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                self.visit(&b.set, false);
+                self.within(1, body);
+            }
+            ExprKind::Lambda(l) => self.within(1, &l.body),
+            ExprKind::Except(f, ups) => {
+                self.visit(f, false);
+                // a call in a path key is counted as if inside the update, where it shrinks
+                // no argument, so the plan falls back to the general one
+                ups.iter().for_each(|(_, x)| self.within(1, x));
+            }
+            _ => e.each_child(&mut |c| self.visit(c, false)),
+        }
+    }
+
+    fn within(&mut self, frames: usize, e: &'p Expr) {
+        let depth = self.frames.len();
+        self.frames.resize(depth + frames, None);
+        self.visit(e, false);
+        self.frames.truncate(depth);
+    }
+
+    /// Whether `e`, read inside `depth` frames, is the parameter `i`, by its name or a LET's
+    fn is_param(&self, e: &Expr, i: usize, depth: usize) -> bool {
+        let ExprKind::Local(slot) = e.kind else {
+            return false;
+        };
+        let up = slot.depth as usize;
+        if up >= depth {
+            return up == depth && slot.idx as usize == i;
+        }
+        let at = depth - up;
+        match self.frames[at - 1].and_then(|g| g.defs.get(slot.idx as usize)) {
+            Some(d) => d.params.is_empty() && !d.recursive && self.is_param(&d.body, i, at),
+            None => false,
+        }
+    }
+
+    fn shrink(&self, a: &Expr, i: usize) -> Option<Shrink> {
+        let ExprKind::Builtin(b, xs) = &a.kind else {
+            return None;
+        };
+        let by = match (b, xs.as_slice()) {
+            (BuiltinId::SetMinus, [_, _]) => Shrink::Set,
+            (BuiltinId::Tail, [_]) => Shrink::Sequence,
+            (BuiltinId::Minus, [_, k]) if matches!(k.kind, ExprKind::Lit(Literal::Int(k)) if k >= 1) => {
+                Shrink::Integer
+            }
+            _ => return None,
+        };
+        self.is_param(&xs[0], i, self.frames.len()).then_some(by)
+    }
 }

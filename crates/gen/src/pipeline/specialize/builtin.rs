@@ -10,28 +10,35 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::evaluation::JavaOperator;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
-use warpspec_value::canon::{CanonValue, OpError, ops, to_tlc_string};
+use warpspec_value::canon::{CanonValue, Node, OpError, ops, to_tlc_string};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::env::{Bound, Callable, Env, push};
-use super::value::all_static;
-use crate::pipeline::analysis::{FoldMethod, FoldProof, FoldWalk, Listing, member_shape};
+use super::env::{Bound, Env, push};
+use super::value::{SEQ_ROOM, all_static};
+use crate::pipeline::analysis::{
+    FoldMethod, MAX_SET_BITS, ShapeId, Shapes, Span, member_shape, over_interval,
+};
 
 use super::{
-    Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
+    Halt, Mode, R, Raising, Spec, St, members, sorts, static_bool, static_int, static_str,
+    unsupported,
 };
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, Collect, Domain, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
+    Collect, Domain, End, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
-use crate::pipeline::schema::repr::{Maps, project};
-use crate::pipeline::types::{DeclineReason, EffectGrant};
+use crate::pipeline::types::{DeclineReason, EffectGrant, TrapReason};
+
+/// Most integers an interval whose bounds are known only at run time is listed over
+const INTERVAL_ROOM: i64 = 256;
+
+/// Most times the body of a fold is specialized to settle what its accumulator holds
+const FOLD_ROUNDS: usize = 8;
 
 /// A resolved binary operator with its lexical frame, not the caller's
 struct FoldBody<'a> {
@@ -56,9 +63,11 @@ impl<'a> Spec<'a> {
         if let B::Nat | B::IntSet | B::Real | B::Strings | B::Seq = b {
             return unsupported("an infinite set as a value");
         }
-        // higher-order Java calls require an operand proof, not eager value arguments
-        if let Some(proof) = self.applications.folds.get(&e.id()) {
-            return self.fold(proof, args, env, st, e.id());
+        if let Some(method) = FoldMethod::of(b) {
+            return self.fold(method, args, env, st, e.id());
+        }
+        if let (B::SelectSeq, [seq, test]) = (b, args) {
+            return self.select_sequence(seq, test, env, st, id);
         }
         if let (B::BagMethod(check), [operand, body]) = (b, args) {
             return self.bag_method(check, operand, body, env, st, id);
@@ -80,17 +89,9 @@ impl<'a> Spec<'a> {
                 ExprKind::Builtin(B::Range, _) | ExprKind::Product(_)
             ) || shape.walks_fields()
                 || self.tests_subsets(&shape)
-                || self.set_facts(left).listing != Listing::Canonical
+                || !self.form(left, env).lists_canonically()
             {
                 return self.subset_of(left, right, env, st, id);
-            }
-        }
-        // `\cap` tests either operand's members in the other and `\` its left operand's in
-        // its right, canonically
-        if let (B::Intersect | B::SetMinus, [left, right]) = (b, args) {
-            let (l, r) = (self.set_facts(left), self.set_facts(right));
-            if l.tests_unordered_in(&r) || (b == B::Intersect && r.tests_unordered_in(&l)) {
-                return super::sets::unordered_powerset(id);
             }
         }
         let mut vals = Vec::with_capacity(args.len());
@@ -123,24 +124,40 @@ impl<'a> Spec<'a> {
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
                     .map(CoreVal::Static)
             }
-            B::Union => self.set_op(SetOp::Union, arg(0), arg(1), id),
-            B::Intersect => self.set_op(SetOp::Intersect, arg(0), arg(1), id),
-            B::SetMinus => self.set_op(SetOp::Difference, arg(0), arg(1), id),
-            B::Subseteq => self.subseteq(arg(0), arg(1), id),
+            B::Union | B::Intersect | B::SetMinus => {
+                let op = if b == B::Union {
+                    SetOp::Union
+                } else if b == B::Intersect {
+                    SetOp::Intersect
+                } else {
+                    SetOp::Difference
+                };
+                let computed = args.iter().all(|a| self.computed(a, env));
+                let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
+                self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
+                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), id))
+            }
+            B::Subseteq => {
+                let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
+                self.compared(&sorts[0], &sorts[1], id, |s| {
+                    !args.iter().all(|a| s.computed(a, env))
+                })?;
+                self.subseteq(arg(0), arg(1), id)
+            }
             B::Subset => match arg(0) {
                 CoreVal::Static(s) => {
                     // the compiled path lists fewer subsets than the store would build
                     if let Some(n) = members(&s).map(|m| m.len()).filter(|&n| n > 16) {
                         return super::too_large("SUBSET of a set", Some(n), id);
                     }
-                    self.bounded(id)?;
+                    let most = members(&s).map(|m| 1u64 << m.len());
+                    self.lists(most, id)?;
                     let r = ops::subset::<_, OpError>(self.tree, &s);
-                    let r = self.op(r, FaultCause::EvalError, id)?;
-                    self.built(id)?;
-                    Ok(CoreVal::Static(r))
+                    self.op(r, FaultCause::EvalError, id).map(CoreVal::Static)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    self.built(id)?;
+                    let most = self.most(&v).and_then(|n| 1u64.checked_shl(n));
+                    self.lists(most, id)?;
                     let sort = Sort::Set(Box::new(sorts::of(&v)));
                     self.produce(SetSource::Power(v), sort, id)
                 }
@@ -148,16 +165,23 @@ impl<'a> Spec<'a> {
             },
             B::BigUnion => match arg(0) {
                 CoreVal::Static(s) => {
-                    self.bounded(id)?;
+                    let listed = members(&s).and_then(|sets| {
+                        sets.iter()
+                            .try_fold(0u64, |n, x| Some(n + members(x)?.len() as u64))
+                    });
+                    self.lists(listed.map(|n| n.max(self.entries)), id)?;
                     let r = ops::big_union::<_, OpError>(self.tree, &s);
-                    let r = self.op(r, FaultCause::EvalError, id)?;
-                    self.built(id)?;
-                    Ok(CoreVal::Static(r))
+                    self.op(r, FaultCause::EvalError, id).map(CoreVal::Static)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_))
                     if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
                 {
-                    self.built(id)?;
+                    let shape = self.shape(&v);
+                    let member = self.shapes.elem(shape);
+                    let listed = (self.capacity(shape))
+                        .zip(self.capacity(member))
+                        .and_then(|(n, m)| u64::from(n).checked_mul(u64::from(m)));
+                    self.lists(listed.map(|n| n.max(self.entries)), id)?;
                     let sort = sorts::elem(&sorts::of(&v));
                     self.produce(SetSource::Flatten(v), sort, id)
                 }
@@ -174,7 +198,7 @@ impl<'a> Spec<'a> {
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    Ok(self.b.bind(CoreExpr::Unary(CoreUnOp::Card, v), Sort::Int))
+                    Ok(self.bind(CoreExpr::Unary(CoreUnOp::Card, v), Sort::Int))
                 }
                 CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
             },
@@ -185,28 +209,19 @@ impl<'a> Spec<'a> {
                     unsupported("IsFiniteSet of a value that is no listed set")
                 }
             },
-            B::Len => match arg(0) {
-                CoreVal::Static(s) => {
-                    let n = ops::len(self.tree, &s);
-                    let n = self.op(n, FaultCause::ModuleError, id)?;
-                    let Ok(n) = i32::try_from(n) else {
-                        return unsupported("a length past 32 bits");
-                    };
-                    Ok(CoreVal::Static(self.tree.int(n)))
+            B::Len => {
+                let v = arg(0);
+                if matches!(v, CoreVal::Dynamic(..)) && !is_sequence(&sorts::of(&v)) {
+                    return unsupported("Len of a value whose sort is no sequence");
                 }
-                v => {
-                    if !is_sequence(&sorts::of(&v)) {
-                        return unsupported("Len of a value whose sort is no sequence");
-                    }
-                    Ok(self.b.bind(CoreExpr::Unary(CoreUnOp::Len, v), Sort::Int))
-                }
-            },
+                self.length(&v, id)
+            }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
-            B::ColonGt => self.computed(&vals, "a function of one key", id, |s, v| {
+            B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
             }),
-            B::AtAt => self.computed(&vals, "a merge of functions", id, |s, v| {
+            B::AtAt => self.folded(&vals, "a merge of functions", id, |s, v| {
                 ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
             }),
             B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
@@ -229,7 +244,7 @@ impl<'a> Spec<'a> {
             B::Assert => self.assert(arg(0), &vals[1], id),
             B::TlcGet => self.tlc_get(arg(0), id),
             B::TlcSet => self.tlc_set(arg(0), arg(1), st, id),
-            B::RandomElement => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            B::RandomElement => Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "RandomElement draws from the run's random stream".into(),
             })),
@@ -298,7 +313,7 @@ impl<'a> Spec<'a> {
     /// Bind the Java operands exactly once, including arguments the body never reads
     fn fold(
         &mut self,
-        proof: &FoldProof,
+        method: FoldMethod,
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
@@ -312,11 +327,12 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|a| self.value(a, env, st))
             .collect::<R<Vec<_>>>()?;
-        let method = proof.method;
         let Some((seed, input, keys)) = method.operands(&values) else {
             return unsupported("invalid fold arity");
         };
-        if proof.operator == JavaOperator::Literal {
+        let c = self.callable(op, env)?;
+        let (body, outer, literal) = self.method_operand(c);
+        if literal {
             return self.fail(
                 FaultCause::EvalError,
                 "Expected an operator as the first fold argument".into(),
@@ -330,7 +346,7 @@ impl<'a> Spec<'a> {
         ) && !is_sequence(&shape)
         {
             if matches!(shape, Sort::Dynamic) {
-                return unsupported("a fold without a proven sequence shape");
+                return unsupported("a fold over a value of varying shape");
             }
             return self.fail(
                 FaultCause::ModuleError,
@@ -340,7 +356,7 @@ impl<'a> Spec<'a> {
         }
         if method != FoldMethod::Set && !shape.is_function() {
             if matches!(shape, Sort::Dynamic) {
-                return unsupported("a fold without a proven function shape");
+                return unsupported("a fold over a value of varying shape");
             }
             let name = if method == FoldMethod::Bag {
                 "FoldBag"
@@ -373,16 +389,19 @@ impl<'a> Spec<'a> {
             }
             (_, None) => self.domain(input.clone(), id)?,
         };
-        let cover = match &proof.walk {
-            FoldWalk::NotEntered => return unsupported("a fold without a returning input"),
-            FoldWalk::Empty => return Ok(seed.clone()),
-            FoldWalk::Iterates(cover) => cover,
-        };
-        let (body, outer) = match self.callable(op, env)? {
-            Callable::Global(id) => (&self.input.program.ops[id].body, None),
-            Callable::Lambda(l, outer) => (&l.body, outer),
-            Callable::Let(def, outer) => (&def.body, outer),
-        };
+        if self.most(&domain) == Some(0) {
+            return Ok(seed.clone());
+        }
+        if let (FoldMethod::Bag, [_, bag]) = (method, rest)
+            && !over_interval(self.input, &self.facts.forms, bag, env)
+            && !self.free_of_order(body, seed, input, &domain)
+        {
+            return Err(Halt::from(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: id,
+                why: "FoldBag over keys TLC walks in the order it built the bag".into(),
+            }));
+        }
         let step = FoldBody {
             method,
             body,
@@ -395,8 +414,7 @@ impl<'a> Spec<'a> {
             && (matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
                 || matches!(&shape, Sort::Record(_) if sorts::has_dynamic(&sorts::apply(&shape)))
                 || matches!(&shape, Sort::Tuple(parts) if parts.windows(2).any(|p| p[0] != p[1]))
-                || !self.analysis.expr_classes.contains_key(&body.id())
-                || self.has_effects(body)?)
+                || self.facts.effects.at(body.id()).any())
         {
             let mut keys = self.set_members(d, id)?.to_vec();
             if method.reverse() {
@@ -427,24 +445,14 @@ impl<'a> Spec<'a> {
             }
             return Ok(acc);
         }
-        let sort = sorts::join(
-            &sorts::of(seed),
-            &project(cover, self.tree, Maps::Interned).0,
-        );
-        let elem_sort = sorts::elem(&sorts::of(&domain));
-        let elem = self.b.fresh_temp(elem_sort.clone());
+        let (bound, key) = self.bound(Domain::Set(domain));
         let plan = FoldSource::Members(IterPlan {
-            bounds: vec![PlanBound {
-                elem,
-                sort: elem_sort.clone(),
-                domain: Domain::Set(domain),
-            }],
+            bounds: vec![bound],
         });
-        self.fold_loop(seed.clone(), &sort, plan, |s, acc| {
-            let mut k = CoreVal::Dynamic(elem, elem_sort);
+        self.fold_loop(seed.clone(), plan, id, |s, acc| {
+            let mut k = key.clone();
             if method.reverse() {
-                let len =
-                    s.b.bind(CoreExpr::Unary(CoreUnOp::Len, input.clone()), Sort::Int);
+                let len = s.length(input, id)?;
                 let offset = s.arith(CoreBinOp::Sub, len, k, id)?;
                 k = s.arith(CoreBinOp::Add, offset, CoreVal::Static(s.tree.int(1)), id)?;
             }
@@ -455,17 +463,86 @@ impl<'a> Spec<'a> {
                     "Invalid FoldBag multiplicity".into(),
                     id,
                 );
-                s.fold_loop(
-                    acc,
-                    &sort,
-                    FoldSource::Copies { count, invalid },
-                    |s, acc| s.fold_call(&step, st, acc, k),
-                )
+                s.fold_loop(acc, FoldSource::Copies { count, invalid }, id, |s, acc| {
+                    s.fold_call(&step, st, acc, k.clone())
+                })
             } else {
                 let item = s.fold_item(&step, input, k)?;
                 s.fold_call(&step, st, acc, item)
             }
         })
+    }
+
+    /// Whether folding `body` from `seed` over the bag's keys gives one result, and no failure,
+    /// in whatever order they are walked
+    fn free_of_order(
+        &mut self,
+        body: &Expr,
+        seed: &CoreVal,
+        bag: &CoreVal,
+        domain: &CoreVal,
+    ) -> bool {
+        if self.most(domain).is_some_and(|n| n <= 1) {
+            return true;
+        }
+        let first = LocalSlot { depth: 0, idx: 0 };
+        let second = LocalSlot { depth: 0, idx: 1 };
+        let pair = |args: &[Expr]| match args {
+            [a, b] => match (&a.kind, &b.kind) {
+                (ExprKind::Local(a), ExprKind::Local(b)) => {
+                    (*a, *b) == (first, second) || (*a, *b) == (second, first)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let (bag, keys) = (self.shape(bag), self.shape(domain));
+        let keys = self.shapes.elem(keys);
+        let Some(keys) = self.shapes.list(keys, MAX_SET_BITS) else {
+            return false;
+        };
+        let base = self.range_of(seed);
+        // the least and greatest sum and the greatest magnitude a prefix of any order reaches
+        let (mut lo, mut hi) = (base.lo.map(i128::from), base.hi.map(i128::from));
+        let mut magnitude = (lo.zip(hi)).map(|(lo, hi)| lo.abs().max(hi.abs()));
+        for key in keys {
+            let at = self.shapes.value(key.clone());
+            let count = self.shapes.apply(bag, at);
+            let Some(Span {
+                lo: Some(1..),
+                hi: Some(count),
+            }) = self.shapes.span(count)
+            else {
+                return false;
+            };
+            match (&body.kind, key.node()) {
+                (ExprKind::And(args) | ExprKind::Or(args), Node::Bool(_))
+                    if pair(args) && sorts::of(seed) == Sort::Bool => {}
+                (ExprKind::Builtin(BuiltinId::Plus, args), Node::Int(k)) if pair(args) => {
+                    let term = i128::from(k) * i128::from(count);
+                    lo = lo.map(|lo| lo + term.min(0));
+                    hi = hi.map(|hi| hi + term.max(0));
+                }
+                (ExprKind::Builtin(BuiltinId::Times, args), Node::Int(k)) if pair(args) => {
+                    let times = u32::try_from(count).unwrap_or(u32::MAX);
+                    let factor = i128::from(k).abs().max(1).saturating_pow(times);
+                    magnitude = magnitude.map(|m| m.saturating_mul(factor));
+                }
+                _ => return false,
+            }
+        }
+        let range = self.input.config.integers.range();
+        let fits = |n: Option<i128>| {
+            n.and_then(|n| i64::try_from(n).ok())
+                .is_some_and(|n| range.contains(&n))
+        };
+        if let ExprKind::Builtin(op, _) = &body.kind {
+            return match *op == BuiltinId::Times {
+                true => fits(magnitude),
+                false => fits(lo) && fits(hi),
+            };
+        }
+        true
     }
 
     fn fold_count(&mut self, bag: &CoreVal, key: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
@@ -510,31 +587,65 @@ impl<'a> Spec<'a> {
         self.unfold(|s| s.value(step.body, &inner, st))
     }
 
+    /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
+    /// accumulators until it gives back no more than it took
     fn fold_loop(
         &mut self,
         seed: CoreVal,
-        sort: &Sort,
         source: FoldSource,
-        f: impl FnOnce(&mut Self, CoreVal) -> R<CoreVal>,
+        id: Option<ExprId>,
+        f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let acc = self.b.fresh_temp(sort.clone());
+        let mut held = self.shape(&seed);
+        let mut sort = sorts::of(&seed);
+        for round in 0..FOLD_ROUNDS {
+            let next = self.trial(|s| {
+                let acc = CoreVal::Dynamic(s.temp(sort.clone(), held), sort.clone());
+                let v = s.looped(|s| f(s, acc))?;
+                Ok((s.shape(&v), sorts::of(&v)))
+            });
+            let (shape, given): (ShapeId, Sort) = match next {
+                Ok(next) => next,
+                // a body that always fails gives the accumulator nothing
+                Err(Halt::Fails(_)) => (Shapes::BOTTOM, Sort::Bottom),
+                Err(h) => return Err(h),
+            };
+            let wider = sorts::join(&sort, &given);
+            if sorts::has_dynamic(&wider) {
+                return unsupported("a fold whose accumulator has values of different shapes");
+            }
+            let joined = self.shapes.join(held, shape);
+            if joined == held && wider == sort {
+                return self.settled_fold(seed, (sort, held), source, f);
+            }
+            sort = wider;
+            // an accumulator that keeps growing is bounded only by its register
+            held = match round + 2 < FOLD_ROUNDS {
+                true => joined,
+                false => self.shapes.widen(held, joined, &[]),
+            };
+        }
+        super::too_large("a fold's accumulator", None, id)
+    }
+
+    fn settled_fold(
+        &mut self,
+        seed: CoreVal,
+        (sort, shape): (Sort, ShapeId),
+        source: FoldSource,
+        f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let acc = self.temp(sort.clone(), shape);
         let value = CoreVal::Dynamic(acc, sort.clone());
-        self.loops += 1;
-        let body = self.block(|s| f(s, value.clone()));
-        self.loops -= 1;
-        let body = body?;
-        if let crate::pipeline::core_ir::End::Yield(v) = &body.end
-            && sorts::join(&sorts::of(v), sort) != *sort
+        let body = self.looped(|s| s.block(|s| f(s, value.clone())))?;
+        if let End::Yield(v) = &body.end
+            && sorts::join(&sorts::of(v), &sort) != sort
         {
-            return unsupported("a fold body wider than its solved accumulator");
+            return unsupported("a fold body wider than its accumulator");
         }
         self.b.push(Stmt::Fold {
             acc,
-            plan: FoldPlan::Value {
-                sort: sort.clone(),
-                seed,
-                source,
-            },
+            plan: FoldPlan::Value { sort, seed, source },
             body,
         });
         Ok(value)
@@ -544,7 +655,7 @@ impl<'a> Spec<'a> {
     /// has (`1..2`, a union not yet normalized), which canonical values do not keep
     fn printable(&self, v: &CoreVal) -> R<()> {
         if holds_set(&sorts::of(v)) {
-            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+            return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: None,
                 why: "a print of a value holding a set, which TLC prints in its Java form".into(),
@@ -556,7 +667,7 @@ impl<'a> Spec<'a> {
     /// Writes an ordered effect where the walk stands
     fn effect(&mut self, effect: Effect) -> R<()> {
         if self.effects == EffectGrant::Denied {
-            return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "an effect on a target that allows none".into(),
             }));
@@ -568,10 +679,14 @@ impl<'a> Spec<'a> {
     }
 
     /// Declines an effect where the runtime cannot run it as TLC does: in an invariant or the
-    /// VIEW, which TLC evaluates again whenever it checks a state, or inside a run-time loop,
-    /// whose effects the runtime does not number
+    /// VIEW, which TLC evaluates again whenever it checks a state, inside a run-time loop,
+    /// whose effects the runtime does not number, or in an entry of a function TLC may leave
+    /// unbuilt
     fn effect_gate(&self) -> R<()> {
         let why = match self.phase {
+            _ if self.raising == Raising::Entry => {
+                "an effect in a function entry, which TLC may never build"
+            }
             EffectPhase::State => "an effect in an invariant or the VIEW",
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
                 if self.loops > 0 =>
@@ -580,7 +695,7 @@ impl<'a> Spec<'a> {
             }
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => return Ok(()),
         };
-        Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+        Err(Halt::from(DeclineReason::UnsupportedEffect {
             op: None,
             why: why.into(),
         }))
@@ -612,7 +727,7 @@ impl<'a> Spec<'a> {
             // TLC raises on a negative register, which no statement here models
             (Some(i), _) if i < 0 => unsupported("a negative TLC register"),
             (Some(i), _) => Ok(StartupRegister::Index(i64::from(i))),
-            (None, Some(name)) => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            (None, Some(name)) => Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("the named TLC register {name:?}"),
             })),
@@ -639,13 +754,13 @@ impl<'a> Spec<'a> {
         // a register Init leaves unset or holding no integer is declined rather than read: TLC
         // would raise on the first or give a value whose sort the walk cannot know
         if !self.int_registers.contains(&reg) {
-            return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
             }));
         }
         if self.effects == EffectGrant::Denied {
-            return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+            return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "a register read on a target that allows no effects".into(),
             }));
@@ -667,7 +782,7 @@ impl<'a> Spec<'a> {
                 if self.input.startup.registers.iter().any(|(key, value)| {
                     key == reg && !matches!(value, Ok(v) if matches!(v.node(), warpspec_value::canon::Node::Int(_)))
                 }) {
-                    return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                    return Err(Halt::from(DeclineReason::UnsupportedEffect {
                         op: None,
                         why: format!("an invariant reads register {reg:?}, which holds a non-integer at startup"),
                     }));
@@ -698,7 +813,7 @@ impl<'a> Spec<'a> {
             // a register read as the search runs is read as an integer, which only holds
             // while every write the search makes is one
             (None, _) if sorts::of(&value) != Sort::Int => {
-                return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                return Err(Halt::from(DeclineReason::UnsupportedEffect {
                     op: None,
                     why: "TLCSet in Next of a value that is no integer".into(),
                 }));
@@ -713,7 +828,7 @@ impl<'a> Spec<'a> {
     }
 
     /// An operator computed only on values known at compile time
-    fn computed(
+    fn folded(
         &mut self,
         vals: &[CoreVal],
         what: &str,
@@ -729,15 +844,17 @@ impl<'a> Spec<'a> {
 
     fn set_op(&mut self, op: SetOp, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            self.bounded(id)?;
+            let listed = members(x).zip(members(y)).map(|(x, y)| match op {
+                SetOp::Union => (x.len() + y.len()) as u64,
+                SetOp::Intersect | SetOp::Difference => x.len() as u64,
+            });
+            self.lists(listed.map(|n| n.max(self.entries)), id)?;
             let r = match op {
                 SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
                 SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
                 SetOp::Difference => ops::diff::<_, OpError>(self.tree, x, y),
             };
-            let r = self.op(r, FaultCause::EvalError, id)?;
-            self.built(id)?;
-            return Ok(CoreVal::Static(r));
+            return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
         let sort = sorts::join(&sa, &sb);
@@ -745,15 +862,19 @@ impl<'a> Spec<'a> {
             || !matches!(sb, Sort::Set(_))
             || !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.typed_models)
         {
-            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: id,
-                why: format!(
+            return super::value::mixed(
+                id,
+                format!(
                     "a set operation on {sa:?} and {sb:?} whose members TLC may compare by receiver"
                 ),
-            }));
+            );
         }
-        self.built(id)?;
+        let (n, m) = (self.most(&a), self.most(&b));
+        let listed = match op {
+            SetOp::Union => n.zip(m).map(|(n, m)| u64::from(n) + u64::from(m)),
+            SetOp::Intersect | SetOp::Difference => n.map(u64::from),
+        };
+        self.lists(listed.map(|n| n.max(self.entries)), id)?;
         self.produce(SetSource::Combine(op, a, b), sort, id)
     }
 
@@ -771,13 +892,9 @@ impl<'a> Spec<'a> {
         if !is_sequence(&ss) {
             return unsupported("Head or Tail of a value whose sort is no sequence");
         }
-        let len = self
-            .b
-            .bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int);
+        let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int);
         let zero = CoreVal::Static(self.tree.int(0));
-        let ok = self
-            .b
-            .bind(CoreExpr::Binary(CoreBinOp::Gt, len, zero), Sort::Bool);
+        let ok = self.bind(CoreExpr::Binary(CoreBinOp::Gt, len, zero), Sort::Bool);
         let what = if head { "Head" } else { "Tail" };
         self.check(
             ok,
@@ -794,14 +911,14 @@ impl<'a> Spec<'a> {
         if sorts::has_dynamic(&sort) {
             return unsupported("Head or Tail of a sequence of values of varying shape");
         }
-        Ok(self.b.bind(CoreExpr::Unary(op, s), sort))
+        Ok(self.bind(CoreExpr::Unary(op, s), sort))
     }
 
-    /// `SubSeq(s, m, n)`, its positions walked up to the longest result the analysis proved
+    /// `SubSeq(s, m, n)`, its positions walked up to the longest its stored form allows
     fn sub_seq(&mut self, s: CoreVal, m: CoreVal, n: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let vals = [s, m, n];
         if all_static(&vals).is_some() {
-            return self.computed(&vals, "SubSeq", id, |s, v| {
+            return self.folded(&vals, "SubSeq", id, |s, v| {
                 let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
                 let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
                 ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
@@ -811,22 +928,12 @@ impl<'a> Spec<'a> {
         if !is_sequence(&sorts::of(&s)) {
             return unsupported("SubSeq of a value whose sort is no sequence");
         }
-        let Some(&cap) = id.and_then(|id| self.applications.sequence_walks.get(&id)) else {
-            return unsupported("SubSeq without a proved result length");
+        let shape = self.shape(&s);
+        let Some(cap) = self.shapes.run(shape).1 else {
+            return unsupported("SubSeq of a sequence no stored form bounds");
         };
         let one = CoreVal::Static(self.tree.int(1));
-        let len = match &s {
-            CoreVal::Static(v) => {
-                let n = self.op(ops::len(self.tree, v), FaultCause::ModuleError, id)?;
-                let Ok(n) = i32::try_from(n) else {
-                    return unsupported("a length past 32 bits");
-                };
-                CoreVal::Static(self.tree.int(n))
-            }
-            CoreVal::Dynamic(..) => self
-                .b
-                .bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int),
-        };
+        let len = self.length(&s, id)?;
         // TLC tests that both bounds are integers, in this order, before it returns the empty
         // sequence, and that before it tests either against the domain
         let m = self.integer(m, FaultCause::ModuleError, id)?;
@@ -860,8 +967,8 @@ impl<'a> Spec<'a> {
     }
 
     /// `lo..hi` as the set of its members. Bounds known only at run time choose them among the
-    /// integers the analysis proved the interval `id` may hold, in the ascending order TLC
-    /// lists an interval in
+    /// integers the stored forms allow them, in the ascending order TLC lists an interval in, and
+    /// one holding another integer stops the run
     pub(super) fn interval(
         &mut self,
         lo: &CoreVal,
@@ -873,31 +980,58 @@ impl<'a> Spec<'a> {
         if let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) {
             return self.span(lo.into(), hi.into(), id);
         }
-        let span = id.and_then(|id| self.applications.interval_spans.get(&id));
-        let Some(&(least, most)) = span else {
-            return unsupported("an interval with bounds known only at run time");
+        let (a, b) = (self.range_of(&lo), self.range_of(&hi));
+        let (least, most) = match (a.lo, b.hi) {
+            (Some(l), Some(h)) if h < l => {
+                return self
+                    .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)
+                    .map(CoreVal::Static);
+            }
+            (Some(l), Some(h)) => (l, h.min(l.saturating_add(INTERVAL_ROOM - 1))),
+            (Some(l), None) => (l, l.saturating_add(INTERVAL_ROOM - 1)),
+            (None, Some(h)) => (h.saturating_sub(INTERVAL_ROOM - 1), h),
+            (None, None) => (0, INTERVAL_ROOM - 1),
         };
+        let int = |s: &Self, i: i64| i32::try_from(i).map(|i| CoreVal::Static(s.tree.int(i)));
+        let (Ok(low), Ok(high)) = (int(self, least), int(self, most)) else {
+            return super::too_large("an interval", None, id);
+        };
+        let inside = |s: &mut Self| {
+            let from = s.compare(CoreBinOp::Ge, lo.clone(), low, id)?;
+            let to = s.compare(CoreBinOp::Le, hi.clone(), high, id)?;
+            let fits = s.connect(true, from, to);
+            // an empty interval lists nothing, wherever its bounds lie
+            let empty = s.compare(CoreBinOp::Gt, lo.clone(), hi.clone(), id)?;
+            Ok::<_, Halt>(s.connect(false, empty, fits))
+        };
+        let covered = Span::new(least, most);
+        if a.lo.is_none_or(|l| covered.lo.is_some_and(|c| l < c))
+            || b.hi.is_none_or(|h| covered.hi.is_some_and(|c| h > c))
+        {
+            let fits = inside(self)?;
+            self.trap_unless(
+                fits,
+                TrapReason::IntervalRoom,
+                "an interval wider than its register",
+                id,
+            )?;
+        }
         let domain = self.span(least, most, id)?;
-        let elem = self.b.fresh_temp(Sort::Int);
-        let x = CoreVal::Dynamic(elem, Sort::Int);
+        let (bound, x) = self.bound(Domain::Set(domain));
         let plan = IterPlan {
-            bounds: vec![PlanBound {
-                elem,
-                sort: Sort::Int,
-                domain: Domain::Set(domain),
-            }],
+            bounds: vec![bound],
         };
-        self.loops += 1;
-        let body = self.block(|s| {
-            let from = s.compare(CoreBinOp::Ge, x.clone(), lo, id)?;
-            s.short(true, from, |s| s.compare(CoreBinOp::Le, x, hi, id))
-        });
-        self.loops -= 1;
+        let body = self.looped(|s| {
+            s.block(|s| {
+                let from = s.compare(CoreBinOp::Ge, x.clone(), lo, id)?;
+                s.short(true, from, |s| s.compare(CoreBinOp::Le, x, hi, id))
+            })
+        })?;
         self.produce(
             SetSource::Comprehension {
                 kind: Collect::Filter,
                 plan,
-                body: body?,
+                body,
             },
             Sort::Set(Box::new(Sort::Int)),
             id,
@@ -957,9 +1091,13 @@ impl<'a> Spec<'a> {
         } else {
             CoreBinOp::Concat
         };
-        Ok(self
-            .b
-            .bind(CoreExpr::Binary(op, x, y), Sort::Seq(Box::new(elem))))
+        let r = self.bind(CoreExpr::Binary(op, x, y), Sort::Seq(Box::new(elem)));
+        if op == CoreBinOp::Concat {
+            let shape = self.shape(&r);
+            let most = self.shapes.run(shape).1.filter(|n| *n <= SEQ_ROOM);
+            self.joined = self.joined.max(most.unwrap_or(0));
+        }
+        Ok(r)
     }
 
     /// Fold with the startup policy, or guard the wide result before its next use
@@ -993,33 +1131,37 @@ impl<'a> Spec<'a> {
             };
             return self.integer_result(r, id);
         }
-        let r = self.b.bind(CoreExpr::Binary(op, x, y), Sort::Int);
+        let r = self.bind(CoreExpr::Binary(op, x, y), Sort::Int);
         self.in_range(r, id)
     }
 
     /// Every canonical leaf fits i32, so even a product fits i64. Guard each
     /// intermediate before it can feed another operation on any target
     fn in_range(&mut self, r: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let span = self.range_of(&r);
+        let fits = |x: Option<i64>| x.is_some_and(|x| i32::try_from(x).is_ok());
+        if fits(span.lo) && fits(span.hi) {
+            return Ok(r);
+        }
         let lo = CoreVal::Static(self.tree.int(i32::MIN));
         let hi = CoreVal::Static(self.tree.int(i32::MAX));
-        let ge = self
-            .b
-            .bind(CoreExpr::Binary(CoreBinOp::Ge, r.clone(), lo), Sort::Bool);
-        let le = self
-            .b
-            .bind(CoreExpr::Binary(CoreBinOp::Le, r.clone(), hi), Sort::Bool);
+        let ge = self.bind(CoreExpr::Binary(CoreBinOp::Ge, r.clone(), lo), Sort::Bool);
+        let le = self.bind(CoreExpr::Binary(CoreBinOp::Le, r.clone(), hi), Sort::Bool);
         let ok = self.connect(true, ge, le);
-        let (cause, label) = match self.input.config.integers {
-            warpspec_sema::IntegerPolicy::Math => (
-                FaultCause::EncodingLimit,
+        match self.input.config.integers {
+            warpspec_sema::IntegerPolicy::Math => self.trap_unless(
+                ok,
+                TrapReason::Capacity,
                 "integer exceeds the canonical width",
-            ),
-            warpspec_sema::IntegerPolicy::Tlc32 => (
+                id,
+            )?,
+            warpspec_sema::IntegerPolicy::Tlc32 => self.check(
+                ok,
                 FaultCause::ModuleError,
-                "Overflow: TLC's integers are 32-bit",
-            ),
-        };
-        self.check(ok, cause, label.into(), id)?;
+                "Overflow: TLC's integers are 32-bit".into(),
+                id,
+            )?,
+        }
         Ok(r)
     }
 
@@ -1053,20 +1195,14 @@ impl<'a> Spec<'a> {
             ),
         };
         let zero = CoreVal::Static(self.tree.int(0));
-        let ok = self
-            .b
-            .bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
+        let ok = self.bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
         self.check(ok, FaultCause::ModuleError, label.into(), id)?;
         match div {
             Division::Quotient => {
-                let r = self
-                    .b
-                    .bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int);
+                let r = self.bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int);
                 self.in_range(r, id)
             }
-            Division::Modulo => Ok(self
-                .b
-                .bind(CoreExpr::Binary(CoreBinOp::Mod, x, y), Sort::Int)),
+            Division::Modulo => Ok(self.bind(CoreExpr::Binary(CoreBinOp::Mod, x, y), Sort::Int)),
         }
     }
 
@@ -1194,7 +1330,7 @@ fn is_sequence(s: &Sort) -> bool {
 }
 
 /// Whether a value of sort `s` may hold a set anywhere, or a value of varying shape that may
-fn holds_set(s: &Sort) -> bool {
+pub(super) fn holds_set(s: &Sort) -> bool {
     match s {
         Sort::Set(_) | Sort::Dynamic => true,
         Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,

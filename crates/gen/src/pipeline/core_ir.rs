@@ -41,15 +41,14 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 
-use warpspec_abi::FaultKind;
-use warpspec_sema::hir::ExprId;
+use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::types::DeclineReason;
 pub use super::types::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr, SetOp,
-    SetSource, Sort, TempId,
+    SetSource, SiteCause, Sort, TempId, Trap,
 };
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
@@ -430,7 +429,26 @@ fn walk_init(
         Action::If { cond, then, els } => {
             return walk_init(if truth(&p, cond)? { then } else { els }, p, emit);
         }
-        Action::ForEach { .. } | Action::Found => return Err(dynamic_init()),
+        Action::ForEach { plan, body } => {
+            let mut domains = Vec::with_capacity(plan.bounds.len());
+            for b in &plan.bounds {
+                let Domain::Set(set) = &b.domain else {
+                    return Err(dynamic_init());
+                };
+                match value(&p, set)?.node() {
+                    Node::Set(xs) => domains.push((b.elem, xs.to_vec())),
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => return Err(dynamic_init()),
+                }
+            }
+            return each_context(&domains, &mut p, &mut |p| walk_init(body, p.clone(), emit));
+        }
+        Action::Found => return Err(dynamic_init()),
         Action::Generate(Generated::Complete { state, judge }) => {
             let values = state
                 .iter()
@@ -459,6 +477,59 @@ fn walk_init(
     } else {
         ControlFlow::Continue(())
     })
+}
+
+/// Runs `f` once per member of the product of `domains`, the first of which varies fastest
+fn each_context(
+    domains: &[(TempId, Vec<CanonValue>)],
+    p: &mut Temps,
+    f: &mut dyn FnMut(&mut Temps) -> Result<ControlFlow<()>, DeclineReason>,
+) -> Result<ControlFlow<()>, DeclineReason> {
+    let Some(((elem, members), inner)) = domains.split_last() else {
+        return f(p);
+    };
+    for m in members {
+        p.insert(*elem, m.clone());
+        if each_context(inner, p, f)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Whether the walk of Init ends with an error before it generates a state
+pub(super) fn init_only_fails(init: &Action) -> Result<bool, DeclineReason> {
+    let mut first = None;
+    let _ = walk_init(init, HashMap::new(), &mut |event| {
+        match event {
+            InitEvent::Effect(_) => {}
+            InitEvent::Generated { .. } => first = first.or(Some(false)),
+            InitEvent::Raise(_) => first = first.or(Some(true)),
+        }
+        Ok(())
+    })?;
+    Ok(first == Some(true))
+}
+
+/// The value every generated initial state gives each of `vars`, none where two differ
+pub(super) fn agreed(
+    init: &Action,
+    vars: &[VarId],
+) -> Result<Vec<Option<CanonValue>>, DeclineReason> {
+    let mut seen: Option<Vec<Option<CanonValue>>> = None;
+    let _ = walk_init(init, HashMap::new(), &mut |event| {
+        if let InitEvent::Generated { values, .. } = event {
+            let here = vars.iter().map(|v| values.get(v.index()).cloned());
+            seen = Some(match seen.take() {
+                None => here.collect(),
+                Some(old) => (old.into_iter().zip(here))
+                    .map(|(a, b)| if a == b { a } else { None })
+                    .collect(),
+            });
+        }
+        Ok(())
+    })?;
+    Ok(seen.unwrap_or_else(|| vec![None; vars.len()]))
 }
 
 /// Prove every initial row is discarded before specializing an unreachable VIEW
@@ -616,12 +687,45 @@ pub struct CoreProgram {
     pub temps: Vec<Sort>,
 }
 
-/// A structural digest of `(expr, sort)`, used only to find candidate entries; two keys with
+impl CoreProgram {
+    /// Every point that stops a run without an answer
+    pub fn traps(&self) -> Vec<Trap> {
+        (self.sites.iter())
+            .filter_map(|s| match s.cause {
+                SiteCause::Fault(_) => None,
+                SiteCause::Trap { reason, .. } => Some(Trap {
+                    reason,
+                    label: s.label.clone(),
+                    expr: s.expr,
+                }),
+            })
+            .collect()
+    }
+}
+
+/// A digest of a node's form and operands, used only to find candidate entries; two keys with
 /// one digest are still compared for equality
-fn digest(expr: &CoreExpr, sort: &Sort) -> u64 {
+fn digest(expr: &CoreExpr) -> u64 {
     let mut h = DefaultHasher::new();
-    format!("{expr:?}").hash(&mut h);
-    format!("{sort:?}").hash(&mut h);
+    std::mem::discriminant(expr).hash(&mut h);
+    match expr {
+        CoreExpr::ReadVar(v) | CoreExpr::ReadPrime(v) => v.index().hash(&mut h),
+        CoreExpr::Unary(op, _) => op.hash(&mut h),
+        CoreExpr::Binary(op, ..) => op.hash(&mut h),
+        CoreExpr::Insert { key, .. } => key.hash(&mut h),
+        CoreExpr::Val(_)
+        | CoreExpr::Select { .. }
+        | CoreExpr::Set(_)
+        | CoreExpr::First(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::InternOp { .. } => {}
+    }
+    each_operand(expr, &mut |v| match v {
+        CoreVal::Static(c) => c.hash(&mut h),
+        CoreVal::Dynamic(t, _) => t.hash(&mut h),
+    });
     h.finish()
 }
 
@@ -650,6 +754,22 @@ impl CseTable {
 struct Scope {
     stmts: Vec<Stmt>,
     cse: CseTable,
+}
+
+/// A place in a builder's work ([`CoreBuilder::mark`])
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    temps: usize,
+    sites: usize,
+    scopes: usize,
+    effects: u64,
+}
+
+impl Mark {
+    /// How many temporaries were made before this place
+    pub fn temps(self) -> usize {
+        self.temps
+    }
 }
 
 /// Writes ordered statements into nested scopes, with exact structural CSE over the scopes
@@ -689,14 +809,14 @@ impl CoreBuilder {
     /// Records a fault site and gives its id
     pub fn site(
         &mut self,
-        fault: FaultKind,
+        cause: SiteCause,
         label: impl Into<String>,
         expr: Option<ExprId>,
     ) -> FaultSiteId {
         let id = FaultSiteId(u32::try_from(self.sites.len()).unwrap_or(u32::MAX));
         self.sites.push(FaultSite {
             id,
-            fault,
+            cause,
             label: label.into(),
             expr,
         });
@@ -706,6 +826,36 @@ impl CoreBuilder {
     /// The fault sites recorded so far
     pub fn sites(&self) -> &[FaultSite] {
         &self.sites
+    }
+
+    /// Whether running `stmts` can show TLC's order among them: an error TLC reports, an
+    /// effect or a register read
+    pub(super) fn shows(&self, stmts: &[Stmt]) -> bool {
+        let fault = |site: FaultSiteId| {
+            (self.sites.get(site.0 as usize)).is_none_or(|s| matches!(s.cause, SiteCause::Fault(_)))
+        };
+        let mut found = Raises(&fault).stmts(stmts);
+        each_stmt(stmts, &mut |s| found |= calls_runtime(s));
+        found
+    }
+
+    /// Where the builder stands, to take back what a trial walk writes from here
+    pub fn mark(&self) -> Mark {
+        Mark {
+            temps: self.temps.len(),
+            sites: self.sites.len(),
+            scopes: self.scopes.len(),
+            effects: self.effects,
+        }
+    }
+
+    /// Takes back every temporary, site and effect number written since `mark`, whose nested
+    /// scopes the caller has closed and dropped
+    pub fn rewind(&mut self, mark: Mark) {
+        self.scopes.truncate(mark.scopes);
+        self.temps.truncate(mark.temps);
+        self.sites.truncate(mark.sites);
+        self.effects = mark.effects;
     }
 
     /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
@@ -744,7 +894,7 @@ impl CoreBuilder {
             });
             return CoreVal::Dynamic(dst, sort);
         }
-        let key = digest(&expr, &sort);
+        let key = digest(&expr);
         if let Some(t) = self
             .scopes
             .iter()
@@ -986,28 +1136,39 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
 /// Whether evaluating a block stops at a check on some path, which decides whether TLC's
 /// order among the atoms shows
 pub(super) fn block_raises(b: &Block) -> bool {
-    fn stmts(xs: &[Stmt]) -> bool {
+    Raises(&|_| true).block(b)
+}
+
+/// The stops a region may reach whose sites a test counts
+struct Raises<'t>(&'t dyn Fn(FaultSiteId) -> bool);
+
+impl Raises<'_> {
+    fn block(&self, b: &Block) -> bool {
+        self.stmts(&b.stmts) || self.end(&b.end)
+    }
+
+    fn stmts(&self, xs: &[Stmt]) -> bool {
         let mut found = false;
         each_stmt(xs, &mut |s| {
             found |= match s {
-                Stmt::Check { .. } => true,
-                Stmt::Enabled { search, .. } => action(search),
-                Stmt::If { then, els, .. } => end(&then.end) || end(&els.end),
+                Stmt::Check { site, .. } => (self.0)(*site),
+                Stmt::Enabled { search, .. } => self.action(search),
+                Stmt::If { then, els, .. } => self.end(&then.end) || self.end(&els.end),
                 Stmt::Fold { plan, body, .. } => {
-                    end(&body.end)
+                    self.end(&body.end)
                         || matches!(
                             plan,
                             FoldPlan::Value {
-                                source: FoldSource::Copies { .. },
+                                source: FoldSource::Copies { invalid, .. },
                                 ..
-                            }
+                            } if (self.0)(*invalid)
                         )
                 }
                 Stmt::Let {
                     def: Def::Expr(CoreExpr::Set(set)),
                     ..
                 } => match &set.source {
-                    SetSource::Comprehension { body, .. } => end(&body.end),
+                    SetSource::Comprehension { body, .. } => self.end(&body.end),
                     SetSource::Listed(_)
                     | SetSource::Combine(..)
                     | SetSource::Power(_)
@@ -1018,24 +1179,25 @@ pub(super) fn block_raises(b: &Block) -> bool {
         });
         found
     }
-    fn end(e: &End) -> bool {
+
+    fn end(&self, e: &End) -> bool {
         match e {
             End::Yield(_) => false,
-            End::Raise(_) => true,
-            End::If { then, els, .. } => block_raises(then) || block_raises(els),
+            End::Raise(site) => (self.0)(*site),
+            End::If { then, els, .. } => self.block(then) || self.block(els),
         }
     }
-    fn action(a: &Action) -> bool {
+
+    fn action(&self, a: &Action) -> bool {
         match a {
-            Action::Raise(_) => true,
+            Action::Raise(site) => (self.0)(*site),
             Action::Disabled | Action::Found | Action::Generate(_) => false,
-            Action::Do(xs, rest) => stmts(xs) || action(rest),
-            Action::Choose(xs) => xs.iter().any(action),
-            Action::If { then, els, .. } => action(then) || action(els),
-            Action::ForEach { body, .. } => action(body),
+            Action::Do(xs, rest) => self.stmts(xs) || self.action(rest),
+            Action::Choose(xs) => xs.iter().any(|x| self.action(x)),
+            Action::If { then, els, .. } => self.action(then) || self.action(els),
+            Action::ForEach { body, .. } => self.action(body),
         }
     }
-    stmts(&b.stmts) || end(&b.end)
 }
 
 fn calls_runtime(stmt: &Stmt) -> bool {
@@ -1073,7 +1235,6 @@ pub fn needs_runtime(p: &CoreProgram) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_sema::hir::VarId;
 
     fn x() -> CoreVal {
         CoreVal::Dynamic(TempId(100), Sort::Int)

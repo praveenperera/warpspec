@@ -27,6 +27,8 @@ mod arena;
 mod decode;
 pub mod init;
 mod live;
+mod mask;
+mod parts;
 pub(crate) mod rep;
 mod state;
 mod stop;
@@ -50,6 +52,7 @@ use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 
+use self::parts::{Parts, Vars};
 use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
@@ -58,6 +61,7 @@ use self::walk::{
     ViewShape, one, write_text,
 };
 use super::analysis::{temporal_plan, uncompiled_checks};
+use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::{
     Action, CoreProgram, CoreVal, Effect, End, InitAction, Slot, Stmt, VerifiedCore,
     each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
@@ -84,8 +88,11 @@ const WRONG_REBUILD: u32 = warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVER
 
 /// Lowers `core` into a verified LIR module for the purpose its input requests, declines it,
 /// or reports a defect in the compiler
-pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> {
-    let opts = core.layout().solved().options();
+pub(super) fn lower(
+    core: VerifiedCore<'_, '_>,
+    control: Polling<'_>,
+) -> Result<CompiledPackage, ControlledError> {
+    let opts = core.layout().program().options();
     if let Some(limit) = opts.max_temps {
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
@@ -95,7 +102,7 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if request.purpose() == ModelPurpose::VerdictReady
         && let Some(inv) = core.program().invariants.iter().find(|inv| {
             matches!(inv.body.end, End::Raise(site)
-                if !core.program().sites[site.0 as usize].fault.is_encoding_limit())
+                if !core.program().sites[site.0 as usize].fault().is_encoding_limit())
         })
     {
         return Err(unsupported(format!(
@@ -105,11 +112,12 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
         .into());
     }
     let mut budget = core.budget;
-    let (raw, decoder) = build_raw(&core, &mut budget)?;
+    let (raw, decoder) = build_raw(&core, &mut budget, control)?;
     let m = match raw {
         CompiledArtifact::Verdict(m) => m.into_module(),
         CompiledArtifact::Probe(m) => m.into_module(),
     };
+    control.check()?;
     let optimized = warpspec_lir::opt::optimize_lowered(&m);
     let (expressions, statements) = warpspec_lir::opt::node_counts(&optimized);
     budget
@@ -132,13 +140,14 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if request.target().is_gpu() {
         gpu_admitted(&artifact)?;
     }
-    CompiledPackage::new(
+    Ok(CompiledPackage::new(
         core.layout().input().identity.clone(),
         artifact,
         request,
         core.layout().plan().clone(),
         decoder,
-    )
+        core.program().traps(),
+    )?)
 }
 
 /// Declines a module a GPU target cannot run as compiled: one whose kernels reach the
@@ -212,31 +221,36 @@ pub fn check_fixture_layout(
 ) -> Result<(), LowerError> {
     let mut plan = core.layout().plan().clone();
     damage(&mut plan);
-    prepare_layout(core, &plan).map(drop)
+    let state = PollState::default();
+    (prepare_layout(core, &plan, Polling::new(&Unbounded, &state)).map(drop))
+        .map_err(ControlledError::unbounded)
 }
 
 /// Checks the layout contract and the features lowering holds, then places every variable
-fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
-    prepare_layout(core, core.layout().plan())
+fn prepare(core: &VerifiedCore<'_, '_>, control: Polling<'_>) -> Result<Prepared, ControlledError> {
+    prepare_layout(core, core.layout().plan(), control)
 }
 
 fn prepare_layout(
     core: &VerifiedCore<'_, '_>,
     layout: &LayoutPlan,
-) -> Result<Prepared, LowerError> {
+    control: Polling<'_>,
+) -> Result<Prepared, ControlledError> {
     let input = core.layout().input();
     let program = core.program();
-    let symmetry = core.layout().solved().symmetry();
+    let symmetry = core.layout().program().symmetry();
     if layout.has_symmetry != symmetry.is_some() {
         return Err(LowerError::Internal(
             "a layout that disagrees with the check on its SYMMETRY".into(),
-        ));
+        )
+        .into());
     }
     let words = layout.schema.state_words;
     if words == 0 {
         return Err(LowerError::Internal(
             "a layout of no words, which the layout contract rules out".into(),
-        ));
+        )
+        .into());
     }
     if layout.schema.vars.is_empty() {
         return Err(unsupported("a state of no variables").into());
@@ -246,26 +260,24 @@ fn prepare_layout(
             "a layout of {} variables for a program of {}",
             layout.schema.vars.len(),
             program.vars
-        )));
+        ))
+        .into());
     }
     check_schema(&layout.schema, &input.startup.tree)?;
     if let Some(v) = &layout.view {
         check_schema(v, &input.startup.tree)?;
     }
-    let solved = core.layout().solved();
-    // the storage limit applies to states, not to an intermediate consumed by Len or Tail
-    let sequence_room = solved.applications.sequence_room;
     let u = Universes::collect(
         program,
         layout,
         &input.startup.tree,
-        sequence_room,
         input.names,
         match input.request.target().is_gpu() {
             true => CompoundKeys::Refused,
             false => CompoundKeys::Indexed,
         },
         symmetry,
+        core.registers(),
     )?;
     if let Some(group) = symmetry {
         symmetry::check_layout(layout, group, &input.startup.tree)?;
@@ -273,7 +285,7 @@ fn prepare_layout(
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
-        let f = Field::of(v, words)?;
+        let f = Field::of(v, words, control)?;
         let r = Rep::of(&v.sort, &u)?;
         if !f.fits_rep(&r, &u)? {
             return Err(DeclineReason::LayoutLimit {
@@ -299,13 +311,13 @@ fn prepare_layout(
 /// Init's whole evidence for `core`, in TLC's order: the states it generates, kept and pruned,
 /// and whether it ran to its end or stopped with an error after some of them
 pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, LowerError> {
-    let p = prepare(core)?;
-    Ok(init::states(
-        core.verified(),
-        &p.fields,
-        &p.u,
-        p.words as usize,
-    )?)
+    let state = PollState::default();
+    prepare(core, Polling::new(&Unbounded, &state))
+        .and_then(|p| {
+            let words = p.words as usize;
+            Ok(init::states(core.verified(), &p.fields, &p.u, words)?)
+        })
+        .map_err(ControlledError::unbounded)
 }
 
 /// Lower without optimization for differential execution of the verified entries
@@ -313,13 +325,16 @@ pub fn lower_raw(
     core: &VerifiedCore<'_, '_>,
 ) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
     let mut budget = core.budget;
-    build_raw(core, &mut budget)
+    let state = PollState::default();
+    build_raw(core, &mut budget, Polling::new(&Unbounded, &state))
+        .map_err(ControlledError::unbounded)
 }
 
 fn build_raw(
     core: &VerifiedCore<'_, '_>,
     budget: &mut NodeBudget,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
+    control: Polling<'_>,
+) -> Result<(CompiledArtifact, warpspec_trace::Layout), ControlledError> {
     let input = core.layout().input();
     let request = input.request;
     let layout = core.layout().plan();
@@ -329,14 +344,23 @@ fn build_raw(
         fields,
         var_reps,
         words,
-    } = prepare(core)?;
+    } = prepare(core, control)?;
     let mut init = init::states(core.verified(), &fields, &u, words as usize)?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {
-        view_key(program, input, layout, &u, core.layout().solved().view())?
+        view_key(program, input, layout, &u, control)?
     };
     let tested = rep::tested_sets(program);
+    let parts = Parts::of(
+        program,
+        Vars {
+            fields: &fields,
+            reps: &var_reps,
+            u: &u,
+            words: words as usize,
+        },
+    );
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -344,8 +368,11 @@ fn build_raw(
         sites: &program.sites,
         tree: &input.startup.tree,
         view,
-        symmetry: core.layout().solved().symmetry(),
+        symmetry: core.layout().program().symmetry(),
         tested: &tested,
+        parts: &parts,
+        words,
+        control,
     };
     if l.view.is_some() {
         initial_views(budget, &l, &mut init, words)?;
@@ -545,26 +572,25 @@ fn view_key<'m>(
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     u: &Universes,
-    cover: Option<&'m super::analysis::Cover>,
-) -> Result<Option<ViewKey<'m>>, LowerError> {
+    control: Polling<'_>,
+) -> Result<Option<ViewKey<'m>>, ControlledError> {
     let (Some(body), Some(schema)) = (&program.view, &layout.view) else {
         return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
-            (Some(body), None, Some(_)) if cover.is_none() => {
-                Ok(Some(ViewKey { body, shape: None }))
-            }
+            (Some(body), None, Some(_)) => Ok(Some(ViewKey { body, shape: None })),
             _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
         };
     };
     let [v] = schema.vars.as_slice() else {
         return Err(LowerError::Internal(
             "a view layout that does not place the VIEW's value in one field".into(),
-        ));
+        )
+        .into());
     };
     if schema.state_words == 0 {
-        return Err(LowerError::Internal("a view layout of no words".into()));
+        return Err(LowerError::Internal("a view layout of no words".into()).into());
     }
-    let field = Field::of(v, schema.state_words)?;
+    let field = Field::of(v, schema.state_words, control)?;
     let rep = Rep::of(&v.sort, u)?;
     if !field.fits_rep(&rep, u)? {
         return Err(DeclineReason::LayoutLimit {
@@ -576,18 +602,13 @@ fn view_key<'m>(
         }
         .into());
     }
-    let alternatives = if schema.uses_intern {
-        let Some(super::analysis::Cover::Exact(values)) = cover else {
-            return Err(DeclineReason::InternedHandle { variable: None }.into());
-        };
-        Some(values.as_slice())
-    } else {
-        None
-    };
+    if schema.uses_intern {
+        return Err(DeclineReason::InternedHandle { variable: None }.into());
+    }
     Ok(Some(ViewKey {
         body,
         shape: Some(ViewShape {
-            alternatives,
+            alternatives: None,
             field,
             rep,
         }),
@@ -602,8 +623,9 @@ fn initial_views(
     l: &Lowering<'_>,
     init: &mut init::InitStates,
     words: u64,
-) -> Result<(), LowerError> {
+) -> Result<(), ControlledError> {
     let mut out = ModuleBuilder::with_budget(*budget);
+    l.u.declare(&mut out).map_err(Stop::from)?;
     if let Some(group) = l.symmetry {
         symmetry::canon(&mut out, l, group, words)?;
     }
@@ -694,7 +716,7 @@ fn initial_pruned(
     program: &CoreProgram,
     init: &init::InitStates,
     words: u64,
-) -> Result<Vec<FailingInit>, LowerError> {
+) -> Result<Vec<FailingInit>, ControlledError> {
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
@@ -707,6 +729,7 @@ fn initial_pruned(
         .into());
     }
     let mut out = ModuleBuilder::with_budget(*budget);
+    l.u.declare(&mut out).map_err(Stop::from)?;
     invariants_fn(&mut out, l, program, words)?;
     let properties = program.live.iter().flat_map(|l| l.init_properties());
     live::pruned_properties(&mut out, l, properties, false, words)?;
@@ -724,7 +747,7 @@ fn initial_pruned(
             }
             .into());
         };
-        let check = |name: &str| {
+        let check = |name: &str| -> Result<u32, LowerError> {
             it.call(name, &mut [packed(s)], None)
                 .map_err(|e| ran("the initial checks", e))?
                 .bits()
@@ -807,7 +830,7 @@ fn module(
             .iter()
             .map(|s| warpspec_lir::ir::FaultSite {
                 id: s.id.0,
-                fault: s.fault,
+                fault: s.fault(),
                 label: s.label.clone(),
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
             })
@@ -863,6 +886,7 @@ fn module(
         }
     }
     out.add_abi_model_consts()?;
+    l.u.declare(&mut out)?;
     out.add_runner_metadata()?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;

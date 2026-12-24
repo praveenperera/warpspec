@@ -1,23 +1,20 @@
-//! From the solved covers to the three layout types, each chosen once: the
-//! mathematical [`Sort`], the [`Bounds`], and the storage [`VarRepr`] with its checked
-//! [`Width`]
+//! From the sort and bounds a hint gives a variable to its storage [`VarRepr`], with its
+//! checked [`Width`], and to the place of each packed leaf
 //!
 //! [`Bounds`] has no variant for a length or cardinality left open, so an open sequence
 //! length or set cardinality is [`OPEN_LEN`]; [`repr_of`] gives it the capacity the
-//! options name (`--seq-words`, `--set-cap`), which the compiled runtime checks as it encodes.
+//! options name (`--seq-words`, `--set-cap`). The compiled run checks every value against its
+//! storage as it encodes it, so nothing here has to be proven.
 //! A function on one domain throughout has the bounds
-//! `Bounds::Tuple([FiniteDomain(keys), range])` under `Sort::Function`; functions whose
-//! domains differ are a [`Bounds::Map`] where the state can hold them so ([`Maps`])
+//! `Bounds::Tuple([FiniteDomain(keys), range])` under `Sort::Function`
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
-use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
+use warpspec_value::canon::{CanonValue, Tree};
 
-use crate::pipeline::analysis::{Cover, Iv, Keyed, Keys};
-use crate::pipeline::lower::rep::MAX_UNIVERSE;
-use crate::pipeline::specialize::sorts;
+use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::types::{
     Bounds, CompileOptions, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
 };
@@ -25,9 +22,9 @@ use crate::pipeline::types::{
 /// A sequence length or set cardinality no fact bounds
 pub const OPEN_LEN: u32 = u32::MAX;
 
-/// Members of a set's element universe up to which a set is a bitset: its mask is one leaf, and
-/// a leaf never spans two 64-bit words
-const BITSET_LIMIT: u64 = WORD_BITS;
+/// Integers a set may draw from for it to be a bitset. A wider range is held as its members,
+/// since arithmetic makes integers no layout lists
+const INT_SET_LIMIT: i128 = WORD_BITS as i128;
 
 /// Bits in a state word, which no packed leaf crosses
 const WORD_BITS: u64 = 64;
@@ -40,535 +37,6 @@ const HANDLE_BITS: u32 = 32;
 
 /// Width of TLC's integers
 const TLC_INT_BITS: u32 = 32;
-
-/// The kind of a canonical value, which decides its sort
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Bool,
-    Int,
-    Str,
-    Model,
-    Set,
-    Seq,
-    Rec,
-    Fun,
-}
-
-fn kind(v: &CanonValue) -> Kind {
-    match v.node() {
-        Node::Bool(_) => Kind::Bool,
-        Node::Int(_) => Kind::Int,
-        Node::Str(_) => Kind::Str,
-        Node::Model(_) => Kind::Model,
-        Node::Set(_) => Kind::Set,
-        Node::Seq(_) => Kind::Seq,
-        Node::Rec(_) => Kind::Rec,
-        Node::Fun(_) => Kind::Fun,
-    }
-}
-
-/// How functions whose domains differ are held where a value stands
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Maps {
-    /// As the keys present and a value slot for each key any of them has
-    Stored,
-    /// As a value of varying shape, behind a handle. A set's members are held so, since the
-    /// registers keep them in TLC's order and two such functions have none there, and so is
-    /// any value under SYMMETRY, whose permutations rename keys, or on a GPU
-    Interned,
-}
-
-impl Maps {
-    /// How a state of `input` holds them
-    pub(crate) fn of(input: &CompilerInput<'_>) -> Self {
-        match input.plan.symmetry.is_some() || input.request.target().is_gpu() {
-            true => Maps::Interned,
-            false => Maps::Stored,
-        }
-    }
-}
-
-/// The sort and bounds of every value a cover holds, functions on differing domains as `maps`
-/// says
-pub(crate) fn project(c: &Cover, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
-    match c {
-        Cover::Exact(vs) | Cover::Atoms(vs) => exact(vs, tree, maps),
-        Cover::Keyed(rows) => keyed(rows, tree, maps),
-        Cover::Int(iv) => (Sort::Int, int_bounds(*iv)),
-        Cover::Seq { len, elem } => {
-            let (s, b) = elem_of(elem.as_deref(), tree, maps);
-            (
-                Sort::Seq(Box::new(s)),
-                Bounds::SeqLen {
-                    max_len: size_bound(*len),
-                    elem: Box::new(b),
-                },
-            )
-        }
-        Cover::Set { card, elem } => {
-            let (s, b) = elem_of(elem.as_deref(), tree, Maps::Interned);
-            // a set holds each member once, so it is never larger than its universe
-            let universe = match elem.as_deref() {
-                Some(e) => e.count(),
-                None => Some(0),
-            };
-            let max_len = match universe.and_then(|u| u32::try_from(u).ok()) {
-                Some(u) => size_bound(*card).min(u),
-                None => size_bound(*card),
-            };
-            (
-                Sort::Set(Box::new(s)),
-                Bounds::SetCap {
-                    max_len,
-                    elem: Box::new(b),
-                },
-            )
-        }
-    }
-}
-
-/// The sort and bounds of the functions, records or tuples `rows` covers: what [`exact`] gives
-/// of all of them listed, had they been few enough to list
-fn keyed(rows: &[Keyed], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
-    let [row] = rows else {
-        return match maps {
-            Maps::Stored => varying_rows(rows, tree).unwrap_or_else(dynamic_shape),
-            Maps::Interned => dynamic_shape(),
-        };
-    };
-    let each = |row: &Keyed| -> Vec<(Sort, Bounds)> {
-        let vals = row.vals().iter();
-        vals.map(|c| project(c, tree, maps)).collect()
-    };
-    match row.keys() {
-        // a tuple even where its positions agree in sort, so no register gives the positions
-        // the capacity of the longest sequence the model holds
-        Keys::Positions(n) if *n > 0 => {
-            let mut positions = each(row);
-            if !apart(&positions) && positions.windows(2).any(|w| w[0].0 != w[1].0) {
-                let Some(shared) = range_of(rows, tree, maps) else {
-                    return dynamic_shape();
-                };
-                positions = vec![shared; *n];
-            }
-            let (sorts, bounds) = positions.into_iter().unzip();
-            (Sort::Tuple(sorts), Bounds::Tuple(bounds))
-        }
-        Keys::Positions(_) => (
-            Sort::Seq(Box::new(Sort::Bottom)),
-            Bounds::SeqLen {
-                max_len: 0,
-                elem: Box::new(Bounds::None),
-            },
-        ),
-        Keys::Fields(names) => {
-            let (mut sorts, mut bounds) = (BTreeMap::new(), BTreeMap::new());
-            for (n, (s, b)) in names.iter().zip(each(row)) {
-                sorts.insert(n.as_str().to_string(), s);
-                bounds.insert(n.as_str().to_string(), b);
-            }
-            (Sort::Record(sorts), Bounds::Record(bounds))
-        }
-        Keys::Points(keys) => {
-            let shape = tlc_sorted(tree, keys).zip(range_of(rows, tree, maps));
-            let Some((sorted, (range, bounds))) = shape else {
-                return dynamic_shape();
-            };
-            let (dom, _) = exact(keys, tree, Maps::Interned);
-            (
-                Sort::Function {
-                    dom: Box::new(dom),
-                    range: Box::new(range),
-                },
-                Bounds::Tuple(vec![Bounds::FiniteDomain(sorted), bounds]),
-            )
-        }
-    }
-}
-
-/// Whether the positions of a tuple need a sort each. A position that only ever holds the empty
-/// sequence has no element to lay out alone, so it takes the sort of the others where theirs
-/// covers it
-fn apart(positions: &[(Sort, Bounds)]) -> bool {
-    if positions.windows(2).all(|w| w[0].0 == w[1].0) {
-        return false;
-    }
-    let shared = sorts::join_all(positions.iter().map(|(s, _)| s.clone()));
-    let covered = positions.iter().any(|(s, _)| holds_only_empty(s))
-        && !holds_only_empty(&shared)
-        && !sorts::has_dynamic(&shared);
-    !covered
-}
-
-/// Whether some sequence within values of sort `s` is always empty
-fn holds_only_empty(s: &Sort) -> bool {
-    match s {
-        Sort::Seq(e) => **e == Sort::Bottom || holds_only_empty(e),
-        Sort::Set(e) => holds_only_empty(e),
-        Sort::Tuple(xs) => xs.iter().any(holds_only_empty),
-        Sort::Record(fs) => fs.values().any(holds_only_empty),
-        Sort::Variants(rows) => rows.iter().flat_map(|r| r.values()).any(holds_only_empty),
-        Sort::Function { range, .. } => holds_only_empty(range),
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => false,
-    }
-}
-
-/// The one shape of the values at every key of `rows`, none where no cover holds them all
-fn range_of(rows: &[Keyed], tree: &Tree, maps: Maps) -> Option<(Sort, Bounds)> {
-    let mut all: Option<Cover> = None;
-    for c in rows.iter().flat_map(Keyed::vals) {
-        all = Some(match all {
-            Some(a) => a.join(c).ok()?,
-            None => c.clone(),
-        });
-    }
-    Some(elem_of(all.as_ref(), tree, maps))
-}
-
-/// [`varying`] of functions known key by key
-fn varying_rows(rows: &[Keyed], tree: &Tree) -> Option<(Sort, Bounds)> {
-    // records on several sets of names are variants, not one map, unless one has no field
-    let records = rows.iter().all(|r| matches!(r.keys(), Keys::Fields(_)));
-    if records {
-        return None;
-    }
-    let mut keys: Vec<CanonValue> = Vec::new();
-    for row in rows {
-        match row.keys() {
-            Keys::Positions(n) => {
-                let n = i32::try_from(*n).ok()?;
-                keys.extend((1..=n).map(|i| tree.int(i)));
-            }
-            Keys::Fields(names) => {
-                for n in names.iter() {
-                    keys.push(tree.str(n.clone()).ok()?);
-                }
-            }
-            Keys::Points(points) => keys.extend(points.iter().cloned()),
-        }
-    }
-    let range = range_of(rows, tree, Maps::Interned)?;
-    mapped(&keys, range, tree)
-}
-
-/// The shape of functions on some of `keys`, their values in `range`, as a map whose register
-/// tells which keys are present
-fn mapped(
-    keys: &[CanonValue],
-    (range, bounds): (Sort, Bounds),
-    tree: &Tree,
-) -> Option<(Sort, Bounds)> {
-    let universe = tlc_sorted(tree, keys)?;
-    if universe.len() > MAX_UNIVERSE {
-        return None;
-    }
-    let dom = sorts::join_all(universe.iter().map(sorts::of_value));
-    if sorts::has_dynamic(&dom) || sorts::has_dynamic(&range) || !one_leaf(&range, &bounds, tree) {
-        return None;
-    }
-    Some((
-        Sort::Function {
-            dom: Box::new(dom),
-            range: Box::new(range),
-        },
-        Bounds::Map {
-            universe,
-            range: Box::new(bounds),
-        },
-    ))
-}
-
-fn int_bounds(iv: Iv) -> Bounds {
-    Bounds::IntRange {
-        min: iv.lo,
-        max: iv.hi,
-        open_low: iv.open_lo,
-        open_high: iv.open_hi,
-    }
-}
-
-fn size_bound(iv: Iv) -> u32 {
-    match iv.open_hi {
-        true => OPEN_LEN,
-        false => u32::try_from(iv.hi)
-            .ok()
-            .filter(|&n| n != OPEN_LEN)
-            .unwrap_or(OPEN_LEN),
-    }
-}
-
-fn elem_of(elem: Option<&Cover>, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
-    match elem {
-        Some(e) => project(e, tree, maps),
-        None => (Sort::Bottom, Bounds::None),
-    }
-}
-
-/// `vals` once each in TLC's order, none when two are not comparable
-fn tlc_sorted(tree: &Tree, vals: &[CanonValue]) -> Option<Vec<CanonValue>> {
-    CheckedSet::new(tree, vals.to_vec())
-        .ok()
-        .map(|s| s.members().to_vec())
-}
-
-fn dynamic_shape() -> (Sort, Bounds) {
-    (Sort::Dynamic, Bounds::Dynamic)
-}
-
-/// The parts of each compound value of one kind, pooled
-fn parts(vs: &[CanonValue]) -> Vec<&[CanonValue]> {
-    vs.iter()
-        .filter_map(|v| match v.node() {
-            Node::Set(xs) | Node::Seq(xs) => Some(xs),
-            Node::Bool(_)
-            | Node::Int(_)
-            | Node::Str(_)
-            | Node::Model(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => None,
-        })
-        .collect()
-}
-
-/// The value `v` is a function in TLA+'s sense, as its keys and values: a sequence's are on
-/// `1..n` and a record's on its field names. None for any other value
-fn graph(v: &CanonValue, tree: &Tree) -> Option<Vec<(CanonValue, CanonValue)>> {
-    match v.node() {
-        Node::Fun(kv) => Some(kv.to_vec()),
-        Node::Seq(xs) => (1i32..)
-            .zip(xs)
-            .map(|(i, x)| Some((tree.int(i), x.clone())))
-            .collect(),
-        Node::Rec(fs) => fs
-            .iter()
-            .map(|(n, x)| Some((tree.str(n.clone()).ok()?, x.clone())))
-            .collect(),
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
-    }
-}
-
-/// The sort and bounds of `vs` as functions whose domain changes, none where they are not:
-/// every value is a function, two have different domains, and one is no sequence or record,
-/// or the empty function stands beside a record. Records on other field names are variants or
-/// a dynamic value and sequences of other lengths a sequence, as they are apart from any
-/// function. A map past what a register's key mask holds, on keys TLC cannot order or whose
-/// values take more than one packed leaf keeps the dynamic shape
-fn varying(vs: &[CanonValue], tree: &Tree) -> Option<(Sort, Bounds)> {
-    let kinds: Vec<Kind> = vs.iter().map(kind).collect();
-    let empty = |v: &CanonValue| matches!(v.node(), Node::Seq([]));
-    let function =
-        kinds.contains(&Kind::Fun) || (kinds.contains(&Kind::Rec) && vs.iter().any(empty));
-    if !function {
-        return None;
-    }
-    let graphs = vs
-        .iter()
-        .map(|v| graph(v, tree))
-        .collect::<Option<Vec<_>>>()?;
-    let one_domain = graphs
-        .windows(2)
-        .all(|w| w[0].len() == w[1].len() && w[0].iter().zip(&w[1]).all(|((a, _), (b, _))| a == b));
-    if one_domain {
-        return None;
-    }
-    let (keys, values): (Vec<_>, Vec<_>) = graphs.into_iter().flatten().unzip();
-    mapped(&keys, exact(&values, tree, Maps::Interned), tree)
-}
-
-/// Whether some value within `bounds` is a function whose domain changes. A VIEW holds none: its
-/// key hashes a value's structure, and such a function is a sequence, a record or neither by the
-/// domain it has at the time
-pub(super) fn holds_map(bounds: &Bounds) -> bool {
-    match bounds {
-        Bounds::Map { .. } => true,
-        Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => holds_map(elem),
-        Bounds::Tuple(parts) => parts.iter().any(holds_map),
-        Bounds::Record(fields) => fields.values().any(holds_map),
-        Bounds::None | Bounds::IntRange { .. } | Bounds::FiniteDomain(_) | Bounds::Dynamic => false,
-    }
-}
-
-/// Whether [`repr_of`] stores a value of `sort` within `bounds` in one packed leaf, which is
-/// what the state decoder reads at each key of a map
-fn one_leaf(sort: &Sort, bounds: &Bounds, tree: &Tree) -> bool {
-    match (sort, bounds) {
-        (Sort::Bool | Sort::Int, _) => true,
-        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => true,
-        (Sort::Set(s), Bounds::SetCap { elem, .. }) => universe(s, elem, tree).is_some(),
-        (
-            Sort::Bottom
-            | Sort::Str
-            | Sort::Model
-            | Sort::Variants(_)
-            | Sort::Set(_)
-            | Sort::Seq(_)
-            | Sort::Tuple(_)
-            | Sort::Record(_)
-            | Sort::Function { .. }
-            | Sort::Dynamic,
-            _,
-        ) => false,
-    }
-}
-
-/// The sort and bounds of exactly the values `vs`
-fn exact(vs: &[CanonValue], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
-    let Some(first) = vs.first() else {
-        return (Sort::Bottom, Bounds::None);
-    };
-    match maps {
-        Maps::Stored => {
-            if let Some(map) = varying(vs, tree) {
-                return map;
-            }
-        }
-        Maps::Interned => {}
-    }
-    let k = kind(first);
-    if vs.iter().any(|v| kind(v) != k) {
-        return dynamic_shape();
-    }
-    let finite = |sort: Sort| match tlc_sorted(tree, vs) {
-        Some(ds) => (sort, Bounds::FiniteDomain(ds)),
-        None => dynamic_shape(),
-    };
-    match k {
-        Kind::Bool => finite(Sort::Bool),
-        Kind::Str => finite(Sort::Str),
-        Kind::Model => finite(Sort::Model),
-        Kind::Int => {
-            let ints = vs.iter().filter_map(|v| match v.node() {
-                Node::Int(i) => Some(i64::from(i)),
-                Node::Bool(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Seq(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => None,
-            });
-            (
-                Sort::Int,
-                int_bounds(Iv::enclosing(ints).expect("nonempty integer cover")),
-            )
-        }
-        Kind::Set => {
-            let ps = parts(vs);
-            let max = ps.iter().map(|p| p.len()).max().unwrap_or(0);
-            let members: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
-            let (s, b) = match exact(&members, tree, Maps::Interned) {
-                // alternate record domains need a common tag only inside the set
-                (Sort::Dynamic, _) if members.iter().all(|m| matches!(m.node(), Node::Rec(_))) => {
-                    let sort = sorts::join_all(members.iter().map(sorts::of_value));
-                    match (sort, tlc_sorted(tree, &members)) {
-                        (s @ Sort::Variants(_), Some(values)) => (s, Bounds::FiniteDomain(values)),
-                        _ => dynamic_shape(),
-                    }
-                }
-                shape => shape,
-            };
-            (
-                Sort::Set(Box::new(s)),
-                Bounds::SetCap {
-                    max_len: count(max),
-                    elem: Box::new(b),
-                },
-            )
-        }
-        Kind::Seq => {
-            let ps = parts(vs);
-            let lens: HashSet<usize> = ps.iter().map(|p| p.len()).collect();
-            let max = lens.iter().copied().max().unwrap_or(0);
-            if lens.len() == 1 && max > 0 {
-                // one length throughout: a tuple where its positions differ in sort
-                let positions: Vec<(Sort, Bounds)> = (0..max)
-                    .map(|i| {
-                        let at: Vec<CanonValue> = ps.iter().map(|p| p[i].clone()).collect();
-                        exact(&at, tree, maps)
-                    })
-                    .collect();
-                if apart(&positions) {
-                    let (sorts, bounds) = positions.into_iter().unzip();
-                    return (Sort::Tuple(sorts), Bounds::Tuple(bounds));
-                }
-            }
-            let elems: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
-            let (s, b) = exact(&elems, tree, maps);
-            (
-                Sort::Seq(Box::new(s)),
-                Bounds::SeqLen {
-                    max_len: count(max),
-                    elem: Box::new(b),
-                },
-            )
-        }
-        Kind::Rec => {
-            let mut shape: Option<Vec<String>> = None;
-            let mut by_field: BTreeMap<String, Vec<CanonValue>> = BTreeMap::new();
-            for v in vs {
-                let Node::Rec(fs) = v.node() else {
-                    return dynamic_shape();
-                };
-                let names: Vec<String> = fs.iter().map(|(n, _)| n.as_str().to_string()).collect();
-                match &shape {
-                    Some(s) if *s != names => return dynamic_shape(),
-                    Some(_) => {}
-                    None => shape = Some(names),
-                }
-                for (n, x) in fs {
-                    by_field
-                        .entry(n.as_str().to_string())
-                        .or_default()
-                        .push(x.clone());
-                }
-            }
-            let mut sorts = BTreeMap::new();
-            let mut bounds = BTreeMap::new();
-            for (n, xs) in by_field {
-                let (s, b) = exact(&xs, tree, maps);
-                sorts.insert(n.clone(), s);
-                bounds.insert(n, b);
-            }
-            (Sort::Record(sorts), Bounds::Record(bounds))
-        }
-        Kind::Fun => {
-            let mut keys: Option<Vec<CanonValue>> = None;
-            let mut ranges: Vec<CanonValue> = Vec::new();
-            for v in vs {
-                let Node::Fun(graph) = v.node() else {
-                    return dynamic_shape();
-                };
-                let ks: Vec<CanonValue> = graph.iter().map(|(k, _)| k.clone()).collect();
-                match &keys {
-                    Some(prev) if *prev != ks => return dynamic_shape(),
-                    Some(_) => {}
-                    None => keys = Some(ks),
-                }
-                ranges.extend(graph.iter().map(|(_, x)| x.clone()));
-            }
-            let keys = keys.unwrap_or_default();
-            let Some(sorted) = tlc_sorted(tree, &keys) else {
-                return dynamic_shape();
-            };
-            let (dom, _) = exact(&keys, tree, Maps::Interned);
-            let (range, rb) = exact(&ranges, tree, maps);
-            (
-                Sort::Function {
-                    dom: Box::new(dom),
-                    range: Box::new(range),
-                },
-                Bounds::Tuple(vec![Bounds::FiniteDomain(sorted), rb]),
-            )
-        }
-    }
-}
-
-fn count(n: usize) -> u32 {
-    u32::try_from(n)
-        .ok()
-        .filter(|&n| n != OPEN_LEN)
-        .unwrap_or(OPEN_LEN)
-}
 
 impl VarRepr {
     /// Whether any scalar leaf holds a handle, including inactive slots
@@ -755,13 +223,11 @@ fn open_seq_len(elem: Width, opts: &CompileOptions) -> u32 {
 
 /// Exact bounds determine the layout once. Only an explicitly fixed budget
 /// (`--int-bits`, `--seq-words`, `--set-cap`) under `--no-auto-widen` can refuse that
-/// layout, before any state is packed. A bounded set's budget is measured against the
-/// `kept` members the states the search keeps hold
+/// layout, before any state is packed
 pub(super) fn admit(
     name: &str,
     bounds: &Bounds,
     repr: &VarRepr,
-    kept: Option<u32>,
     opts: &CompileOptions,
     integers: IntegerPolicy,
 ) -> Result<(), DeclineReason> {
@@ -794,12 +260,10 @@ pub(super) fn admit(
             })
         }
         (Bounds::SetCap { max_len, .. }, VarRepr::SparseSet { .. }) if *max_len != OPEN_LEN => {
-            match (opts.set_cap, kept) {
-                (Some(available), Some(len)) if len > available => {
-                    Some(EncodingLimit::Set { len, available })
-                }
-                (Some(_) | None, _) => None,
-            }
+            let len = *max_len;
+            (opts.set_cap)
+                .filter(|&available| len > available)
+                .map(|available| EncodingLimit::Set { len, available })
         }
         // a budget bounds what a variable itself is, not what a function's values are
         (Bounds::Map { .. }, _) | (_, VarRepr::Map { .. }) => None,
@@ -814,7 +278,8 @@ pub(super) fn admit(
     }
 }
 
-/// An integer's storage: its proven range, with room past an open side
+/// An integer's storage: its range, with room for all of TLC's integers past an open side
+/// unless `--int-bits` gives less
 fn int_repr(
     (min, max): (i64, i64),
     (open_low, open_high): (bool, bool),
@@ -824,7 +289,7 @@ fn int_repr(
 ) -> Result<(VarRepr, Width), DeclineReason> {
     let (tlc_lo, tlc_hi) = (i64::from(i32::MIN), i64::from(i32::MAX));
     let room = |bits: u32| (1i64 << bits.min(TLC_INT_BITS)) - 1;
-    let span = room(opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS));
+    let span = room(opts.int_bits.unwrap_or(TLC_INT_BITS));
     let lo = match (open_low, integers == IntegerPolicy::Tlc32) {
         (false, _) => min,
         (true, true) => tlc_lo,
@@ -858,11 +323,7 @@ fn int_repr(
 /// enough to keep one bit each
 fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> {
     match (sort, elem) {
-        (Sort::Bool | Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(vs))
-            if vs.len() as u64 <= BITSET_LIMIT =>
-        {
-            Some(vs.clone())
-        }
+        (_, Bounds::FiniteDomain(vs)) if vs.len() <= MAX_SET_BITS => Some(vs.clone()),
         (
             Sort::Int,
             Bounds::IntRange {
@@ -871,8 +332,7 @@ fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> 
                 open_low: false,
                 open_high: false,
             },
-        ) if max >= min && i128::from(*max) - i128::from(*min) < i128::from(BITSET_LIMIT) => (*min
-            ..=*max)
+        ) if max >= min && i128::from(*max) - i128::from(*min) < INT_SET_LIMIT => (*min..=*max)
             .map(|i| i32::try_from(i).ok().map(|i| tree.int(i)))
             .collect(),
         _ => None,
@@ -1165,8 +625,34 @@ fn place_at_word_offset(
     };
     match r {
         VarRepr::Bool => leaf(Width::new(1)),
-        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } | VarRepr::BitSet { bits, .. } => {
-            leaf(*bits)
+        VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } => leaf(*bits),
+        VarRepr::BitSet { bits, .. } => {
+            let bits = u64::from(bits.bits());
+            if bits <= WORD_BITS {
+                return leaf(Width::new(u32::try_from(bits).map_err(|_| limit(var))?));
+            }
+            // a wide mask has one leaf per word of members, each on a word of its own
+            let first = at
+                .checked_next_multiple_of(WORD_BITS)
+                .ok_or_else(|| limit(var))?;
+            let mut words = Vec::new();
+            for word in 0..bits.div_ceil(WORD_BITS) {
+                let width = (bits - word * WORD_BITS).min(WORD_BITS);
+                let width = Width::new(u32::try_from(width).map_err(|_| limit(var))?);
+                let start = first + word * WORD_BITS;
+                words.push(Placement {
+                    start,
+                    end: start + u64::from(width.bits()),
+                    leaves: 1,
+                    word_shift: 0,
+                    parts: Arc::new(Parts::Scalar(Position {
+                        word: start / WORD_BITS,
+                        offset: 0,
+                        width,
+                    })),
+                });
+            }
+            group(words)
         }
         VarRepr::Interned => leaf(Width::new(HANDLE_BITS)),
         VarRepr::Tuple(xs) => group(place_parts(xs, at, var, memo)?),
@@ -1379,7 +865,20 @@ mod tests {
     #[test]
     fn open_integers_take_room_or_tlc_range() {
         let opts = CompileOptions::default();
-        let (r, w) = int_repr((0, 3), (false, true), &opts, IntegerPolicy::Math, None).unwrap();
+        let (r, _) = int_repr((0, 3), (false, true), &opts, IntegerPolicy::Math, None).unwrap();
+        assert_eq!(
+            r,
+            VarRepr::Int {
+                min: 0,
+                max: i64::from(i32::MAX),
+                bits: Width::new(31)
+            }
+        );
+        let five = CompileOptions {
+            int_bits: Some(5),
+            ..CompileOptions::default()
+        };
+        let (r, w) = int_repr((0, 3), (false, true), &five, IntegerPolicy::Math, None).unwrap();
         // 5 bits of room past 3: 0..=34, 35 values
         assert_eq!(
             r,

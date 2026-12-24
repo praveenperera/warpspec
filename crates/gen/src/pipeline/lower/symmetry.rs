@@ -97,6 +97,7 @@ fn holds_model(rep: &Rep, u: &Universes) -> bool {
             u.keys(Keys::Compound(*c)).iter().any(value_holds_model) || holds_model(e, u)
         }
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
+        Rep::Mask(id) => holds_model(u.universe(*id).rep(), u),
         Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_model(e, u),
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(|x| holds_model(x, u)),
         Rep::Record(fs) => fs.iter().any(|(_, x)| holds_model(x, u)),
@@ -307,6 +308,9 @@ impl Images<'_> {
                 }
                 Ok(to.get())
             }
+            Rep::Mask(_) => self
+                .l
+                .no("a set held over a listed universe under SYMMETRY"),
             Rep::Bool | Rep::Int => Ok(x.clone()),
         }
     }

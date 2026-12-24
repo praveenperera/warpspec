@@ -24,6 +24,7 @@ use warpspec_trace::{
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::text::is_name;
 
+use super::mask;
 use super::rep::{Keys, Kind, Rep, index};
 use super::state::Field;
 use super::stop::{LR, bug, carry};
@@ -171,19 +172,31 @@ impl Decoder<'_, '_> {
                     },
                 )
             }
-            (Field::BitSet { leaf: p, universe }, r) => {
+            (Field::BitSet { leaves, universe }, r) => {
                 // a set of record alternatives a sparse set holds is ordered among its
                 // neighbours by its members' field names
-                if matches!(r, Rep::Members(e, _) if matches!(**e, Rep::Variants(_))) {
+                let member = match r {
+                    Rep::Members(e, _) => Some(&**e),
+                    Rep::Mask(id) => Some(self.l.u.universe(*id).rep()),
+                    _ => None,
+                };
+                if matches!(member, Some(Rep::Variants(_))) {
                     self.names();
                 }
-                leaf(
-                    *p,
-                    Packed::Set {
-                        univ: self.universe(universe.iter()),
-                        len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
-                    },
-                )
+                let univ = self.universe(universe.iter());
+                match leaves.as_slice() {
+                    [] | [_] => leaf(
+                        leaves.first().copied(),
+                        Packed::Set {
+                            univ,
+                            len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
+                        },
+                    ),
+                    leaves => Ok(Lay::Set {
+                        univ,
+                        chunks: leaves.iter().map(|l| pos(Some(*l))).collect::<LR<_>>()?,
+                    }),
+                }
             }
             (Field::Tuple(fs), Rep::Tuple(rs)) => {
                 if fs.len() != rs.len() {
@@ -367,11 +380,12 @@ pub fn pruned_trace(
     for r in l.var_reps {
         field_names(r, &mut strings)?;
     }
-    for key in l.u.compound_keys() {
+    for key in l.u.compound_keys().chain(l.u.listed_values()) {
         constant_names(key, &mut strings)?;
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     out.meta_mut().words = words;
+    l.u.declare(&mut out)?;
     // only a pruned successor is decoded, which TLC never fingerprints, so this module keys
     // no state
     let l = &Lowering {
@@ -445,7 +459,8 @@ pub fn pruned_trace(
 /// Collects the record field names form `r` visits
 fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
     match r {
-        Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => Ok(()),
+        // a listed member's names are collected with its value
+        Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => Ok(()),
         Rep::Variants(xs) | Rep::Tuple(xs) => xs.iter().try_for_each(|x| field_names(x, out)),
         Rep::Record(fs) => fs.iter().try_for_each(|(n, x)| {
             out.add(n.clone())?;
@@ -548,7 +563,7 @@ impl Visit<'_> {
         }
     }
 
-    /// The function key `v`, known at compile time
+    /// The function key or set member `v`, known at compile time
     fn key(&self, b: &mut BlockBuilder<'_, '_>, v: &CanonValue) -> LR<()> {
         let mut ops = Vec::new();
         constant_ops(constant(v), &mut ops);
@@ -619,6 +634,14 @@ impl Visit<'_> {
                 for j in 0..u.values(*k).len() {
                     let on = Self::bit(&x, j)?;
                     carry(|held| b.if_then(on, |b| held.hold(self.member(b, *k, j))))?;
+                }
+                Self::close(b)
+            }
+            Rep::Mask(id) => {
+                Self::open(b, warpspec_abi::KIND_SET)?;
+                for (j, v) in u.universe(*id).values().iter().enumerate() {
+                    let on = mask::has(rep, x.clone(), &u64v(j as u64))?;
+                    carry(|held| b.if_then(on, |b| held.hold(self.key(b, v))))?;
                 }
                 Self::close(b)
             }

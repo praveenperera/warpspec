@@ -142,6 +142,7 @@ impl Lowering<'_> {
                 }
                 Ok(h.get())
             }
+            Rep::Mask(_) => self.no("a VIEW of a set held over a listed universe"),
             Rep::Handle => self.no("a VIEW handle without a proven structural key"),
         }
     }
