@@ -1,0 +1,762 @@
+//! Reading spec and cfg files, running SANY checks, lowering modules, and expanding top-level
+//! `INSTANCE` statements (the sole owner of host filesystem reads under `load/`)
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use warpspec_sema::binding::{Binding, DeclSource};
+use warpspec_sema::cfg::cfg_names;
+use warpspec_sema::hir::{BuiltinId, JavaNative};
+use warpspec_sema::scopes::{Scopes, local_names, sany_levels, unkept_modules};
+use warpspec_sema::shadow::{
+    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
+};
+use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
+use warpspec_syntax::cfg;
+use warpspec_syntax::lower::{self, Ast, Def, Module};
+use warpspec_syntax::{Library, SearchDir, check_file};
+
+use super::apart::{Apart, record_apart};
+use super::let_instances::expand_let_instances;
+use super::possible::POSSIBLE_MODULE;
+use super::{
+    L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, is_standard_op, locals,
+    unsupported,
+};
+use crate::bundled;
+use crate::check::Stop;
+use crate::value::Interner;
+
+/// Loads the spec `spec` under the cfg `cfg` for `mode`
+pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
+    let cfg_name = cfg_path.display().to_string();
+    let cfg_text = std::fs::read_to_string(cfg_path).map_err(|e| {
+        Stop::ConfigFile(
+            cfg::ErrorKind::Unreadable,
+            format!("cannot read {cfg_name}: {e}"),
+        )
+    })?;
+    load_inner(spec, &cfg_name, &cfg_text, opts, mode)
+}
+
+/// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
+/// the modules nested in them, by name
+fn parsed_modules(
+    checked: &warpspec_syntax::Checked,
+) -> HashMap<String, Rc<warpspec_syntax::ast::Module>> {
+    fn add(
+        m: &Rc<warpspec_syntax::ast::Module>,
+        out: &mut HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    ) {
+        out.insert(m.name.name.to_string(), m.clone());
+        for u in &m.units {
+            if let warpspec_syntax::ast::Unit::Module(inner) = u {
+                add(&Rc::new((**inner).clone()), out);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for f in checked.sources().iter().filter(|f| !f.standard) {
+        add(&f.module, &mut out);
+    }
+    out
+}
+
+fn load_inner(
+    spec: &Path,
+    cfg_name: &str,
+    cfg_text: &str,
+    opts: &Options,
+    mode: LoadMode,
+) -> L<Program> {
+    let cfg = cfg::parse_with_range(cfg_name, cfg_text, opts.integers.range()).map_err(|d| {
+        match cfg::out_of_range_numeral(&d.diagnostic) {
+            Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
+            None => Stop::ConfigFile(d.kind, d.to_string()),
+        }
+    })?;
+    let base_library = {
+        let path = opts
+            .lib_first
+            .iter()
+            .cloned()
+            .map(SearchDir::Dir)
+            .chain([SearchDir::RootDir])
+            .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
+            .collect();
+        bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
+            lib.with_module(n, src)
+        })
+    };
+    let mut option_modules: Vec<&str> = Vec::new();
+    for check in &opts.command_checks {
+        if let crate::diag::CommandCheck::Postcondition { module, .. } = check
+            && !option_modules.contains(&module.as_str())
+        {
+            option_modules.push(module);
+        }
+    }
+    // the library TLC loads the spec from: the module of each `-postCondition` loads beside
+    // the root module, before it
+    let spec_library = option_modules
+        .iter()
+        .fold(base_library.clone(), |lib, m| lib.beside(*m));
+    // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
+    // extending the root module and `_Possible`, whose operators wrap them
+    let library = match cfg.possible.is_empty() {
+        true => spec_library.clone(),
+        false => spec_library.clone().beside(POSSIBLE_MODULE),
+    };
+    // load the trace dependency in the same graph, but do not extend it into the root
+    let graph = if opts.generate_spec_te {
+        library.clone().beside("_TLCTrace")
+    } else {
+        library.clone()
+    };
+    let checked = check_file(spec, &graph);
+    if !checked.accepted() {
+        let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
+        return Err(Stop::Spec(errors.join("\n")));
+    }
+    // standard and proof modules follow the same shared rule as `warpspec-gen` (`Loaded::of`):
+    // unmodified copies (per `same_module_text`) are built-in, local proof modules holding only
+    // theorems and non-shadowing definitions (`Loaded::Theorems`, e.g. an older `TLAPS.tla`)
+    // are accepted, and any other local copy of a standard/proof module is refused
+    let is_native_op = |op: &str| {
+        op == "Range"
+            || BuiltinId::named(op).is_some()
+            || JavaNative::has_op_name(op)
+            || warpspec_sema::resolve::is_java_override_name(op)
+    };
+    for f in checked.sources() {
+        if let Loaded::Ignored(why) = Loaded::of(f, is_native_op) {
+            return Err(unsupported(format!(
+                "the local copy of the standard module {}: {why}",
+                f.name
+            )));
+        }
+    }
+    // TLC binds the Java of Bags and Java-backed CommunityModules by module and operator name,
+    // whatever a local copy or its transitive dependencies define, so modified copies of those
+    // modules (or of any non-standard module they extend/instantiate) are refused; pure TLA+
+    // bundled modules (such as `Relation`) not depended on by any loaded Java-backed module are
+    // lowered from their actual local source, matching TLC
+    if let Some((owner, dep)) =
+        modified_java_bundled_in(checked.sources(), bundled::source, JavaNative::overrides)
+    {
+        let msg = if owner == dep {
+            format!(
+                "the local copy of the module {owner}, which differs from the built-in one whose operators TLC computes in Java"
+            )
+        } else {
+            format!(
+                "the local copy of the module {dep}, which {owner} depends on and differs from the built-in one whose operators TLC computes in Java"
+            )
+        };
+        return Err(unsupported(msg));
+    }
+    if let Some(index) = opts.jvm.custom_override_index() {
+        return Err(unsupported(format!(
+            "custom Java module override property -D{}={index:?} changes the default override index, which the interpreter does not execute",
+            warpspec_sema::OVERRIDES_PROPERTY,
+        )));
+    }
+    {
+        let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
+        if let Some(dir) = spec.parent() {
+            search_dirs.push(dir.to_path_buf());
+        }
+        search_dirs.extend(opts.libs.iter().cloned());
+        if let Some((module, class_path)) =
+            warpspec_sema::user_module_override(checked.sources(), &search_dirs)
+        {
+            return Err(unsupported(format!(
+                "local Java module override {} overrides module {module}, which the interpreter does not execute",
+                class_path.display()
+            )));
+        }
+        if opts.generate_spec_te
+            && let Some((module, path)) =
+                warpspec_sema::shadowed_tlc_trace(checked.sources(), &search_dirs)
+        {
+            return Err(unsupported(format!(
+                "local copy {} shadows built-in {module}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
+                path.display()
+            )));
+        }
+    }
+    // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
+    // the selections every loaded module writes
+    let mut selections = lower::Selections::default();
+    for file in checked.sources() {
+        if !STANDARD.contains(&&*file.name)
+            && let Ok(s) = lower::Selections::of(&file.module)
+        {
+            selections.extend(s);
+        }
+    }
+    let mut sources: HashMap<String, Result<Module, String>> = HashMap::new();
+    let mut standard_mods: HashMap<String, (Module, bool)> = HashMap::new();
+    for file in checked.sources() {
+        if STANDARD.contains(&&*file.name) {
+            if let Ok(m) = lower::lower(&file.module) {
+                let java = JAVA_STANDARD.contains(&&*file.name);
+                standard_mods.insert(file.name.to_string(), (m, java));
+            }
+            continue;
+        }
+        let lowered = lower::lower_selecting(&file.module, &selections);
+        // TLC reads every numeral of the modules it loads before it computes a state
+        let numeral = match &lowered {
+            Err(e) => lower::too_big_numeral(e).map(str::to_string),
+            Ok(_) if opts.integers == crate::IntegerPolicy::Math => None,
+            Ok(m) => numeral_past_i32(m).map(|n| n.to_string()),
+        };
+        if let Some(n) = numeral {
+            return Err(numeral_error(opts.integers, &n, crate::NumeralSite::Spec));
+        }
+        let mut lowered = lowered.map_err(|e| e.to_string());
+        if let Ok(m) = &mut lowered {
+            warpspec_sema::overrides::lower_callbacks(m);
+        }
+        if let Ok(m) = &lowered {
+            let mut inner: Vec<&Module> = m.inner.iter().collect();
+            while let Some(x) = inner.pop() {
+                inner.extend(&x.inner);
+                if STANDARD.contains(&x.name.as_str()) || sources.contains_key(&x.name) {
+                    return Err(unsupported(format!(
+                        "a nested module is named {}, as another loaded module is",
+                        x.name
+                    )));
+                }
+                sources.insert(x.name.clone(), Ok(x.clone()));
+            }
+        }
+        sources.entry(file.name.to_string()).or_insert(lowered);
+    }
+
+    let mut out = Vec::new();
+    let scopes = Scopes::new(&sources, &standard_mods, checked.root());
+    // TLC checks the cfg against the spec once, in its own order, before anything reads it
+    let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
+        warpspec_sema::CfgError::Config(m) => config(m),
+        warpspec_sema::CfgError::TooBig(n) => {
+            numeral_error(opts.integers, &n, crate::NumeralSite::Cfg)
+        }
+        warpspec_sema::CfgError::Unsupported(m) => unsupported(m),
+        e @ warpspec_sema::CfgError::TableRowAfterValue { .. } => unsupported(e.to_string()),
+    })?;
+    let plan_error = |e: PlanError| match e {
+        PlanError::Config(m) => config(m),
+        PlanError::Refusal(m) => unsupported(m.to_string()),
+    };
+    // the modules TLC processes the cfg against, those it loads to write a trace included
+    let load_order = |library: &Library| {
+        warpspec_syntax::tlc_loaded_modules(spec, library, opts.generate_spec_te).map_err(
+            |errors| {
+                let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                Stop::Spec(errors.join("\n"))
+            },
+        )
+    };
+    let loaded = load_order(&spec_library)?;
+    // the modules only a `-postCondition` loads, which the spec cannot name
+    let option_only: HashSet<String> = match option_modules.is_empty() {
+        true => HashSet::new(),
+        false => {
+            let of_spec = load_order(&base_library)?;
+            loaded
+                .iter()
+                .filter(|m| !of_spec.contains(m) && !STANDARD.contains(&m.as_str()))
+                .cloned()
+                .collect()
+        }
+    };
+    let clashes = locals::Clashes::of(&sources, checked.root(), &option_only);
+    let resolved = checked
+        .spec()
+        .ok_or_else(|| Stop::Spec("the spec SANY accepted has no resolved graph".to_string()))?;
+    let sany = LoadedModules::of(&resolved, &loaded).map_err(plan_error)?;
+    let plan =
+        SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
+    let parsed = parsed_modules(&checked);
+    let bindings = bindings::Bindings::new(&scopes, &plan, &option_only);
+    let mut scope = LoadScope {
+        bindings: &bindings,
+        let_overrides: scopes.let_overrides(
+            plan.declarations()
+                .iter()
+                .filter(|(_, d)| {
+                    d.source() == DeclSource::Replacement
+                        || matches!(d.binding(), Binding::Table(_))
+                })
+                .map(|(_, d)| bindings::lowered(d.name())),
+        ),
+        sources: &sources,
+        standard: &standard_mods,
+        clashes: &clashes,
+        scoping: Scoping {
+            option_only: option_only.clone(),
+            ..Scoping::default()
+        },
+        apart: Apart::new(),
+        substitutions: HashSet::new(),
+        substituted_copies: HashSet::new(),
+    };
+    if !cfg.possible.is_empty() {
+        load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
+    }
+    for m in &option_modules {
+        load_module(&mut scope, m, &mut out)?;
+    }
+    load_module(&mut scope, checked.root(), &mut out)?;
+    if let Some(m) = out
+        .iter()
+        .find(|m| option_only.contains(&m.name) && !m.variables.is_empty())
+    {
+        return Err(unsupported(format!(
+            "the module {}, which only -postCondition loads and which declares variables",
+            m.name
+        )));
+    }
+    // one namespace holds a constant of each name, and only the spec's has a cfg value
+    let (apart, of_spec): (Vec<&Module>, Vec<&Module>) =
+        out.iter().partition(|m| option_only.contains(&m.name));
+    for m in apart {
+        let shared = m.constants.iter().find(|&c| {
+            of_spec.iter().any(|s| {
+                s.constants.contains(c)
+                    || s.variables.contains(c)
+                    || s.defs.iter().any(|d| d.name == *c)
+            })
+        });
+        if let Some(c) = shared {
+            return Err(unsupported(format!(
+                "the constant {c} of module {}, which only -postCondition loads, beside the spec's own {c}",
+                m.name
+            )));
+        }
+    }
+    scope.let_overrides.install(&mut out, checked.root());
+    let scoping = scope.scoping;
+    let apart = scope.apart;
+    let substitutions = scope.substitutions;
+    let locals = local_names(&sources, checked.root());
+
+    let interner = {
+        // TLC parses and interns the spec's tokens and string literals before
+        // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
+        // names must come after the spec's own interned strings
+        let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
+            spec,
+            &spec_library,
+            opts.generate_spec_te,
+        );
+        let possible_names = (!cfg.possible.is_empty())
+            .then(|| {
+                warpspec_syntax::tlc_interned_names_with_spec_te(
+                    spec,
+                    &library,
+                    opts.generate_spec_te,
+                )
+            })
+            .into_iter()
+            .flatten();
+        Interner::with_order(
+            cfg_names(&cfg)
+                .into_iter()
+                .chain(spec_names)
+                .chain(possible_names),
+        )
+    };
+    // TLC puts a standard module's Java methods into its cfg table over the root's own
+    // definitions of the same names when an INSTANCE loads the module, which the one
+    // namespace of definitions does not model; a declared constant's occurrences read its
+    // declaration through the binding plan, and the cfg fields its root table entry, so a
+    // constant of such a name is bound as TLC binds it
+    let instantiates_java = out.iter().filter(|m| m.name != POSSIBLE_MODULE).any(|m| {
+        m.instantiated_modules()
+            .into_iter()
+            .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
+    });
+    if instantiates_java
+        && let Some(n) = out
+            .iter()
+            .flat_map(|m| m.defs.iter().map(|d| &d.name))
+            .find(|n| is_standard_op(n))
+    {
+        return Err(unsupported(format!(
+            "{n}, which the spec defines beside an INSTANCE of a standard module that TLC computes {n} for in Java"
+        )));
+    }
+    let fresh = unkept_modules(&sources);
+    let standard = StandardScope {
+        library: checked
+            .sources()
+            .iter()
+            .map(|f| f.name.to_string())
+            .filter(|n| {
+                !STANDARD.contains(&n.as_str())
+                    && !PROOF.contains(&n.as_str())
+                    && (bundled::source(n).is_some() || n == POSSIBLE_MODULE)
+            })
+            .collect(),
+    };
+    let mut loader = Loader::new(
+        &out,
+        &bindings,
+        scoping,
+        &locals,
+        standard,
+        interner,
+        opts.integers,
+    )?;
+    loader.bind_scopes(&apart);
+    loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
+    loader.sany_levels = sany_levels(&checked);
+    loader.substitutions = substitutions;
+    loader.substituted_copies = scope.substituted_copies;
+    loader.parsed = parsed;
+    let mut program = loader.finish(&cfg, opts, mode, &fresh, &bindings)?;
+    program.modules = checked
+        .sources()
+        .iter()
+        .filter_map(|f| f.path.clone())
+        .collect();
+    Ok(program)
+}
+
+fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, site: crate::NumeralSite) -> Stop {
+    match policy {
+        crate::IntegerPolicy::Math => unsupported(format!(
+            "the numeral {numeral} exceeds the signed 64-bit range"
+        )),
+        crate::IntegerPolicy::Tlc32
+            if site == crate::NumeralSite::Cfg && numeral.starts_with('-') =>
+        {
+            unsupported(format!(
+                "negative configuration integer {numeral} exceeds the signed 32-bit range"
+            ))
+        }
+        crate::IntegerPolicy::Tlc32 => Stop::NumberTooBig {
+            site,
+            numeral: numeral.to_owned(),
+        },
+    }
+}
+
+/// The first numeral of `m`, or of a module nested in it, outside TLC's 32-bit integers
+fn numeral_past_i32(m: &Module) -> Option<i64> {
+    fn walk(a: &Ast) -> Option<i64> {
+        match a {
+            Ast::Num(n) if i32::try_from(*n).is_err() => Some(*n),
+            _ => lower::children(a).into_iter().find_map(walk),
+        }
+    }
+    m.defs
+        .iter()
+        .map(|d| &d.body)
+        .chain(m.assumes.iter().map(|a| &a.expr))
+        .chain(
+            m.instances
+                .iter()
+                .flat_map(|i| i.subs.iter().map(|(_, e)| e)),
+        )
+        .find_map(walk)
+        .or_else(|| m.inner.iter().find_map(numeral_past_i32))
+}
+
+/// What [`load_module`] reads across the modules it loads
+pub(super) struct LoadScope<'s> {
+    pub(super) bindings: &'s bindings::Bindings<'s>,
+    pub(super) let_overrides: warpspec_sema::let_instance::LetOverrides,
+    pub(super) sources: &'s HashMap<String, Result<Module, String>>,
+    pub(super) standard: &'s HashMap<String, (Module, bool)>,
+    pub(super) clashes: &'s locals::Clashes<'s>,
+    /// What it records as it loads them
+    pub(super) scoping: Scoping,
+    /// The variables each copy's ENABLED primes apart
+    pub(super) apart: Apart,
+    /// Definitions an expansion makes for an instance's substitutions (`I!__sub_x`, and their
+    /// copies in an enclosing instance)
+    pub(super) substitutions: HashSet<String>,
+    pub(super) substituted_copies: HashSet<String>,
+}
+
+/// Which names of the loaded modules do not mean what they say in the one namespace
+#[derive(Default)]
+pub(super) struct Scoping {
+    /// The instances that do not expand, whose uses are refused where they are evaluated
+    pub(super) skipped: HashSet<String>,
+    /// Each definition a module other than the root sees alone renamed apart, by its new
+    /// name: that module and the definition's name there
+    pub(super) renamed: HashMap<String, (String, String)>,
+    /// The definitions of the modules around each nested module that were renamed apart, by the
+    /// nested module's name: each name it reads one by, and the new one
+    pub(super) nested: HashMap<String, Vec<(String, String)>>,
+    /// The modules only a `-postCondition` loads, which the spec cannot name
+    pub(super) option_only: HashSet<String>,
+}
+
+/// Loads module `name` and those it extends into `out`, expanding its instances; one that
+/// does not expand is named in `scope.scoping.skipped`, so its uses are refused where they are
+/// evaluated, the variables each copy's ENABLED primes apart are recorded in `scope.apart`,
+/// and substitution definitions are named in `scope.substitutions`
+pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> L<()> {
+    let sources = scope.sources;
+    if out.iter().any(|m| m.name == name) || STANDARD.contains(&name) {
+        return Ok(());
+    }
+    let mut m = match sources.get(name) {
+        Some(Ok(m)) => m.clone(),
+        Some(Err(e)) => return Err(unsupported(format!("module {name}: {e}"))),
+        None => return Err(unsupported(format!("module {name} not found"))),
+    };
+    // `THEOREM T == e` is the definition `T!:`; TLA+ also lets `T` name e
+    let theorems: Vec<Arc<Def>> = m
+        .defs
+        .iter()
+        .filter_map(|d| {
+            let n = d.name.strip_suffix(lower::THEOREM_STATEMENT)?;
+            (!m.defs.iter().any(|x| x.name == n)).then(|| {
+                Arc::new(Def {
+                    name: n.to_string(),
+                    params: vec![],
+                    op_arity: vec![],
+                    body: d.body.clone(),
+                    in_recursive: d.in_recursive,
+                    instance: d.instance,
+                    origin: d.origin.clone(),
+                })
+            })
+        })
+        .collect();
+    m.defs.extend(theorems);
+    for e in m.extends.clone() {
+        load_module(scope, &e, out)?;
+    }
+    // the definitions an expansion copied from the instantiated modules, whose symbols are
+    // resolved there already
+    let mut copied: Vec<Range<usize>> = Vec::new();
+    let mut wrapped_actions = Vec::new();
+    // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
+    let mut imported: Vec<String> = Vec::new();
+    for (instance_index, mut inst) in m.instances.clone().into_iter().enumerate() {
+        let key = if inst.name.is_empty() {
+            inst.module.clone()
+        } else {
+            inst.name.clone()
+        };
+        let mut group = Vec::new();
+        if load_module(scope, &inst.module, &mut group).is_err() {
+            scope.scoping.skipped.insert(key);
+            continue;
+        }
+        scope.bindings.implicit(&mut inst, &group);
+        // a parameterized instance's definitions take its parameters first; one of a module
+        // with variables is left unexpanded, as a parameter may then stand for a variable,
+        // which the substitutions here do not thread through
+        let expanded = scope
+            .let_overrides
+            .check_context(&inst, &group)
+            .and_then(|_| {
+                if inst.params.is_empty() {
+                    lower::expand(&inst, &group)
+                } else if group.iter().any(|g| !g.variables.is_empty()) {
+                    Err(format!("INSTANCE {} declares variables", inst.module))
+                } else {
+                    lower::pinst::expand(&inst, &group)
+                }
+            });
+        match expanded {
+            Ok(x) => {
+                record_apart(&inst, &group, &m, out, &x.defs, &mut scope.apart);
+                // the expansion renames the group's definitions with the instance's prefix,
+                // a substitution's among them
+                let prefix = if inst.name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}!", inst.name)
+                };
+                let copies: Vec<String> = group
+                    .iter()
+                    .flat_map(|g| &g.defs)
+                    .filter(|d| scope.substitutions.contains(&d.name))
+                    .map(|d| format!("{prefix}{}", d.name))
+                    .collect();
+                scope.substitutions.extend(copies);
+                scope
+                    .substitutions
+                    .extend(x.defs[..inst.subs.len()].iter().map(|d| d.name.clone()));
+                let start = m.defs.len();
+                let subs = inst.subs.len();
+                copied.push(start + subs..start + x.defs.len());
+                // Record SANY's declaration-wrapping metadata for INSTANCE copies, matching
+                // `gen/src/frontend.rs` so unscoped cfg overrides bind to the exact same
+                // declarations as TLC
+                let substitutes = group
+                    .iter()
+                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
+                if substitutes {
+                    wrapped_actions.push(start + subs..start + x.defs.len());
+                }
+                let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
+                if prefix.is_empty() {
+                    let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
+                    let origins_in: HashMap<&str, &str> = x
+                        .origins
+                        .iter()
+                        .map(|(n, (om, _))| (n.as_str(), om.as_str()))
+                        .collect();
+                    for d in x.defs.iter().skip(subs) {
+                        let owner = wrapped
+                            .get(&d.name)
+                            .and_then(|v| v.last())
+                            .map(String::as_str)
+                            .or_else(|| origins_in.get(d.name.as_str()).copied())
+                            .unwrap_or(&inst.module);
+                        let wraps =
+                            substitutes && module_has_params(scope.sources, scope.standard, owner);
+                        // expansion also carries private helpers for the copied bodies;
+                        // only exports become local declarations of the importing module
+                        let local = inst.local
+                            && scope
+                                .bindings
+                                .plan
+                                .symbol(&inst.module, &d.name)
+                                .is_some_and(|s| s.is_exported());
+                        if local {
+                            imported.push(d.name.clone());
+                        }
+                        if wraps || local {
+                            m.copied_by.insert(d.name.clone(), m.name.clone());
+                        } else if let Some(by) = copied_in.get(&d.name) {
+                            m.copied_by.insert(d.name.clone(), by.clone());
+                        }
+                        if wraps {
+                            wrapped
+                                .entry(d.name.clone())
+                                .or_default()
+                                .push(m.name.clone());
+                        }
+                    }
+                } else {
+                    m.copied_by.extend(x.copied_by);
+                    m.named_copies
+                        .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
+                }
+                m.wrapped_by.extend(wrapped);
+                m.internal_refs.extend(x.internal_refs);
+                m.record_instance_order(instance_index, &group, &x.defs, &prefix);
+                m.defs.extend(x.defs);
+                m.origins.extend(x.origins);
+            }
+            Err(_) => {
+                scope.scoping.skipped.insert(key);
+            }
+        }
+    }
+    // lowering the module alone resolved the operator symbols it binds itself; those the
+    // modules it extends or instantiates bind are resolved here
+    let visible: HashSet<String> = out
+        .iter()
+        .chain(std::iter::once(&m))
+        .flat_map(|x| {
+            x.defs
+                .iter()
+                .map(|d| d.name.clone())
+                .chain(x.constants.iter().cloned())
+        })
+        .collect();
+    // make cfg-bound infix and prefix calls ordinary Apply sites before expansion,
+    // so each occurrence owns a name and keeps its source scope through copies
+    let user = |n: &str| visible.contains(n) || scope.bindings.affects(n);
+    m.defs = m
+        .defs
+        .iter()
+        .enumerate()
+        .map(|(k, d)| {
+            if copied.iter().any(|r| r.contains(&k)) {
+                d.clone()
+            } else {
+                Arc::new(lower::resolve_def_symbols(d, &user))
+            }
+        })
+        .collect();
+    for a in &mut m.assumes {
+        a.expr = lower::resolve_symbols(&a.expr, &user);
+    }
+
+    locals::rename_local_clashes(
+        &mut m,
+        &imported,
+        scope.clashes,
+        scope.bindings.plan,
+        &mut scope.scoping,
+    )?;
+    // Keep `apart` keyed by each definition's renamed name when a local or bare LOCAL INSTANCE
+    // definition was renamed apart within `m`.
+    let renamed_here: HashMap<&str, &str> = scope
+        .scoping
+        .renamed
+        .iter()
+        .filter(|(_, (mod_name, _))| mod_name == &m.name)
+        .map(|(new_name, (_, old_name))| (old_name.as_str(), new_name.as_str()))
+        .collect();
+    if !renamed_here.is_empty() {
+        let moved: Vec<_> = scope
+            .apart
+            .keys()
+            .filter(|(mod_name, _)| mod_name == &m.name)
+            .cloned()
+            .collect();
+        for key in moved {
+            let set = scope.apart.remove(&key).expect("present");
+            let new_key_name = renamed_here
+                .get(key.1.as_str())
+                .map_or(key.1, |n| (*n).to_string());
+            let new_set: BTreeSet<String> = set
+                .into_iter()
+                .map(|v| renamed_here.get(v.as_str()).map_or(v, |n| (*n).to_string()))
+                .collect();
+            scope.apart.insert((key.0, new_key_name), new_set);
+        }
+    }
+    expand_let_instances(scope, &mut m);
+    for range in wrapped_actions {
+        scope
+            .substituted_copies
+            .extend(m.defs[range].iter().map(|d| d.name.clone()));
+    }
+    out.push(m);
+    Ok(())
+}
+
+/// Whether `module` or any module it transitively EXTENDS declares a constant or variable,
+/// matching when SANY wraps definitions owned by `module` in a `SubstInNode` on a substituting
+/// bare INSTANCE
+fn module_has_params(
+    sources: &HashMap<String, Result<Module, String>>,
+    standard: &HashMap<String, (Module, bool)>,
+    module: &str,
+) -> bool {
+    let mut todo = vec![module.to_string()];
+    let mut seen = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let m = match (sources.get(&n), standard.get(&n)) {
+            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
+            _ => continue,
+        };
+        if !m.constants.is_empty() || !m.variables.is_empty() {
+            return true;
+        }
+        todo.extend(m.extends.iter().cloned());
+    }
+    false
+}

@@ -525,7 +525,7 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         scope: Scope::Crate("crates/interp"),
         owners: &[
             "crates/interp/src/host.rs",
-            "crates/interp/src/load.rs",
+            "crates/interp/src/load/modules.rs",
             "crates/interp/src/diag.rs",
         ],
         patterns: &[
@@ -2771,8 +2771,9 @@ mod tests {
                 pub fn read(p: &str) -> String { eprintln!("reading {p}"); fs::read_to_string(p).unwrap() }
                 "#,
             );
+            f.write("crates/interp/src/load.rs", "mod modules;\n");
             f.write(
-                "crates/interp/src/load.rs",
+                "crates/interp/src/load/modules.rs",
                 "pub fn spec(p: &str) -> String { std::fs::read_to_string(p).unwrap() }\n",
             );
             f.write(

@@ -7,7 +7,7 @@ use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Env, bind_slots, destructure_slots, push};
-use crate::eval::members::Members;
+use crate::eval::members::{Members, Walked};
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
 use crate::value::{self, Lazy, LazySet, Listed, Origin, Value};
@@ -84,12 +84,15 @@ impl<'p> FilterSite<'_, 'p> {
         };
         let members = match union {
             Some(s) if m.fresh_unions(&self.bind.set, 32) => {
-                match Members::of_union(&set, s, budget, true).map_err(WalkFault::into_fault) {
-                    Err(Fault::Unsupported(_)) if !gave_up() => return self.keep_lazy(m, set),
-                    r => r?,
+                match Members::of_union_in(&set, s, budget, true, Some(m)) {
+                    Err(WalkFault::UnionOrder(f)) => return Err(f),
+                    Err(WalkFault::Other(Fault::Unsupported(_))) if !gave_up() => {
+                        return self.keep_lazy(m, set);
+                    }
+                    r => r.map_err(WalkFault::into_fault)?,
                 }
             }
-            _ => match Members::walk(&set, budget, false) {
+            _ => match Members::walk_in(&set, budget, false, Some(m)) {
                 Err(WalkFault::UnionOrder(f)) if union.is_some() => return Err(f),
                 r => match r.map_err(WalkFault::into_fault) {
                     Err(
@@ -417,9 +420,14 @@ impl<'p> Machine<'p> {
     }
 
     /// Walks a lazy filter's set as TLC's enumerator does and keeps each entry whose
-    /// predicate holds, repeats included; `into_vector` grows the `ValueVec` of
-    /// `SetPredValue.toSetEnum`, which `-maxSetSize` bounds
-    pub(super) fn filter_walk(&self, id: value::LazyFilterId, into_vector: bool) -> R<Vec<Value>> {
+    /// predicate holds, repeats included, preserving [`WalkFault::UnionOrder`] across nested
+    /// filters; `into_vector` grows the `ValueVec` of `SetPredValue.toSetEnum`, which
+    /// `-maxSetSize` bounds
+    pub(super) fn walk_filter(
+        &self,
+        id: value::LazyFilterId,
+        into_vector: bool,
+    ) -> Walked<Vec<Value>> {
         let _g = self.enter()?;
         let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
         let budget = self.budget();
@@ -432,9 +440,10 @@ impl<'p> Machine<'p> {
             return Err(Fault::eval(format!(
                 "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
                 entry.set
-            )));
+            ))
+            .into());
         }
-        let members = Members::of(&entry.set, budget)?;
+        let members = Members::walk_in(&entry.set, budget, false, Some(self))?;
         let cx = entry.ctx.as_ctx();
         let mut out = Vec::new();
         for i in 0..members.len() {
@@ -452,6 +461,14 @@ impl<'p> Machine<'p> {
             }
         }
         Ok(out)
+    }
+
+    /// Walks a lazy filter's set as TLC's enumerator does and keeps each entry whose
+    /// predicate holds, repeats included; `into_vector` grows the `ValueVec` of
+    /// `SetPredValue.toSetEnum`, which `-maxSetSize` bounds
+    pub(super) fn filter_walk(&self, id: value::LazyFilterId, into_vector: bool) -> R<Vec<Value>> {
+        self.walk_filter(id, into_vector)
+            .map_err(WalkFault::into_fault)
     }
 }
 

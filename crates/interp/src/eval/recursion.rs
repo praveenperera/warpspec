@@ -10,6 +10,7 @@ use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Env, Frame, lookup};
 use crate::eval::function::apply;
+use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::value::{self, Value};
 
@@ -58,6 +59,16 @@ impl Drop for EarlyDomain<'_> {
     }
 }
 
+/// The private operator holding one entry of a function definition (`f!app`)
+pub(super) struct EntryHelper<'p> {
+    pub(super) body: &'p Expr,
+    /// The arity of each parameter: those of the INSTANCE the function belongs to, then the key
+    pub(super) params: &'p [u32],
+    /// The frame of the LET that defines it, or none for a definition of a module
+    pub(super) scope: Env<'p>,
+    pub(super) recursive: bool,
+}
+
 pub(super) struct Activation<'p> {
     pub(super) helper: &'p Expr,
     pub(super) sets: Vec<Value>,
@@ -66,13 +77,16 @@ pub(super) struct Activation<'p> {
 fn function_entry<'p>(
     helper: &'p Expr,
     scope: Env<'p>,
+    leading: Vec<Binding<'p>>,
     key: Value,
     activation: Option<Rc<Activation<'p>>>,
 ) -> R<(&'p Expr, Env<'p>)> {
     let result = helper
         .function_result()
         .ok_or_else(|| Fault::unsupported("unexpected function guard"))?;
-    let mut frame = Frame::new(vec![Binding::Val(key)], scope);
+    let mut slots = leading;
+    slots.push(Binding::Val(key));
+    let mut frame = Frame::new(slots, scope);
     frame.activation = activation;
     Ok((result, Some(Rc::new(frame))))
 }
@@ -214,7 +228,7 @@ impl<'p> Machine<'p> {
         };
         let key = self.eval(arg, env, cx)?;
         self.check_function_key(&key, &sets)?;
-        let (body, env) = function_entry(&op.body, None, key, None)?;
+        let (body, env) = function_entry(&op.body, None, Vec::new(), key, None)?;
         Ok(RecursiveEntry { body, env, state })
     }
 
@@ -246,7 +260,7 @@ impl<'p> Machine<'p> {
         body: &'p Expr,
         env: &Env<'p>,
         unbound: usize,
-    ) -> Option<(&'p Expr, Env<'p>, bool)> {
+    ) -> Option<EntryHelper<'p>> {
         let suffix = warpspec_syntax::lower::FUNCTION_APP;
         match &body.kind {
             ExprKind::CallLocal(slot, _) => {
@@ -259,15 +273,21 @@ impl<'p> Machine<'p> {
                 ) else {
                     return None;
                 };
-                def.name
-                    .ends_with(suffix)
-                    .then(|| (&def.body, Some(frame.clone()), def.recursive))
+                def.name.ends_with(suffix).then(|| EntryHelper {
+                    body: &def.body,
+                    params: &def.params,
+                    scope: Some(frame.clone()),
+                    recursive: def.recursive,
+                })
             }
             ExprKind::Call(id, _) => {
                 let def = &self.prog.hir.ops[*id];
-                def.name
-                    .ends_with(suffix)
-                    .then_some((&def.body, None, def.rec_dom_owner.is_some()))
+                def.name.ends_with(suffix).then(|| EntryHelper {
+                    body: &def.body,
+                    params: &def.params,
+                    scope: None,
+                    recursive: def.rec_dom_owner.is_some(),
+                })
             }
             _ => None,
         }
@@ -282,9 +302,9 @@ impl<'p> Machine<'p> {
         key: &Value,
         sets: &[Value],
     ) -> R<(&'p Expr, Env<'p>)> {
-        if let Some((helper, scope, recursive)) = self.function_helper(body, inner, 0) {
+        if let Some(helper) = self.function_helper(body, inner, 0) {
             let owns = |expr: &Expr| matches!(&expr.kind, ExprKind::FuncCons(_, entry) if std::ptr::eq(entry.as_ref(), body));
-            let own = match &scope {
+            let own = match &helper.scope {
                 Some(frame) => frame
                     .slots
                     .iter()
@@ -292,13 +312,14 @@ impl<'p> Machine<'p> {
                 None => self.prog.hir.ops.iter().any(|(_, owner)| owns(&owner.body)),
             };
             if own {
-                let domain = recursive.then(|| {
+                let (leading, _) = self.instance_args(&helper, body, inner)?;
+                let domain = helper.recursive.then(|| {
                     Rc::new(Activation {
-                        helper,
+                        helper: helper.body,
                         sets: sets.to_vec(),
                     })
                 });
-                return function_entry(helper, scope, key.clone(), domain);
+                return function_entry(helper.body, helper.scope, leading, key.clone(), domain);
             }
         }
         Ok((body, inner.clone()))
@@ -311,26 +332,23 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Option<RecursiveEntry<'p>>> {
-        let args = match &e.kind {
-            ExprKind::CallLocal(_, args) | ExprKind::Call(_, args) => args,
-            _ => return Ok(None),
-        };
-        let Some((helper, scope, true)) = self.function_helper(e, env, 0) else {
+        let Some(helper) = self
+            .function_helper(e, env, 0)
+            .filter(|helper| helper.recursive)
+        else {
             return Ok(None);
         };
         let mut at = env;
         while let Some(frame) = at {
             if let Some(domain) = &frame.activation
-                && std::ptr::eq(domain.helper, helper)
-                && match (&frame.next, &scope) {
+                && std::ptr::eq(domain.helper, helper.body)
+                && match (&frame.next, &helper.scope) {
                     (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                     (None, None) => true,
                     _ => false,
                 }
             {
-                let [arg] = args.as_slice() else {
-                    return Err(Fault::unsupported("unexpected recursive function arity"));
-                };
+                let (leading, arg) = self.instance_args(&helper, e, env)?;
                 let key = self.eval(arg, env, cx)?;
                 self.check_function_key(&key, &domain.sets)?;
                 let state = match &e.kind {
@@ -342,11 +360,59 @@ impl<'p> Machine<'p> {
                         .map_or(EntryState::Use, |owner| self.entry_state(owner)),
                     _ => EntryState::Use,
                 };
-                let (body, env) = function_entry(helper, scope, key, Some(domain.clone()))?;
+                let (body, env) = function_entry(
+                    helper.body,
+                    helper.scope,
+                    leading,
+                    key,
+                    Some(domain.clone()),
+                )?;
                 return Ok(Some(RecursiveEntry { body, env, state }));
             }
             at = &frame.next;
         }
         Ok(None)
+    }
+
+    /// The parameters of the INSTANCE a function belongs to, which its helper takes before the
+    /// key, as the entry in `env` holds them, with the key's own expression
+    fn instance_args(
+        &self,
+        helper: &EntryHelper<'p>,
+        call: &'p Expr,
+        env: &Env<'p>,
+    ) -> R<(Vec<Binding<'p>>, &'p Expr)> {
+        let (ExprKind::CallLocal(_, args) | ExprKind::Call(_, args)) = &call.kind else {
+            return Err(Fault::unsupported("unexpected function entry"));
+        };
+        let Some((key, leading)) = args
+            .split_last()
+            .filter(|_| args.len() == helper.params.len())
+        else {
+            return Err(Fault::unsupported("unexpected recursive function arity"));
+        };
+        let leading = leading
+            .iter()
+            .zip(helper.params)
+            .map(|(a, &arity)| {
+                if arity > 0 {
+                    return self.operator_argument(a, env).map(Binding::Op);
+                }
+                let ExprKind::Local(slot) = a.kind else {
+                    return Ok(Binding::Arg(a, env.clone(), Memo::default()));
+                };
+                Ok(match &lookup(env, slot).0 {
+                    Binding::Val(v) => Binding::Val(v.clone()),
+                    Binding::Thunk(x, at) => Binding::Thunk(x, at.clone()),
+                    // each entry passes the parameter on to the next, so naming the one it was
+                    // passed keeps a deep recursion from reading it through every entry
+                    Binding::Arg(x, at, _) if matches!(x.kind, ExprKind::Local(_)) => {
+                        Binding::Arg(x, at.clone(), Memo::default())
+                    }
+                    _ => Binding::Arg(a, env.clone(), Memo::default()),
+                })
+            })
+            .collect::<R<_>>()?;
+        Ok((leading, key))
     }
 }

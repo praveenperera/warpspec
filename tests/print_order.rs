@@ -290,7 +290,11 @@ fn an_error_in_a_step_prints_its_second_evaluation_last() {
     );
 }
 
-/// `check` reports a kind of failure once and TLC's tool each time, and both print the same
+/// Without `ALIAS`, `check --continue` and `warpspec tlc -continue` print the same sequence
+/// even though `check` reports each kind of failure once and TLC's tool reports each occurrence.
+/// When `ALIAS` is set, `warpspec tlc -continue` matches TLC by evaluating `ALIAS` on every
+/// continued error trace, whereas `check --continue` skips re-evaluating `ALIAS` on the final
+/// repeated error summary.
 #[test]
 fn a_continued_error_prints_its_second_evaluation_before_it_is_repeated() {
     let case = Case {
@@ -306,6 +310,76 @@ fn a_continued_error_prints_its_second_evaluation_before_it_is_repeated() {
             "next 0", "next 1", "init", "next 0", "next 1", "init", "next 0",
         ],
     );
+
+    let with_alias = Case {
+        next: "StepRaise",
+        cfg: "INVARIANT InvOne\nALIAS Shown\nPOSTCONDITION Done",
+        exits: (255, 255),
+        ..CONTINUED
+    };
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let files = files(dir.path(), &with_alias);
+    let path = |p: &Path| p.to_str().expect("a UTF-8 path").to_owned();
+    let (spec, cfg, user) = (path(&files.spec), path(&files.cfg), path(&files.user));
+
+    // TLC 2026.11.28 with `-continue -tool`: evaluates `ALIAS` on each continued error trace
+    let tlc_want = [
+        "constant", "assume", "init", "inv 0", "next 0", "inv 1", //
+        "alias 0", "next 0", "alias 1", "next 1", //
+        "init", "alias 0", "next 0", "alias 1", "next 1", //
+        "init", "alias 0", "next 0", "alias 1",
+    ];
+    let tlc_args = [
+        "tlc",
+        "-workers",
+        "1",
+        "-config",
+        &cfg,
+        "-continue",
+        "-tool",
+    ];
+    let framed = run(&[&tlc_args[..], &[&spec]].concat());
+    assert_eq!(framed.status.code(), Some(255), "{}", stdout(&framed));
+    assert_eq!(
+        printed(&stdout(&framed)),
+        tlc_want,
+        "tlc: {}",
+        stdout(&framed)
+    );
+    let filed = run(&[&tlc_args[..], &["-userFile", &user, &spec]].concat());
+    assert_eq!(filed.status.code(), Some(255), "{}", stdout(&filed));
+    assert_eq!(printed(&stdout(&filed)), [""; 0], "{}", stdout(&filed));
+    let user_text = std::fs::read_to_string(&files.user).expect("the user file");
+    assert_eq!(printed(&user_text), tlc_want, "-userFile");
+
+    // `check --continue` reports each failure kind once without re-running `ALIAS` on the repeat
+    let check_want = [
+        "constant", "assume", "init", "inv 0", "next 0", "inv 1", //
+        "alias 0", "next 0", "alias 1", "next 1", //
+        "init", "alias 0", "next 0", "alias 1", "next 1", //
+        "init", "next 0",
+    ];
+    let check_args = [
+        "check",
+        &spec,
+        &cfg,
+        "--cpu",
+        "--threads",
+        "1",
+        "--continue",
+    ];
+    let text = run(&check_args);
+    assert_eq!(text.status.code(), Some(255), "{}", stdout(&text));
+    assert_eq!(
+        printed(&stdout(&text)),
+        check_want,
+        "check: {}",
+        stdout(&text)
+    );
+    let out = run(&[&check_args[..], &["--json"]].concat());
+    let report = json(&out);
+    assert_eq!(out.status.code(), Some(255), "{report}");
+    assert_eq!(listed(&report["prints"]), check_want, "check --json");
 }
 
 #[test]

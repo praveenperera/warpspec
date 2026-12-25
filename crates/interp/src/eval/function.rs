@@ -141,8 +141,9 @@ impl<'p> Machine<'p> {
                         && matches!(build, FunctionBuild::Construct(_))
                         && TlcError::of(&f).is_some() =>
                 {
-                    let recursive =
-                        matches!(self.function_helper(body, env, 0), Some((_, _, true)));
+                    let recursive = self
+                        .function_helper(body, env, 0)
+                        .is_some_and(|helper| helper.recursive);
                     if recursive || self.lazy.keep.get() {
                         return Ok(false);
                     }

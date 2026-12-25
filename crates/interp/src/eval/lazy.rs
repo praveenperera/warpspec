@@ -149,10 +149,9 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
-                let recursive = matches!(
-                    self.function_helper(body, env, binds.len()),
-                    Some((_, _, true))
-                );
+                let recursive = self
+                    .function_helper(body, env, binds.len())
+                    .is_some_and(|helper| helper.recursive);
                 if Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(mode) {
                     return self
                         .build_func_cons_eager(
