@@ -9,6 +9,7 @@ use std::{
 };
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_cranelift::{LiveImage, ModelImage, wscode::Artifact};
+use warpspec_interp::PackedModel;
 use warpspec_lir::VerifiedModule;
 
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
@@ -151,6 +152,9 @@ pub(crate) struct Store {
     spec: PathBuf,
     cfg: PathBuf,
     options: warpspec_interp::Options,
+    /// Digest of every source file snapshotted before startup, so mid-run edits on disk disable
+    /// cache reads and writes instead of keying stale artifacts under edited sources
+    initial_digest: Option<[u8; 32]>,
     limits: Limits,
 }
 
@@ -198,6 +202,16 @@ impl Store {
         })
     }
 
+    /// Whether JIT `.wscode` images may be read from or written to this cache
+    pub(crate) fn keeps_images(&self) -> bool {
+        self.limits.keeps_images()
+    }
+
+    /// Whether the `.wscode` directory already exists under this cache root
+    pub(crate) fn has_code_dir(&self) -> bool {
+        self.root.join("v1/code").is_dir()
+    }
+
     /// Whether rustc runners and their shared build directory may be kept: a cache limit of
     /// 0 keeps nothing under the cache directory
     pub(crate) fn keeps_runners(&self) -> bool {
@@ -232,31 +246,89 @@ impl Store {
             CachePolicy::Directory { dir, limit, .. } => (Some(dir.clone()), limit.map(|v| v.0)),
             CachePolicy::Limit { limit, .. } => (None, Some(*limit)),
         };
+        let initial_digest = key::Sources::read(spec, cfg, options)
+            .ok()
+            .map(|sources| sources.digest());
         Ok(Some(Self {
             root: resolve(dir)?,
             spec: spec.to_owned(),
             cfg: cfg.to_owned(),
             options: options.clone(),
+            initial_digest,
             limits: Limits::new(limit, cache.code_limit),
         }))
     }
 
-    /// This check's entry for `package`, none when its key cannot be computed, which leaves
-    /// the check uncached
+    /// This check's pre-compile cache key for `input` and `flags`, none when its key cannot be
+    /// computed or when any source file changed on disk since startup began, which leaves the
+    /// check uncached
+    pub(crate) fn input_key(
+        &self,
+        input: &CompilerInput<'_>,
+        flags: CompileOptions,
+    ) -> Option<InputKey<'_>> {
+        let initial = self.initial_digest?;
+        let sources = key::Sources::read(&self.spec, &self.cfg, &self.options).ok()?;
+        if sources.digest() != initial {
+            return None;
+        }
+        let key = sources.input_key(input, flags).ok()?;
+        Some(InputKey { store: self, key })
+    }
+
+    /// This check's entry for `package`, none when its key cannot be computed or when any source
+    /// file changed on disk since startup began, which leaves the check uncached
     pub(crate) fn keyed<'s>(
         &'s self,
         input: &CompilerInput<'_>,
         flags: CompileOptions,
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
-        let key = key::Sources::read(&self.spec, &self.cfg, &self.options)
-            .ok()?
-            .key(input, flags, package)
-            .ok()?;
+        self.input_key(input, flags)?.bind(input, package)
+    }
+}
+
+/// One check's pre-compile cache key, computed once from its verified pre-startup sources and
+/// startup input so a warm JIT cache hit can skip racing tier 0 and later bind the compiled
+/// package without rereading the source files
+pub(crate) struct InputKey<'s> {
+    store: &'s Store,
+    key: Key,
+}
+
+impl<'s> InputKey<'s> {
+    /// Whether the code cache already holds a regular `.wscode` image for this key
+    pub(crate) fn has_cached_image(&self) -> bool {
+        if !self.store.limits.keeps_images() {
+            return false;
+        }
+        let Ok(_lock) = lock(&self.store.root, false) else {
+            return false;
+        };
+        let code = CacheDir::under(&self.store.root, "v1/code");
+        code.open_regular(format!("{}.wscode", self.key)).is_ok()
+    }
+
+    /// Binds this pre-compile key to `package` once it is verified against `input`, reusing
+    /// the key without rereading source files
+    pub(crate) fn bind<'p>(
+        self,
+        input: &CompilerInput<'_>,
+        package: &'p CompiledPackage,
+    ) -> Option<Keyed<'p>>
+    where
+        's: 'p,
+    {
+        if package.startup() != input.identity {
+            return None;
+        }
+        let module = package.lir()?;
+        let runner_key = key::package_key(&self.key, package);
         Some(Keyed {
-            store: self,
-            key,
-            module: package.lir()?,
+            store: self.store,
+            code_key: self.key,
+            runner_key,
+            module,
         })
     }
 }
@@ -271,11 +343,14 @@ pub(crate) struct CodeUse {
     pub(crate) dir: PathBuf,
 }
 
-/// One check's compiled package under its cache key
+/// One check's compiled package under its cache keys
 pub(crate) struct Keyed<'s> {
     module: &'s VerifiedModule,
     store: &'s Store,
-    key: Key,
+    /// Pre-compile key for JIT `.wscode` images (verified against `module` on decode)
+    code_key: Key,
+    /// Package-bound key for cached rustc runners
+    runner_key: Key,
 }
 
 /// The area cached rustc runners live in, one directory per key
@@ -295,13 +370,13 @@ impl Keyed<'_> {
         if !store.limits.keeps_images() {
             return None;
         }
-        let artifact = hit(&store.root, &self.key, self.module).ok()??;
+        let artifact = hit(&store.root, &self.code_key, self.module).ok()??;
         Some((artifact, self.image_use(true)))
     }
 
     fn image_use(&self, hit: bool) -> CodeUse {
         CodeUse {
-            key: self.key.clone(),
+            key: self.code_key.clone(),
             hit,
             dir: CacheDir::under(&self.store.root, "v1/code").path(),
         }
@@ -315,7 +390,7 @@ impl Keyed<'_> {
             return None;
         }
         let (artifact, hit) =
-            cached_image(&store.root, &self.key, self.module, store.limits).ok()?;
+            cached_image(&store.root, &self.code_key, self.module, store.limits).ok()?;
         Some((artifact, self.image_use(hit)))
     }
 
@@ -330,12 +405,12 @@ impl Keyed<'_> {
     pub(crate) fn runner(&self, source: &rustc::Source) -> Result<HeldRunner<'_>> {
         let store = self.store;
         let guard = lock(&store.root, false)?;
-        let name = self.key.to_string();
+        let name = self.runner_key.to_string();
         let dir = CacheDir::under(&store.root, Path::new(MODELS).join(&name));
         let exe = format!("runner{}", std::env::consts::EXE_SUFFIX);
         let marker = format!("warpspec-model\n{name}\n");
         let code = |hit| CodeUse {
-            key: self.key.clone(),
+            key: self.runner_key.clone(),
             hit,
             dir: dir.path(),
         };
@@ -350,8 +425,9 @@ impl Keyed<'_> {
         let stamped = || {
             read_text(&dir, MODEL_MARKER).is_some_and(|m| m == marker)
                 && read_bytes(&dir, &exe).is_some_and(|bytes| {
-                    read_text(&dir, RUNNER_STAMP)
-                        .is_some_and(|s| s == runner_stamp(&self.key, source.label(), &bytes))
+                    read_text(&dir, RUNNER_STAMP).is_some_and(|s| {
+                        s == runner_stamp(&self.runner_key, source.label(), &bytes)
+                    })
                 })
         };
         if stamped() {
@@ -383,7 +459,7 @@ impl Keyed<'_> {
                     read_bytes(&dir, &exe).ok_or_else(|| eyre!("read the cached runner"))?;
                 dir.write_atomic(
                     RUNNER_STAMP,
-                    runner_stamp(&self.key, source.label(), &bytes).as_bytes(),
+                    runner_stamp(&self.runner_key, source.label(), &bytes).as_bytes(),
                     Replace::Any,
                 )?;
                 Ok(path.clone())
@@ -600,6 +676,7 @@ mod tests {
             spec: PathBuf::new(),
             cfg: PathBuf::new(),
             options: Default::default(),
+            initial_digest: None,
             limits: Limits::new(Some(CacheLimit::Bytes(0)), None),
         };
         assert!(store.cuda_session(CudaCompiler::DirectPtx).is_none());
@@ -634,5 +711,74 @@ mod tests {
             .unwrap();
         session.written();
         assert!(eviction::scan(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mid_run_source_edit_disables_cache_keys_without_failing_in_memory_compile() {
+        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tla = root.join("M.tla");
+        let cfg = root.join("M.cfg");
+        let original = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 2) % 10\nInv == x # 5\n====\n";
+        let edited = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 5) % 10\nInv == x # 5\n====\n";
+        std::fs::write(&tla, original).unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+        let pinned = crate::install::Pinned::acquire().unwrap();
+        let cache = crate::request::Cache {
+            policy: CachePolicy::Directory {
+                dir: root.join("cache"),
+                dir_origin: crate::request::CacheOrigin::Flag,
+                limit: None,
+            },
+            code_limit: None,
+        };
+        let store = Store::for_model(&tla, &cfg, &Options::default(), &cache, &pinned)
+            .unwrap()
+            .expect("cache enabled");
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Options::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+
+                // unchanged sources produce both pre-compile and package-bound keys
+                assert!(store.input_key(&input, CompileOptions::default()).is_some());
+                assert!(
+                    store
+                        .keyed(&input, CompileOptions::default(), &package)
+                        .is_some()
+                );
+
+                // modifying the spec mid-run disables cache reads and writes for this run
+                std::fs::write(&tla, edited).unwrap();
+                assert!(store.input_key(&input, CompileOptions::default()).is_none());
+                assert!(
+                    store
+                        .keyed(&input, CompileOptions::default(), &package)
+                        .is_none()
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

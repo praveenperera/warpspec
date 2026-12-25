@@ -88,6 +88,18 @@ fn check(cfg: &str, args: &[&str], cuda: Option<&str>, exit: i32) -> Value {
     )
 }
 
+fn stopped_totals(r: &Value) -> &Value {
+    assert!(
+        r["stats"].is_null(),
+        "stopped BFS search must leave stats null: {r}"
+    );
+    if r["cpu_backend"] == "interp" {
+        &r["stopped_bfs"]
+    } else {
+        &r["compiled_bfs"]
+    }
+}
+
 fn cut(args: &[&str], cuda: Option<&str>, backend: &str, cpu: Option<&str>) {
     for (cfg, property, distinct) in [
         ("", "", 3),
@@ -106,15 +118,17 @@ fn cut(args: &[&str], cuda: Option<&str>, backend: &str, cpu: Option<&str>) {
         } else {
             assert!(r["device"].is_null());
         }
-        assert_eq!(r["stats"]["distinct"], distinct);
         if pass {
             assert_eq!(r["result"], "ok");
+            assert_eq!(r["stats"]["distinct"], distinct);
             assert_eq!(r["stats"]["generated"], 4);
             assert_eq!(r["stats"]["depth"], 3);
             assert!(r["trace"].is_null());
         } else {
+            let totals = stopped_totals(&r);
             assert_eq!(r["result"], "violation");
-            assert_eq!(r["stats"]["generated"], 3);
+            assert_eq!(totals["distinct"], distinct, "{r}");
+            assert_eq!(totals["generated"], 3, "{r}");
             assert_eq!(r["violation"]["property"], property);
             let rows = r["trace"].as_array().unwrap();
             assert_eq!(
@@ -143,8 +157,9 @@ fn forced_cpu_runners() {
     assert_eq!(interp["cpu_backend"], "interp", "{interp}");
     assert_eq!(interp["result"], "error", "{interp}");
     assert!(interp["gpu_ineligible"].is_null(), "{interp}");
-    assert_eq!(interp["stats"]["generated"], 3, "{interp}");
-    assert_eq!(interp["stats"]["distinct"], 2, "{interp}");
+    let interp_totals = stopped_totals(&interp);
+    assert_eq!(interp_totals["generated"], 3, "{interp}");
+    assert_eq!(interp_totals["distinct"], 2, "{interp}");
     let rows = interp["trace"].as_array().unwrap();
     assert_eq!(
         rows.iter()
@@ -212,8 +227,9 @@ fn check_unsupported_gpu_evidence_falls_back_to_tlc(cuda: Option<&str>) {
         auto_c["gpu_ineligible"]["outcome"], "cpu_fallback",
         "{auto_c}"
     );
-    assert_eq!(auto_c["stats"]["generated"], 3, "{auto_c}");
-    assert_eq!(auto_c["stats"]["distinct"], 2, "{auto_c}");
+    let auto_c_totals = stopped_totals(&auto_c);
+    assert_eq!(auto_c_totals["generated"], 3, "{auto_c}");
+    assert_eq!(auto_c_totals["distinct"], 2, "{auto_c}");
     assert_eq!(
         auto_c["trace"]
             .as_array()
@@ -256,9 +272,10 @@ Inv == 1 \\div (1 - x) > 0
         auto_i["gpu_ineligible"]["outcome"], "cpu_fallback",
         "{auto_i}"
     );
-    assert_eq!(auto_i["stats"]["generated"], 2, "{auto_i}");
-    assert_eq!(auto_i["stats"]["distinct"], 2, "{auto_i}");
-    assert_eq!(auto_i["stats"]["depth"], 2, "{auto_i}");
+    let auto_i_totals = stopped_totals(&auto_i);
+    assert_eq!(auto_i_totals["generated"], 2, "{auto_i}");
+    assert_eq!(auto_i_totals["distinct"], 2, "{auto_i}");
+    assert_eq!(auto_i_totals["depth"], 2, "{auto_i}");
     assert_eq!(
         auto_i["trace"]
             .as_array()
@@ -303,9 +320,10 @@ Next == x < 2 /\\ x' = x + 1
         auto_u["gpu_ineligible"]["outcome"], "cpu_fallback",
         "{auto_u}"
     );
-    assert_eq!(auto_u["stats"]["generated"], 2, "{auto_u}");
-    assert_eq!(auto_u["stats"]["distinct"], 1, "{auto_u}");
-    assert_eq!(auto_u["stats"]["depth"], 1, "{auto_u}");
+    let auto_u_totals = stopped_totals(&auto_u);
+    assert_eq!(auto_u_totals["generated"], 2, "{auto_u}");
+    assert_eq!(auto_u_totals["distinct"], 1, "{auto_u}");
+    assert_eq!(auto_u_totals["depth"], 1, "{auto_u}");
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -437,12 +455,33 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
 
 #[test]
 fn forced_refusal_and_automatic_fallback() {
-    for (cfg, extra, kind) in [
-        ("", &["--slots", "1024"][..], "mode"),
-        ("INVARIANT Inv\nPROPERTY Live", &[], "liveness"),
-    ] {
-        let r = check(cfg, &[&["--gpu"], extra].concat(), None, 1);
-        assert_eq!(r["result"], "stopped");
+    let check_with_gpu_env = |cfg: &str, args: &[&str], no_gpu: bool, exit: i32| -> Value {
+        let dir = fixture(cfg);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.current_dir(dir.path())
+            .args(["check", "Cut.tla", "--json"])
+            .args(args)
+            .env("WARPSPEC_TIER0", "off")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_CUDA_BACKEND");
+        if no_gpu {
+            cmd.env("WARPSPEC_NO_GPU", "1");
+        } else {
+            cmd.env_remove("WARPSPEC_NO_GPU");
+        }
+        let out = cmd.output().unwrap();
+        let r: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert_eq!(out.status.code(), Some(exit), "{cmd:?}: {r}");
+        assert_eq!(r["exit_code"], exit);
+        r
+    };
+
+    // mode flags exclude the GPU before hardware probing in both forced and automatic modes,
+    // with or without a usable GPU
+    for no_gpu in [false, true] {
+        let r = check_with_gpu_env("", &["--gpu", "--slots", "1024"], no_gpu, 1);
+        assert_eq!(r["result"], "stopped", "{r}");
         for key in [
             "backend",
             "cpu_backend",
@@ -454,40 +493,102 @@ fn forced_refusal_and_automatic_fallback() {
         ] {
             assert!(r[key].is_null(), "{r}");
         }
-        assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
-        assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], kind, "{r}");
-        let fallback = check(cfg, extra, None, if cfg.is_empty() { 0 } else { 12 });
-        assert_eq!(fallback["backend"], "cpu");
+        assert_eq!(r["gpu_ineligible"]["outcome"], "refused", "{r}");
+        assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "mode", "{r}");
+
+        let fallback = check_with_gpu_env("", &["--slots", "1024"], no_gpu, 0);
+        assert_eq!(fallback["backend"], "cpu", "{fallback}");
+        assert_eq!(fallback["cpu_backend"], "jit", "{fallback}");
         assert_eq!(
-            fallback["cpu_backend"],
-            if cfg.is_empty() { "jit" } else { "interp" }
+            fallback["gpu_ineligible"]["outcome"], "cpu_fallback",
+            "{fallback}"
         );
-        assert_eq!(fallback["gpu_ineligible"]["outcome"], "cpu_fallback");
         assert_eq!(
             fallback["gpu_ineligible"]["blockers"],
             r["gpu_ineligible"]["blockers"]
         );
-        if cfg.is_empty() {
-            assert_eq!(fallback["result"], "ok", "{fallback}");
-            assert_eq!(fallback["stats"]["generated"], 4, "{fallback}");
-            assert_eq!(fallback["stats"]["distinct"], 3, "{fallback}");
-            assert_eq!(fallback["stats"]["depth"], 3, "{fallback}");
-        } else {
-            assert_eq!(fallback["result"], "violation", "{fallback}");
-            assert_eq!(fallback["violation"]["property"], "Inv", "{fallback}");
-            assert_eq!(fallback["stats"]["generated"], 3, "{fallback}");
-            assert_eq!(fallback["stats"]["distinct"], 3, "{fallback}");
-            assert_eq!(fallback["stats"]["depth"], 3, "{fallback}");
-            assert_eq!(
-                fallback["trace"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| row["vars"]["x"].as_u64().unwrap())
-                    .collect::<Vec<_>>(),
-                [0, 1, 2]
-            );
-        }
+        assert_eq!(fallback["result"], "ok", "{fallback}");
+        assert_eq!(fallback["stats"]["generated"], 4, "{fallback}");
+        assert_eq!(fallback["stats"]["distinct"], 3, "{fallback}");
+        assert_eq!(fallback["stats"]["depth"], 3, "{fallback}");
+    }
+
+    // compile-time GPU blocker (VIEW + temporal PROPERTY):
+    // - forced --gpu compiles before probing hardware, so it always reports "liveness"
+    // - automatic mode probes hardware before GPU compilation, so without a GPU it reports
+    //   "device" instead of compiling for GPU, and with a GPU it reports "liveness"
+    let cfg = "VIEW Show\nPROPERTY Live";
+    let forced_no_gpu = check_with_gpu_env(cfg, &["--gpu"], true, 1);
+    assert_eq!(forced_no_gpu["result"], "stopped", "{forced_no_gpu}");
+    assert_eq!(
+        forced_no_gpu["gpu_ineligible"]["outcome"], "refused",
+        "{forced_no_gpu}"
+    );
+    assert_eq!(
+        forced_no_gpu["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+        "{forced_no_gpu}"
+    );
+
+    let auto_no_gpu = check_with_gpu_env(cfg, &[], true, 13);
+    assert_eq!(auto_no_gpu["backend"], "cpu", "{auto_no_gpu}");
+    assert_eq!(auto_no_gpu["result"], "violation", "{auto_no_gpu}");
+    assert_eq!(
+        auto_no_gpu["violation"]["property"], "Live",
+        "{auto_no_gpu}"
+    );
+    assert_eq!(
+        auto_no_gpu["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{auto_no_gpu}"
+    );
+    assert_eq!(
+        auto_no_gpu["gpu_ineligible"]["blockers"][0]["kind"], "device",
+        "{auto_no_gpu}"
+    );
+    assert_eq!(
+        auto_no_gpu["gpu_ineligible"]["blockers"][0]["subject"]["name"], "WARPSPEC_NO_GPU",
+        "{auto_no_gpu}"
+    );
+
+    let forced_default = check_with_gpu_env(cfg, &["--gpu"], false, 1);
+    assert_eq!(forced_default["result"], "stopped", "{forced_default}");
+    assert_eq!(
+        forced_default["gpu_ineligible"]["outcome"], "refused",
+        "{forced_default}"
+    );
+    assert_eq!(
+        forced_default["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+        "{forced_default}"
+    );
+
+    let auto_default = check_with_gpu_env(cfg, &[], false, 13);
+    assert_eq!(auto_default["backend"], "cpu", "{auto_default}");
+    assert_eq!(auto_default["result"], "violation", "{auto_default}");
+    assert_eq!(
+        auto_default["violation"]["property"], "Live",
+        "{auto_default}"
+    );
+    assert_eq!(
+        auto_default["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{auto_default}"
+    );
+    let auto_kind = auto_default["gpu_ineligible"]["blockers"][0]["kind"]
+        .as_str()
+        .expect("blocker kind");
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        // Apple silicon has a usable Metal GPU, so automatic mode proceeds to GPU compile and
+        // reports the same liveness blocker as forced --gpu
+        assert_eq!(auto_kind, "liveness", "{auto_default}");
+        assert_eq!(
+            auto_default["gpu_ineligible"]["blockers"],
+            forced_default["gpu_ineligible"]["blockers"]
+        );
+    }
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
+        // on hosts with a usable CUDA GPU automatic mode reports "liveness"; without one it
+        // probes hardware first and falls back with "device"
+        assert!(matches!(auto_kind, "liveness" | "device"), "{auto_default}");
     }
 }
 

@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::{fs, process::Command};
+use warpspec_cranelift::wscode::Artifact;
 
 #[test]
 fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
@@ -178,4 +179,127 @@ fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
     assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 1);
     assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
     assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
+}
+
+#[test]
+fn format_14_module_digest_rejects_stale_wscode_with_identical_metadata() {
+    use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let tla = root.join("M.tla");
+    let cfg = root.join("M.cfg");
+    let passing = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 2) % 10
+Inv == x # 5
+====
+";
+    let violating = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 5) % 10
+Inv == x # 5
+====
+";
+    fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+    let compile_module = |body: &str| {
+        fs::write(&tla, body).unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig::recorded(Options::default(), Default::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                let module = package.lir().expect("verdict LIR");
+                Ok((
+                    module.meta.clone(),
+                    module.intern.clone(),
+                    warpspec_lir::wire::module_digest(module.module()).unwrap(),
+                ))
+            },
+        )
+        .unwrap()
+    };
+
+    // confirm the two specs share identical state metadata, layout, names, initial states and
+    // actions, differing only in their compiled function bodies (module_digest)
+    let (meta_pass, intern_pass, digest_pass) = compile_module(passing);
+    let (meta_fail, intern_fail, digest_fail) = compile_module(violating);
+    assert_eq!(meta_pass, meta_fail);
+    assert_eq!(intern_pass, intern_fail);
+    assert_ne!(digest_pass, digest_fail);
+
+    let check = |body: &str| {
+        fs::write(&tla, body).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args(["check", "M.tla", "M.cfg", "--cpu-backend", "jit", "--json"])
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    let (exit, first) = check(passing);
+    assert_eq!(exit, Some(0), "{first}");
+    assert_eq!(first["result"], "ok", "{first}");
+    assert_eq!(first["stats"]["distinct"], 5, "{first}");
+    assert_eq!(first["cache"]["hit"], false, "{first}");
+    let key_pass = first["cache"]["key"].as_str().unwrap().to_owned();
+    let bytes_pass = fs::read(cache.join(format!("v1/code/{key_pass}.wscode"))).unwrap();
+    // SAFETY: decoded from the `.wscode` image this same binary just wrote
+    let artifact_pass = unsafe { Artifact::decode(&bytes_pass, key_pass.as_bytes()) }.unwrap();
+
+    let (exit, second) = check(violating);
+    assert_eq!(exit, Some(12), "{second}");
+    assert_eq!(second["result"], "violation", "{second}");
+    assert_eq!(second["violation"]["property"], "Inv", "{second}");
+    assert_eq!(second["cache"]["hit"], false, "{second}");
+    let key_fail = second["cache"]["key"].as_str().unwrap().to_owned();
+    assert_ne!(key_pass, key_fail);
+
+    // place the passing spec's compiled artifact under the violating spec's cache key with a
+    // valid frame, key, target and checksum so only Format 14's module_digest distinguishes it
+    let forged = artifact_pass.encode(key_fail.as_bytes()).unwrap();
+    // SAFETY: re-encoded from the artifact this same binary just decoded
+    assert!(unsafe { Artifact::decode(&forged, key_fail.as_bytes()) }.is_ok());
+    fs::write(cache.join(format!("v1/code/{key_fail}.wscode")), &forged).unwrap();
+
+    // Keyed::cached() must refuse the stale image on module_digest mismatch and report the
+    // violation instead of returning the cached passing model's verdict
+    let (exit, rechecked) = check(violating);
+    assert_eq!(exit, Some(12), "{rechecked}");
+    assert_eq!(rechecked["result"], "violation", "{rechecked}");
+    assert_eq!(rechecked["violation"]["property"], "Inv", "{rechecked}");
+    assert_eq!(rechecked["cache"]["hit"], false, "{rechecked}");
+    assert_eq!(rechecked["trace"][1]["vars"]["x"], 5, "{rechecked}");
+
+    // the rebuilt violating image is now cached and hits cleanly
+    let (exit, warm) = check(violating);
+    assert_eq!(exit, Some(12), "{warm}");
+    assert_eq!(warm["result"], "violation", "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
 }

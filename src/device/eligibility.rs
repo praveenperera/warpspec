@@ -1,5 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CpuOnly, Path, Plan, execute};
+use super::{CpuOnly, Path, Plan, deadline_fallback, execute, tier0};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -15,6 +15,8 @@ use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimSto
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
+    EffectGrant,
+    control::{ControlledError, Halt},
 };
 use warpspec_interp::{
     BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput, LiveEffects,
@@ -177,6 +179,10 @@ fn refuse(backend: Platform, why: Blocker, stage: Stage, output: &mut report::Ou
 
 enum Attempt<T> {
     Claim(T),
+    /// Tier 0's probe answered or disputed the check while compiling
+    Answered(Box<tier0::Settled>),
+    /// Automatic compilation exceeded its time ceiling while tier 0 is still running
+    Deadline,
     /// An option, the device or the search refused the check
     Declined(Blocker),
     /// The model has no GPU search, found before a device ran any of its code
@@ -196,6 +202,14 @@ fn settle_attempt<S, T>(
 ) -> Result<report::Completion, Stop> {
     let (why, stage) = match attempt {
         Attempt::Claim(claim) => return on_claim(state, claim),
+        Attempt::Answered(settled) => return *settled,
+        Attempt::Deadline => {
+            return Err(Stop::Fault(if forced {
+                "forced GPU compilation stopped on a deadline".into()
+            } else {
+                "GPU compilation stopped on a deadline outside dispatch".into()
+            }));
+        }
         Attempt::Damaged(message) => return Ok(report::Completion::RunnerFault(message)),
         Attempt::Declined(why) => (why, Stage::Run),
         Attempt::Uncompiled(why) => (why, Stage::Compile),
@@ -318,6 +332,8 @@ pub(super) fn dispatch_walks<'a>(
         Attempt::Claim(w) => ready
             .accept_walk(&w.bound, &package, w.init_generated, w.claim)
             .map(report::Completion::finished),
+        Attempt::Answered(settled) => *settled,
+        Attempt::Deadline => unanswered(Attempt::Deadline, ready, output),
         Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
         Attempt::Uncompiled(why) => unanswered(Attempt::Uncompiled(why), ready, output),
         Attempt::Damaged(message) => unanswered(Attempt::Damaged(message), ready, output),
@@ -464,6 +480,62 @@ fn compiled<T>(
     Ok(package)
 }
 
+fn compiled_under<T>(
+    input: &CompilerInput<'_>,
+    opts: CompileOptions,
+    tier0: &mut tier0::Race,
+    deadline: Option<Instant>,
+    output: &mut report::Output,
+) -> Result<CompiledPackage, Attempt<T>> {
+    let generating = Instant::now();
+    let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
+    let compiled = pipeline::compile_under(input, opts, &watch);
+    if let Some(settled) = watch.into_settled() {
+        return Err(Attempt::Answered(Box::new(settled)));
+    }
+    let package = match compiled {
+        Ok(package) => package,
+        Err(ControlledError::Halted(Halt::Answered)) => {
+            return Err(Attempt::Damaged(
+                "compilation halted as answered without a tier-0 answer".into(),
+            ));
+        }
+        Err(ControlledError::Halted(Halt::Deadline)) => return Err(Attempt::Deadline),
+        Err(ControlledError::Lower(error)) => {
+            return Err(match super::lower_decline(error) {
+                Ok(reason) => Attempt::Uncompiled(compile_error(reason)),
+                Err(stop) => Attempt::Damaged(stop.message().into_owned()),
+            });
+        }
+    };
+    output.generated(&package, generating.elapsed());
+    Ok(package)
+}
+
+/// Whether the code cache already holds a warm CPU `.wscode` image for this check
+fn has_warm_cpu_image(
+    ready: &ReadyRun<'_, LiveEffects>,
+    opts: CompileOptions,
+    cache: Option<&crate::cache::Store>,
+) -> bool {
+    let Some(store) = cache else {
+        return false;
+    };
+    if !store.keeps_images() || !store.has_code_dir() {
+        return false;
+    }
+    let Ok(snap) = ready.snapshot() else {
+        return false;
+    };
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let Ok(input) = snap.compiler_input(request) else {
+        return false;
+    };
+    store
+        .input_key(&input, opts)
+        .is_some_and(|key| key.has_cached_image())
+}
+
 pub(super) fn dispatch(
     ready: ReadyRun<'_, LiveEffects>,
     selection: Selection,
@@ -481,21 +553,61 @@ pub(super) fn dispatch(
         Attempt::Declined(cpu_only(flag))
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(live_spill())
+    } else if !forced && ready.prove_unused::<warpspec_interp::Registers>().is_none() {
+        Attempt::Uncompiled(finalizer_registers())
+    } else if !forced
+        && ready
+            .prove_unused::<warpspec_interp::SeenStates>()
+            .is_none()
+    {
+        Attempt::Uncompiled(finalizer_seen_states())
+    } else if !forced && let Some(why) = no_gpu_env() {
+        Attempt::Declined(why)
     } else {
-        attempt(&ready, target(cuda), opts, &mut engines, output)
+        // a warm CPU .wscode image gives up the tier-0 probe before GPU or CPU compilation starts
+        // so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS to degrade to the interpreter
+        if !forced && engines.tier0.is_running() && has_warm_cpu_image(&ready, opts, engines.cache)
+        {
+            engines.tier0.give_up();
+        }
+        if !forced && let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
+            Attempt::Answered(Box::new(settled))
+        } else if !forced && let Err(why) = probe_device(backend) {
+            Attempt::Declined(why)
+        } else {
+            attempt(
+                &ready,
+                target(cuda),
+                forced,
+                opts,
+                plan,
+                &mut engines,
+                output,
+            )
+        }
     };
-    settle_attempt(
-        outcome,
-        ready,
-        backend,
-        forced,
-        output,
-        |ready, claim| {
-            let (run, verified) = ready.accept_claim(claim)?;
-            Ok(report::Completion::finished(run.finish(verified)?))
-        },
-        |ready, output| execute(ready, Cpu::Auto, plan, opts, engines, output),
-    )
+    match outcome {
+        Attempt::Deadline => {
+            if forced {
+                return Err(Stop::Fault(
+                    "forced GPU compilation stopped on a deadline".into(),
+                ));
+            }
+            deadline_fallback(ready, plan, engines.tier0, output)
+        }
+        other => settle_attempt(
+            other,
+            ready,
+            backend,
+            forced,
+            output,
+            |ready, claim| {
+                let (run, verified) = ready.accept_claim(claim)?;
+                Ok(report::Completion::finished(run.finish(verified)?))
+            },
+            |ready, output| execute(ready, Cpu::Auto, plan, opts, engines, output),
+        ),
+    }
 }
 
 pub(super) fn unsupported(why: impl ToString) -> Blocker {
@@ -601,7 +713,9 @@ pub(super) fn constraint_names(
 fn attempt<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
+    forced: bool,
     opts: CompileOptions,
+    plan: &Plan,
     engines: &mut super::Engines<'_>,
     output: &mut report::Output,
 ) -> Attempt<BoundClaim<'a>> {
@@ -624,7 +738,10 @@ fn attempt<'a>(
         Ok(c) => c,
         Err(b) => return Attempt::Uncompiled(b),
     };
-    let package = match compiled(&input, opts, output) {
+    let deadline = (!forced && plan.needs_compiled().is_none())
+        .then_some(engines.compile_deadline)
+        .flatten();
+    let package = match compiled_under(&input, opts, engines.tier0, deadline, output) {
         Ok(package) => package,
         Err(attempt) => return attempt,
     };
@@ -643,7 +760,10 @@ fn attempt<'a>(
         Ok(req) => req,
         Err(e) => return Attempt::Damaged(e.message().into_owned()),
     };
-    // the GPU takes the check from here, so tier 0's probe stops searching beside it
+    if let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
+        return Attempt::Answered(Box::new(settled));
+    }
+    // GPU kernel build and search take the check from here, so tier 0's probe stops beside it
     let starts = |output: &mut report::Output| engines.tier0.promote(output);
     let cache = engines.cache;
     let claim = match on_device(
@@ -958,6 +1078,7 @@ mod tests {
                         let engines = crate::dispatch::Engines {
                             cache: None,
                             tier0: &mut race,
+                            compile_deadline: None,
                         };
                         settle_attempt(
                             classify_device_stop::<()>(DeviceStop::Evidence(

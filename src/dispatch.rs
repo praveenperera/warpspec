@@ -23,7 +23,10 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
-    EffectGrant, lower::LowerError, types::GenerationLimit,
+    EffectGrant,
+    control::{ControlledError, Halt},
+    lower::LowerError,
+    types::GenerationLimit,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -146,12 +149,14 @@ impl Plan {
 
     /// Whether an effect-free run of the interpreter beside this check can answer in its
     /// place: a breadth-first search with no file of the command's own to write, on storage
-    /// the interpreter has
+    /// the interpreter has, and with no user-requested compile budget that must stop the check
     fn probed(&self, r: &Request) -> bool {
         matches!(r.mode, Mode::Bfs)
             && self.graph.is_none()
             && r.dumps.traces().next().is_none()
             && self.needs_compiled().is_none()
+            && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
+            && r.compile.max_code_bytes.is_none()
     }
 }
 
@@ -443,9 +448,23 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     race.give_up();
                     return interpret(ready, &plan, None, &mut output);
                 }
+                let compile_deadline = matches!(
+                    r.backend,
+                    Backend::Automatic { cpu: Cpu::Auto, .. } | Backend::Cpu(Cpu::Auto)
+                )
+                .then(|| {
+                    (matches!(r.mode, Mode::Bfs)
+                        && plan.needs_compiled().is_none()
+                        && race.is_running())
+                    .then(|| tier0::compile_ceiling(&|key| std::env::var_os(key)))
+                    .flatten()
+                    .map(|ceiling| Instant::now() + ceiling)
+                })
+                .flatten();
                 let engines = Engines {
                     cache: cache.as_ref(),
                     tier0: &mut race,
+                    compile_deadline,
                 };
                 if plan.storage.checkpoint.active() {
                     let cpu = match r.backend {
@@ -488,12 +507,19 @@ pub(crate) mod eligibility;
 #[path = "tier0.rs"]
 pub(crate) mod tier0;
 
-/// What the CPU engines of one check share: its code cache and tier 0's probe
+/// What the CPU engines of one check share: its code cache, tier 0's probe and any shared
+/// compile-time deadline across GPU and CPU compilation
 pub(crate) struct Engines<'a> {
     pub(crate) cache: Option<&'a crate::cache::Store>,
     pub(crate) tier0: &'a mut tier0::Race,
+    pub(crate) compile_deadline: Option<Instant>,
 }
 
+/// Fallback reason when automatic compilation hits an explicit `WARPSPEC_COMPILE_MAX_MS`
+/// ceiling while tier 0 is still running
+const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
+
+#[derive(Clone)]
 pub(crate) enum Path {
     Device(crate::device::Backend, String),
     Compiled(Engine),
@@ -632,6 +658,22 @@ fn initial_only(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
+/// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline: waits for the already-running
+/// tier-0 probe to finish without cancelling it at the first progress report, and if the probe
+/// ends without a model answer, falls back directly to the interpreter without caching a
+/// decline or reporting unsupported
+fn deadline_fallback(
+    ready: ReadyRun<'_, LiveEffects>,
+    plan: &Plan,
+    tier0: &mut tier0::Race,
+    output: &mut report::Output,
+) -> Result<report::Completion, Stop> {
+    if let Some(settled) = tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
+        return settled;
+    }
+    interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output)
+}
+
 fn execute(
     ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
@@ -640,7 +682,11 @@ fn execute(
     engines: Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let Engines { cache, tier0 } = engines;
+    let Engines {
+        cache,
+        tier0,
+        compile_deadline,
+    } = engines;
     let policy = match cpu {
         Cpu::Interp => return interpret(ready, plan, None, output),
         // a compiled search hands its whole graph over once it ends, which costs memory for
@@ -683,10 +729,39 @@ fn execute(
         Ok(i) => i,
         Err(e) => return fallback(ready, e.to_string(), tier0, output),
     };
+    let engine = match policy {
+        Policy::PreferJit => Engine::Jit,
+        Policy::Require(engine) => engine,
+    };
+    let cache_key = cache.and_then(|store| store.input_key(&input, opts));
+    // a warm JIT cache entry skips racing tier 0 and runs the cached image directly
+    if matches!(engine, Engine::Jit)
+        && cache_key
+            .as_ref()
+            .is_some_and(crate::cache::InputKey::has_cached_image)
+    {
+        tier0.give_up();
+    }
+    let deadline = (policy.permits_fallback() && plan.needs_compiled().is_none())
+        .then_some(compile_deadline)
+        .flatten();
     let generating = Instant::now();
-    let mut package = match pipeline::compile(&input, opts) {
+    let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
+    let compiled = pipeline::compile_under(&input, opts, &watch);
+    if let Some(settled) = watch.into_settled() {
+        return settled;
+    }
+    let mut package = match compiled {
         Ok(p) => p,
-        Err(error) => match lower_decline(error)? {
+        Err(ControlledError::Halted(Halt::Answered)) => {
+            return Err(Stop::Fault(
+                "compilation halted as answered without a tier-0 answer".into(),
+            ));
+        }
+        Err(ControlledError::Halted(Halt::Deadline)) => {
+            return deadline_fallback(ready, plan, tier0, output);
+        }
+        Err(ControlledError::Lower(error)) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
             DeclineReason::InitialEvaluation => {
                 if let Some(why) = plan.needs_compiled() {
@@ -753,11 +828,7 @@ fn execute(
             .map_err(|e| Stop::Unsupported(e.to_string()))?,
         None => request,
     };
-    let engine = match policy {
-        Policy::PreferJit => Engine::Jit,
-        Policy::Require(engine) => engine,
-    };
-    let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
+    let keyed = cache_key.and_then(|key| key.bind(&input, &package));
     // a warm check searches at once; a cold one first gives tier 0 its head start
     let warm = match engine {
         Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
