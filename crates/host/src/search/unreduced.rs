@@ -66,7 +66,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
     let _mute = MuteGuard::enter::<P>();
     let spill = storage.live_spill()?;
     let mut recorder = Recorder::<P>::new_full_states(&spill)?;
-    let mut table = Visited::new_concrete::<P>(storage, Numbering::Numbered)?;
+    let mut table = Visited::new_concrete(storage, Numbering::Numbered)?;
     let mut states = Discovered::<P>::new(storage.state_spill().as_ref())?;
     let mut lineage = Lineage::new(storage.lineage_spill().as_ref())?;
 

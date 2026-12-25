@@ -282,7 +282,7 @@ impl Visited {
 
     /// A visited set keyed on raw concrete state words (without SYMMETRY canonicalization),
     /// for full-state temporal checks under SYMMETRY
-    pub(crate) fn new_concrete<P: Spec>(policy: &Storage, numbering: Numbering) -> Result<Self> {
+    pub(crate) fn new_concrete(policy: &Storage, numbering: Numbering) -> Result<Self> {
         let spill = policy.index_spill();
         let numbers = || match numbering {
             Numbering::Numbered => Hashed::new(START, numbering).map(Some),
