@@ -11,7 +11,7 @@ use crate::eval::env::{
     Binding, Closure, Env, LetFrom, destructure_slots, let_frame, lookup, push,
 };
 use crate::eval::filter::FilterSite;
-use crate::eval::function::{FunctionBuild, concrete_function};
+use crate::eval::function::{FunctionBuild, TlcFunctionForm, concrete_function};
 use crate::eval::lazy::Callable;
 use crate::eval::members::Members;
 use crate::eval::memo::clear_frame_cyclic_lambdas;
@@ -294,15 +294,31 @@ impl<'p> Machine<'p> {
             }
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
+                let recursive = self
+                    .function_helper(body, env, binds.len())
+                    .is_some_and(|helper| helper.recursive);
+                let tlc_form = if recursive {
+                    TlcFunctionForm::Lazy
+                } else {
+                    TlcFunctionForm::Eager
+                };
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path
                 // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
-                    return self.build_func_cons_eager(binds, &sets, body, env, cx, FunctionBuild::Construct(self.effects()));
+                    return self.build_func_cons_eager(
+                        binds,
+                        &sets,
+                        body,
+                        env,
+                        cx,
+                        FunctionBuild::Construct(self.effects()),
+                        tlc_form,
+                    );
                 }
-                self.build_func_cons(binds, &sets, body, env, cx)
+                self.build_func_cons(binds, &sets, body, env, cx, tlc_form)
             }
             ExprKind::FuncSet(d, r) => {
                 let d = self.eval(d, env, cx)?;

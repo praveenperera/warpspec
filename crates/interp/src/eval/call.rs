@@ -9,6 +9,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Closure, Env, lookup, push};
+use crate::eval::function::TlcFunctionForm;
 use crate::eval::lazy::Callable;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::{EntryState, RecursiveFunction};
@@ -45,9 +46,14 @@ impl<'p> Machine<'p> {
                         env: lenv,
                         state,
                     }) => {
-                        self.note_materialized_lazy_lambda();
-                        let v =
-                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                        let v = self.build_func_cons(
+                            binds,
+                            &sets,
+                            body,
+                            &lenv,
+                            state.context(cx),
+                            TlcFunctionForm::Lazy,
+                        )?;
                         memo.put(cx, &v);
                         return Ok(v);
                     }
@@ -74,9 +80,14 @@ impl<'p> Machine<'p> {
                             env: lenv,
                             state,
                         }) => {
-                            self.note_materialized_lazy_lambda();
-                            let v =
-                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                            let v = self.build_func_cons(
+                                binds,
+                                &sets,
+                                body,
+                                &lenv,
+                                state.context(cx),
+                                TlcFunctionForm::Lazy,
+                            )?;
                             memo.put(cx, &v);
                             return Ok(v);
                         }
@@ -135,6 +146,13 @@ impl<'p> Machine<'p> {
             // use `subst` / `state_memo` only when already cached; never force an uncached
             // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
+                if self.in_diagnostic() {
+                    let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
+                    if matches!(res, Callable::Lambda { .. }) {
+                        self.note_unbuilt_function();
+                    }
+                    return Ok(res);
+                }
                 if let Some(v) = memo.get(cx) {
                     return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
                 }
@@ -144,7 +162,9 @@ impl<'p> Machine<'p> {
                 }
                 return Ok(res);
             }
-            if let Some(memo) = &cache.state_memo {
+            if !self.in_diagnostic()
+                && let Some(memo) = &cache.state_memo
+            {
                 let key = match memo.get(self, op, cx)? {
                     Memoized::Hit(v) => {
                         return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
@@ -304,7 +324,9 @@ impl<'p> Machine<'p> {
             let mut ks = String::new();
             key.write_tla(&mut ks);
             let ppr_k = crate::formats::ppr(&ks);
-            if let Ok(fv) = self.build_func_cons(binds, &sets, body, &fenv, cx) {
+            if let Ok(fv) =
+                self.build_func_cons(binds, &sets, body, &fenv, cx, TlcFunctionForm::Lazy)
+            {
                 let mut fs = String::new();
                 fv.write_tla(&mut fs);
                 let ppr_f = crate::formats::ppr(&fs);
@@ -405,7 +427,14 @@ impl<'p> Machine<'p> {
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
-                return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
+                return self.build_func_cons(
+                    binds,
+                    &sets,
+                    body,
+                    &None,
+                    state.context(cx),
+                    TlcFunctionForm::Lazy,
+                );
             }
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
@@ -415,7 +444,9 @@ impl<'p> Machine<'p> {
                 memo.put(cx, &v);
                 return Ok(v);
             }
-            if let Some(memo) = &cache.state_memo {
+            if !self.in_diagnostic()
+                && let Some(memo) = &cache.state_memo
+            {
                 let key = match memo.get(self, op, cx)? {
                     Memoized::Hit(v) => return Ok(v),
                     Memoized::Miss(key) => key,

@@ -27,6 +27,14 @@ pub(super) enum FunctionBuild {
     Force,
 }
 
+/// Whether TLC builds this function eagerly as an unsourced `FcnRcdValue` or holds it lazily as
+/// a `FcnLambdaValue` whose domain may carry a source during diagnostic replay
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TlcFunctionForm {
+    Eager,
+    Lazy,
+}
+
 /// One deferred `EXCEPT` update on a lazy function (`FcnLambdaValue.excepts`)
 #[derive(Clone)]
 pub(crate) struct LazyExcept {
@@ -61,6 +69,7 @@ impl<'p> Machine<'p> {
         body: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
+        tlc_form: TlcFunctionForm,
     ) -> R<Value> {
         if !sets.iter().all(value::is_reducible) {
             let budget = self.budget();
@@ -99,10 +108,12 @@ impl<'p> Machine<'p> {
             env,
             cx,
             FunctionBuild::Construct(Effects::Deferred(Deferral::FunctionEntries)),
+            tlc_form,
         )
     }
 
     /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function value
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_func_cons_eager(
         &self,
         binds: &'p [Bind],
@@ -111,7 +122,11 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
         build: FunctionBuild,
+        tlc_form: TlcFunctionForm,
     ) -> R<Value> {
+        if tlc_form == TlcFunctionForm::Lazy {
+            self.note_unbuilt_function();
+        }
         let mut kv = Vec::new();
         let single = binds.len() == 1;
         let mut keys: Vec<Value> = Vec::new();

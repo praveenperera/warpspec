@@ -35,6 +35,15 @@ fn check_regress(spec: &str, cfg: &str) -> Result<Report, Stop> {
 }
 
 fn check_inline(name: &str, tla: &str, cfg: &str) -> Result<Report, Stop> {
+    check_inline_with_modules(name, tla, cfg, &[])
+}
+
+fn check_inline_with_modules(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    extras: &[(&str, &str)],
+) -> Result<Report, Stop> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec-interp-init-source-{name}-{}-{}",
         std::process::id(),
@@ -42,6 +51,9 @@ fn check_inline(name: &str, tla: &str, cfg: &str) -> Result<Report, Stop> {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
+    for (mod_name, mod_tla) in extras {
+        std::fs::write(dir.join(format!("{mod_name}.tla")), mod_tla).expect("write helper module");
+    }
     let spec_path = dir.join(format!("{name}.tla"));
     let cfg_path = dir.join(format!("{name}.cfg"));
     std::fs::write(&spec_path, tla).expect("write spec");
@@ -98,6 +110,16 @@ fn built_interval_and_string_domain_functions_stay_unsourced() {
         (
             "StringDomainFcnApp",
             "---- MODULE StringDomainFcnApp ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in {\"a\"} |-> 1] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f[\"b\"] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "ScalarCmpLazy",
+            "---- MODULE ScalarCmpLazy ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nInv == LET g == [i \\in {0} |-> x] IN g[0] = x /\\ x = g\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "ScalarCmpUnsortable",
+            "---- MODULE ScalarCmpUnsortable ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nInv == x = (([a |-> x] :> 0) @@ (<<1, 2>> :> 0))\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         ),
     ];
@@ -176,6 +198,26 @@ fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
             "---- MODULE CachedLazyArgExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nOp(g) == g[0] = x /\\ [g EXCEPT ![\"a\"] = 2] = g\nInv == Op([i \\in {0} |-> x])\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         ),
+        (
+            "RecFunExcept",
+            "---- MODULE RecFunExcept ----\nEXTENDS Integers\nVARIABLE x\nF[i \\in {0}] == IF i = 0 THEN x ELSE F[0]\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nInv == [F EXCEPT ![\"a\"] = 2] = F\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "LetRecFunExcept",
+            "---- MODULE LetRecFunExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nInv == LET F[i \\in {0}] == IF i = 0 THEN x ELSE F[0] IN [F EXCEPT ![\"a\"] = 2] = F\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "StateMemoApply",
+            "---- MODULE StateMemoApply ----\nEXTENDS Integers\nVARIABLES x, y\nr == [i \\in {0} |-> x]\nInit == x \\in {0, 1} /\\ y = 0\nNext == UNCHANGED <<x, y>>\nInv == r = r /\\ r[\"a\"] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "ConstraintRecFun",
+            "---- MODULE ConstraintRecFun ----\nEXTENDS Integers\nVARIABLES f, x\nF[i \\in {0}] == IF i = 0 THEN x ELSE F[0]\nInit == x \\in {0, 1} /\\ f = F\nNext == UNCHANGED <<f, x>>\nC == [f EXCEPT ![\"a\"] = 2] = f\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+        ),
     ];
     for (name, tla, cfg) in cases {
         let res = check_inline(name, tla, cfg);
@@ -187,4 +229,21 @@ fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
             "{name}: expected UnknownSource refusal, got {res:?}"
         );
     }
+
+    let subst_res = check_inline_with_modules(
+        "SubstLazyExcept",
+        "---- MODULE SubstLazyExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nI == INSTANCE Inner WITH r <- [i \\in {0} |-> x]\nInv == I!Use\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[(
+            "Inner",
+            "---- MODULE Inner ----\nEXTENDS Integers\nCONSTANT r\nUse == r[0] = 0 /\\ [r EXCEPT ![\"a\"] = 2] = r\n====\n",
+        )],
+    );
+    assert!(
+        matches!(
+            subst_res,
+            Err(Stop::Unsupported(ref msg)) if msg.contains("whose source the interpreter does not track")
+        ),
+        "SubstLazyExcept: expected UnknownSource refusal, got {subst_res:?}"
+    );
 }
