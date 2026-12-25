@@ -21,7 +21,7 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Admitted, node_id};
 use crate::check::verdict::Verdict;
-use crate::check::witness::claim::{Terminal, WireReplay};
+use crate::check::witness::claim::{ExpansionSource, Terminal, WireReplay};
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::Cursor;
 use crate::check::witness::words::replay_matches;
@@ -42,57 +42,80 @@ struct WitnessState {
 
 impl WireReplay {
     pub(in crate::check) fn stem(&self) -> R<Stem> {
-        let h = self.stopped_history()?;
-        let mut row = h.rows.len().checked_sub(1).ok_or_else(mismatch)?;
-        let mut states = Vec::new();
-        let mut edges = Vec::new();
-        let ordinal = loop {
-            // iterative deepening can expand a discovery in several rows
-            let id = usize::try_from(h.rows.get(row).ok_or_else(mismatch)?.parent)
-                .map_err(|_| mismatch())?;
-            match self.claim.discovery(id).ok_or_else(mismatch)? {
-                claim::Discovery::Root(i) => {
-                    states.push(self.decode(&h.roots[i].state)?);
-                    break i;
-                }
-                claim::Discovery::Successor {
-                    row: parent,
-                    emission,
-                } => {
-                    let step = &h.rows[parent].emissions[emission];
-                    states.push(self.decode(&step.candidate.state)?);
-                    edges.push(step.occurrence.clone());
-                    row = parent;
-                }
+        match self.stopped_source()? {
+            ExpansionSource::History(h) => {
+                let mut row = h.rows.len().checked_sub(1).ok_or_else(mismatch)?;
+                let mut states = Vec::new();
+                let mut edges = Vec::new();
+                let ordinal = loop {
+                    // iterative deepening can expand a discovery in several rows
+                    let id = usize::try_from(h.rows.get(row).ok_or_else(mismatch)?.parent)
+                        .map_err(|_| mismatch())?;
+                    match self.claim.discovery(id).ok_or_else(mismatch)? {
+                        claim::Discovery::Root(i) => {
+                            states.push(self.decode(&h.roots[i].state)?);
+                            break i;
+                        }
+                        claim::Discovery::Successor {
+                            row: parent,
+                            emission,
+                        } => {
+                            let step = &h.rows[parent].emissions[emission];
+                            states.push(self.decode(&step.candidate.state)?);
+                            edges.push(step.occurrence.clone());
+                            row = parent;
+                        }
+                    }
+                };
+                states.reverse();
+                edges.reverse();
+                Ok(Stem {
+                    ordinal,
+                    states,
+                    edges,
+                })
             }
-        };
-        states.reverse();
-        edges.reverse();
-        Ok(Stem {
-            ordinal,
-            states,
-            edges,
-        })
+            ExpansionSource::StopPath(sp) => {
+                let mut states = Vec::with_capacity(sp.steps.len() + 1);
+                states.push(self.decode(&sp.root_state)?);
+                let mut edges = Vec::with_capacity(sp.steps.len());
+                for step in &sp.steps {
+                    states.push(self.decode(&step.state)?);
+                    edges.push(step.occurrence.clone());
+                }
+                Ok(Stem {
+                    ordinal: usize::try_from(sp.root).map_err(|_| mismatch())?,
+                    states,
+                    edges,
+                })
+            }
+        }
     }
 
     pub(in crate::check) fn cycle<'p>(
         &self,
         s: &Search<'_, 'p, Claimed>,
         plan: &Plan<'p>,
-        exit: &claim::LassoExit,
+        source: ExpansionSource<'_>,
+        l: &claim::Lasso,
+        status: claim::TemporalStatus,
     ) -> R<(Verdict, LassoStates)> {
         use warpspec_tableau::product::{Literal, Site};
-        let l = &exit.lasso;
         let check = plan
             .checks
             .get(l.property.index as usize)
             .ok_or_else(mismatch)?;
         let t = &check.tableau;
         require(
-            exit.status == claim::TemporalStatus::Complete
-                && matches!(self.claim.unverified_totals(),ClosingTotals::Bfs(t) if t.finished())
+            status == claim::TemporalStatus::Complete
+                && matches!(self.claim.unverified_totals(), ClosingTotals::Bfs(t) if t.finished())
                 && l.property.name.as_str() == check.property
-                && exit.history.roots[l.initial as usize].admission == claim::Admission::New,
+                && match source {
+                    ExpansionSource::History(h) => {
+                        h.roots[l.initial as usize].admission == claim::Admission::New
+                    }
+                    ExpansionSource::StopPath(sp) => l.initial < sp.before.level.initial,
+                },
         )?;
         let close = usize::try_from(l.close_to).map_err(|_| mismatch())?;
         let mut ids = HashMap::new();
@@ -342,11 +365,11 @@ impl Search<'_, '_, Claimed> {
     }
 
     fn finite_path(&mut self) -> R<FinitePath> {
-        let Terminal::SafetyTemporal(exit) = self.evidence.0.terminal()? else {
+        let Terminal::SafetyTemporal { property, path, .. } = self.evidence.0.terminal()? else {
             return Err(mismatch());
         };
         // the walk below keeps states in the search the claim is held by
-        let (path, claimed) = (exit.path.clone(), exit.property.clone());
+        let (path, claimed) = (path.clone(), property.clone());
         // the live step reaches the sink through concrete successors, which a graph of views
         // does not keep
         require(self.prog.plan.view.is_none())?;

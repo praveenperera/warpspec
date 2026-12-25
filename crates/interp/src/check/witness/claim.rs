@@ -67,14 +67,45 @@ impl Lookups {
     }
 }
 
+/// Whether a stopped claim carries a complete history or a lineage stop path
+#[derive(Clone, Copy)]
+pub(in crate::check) enum ExpansionSource<'a> {
+    History(&'a claim::History),
+    StopPath(&'a claim::StopPath),
+}
+
+impl<'a> ExpansionSource<'a> {
+    pub(in crate::check) fn last_row(self) -> R<&'a claim::Expansion> {
+        match self {
+            Self::History(h) => h.rows.last().ok_or_else(mismatch),
+            Self::StopPath(sp) => Ok(&sp.last),
+        }
+    }
+}
+
 /// The terminal event, independent of whether earlier violations were enabled
 pub(in crate::check) enum Terminal<'a> {
     Pass(Option<&'a claim::History>),
     Init(&'a claim::InitExit),
-    Expansion(&'a claim::ExpansionExit),
-    TemporalNext(&'a claim::TemporalNextExit),
-    SafetyTemporal(&'a claim::FiniteTemporalExit),
-    Cycle(&'a claim::LassoExit),
+    Expansion {
+        source: ExpansionSource<'a>,
+        failure: &'a claim::ExpansionFault,
+        step: &'a Option<claim::StoppedStep>,
+    },
+    TemporalNext {
+        source: ExpansionSource<'a>,
+        raised: &'a claim::RaisedStep,
+    },
+    SafetyTemporal {
+        source: ExpansionSource<'a>,
+        property: &'a claim::Check,
+        path: &'a claim::Path,
+    },
+    Cycle {
+        source: ExpansionSource<'a>,
+        lasso: &'a claim::Lasso,
+        status: claim::TemporalStatus,
+    },
 }
 
 impl<'a> Terminal<'a> {
@@ -87,10 +118,44 @@ impl<'a> Terminal<'a> {
             SearchExit::Dfid(DfidExit::InitFailure(e))
             | SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
             SearchExit::Dfid(DfidExit::ExpansionFailure(e))
-            | SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
-            SearchExit::Bfs(BfsExit::TemporalNext(e)) => Ok(Self::TemporalNext(e)),
-            SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => Ok(Self::SafetyTemporal(e)),
-            SearchExit::Bfs(BfsExit::Lasso(e)) => Ok(Self::Cycle(e)),
+            | SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion {
+                source: ExpansionSource::History(&e.history),
+                failure: &e.failure,
+                step: &e.step,
+            }),
+            SearchExit::Bfs(BfsExit::ExpansionStop(e)) => Ok(Self::Expansion {
+                source: ExpansionSource::StopPath(&e.path),
+                failure: &e.failure,
+                step: &e.step,
+            }),
+            SearchExit::Bfs(BfsExit::TemporalNext(e)) => Ok(Self::TemporalNext {
+                source: ExpansionSource::History(&e.history),
+                raised: &e.raised,
+            }),
+            SearchExit::Bfs(BfsExit::TemporalNextStop(e)) => Ok(Self::TemporalNext {
+                source: ExpansionSource::StopPath(&e.path),
+                raised: &e.raised,
+            }),
+            SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => Ok(Self::SafetyTemporal {
+                source: ExpansionSource::History(&e.history),
+                property: &e.property,
+                path: &e.path,
+            }),
+            SearchExit::Bfs(BfsExit::SafetyTemporalStop(e)) => Ok(Self::SafetyTemporal {
+                source: ExpansionSource::StopPath(&e.stop),
+                property: &e.property,
+                path: &e.path,
+            }),
+            SearchExit::Bfs(BfsExit::Lasso(e)) => Ok(Self::Cycle {
+                source: ExpansionSource::History(&e.history),
+                lasso: &e.lasso,
+                status: e.status.clone(),
+            }),
+            SearchExit::Bfs(BfsExit::LassoStop(e)) => Ok(Self::Cycle {
+                source: ExpansionSource::StopPath(&e.stop),
+                lasso: &e.lasso,
+                status: e.status.clone(),
+            }),
             SearchExit::Continue(ContinueExit::Finished {
                 counts: FinishedCounts::Recorded(h),
                 ..
@@ -98,10 +163,25 @@ impl<'a> Terminal<'a> {
             SearchExit::Continue(ContinueExit::Interrupted { terminal, .. }) => {
                 match terminal.as_ref() {
                     FatalEvent::Init(e) => Ok(Self::Init(e)),
-                    FatalEvent::Expansion(e) => Ok(Self::Expansion(e)),
-                    FatalEvent::TemporalNext(e) => Ok(Self::TemporalNext(e)),
-                    FatalEvent::SafetyTemporal(e) => Ok(Self::SafetyTemporal(e)),
-                    FatalEvent::Lasso(e) => Ok(Self::Cycle(e)),
+                    FatalEvent::Expansion(e) => Ok(Self::Expansion {
+                        source: ExpansionSource::History(&e.history),
+                        failure: &e.failure,
+                        step: &e.step,
+                    }),
+                    FatalEvent::TemporalNext(e) => Ok(Self::TemporalNext {
+                        source: ExpansionSource::History(&e.history),
+                        raised: &e.raised,
+                    }),
+                    FatalEvent::SafetyTemporal(e) => Ok(Self::SafetyTemporal {
+                        source: ExpansionSource::History(&e.history),
+                        property: &e.property,
+                        path: &e.path,
+                    }),
+                    FatalEvent::Lasso(e) => Ok(Self::Cycle {
+                        source: ExpansionSource::History(&e.history),
+                        lasso: &e.lasso,
+                        status: e.status.clone(),
+                    }),
                 }
             }
             _ => Err(mismatch()),
@@ -171,13 +251,21 @@ impl WireReplay {
             for row in &h.rows {
                 for e in &row.emissions {
                     add(&e.candidate.state);
-                    if let claim::Admission::Recalled { representative, .. } =
-                        &e.candidate.admission
-                    {
-                        add(representative);
-                    }
                 }
             }
+        };
+        let stop_path = |sp: &claim::StopPath, add: &mut dyn FnMut(&[u64])| {
+            add(&sp.root_state);
+            for step in &sp.steps {
+                add(&step.state);
+            }
+            for e in &sp.last.emissions {
+                add(&e.candidate.state);
+            }
+        };
+        let source_states = |src: ExpansionSource<'_>, add: &mut dyn FnMut(&[u64])| match src {
+            ExpansionSource::History(h) => history(h, add),
+            ExpansionSource::StopPath(sp) => stop_path(sp, add),
         };
         let partial = |p: &claim::PartialState, add: &mut dyn FnMut(&[u64])| {
             if let Some(words) = p.words.iter().copied().collect::<Option<Vec<u64>>>() {
@@ -195,9 +283,11 @@ impl WireReplay {
                     partial(p, &mut add);
                 }
             }
-            Terminal::Expansion(e) => {
-                history(&e.history, &mut add);
-                match &e.failure {
+            Terminal::Expansion {
+                source, failure, ..
+            } => {
+                source_states(source, &mut add);
+                match failure {
                     claim::ExpansionFault::SuccessorUnassigned { state, .. } => {
                         partial(state, &mut add);
                     }
@@ -219,11 +309,17 @@ impl WireReplay {
                     | claim::ExpansionFault::Check(_) => {}
                 }
             }
-            Terminal::TemporalNext(e) => history(&e.history, &mut add),
-            Terminal::SafetyTemporal(e) => history(&e.history, &mut add),
-            Terminal::Cycle(e) => {
-                history(&e.history, &mut add);
-                for node in &e.lasso.nodes {
+            Terminal::TemporalNext { source, .. } => source_states(source, &mut add),
+            Terminal::SafetyTemporal { source, path, .. } => {
+                source_states(source, &mut add);
+                add(&path.initial.state);
+                for step in &path.steps {
+                    add(&step.state);
+                }
+            }
+            Terminal::Cycle { source, lasso, .. } => {
+                source_states(source, &mut add);
+                for node in &lasso.nodes {
                     add(&node.state);
                 }
             }
@@ -269,11 +365,39 @@ impl WireReplay {
         let terminal = w.terminal()?;
         let history = match terminal {
             Terminal::Pass(h) => h,
-            Terminal::Expansion(e) => Some(&e.history),
-            Terminal::TemporalNext(e) => Some(&e.history),
-            Terminal::SafetyTemporal(e) => Some(&e.history),
-            Terminal::Cycle(e) => Some(&e.history),
-            Terminal::Init(_) => None,
+            Terminal::Expansion {
+                source: ExpansionSource::History(h),
+                ..
+            }
+            | Terminal::TemporalNext {
+                source: ExpansionSource::History(h),
+                ..
+            }
+            | Terminal::SafetyTemporal {
+                source: ExpansionSource::History(h),
+                ..
+            }
+            | Terminal::Cycle {
+                source: ExpansionSource::History(h),
+                ..
+            } => Some(h),
+            Terminal::Init(_)
+            | Terminal::Expansion {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::TemporalNext {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::SafetyTemporal {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::Cycle {
+                source: ExpansionSource::StopPath(_),
+                ..
+            } => None,
         };
         if let SeenInput::Supplied(seen) = &lookups.seen {
             require(seen.len() as u64 == w.expected.distinct)?;
@@ -333,13 +457,41 @@ impl WireReplay {
         let decode = |words: &[u64]| self.decode(words);
         match self.terminal()? {
             Terminal::Pass(Some(h)) => graph.replay(m, h, false, decode)?,
-            Terminal::Expansion(e) => graph.replay(m, &e.history, true, decode)?,
+            Terminal::Expansion {
+                source: ExpansionSource::History(h),
+                ..
+            } => graph.replay(m, h, true, decode)?,
             // TLC's liveness step follows a whole row, so the row it stops on counts in full
-            Terminal::TemporalNext(e) => graph.replay(m, &e.history, false, decode)?,
-            Terminal::SafetyTemporal(e) => graph.replay(m, &e.history, false, decode)?,
-            Terminal::Cycle(e) => graph.replay(m, &e.history, false, decode)?,
+            Terminal::TemporalNext {
+                source: ExpansionSource::History(h),
+                ..
+            }
+            | Terminal::SafetyTemporal {
+                source: ExpansionSource::History(h),
+                ..
+            }
+            | Terminal::Cycle {
+                source: ExpansionSource::History(h),
+                ..
+            } => graph.replay(m, h, false, decode)?,
             Terminal::Init(_) => {}
-            Terminal::Pass(None) => {
+            Terminal::Pass(None)
+            | Terminal::Expansion {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::TemporalNext {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::SafetyTemporal {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::Cycle {
+                source: ExpansionSource::StopPath(_),
+                ..
+            } => {
                 return Err(Fault::Internal(
                     "a compiled search that recorded no state graph".into(),
                 ));
@@ -359,25 +511,46 @@ impl WireReplay {
     pub(in crate::check) fn history(&self) -> R<&claim::History> {
         match self.terminal()? {
             Terminal::Pass(Some(h)) => Ok(h),
-            Terminal::Expansion(_) | Terminal::TemporalNext(_) => self.stopped_history(),
+            Terminal::Expansion {
+                source: ExpansionSource::History(h),
+                ..
+            }
+            | Terminal::TemporalNext {
+                source: ExpansionSource::History(h),
+                ..
+            } => Ok(h),
             Terminal::Pass(None)
             | Terminal::Init(_)
-            | Terminal::SafetyTemporal(_)
-            | Terminal::Cycle(_) => Err(mismatch()),
+            | Terminal::Expansion {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::TemporalNext {
+                source: ExpansionSource::StopPath(_),
+                ..
+            }
+            | Terminal::SafetyTemporal { .. }
+            | Terminal::Cycle { .. } => Err(mismatch()),
         }
     }
 
-    /// The history of a search that stopped expanding the parent of its last row, whose
+    /// The source of a search that stopped expanding the parent of its last row, whose
     /// discovery chain the witness follows before it runs that row again
-    pub(super) fn stopped_history(&self) -> R<&claim::History> {
+    pub(super) fn stopped_source(&self) -> R<ExpansionSource<'_>> {
         match self.terminal()? {
-            Terminal::Expansion(e) => Ok(&e.history),
-            Terminal::TemporalNext(e) => Ok(&e.history),
+            Terminal::Expansion { source, .. } | Terminal::TemporalNext { source, .. } => {
+                Ok(source)
+            }
             Terminal::Pass(_)
             | Terminal::Init(_)
-            | Terminal::SafetyTemporal(_)
-            | Terminal::Cycle(_) => Err(mismatch()),
+            | Terminal::SafetyTemporal { .. }
+            | Terminal::Cycle { .. } => Err(mismatch()),
         }
+    }
+
+    /// The last expansion row of a stopped search
+    pub(super) fn last_row(&self) -> R<&claim::Expansion> {
+        self.stopped_source()?.last_row()
     }
 
     pub(in crate::check) fn events(&self) -> R<&[claim::Event]> {
@@ -448,22 +621,22 @@ impl WireReplay {
     }
 
     pub(in crate::check) fn prior(&self) -> R<Option<(u64, List<Value>)>> {
-        let history = self.stopped_history()?;
-        let row = history.rows.last().ok_or_else(mismatch)?;
+        let source = self.stopped_source()?;
+        let row = source.last_row()?;
         let Some(emission) = row.emissions.get(self.emitted) else {
             return Err(mismatch());
         };
         let (discovery, prior) = match &emission.candidate.admission {
             &claim::Admission::Seen { discovery } => {
+                let ExpansionSource::History(history) = source else {
+                    return Err(mismatch());
+                };
                 let id = usize::try_from(discovery).map_err(|_| mismatch())?;
                 let carried = self.claim.discovery(id).ok_or_else(mismatch)?;
                 let candidate = carried.candidate(history).ok_or_else(mismatch)?;
                 (discovery, &candidate.state)
             }
-            claim::Admission::Recalled {
-                discovery,
-                representative,
-            } => (*discovery, representative),
+            claim::Admission::Visited => (0, &emission.candidate.state),
             claim::Admission::New
             | claim::Admission::Pruned
             | claim::Admission::BeforeInsertion => return Ok(None),
@@ -476,8 +649,7 @@ impl WireReplay {
     /// claim
     pub(in crate::check) fn standing(&self, at: u64, t: &List<Value>) -> R<RowStanding> {
         use claim::{ExpansionFault, Standing, SuccessorCheck};
-        let history = self.stopped_history()?;
-        let row = history.rows.last().ok_or_else(mismatch)?;
+        let row = self.last_row()?;
         let at = usize::try_from(at).map_err(|_| mismatch())?;
         let same = |state: &[u64]| {
             if self.same_words(t.iter(), state)? {
@@ -489,16 +661,17 @@ impl WireReplay {
         };
         if let Some(item) = row.emissions.get(at).filter(|_| at < self.emitted) {
             same(&item.candidate.state)?;
-            return Ok(match item.candidate.admission.repeats() {
-                Some(_) => RowStanding::CheckedRepeat,
-                None => RowStanding::New,
+            return Ok(if item.candidate.admission.is_repeat() {
+                RowStanding::CheckedRepeat
+            } else {
+                RowStanding::New
             });
         }
         let later = match self.terminal()? {
-            Terminal::Expansion(claim::ExpansionExit {
+            Terminal::Expansion {
                 failure: ExpansionFault::Check(SuccessorCheck::Unclassified { later, .. }),
                 ..
-            }) => at
+            } => at
                 .checked_sub(row.emissions.len())
                 .and_then(|at| later.get(at)),
             _ => None,
@@ -511,6 +684,7 @@ impl WireReplay {
             Standing::Repeats { representative, .. } => {
                 Ok(RowStanding::Repeats(self.decode(representative)?.into()))
             }
+            Standing::Visited {} => Ok(RowStanding::CheckedRepeat),
             Standing::New {} => Ok(RowStanding::New),
             // the replay found that the constraints keep it
             Standing::Pruned {} => Err(mismatch()),
@@ -535,13 +709,17 @@ impl WireReplay {
             }
             (Terminal::Init(i), None) => i.checked.get(self.emitted).ok_or_else(mismatch)?,
             (
-                Terminal::Expansion(_) | Terminal::TemporalNext(_) | Terminal::Pass(Some(_)),
+                Terminal::Expansion { .. }
+                | Terminal::TemporalNext { .. }
+                | Terminal::Pass(Some(_)),
                 Some(slot),
             ) => {
-                let rows = &self.history()?.rows;
                 let row = match &self.continued {
-                    Some(c) => c.rows.checked_sub(1).and_then(|i| rows.get(i)),
-                    None => rows.last(),
+                    Some(c) => {
+                        let rows = &self.history()?.rows;
+                        c.rows.checked_sub(1).and_then(|i| rows.get(i))
+                    }
+                    None => Some(self.last_row()?),
                 }
                 .ok_or_else(mismatch)?;
                 let item = row.emissions.get(self.emitted).ok_or_else(mismatch)?;
@@ -549,9 +727,12 @@ impl WireReplay {
                 require(cursor.matches(slot, &item.occurrence)?)?;
                 require(
                     self.same_words(state.values(), &item.candidate.state)?
-                        && match item.candidate.admission.repeats() {
-                            Some(of) => admission.repeats() == Some(of),
-                            None => item.candidate.admission == admission,
+                        && match &item.candidate.admission {
+                            claim::Admission::Seen { discovery } => {
+                                admission.repeats() == Some(*discovery)
+                            }
+                            claim::Admission::Visited => admission.is_repeat(),
+                            other => *other == admission,
                         },
                 )?;
                 self.cursor = cursor;
@@ -581,9 +762,8 @@ impl WireReplay {
                 };
                 (*fault, 0)
             }
-            Terminal::Expansion(e) => {
-                let claim::ExpansionFault::Check(claim::SuccessorCheck::View { fault }) =
-                    &e.failure
+            Terminal::Expansion { failure, .. } => {
+                let claim::ExpansionFault::Check(claim::SuccessorCheck::View { fault }) = failure
                 else {
                     return Err(mismatch());
                 };
@@ -600,10 +780,10 @@ impl WireReplay {
     }
 
     pub(in crate::check) fn generation(&mut self, split: Option<u64>) -> R<()> {
-        let Terminal::Expansion(e) = self.terminal()? else {
+        let Terminal::Expansion { failure, .. } = self.terminal()? else {
             return Err(mismatch());
         };
-        let occurrence = match &e.failure {
+        let occurrence = match failure {
             claim::ExpansionFault::Next { occurrence, .. }
             | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
             | claim::ExpansionFault::Constraint { occurrence, .. } => occurrence.clone(),

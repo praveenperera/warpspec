@@ -13,6 +13,7 @@ use warpspec_abi::wire::claim::{
 use warpspec_abi::{FaultKind, RaisedKind, SiteRef, classify_site};
 
 use super::Discoveries;
+use super::lineage::Lineage;
 use super::visited::{Admitted, IndexStop, Visited};
 use crate::check_order::{
     ActionFail, AtomRaised, atom_name, eval_action_props, eval_init_props, pruned_fault, raised_name, scan_invariants,
@@ -34,6 +35,15 @@ pub(crate) fn kept_candidate<P: Spec>(state: &P::St, admitted: Admitted) -> Resu
     Ok(Candidate { state: state.as_ref()[..P::words()].to_vec(), admission })
 }
 
+/// A state the constraints kept, as a [`StopPath`] row holds it (repeats carry no discovery ID)
+pub(crate) fn stop_candidate<P: Spec>(state: &P::St, admitted: Admitted) -> Candidate {
+    let admission = match admitted {
+        Admitted::New => Admission::New,
+        Admitted::Repeat(_) => Admission::Visited,
+    };
+    Candidate { state: state.as_ref()[..P::words()].to_vec(), admission }
+}
+
 pub(crate) fn occurrence<St>(
     action: u32,
     emission: u64,
@@ -43,32 +53,24 @@ pub(crate) fn occurrence<St>(
     Occurrence { action, emission, slot: build.slot, cursor: build.cursor.to_vec(), copy }
 }
 
-/// The occurrences of the row being expanded: counted, and listed where the claim holds
-/// every row
+/// The occurrences of the row being expanded: counted and listed
 pub(crate) struct RowLog {
     pub(super) emitted: u64,
     /// Those the constraints kept
     pub(super) kept: u64,
-    pub(super) listed: Option<Vec<Emission>>,
+    pub(super) emissions: Vec<Emission>,
 }
 
 impl RowLog {
-    fn new(listed: bool) -> Self {
-        Self { emitted: 0, kept: 0, listed: listed.then(Vec::new) }
+    fn new() -> Self {
+        Self { emitted: 0, kept: 0, emissions: Vec::new() }
     }
 
     /// Counts an occurrence, `kept` where the constraints kept its state
-    fn push(
-        &mut self,
-        kept: bool,
-        emission: impl FnOnce() -> Result<Emission>,
-    ) -> Result<()> {
+    fn push(&mut self, kept: bool, emission: Emission) {
         self.emitted += 1;
         self.kept += u64::from(kept);
-        if let Some(listed) = &mut self.listed {
-            listed.push(emission()?);
-        }
-        Ok(())
+        self.emissions.push(emission);
     }
 }
 
@@ -377,10 +379,12 @@ pub(super) type Visitor<'a, St> = &'a mut dyn FnMut(OrderedBuild<'_, St>) -> boo
 
 /// Expands `state`, discovery `index`, against what the search discovered so far. `walk` hands
 /// on its builds, in TLC's order
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ordered_row<P: Spec>(
     rows: &mut Rows,
     seen: &mut Discoveries<P>,
     table: &mut Visited,
+    mut lineage: Option<&mut Lineage>,
     index: usize,
     state: &P::St,
     mut visit: Visit,
@@ -390,7 +394,7 @@ pub(super) fn ordered_row<P: Spec>(
     let mode = rows.mode;
     let before = seen.states.len();
     table.start_row(before);
-    let mut log = RowLog::new(rows.listed);
+    let mut log = RowLog::new();
     let mut stop = None;
     let mut built = 0u64;
     let mut failed_action = None;
@@ -459,6 +463,7 @@ pub(super) fn ordered_row<P: Spec>(
                         stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                         return true;
                     };
+                    let kept_ord = log.kept;
                     let admitted = match seen.admit(table, mode, *b.state) {
                         Ok(admitted) => admitted,
                         Err(error) => {
@@ -467,14 +472,25 @@ pub(super) fn ordered_row<P: Spec>(
                         }
                     };
                     let new = admitted == Admitted::New;
-                    let emission = log.emitted;
-                    if let Err(e) = log.push(true, || Ok(Emission {
-                        occurrence: occurrence(action, number, &b, copy),
-                        candidate: kept_candidate::<P>(b.state, admitted)?,
-                    })) {
+                    if new && let Some(lineage) = lineage.as_deref_mut()
+                        && let Err(e) = lineage.push(index as u64, kept_ord)
+                    {
                         stop = Some(RowStop::Storage(e.into()));
                         return true;
                     }
+                    let emission = log.emitted;
+                    let candidate = if rows.listed {
+                        match kept_candidate::<P>(b.state, admitted) {
+                            Ok(candidate) => candidate,
+                            Err(e) => {
+                                stop = Some(RowStop::Storage(e.into()));
+                                return true;
+                            }
+                        }
+                    } else {
+                        stop_candidate::<P>(b.state, admitted)
+                    };
+                    log.push(true, Emission { occurrence: occurrence(action, number, &b, copy), candidate });
                     if rows.liveness {
                         let discovery = match admitted {
                             Admitted::New => Some(seen.states.len() as u64 - 1),
@@ -540,16 +556,16 @@ pub(super) fn ordered_row<P: Spec>(
                         stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                         return true;
                     };
-                    if let Err(e) = log.push(false, || Ok(Emission {
-                        occurrence: occurrence(action, number, &b, copy),
-                        candidate: Candidate {
-                            state: b.state.as_ref()[..P::words()].to_vec(),
-                            admission: Admission::Pruned,
+                    log.push(
+                        false,
+                        Emission {
+                            occurrence: occurrence(action, number, &b, copy),
+                            candidate: Candidate {
+                                state: b.state.as_ref()[..P::words()].to_vec(),
+                                admission: Admission::Pruned,
+                            },
                         },
-                    })) {
-                        stop = Some(RowStop::Storage(e.into()));
-                        return true;
-                    }
+                    );
                     // every pruned copy is checked, even when the preceding one failed. The
                     // model checks a PROPERTY last, so one not asked for hides no invariant
                     let skipped = rows.properties.action.is_empty()
@@ -589,16 +605,16 @@ pub(super) fn ordered_row<P: Spec>(
                         if meta.view && site == warpspec_abi::GENERATED_SITE
                             && let Some(raised) = raised
                         {
-                            if let Err(e) = log.push(true, || Ok(Emission {
-                                occurrence,
-                                candidate: Candidate {
-                                    state: b.state.as_ref()[..P::words()].to_vec(),
-                                    admission: Admission::BeforeInsertion,
+                            log.push(
+                                true,
+                                Emission {
+                                    occurrence,
+                                    candidate: Candidate {
+                                        state: b.state.as_ref()[..P::words()].to_vec(),
+                                        admission: Admission::BeforeInsertion,
+                                    },
                                 },
-                            })) {
-                                stop = Some(RowStop::Storage(e.into()));
-                                return true;
-                            }
+                            );
                             RowStop::Fault(ExpansionFault::Check(SuccessorCheck::View {
                                 fault: ClaimFault { site, raised },
                             }))

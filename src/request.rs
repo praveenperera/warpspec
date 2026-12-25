@@ -249,7 +249,7 @@ pub(crate) struct Check {
     /// CPU worker threads, or `auto` for one per core [default: auto]
     #[arg(long, value_name = "N|auto", value_parser = parse_threads)]
     threads: Option<NonZeroU32>,
-    /// Fixed fingerprint-table capacity in 8-byte slots, e.g. 2^24
+    /// Maximum distinct states (and initial fingerprint-table size), e.g. 2^24; stops with `table full` past N (per level with --compact, per state with --compact --spill)
     #[arg(long, value_name = "N", value_parser = parse_slots)]
     slots: Option<u64>,
     /// Use a compact visited table of BUCKETS 64-byte buckets, ~6 bytes per state

@@ -3,9 +3,10 @@
 
 use std::ops::Range;
 
-use super::frontier::{Discovered, SPACING};
+use super::frontier::Discovered;
+use super::lineage::Lineage;
 use super::pool::Pool;
-use super::span::{Checks, Counts, End, Marks, Settled};
+use super::span::{Checks, Counts, End, Settled};
 use super::visited::{Entered, Entry, IndexStop, Visited};
 use crate::check_order::eval_action_props;
 use crate::generated::{GenSink, Spec};
@@ -15,8 +16,8 @@ const WIDEST: u64 = 64;
 
 pub(super) struct Direct<P: Spec> {
     parents: Vec<P::St>,
-    /// The row's new states and where their keys went
-    row: Vec<P::St>,
+    /// The row's new states beside their kept-successor ordinals, and where their keys went
+    row: Vec<(P::St, u64)>,
     entries: Vec<Entry>,
     bits: Vec<u64>,
 }
@@ -33,20 +34,20 @@ impl<P: Spec> Direct<P> {
         pool: &mut Pool<'_>,
         states: &mut Discovered<P>,
         visited: &mut Visited,
+        lineage: &mut Lineage,
         rows: Range<usize>,
         checks: Checks,
-        mark: Marks<'_>,
     ) -> Result<Settled<P::St>, IndexStop> {
         let room = visited.room(states.len());
         let mut counts = Counts::default();
+        let mut last_before = Counts::default();
         let mut widest = WIDEST;
-        let mut last = 0;
         let mut at = rows.start;
         while at < rows.end {
             let ids = at..states.piece(at).min(rows.end);
             states.read(ids.clone(), &mut self.parents)?;
             for (id, parent) in ids.clone().zip(&self.parents) {
-                visited.reserve::<P>(Some(pool), states, widest)?;
+                visited.reserve::<P>(Some(pool), widest)?;
                 self.row.clear();
                 self.entries.clear();
                 let mut sink = Sink::<P> {
@@ -69,28 +70,26 @@ impl<P: Spec> Direct<P> {
                     || counts.inserted + inserted > room.states
                 {
                     visited.leave(&self.entries);
-                    return Ok(Settled { rows: id - rows.start, counts, last, end: End::Suspect });
-                }
-                if id % SPACING == 0 {
-                    mark(id as u64, counts);
+                    return Ok(Settled { rows: id - rows.start, counts, last_before, end: End::Suspect });
                 }
                 widest = widest.max(2 * inserted);
-                last = generated;
+                last_before = counts;
                 counts.add(Counts { generated, kept, inserted });
-                for state in &self.row {
-                    states.push(state)?;
+                for &(state, kept_ord) in &self.row {
+                    states.push(&state)?;
+                    lineage.push(id as u64, kept_ord)?;
                 }
             }
             at = ids.end;
         }
-        Ok(Settled { rows: rows.len(), counts, last, end: End::Clean })
+        Ok(Settled { rows: rows.len(), counts, last_before, end: End::Clean })
     }
 }
 
 struct Sink<'a, P: Spec> {
     visited: &'a mut Visited,
     parent: &'a P::St,
-    row: &'a mut Vec<P::St>,
+    row: &'a mut Vec<(P::St, u64)>,
     entries: &'a mut Vec<Entry>,
     bits: &'a mut Vec<u64>,
     checks: Checks,
@@ -107,6 +106,7 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
 
     #[inline(always)]
     fn emit(&mut self, s: &P::St) {
+        let kept_ord = self.kept;
         self.kept += 1;
         if self.suspect {
             return;
@@ -115,7 +115,7 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
             Entered::Repeat => {}
             Entered::New(entry) => {
                 self.entries.push(entry);
-                self.row.push(*s);
+                self.row.push((*s, kept_ord));
                 self.suspect = P::invariants_hold(s) != 0;
             }
             Entered::NoRoom => self.suspect = true,

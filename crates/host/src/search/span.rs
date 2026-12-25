@@ -16,7 +16,8 @@ use warpspec_store::spill::{Entry as Filed, FindScratch};
 
 use super::claims::{Claim, MAX_ROWS, Pos, Slot, SpanClaims};
 use super::direct::Direct;
-use super::frontier::{BLOCK, Discovered, Packed, SPACING};
+use super::frontier::{BLOCK, Discovered, Packed};
+use super::lineage::Lineage;
 use super::pool::Pool;
 use super::route::Quiet;
 use super::visited::{IndexStop, Room, Visited};
@@ -98,8 +99,8 @@ pub(crate) struct Checks {
 pub(crate) struct Settled<St> {
     pub(crate) rows: usize,
     pub(crate) counts: Counts,
-    /// Successors the last of them generated
-    pub(crate) last: u64,
+    /// Counts before the last settled row (valid when `rows > 0`)
+    pub(crate) last_before: Counts,
     pub(crate) end: End<St>,
 }
 
@@ -114,13 +115,11 @@ pub(crate) enum End<St> {
     Stepped(Result<Next<St>>),
 }
 
-/// The counts before one row, for a stop to make rows again from
-pub(crate) type Marks<'a> = &'a mut dyn FnMut(u64, Counts);
-
 /// The search a span moves on
 pub(crate) struct Progress<'a, P: Spec> {
     pub(crate) states: &'a mut Discovered<P>,
     pub(crate) visited: &'a mut Visited,
+    pub(crate) lineage: &'a mut Lineage,
     /// The liveness graph and how many states Init made
     pub(crate) live: Option<(&'a mut Recorder<P>, u64)>,
 }
@@ -173,12 +172,16 @@ struct Won {
 
 /// What a piece added to the search
 struct Kept {
-    /// New states before its marked row, and all of them
-    marked: u64,
+    /// New states inserted by rows strictly before the last settled row
+    before_last: u64,
     inserted: u64,
+    /// `(parent_row, kept_ordinal)` for each new discovery in piece order
+    lineage: Vec<(u64, u64)>,
     blocks: Vec<Block>,
     /// Their keys, for a store that files them
     filed: Vec<Filed>,
+    /// Keys that could not fit into an in-memory compact set before spilling
+    missed: Vec<Filed>,
     /// Why the store could not take them all
     full: Option<CapacityKind>,
 }
@@ -318,7 +321,6 @@ impl<P: Spec> Spans<P> {
         rows: Range<usize>,
         fanout: usize,
         checks: Checks,
-        mark: Marks<'_>,
     ) -> Result<Settled<P::St>, IndexStop> {
         if let Some(budget) = on.visited.budget().filter(|_| on.visited.files() && !self.fixed) {
             self.fixed = true;
@@ -329,12 +331,12 @@ impl<P: Spec> Spans<P> {
         let work = rows.len().saturating_mul(fanout);
         let alone = work <= self.sizes.small || (self.workers.len() == 1 && on.visited.is_bitmap());
         if alone && on.live.is_none() && on.visited.enters() {
-            return self.direct.settle(pool, on.states, on.visited, rows, checks, mark);
+            return self.direct.settle(pool, on.states, on.visited, on.lineage, rows, checks);
         }
         let most = (self.target / fanout.max(1)).clamp(1, MAX_ROWS - 1);
         let rows = rows.start..rows.end.min(rows.start + most);
         let workers = work.div_ceil(self.sizes.small.max(1));
-        self.span(pool, workers, on, rows, checks, mark)
+        self.span(pool, workers, on, rows, checks)
     }
 
     fn span(
@@ -344,9 +346,8 @@ impl<P: Spec> Spans<P> {
         on: Progress<'_, P>,
         rows: Range<usize>,
         checks: Checks,
-        mark: Marks<'_>,
     ) -> Result<Settled<P::St>, IndexStop> {
-        let Progress { states, visited, live } = on;
+        let Progress { states, visited, lineage, live } = on;
         let mut pieces = Vec::new();
         let mut at = rows.start;
         while at < rows.end {
@@ -449,7 +450,7 @@ impl<P: Spec> Spans<P> {
             }
         };
         if to_insert > 0 {
-            visited.reserve::<P>(Some(pool), states, to_insert)?;
+            visited.reserve::<P>(Some(pool), to_insert)?;
         }
         let commit = Commit { claims: &self.claims, visited, files: visited.files(), start: rows.start, limit };
         let kept: Vec<OnceLock<Kept>> = made.iter().map(|_| OnceLock::new()).collect();
@@ -469,26 +470,29 @@ impl<P: Spec> Spans<P> {
         });
 
         let mut counts = Counts::default();
+        let mut last_before = Counts::default();
         let mut blocks = Vec::with_capacity(made.len());
         let mut filed = Vec::new();
+        let mut missed = Vec::new();
         let mut full = None;
-        let mut last = 0;
         for ((owner, piece), kept) in made.iter().zip(kept) {
             let mut kept = kept.into_inner().ok_or_else(|| eyre!("checker error: a piece of a span was lost"))?;
             let before = &held(&mut self.workers[*owner]).rows[piece.rows.clone()];
             let done = limit.saturating_sub(piece.first).min(before.len() as u32 - 1) as usize;
-            let first = pieces[piece.index].start;
-            if let Some(m) = marked_row(first, done) {
-                let mut at = counts;
-                at.add(Counts { inserted: kept.marked, ..before[m] });
-                mark((first + m) as u64, at);
-            }
             if done > 0 {
-                last = before[done].generated - before[done - 1].generated;
+                last_before = Counts {
+                    generated: counts.generated + before[done - 1].generated,
+                    kept: counts.kept + before[done - 1].kept,
+                    inserted: counts.inserted + kept.before_last,
+                };
             }
             counts.add(Counts { inserted: kept.inserted, ..before[done] });
+            for (parent, kept_ord) in kept.lineage {
+                lineage.push(parent, kept_ord)?;
+            }
             blocks.append(&mut kept.blocks);
             filed.append(&mut kept.filed);
+            missed.append(&mut kept.missed);
             full = full.or(kept.full);
         }
         for (worker, mut found) in self.workers.iter_mut().zip(found) {
@@ -509,9 +513,12 @@ impl<P: Spec> Spans<P> {
             visited.file(filed)?;
         }
         if let Some(full) = full {
-            visited.overflowed(states, full)?;
+            visited.overflowed(full)?;
+            if !missed.is_empty() {
+                visited.file(missed)?;
+            }
         }
-        Ok(Settled { rows: limit as usize, counts, last, end })
+        Ok(Settled { rows: limit as usize, counts, last_before, end })
     }
 
     /// Expands `pieces`, consecutive rows, claiming each new state at its place
@@ -684,10 +691,17 @@ impl Commit<'_> {
     /// Keeps the states of `found` that were found first, of the rows before the limit, and
     /// empties every claim they hold. They take discovery numbers from `next` on where the
     /// store keeps any
-    fn piece<P: Spec>(&self, piece: &Piece, found: &[Candidate<P::St>], won: Option<&Won>, mut next: u64, packer: &mut Packer) -> Kept {
-        let first = self.start + piece.first as usize;
-        let mark = piece.first + (first.next_multiple_of(SPACING) - first) as u32;
-        let mut kept = Kept { marked: 0, inserted: 0, blocks: Vec::new(), filed: Vec::new(), full: None };
+    fn piece<P: Spec>(&self, _piece: &Piece, found: &[Candidate<P::St>], won: Option<&Won>, mut next: u64, packer: &mut Packer) -> Kept {
+        let last_row = self.limit.saturating_sub(1);
+        let mut kept = Kept {
+            before_last: 0,
+            inserted: 0,
+            lineage: Vec::new(),
+            blocks: Vec::new(),
+            filed: Vec::new(),
+            missed: Vec::new(),
+            full: None,
+        };
         let expect = |ahead: &Candidate<P::St>| {
             self.claims.expect_slot(ahead.slot);
             self.visited.expect::<P>(ahead.key);
@@ -702,6 +716,7 @@ impl Commit<'_> {
                 kept.filed.push((c.key, next));
             } else if let Err(full) = self.visited.insert::<P>(c.key, next) {
                 kept.full.get_or_insert(full);
+                kept.missed.push((c.key, next));
             }
             next += 1;
             packer.push(c.state.as_ref());
@@ -710,8 +725,9 @@ impl Commit<'_> {
                 packer.seal();
                 in_block = 0;
             }
+            kept.lineage.push((self.start as u64 + u64::from(c.at.row()), c.at.kept()));
             kept.inserted += 1;
-            kept.marked += u64::from(c.at.row() < mark);
+            kept.before_last += u64::from(c.at.row() < last_row);
         };
         match won {
             None => {
@@ -739,12 +755,6 @@ impl Commit<'_> {
         kept.blocks = std::mem::take(&mut packer.blocks);
         kept
     }
-}
-
-/// The row of a piece from discovery `first` on, among its first `rows`, to mark
-fn marked_row(first: usize, rows: usize) -> Option<usize> {
-    let to = first.next_multiple_of(SPACING) - first;
-    (to < rows).then_some(to)
 }
 
 impl<P: Spec> Worker<P> {
@@ -1189,7 +1199,7 @@ mod tests {
         assert!(
             matches!(
                 exit,
-                SearchExit::Bfs(BfsExit::ExpansionFailure(ref e))
+                SearchExit::Bfs(BfsExit::ExpansionStop(ref e))
                     if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")
             ),
             "expected Inv violation from row 1 without spilling, got {exit:?}"
@@ -1392,9 +1402,15 @@ mod tests {
         let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
         let mut states = Discovered::<WidePiece>::new(None).unwrap();
         let mut visited = Visited::new::<WidePiece>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
+        let mut lineage = Lineage::new(None).unwrap();
         for x in 0..=2u64 {
-            assert_eq!(visited.admit::<WidePiece>(&states, &[x]).unwrap(), super::super::visited::Admitted::New);
+            assert_eq!(visited.admit::<WidePiece>(x, &[x]).unwrap(), super::super::visited::Admitted::New);
             states.push(&[x]).unwrap();
+            if x == 0 {
+                lineage.push_root(0, 0).unwrap();
+            } else {
+                lineage.push(0, x - 1).unwrap();
+            }
         }
         let quiet = Quiet::of::<WidePiece>().unwrap();
         let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
@@ -1405,16 +1421,16 @@ mod tests {
             let settled = spans
                 .settle(
                     &mut pool,
-                    Progress { states: &mut states, visited: &mut visited, live: None },
+                    Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
                     1..3,
                     300,
                     checks,
-                    &mut |_, _| {},
                 )
                 .unwrap();
             assert_eq!(settled.rows, 2);
             assert_eq!(settled.counts.inserted, 600);
         });
+        assert_eq!(lineage.len(), 603);
         assert_eq!(states.len(), 603);
         let packed = states.packed().unwrap();
         let mut at = 3usize;

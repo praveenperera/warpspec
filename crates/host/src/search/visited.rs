@@ -6,14 +6,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use color_eyre::eyre::{Report, Result, eyre};
+use color_eyre::eyre::{Report, Result, ensure, eyre};
 use warpspec_abi::CapacityKind;
 use warpspec_abi::wire::VisitedIndex;
 use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
 use warpspec_store::spill::{Config, DiscoveryRuns, Entry as Filed, FindScratch};
 
 use super::claims::fetch;
-use super::frontier::Discovered;
 use super::pool::{Pool, WorkerId};
 use crate::Storage;
 use crate::storage::Table as Policy;
@@ -206,6 +205,7 @@ pub(crate) enum Entered {
 /// The visited keys of one search
 pub(crate) struct Visited {
     keying: Keying,
+    numbering: Numbering,
     store: Store,
     spill: Option<Config>,
     limits: Limits,
@@ -272,7 +272,7 @@ impl Visited {
             // state's successors
             (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
         };
-        Ok(Self { keying, store, spill, limits, level_start: 0, row_start: 0 })
+        Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
     }
 
     pub(crate) fn summary(&self) -> VisitedIndex {
@@ -353,8 +353,9 @@ impl Visited {
                 }
             }
             Store::Runs(runs) => {
+                let numbered = self.numbering == Numbering::Numbered;
                 for (i, key) in keys.iter().enumerate() {
-                    each(i, runs.find(*key, scratch)?.map(Some));
+                    each(i, runs.find(*key, scratch)?.map(|id| numbered.then_some(id)));
                 }
             }
         }
@@ -389,8 +390,11 @@ impl Visited {
                 Ok(())
             }
             Store::Compact { set, numbers } => {
+                if !set.add(key.lo) {
+                    return Err(CapacityKind::CompactSetFull);
+                }
                 number(numbers);
-                if set.add(key.lo) { Ok(()) } else { Err(CapacityKind::CompactSetFull) }
+                Ok(())
             }
             Store::Runs(_) => unreachable!("checker error: a worker added a key to a store of runs"),
         }
@@ -417,12 +421,252 @@ impl Visited {
 
     /// Whether a repeat is told which discovery it repeats
     pub(crate) fn numbers(&self) -> bool {
+        self.numbering == Numbering::Numbered
+    }
+
+    /// Whether the store holds `key`
+    pub(crate) fn contains<P: Spec>(&self, key: Fp128) -> Result<bool> {
+        let mut found = false;
+        self.look::<P>(&[key], &mut FindScratch::default(), |_, hit| found = hit.is_some())?;
+        Ok(found)
+    }
+
+    /// Calls `f` with every key currently in the visited set. For `Compact`, iterates
+    /// slot-major across buckets so re-insertion preserves load balance; for `Runs`, permutes
+    /// chunks by bit-reversed low word so sorted runs never cluster into one compact bucket
+    pub(crate) fn for_each_key(&self, mut f: impl FnMut(Fp128) -> Result<()>) -> Result<()> {
         match &self.store {
-            Store::Bitmap { numbers, .. } | Store::Compact { numbers, .. } => numbers.is_some(),
-            Store::Narrow(table) => table.ids.is_some(),
-            Store::Wide(table) => table.ids.is_some(),
-            Store::Runs(_) => true,
+            Store::Bitmap { bits, .. } => {
+                for (wi, atom) in bits.words().iter().enumerate() {
+                    let mut word = atom.load(Ordering::Relaxed);
+                    while word != 0 {
+                        let b = word.trailing_zeros() as u64;
+                        word &= word - 1;
+                        let w = ((wi as u64) << 6) | b;
+                        f(Fp128 { lo: DenseKey::fingerprint(w), hi: w })?;
+                    }
+                }
+            }
+            Store::Narrow(table) => {
+                for slot in 0..table.slots() as usize {
+                    if let Some(lo) = table.keys.key_at(slot) {
+                        f(Fp128 { lo, hi: 0 })?;
+                    }
+                }
+            }
+            Store::Wide(table) => {
+                for slot in 0..table.slots() as usize {
+                    if let Some(key) = table.keys.key_at(slot) {
+                        f(key)?;
+                    }
+                }
+            }
+            Store::Compact { set, .. } => {
+                let g = set.g;
+                let mask = if g.wbits >= 64 { u64::MAX } else { (1u64 << g.wbits) - 1 };
+                for slot in 0..g.per {
+                    let p = slot * g.wbits;
+                    let (lo, sh) = ((p / 64) as usize, p % 64);
+                    for j in 0..g.nb {
+                        let w7 = set.word(j, 7).load(Ordering::Relaxed);
+                        if slot >= crate::cset::count(w7).min(g.per) {
+                            continue;
+                        }
+                        let mut v = set.word(j, lo).load(Ordering::Relaxed) >> sh;
+                        if sh + g.wbits > 64 {
+                            v |= set.word(j, lo + 1).load(Ordering::Relaxed) << (64 - sh);
+                        }
+                        f(Fp128 { lo: g.key(j, v & mask), hi: 0 })?;
+                    }
+                }
+            }
+            Store::Runs(runs) => {
+                const CHUNK: usize = 65_536;
+                let mut buf: Vec<Fp128> = Vec::with_capacity(CHUNK);
+                let mut flush = |buf: &mut Vec<Fp128>| -> Result<()> {
+                    buf.sort_unstable_by_key(|k| k.lo.reverse_bits());
+                    for &key in buf.iter() {
+                        f(key)?;
+                    }
+                    buf.clear();
+                    Ok(())
+                };
+                runs.for_each(|(key, _)| {
+                    buf.push(key);
+                    if buf.len() == CHUNK {
+                        flush(&mut buf)?;
+                    }
+                    Ok(())
+                })?;
+                if !buf.is_empty() {
+                    flush(&mut buf)?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Saves this visited set into `stage`: compact sets save their raw buckets so a resume of
+    /// the same geometry restores word-for-word, and other stores save their fingerprint keys
+    pub(crate) fn save_checkpoint(&self, stage: &mut crate::checkpoint::Stage) -> Result<()> {
+        if let Store::Compact { set, .. } = &self.store {
+            return stage.visited_buckets(set.g.nb, |out| {
+                let mut buf = Vec::with_capacity(1 << 16);
+                for chunk in set.w.chunks(1 << 16) {
+                    buf.clear();
+                    buf.extend(chunk.iter().map(|a| a.load(Ordering::Relaxed)));
+                    out.put(&buf)?;
+                }
+                Ok(())
+            });
+        }
+        let wide = self.wide();
+        stage.visited(|out| {
+            self.for_each_key(|key| {
+                if wide { out.put(&[key.lo, key.hi]) } else { out.put(&[key.lo]) }
+            })
+        })
+    }
+
+    /// Restores the empty visited set from a v2 checkpoint, copying compact buckets directly
+    /// when the geometry matches so nearly full compact sets fit identically on resume
+    pub(crate) fn restore_checkpoint<P: Spec>(&mut self, saved: &crate::checkpoint::Loaded) -> Result<(), IndexStop> {
+        if self.numbering != Numbering::KeysAlone {
+            return Err(eyre!("checkpoint restore requires unnumbered visited set").into());
+        }
+        if self.limits.total.is_some_and(|n| saved.tot.distinct > n) {
+            return Err(IndexStop::Full(CapacityKind::TableFull));
+        }
+        if let (Store::Compact { set, numbers: None }, Some(nb)) = (&mut self.store, saved.visited_buckets())
+            && set.g.nb == nb
+        {
+            let mut at = 0usize;
+            let mut entries = 0u64;
+            let per = set.g.per;
+            saved.read_visited_buckets(|words| {
+                ensure!(at + words.len() <= set.w.len(), "corrupt checkpoint compact bucket length");
+                for (dst, &w) in set.w[at..at + words.len()].iter().zip(words) {
+                    dst.store(w, Ordering::Relaxed);
+                }
+                for chunk in words.as_chunks::<{ crate::cset::WORDS }>().0 {
+                    let n = crate::cset::count(chunk[7]);
+                    ensure!(n <= per, "corrupt checkpoint compact bucket count {n} > {per}");
+                    entries += u64::from(n);
+                }
+                at += words.len();
+                Ok(())
+            })?;
+            if at != set.w.len() || entries != saved.tot.distinct {
+                return Err(eyre!(
+                    "checkpoint compact buckets hold {entries} keys where totals expect {}",
+                    saved.tot.distinct
+                )
+                .into());
+            }
+            self.added(saved.tot.distinct);
+            return Ok(());
+        }
+        let wide = self.wide();
+        self.restore_keys::<P>(saved.tot.distinct, |feed| saved.read_visited(wide, feed))
+    }
+
+    /// Replaces the empty visited set with `count` keys streamed from a checkpoint
+    pub(crate) fn restore_keys<P: Spec>(
+        &mut self,
+        count: u64,
+        read: impl FnOnce(&mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()>,
+    ) -> Result<(), IndexStop> {
+        if self.numbering != Numbering::KeysAlone {
+            return Err(eyre!("checkpoint restore requires unnumbered visited set").into());
+        }
+        if self.limits.total.is_some_and(|n| count > n) {
+            return Err(IndexStop::Full(CapacityKind::TableFull));
+        }
+        self.reserve::<P>(None, count)?;
+        let wide = self.wide();
+        let stride = if wide { 2 } else { 1 };
+        let mut seen = 0u64;
+        let mut stop: Option<IndexStop> = None;
+        let mut feed = |words: &[u64]| -> Result<()> {
+            if stop.is_some() {
+                return Ok(());
+            }
+            ensure!(words.len().is_multiple_of(stride), "corrupt checkpoint visited words");
+            for chunk in words.chunks_exact(stride) {
+                let key = if wide {
+                    Fp128 { lo: chunk[0], hi: chunk[1] }
+                } else {
+                    match self.keying {
+                        Keying::Dense(dense) => {
+                            let w = DenseKey::of_fingerprint(chunk[0]);
+                            ensure!(dense.holds(w), "corrupt checkpoint dense key");
+                            Fp128 { lo: chunk[0], hi: w }
+                        }
+                        Keying::Narrow => Fp128 { lo: chunk[0], hi: 0 },
+                        Keying::Wide => unreachable!("wide handled above"),
+                    }
+                };
+                if !self.files() {
+                    let dup = match &self.store {
+                        Store::Bitmap { bits, .. } => match bits.insert(key.hi) {
+                            Insert::Added => false,
+                            Insert::Present => true,
+                            Insert::Outside => {
+                                stop = Some(IndexStop::Full(CapacityKind::TableFull));
+                                return Ok(());
+                            }
+                        },
+                        Store::Narrow(table) => match table.keys.insert::<P>(key.lo) {
+                            Inserted::Added(_) => false,
+                            Inserted::Present(_) => true,
+                            Inserted::Full => {
+                                stop = Some(IndexStop::Full(CapacityKind::TableFull));
+                                return Ok(());
+                            }
+                        },
+                        Store::Wide(table) => match table.keys.insert::<P>(key) {
+                            Inserted::Added(_) => false,
+                            Inserted::Present(_) => true,
+                            Inserted::Full => {
+                                stop = Some(IndexStop::Full(CapacityKind::TableFull));
+                                return Ok(());
+                            }
+                        },
+                        Store::Compact { set, .. } => {
+                            if set.has(key.lo) {
+                                true
+                            } else if !set.add(key.lo) {
+                                if let Err(err) = self.overflowed(CapacityKind::CompactSetFull) {
+                                    stop = Some(err);
+                                    return Ok(());
+                                }
+                                let Store::Runs(runs) = &mut self.store else { unreachable!("just spilled") };
+                                runs.insert(key, 0)?;
+                                seen += 1;
+                                continue;
+                            } else {
+                                false
+                            }
+                        }
+                        Store::Runs(_) => unreachable!("checked !files"),
+                    };
+                    ensure!(!dup, "duplicate key in checkpoint visited set");
+                    self.added(1);
+                } else if let Store::Runs(runs) = &mut self.store {
+                    runs.insert(key, 0)?;
+                }
+                seen += 1;
+            }
+            Ok(())
+        };
+        read(&mut feed)?;
+        if let Some(err) = stop {
+            return Err(err);
+        }
+        if seen != count {
+            return Err(eyre!("checkpoint visited key count {seen} differs from distinct {count}").into());
+        }
+        Ok(())
     }
 
     /// Whether reserving `more` keys would grow a table or move the store to files
@@ -449,9 +693,9 @@ impl Visited {
         }
     }
 
-    /// Makes room for `more` keys, which [`Self::insert`] then takes, or moves the keys of
-    /// `states`, all it holds, to files where that would pass the budget
-    pub(crate) fn reserve<P: Spec>(&mut self, pool: Option<&mut Pool<'_>>, states: &Discovered<P>, more: u64) -> Result<(), IndexStop> {
+    /// Makes room for `more` keys, which [`Self::insert`] then takes, or moves the keys it
+    /// already holds to files where that would pass the budget
+    pub(crate) fn reserve<P: Spec>(&mut self, pool: Option<&mut Pool<'_>>, more: u64) -> Result<(), IndexStop> {
         if more == 0 {
             return Ok(());
         }
@@ -463,7 +707,7 @@ impl Visited {
             Store::Runs(_) => return Ok(()),
         };
         if self.spill.as_ref().is_some_and(|cfg| peak >= cfg.ram) {
-            return self.move_to_files(states);
+            return self.move_to_files();
         }
         match &mut self.store {
             Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.make_room::<P>(more, pool)?,
@@ -473,21 +717,68 @@ impl Visited {
         Ok(())
     }
 
-    /// Moves the store to files where it has a directory for them, for one that could not take
-    /// every key of `states`. A stop where it has none
-    pub(crate) fn overflowed<P: Spec>(&mut self, states: &Discovered<P>, full: CapacityKind) -> Result<(), IndexStop> {
-        if self.spill.is_some() && matches!(self.store, Store::Compact { .. }) { self.move_to_files(states) } else { Err(IndexStop::Full(full)) }
+    /// Moves the store to files where it has a directory for them, when an in-memory store
+    /// could not take another key. A stop where it has none
+    pub(crate) fn overflowed(&mut self, full: CapacityKind) -> Result<(), IndexStop> {
+        if self.spill.is_some() && matches!(self.store, Store::Compact { .. }) { self.move_to_files() } else { Err(IndexStop::Full(full)) }
     }
 
-    /// Reads the keys back off the states, so that both forms are never held at once
-    fn move_to_files<P: Spec>(&mut self, states: &Discovered<P>) -> Result<(), IndexStop> {
+    /// Extracts every key (and discovery ID when numbered) straight from the current store into
+    /// sorted runs on disk, so expanded levels need not stay in memory
+    fn move_to_files(&mut self) -> Result<(), IndexStop> {
         let cfg = self.spill.as_ref().ok_or_else(|| eyre!("a store with no directory moved to files"))?;
-        self.store = Store::Runs(Box::new(DiscoveryRuns::new(cfg)?));
-        for (id, state) in states.range(0..states.len()).enumerate() {
-            let key = self.key::<P>(&state?);
-            let Store::Runs(runs) = &mut self.store else { unreachable!("just set") };
-            runs.insert(key, id as u64)?;
+        let mut runs = DiscoveryRuns::new(cfg)?;
+        match &self.store {
+            Store::Bitmap { numbers: Some(table), .. } => {
+                for slot in 0..table.slots() as usize {
+                    if let Some(lo) = table.keys.key_at(slot) {
+                        let id = table.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
+                        runs.insert(Fp128 { lo, hi: DenseKey::of_fingerprint(lo) }, id)?;
+                    }
+                }
+            }
+            Store::Bitmap { bits, numbers: None } => {
+                for (wi, atom) in bits.words().iter().enumerate() {
+                    let mut word = atom.load(Ordering::Relaxed);
+                    while word != 0 {
+                        let b = word.trailing_zeros() as u64;
+                        word &= word - 1;
+                        let w = ((wi as u64) << 6) | b;
+                        runs.insert(Fp128 { lo: DenseKey::fingerprint(w), hi: w }, 0)?;
+                    }
+                }
+            }
+            Store::Narrow(table) | Store::Compact { numbers: Some(table), .. } => {
+                for slot in 0..table.slots() as usize {
+                    if let Some(lo) = table.keys.key_at(slot) {
+                        let id = table.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
+                        runs.insert(Fp128 { lo, hi: 0 }, id)?;
+                    }
+                }
+            }
+            Store::Wide(table) => {
+                for slot in 0..table.slots() as usize {
+                    if let Some(key) = table.keys.key_at(slot) {
+                        let id = table.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
+                        runs.insert(key, id)?;
+                    }
+                }
+            }
+            Store::Compact { set, numbers: None } => {
+                for j in 0..set.g.nb {
+                    let b: [u64; crate::cset::WORDS] = std::array::from_fn(|k| set.word(j, k).load(Ordering::Relaxed));
+                    let mut err = Ok(());
+                    set.g.keys(j, &b, |lo| {
+                        if err.is_ok() {
+                            err = runs.insert(Fp128 { lo, hi: 0 }, 0);
+                        }
+                    });
+                    err?;
+                }
+            }
+            Store::Runs(_) => return Ok(()),
         }
+        self.store = Store::Runs(Box::new(runs));
         Ok(())
     }
 
@@ -515,11 +806,10 @@ impl Visited {
         passed(self.limits.frontier, self.level_start).then_some(CapacityKind::FrontierFull)
     }
 
-    /// Whether `state` is new, on the only thread that uses the store. The caller appends a new
-    /// state to `states` before it admits another
-    pub(crate) fn admit<P: Spec>(&mut self, states: &Discovered<P>, state: &P::St) -> Result<Admitted, IndexStop> {
+    /// Whether `state` is new, on the only thread that uses the store. `id` is the next
+    /// discovery number
+    pub(crate) fn admit<P: Spec>(&mut self, id: u64, state: &P::St) -> Result<Admitted, IndexStop> {
         let key = self.key::<P>(state);
-        let id = states.len() as u64;
         if let Keying::Dense(dense) = self.keying
             && !dense.fingerprints(state.as_ref()[0], P::fp(state).lo())
         {
@@ -530,11 +820,11 @@ impl Visited {
         if let Some(discovery) = known {
             return Ok(Admitted::Repeat(discovery));
         }
-        self.reserve::<P>(None, states, 1)?;
+        self.reserve::<P>(None, 1)?;
         if !self.files() {
             match self.insert::<P>(key, id) {
                 Ok(()) => self.added(1),
-                Err(full) => self.overflowed(states, full)?,
+                Err(full) => self.overflowed(full)?,
             }
         }
         if let Store::Runs(runs) = &mut self.store {
@@ -638,5 +928,18 @@ mod tests {
         let storage = Storage { table: Policy::Exact, ..storage };
         let exact = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
         assert!(matches!(exact.store, Store::Narrow(_)) && exact.spill.is_none());
+    }
+
+    #[test]
+    fn slots_limit_admits_exact_budget_past_load_factor_and_stops_on_next() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let storage = Storage { table: Policy::Exact, slots: std::num::NonZeroU64::new(8), ..Default::default() };
+        let mut visited = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
+        // 8 distinct states exceed 75% load of an 8-slot backing table, so the table grows to
+        // hold all 8 admitted states, then stops with TableFull on the 9th
+        for id in 0..8u64 {
+            assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);
+        }
+        assert!(matches!(visited.admit::<Params>(8, &[8]), Err(IndexStop::Full(CapacityKind::TableFull))));
     }
 }

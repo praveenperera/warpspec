@@ -5,23 +5,27 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use color_eyre::eyre::{Result, ensure, eyre};
-use warpspec_abi::check_order::CheckMode;
+use warpspec_abi::check_order::{CheckMode, Fate};
 use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, VisitEnd, WorkerStop};
 use warpspec_abi::wire::claim::{
-    self, Admission, BfsExit, Checkpoint, ContinueExit, DfidExit, EngineStop, Expansion, ExpansionExit, ExpansionFault,
-    FatalEvent, FiniteTemporalExit, FinishedCounts, History, LassoExit, Progress, Request, SearchExit, Stop, StoppedStep,
-    SuccessorCheck, TemporalNextExit, TemporalStatus, Visit,
+    self, Admission, BfsExit, Checkpoint, ContinueExit, DfidExit, Emission, EngineStop, Expansion, ExpansionExit,
+    ExpansionFault, ExpansionStop, FatalEvent, FiniteTemporalExit, FiniteTemporalStop, FinishedCounts, History,
+    LassoExit, LassoStop, Passed, Progress, Request, SearchExit, Stop, StopPath, StoppedStep, SuccessorCheck,
+    TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
 };
-use warpspec_abi::check_order::Fate;
 
-use super::Discoveries;
-use super::evidence::{damaged, finite_path, full, lasso_claim, later_successors, raised_step, refused, search_evidence, stopped};
+use super::evidence::{
+    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
+    later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
+};
+use super::frontier::Discovered;
+use super::lineage::{self, Lineage};
 use super::pool::Pool;
 use super::route::{Quiet, Route};
-use super::row::{RowStop, Rows, Visitor, kept_candidate, liveness_step, named_check, ordered_row};
+use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
-use super::visited::Visited;
-use crate::check_order::trail::{Last, Trail};
+use super::visited::{Numbering, Visited};
+use super::{Discoveries, Tally};
 use crate::checkpoint::Loaded;
 use crate::dfid::Iterations;
 use crate::generated::{BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal};
@@ -163,6 +167,7 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
     pub(super) history: History,
+    pub(super) lineage: Lineage,
     pub(super) prefix: InitPrefix,
 }
 
@@ -188,10 +193,11 @@ impl<P: Spec> Search<'_, P> {
             Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
-        // counts to make rows again from, where the claim does not list every row
-        let mut trail = (!route.lists_rows()).then(Trail::default);
-        let mut last = Last { row: 0, emitted: 0 };
-        let mut expanded = self.history.rows.len();
+        let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let start_expanded = self.seen.states.dropped();
+        let mut expanded = start_expanded;
+        let mut last_before: Option<Passed> = None;
+        let mut last_row: u64 = 0;
         let mut boundary = true;
         loop {
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
@@ -210,11 +216,11 @@ impl<P: Spec> Search<'_, P> {
                 self.table.start_level(cursor.end());
             }
             if boundary {
-                self.seen.states.start_level();
-                self.seen.tally.widest = self.seen.tally.widest.max(cursor.level.width.get());
-                if let Some(trail) = &mut trail {
-                    trail.level(cursor.level);
+                self.seen.states.start_level(!keep_all);
+                if !keep_all {
+                    self.seen.states.drop_before(index);
                 }
+                self.seen.tally.widest = self.seen.tally.widest.max(cursor.level.width.get());
                 if let Some(exit) = self.save(cursor, index)? {
                     return Ok(exit);
                 }
@@ -238,19 +244,18 @@ impl<P: Spec> Search<'_, P> {
             // the first row shows whether the model reports its builds in order, which a stop
             // would need
             let mut stepped = None;
-            if expanded > 0
-                && let (Some(spans), Some(trail)) = (&mut spans, &mut trail)
+            if expanded > start_expanded
+                && let Some(spans) = &mut spans
             {
                 let before = cursor.totals;
                 let fanout = (before.generated - prefix.emitted) / expanded as u64 + 1;
                 let on = span::Progress {
                     states: &mut self.seen.states,
                     visited: self.table,
+                    lineage: &mut self.lineage,
                     live: self.live.as_mut().map(|recorder| (recorder, prefix.inserted)),
                 };
-                let settled = spans.settle(pool, on, index..cursor.end(), fanout as usize, checks, &mut |row, counts| {
-                    trail.expanding(row, before.generated + counts.generated, before.distinct + counts.inserted);
-                });
+                let settled = spans.settle(pool, on, index..cursor.end(), fanout as usize, checks);
                 let settled = match settled {
                     Ok(settled) => settled,
                     Err(stop) => return full(stop),
@@ -259,7 +264,14 @@ impl<P: Spec> Search<'_, P> {
                 self.seen.tally.keep(settled.counts.kept)?;
                 (expanded, index) = (expanded + settled.rows, index + settled.rows);
                 if settled.rows > 0 {
-                    last = Last { row: index as u64 - 1, emitted: settled.last };
+                    last_row = index as u64 - 1;
+                    last_before = Some(Passed {
+                        level: cursor.level,
+                        roots: prefix.inserted,
+                        generated: before.generated + settled.last_before.generated,
+                        distinct: before.distinct + settled.last_before.inserted,
+                        widest: self.seen.tally.widest,
+                    });
                 }
                 match settled.end {
                     End::Clean => continue,
@@ -270,30 +282,47 @@ impl<P: Spec> Search<'_, P> {
 
             let level = match visit {
                 Visit::Iteration { depth, .. } => depth.get(),
-                Visit::Dequeue | Visit::Resumed(_) => cursor.level.level.get(),
+                Visit::Dequeue => cursor.level.level.get(),
             };
             if meta.runtime.is_some() {
                 crate::rt::set_level(level);
                 crate::rt::expand_begin();
             }
             let state = self.seen.states.get(index)?;
-            if let Some(trail) = &mut trail {
-                trail.expanding(index as u64, cursor.totals.generated, cursor.totals.distinct);
-            }
+            let row_before = Passed {
+                level: cursor.level,
+                roots: prefix.inserted,
+                generated: cursor.totals.generated,
+                distinct: cursor.totals.distinct,
+                widest: self.seen.tally.widest,
+            };
+            last_before = Some(row_before);
+            last_row = index as u64;
             if let Some(ahead) = &mut ahead {
                 ahead.prepare(pool, self.seen, index..cursor.end())?;
             }
-            let row = ordered_row(&mut self.rows, self.seen, self.table, index, &state, visit, |visitor| match &mut ahead {
-                Some(ahead) => ahead.walk::<P>(&state, visitor),
-                None => P::ordered_builds(&state, visitor),
-            });
+            let row = ordered_row(
+                &mut self.rows,
+                self.seen,
+                self.table,
+                dfid.is_none().then_some(&mut self.lineage),
+                index,
+                &state,
+                visit,
+                |visitor| match &mut ahead {
+                    Some(ahead) => ahead.walk::<P>(&state, visitor),
+                    None => P::ordered_builds(&state, visitor),
+                },
+            );
             let emitted = row.log.emitted;
             self.seen.tally.keep(row.log.kept)?;
-            last = Last { row: index as u64, emitted };
             expanded += 1;
-            if let Some(emissions) = row.log.listed {
-                self.history.rows.push(Expansion { parent: index as u64, visit: row.visit, emissions });
-            }
+            let row_emissions = if self.rows.listed {
+                self.history.rows.push(Expansion { parent: index as u64, visit: row.visit, emissions: row.log.emissions });
+                Vec::new()
+            } else {
+                row.log.emissions
+            };
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
             if let Some(stop) = row.stop {
@@ -309,7 +338,9 @@ impl<P: Spec> Search<'_, P> {
                 };
                 return match stop {
                     RowStop::Storage(_) => unreachable!("handled above"),
-                    RowStop::Fault(failure) => self.fail(failure, trail.as_ref(), last, &state, step),
+                    RowStop::Fault(failure) => {
+                        self.fail(failure, index, emitted, &state, row_emissions, row_before, keep_all, step)
+                    }
                     // a new state is not queued before its invariants pass
                     RowStop::Unchecked => Ok(refusal(
                         "missing successor invariant evidence",
@@ -333,17 +364,27 @@ impl<P: Spec> Search<'_, P> {
                 match step {
                     Ok(Next::Passed) => {}
                     Ok(Next::Atom(raised)) => {
-                        let history = search_evidence(self.seen, self.table, trail.as_ref(), last, self.history, [])?;
-                        let raised = match raised_step::<P>(&history, index, &state, &raised) {
+                        self.seen.liveness = Some(recorder.stats());
+                        if self.rows.listed {
+                            let raised = match raised_step::<P>(&self.history, index, &state, &raised) {
+                                Ok(raised) => raised,
+                                Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
+                            };
+                            return Ok(SearchExit::Bfs(BfsExit::TemporalNext(TemporalNextExit {
+                                history: self.history,
+                                raised,
+                            })));
+                        }
+                        let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(&state), row_emissions, row_before)?;
+                        let raised = match raised_step_on::<P>(&path.last.emissions, &state, &raised) {
                             Ok(raised) => raised,
                             Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
                         };
-                        self.seen.liveness = Some(recorder.stats());
-                        return Ok(SearchExit::Bfs(BfsExit::TemporalNext(TemporalNextExit { history, raised })));
+                        return Ok(SearchExit::Bfs(BfsExit::TemporalNextStop(TemporalNextStop { path, raised })));
                     }
                     Ok(Next::Safety { check, path }) => {
                         let status = if expanded < self.seen.states.len() { TemporalStatus::Partial } else { TemporalStatus::Complete };
-                        return self.finite(check, &path, status, trail.as_ref(), last);
+                        return self.finite(check, &path, status, index, &state, row_emissions, row_before);
                     }
                     Err(e) => return refused(e),
                 }
@@ -365,12 +406,33 @@ impl<P: Spec> Search<'_, P> {
             };
             self.seen.liveness = Some(stats);
             if let Some(cycle) = cycle {
-                let sources = cycle.nodes.iter().map(|&(id, _)| u64::from(id));
-                let history = search_evidence(self.seen, self.table, trail.as_ref(), last, self.history, sources)?;
-                let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                let lasso = lasso_claim(&history, meta.live.checks[cycle.check].0, &cycle, &states)
-                    .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
-                return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit { history, lasso, status: TemporalStatus::Complete })));
+                if self.rows.listed {
+                    let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+                    let lasso = lasso_claim(&self.history, meta.live.checks[cycle.check].0, &cycle, &states)
+                        .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+                    return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+                        history: self.history,
+                        lasso,
+                        status: TemporalStatus::Complete,
+                    })));
+                }
+                let before = last_before.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
+                let lpath = self.lineage.path(last_row)?;
+                let stem = lineage::replay::<P>(&lpath, self.table, None)?;
+                let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                let stop = StopPath {
+                    root: stem.root,
+                    root_state: stem.root_state,
+                    steps: stem.steps,
+                    last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
+                    before,
+                };
+                let lasso = lasso_from_lineage::<P>(&self.lineage, self.table, meta.live.checks[cycle.check].0, &cycle)?;
+                return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
+                    stop,
+                    lasso,
+                    status: TemporalStatus::Complete,
+                })));
             }
         }
         Ok(if let Some(iterations) = dfid {
@@ -391,16 +453,20 @@ impl<P: Spec> Search<'_, P> {
 
     /// The exit of a search that `failure` stopped on `state`, the last row. `step` makes TLC's
     /// liveness step on it
+    #[allow(clippy::too_many_arguments)]
     fn fail(
         mut self,
         mut failure: ExpansionFault,
-        trail: Option<&Trail>,
-        last: Last,
+        index: usize,
+        emitted: u64,
         state: &P::St,
+        row_emissions: Vec<Emission>,
+        row_before: Passed,
+        keep_all: bool,
         step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
     ) -> Result<SearchExit> {
         if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
-            *later = later_successors(&self.seen.states, self.table, state, last.emitted)?;
+            *later = later_successors(&self.seen.states, self.table, state, emitted, keep_all && self.rows.listed)?;
         }
         let depth_first = self.rows.mode == CheckMode::Dfid;
         if depth_first
@@ -410,7 +476,33 @@ impl<P: Spec> Search<'_, P> {
         {
             return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
         }
-        let history = search_evidence(self.seen, self.table, trail, last, self.history, [])?;
+        if !self.rows.listed {
+            let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
+            let step = match &mut self.live {
+                None => None,
+                Some(recorder) => {
+                    let next = match step(recorder) {
+                        Ok(next) => next,
+                        Err(e) => return refused(e),
+                    };
+                    self.seen.liveness = Some(recorder.stats());
+                    Some(match next {
+                        Next::Passed => StoppedStep::Passed,
+                        Next::Atom(raised) => match raised_step_on::<P>(&path.last.emissions, state, &raised) {
+                            Ok(raised) => StoppedStep::Raised(raised),
+                            Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
+                        },
+                        Next::Safety { .. } => {
+                            return Ok(refusal(
+                                "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
+                                Progress::Unavailable,
+                            ));
+                        }
+                    })
+                }
+            };
+            return Ok(SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop { path, failure, step })));
+        }
         let step = match &mut self.live {
             None => None,
             Some(recorder) => {
@@ -421,7 +513,7 @@ impl<P: Spec> Search<'_, P> {
                 self.seen.liveness = Some(recorder.stats());
                 Some(match next {
                     Next::Passed => StoppedStep::Passed,
-                    Next::Atom(raised) => match raised_step::<P>(&history, last.row as usize, state, &raised) {
+                    Next::Atom(raised) => match raised_step::<P>(&self.history, index, state, &raised) {
                         Ok(raised) => StoppedStep::Raised(raised),
                         Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
                     },
@@ -434,7 +526,7 @@ impl<P: Spec> Search<'_, P> {
                 })
             }
         };
-        let exit = ExpansionExit { history, failure, step };
+        let exit = ExpansionExit { history: self.history, failure, step };
         Ok(match self.rows.mode {
             CheckMode::Dfid => SearchExit::Dfid(DfidExit::ExpansionFailure(exit)),
             CheckMode::Continue => SearchExit::Continue(ContinueExit::Interrupted {
@@ -446,21 +538,42 @@ impl<P: Spec> Search<'_, P> {
     }
 
     /// The exit of a search that met a finite counterexample `path` to temporal check `check`
-    fn finite(self, check: usize, path: &[u32], status: TemporalStatus, trail: Option<&Trail>, last: Last) -> Result<SearchExit> {
+    #[allow(clippy::too_many_arguments)]
+    fn finite(
+        self,
+        check: usize,
+        path: &[u32],
+        status: TemporalStatus,
+        index: usize,
+        state: &P::St,
+        row_emissions: Vec<Emission>,
+        row_before: Passed,
+    ) -> Result<SearchExit> {
         let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
-        // the last state of a path has no step from it
-        let sources = path[..path.len().saturating_sub(1)].iter().map(|&id| u64::from(id));
-        let history = search_evidence(self.seen, self.table, trail, last, self.history, sources)?;
-        let states = path.iter().map(|&id| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-        let path = finite_path(&history, path, &states).ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
-        Ok(SearchExit::Bfs(BfsExit::SafetyTemporal(FiniteTemporalExit { history, property, path, status })))
+        if self.rows.listed {
+            let states = path.iter().map(|&id| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+            let path = finite_path(&self.history, path, &states).ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
+            return Ok(SearchExit::Bfs(BfsExit::SafetyTemporal(FiniteTemporalExit {
+                history: self.history,
+                property,
+                path,
+                status,
+            })));
+        }
+        let stop = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
+        let path = finite_path_from_lineage::<P>(&self.lineage, self.table, path)?;
+        Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop { stop, property, path, status })))
     }
 
     /// Saves a checkpoint where one is due as the level of state `index` starts. The exit of a
     /// search that pauses there
     fn save(&mut self, cursor: &Cursor, index: usize) -> Result<Option<SearchExit>> {
         let Discoveries { checkpoint: Some(ck), states, tally, .. } = &mut *self.seen else { return Ok(None) };
+        ensure!(
+            !self.storage.graph && !self.request.seen_states,
+            "checkpoints require a safety search without full graph or seen-state capture"
+        );
         let current = index..cursor.end();
         let counts = Totals {
             init: self.prefix.inserted,
@@ -471,7 +584,8 @@ impl<P: Spec> Search<'_, P> {
             widest: tally.widest,
         };
         let paused = ck.boundary(&counts, |stage| {
-            stage.history(&self.history)?;
+            self.table.save_checkpoint(stage)?;
+            stage.lineage(|out| self.lineage.save(out))?;
             stage.frontier(P::W, |out| {
                 for state in states.range(current) {
                     out.put(state?.as_ref())?;
@@ -485,74 +599,89 @@ impl<P: Spec> Search<'_, P> {
         Ok(Some(SearchExit::Bfs(BfsExit::Paused(Checkpoint { sequence: ck.sequence()?, frontier: cursor.level }))))
     }
 
-    /// Goes on from a saved search, making its admissions again. An exit where the store has no
-    /// room for them
+    /// Goes on from a saved v2 checkpoint, restoring visited keys, lineage, and the current
+    /// frontier level directly. An exit where the store has no room for the visited set
     fn recover(&mut self, saved: &Loaded, cursor: &mut Cursor) -> Result<Option<SearchExit>> {
         let meta = P::meta();
-        let mut level_start = 0;
-        let prior = saved.history()?;
-        ensure!(prior.roots == self.history.roots, "checkpoint Init differs");
-        for row in prior.rows {
-            let index = self.history.rows.len();
-            ensure!(
-                row.parent == index as u64 && index < cursor.end() && row.visit == Visit::Dequeue,
-                "invalid checkpoint parent"
-            );
-            let before = self.seen.states.len();
-            self.table.start_row(before);
-            for e in &row.emissions {
-                let candidate = &e.candidate;
-                ensure!(candidate.state.len() == P::words(), "invalid checkpoint state width");
-                let mut words = candidate.state.clone();
-                words.resize(P::W, 0);
-                let state = P::load(&words);
+        ensure!(
+            !self.storage.graph && !self.request.seen_states,
+            "checkpoint recovery requires a safety search without full graph or seen-state capture"
+        );
+        ensure!(saved.tot.init == self.prefix.inserted, "checkpoint Init differs");
+        ensure!(
+            saved.tot.depth >= 1
+                && saved.states > 0
+                && saved.tot.distinct >= saved.states
+                && saved.tot.distinct >= saved.tot.init
+                && saved.tot.gen_all >= self.prefix.emitted
+                && saved.tot.widest >= saved.states.max(saved.tot.init),
+            "corrupt checkpoint totals"
+        );
+        let level_start = usize::try_from(saved.tot.distinct - saved.states)?;
+
+        // reset the table seeded by Init and restore the full checkpoint visited set
+        *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
+        if let Err(stop) = self.table.restore_checkpoint::<P>(saved) {
+            return full(stop).map(Some);
+        }
+
+        // restore lineage and verify its roots match Init
+        let spill = self.storage.state_spill();
+        let lineage = Lineage::load(saved, spill.as_ref())?;
+        ensure!(
+            lineage.len() == saved.tot.distinct && lineage.roots() == saved.tot.init,
+            "checkpoint lineage differs from totals"
+        );
+        let mut init_ordinals = self
+            .history
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.admission == Admission::New)
+            .map(|(at, _)| at as u64);
+        for id in 0..lineage.roots() {
+            ensure!(lineage.root_ordinal(id) == init_ordinals.next(), "checkpoint Init roots differ");
+        }
+        self.lineage = lineage;
+
+        // restore the current frontier level at `level_start..saved.tot.distinct`
+        self.seen.states = Discovered::from_offset(level_start, spill.as_ref())?;
+        saved.read_frontier(P::W, |words| {
+            for state_words in words.chunks_exact(P::W) {
+                let state = P::load(state_words);
                 for i in 0..meta.var_names.len() {
                     P::decode_var(&state, i)?;
                 }
-                if candidate.admission != Admission::Pruned {
-                    self.seen.tally.keep(1)?;
-                    let restored = match self.seen.admit(self.table, self.rows.mode, state) {
-                        Ok(admitted) => kept_candidate::<P>(&state, admitted)?,
-                        Err(stop) => return full(stop).map(Some),
-                    };
-                    ensure!(restored == *candidate, "inconsistent checkpoint discovery");
-                }
-            }
-            cursor.settle(1, row.emissions.len() as u64, (self.seen.states.len() - before) as u64)?;
-            self.history.rows.push(row);
-            if self.history.rows.len() == cursor.end() {
-                ensure!(cursor.totals.queue > 0, "a checkpoint of a finished search");
-                level_start = cursor.end();
-                cursor.next_level()?;
-                self.table.start_level(cursor.end());
-                self.seen.tally.widest = self.seen.tally.widest.max(cursor.totals.queue);
-            }
-        }
-        let (totals, expanded) = (cursor.totals, self.history.rows.len());
-        ensure!(
-            saved.tot.depth == cursor.level.level.get()
-                && saved.tot.init == self.prefix.inserted
-                && saved.tot.distinct == totals.distinct
-                && saved.tot.gen_all == totals.generated
-                && saved.states == totals.queue
-                && totals.queue > 0
-                && expanded == level_start
-                && saved.tot.widest == self.seen.tally.widest
-                && saved.tot.gen_in == self.seen.tally.kept
-                && totals.diameter == saved.tot.depth,
-            "checkpoint counters differ from the search history"
-        );
-        let mut pending = self.seen.states.range(expanded..self.seen.states.len());
-        saved.read_frontier(P::W, |words| {
-            for state in words.chunks_exact(P::W) {
                 ensure!(
-                    pending.next().transpose()?.as_ref().map(AsRef::as_ref) == Some(state),
-                    "checkpoint frontier differs from its history"
+                    self.table.contains::<P>(self.table.key::<P>(&state))?,
+                    "checkpoint frontier state absent from visited set"
                 );
+                self.seen.states.push(&state)?;
             }
             Ok(())
         })?;
-        ensure!(pending.next().is_none(), "incomplete checkpoint frontier");
+        ensure!(self.seen.states.len() as u64 == saved.tot.distinct, "incomplete checkpoint frontier");
+
+        let width = std::num::NonZeroU64::new(saved.states).ok_or_else(|| eyre!("a checkpoint of a finished search"))?;
+        let level = std::num::NonZeroU64::new(saved.tot.depth).ok_or_else(|| eyre!("invalid checkpoint depth"))?;
+        cursor.level = BfsFrontier {
+            initial: self.prefix.emitted,
+            generated: saved.tot.gen_all,
+            distinct: saved.tot.distinct,
+            width,
+            level,
+        };
+        cursor.dequeued = 0;
+        cursor.change = ExpansionDelta::default();
+        cursor.totals = WorkerStop {
+            initial: self.prefix.emitted,
+            generated: saved.tot.gen_all,
+            distinct: saved.tot.distinct,
+            queue: saved.states,
+            diameter: saved.tot.depth,
+        };
+        self.table.start_level(cursor.end());
+        self.seen.tally = Tally { roots: saved.tot.init, kept: saved.tot.gen_in, widest: saved.tot.widest };
         Ok(None)
     }
 }
@@ -835,5 +964,212 @@ mod tests {
             ),
             "expected CompactSetFull on Stepped liveness row, got {exit:?}"
         );
+    }
+
+    /// Deep chain 0 -> 1 -> ... -> 1200 where 1200 violates `Inv`, exercising level dropping
+    /// and deep lineage replay (> 1000 steps) into a Wire v8 `StopPath`
+    struct DeepViolation;
+
+    impl Spec for DeepViolation {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static crate::generated::SpecMeta {
+            use crate::generated::{InitReplay, LiveMeta, ModelCode, SpecMeta};
+            static META: SpecMeta = SpecMeta {
+                name: "deep_violation",
+                code: ModelCode::Generated(b"deep_violation"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &["Inv"],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Inc"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: crate::generated::GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            if s[0] < 1200 {
+                sink.generated();
+                sink.emit(&[s[0] + 1]);
+                1
+            } else {
+                0
+            }
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(s[0] == 1200)
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            if s[0] < 1200 {
+                let next = [s[0] + 1];
+                let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &next });
+                OrderedWalk::Walked(1)
+            } else {
+                OrderedWalk::Walked(0)
+            }
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<crate::generated::OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn deep_trace_drops_expanded_levels_and_rebuilds_stop_path_from_lineage() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let storage = Storage {
+            table: crate::storage::Table::Exact,
+            workers: NonZeroUsize::new(2),
+            ..Default::default()
+        };
+        let request = Request {
+            startup: claim::StartupId::fresh(),
+            execution: claim::ExecutionId::fresh(),
+            encoding: claim::Encoding::Scalar,
+            model: "deep_violation".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search: claim::Search::Bfs,
+        };
+        let mut seen = Discoveries::<DeepViolation>::new(&storage).unwrap();
+        let exit = crate::search::run_sized(
+            &mut seen,
+            &request,
+            &storage,
+            crate::search::Properties::Checked,
+            crate::search::InitEvidence::Strict,
+            None,
+        )
+        .unwrap();
+        assert!(seen.states.dropped() >= 1199, "expected expanded levels dropped, got {}", seen.states.dropped());
+        assert!(seen.states.get(0).is_err(), "dropped root must no longer be readable from frontier");
+        let claim = claim::ExitClaim::new(request, exit).expect("valid Wire v8 StopPath claim");
+        let SearchExit::Bfs(BfsExit::ExpansionStop(stop)) = claim.outcome() else {
+            panic!("expected ExpansionStop, got {:?}", claim.outcome());
+        };
+        assert_eq!(stop.path.root, 0);
+        assert_eq!(stop.path.root_state, vec![0]);
+        assert_eq!(stop.path.steps.len(), 1199);
+        assert_eq!(stop.path.end_state(), &[1199]);
+        assert_eq!(stop.path.last.parent, 1199);
+        assert_eq!(stop.path.last.emissions.len(), 1);
+        assert_eq!(stop.path.last.emissions[0].candidate.state, vec![1200]);
     }
 }

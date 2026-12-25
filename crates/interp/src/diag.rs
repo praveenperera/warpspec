@@ -432,7 +432,7 @@ impl Graph {
                         Went::Seen(states.get(i).ok_or_else(invalid)?)
                     }
                     claim::Admission::Pruned => Went::Pruned,
-                    claim::Admission::Recalled { .. } | claim::Admission::BeforeInsertion => {
+                    claim::Admission::Visited | claim::Admission::BeforeInsertion => {
                         return Err(invalid());
                     }
                 };

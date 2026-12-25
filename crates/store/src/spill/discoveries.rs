@@ -149,6 +149,20 @@ impl DiscoveryRuns {
         (self.store.stats.flushes, self.store.stats.file_runs)
     }
 
+    /// Visits every entry held by the index
+    pub fn for_each(&self, mut f: impl FnMut(Entry) -> Result<()>) -> Result<()> {
+        for (&key, &id) in &self.pending {
+            f((key, id))?;
+        }
+        for run in &self.runs {
+            let mut reader = Reader::new(run);
+            while let Some(entry) = reader.next()? {
+                f(entry)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The discovery `key` stands for. Threads may look keys up at the same time, each with
     /// its own scratch
     pub fn find(&self, key: Fp128, scratch: &mut FindScratch) -> Result<Option<u64>> {

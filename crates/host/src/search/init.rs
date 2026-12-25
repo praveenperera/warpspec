@@ -13,6 +13,7 @@ use warpspec_abi::wire::claim::{
 };
 
 use super::evidence::{damaged, full, stopped};
+use super::lineage::Lineage;
 use super::row::{Rows, initial_property, kept_candidate, numbered, raised_atom, violations};
 use super::visited::{Admitted, Visited};
 use super::{Discoveries, InitEvidence, is_walk};
@@ -21,16 +22,23 @@ use crate::generated::{InitStop, Spec, claim_refusal as refusal};
 use crate::init_order::{ClaimRoot, claim_progress, claim_roots};
 use crate::liveness::claim::Recorder;
 
-/// Admits and checks every initial state, listing each in `roots`. None where they all pass
+/// Search state mutated while admitting initial states
+pub(super) struct Target<'a, P: Spec> {
+    pub(super) seen: &'a mut Discoveries<P>,
+    pub(super) table: &'a mut Visited,
+    pub(super) lineage: &'a mut Lineage,
+    pub(super) roots: &'a mut Vec<Candidate>,
+}
+
+/// Admits and checks every initial state, listing each in `target.roots`. None where they all pass
 pub(super) fn admit<P: Spec>(
-    seen: &mut Discoveries<P>,
-    table: &mut Visited,
+    target: Target<'_, P>,
     request: &Request,
     evidence: InitEvidence,
     rows: &mut Rows,
     mut live: Option<&mut Recorder<P>>,
-    roots: &mut Vec<Candidate>,
 ) -> Result<Option<SearchExit>> {
+    let Target { seen, table, lineage, roots } = target;
     let meta = P::meta();
     let mode = rows.mode;
     let batch = mode.init_batch() == InitBatch::Whole;
@@ -79,8 +87,8 @@ pub(super) fn admit<P: Spec>(
                 }
             }
         }
-        let (state, fate) = match item {
-            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Fate::Kept),
+        let (state, init_index, fate) = match item {
+            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Some(index), Fate::Kept),
             ClaimRoot::Listed(Item::Pruned(_)) => return Ok(Some(refusal(
                 "missing pruned Init state",
                 claim_progress::<P>(mode, roots.len() as u64, seen.states.len()),
@@ -92,7 +100,7 @@ pub(super) fn admit<P: Spec>(
                 let mut padded = vec![0; P::W];
                 padded[..P::words()].copy_from_slice(&state);
                 roots.push(Candidate { state, admission: Admission::Pruned });
-                (P::load(&padded), Fate::Pruned)
+                (P::load(&padded), None, Fate::Pruned)
             }
             ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault, .. }) => {
                 if !meta.view || meta.init_error != Some(InitStop::View) || ordinal + 1 != meta.init_generated {
@@ -120,6 +128,8 @@ pub(super) fn admit<P: Spec>(
             match admitted {
                 Admitted::New => {
                     root_ids.insert(key, seen.states.len() as u64 - 1);
+                    let init_index = u32::try_from(init_index.ok_or_else(|| eyre!("missing Init state index"))?)?;
+                    lineage.push_root(ordinal, init_index)?;
                 }
                 Admitted::Repeat(None) => admitted = Admitted::Repeat(root_ids.get(&key).copied()),
                 Admitted::Repeat(Some(_)) => {}

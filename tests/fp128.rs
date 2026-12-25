@@ -339,13 +339,13 @@ Inv == x < 3
             panic!("{exit:?}")
         };
         assert_eq!((t.generated, t.distinct, t.queue), (4, 4, 1));
-        let SearchExit::Bfs(BfsExit::ExpansionFailure(e)) = exit.claim().outcome() else {
+        let SearchExit::Bfs(BfsExit::ExpansionStop(e)) = exit.claim().outcome() else {
             panic!("{exit:?}")
         };
         assert!(matches!(e.failure, ExpansionFault::Check(_)));
-        assert_eq!(e.history.rows.len(), 2);
-        assert_eq!(e.history.rows[1].parent, 1);
-        assert_eq!(e.history.rows[1].emissions[0].candidate.state, [3]);
+        assert_eq!(e.path.steps.len(), 1);
+        assert_eq!(e.path.last.parent, 1);
+        assert_eq!(e.path.last.emissions[0].candidate.state, [3]);
         storage.frontier = std::num::NonZeroU64::new(1);
         let stopped = search(&run, &storage).unwrap();
         assert!(

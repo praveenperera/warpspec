@@ -945,14 +945,29 @@ fn recorded_discoveries(claim: &warpspec_abi::wire::claim::ExitClaim) -> Option<
         let states = claim.discoveries().filter_map(|(id, at)| Some((id, at.candidate(h)?.state.as_slice())));
         (h.complete(), states.collect())
     }
+    fn stopped_path(sp: &warpspec_abi::wire::claim::StopPath) -> Discovered<'_> {
+        let mut known = vec![(sp.last.parent, sp.end_state())];
+        let mut next = sp.before.distinct;
+        for e in &sp.last.emissions {
+            if e.candidate.admission == Admission::New {
+                known.push((next, e.candidate.state.as_slice()));
+                next += 1;
+            }
+        }
+        (false, known)
+    }
 
     let rows = |h| listed(claim, h);
     Some(match claim.outcome() {
         SearchExit::Bfs(BfsExit::InitFailure(i)) | SearchExit::Dfid(DfidExit::InitFailure(i)) => init(i),
         SearchExit::Bfs(BfsExit::ExpansionFailure(e)) | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::ExpansionStop(e)) => stopped_path(&e.path),
         SearchExit::Bfs(BfsExit::TemporalNext(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::TemporalNextStop(e)) => stopped_path(&e.path),
         SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::SafetyTemporalStop(e)) => stopped_path(&e.stop),
         SearchExit::Bfs(BfsExit::Lasso(e)) => rows(&e.history),
+        SearchExit::Bfs(BfsExit::LassoStop(e)) => stopped_path(&e.stop),
         SearchExit::Bfs(BfsExit::Recorded(h)) => rows(h),
         SearchExit::Continue(ContinueExit::Finished {
             counts: FinishedCounts::Recorded(h) | FinishedCounts::Unavailable(h), ..
