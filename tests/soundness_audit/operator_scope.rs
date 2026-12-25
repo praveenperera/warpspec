@@ -5,9 +5,10 @@
 
 use serde_json::json;
 
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
-    Expect, Tlc, Verdict, arg, assert_every_run, assert_verdict, assert_verdict_past, write_spec,
+    BACKENDS, Expect, Tlc, Verdict, arg, assert_every_run, assert_verdict, assert_verdict_past,
+    check_modes, write_spec,
 };
 
 #[test]
@@ -723,5 +724,221 @@ Next == P(x)!Keep
         &[("L", leaf)],
         Verdict::Refused,
         Verdict::Ok(1, 2),
+    );
+}
+
+#[test]
+fn parameterized_instance_spec_and_property_unfolding_matches_tlc() {
+    let leaf = r#"---- MODULE L ----
+EXTENDS Naturals
+VARIABLE v
+vars == <<v>>
+Init == v = 0
+Up == (v < 2 /\ v' = v + 1) \/ (v = 2 /\ UNCHANGED vars)
+Inner == Init /\ [][Up]_vars
+LiveSpec == Inner /\ WF_vars(Up)
+StepProp == [][Up]_vars
+BadAct == [][v' # 2]_vars
+Safe == v <= 1
+BadInv == []Safe
+BadInvLit == [](v <= 1)
+BadInvAlias == BadInvLit
+StepOf(k) == Init /\ [][Up]_vars /\ (v >= k)
+WrapStep == StepOf(0)
+====
+"#;
+    let main = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+P(c) == INSTANCE L WITH v <- c
+Spec == P(x)!LiveSpec
+SpecInner == P(x)!Inner
+SpecWrittenParam == P(x)!WrapStep
+PropLive == P(x)!LiveSpec
+PropStep == P(x)!StepProp
+PropBadAct == P(x)!BadAct
+PropBadInv == P(x)!BadInv
+PropBadInvLit == P(x)!BadInvLit
+PropBadInvAlias == P(x)!BadInvAlias
+Init == x = 0
+Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ UNCHANGED x)
+BaseSpec == Init /\ [][Next]_x /\ WF_x(Next)
+====
+"#;
+
+    // TLC: 3 distinct, 4 generated, exit 0
+    assert_verdict_past(
+        "SPECIFICATION P(x)!LiveSpec unfolds threaded zero-written-arity Inner",
+        main,
+        "SPECIFICATION Spec\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Ok(3, 4),
+    );
+    assert_verdict_past(
+        "SPECIFICATION P(x)!Inner",
+        main,
+        "SPECIFICATION SpecInner\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Ok(3, 4),
+    );
+    // TLC keeps written-parameterized calls inside a substituted instance whole (exit 151)
+    assert_verdict_past(
+        "SPECIFICATION P(x)!WrapStep keeps StepOf(0) opaque like TLC",
+        main,
+        "SPECIFICATION SpecWrittenParam\n",
+        &[("L", leaf)],
+        Verdict::Error(151),
+        Verdict::Error(151),
+    );
+
+    // TLC: PROPERTY unfolding through threaded zero-written-arity definitions.
+    // `--compact` and `--spill` pass `--skip-liveness`, which skips temporal and action
+    // properties while still checking BaseSpec (3 distinct, 4 generated)
+    let assert_prop_exact_past = |what: &str, cfg: &str, exact_tier0: Verdict| {
+        for b in BACKENDS {
+            for (at, (code, v)) in check_modes(main, cfg, &[("L", leaf)], b) {
+                let want = if !at.ends_with("exact") {
+                    Verdict::Ok(3, 4)
+                } else if b == AUTO_COLD {
+                    exact_tier0
+                } else {
+                    Verdict::Refused
+                };
+                let label = format!("{what} on {at}");
+                match want {
+                    Verdict::Ok(distinct, generated) => {
+                        assert_eq!(code, Some(0), "{label}: {v}");
+                        assert_eq!(v["result"], "ok", "{label}: {v}");
+                        let (d, g, _) = counts(&v);
+                        assert_eq!((d, g), (distinct, generated), "{label}: {v}");
+                    }
+                    Verdict::Violated(exit, name) => {
+                        assert_eq!(code, Some(exit), "{label}: {v}");
+                        assert_eq!(v["violation"]["property"], name, "{label}: {v}");
+                    }
+                    Verdict::Refused => assert_eq!(code, Some(1), "{label}: {v}"),
+                    other => panic!("unexpected verdict {other:?}"),
+                }
+            }
+        }
+    };
+    assert_prop_exact_past(
+        "PROPERTY P(x)!LiveSpec",
+        "SPECIFICATION BaseSpec\nPROPERTY PropLive\n",
+        Verdict::Ok(3, 4),
+    );
+    assert_prop_exact_past(
+        "PROPERTY P(x)!StepProp",
+        "SPECIFICATION BaseSpec\nPROPERTY PropStep\n",
+        Verdict::Ok(3, 4),
+    );
+    assert_prop_exact_past(
+        "PROPERTY P(x)!BadAct violates action property with exit 13",
+        "SPECIFICATION BaseSpec\nPROPERTY PropBadAct\n",
+        Verdict::Violated(13, "P!BadAct"),
+    );
+    assert_verdict_past(
+        "PROPERTY P(x)!BadInv ([]Safe) violates invariant Safe with exit 12",
+        main,
+        "SPECIFICATION BaseSpec\nPROPERTY PropBadInv\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Violated(12, "Safe"),
+    );
+    assert_verdict_past(
+        "PROPERTY P(x)!BadInvLit ([](v <= 1)) violates invariant P!BadInvLit with exit 12",
+        main,
+        "SPECIFICATION BaseSpec\nPROPERTY PropBadInvLit\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Violated(12, "P!BadInvLit"),
+    );
+    assert_verdict_past(
+        "PROPERTY P(x)!BadInvAlias violates invariant BadInvLit with exit 12",
+        main,
+        "SPECIFICATION BaseSpec\nPROPERTY PropBadInvAlias\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Violated(12, "BadInvLit"),
+    );
+}
+
+#[test]
+fn unchanged_boundary_allows_complete_state_and_preassigned_compiled() {
+    let leaf = r#"---- MODULE L ----
+EXTENDS Naturals
+VARIABLE v
+vars == <<v>>
+Init == v = 0
+Next == (v < 2 /\ v' = v + 1) \/ UNCHANGED vars
+====
+"#;
+    let main = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == (x < 2 /\ x' = x + 1) \/ (x' = x /\ UNCHANGED I!vars)
+NextPre == x' = x /\ UNCHANGED I!vars
+NextBadOrder == UNCHANGED I!vars /\ x' = x
+Helper == UNCHANGED I!vars
+NextSplitBad == (x' = x /\ Helper) \/ Helper
+Spec == Init /\ [][Next]_x
+PropRef == I!Init /\ [][I!Next]_(I!vars)
+PropOrUnch == [][I!Next \/ UNCHANGED I!vars]_x
+ActCon == I!Next \/ UNCHANGED I!vars
+====
+"#;
+
+    // complete-state contexts (PROPERTY refinement, action property, ACTION_CONSTRAINT) and
+    // pre-assigned conjunction prefixes compile cleanly on JIT and rustc and match TLC
+    assert_verdict(
+        "PROPERTY I!Init /\\ [][I!Next]_(I!vars) compiles on all backends",
+        main,
+        "SPECIFICATION Spec\nPROPERTY PropRef\n",
+        &[("L", leaf)],
+        Verdict::Ok(3, 6),
+    );
+    assert_verdict(
+        "PROPERTY [][I!Next \\/ UNCHANGED I!vars]_x compiles on all backends",
+        main,
+        "SPECIFICATION Spec\nPROPERTY PropOrUnch\n",
+        &[("L", leaf)],
+        Verdict::Ok(3, 6),
+    );
+    assert_verdict(
+        "ACTION_CONSTRAINT I!Next \\/ UNCHANGED I!vars compiles on all backends",
+        main,
+        "SPECIFICATION Spec\nACTION_CONSTRAINT ActCon\n",
+        &[("L", leaf)],
+        Verdict::Ok(3, 6),
+    );
+    assert_verdict(
+        "Next == x' = x /\\ UNCHANGED I!vars compiles on all backends",
+        main,
+        "INIT Init\nNEXT NextPre\n",
+        &[("L", leaf)],
+        Verdict::Ok(1, 2),
+    );
+
+    // unassigned conjunction prefix and mixed disjunct helper remain declined on compiled
+    // backends and exit 75 on interp/auto
+    assert_verdict_past(
+        "Next == UNCHANGED I!vars /\\ x' = x stays declined on compiled and exits 75",
+        main,
+        "INIT Init\nNEXT NextBadOrder\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    assert_verdict_past(
+        "Next == (x' = x /\\ Helper) \\/ Helper stays declined on compiled and exits 75",
+        main,
+        "INIT Init\nNEXT NextSplitBad\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
     );
 }

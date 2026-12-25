@@ -855,16 +855,20 @@ fn has_uncompilable_threaded_alias<'s>(
 
 /// Whether `program` can reach an action or `ENABLED` `UNCHANGED` / `[A]_v` whose target
 /// crosses a substituting `INSTANCE` boundary for a non-variable expression (such as
-/// `UNCHANGED I!vars`), or wraps a `LET` or labeled non-variable expression, where compiled
-/// backends' `tuple_parts` diverges from TLC's `processUnchangedImpl` / `enabledUnchangedImpl`
+/// `UNCHANGED I!vars`), or wraps a `LET` or labeled non-variable expression, while any
+/// referenced variable may still be unassigned, where compiled backends' `tuple_parts`
+/// diverges from TLC's `processUnchangedImpl` / `enabledUnchangedImpl`
 fn has_uncompilable_unchanged_boundary<'s>(
     program: &'s FrozenProgram,
     checks: &ActiveChecks<'s>,
     actions: &[StartupAction<'s>],
     temporal: Option<&TemporalPlan<'s>>,
 ) -> bool {
+    const MAX_ASSIGNED_VISITS: usize = 4096;
+
     let ops = program.hir.ops.as_slice();
     let boundaries = &program.subst_boundary_calls;
+    let nvars = program.hir.vars.len();
 
     #[derive(Clone, Copy)]
     enum Frame<'s> {
@@ -896,6 +900,239 @@ fn has_uncompilable_unchanged_boundary<'s>(
             }
             ExprKind::Local(slot) => lookup_let(frames, *slot).is_some_and(|(d, df)| {
                 d.params.is_empty() && resolves_to_single_var(&d.body, ops, df, depth + 1)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Plain state variable named by `e` through zero-arity definitions (no `Label` or `Fresh`)
+    fn resolve_plain_var(
+        e: &Expr,
+        ops: &[OpDef],
+        frames: &[Frame<'_>],
+        depth: usize,
+    ) -> Option<usize> {
+        if depth > 32 {
+            return None;
+        }
+        match &e.kind {
+            ExprKind::Var(v) => Some(v.index()),
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &ops[op.index()];
+                if def.params.is_empty() && !def.rec_fn {
+                    resolve_plain_var(&def.body, ops, &[], depth + 1)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Local(slot) => lookup_let(frames, *slot).and_then(|(d, df)| {
+                if d.params.is_empty() {
+                    resolve_plain_var(&d.body, ops, df, depth + 1)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    fn resolve_primed_var(e: &Expr, ops: &[OpDef], frames: &[Frame<'_>]) -> Option<usize> {
+        match &e.kind {
+            ExprKind::Primed(v) => Some(v.index()),
+            ExprKind::Prime(inner) => resolve_plain_var(inner, ops, frames, 0),
+            _ => None,
+        }
+    }
+
+    /// Collect state variables assigned by a non-boundary `UNCHANGED u` target
+    fn collect_unchanged_vars(
+        u: &Expr,
+        ops: &[OpDef],
+        frames: &[Frame<'_>],
+        boundaries: &std::collections::HashSet<ExprId>,
+        assigned: &mut [bool],
+        depth: usize,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        match &u.kind {
+            ExprKind::Var(v) => {
+                if let Some(slot) = assigned.get_mut(v.index()) {
+                    *slot = true;
+                }
+            }
+            ExprKind::Tuple(xs) => {
+                for x in xs {
+                    collect_unchanged_vars(x, ops, frames, boundaries, assigned, depth + 1);
+                }
+            }
+            ExprKind::Label(y) => {
+                if let Some(v) = resolve_plain_var(y, ops, frames, 0)
+                    && let Some(slot) = assigned.get_mut(v)
+                {
+                    *slot = true;
+                }
+            }
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &ops[op.index()];
+                if !def.params.is_empty() || def.rec_fn {
+                    return;
+                }
+                if boundaries.contains(&u.id()) {
+                    if let Some(v) = resolve_plain_var(&def.body, ops, &[], 0)
+                        && let Some(slot) = assigned.get_mut(v)
+                    {
+                        *slot = true;
+                    }
+                } else {
+                    collect_unchanged_vars(&def.body, ops, &[], boundaries, assigned, depth + 1);
+                }
+            }
+            ExprKind::Local(slot) => {
+                if let Some((d, df)) = lookup_let(frames, *slot)
+                    && d.params.is_empty()
+                {
+                    if boundaries.contains(&u.id()) {
+                        if let Some(v) = resolve_plain_var(&d.body, ops, df, 0)
+                            && let Some(s) = assigned.get_mut(v)
+                        {
+                            *s = true;
+                        }
+                    } else {
+                        collect_unchanged_vars(&d.body, ops, df, boundaries, assigned, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark state variables definitely assigned by conjunct `e` when `e` succeeds
+    fn collect_def_assigned<'s>(
+        e: &'s Expr,
+        ops: &'s [OpDef],
+        frames: &mut Vec<Frame<'s>>,
+        boundaries: &std::collections::HashSet<ExprId>,
+        suspicious_arg: bool,
+        assigned: &mut [bool],
+        depth: usize,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        match &e.kind {
+            ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) => {
+                if let Some(v) = resolve_primed_var(lhs, ops, frames)
+                    && let Some(slot) = assigned.get_mut(v)
+                {
+                    *slot = true;
+                }
+            }
+            ExprKind::Unchanged(u) => {
+                if !has_unchanged_mismatch(u, ops, frames, boundaries, suspicious_arg, 0) {
+                    collect_unchanged_vars(u, ops, frames, boundaries, assigned, 0);
+                }
+            }
+            ExprKind::And(xs) => {
+                for x in xs {
+                    collect_def_assigned(
+                        x,
+                        ops,
+                        frames,
+                        boundaries,
+                        suspicious_arg,
+                        assigned,
+                        depth + 1,
+                    );
+                }
+            }
+            ExprKind::Label(y) => {
+                collect_def_assigned(
+                    y,
+                    ops,
+                    frames,
+                    boundaries,
+                    suspicious_arg,
+                    assigned,
+                    depth + 1,
+                );
+            }
+            ExprKind::Let(g, body) => {
+                frames.push(Frame::Let(g));
+                collect_def_assigned(
+                    body,
+                    ops,
+                    frames,
+                    boundaries,
+                    suspicious_arg,
+                    assigned,
+                    depth + 1,
+                );
+                frames.pop();
+            }
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &ops[op.index()];
+                if def.params.is_empty() && !def.rec_fn {
+                    let mut op_frames = Vec::new();
+                    collect_def_assigned(
+                        &def.body,
+                        ops,
+                        &mut op_frames,
+                        boundaries,
+                        suspicious_arg,
+                        assigned,
+                        depth + 1,
+                    );
+                }
+            }
+            ExprKind::Local(slot) => {
+                if let Some((d, df)) = lookup_let(frames, *slot)
+                    && d.params.is_empty()
+                {
+                    let mut def_frames = df.to_vec();
+                    collect_def_assigned(
+                        &d.body,
+                        ops,
+                        &mut def_frames,
+                        boundaries,
+                        suspicious_arg,
+                        assigned,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `e` evaluates purely to state variables (through tuples, labels, or zero-arity
+    /// definitions) that are all already definitely assigned in `assigned`, so TLC's
+    /// `verifyUnchanged` (`e' = e`) agrees with compiled `tuple_parts`
+    fn unchanged_all_assigned(
+        e: &Expr,
+        ops: &[OpDef],
+        frames: &[Frame<'_>],
+        assigned: &[bool],
+        depth: usize,
+    ) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Var(v) => assigned.get(v.index()).copied().unwrap_or(false),
+            ExprKind::Tuple(xs) => xs
+                .iter()
+                .all(|y| unchanged_all_assigned(y, ops, frames, assigned, depth + 1)),
+            ExprKind::Label(y) => unchanged_all_assigned(y, ops, frames, assigned, depth + 1),
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &ops[op.index()];
+                def.params.is_empty()
+                    && !def.rec_fn
+                    && unchanged_all_assigned(&def.body, ops, &[], assigned, depth + 1)
+            }
+            ExprKind::Local(slot) => lookup_let(frames, *slot).is_some_and(|(d, df)| {
+                d.params.is_empty() && unchanged_all_assigned(&d.body, ops, df, assigned, depth + 1)
             }),
             _ => false,
         }
@@ -1049,6 +1286,202 @@ fn has_uncompilable_unchanged_boundary<'s>(
         }
     }
 
+    struct ActionCheck<'s> {
+        ops: &'s [OpDef],
+        boundaries: &'s std::collections::HashSet<ExprId>,
+        suspicious_arg: bool,
+        nvars: usize,
+        seen_empty: Vec<bool>,
+        seen_assigned: std::collections::HashSet<(usize, Box<[bool]>)>,
+        active: Vec<bool>,
+        mismatch: bool,
+    }
+
+    impl<'s> ActionCheck<'s> {
+        fn check_op(&mut self, op_idx: usize, assigned: &[bool]) {
+            if self.mismatch || self.active[op_idx] || self.seen_empty[op_idx] {
+                return;
+            }
+            let empty = assigned.iter().all(|&b| !b);
+            if !empty {
+                if self.seen_assigned.len() >= MAX_ASSIGNED_VISITS {
+                    self.mismatch = true;
+                    return;
+                }
+                if !self
+                    .seen_assigned
+                    .insert((op_idx, assigned.to_vec().into_boxed_slice()))
+                {
+                    return;
+                }
+            }
+            self.active[op_idx] = true;
+            let def = &self.ops[op_idx];
+            let mut op_frames = if def.params.is_empty() {
+                Vec::new()
+            } else {
+                vec![Frame::Other]
+            };
+            let mut op_assigned = assigned.to_vec();
+            self.walk(&def.body, &mut op_frames, &mut op_assigned);
+            self.active[op_idx] = false;
+            if empty && !self.mismatch {
+                self.seen_empty[op_idx] = true;
+            }
+        }
+
+        fn walk(&mut self, e: &'s Expr, frames: &mut Vec<Frame<'s>>, assigned: &mut [bool]) {
+            if self.mismatch {
+                return;
+            }
+            match &e.kind {
+                ExprKind::Unchanged(x) => {
+                    if has_unchanged_mismatch(
+                        x,
+                        self.ops,
+                        frames,
+                        self.boundaries,
+                        self.suspicious_arg,
+                        0,
+                    ) && !unchanged_all_assigned(x, self.ops, frames, assigned, 0)
+                    {
+                        self.mismatch = true;
+                        return;
+                    }
+                    let mut child_assigned = assigned.to_vec();
+                    self.walk(x, frames, &mut child_assigned);
+                }
+                ExprKind::SquareAct(act, sub) => {
+                    // `[A]_v` is `A \/ UNCHANGED v`, so `v` sees assignments before `A`
+                    if has_unchanged_mismatch(
+                        sub,
+                        self.ops,
+                        frames,
+                        self.boundaries,
+                        self.suspicious_arg,
+                        0,
+                    ) && !unchanged_all_assigned(sub, self.ops, frames, assigned, 0)
+                    {
+                        self.mismatch = true;
+                        return;
+                    }
+                    let mut act_assigned = assigned.to_vec();
+                    self.walk(act, frames, &mut act_assigned);
+                    let mut sub_assigned = assigned.to_vec();
+                    self.walk(sub, frames, &mut sub_assigned);
+                }
+                ExprKind::Enabled(inner) => {
+                    // ENABLED evaluates a fresh next state with no primed variables assigned
+                    let mut fresh_assigned = vec![false; self.nvars];
+                    self.walk(inner, frames, &mut fresh_assigned);
+                }
+                ExprKind::And(xs) => {
+                    for x in xs {
+                        self.walk(x, frames, assigned);
+                        if self.mismatch {
+                            return;
+                        }
+                        collect_def_assigned(
+                            x,
+                            self.ops,
+                            frames,
+                            self.boundaries,
+                            self.suspicious_arg,
+                            assigned,
+                            0,
+                        );
+                    }
+                }
+                ExprKind::Call(op, args) => {
+                    for a in args {
+                        let mut arg_assigned = assigned.to_vec();
+                        self.walk(a, frames, &mut arg_assigned);
+                        if self.mismatch {
+                            return;
+                        }
+                    }
+                    self.check_op(op.index(), assigned);
+                }
+                ExprKind::OpRef(op) => {
+                    let empty = vec![false; self.nvars];
+                    self.check_op(op.index(), &empty);
+                }
+                ExprKind::Let(g, body) => {
+                    frames.push(Frame::Let(g));
+                    for d in &g.defs {
+                        if !d.params.is_empty() {
+                            frames.push(Frame::Other);
+                        }
+                        let mut def_assigned = assigned.to_vec();
+                        self.walk(&d.body, frames, &mut def_assigned);
+                        if !d.params.is_empty() {
+                            frames.pop();
+                        }
+                        if self.mismatch {
+                            frames.pop();
+                            return;
+                        }
+                    }
+                    let mut body_assigned = assigned.to_vec();
+                    self.walk(body, frames, &mut body_assigned);
+                    frames.pop();
+                }
+                ExprKind::Quant(_, bs, body)
+                | ExprKind::SetMap(body, bs)
+                | ExprKind::FuncCons(bs, body) => {
+                    for b in bs {
+                        let mut set_assigned = assigned.to_vec();
+                        self.walk(&b.set, frames, &mut set_assigned);
+                        if self.mismatch {
+                            return;
+                        }
+                    }
+                    let n = bs.len();
+                    frames.extend(std::iter::repeat_n(Frame::Other, n));
+                    let mut body_assigned = assigned.to_vec();
+                    self.walk(body, frames, &mut body_assigned);
+                    frames.truncate(frames.len() - n);
+                }
+                ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                    let mut set_assigned = assigned.to_vec();
+                    self.walk(&b.set, frames, &mut set_assigned);
+                    frames.push(Frame::Other);
+                    let mut body_assigned = assigned.to_vec();
+                    self.walk(body, frames, &mut body_assigned);
+                    frames.pop();
+                }
+                ExprKind::Lambda(l) => {
+                    frames.push(Frame::Other);
+                    let mut body_assigned = vec![false; self.nvars];
+                    self.walk(&l.body, frames, &mut body_assigned);
+                    frames.pop();
+                }
+                ExprKind::Except(f, ups) => {
+                    let mut f_assigned = assigned.to_vec();
+                    self.walk(f, frames, &mut f_assigned);
+                    for (path, rhs) in ups {
+                        for el in path {
+                            if let warpspec_sema::hir::PathEl::Idx(ix) = el {
+                                for i in ix {
+                                    let mut i_assigned = assigned.to_vec();
+                                    self.walk(i, frames, &mut i_assigned);
+                                }
+                            }
+                        }
+                        frames.push(Frame::Other);
+                        let mut rhs_assigned = assigned.to_vec();
+                        self.walk(rhs, frames, &mut rhs_assigned);
+                        frames.pop();
+                    }
+                }
+                _ => e.each_child(&mut |c| {
+                    let mut child_assigned = assigned.to_vec();
+                    self.walk(c, frames, &mut child_assigned);
+                }),
+            }
+        }
+    }
+
     fn temporal_atoms<'a, 's>(plan: &'a TemporalPlan<'s>) -> Vec<&'a TemporalAtom<'s>> {
         let mut out: Vec<&'a TemporalAtom<'s>> = plan.state.iter().chain(&plan.step).collect();
         if let Some(replay) = &plan.replay {
@@ -1065,14 +1498,14 @@ fn has_uncompilable_unchanged_boundary<'s>(
         .chain(checks.constraints.iter().map(|c| c.expr))
         .chain(checks.action_constraints.iter().map(|c| c.expr))
         .collect();
+    // only contexts where primed variables may still be unassigned can diverge from TLC's
+    // `processUnchangedImpl` / `enabledUnchangedImpl`
     let mut action_roots: Vec<&'s Expr> = program
         .plan
-        .next
+        .init
         .iter()
-        .chain(&program.plan.fairness)
+        .chain(&program.plan.next)
         .chain(actions.iter().map(|a| a.expr))
-        .chain(checks.action.iter().map(|c| c.expr))
-        .chain(checks.action_constraints.iter().map(|c| c.expr))
         .collect();
     if let Some(plan) = temporal {
         for atom in temporal_atoms(plan) {
@@ -1082,24 +1515,21 @@ fn has_uncompilable_unchanged_boundary<'s>(
                     all_roots.push(act);
                     all_roots.push(sub);
                     action_roots.push(act);
-                    action_roots.push(sub);
                 }
                 TemporalTest::Angle { act, sub, .. }
                 | TemporalTest::Square { act, sub }
                 | TemporalTest::Implied { act, sub } => {
                     all_roots.push(act);
                     all_roots.push(sub);
-                    action_roots.push(act);
-                    action_roots.push(sub);
                 }
             }
         }
     }
 
-    // collect ENABLED roots from anywhere in the spec, and check if any call passes a
-    // boundary/label/let expression that could enter a parameterized `UNCHANGED p`
+    // collect ENABLED roots from anywhere in the spec, and check whether a boundary/label/let
+    // expression is passed as an operator argument that could enter `UNCHANGED p`
     let mut enabled_roots: Vec<&'s Expr> = Vec::new();
-    let mut suspicious_arg = false;
+    let mut suspicious_arg_all = false;
     {
         let mut seen = vec![false; ops.len()];
         let mut frames = Vec::new();
@@ -1111,34 +1541,54 @@ fn has_uncompilable_unchanged_boundary<'s>(
                 if let ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) = &e.kind {
                     for a in args {
                         if has_unchanged_mismatch(a, ops, fs, boundaries, false, 0) {
-                            suspicious_arg = true;
+                            suspicious_arg_all = true;
                         }
                     }
                 }
             });
         }
     }
-    action_roots.extend(enabled_roots);
-
-    let mut mismatch = false;
-    let mut seen = vec![false; ops.len()];
-    let mut frames = Vec::new();
-    for &r in &action_roots {
-        walk_scoped(r, ops, &mut frames, &mut seen, &mut |e, fs| {
-            if mismatch {
-                return;
-            }
-            if let ExprKind::Unchanged(x) | ExprKind::SquareAct(_, x) = &e.kind
-                && has_unchanged_mismatch(x, ops, fs, boundaries, suspicious_arg, 0)
-            {
-                mismatch = true;
-            }
-        });
-        if mismatch {
-            return true;
+    let mut suspicious_arg_action = false;
+    {
+        let mut seen = vec![false; ops.len()];
+        let mut frames = Vec::new();
+        for &r in &action_roots {
+            walk_scoped(r, ops, &mut frames, &mut seen, &mut |e, fs| {
+                if let ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) = &e.kind {
+                    for a in args {
+                        if has_unchanged_mismatch(a, ops, fs, boundaries, false, 0) {
+                            suspicious_arg_action = true;
+                        }
+                    }
+                }
+            });
         }
     }
-    false
+
+    let check_roots = |roots: &[&'s Expr], suspicious_arg: bool| -> bool {
+        let mut checker = ActionCheck {
+            ops,
+            boundaries,
+            suspicious_arg,
+            nvars,
+            seen_empty: vec![false; ops.len()],
+            seen_assigned: std::collections::HashSet::new(),
+            active: vec![false; ops.len()],
+            mismatch: false,
+        };
+        let mut frames = Vec::new();
+        for &r in roots {
+            let mut assigned = vec![false; nvars];
+            checker.walk(r, &mut frames, &mut assigned);
+            if checker.mismatch {
+                return true;
+            }
+        }
+        false
+    };
+
+    check_roots(&action_roots, suspicious_arg_action)
+        || check_roots(&enabled_roots, suspicious_arg_all)
 }
 
 #[cfg(test)]

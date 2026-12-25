@@ -282,26 +282,27 @@ fn action_level_error(name: &str) -> Stop {
 
 fn always_expr_name<'p>(
     prog: &'p crate::load::Program,
-    fallback: &str,
     p: &'p Expr,
     env: &Env<'p>,
-) -> String {
+) -> Option<String> {
     if let Some(n) = prog.prop_call_names.get(&p.id()) {
-        return n.clone();
+        return Some(n.clone());
     }
     match &p.kind {
         ExprKind::Lit(_) | ExprKind::Const(_)
             if let Some(Value::Bool(b)) = prog.literal_value(p) =>
         {
-            if b { "TRUE" } else { "FALSE" }.to_string()
+            Some(if b { "TRUE" } else { "FALSE" }.to_string())
         }
-        ExprKind::Var(i) => prog.hir.vars[i.index()].clone(),
-        ExprKind::Call(id, args) if args.is_empty() => prog.hir.ops[*id].name.clone(),
+        ExprKind::Var(i) => Some(prog.hir.vars[i.index()].clone()),
+        ExprKind::Call(id, args) if args.is_empty() || prog.threaded_aliases.contains(&p.id()) => {
+            Some(prog.hir.ops[*id].name.clone())
+        }
         ExprKind::Local(s) => match lookup(env, *s).0 {
-            Binding::Let(d, ..) => d.name.clone(),
-            _ => fallback.to_string(),
+            Binding::Let(d, ..) => Some(d.name.clone()),
+            _ => None,
         },
-        _ => fallback.to_string(),
+        _ => None,
     }
 }
 
@@ -450,7 +451,13 @@ fn split_prop<'p>(
                 return Ok(());
             }
         }
-        ExprKind::Call(id, args) if scope.unfolds(args.len()) => {
+        ExprKind::Call(id, args)
+            if scope.unfolds(if prog.threaded_aliases.contains(&e.id()) {
+                0
+            } else {
+                args.len()
+            }) =>
+        {
             let op = &prog.hir.ops[*id];
             if !op.recursive && op.params.len() == args.len() {
                 if op.library {
@@ -584,7 +591,13 @@ fn split_prop<'p>(
                 _ => {}
             }
         }
-        ExprKind::CallLocal(s, args) if scope.unfolds(args.len()) => {
+        ExprKind::CallLocal(s, args)
+            if scope.unfolds(if prog.threaded_aliases.contains(&e.id()) {
+                0
+            } else {
+                args.len()
+            }) =>
+        {
             let (b, frame) = lookup(env, *s);
             match b {
                 Binding::Let(ld, ..) if !ld.recursive && ld.params.len() == args.len() => {
@@ -721,8 +734,12 @@ fn split_prop<'p>(
     let target = liveness::scoped_property(e, |x| crate::level::bound(prog.hir.ops.defs(), x, env));
     let invariant;
     let by = if let Property::Invariant(p) = target {
-        invariant = always_expr_name(prog, name, p, env);
-        scope.symbol(&invariant)
+        if let Some(sym) = always_expr_name(prog, p, env) {
+            invariant = sym;
+            scope.symbol(&invariant)
+        } else {
+            name
+        }
     } else {
         name
     };

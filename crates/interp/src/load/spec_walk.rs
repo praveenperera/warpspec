@@ -217,10 +217,15 @@ impl Loader<'_> {
             }
             Ast::Apply(n, args) => {
                 match self.spec_operator(n, scope, args)? {
-                    // TLC keeps an application inside an INSTANCE's substitutions whole
-                    Some(op) if !*substituted => {
+                    // TLC keeps a written application inside an INSTANCE's substitutions whole,
+                    // while a threaded call represents a zero-written-arity name
+                    Some(op)
+                        if !*substituted
+                            || warpspec_sema::resolve::is_threaded_call(op.params, args) =>
+                    {
                         let body = op.body;
-                        let substituted = op.def.is_some_and(|d| self.substitutes(d));
+                        let substituted =
+                            *substituted || op.def.is_some_and(|d| self.substitutes(d));
                         let inner_stack = op.def.map_or_else(
                             || subst_stack.clone(),
                             |d| self.def_subst_stack_or(d, subst_stack).to_vec(),
@@ -685,10 +690,15 @@ impl Loader<'_> {
             },
             Ast::Apply(n, args) => {
                 // TLC leaves a RECURSIVE operator, an operator of the standard modules and any
-                // operator inside an INSTANCE's substitutions whole, so they are a state
-                // predicate or nothing TLC can check
+                // written application inside an INSTANCE's substitutions whole, while a threaded
+                // call represents a zero-written-arity name
                 let op = match self.spec_operator(n, scope, args)? {
-                    Some(op) if !*substituted => op,
+                    Some(op)
+                        if !*substituted
+                            || warpspec_sema::resolve::is_threaded_call(op.params, args) =>
+                    {
+                        op
+                    }
                     _ => return leaf(out),
                 };
                 let (body, def) = (op.body, op.def);
@@ -702,7 +712,7 @@ impl Loader<'_> {
                 let inner = SpecPart {
                     ast: body,
                     scope: inner,
-                    substituted: def.is_some_and(|d| self.substitutes(d)),
+                    substituted: *substituted || def.is_some_and(|d| self.substitutes(d)),
                     subst_stack: inner_stack,
                 };
                 self.spec_unfold(&inner, ops, out, depth + 1)

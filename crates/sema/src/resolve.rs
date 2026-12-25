@@ -1931,8 +1931,10 @@ fn param_entry(arity: usize) -> Entry {
 /// Whether `args` passes every synthetic instance parameter in `params` verbatim (up to the
 /// `$<digits>` hygiene suffix added when closing a SPECIFICATION part), identifying a call
 /// synthesized by parameterized `INSTANCE` expansion for a zero-written-arity reference
-fn is_threaded_call(params: &[String], args: &[Ast]) -> bool {
-    params.len() == args.len()
+pub fn is_threaded_call(params: &[String], args: &[Ast]) -> bool {
+    !params.is_empty()
+        && params.len() == args.len()
+        && params.iter().all(|p| p.contains("!/"))
         && params.iter().zip(args).all(|(p, a)| {
             matches!(
                 a,
