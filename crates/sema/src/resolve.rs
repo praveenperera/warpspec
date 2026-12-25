@@ -318,6 +318,12 @@ pub struct Globals<'a> {
     /// For each zero-written-arity operator parameterized solely by enclosing parameterized
     /// `INSTANCE` parameters, those parameter names (`P!/c`, ...), by its id's index
     pub op_threaded_params: &'a [Option<Vec<String>>],
+    /// The substituting `INSTANCE` nesting stack of each global operator, by its id's index;
+    /// a call from outside any id in this stack crosses a SANY `SubstInNode` boundary
+    pub op_subst_stack: &'a [Vec<u32>],
+    /// Inner substituting `INSTANCE` stacks for `LET INSTANCE` definitions whose instantiated
+    /// module itself contains a substituting `INSTANCE`, keyed by the `LET` block's def names
+    pub let_subst_groups: &'a HashMap<Vec<String>, HashMap<String, Vec<u32>>>,
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
     /// Java methods keyed by the definition id selected by lexical lookup
@@ -335,6 +341,9 @@ pub struct Globals<'a> {
     /// Calls to zero-written-arity operators (such as `P!__sub_v(P!/c)`) whose arguments are
     /// solely the enclosing parameterized `INSTANCE` parameters threaded by expansion
     pub threaded_aliases: &'a ThreadedAliases,
+    /// Calls and `LET`-instance references that enter a substituting `INSTANCE` (`SubstInNode`)
+    /// from outside its scope, where TLC's `UNCHANGED` unwraps only a single variable
+    pub subst_boundary_calls: &'a SubstBoundaryCalls,
 }
 
 /// Calls that stand for zero-written-arity definitions inside parameterized `INSTANCE`s,
@@ -345,6 +354,19 @@ pub struct ThreadedAliases(RefCell<HashSet<ExprId>>);
 
 impl ThreadedAliases {
     /// The call ids recorded so far, for the resolved program to keep
+    pub fn into_set(self) -> HashSet<ExprId> {
+        self.0.into_inner()
+    }
+}
+
+/// Call and `LET`-instance reference ids that cross into a substituting `INSTANCE`
+/// (`SubstInNode`), recorded as the resolver meets them so `UNCHANGED` follows TLC's rule:
+/// unwrap across the boundary only when `getVar` finds a single variable
+#[derive(Debug, Default)]
+pub struct SubstBoundaryCalls(RefCell<HashSet<ExprId>>);
+
+impl SubstBoundaryCalls {
+    /// The boundary expression ids recorded so far, for the resolved program to keep
     pub fn into_set(self) -> HashSet<ExprId> {
         self.0.into_inner()
     }
@@ -464,11 +486,12 @@ enum Entry {
     Val,
     /// An operator parameter
     OpParam,
-    /// A LET definition with these parameter arities and, when parameterized solely by
-    /// enclosing parameterized `INSTANCE` parameters, those parameter names
+    /// A LET definition with these parameter arities, any threaded parameterized `INSTANCE`
+    /// parameter names, and the substituting `INSTANCE` ids enclosing it
     LetDef {
         arities: Rc<[u32]>,
         threaded_params: Option<Rc<[String]>>,
+        subst_stack: Rc<[u32]>,
     },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
     /// [`Globals::natives`]
@@ -494,6 +517,10 @@ pub struct Resolver<'a> {
     /// Inside an ENABLED, WF or SF an instance states: the variables it primes apart, which
     /// the code being resolved reads as such
     fresh: Option<Scope>,
+    /// The substituting `INSTANCE` ids enclosing the site currently being resolved
+    subst_stack: Vec<u32>,
+    /// Next synthetic substituting `INSTANCE` id allocated for a `LET INSTANCE` frame
+    next_let_subst_id: u32,
     /// Whether resolution followed any cfg `CONSTANT X <- Y` operator replacement
     hit_replace: Cell<bool>,
     /// The first reference refused in the definition or expression being resolved, which
@@ -657,6 +684,8 @@ impl<'a> Resolver<'a> {
             g,
             frames: Vec::new(),
             fresh: None,
+            subst_stack: Vec::new(),
+            next_let_subst_id: 1 << 31,
             hit_replace: Cell::new(false),
             refused: None,
         }
@@ -668,6 +697,26 @@ impl<'a> Resolver<'a> {
             fresh: Some(fresh),
             ..Self::new(g)
         }
+    }
+
+    /// Sets the substituting `INSTANCE` stack active at the site being resolved
+    pub fn with_subst_stack(mut self, stack: &[u32]) -> Self {
+        self.subst_stack = stack.to_vec();
+        self
+    }
+
+    /// Whether referencing a definition with `target` enters a substituting `INSTANCE`
+    /// (`SubstInNode`) that does not enclose the current resolution site
+    fn crosses_subst(&self, target: &[u32]) -> bool {
+        target.iter().any(|sid| !self.subst_stack.contains(sid))
+    }
+
+    /// Whether referencing global operator `id` enters a substituting `INSTANCE` from outside
+    fn crosses_op_subst(&self, id: OpId) -> bool {
+        self.g
+            .op_subst_stack
+            .get(id.index())
+            .is_some_and(|stack| self.crosses_subst(stack))
     }
 
     /// Whether resolving through this resolver followed any cfg operator replacement
@@ -762,6 +811,38 @@ impl<'a> Resolver<'a> {
     pub fn top(&mut self, a: &Ast) -> Result<Expr, ReferenceError> {
         let e = self.expr(a);
         self.settled(e)
+    }
+
+    /// A closed `SPECIFICATION` part whose outer `LET` layers each originate in their own
+    /// substituting `INSTANCE` stack (`layer_stacks`, outermost first) around a body in
+    /// `body_stack`
+    pub fn top_with_layers(
+        &mut self,
+        a: &Ast,
+        layer_stacks: &[&[u32]],
+        body_stack: &[u32],
+    ) -> Result<Expr, ReferenceError> {
+        let e = self.expr_with_layers(a, layer_stacks, body_stack);
+        self.settled(e)
+    }
+
+    fn expr_with_layers(&mut self, a: &Ast, layer_stacks: &[&[u32]], body_stack: &[u32]) -> Expr {
+        let Some((first, rest)) = layer_stacks.split_first() else {
+            let saved = std::mem::replace(&mut self.subst_stack, body_stack.to_vec());
+            let e = self.expr(a);
+            self.subst_stack = saved;
+            return e;
+        };
+        let Ast::Let(defs, body) = a else {
+            let saved = std::mem::replace(&mut self.subst_stack, body_stack.to_vec());
+            let e = self.expr(a);
+            self.subst_stack = saved;
+            return e;
+        };
+        let saved = std::mem::replace(&mut self.subst_stack, first.to_vec());
+        let e = self.let_in_with(defs, |c| c.expr_with_layers(body, rest, body_stack));
+        self.subst_stack = saved;
+        e
     }
 
     /// The code `e` resolved to, unless a reference in it was refused
@@ -883,7 +964,14 @@ impl<'a> Resolver<'a> {
                 // an operator named without arguments is an OpArgNode, never an OpApplNode
                 Entry::OpParam => mk(ExprKind::Local(slot)),
                 Entry::LetDef { arities, .. } if !arities.is_empty() => mk(ExprKind::Local(slot)),
-                Entry::Val | Entry::LetDef { .. } => mark_var(mk(ExprKind::Local(slot))),
+                Entry::LetDef { subst_stack, .. } => {
+                    let expr = mark_var(mk(ExprKind::Local(slot)));
+                    if self.crosses_subst(&subst_stack) {
+                        self.g.subst_boundary_calls.0.borrow_mut().insert(expr.id());
+                    }
+                    expr
+                }
+                Entry::Val => mark_var(mk(ExprKind::Local(slot))),
             };
         }
         if let Some(fresh) = self.fresh_var(name) {
@@ -922,7 +1010,11 @@ impl<'a> Resolver<'a> {
                     Err(refused) => return refused,
                 };
                 return if self.params_of(id).is_empty() {
-                    mark_var(mk(ExprKind::Call(here, Vec::new())))
+                    let call = mark_var(mk(ExprKind::Call(here, Vec::new())));
+                    if self.crosses_op_subst(id) {
+                        self.g.subst_boundary_calls.0.borrow_mut().insert(call.id());
+                    }
+                    call
                 } else {
                     mk(ExprKind::OpRef(here))
                 };
@@ -1154,10 +1246,12 @@ impl<'a> Resolver<'a> {
                 Entry::LetDef {
                     arities,
                     threaded_params,
+                    subst_stack,
                 } => {
                     let is_threaded = threaded_params
                         .as_deref()
                         .is_some_and(|ps| is_threaded_call(ps, args));
+                    let crosses = self.crosses_subst(&subst_stack);
                     let args = args
                         .iter()
                         .enumerate()
@@ -1166,6 +1260,9 @@ impl<'a> Resolver<'a> {
                     let call = mark_var(mk(ExprKind::CallLocal(slot, args)));
                     if is_threaded {
                         self.g.threaded_aliases.0.borrow_mut().insert(call.id());
+                    }
+                    if crosses {
+                        self.g.subst_boundary_calls.0.borrow_mut().insert(call.id());
                     }
                     return call;
                 }
@@ -1280,6 +1377,9 @@ impl<'a> Resolver<'a> {
             let call = mark_var(mk(ExprKind::Call(here, args)));
             if is_threaded {
                 self.g.threaded_aliases.0.borrow_mut().insert(call.id());
+            }
+            if self.crosses_op_subst(id) {
+                self.g.subst_boundary_calls.0.borrow_mut().insert(call.id());
             }
             return call;
         }
@@ -1611,13 +1711,60 @@ impl<'a> Resolver<'a> {
     }
 
     fn let_in(&mut self, defs: &[Arc<Def>], body: &Ast) -> Expr {
+        self.let_in_with(defs, |c| c.expr(body))
+    }
+
+    fn let_in_with(
+        &mut self,
+        defs: &[Arc<Def>],
+        resolve_body: impl FnOnce(&mut Self) -> Expr,
+    ) -> Expr {
+        let has_subst_copy = defs.iter().any(|d| {
+            matches!(
+                d.instance,
+                InstanceRole::SubstitutedCopy | InstanceRole::LetPrivateSubstituted
+            )
+        });
+        let let_sid = has_subst_copy.then(|| {
+            let sid = self.next_let_subst_id;
+            self.next_let_subst_id = self.next_let_subst_id.wrapping_add(1);
+            sid
+        });
+        let inner_stacks = (!self.g.let_subst_groups.is_empty())
+            .then(|| {
+                let key: Vec<String> = defs
+                    .iter()
+                    .map(|d| warpspec_syntax::lower::strip_hygiene_suffix(&d.name).to_string())
+                    .collect();
+                self.g.let_subst_groups.get(&key)
+            })
+            .flatten();
         let mut names: Vec<(String, Entry)> = Vec::with_capacity(defs.len());
         let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
+        let mut def_stacks: Vec<Rc<[u32]>> = Vec::with_capacity(defs.len());
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let threaded_params: Option<Rc<[String]>> = (!d.params.is_empty()
                 && d.params.iter().all(|p| p.contains("!/")))
             .then(|| Rc::from(d.params.as_slice()));
+            let subst_stack: Rc<[u32]> = if matches!(
+                d.instance,
+                InstanceRole::SubstitutedCopy | InstanceRole::LetPrivateSubstituted
+            ) {
+                let mut s = inner_stacks
+                    .and_then(|m| {
+                        m.get(warpspec_syntax::lower::strip_hygiene_suffix(&d.name))
+                            .cloned()
+                    })
+                    .unwrap_or_default();
+                if let Some(sid) = let_sid {
+                    s.push(sid);
+                }
+                Rc::from(s)
+            } else {
+                Rc::from([])
+            };
+            def_stacks.push(Rc::clone(&subst_stack));
             let (entry, override_body) = match &d.origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
@@ -1676,6 +1823,7 @@ impl<'a> Resolver<'a> {
                             Entry::LetDef {
                                 arities,
                                 threaded_params,
+                                subst_stack,
                             },
                             Some(body),
                         ),
@@ -1683,6 +1831,7 @@ impl<'a> Resolver<'a> {
                             Entry::LetDef {
                                 arities,
                                 threaded_params,
+                                subst_stack,
                             },
                             None,
                         ),
@@ -1692,6 +1841,7 @@ impl<'a> Resolver<'a> {
                     Entry::LetDef {
                         arities,
                         threaded_params,
+                        subst_stack,
                     },
                     None,
                 ),
@@ -1703,7 +1853,8 @@ impl<'a> Resolver<'a> {
         let group: Vec<LetDef> = defs
             .iter()
             .zip(overrides)
-            .map(|(d, override_body)| {
+            .zip(def_stacks)
+            .map(|((d, override_body), def_stack)| {
                 let let_private = matches!(
                     d.instance,
                     InstanceRole::Substitution
@@ -1724,6 +1875,8 @@ impl<'a> Resolver<'a> {
                 };
                 let params: Vec<u32> = d.op_arity.iter().map(|&a| a as u32).collect();
                 let had_override = override_body.is_some();
+                let prev_stack_len = self.subst_stack.len();
+                self.subst_stack.extend_from_slice(&def_stack);
                 let (mut body, def_replaced) = if level_only {
                     (Expr::bool(false), false)
                 } else {
@@ -1742,6 +1895,7 @@ impl<'a> Resolver<'a> {
                     self.refused = saved_refused;
                     body.level_body = Some(Box::new(lvl));
                 }
+                self.subst_stack.truncate(prev_stack_len);
                 LetDef {
                     name: d.name.clone(),
                     literal_body: StartupLiteral::of(&d.body).is_some(),
@@ -1756,7 +1910,7 @@ impl<'a> Resolver<'a> {
                 }
             })
             .collect();
-        let body = self.b(body);
+        let body = Box::new(resolve_body(self));
         self.frames.pop();
         let mut group = LetGroup { defs: group };
         for d in &mut group.defs {
@@ -1987,7 +2141,7 @@ mod tests {
 
     use super::{
         AppliedParameters, DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References,
-        Resolver, SiteBinding, Target, ThreadedAliases,
+        Resolver, SiteBinding, SubstBoundaryCalls, Target, ThreadedAliases,
     };
     use crate::binding::Meaning;
     use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
@@ -2079,6 +2233,8 @@ mod tests {
         ops: HashMap<String, OpId>,
         op_params: Vec<Vec<u32>>,
         op_threaded_params: Vec<Option<Vec<String>>>,
+        op_subst_stack: Vec<Vec<u32>>,
+        let_subst_groups: HashMap<Vec<String>, HashMap<String, Vec<u32>>>,
         ambiguous: HashMap<String, String>,
         natives: HashMap<OpId, crate::hir::BuiltinId>,
         skipped: HashSet<String>,
@@ -2087,6 +2243,7 @@ mod tests {
         fresh: FreshScopes,
         applied: AppliedParameters,
         threaded_aliases: ThreadedAliases,
+        subst_boundary_calls: SubstBoundaryCalls,
     }
 
     impl Namespace {
@@ -2099,6 +2256,8 @@ mod tests {
                 ops: &self.ops,
                 op_params: &self.op_params,
                 op_threaded_params: &self.op_threaded_params,
+                op_subst_stack: &self.op_subst_stack,
+                let_subst_groups: &self.let_subst_groups,
                 ambiguous: &self.ambiguous,
                 natives: &self.natives,
                 skipped: &self.skipped,
@@ -2107,6 +2266,7 @@ mod tests {
                 fresh: &self.fresh,
                 applied: &self.applied,
                 threaded_aliases: &self.threaded_aliases,
+                subst_boundary_calls: &self.subst_boundary_calls,
             }
         }
     }

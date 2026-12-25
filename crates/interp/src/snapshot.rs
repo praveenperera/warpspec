@@ -54,7 +54,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_abi::effect_gate::EffectCount;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpDef};
 use warpspec_sema::jvm::EnumerableRandom;
 use warpspec_sema::startup::{
     ActiveChecks, CompilerView, Permutation, StartupAction, StartupIdentity, StartupSource,
@@ -103,6 +103,10 @@ pub enum CompileDecline {
     /// An action, Init predicate or ENABLED form resolves a variable alias through a
     /// parameterized instance call, which compiled backends do not unfold as an assignment target
     ThreadedAlias,
+    /// An action or ENABLED `UNCHANGED` / `[A]_v` crosses a substituting `INSTANCE` boundary
+    /// for a non-variable expression, or wraps a `LET` / labeled tuple, where compiled
+    /// backends do not match TLC's `processUnchangedImpl` boundary rule
+    UnchangedBoundary,
 }
 
 impl std::fmt::Display for CompileDecline {
@@ -132,6 +136,10 @@ impl std::fmt::Display for CompileDecline {
             Self::ThreadedAlias => {
                 "a parameterized instance assigns or keeps a variable through a parameterized \
                  substitution call"
+            }
+            Self::UnchangedBoundary => {
+                "UNCHANGED crosses a substituting INSTANCE, LET, or label boundary that compiled \
+                 backends do not match"
             }
         })
     }
@@ -659,6 +667,10 @@ unsafe impl StartupSource for StartupSnapshot {
         if has_uncompilable_threaded_alias(&self.program, &checks, &actions, temporal.as_ref()) {
             return Err(CompileDecline::ThreadedAlias);
         }
+        if has_uncompilable_unchanged_boundary(&self.program, &checks, &actions, temporal.as_ref())
+        {
+            return Err(CompileDecline::UnchangedBoundary);
+        }
         let permutations = self
             .permutations
             .iter()
@@ -839,6 +851,294 @@ fn has_uncompilable_threaded_alias<'s>(
         }
     }
     needs_threaded_alias(&action_roots)
+}
+
+/// Whether `program` can reach an action or `ENABLED` `UNCHANGED` / `[A]_v` whose target
+/// crosses a substituting `INSTANCE` boundary for a non-variable expression (such as
+/// `UNCHANGED I!vars`), or wraps a `LET` or labeled non-variable expression, where compiled
+/// backends' `tuple_parts` diverges from TLC's `processUnchangedImpl` / `enabledUnchangedImpl`
+fn has_uncompilable_unchanged_boundary<'s>(
+    program: &'s FrozenProgram,
+    checks: &ActiveChecks<'s>,
+    actions: &[StartupAction<'s>],
+    temporal: Option<&TemporalPlan<'s>>,
+) -> bool {
+    let ops = program.hir.ops.as_slice();
+    let boundaries = &program.subst_boundary_calls;
+
+    #[derive(Clone, Copy)]
+    enum Frame<'s> {
+        Let(&'s LetGroup),
+        Other,
+    }
+
+    fn lookup_let<'a, 's>(
+        frames: &'a [Frame<'s>],
+        slot: LocalSlot,
+    ) -> Option<(&'s warpspec_sema::hir::LetDef, &'a [Frame<'s>])> {
+        let idx = frames.len().checked_sub(1 + slot.depth as usize)?;
+        match frames[idx] {
+            Frame::Let(g) => g.defs.get(slot.idx as usize).map(|d| (d, &frames[..=idx])),
+            Frame::Other => None,
+        }
+    }
+
+    fn resolves_to_single_var(e: &Expr, ops: &[OpDef], frames: &[Frame<'_>], depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Var(_) | ExprKind::Fresh(_) => true,
+            ExprKind::Label(y) => resolves_to_single_var(y, ops, frames, depth + 1),
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &ops[op.index()];
+                def.params.is_empty() && resolves_to_single_var(&def.body, ops, &[], depth + 1)
+            }
+            ExprKind::Local(slot) => lookup_let(frames, *slot).is_some_and(|(d, df)| {
+                d.params.is_empty() && resolves_to_single_var(&d.body, ops, df, depth + 1)
+            }),
+            _ => false,
+        }
+    }
+
+    fn has_unchanged_mismatch(
+        e: &Expr,
+        ops: &[OpDef],
+        frames: &[Frame<'_>],
+        boundaries: &std::collections::HashSet<ExprId>,
+        suspicious_arg: bool,
+        depth: usize,
+    ) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        match &e.kind {
+            ExprKind::Tuple(xs) => xs.iter().any(|y| {
+                has_unchanged_mismatch(y, ops, frames, boundaries, suspicious_arg, depth + 1)
+            }),
+            ExprKind::Label(y) => !resolves_to_single_var(y, ops, frames, 0),
+            ExprKind::Let(..) => true,
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &ops[op.index()];
+                if !def.params.is_empty() {
+                    return false;
+                }
+                if boundaries.contains(&e.id()) {
+                    !resolves_to_single_var(&def.body, ops, &[], 0)
+                } else if !def.rec_fn {
+                    has_unchanged_mismatch(
+                        &def.body,
+                        ops,
+                        &[],
+                        boundaries,
+                        suspicious_arg,
+                        depth + 1,
+                    )
+                } else {
+                    false
+                }
+            }
+            ExprKind::Local(slot) => match lookup_let(frames, *slot) {
+                Some((d, df)) if d.params.is_empty() => {
+                    if boundaries.contains(&e.id()) {
+                        !resolves_to_single_var(&d.body, ops, df, 0)
+                    } else {
+                        has_unchanged_mismatch(
+                            &d.body,
+                            ops,
+                            df,
+                            boundaries,
+                            suspicious_arg,
+                            depth + 1,
+                        )
+                    }
+                }
+                Some(_) => false,
+                None => suspicious_arg,
+            },
+            _ => false,
+        }
+    }
+
+    fn walk_scoped<'s>(
+        e: &'s Expr,
+        ops: &'s [OpDef],
+        frames: &mut Vec<Frame<'s>>,
+        seen: &mut [bool],
+        visit: &mut dyn FnMut(&'s Expr, &[Frame<'s>]),
+    ) {
+        visit(e, frames);
+        match &e.kind {
+            ExprKind::Call(op, args) => {
+                for a in args {
+                    walk_scoped(a, ops, frames, seen, visit);
+                }
+                if !std::mem::replace(&mut seen[op.index()], true) {
+                    let def = &ops[op.index()];
+                    let mut op_frames = if def.params.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Frame::Other]
+                    };
+                    walk_scoped(&def.body, ops, &mut op_frames, seen, visit);
+                }
+            }
+            ExprKind::OpRef(op) => {
+                if !std::mem::replace(&mut seen[op.index()], true) {
+                    let def = &ops[op.index()];
+                    let mut op_frames = if def.params.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Frame::Other]
+                    };
+                    walk_scoped(&def.body, ops, &mut op_frames, seen, visit);
+                }
+            }
+            ExprKind::Let(g, body) => {
+                frames.push(Frame::Let(g));
+                for d in &g.defs {
+                    if !d.params.is_empty() {
+                        frames.push(Frame::Other);
+                    }
+                    walk_scoped(&d.body, ops, frames, seen, visit);
+                    if !d.params.is_empty() {
+                        frames.pop();
+                    }
+                }
+                walk_scoped(body, ops, frames, seen, visit);
+                frames.pop();
+            }
+            ExprKind::Quant(_, bs, body)
+            | ExprKind::SetMap(body, bs)
+            | ExprKind::FuncCons(bs, body) => {
+                for b in bs {
+                    walk_scoped(&b.set, ops, frames, seen, visit);
+                }
+                let n = bs.len();
+                frames.extend(std::iter::repeat_n(Frame::Other, n));
+                walk_scoped(body, ops, frames, seen, visit);
+                frames.truncate(frames.len() - n);
+            }
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                walk_scoped(&b.set, ops, frames, seen, visit);
+                frames.push(Frame::Other);
+                walk_scoped(body, ops, frames, seen, visit);
+                frames.pop();
+            }
+            ExprKind::Lambda(l) => {
+                frames.push(Frame::Other);
+                walk_scoped(&l.body, ops, frames, seen, visit);
+                frames.pop();
+            }
+            ExprKind::Except(f, ups) => {
+                walk_scoped(f, ops, frames, seen, visit);
+                for (path, rhs) in ups {
+                    for el in path {
+                        if let warpspec_sema::hir::PathEl::Idx(ix) = el {
+                            for i in ix {
+                                walk_scoped(i, ops, frames, seen, visit);
+                            }
+                        }
+                    }
+                    frames.push(Frame::Other);
+                    walk_scoped(rhs, ops, frames, seen, visit);
+                    frames.pop();
+                }
+            }
+            _ => e.each_child(&mut |c| walk_scoped(c, ops, frames, seen, visit)),
+        }
+    }
+
+    fn temporal_atoms<'a, 's>(plan: &'a TemporalPlan<'s>) -> Vec<&'a TemporalAtom<'s>> {
+        let mut out: Vec<&'a TemporalAtom<'s>> = plan.state.iter().chain(&plan.step).collect();
+        if let Some(replay) = &plan.replay {
+            out.extend(replay.state.iter().chain(&replay.step));
+        }
+        out
+    }
+
+    let mut all_roots: Vec<&'s Expr> = program
+        .plan
+        .checked_exprs()
+        .chain(actions.iter().map(|a| a.expr))
+        .chain(checks.all().map(|(_, c)| c.expr))
+        .chain(checks.constraints.iter().map(|c| c.expr))
+        .chain(checks.action_constraints.iter().map(|c| c.expr))
+        .collect();
+    let mut action_roots: Vec<&'s Expr> = program
+        .plan
+        .next
+        .iter()
+        .chain(&program.plan.fairness)
+        .chain(actions.iter().map(|a| a.expr))
+        .chain(checks.action.iter().map(|c| c.expr))
+        .chain(checks.action_constraints.iter().map(|c| c.expr))
+        .collect();
+    if let Some(plan) = temporal {
+        for atom in temporal_atoms(plan) {
+            match atom.test {
+                TemporalTest::Pred(e) => all_roots.push(e),
+                TemporalTest::Enabled { act, sub } => {
+                    all_roots.push(act);
+                    all_roots.push(sub);
+                    action_roots.push(act);
+                    action_roots.push(sub);
+                }
+                TemporalTest::Angle { act, sub, .. }
+                | TemporalTest::Square { act, sub }
+                | TemporalTest::Implied { act, sub } => {
+                    all_roots.push(act);
+                    all_roots.push(sub);
+                    action_roots.push(act);
+                    action_roots.push(sub);
+                }
+            }
+        }
+    }
+
+    // collect ENABLED roots from anywhere in the spec, and check if any call passes a
+    // boundary/label/let expression that could enter a parameterized `UNCHANGED p`
+    let mut enabled_roots: Vec<&'s Expr> = Vec::new();
+    let mut suspicious_arg = false;
+    {
+        let mut seen = vec![false; ops.len()];
+        let mut frames = Vec::new();
+        for &r in &all_roots {
+            walk_scoped(r, ops, &mut frames, &mut seen, &mut |e, fs| {
+                if let ExprKind::Enabled(inner) = &e.kind {
+                    enabled_roots.push(inner);
+                }
+                if let ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) = &e.kind {
+                    for a in args {
+                        if has_unchanged_mismatch(a, ops, fs, boundaries, false, 0) {
+                            suspicious_arg = true;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    action_roots.extend(enabled_roots);
+
+    let mut mismatch = false;
+    let mut seen = vec![false; ops.len()];
+    let mut frames = Vec::new();
+    for &r in &action_roots {
+        walk_scoped(r, ops, &mut frames, &mut seen, &mut |e, fs| {
+            if mismatch {
+                return;
+            }
+            if let ExprKind::Unchanged(x) | ExprKind::SquareAct(_, x) = &e.kind
+                && has_unchanged_mismatch(x, ops, fs, boundaries, suspicious_arg, 0)
+            {
+                mismatch = true;
+            }
+        });
+        if mismatch {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

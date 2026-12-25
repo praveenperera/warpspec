@@ -241,6 +241,7 @@ fn load_inner(
     }
 
     let mut out = Vec::new();
+    let mut out_stacks: Vec<HashMap<String, Vec<u32>>> = Vec::new();
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // TLC checks the cfg against the spec once, in its own order, before anything reads it
     let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
@@ -307,14 +308,16 @@ fn load_inner(
         apart: Apart::new(),
         substitutions: HashSet::new(),
         substituted_copies: HashSet::new(),
+        next_subst_id: 1,
+        let_subst_groups: HashMap::new(),
     };
     if !cfg.possible.is_empty() {
-        load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
+        load_module(&mut scope, POSSIBLE_MODULE, &mut out, &mut out_stacks)?;
     }
     for m in &option_modules {
-        load_module(&mut scope, m, &mut out)?;
+        load_module(&mut scope, m, &mut out, &mut out_stacks)?;
     }
-    load_module(&mut scope, checked.root(), &mut out)?;
+    load_module(&mut scope, checked.root(), &mut out, &mut out_stacks)?;
     if let Some(m) = out
         .iter()
         .find(|m| option_only.contains(&m.name) && !m.variables.is_empty())
@@ -418,6 +421,7 @@ fn load_inner(
         opts.integers,
     )?;
     loader.bind_scopes(&apart);
+    loader.bind_subst_stacks(&out_stacks, scope.let_subst_groups);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
@@ -487,6 +491,20 @@ pub(super) struct LoadScope<'s> {
     /// copies in an enclosing instance)
     pub(super) substitutions: HashSet<String>,
     pub(super) substituted_copies: HashSet<String>,
+    /// Next unique substituting `INSTANCE` id for tracking SANY `SubstInNode` nesting
+    pub(super) next_subst_id: u32,
+    /// Inner substituting `INSTANCE` stacks for `LET INSTANCE` blocks whose instantiated
+    /// module itself contains a substituting `INSTANCE`
+    pub(super) let_subst_groups: HashMap<Vec<String>, HashMap<String, Vec<u32>>>,
+}
+
+impl LoadScope<'_> {
+    /// Allocates a fresh substituting `INSTANCE` id
+    pub(super) fn alloc_subst_id(&mut self) -> u32 {
+        let id = self.next_subst_id;
+        self.next_subst_id += 1;
+        id
+    }
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -508,7 +526,12 @@ pub(super) struct Scoping {
 /// does not expand is named in `scope.scoping.skipped`, so its uses are refused where they are
 /// evaluated, the variables each copy's ENABLED primes apart are recorded in `scope.apart`,
 /// and substitution definitions are named in `scope.substitutions`
-pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> L<()> {
+pub(super) fn load_module(
+    scope: &mut LoadScope<'_>,
+    name: &str,
+    out: &mut Vec<Module>,
+    out_stacks: &mut Vec<HashMap<String, Vec<u32>>>,
+) -> L<()> {
     let sources = scope.sources;
     if out.iter().any(|m| m.name == name) || STANDARD.contains(&name) {
         return Ok(());
@@ -539,12 +562,13 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
         .collect();
     m.defs.extend(theorems);
     for e in m.extends.clone() {
-        load_module(scope, &e, out)?;
+        load_module(scope, &e, out, out_stacks)?;
     }
     // the definitions an expansion copied from the instantiated modules, whose symbols are
     // resolved there already
     let mut copied: Vec<Range<usize>> = Vec::new();
     let mut wrapped_actions = Vec::new();
+    let mut m_stacks: HashMap<String, Vec<u32>> = HashMap::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
     for (instance_index, mut inst) in m.instances.clone().into_iter().enumerate() {
@@ -554,7 +578,8 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
             inst.name.clone()
         };
         let mut group = Vec::new();
-        if load_module(scope, &inst.module, &mut group).is_err() {
+        let mut group_stacks = Vec::new();
+        if load_module(scope, &inst.module, &mut group, &mut group_stacks).is_err() {
             scope.scoping.skipped.insert(key);
             continue;
         }
@@ -603,8 +628,30 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
+                let subst_id = substitutes.then(|| scope.alloc_subst_id());
                 if substitutes {
                     wrapped_actions.push(start + subs..start + x.defs.len());
+                }
+                for d in x.defs.iter().skip(subs) {
+                    let mut stack = d
+                        .name
+                        .strip_prefix(&prefix)
+                        .and_then(|inner| {
+                            group
+                                .iter()
+                                .zip(&group_stacks)
+                                .rev()
+                                .find(|(g, _)| g.defs.iter().any(|gd| gd.name == inner))
+                                .and_then(|(_, st)| st.get(inner))
+                                .cloned()
+                        })
+                        .unwrap_or_default();
+                    if let Some(sid) = subst_id {
+                        stack.push(sid);
+                    }
+                    if !stack.is_empty() {
+                        m_stacks.insert(d.name.clone(), stack);
+                    }
                 }
                 let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
                 if prefix.is_empty() {
@@ -733,6 +780,11 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                 .collect();
             scope.apart.insert((key.0, new_key_name), new_set);
         }
+        for (&old_name, &new_name) in &renamed_here {
+            if let Some(stack) = m_stacks.remove(old_name) {
+                m_stacks.insert(new_name.to_string(), stack);
+            }
+        }
     }
     expand_let_instances(scope, &mut m);
     for range in wrapped_actions {
@@ -741,5 +793,6 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
             .extend(m.defs[range].iter().map(|d| d.name.clone()));
     }
     out.push(m);
+    out_stacks.push(m_stacks);
     Ok(())
 }

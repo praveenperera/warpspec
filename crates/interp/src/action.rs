@@ -1514,19 +1514,107 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         self.go(&op.body, &fenv, k, act)
     }
 
-    /// The parts of `UNCHANGED x` in order, through tuples and definitions: each variable,
-    /// and each other expression, which is compared as `e' = e`. A definition that reaches
-    /// itself, as `C <- Ref` with `Ref == C` does, stops at the evaluator's depth limit
-    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
+    /// Single-variable lookup for `UNCHANGED`, matching TLC's `getVar`: unwraps 0-arity
+    /// definitions, threaded parameterized-instance calls, `LET` wrappers, labels, and
+    /// substituting `INSTANCE` boundaries when the target resolves to one variable
+    fn unchanged_var(&self, x: &'p Expr, env: &Env<'p>) -> R<Option<Same<'p>>> {
         let _g = self.m.enter()?;
         let (e, eenv) = self.resolve_alias(x, env.clone())?;
         match &e.kind {
-            ExprKind::Var(i) => out.push(Same::Var(*i)),
-            ExprKind::Fresh(v) if self.apart(v) => out.push(Same::Fresh(v.slot, &v.sub, eenv)),
-            ExprKind::Fresh(v) => self.flatten_unchanged(&v.sub, &eenv, out)?,
+            ExprKind::Var(i) => Ok(Some(Same::Var(*i))),
+            ExprKind::Fresh(v) if self.apart(v) => Ok(Some(Same::Fresh(v.slot, &v.sub, eenv))),
+            ExprKind::Fresh(v) => self.unchanged_var(&v.sub, &eenv),
+            _ => Ok(None),
+        }
+    }
+
+    /// The parts of `UNCHANGED x` in order, matching TLC's `Tool.processUnchangedImpl` and
+    /// `enabledUnchangedImpl`: first resolve a single variable through any alias (`getVar`),
+    /// and otherwise unfold only tuples and 0-arity definitions or lazy bindings that do not
+    /// cross a substituting `INSTANCE` (`SubstInNode`), `LET ... IN`, or label wrapper; any
+    /// other expression is compared whole as `e' = e`
+    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
+        let _g = self.m.enter()?;
+        if let Some(var) = self.unchanged_var(x, env)? {
+            out.push(var);
+            return Ok(());
+        }
+        let crosses_subst = self.m.prog.subst_boundary_calls.contains(&x.id());
+        let threaded = self.m.prog.threaded_aliases.contains(&x.id());
+        match &x.kind {
             ExprKind::Tuple(xs) => {
                 for y in xs {
-                    self.flatten_unchanged(y, &eenv, out)?;
+                    self.flatten_unchanged(y, env, out)?;
+                }
+            }
+            ExprKind::Fresh(v) if !self.apart(v) => {
+                self.flatten_unchanged(&v.sub, env, out)?;
+            }
+            ExprKind::Call(id, args) if !crosses_subst && args.is_empty() => {
+                let op = &self.m.prog.hir.ops[*id];
+                if op.params.is_empty() && !self.m.kept(*id)? {
+                    self.flatten_unchanged(&op.body, &None, out)?;
+                } else {
+                    out.push(Same::Expr(x, env.clone()));
+                }
+            }
+            ExprKind::Call(id, args) if !crosses_subst && threaded => {
+                let op = &self.m.prog.hir.ops[*id];
+                if args.len() == op.params.len() && !self.m.kept(*id)? {
+                    let slots = self.lazy_args(args, Some(&op.params), env)?;
+                    let fenv = push(&None, slots);
+                    self.flatten_unchanged(&op.body, &fenv, out)?;
+                } else {
+                    out.push(Same::Expr(x, env.clone()));
+                }
+            }
+            ExprKind::CallLocal(s, args) if !crosses_subst && threaded => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Let(d, ..) if args.len() == d.params.len() => {
+                        let slots = self.lazy_args(args, Some(&d.params), env)?;
+                        let fenv = push(&Some(frame.clone()), slots);
+                        self.flatten_unchanged(&d.body, &fenv, out)?;
+                    }
+                    Binding::Op(Closure::Global(id)) => {
+                        let op = &self.m.prog.hir.ops[*id];
+                        if args.len() == op.params.len() && !self.m.kept(*id)? {
+                            let slots = self.lazy_args(args, Some(&op.params), env)?;
+                            let fenv = push(&None, slots);
+                            self.flatten_unchanged(&op.body, &fenv, out)?;
+                        } else {
+                            out.push(Same::Expr(x, env.clone()));
+                        }
+                    }
+                    Binding::Op(Closure::Let(d, f)) if args.len() == d.params.len() => {
+                        let slots = self.lazy_args(args, Some(&d.params), env)?;
+                        let fenv = push(&Some(f.clone()), slots);
+                        self.flatten_unchanged(&d.body, &fenv, out)?;
+                    }
+                    _ => out.push(Same::Expr(x, env.clone())),
+                }
+            }
+            ExprKind::Local(s) if !crosses_subst => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Thunk(y, tenv) | Binding::Arg(y, tenv, _) => {
+                        self.flatten_unchanged(y, tenv, out)?;
+                    }
+                    Binding::Let(d, ..) if d.params.is_empty() => {
+                        self.flatten_unchanged(&d.body, &Some(frame.clone()), out)?;
+                    }
+                    Binding::Op(Closure::Global(id)) => {
+                        let op = &self.m.prog.hir.ops[*id];
+                        if op.params.is_empty() && !self.m.kept(*id)? {
+                            self.flatten_unchanged(&op.body, &None, out)?;
+                        } else {
+                            out.push(Same::Expr(x, env.clone()));
+                        }
+                    }
+                    Binding::Op(Closure::Let(d, f)) if d.params.is_empty() => {
+                        self.flatten_unchanged(&d.body, &Some(f.clone()), out)?;
+                    }
+                    _ => out.push(Same::Expr(x, env.clone())),
                 }
             }
             _ => out.push(Same::Expr(x, env.clone())),

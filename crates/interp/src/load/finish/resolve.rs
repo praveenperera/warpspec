@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
 use warpspec_sema::level::{Level, LevelSemantics};
 use warpspec_sema::resolve::{
-    AppliedParameters, FreshScopes, Globals, References, Resolver, Scope, ThreadedAliases,
+    AppliedParameters, FreshScopes, Globals, References, Resolver, Scope, SubstBoundaryCalls,
+    ThreadedAliases,
 };
 use warpspec_sema::shadow::STANDARD;
 use warpspec_syntax::lower::{self, Def};
@@ -29,12 +30,14 @@ pub(super) struct Resolved<'a> {
     pub(super) copies: Vec<Substitution>,
     pub(super) op_params: Vec<Vec<u32>>,
     pub(super) op_threaded_params: Vec<Option<Vec<String>>>,
+    pub(super) op_subst_stack: Vec<Vec<u32>>,
     pub(super) natives: HashMap<OpId, BuiltinId>,
     pub(super) const_names: Vec<String>,
     pub(super) fresh_scopes: FreshScopes,
     pub(super) fresh_names: Vec<String>,
     pub(super) applied: AppliedParameters,
     pub(super) threaded_aliases: ThreadedAliases,
+    pub(super) subst_boundary_calls: SubstBoundaryCalls,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
     pub(super) ops: Vec<OpDef>,
@@ -53,6 +56,8 @@ impl Resolved<'_> {
             ops: &self.loader.index,
             op_params: &self.op_params,
             op_threaded_params: &self.op_threaded_params,
+            op_subst_stack: &self.op_subst_stack,
+            let_subst_groups: &self.loader.let_subst_groups,
             ambiguous: &self.loader.ambiguous,
             natives: &self.natives,
             skipped: &self.loader.skipped,
@@ -61,6 +66,7 @@ impl Resolved<'_> {
             fresh: &self.fresh_scopes,
             applied: &self.applied,
             threaded_aliases: &self.threaded_aliases,
+            subst_boundary_calls: &self.subst_boundary_calls,
         }
     }
 }
@@ -94,6 +100,13 @@ impl<'a> Indexed<'a> {
         let java_refs = References::new(var_ids);
         let applied = AppliedParameters::default();
         let threaded_aliases = ThreadedAliases::default();
+        let subst_boundary_calls = SubstBoundaryCalls::default();
+        let mut op_subst_stack = loader.op_subst_stack.clone();
+        op_subst_stack.extend(
+            specials
+                .iter()
+                .map(|(id, _)| loader.op_subst_stack[id.index()].clone()),
+        );
         let mut locations = locations::Locations::default();
         let java_operators: HashSet<OpId>;
         let mut ops: Vec<OpDef>;
@@ -106,6 +119,8 @@ impl<'a> Indexed<'a> {
                 ops: &java_index,
                 op_params: &op_params,
                 op_threaded_params: &op_threaded_params,
+                op_subst_stack: &op_subst_stack,
+                let_subst_groups: &loader.let_subst_groups,
                 ambiguous: &loader.ambiguous,
                 natives: &natives,
                 skipped: &loader.skipped,
@@ -114,6 +129,7 @@ impl<'a> Indexed<'a> {
                 fresh: &fresh_scopes,
                 applied: &applied,
                 threaded_aliases: &threaded_aliases,
+                subst_boundary_calls: &subst_boundary_calls,
             };
             let g = Globals {
                 references: &loader.references,
@@ -123,6 +139,8 @@ impl<'a> Indexed<'a> {
                 ops: &loader.index,
                 op_params: &op_params,
                 op_threaded_params: &op_threaded_params,
+                op_subst_stack: &op_subst_stack,
+                let_subst_groups: &loader.let_subst_groups,
                 ambiguous: &loader.ambiguous,
                 natives: &natives,
                 skipped: &loader.skipped,
@@ -131,6 +149,7 @@ impl<'a> Indexed<'a> {
                 fresh: &fresh_scopes,
                 applied: &applied,
                 threaded_aliases: &threaded_aliases,
+                subst_boundary_calls: &subst_boundary_calls,
             };
             // the operators TLC computes in Java, their copies included
             java_operators = (0..loader.defs.len())
@@ -177,7 +196,8 @@ impl<'a> Indexed<'a> {
                             let mut c = match apart {
                                 Some(f) => Resolver::primed_apart(globals, f),
                                 None => Resolver::new(globals),
-                            };
+                            }
+                            .with_subst_stack(&op_subst_stack[id]);
                             let e = c.def(d).map_err(refused_reference)?;
                             if !use_java_g {
                                 uses_cfg_replace |= c.used_replace();
@@ -322,12 +342,14 @@ impl<'a> Indexed<'a> {
             copies,
             op_params,
             op_threaded_params,
+            op_subst_stack,
             natives,
             const_names,
             fresh_scopes,
             fresh_names,
             applied,
             threaded_aliases,
+            subst_boundary_calls,
             java_operators,
             locations: RefCell::new(locations),
             ops,

@@ -145,6 +145,11 @@ struct Loader<'a> {
     homes: Vec<Option<usize>>,
     /// The variables an ENABLED stated in each definition primes apart ([`apart::Apart`])
     scopes: Vec<DefScope>,
+    /// The substituting `INSTANCE` nesting stack of each definition, by its [`OpId`] index
+    op_subst_stack: Vec<Vec<u32>>,
+    /// Inner substituting `INSTANCE` stacks for `LET INSTANCE` blocks whose instantiated
+    /// module itself contains a substituting `INSTANCE`
+    let_subst_groups: HashMap<Vec<String>, HashMap<String, Vec<u32>>>,
     index: HashMap<String, OpId>,
     ambiguous: HashMap<String, String>,
     /// Each loaded definition whose name another already took, of which `ambiguous` refuses
@@ -232,6 +237,8 @@ impl<'a> Loader<'a> {
             copied: Vec::new(),
             homes: Vec::new(),
             scopes: Vec::new(),
+            op_subst_stack: Vec::new(),
+            let_subst_groups: HashMap::new(),
             index: HashMap::new(),
             ambiguous: HashMap::new(),
             dropped: Vec::new(),
@@ -345,6 +352,7 @@ impl<'a> Loader<'a> {
                 d.name
             )));
         }
+        l.op_subst_stack = vec![Vec::new(); l.defs.len()];
         l.bind_constants()?;
         Ok(l)
     }
@@ -562,6 +570,43 @@ impl<'a> Loader<'a> {
         false
     }
 
+    /// Binds each definition's substituting `INSTANCE` nesting stack from the loaded modules
+    /// and stores inner `LET INSTANCE` stacks for resolution
+    pub(super) fn bind_subst_stacks(
+        &mut self,
+        stacks: &[HashMap<String, Vec<u32>>],
+        let_subst_groups: HashMap<Vec<String>, HashMap<String, Vec<u32>>>,
+    ) {
+        for (id, home) in self.homes.iter().enumerate() {
+            if let Some(mi) = *home
+                && let Some(stack) = stacks.get(mi).and_then(|m| m.get(&self.defs[id].name))
+            {
+                self.op_subst_stack[id] = stack.clone();
+            }
+        }
+        self.let_subst_groups = let_subst_groups;
+    }
+
+    /// The substituting `INSTANCE` stack of global definition `d`, or `fallback` when `d` is a
+    /// local `LET` definition
+    pub(super) fn def_subst_stack_or<'b>(&'b self, d: &Def, fallback: &'b [u32]) -> &'b [u32] {
+        self.index
+            .get(&d.name)
+            .filter(|&&id| *self.defs[id.index()] == *d)
+            .map_or(fallback, |&id| self.op_subst_stack[id.index()].as_slice())
+    }
+
+    /// The substituting `INSTANCE` stack of the loaded definition whose body contains `a`
+    pub(super) fn ast_subst_stack(&self, a: &Ast) -> &[u32] {
+        self.defs
+            .iter()
+            .enumerate()
+            .find_map(|(i, d)| {
+                lower::ast_path(&d.body, a).map(|_| self.op_subst_stack[i].as_slice())
+            })
+            .unwrap_or(&[])
+    }
+
     /// Pushes the uncached invocation of the definition `of`, a copy of its tree under its
     /// name that no name of the index reaches, and returns its id
     fn push_invocation(&mut self, of: OpId) -> OpId {
@@ -583,6 +628,8 @@ impl<'a> Loader<'a> {
         self.homes.push(None);
         let scope = self.scopes[of.index()].clone();
         self.scopes.push(scope);
+        let stack = self.op_subst_stack[of.index()].clone();
+        self.op_subst_stack.push(stack);
         self.replaced_defs.insert(id, of);
         id
     }
@@ -595,6 +642,8 @@ impl<'a> Loader<'a> {
         self.copied.push(false);
         self.homes.push(None);
         self.scopes.push(self.scopes[source].clone());
+        self.op_subst_stack
+            .push(self.op_subst_stack[source].clone());
         id
     }
 

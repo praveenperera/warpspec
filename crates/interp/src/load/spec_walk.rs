@@ -92,6 +92,7 @@ impl Loader<'_> {
             ast: &spec.body,
             scope: None,
             substituted: self.substitutes(spec),
+            subst_stack: self.def_subst_stack_or(spec, &[]).to_vec(),
         };
         self.walk_spec(&whole, &mut parts, 0)?;
         Ok(parts)
@@ -118,6 +119,7 @@ impl Loader<'_> {
             ast: a,
             scope,
             substituted,
+            subst_stack,
         } = part;
         let at = |ast: &'b Ast| SpecPart {
             ast,
@@ -128,6 +130,7 @@ impl Loader<'_> {
             ast: &d.body,
             scope,
             substituted: *substituted || self.substitutes(d),
+            subst_stack: self.def_subst_stack_or(d, subst_stack).to_vec(),
         };
         match a {
             Ast::And(xs) => {
@@ -186,17 +189,19 @@ impl Loader<'_> {
             Ast::Let(defs, body) => {
                 let inner = SpecPart {
                     ast: body,
-                    scope: spec_let(scope, defs),
+                    scope: spec_let(scope, defs, subst_stack.clone()),
                     substituted: *substituted,
+                    subst_stack: subst_stack.clone(),
                 };
                 self.walk_spec(&inner, parts, depth + 1)
             }
             Ast::Ident(n) => {
                 let named = match spec_lookup(scope, n) {
-                    Some(SpecBound::Param(_, arg, s)) => Some(SpecPart {
+                    Some(SpecBound::Param(f, arg, s)) => Some(SpecPart {
                         ast: arg,
                         scope: s.clone(),
                         substituted: *substituted,
+                        subst_stack: f.subst_stack.clone(),
                     }),
                     Some(SpecBound::Let(d, s)) if d.params.is_empty() => Some(into(d, s.clone())),
                     Some(SpecBound::Let(..) | SpecBound::Operator(..)) => None,
@@ -216,7 +221,11 @@ impl Loader<'_> {
                     Some(op) if !*substituted => {
                         let body = op.body;
                         let substituted = op.def.is_some_and(|d| self.substitutes(d));
-                        let scope = op.call(args, scope).ok_or_else(|| {
+                        let inner_stack = op.def.map_or_else(
+                            || subst_stack.clone(),
+                            |d| self.def_subst_stack_or(d, subst_stack).to_vec(),
+                        );
+                        let scope = op.call(args, scope, subst_stack).ok_or_else(|| {
                             unsupported(format!(
                                 "the SPECIFICATION's {n} applied to an operator the \
                                  loader cannot name"
@@ -226,6 +235,7 @@ impl Loader<'_> {
                             ast: body,
                             scope,
                             substituted,
+                            subst_stack: inner_stack,
                         };
                         self.walk_spec(&inner, parts, depth + 1)
                     }
@@ -299,12 +309,13 @@ impl Loader<'_> {
     fn conjunct<'b>(&self, part: &SpecPart<'b>) -> SpecPart<'b> {
         let mut part = part.clone();
         while let Ast::Ident(n) = part.ast
-            && let Some(SpecBound::Param(_, arg, s)) = spec_lookup(&part.scope, n)
+            && let Some(SpecBound::Param(f, arg, s)) = spec_lookup(&part.scope, n)
         {
             part = SpecPart {
                 ast: arg,
                 scope: s.clone(),
                 substituted: part.substituted,
+                subst_stack: f.subst_stack.clone(),
             };
         }
         part
@@ -601,11 +612,13 @@ impl Loader<'_> {
             ast: a,
             scope,
             substituted,
+            subst_stack,
         } = part;
         let at = |ast: &'b Ast, scope: &SpecScope<'b>| SpecPart {
             ast,
             scope: scope.clone(),
             substituted: *substituted,
+            subst_stack: subst_stack.clone(),
         };
         let leaf = |out: &mut SpecConjunct| -> L<()> {
             if self.spec_level(a, scope) > Level::State {
@@ -633,12 +646,16 @@ impl Loader<'_> {
                 .iter()
                 .try_for_each(|x| self.spec_unfold(&at(x, scope), ops, out, depth + 1)),
             Ast::Let(defs, body) => {
-                let inner = at(body, &spec_let(scope, defs));
+                let inner = at(body, &spec_let(scope, defs, subst_stack.clone()));
                 self.spec_unfold(&inner, ops, out, depth + 1)
             }
             Ast::Ident(n) => match spec_lookup(scope, n) {
-                Some(SpecBound::Param(_, arg, s)) => {
-                    self.spec_unfold(&at(arg, s), ops, out, depth + 1)
+                Some(SpecBound::Param(f, arg, s)) => {
+                    let inner = SpecPart {
+                        subst_stack: f.subst_stack.clone(),
+                        ..at(arg, s)
+                    };
+                    self.spec_unfold(&inner, ops, out, depth + 1)
                 }
                 // TLC makes a definition of state level an initial predicate and sees
                 // through any other, except one whose body is a literal TLC gave a value
@@ -655,6 +672,7 @@ impl Loader<'_> {
                     } else {
                         let inner = SpecPart {
                             substituted: *substituted || self.substitutes(d),
+                            subst_stack: self.def_subst_stack_or(d, subst_stack).to_vec(),
                             ..at(&d.body, s)
                         };
                         self.spec_unfold(&inner, ops, out, depth + 1)
@@ -674,13 +692,18 @@ impl Loader<'_> {
                     _ => return leaf(out),
                 };
                 let (body, def) = (op.body, op.def);
-                let Some(inner) = op.call(args, scope) else {
+                let inner_stack = def.map_or_else(
+                    || subst_stack.clone(),
+                    |d| self.def_subst_stack_or(d, subst_stack).to_vec(),
+                );
+                let Some(inner) = op.call(args, scope, subst_stack) else {
                     return leaf(out);
                 };
                 let inner = SpecPart {
                     ast: body,
                     scope: inner,
                     substituted: def.is_some_and(|d| self.substitutes(d)),
+                    subst_stack: inner_stack,
                 };
                 self.spec_unfold(&inner, ops, out, depth + 1)
             }

@@ -147,7 +147,7 @@ impl ActionSplit<'_, '_> {
                 .actions(x, scope, depth)?
                 .map(|x| Ast::Label(Box::new(x))),
             Ast::Let(defs, x) => self
-                .actions(x, &spec_let(scope, defs), depth)?
+                .actions(x, &spec_let(scope, defs, Vec::new()), depth)?
                 .map(|x| Ast::Let(defs.clone(), Box::new(x))),
             Ast::Or(xs) => self.disjuncts(xs, scope, depth)?,
             Ast::Quant(false, bounds, x)

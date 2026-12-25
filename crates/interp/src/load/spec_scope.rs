@@ -25,6 +25,7 @@ pub(super) type SpecScope<'b> = Option<Rc<SpecFrame<'b>>>;
 
 pub(super) struct SpecFrame<'b> {
     pub(super) binding: SpecBinding<'b>,
+    pub(super) subst_stack: Vec<u32>,
     pub(super) up: SpecScope<'b>,
 }
 
@@ -71,12 +72,24 @@ pub(super) fn spec_lookup<'s, 'b>(
 }
 
 /// `scope` with the definitions of a LET
-pub(super) fn spec_let<'b>(scope: &SpecScope<'b>, defs: &'b [Arc<Def>]) -> SpecScope<'b> {
-    spec_bind(scope.clone(), SpecBinding::Let(defs))
+pub(super) fn spec_let<'b>(
+    scope: &SpecScope<'b>,
+    defs: &'b [Arc<Def>],
+    subst_stack: Vec<u32>,
+) -> SpecScope<'b> {
+    spec_bind(scope.clone(), SpecBinding::Let(defs), subst_stack)
 }
 
-pub(super) fn spec_bind<'b>(up: SpecScope<'b>, binding: SpecBinding<'b>) -> SpecScope<'b> {
-    Some(Rc::new(SpecFrame { binding, up }))
+pub(super) fn spec_bind<'b>(
+    up: SpecScope<'b>,
+    binding: SpecBinding<'b>,
+    subst_stack: Vec<u32>,
+) -> SpecScope<'b> {
+    Some(Rc::new(SpecFrame {
+        binding,
+        subst_stack,
+        up,
+    }))
 }
 
 /// What an operator applied to arguments in a SPECIFICATION stands for, where TLC sees through
@@ -93,7 +106,12 @@ pub(super) struct SpecOperator<'b> {
 impl<'b> SpecOperator<'b> {
     /// The scope of the body applied to `args` in `caller`; none where an operator parameter
     /// takes something other than a name or a LAMBDA
-    pub(super) fn call(self, args: &'b [Ast], caller: &SpecScope<'b>) -> Option<SpecScope<'b>> {
+    pub(super) fn call(
+        self,
+        args: &'b [Ast],
+        caller: &SpecScope<'b>,
+        caller_stack: &[u32],
+    ) -> Option<SpecScope<'b>> {
         let arities = self.def.map_or(&[][..], |d| &d.op_arity);
         let arities = arities.iter().copied().chain(std::iter::repeat(0));
         let formals = self.params.iter().zip(args).zip(arities);
@@ -106,7 +124,7 @@ impl<'b> SpecOperator<'b> {
                 }
                 _ => return None,
             };
-            Some(spec_bind(up, bound))
+            Some(spec_bind(up, bound, caller_stack.to_vec()))
         })
     }
 }
@@ -121,7 +139,7 @@ pub(super) fn spec_formal<'b>(scope: &SpecScope<'b>) -> SpecScope<'b> {
         SpecBinding::Operator(p, ..) => SpecBinding::Operator(p, VALUE, None),
         SpecBinding::Let(defs) => SpecBinding::Let(defs),
     };
-    spec_bind(spec_formal(&f.up), binding)
+    spec_bind(spec_formal(&f.up), binding, f.subst_stack.clone())
 }
 
 /// Every frame a name read in `scope` can reach, each after the frames it reads itself
@@ -153,7 +171,7 @@ pub(super) fn spec_values<'b>(
 ) -> SpecScope<'b> {
     const VALUE: &Ast = &Ast::Bool(true);
     names.into_iter().fold(scope.clone(), |up, n| {
-        spec_bind(up, SpecBinding::Param(n, VALUE, None))
+        spec_bind(up, SpecBinding::Param(n, VALUE, None), Vec::new())
     })
 }
 
@@ -186,6 +204,8 @@ pub(super) struct SpecPart<'b> {
     /// Whether an INSTANCE's substitutions wrap the expression (`SubstInNode`), where TLC
     /// sees through no operator applied to arguments and splits no action
     pub(super) substituted: bool,
+    /// The substituting `INSTANCE` nesting stack at the definition holding `ast`
+    pub(super) subst_stack: Vec<u32>,
 }
 
 impl SpecPart<'_> {

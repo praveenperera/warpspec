@@ -12,7 +12,7 @@ use warpspec_sema::plan::{
     StartupStep,
 };
 use warpspec_sema::projection::ViewProjection;
-use warpspec_sema::resolve::{AppliedParameters, Resolver, ThreadedAliases};
+use warpspec_sema::resolve::{AppliedParameters, Resolver, SubstBoundaryCalls, ThreadedAliases};
 use warpspec_syntax::cfg::{self, Config};
 use warpspec_syntax::lower::{self, Ast};
 
@@ -117,6 +117,7 @@ pub(super) struct Checked<'a> {
     pub(super) fresh_names: Vec<String>,
     pub(super) applied: AppliedParameters,
     pub(super) threaded_aliases: ThreadedAliases,
+    pub(super) subst_boundary_calls: SubstBoundaryCalls,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
     pub(super) ops: Vec<OpDef>,
@@ -192,8 +193,11 @@ impl<'a> Resolved<'a> {
             let effectful = &self.effectful;
             let locations = &self.locations;
 
-            let resolve = |a: &Ast| -> L<Expr> {
-                let mut e = Resolver::new(&g).top(a).map_err(refused_reference)?;
+            let resolve = |a: &Ast, stack: &[u32]| -> L<Expr> {
+                let mut e = Resolver::new(&g)
+                    .with_subst_stack(stack)
+                    .top(a)
+                    .map_err(refused_reference)?;
                 refuse_effectful_let_inst_subs(&mut e, effectful);
                 Ok(e)
             };
@@ -217,12 +221,17 @@ impl<'a> Resolved<'a> {
                 }
             };
             let top = |a: &Ast| -> L<Expr> {
-                let e = resolve(a)?;
+                let e = resolve(a, loader.ast_subst_stack(a))?;
                 record(a, &e);
                 Ok(e)
             };
             let closed = |part: &ClosedPart<'_>| -> L<Expr> {
-                let whole = resolve(&part.ast)?;
+                let layer_stacks: Vec<&[u32]> =
+                    part.layer_stacks.iter().map(Vec::as_slice).collect();
+                let mut whole = Resolver::new(&g)
+                    .top_with_layers(&part.ast, &layer_stacks, &part.subst_stack)
+                    .map_err(refused_reference)?;
+                refuse_effectful_let_inst_subs(&mut whole, effectful);
                 let mut e = &whole;
                 for binding in &part.around {
                     let ExprKind::Let(group, body) = &e.kind else {
@@ -282,7 +291,10 @@ impl<'a> Resolved<'a> {
             // keep ordinary calls for non-folded definitions, including recursive domains
             let mut written = |id: OpId| -> L<Expr> {
                 let expr = if ops[id.index()].startup.keeps_value() {
-                    top(&loader.defs[id.index()].body)?
+                    let body = &loader.defs[id.index()].body;
+                    let e = resolve(body, &loader.op_subst_stack[id.index()])?;
+                    record(body, &e);
+                    e
                 } else {
                     Expr::new(ExprKind::Call(id, Vec::new()))
                 };
@@ -446,8 +458,19 @@ impl<'a> Resolved<'a> {
                     let next = next.map(|p| loader.close_action(&p)).transpose()?;
                     let action = next.as_ref().map(|(p, _)| closed(p)).transpose()?;
                     if let Some((p, reached)) = next {
+                        let layer_stacks: Vec<&[u32]> =
+                            p.layer_stacks.iter().map(Vec::as_slice).collect();
+                        spec_split = reached
+                            .as_ref()
+                            .map(|a| -> L<Expr> {
+                                let mut e = Resolver::new(&g)
+                                    .top_with_layers(a, &layer_stacks, &p.subst_stack)
+                                    .map_err(refused_reference)?;
+                                refuse_effectful_let_inst_subs(&mut e, effectful);
+                                Ok(e)
+                            })
+                            .transpose()?;
                         spec_action = Some(p.ast);
-                        spec_split = reached.as_ref().map(resolve).transpose()?;
                     }
 
                     Ok((init, action))
@@ -871,6 +894,7 @@ impl<'a> Resolved<'a> {
             fresh_names,
             applied,
             threaded_aliases,
+            subst_boundary_calls,
             java_operators,
             locations,
             ops,
@@ -886,6 +910,7 @@ impl<'a> Resolved<'a> {
             fresh_names,
             applied,
             threaded_aliases,
+            subst_boundary_calls,
             java_operators,
             locations,
             ops,

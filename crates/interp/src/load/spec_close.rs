@@ -164,6 +164,10 @@ pub(super) struct ClosedPart<'b> {
     pub(super) ast: Ast,
     /// What each LET around the expression came from, outermost first
     pub(super) around: Vec<ClosedBinding<'b>>,
+    /// Substituting `INSTANCE` stack of each outer LET layer, parallel to `around`
+    pub(super) layer_stacks: Vec<Vec<u32>>,
+    /// Substituting `INSTANCE` stack of the closed body expression
+    pub(super) subst_stack: Vec<u32>,
     /// The expression as written, none where [`ActionSplit`] rewrote it
     pub(super) source: Option<&'b Ast>,
 }
@@ -231,6 +235,8 @@ struct Closing<'b> {
     lets: Vec<Vec<Arc<Def>>>,
     body: Ast,
     around: Vec<ClosedBinding<'b>>,
+    layer_stacks: Vec<Vec<u32>>,
+    subst_stack: Vec<u32>,
     source: &'b Ast,
     applied: AppliedNames,
     fresh: FreshNames,
@@ -251,6 +257,8 @@ impl<'b> Closing<'b> {
         ClosedPart {
             ast: Self::within(&self.lets, body),
             around: self.around,
+            layer_stacks: self.layer_stacks,
+            subst_stack: self.subst_stack,
             source,
         }
     }
@@ -337,7 +345,10 @@ impl Loader<'_> {
         let scope = closing
             .lets
             .iter()
-            .fold(None, |scope, defs| spec_let(&scope, defs));
+            .zip(&closing.layer_stacks)
+            .fold(None, |scope, (defs, stack)| {
+                spec_let(&scope, defs, stack.clone())
+            });
         let (rewritten, repeats) = match split.actions(&closing.body, &scope, 0)? {
             Splits::AsWritten
             // the split throws the same error for a number or a string
@@ -403,6 +414,7 @@ impl Loader<'_> {
 
         let mut lets = Vec::new();
         let mut around = Vec::new();
+        let mut layer_stacks = Vec::new();
         let mut applied = AppliedNames::default();
         for (f, binding) in frames {
             let defs = match (&f.binding, &binding) {
@@ -429,11 +441,14 @@ impl Loader<'_> {
             };
             lets.push(defs);
             around.push(binding);
+            layer_stacks.push(f.subst_stack.clone());
         }
         Ok(Closing {
             lets,
             body: own.rename(part.ast, &part.scope),
             around,
+            layer_stacks,
+            subst_stack: part.subst_stack.clone(),
             source: part.ast,
             applied,
             fresh,

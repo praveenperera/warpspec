@@ -13,28 +13,32 @@ pub(super) fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     fn has_let_instance(a: &Ast) -> bool {
         matches!(a, Ast::LetInstance(..)) || lower::children(a).into_iter().any(has_let_instance)
     }
+    type LoadedGroup = (Vec<Module>, Vec<HashMap<String, Vec<u32>>>);
     fn load_group<'g>(
         scope: &mut LoadScope<'_>,
-        groups: &'g mut HashMap<String, Option<Vec<Module>>>,
+        groups: &'g mut HashMap<String, Option<LoadedGroup>>,
         module: &str,
-    ) -> Option<&'g [Module]> {
+    ) -> Option<&'g LoadedGroup> {
         if !groups.contains_key(module) {
             let mut group = Vec::new();
-            let loaded = load_module(scope, module, &mut group).ok().map(|()| group);
+            let mut group_stacks = Vec::new();
+            let loaded = load_module(scope, module, &mut group, &mut group_stacks)
+                .ok()
+                .map(|()| (group, group_stacks));
             groups.insert(module.to_string(), loaded);
         }
-        groups.get(module).and_then(|g| g.as_deref())
+        groups.get(module).and_then(Option::as_ref)
     }
     fn collect_inst_info(
         scope: &mut LoadScope<'_>,
-        groups: &mut HashMap<String, Option<Vec<Module>>>,
+        groups: &mut HashMap<String, Option<LoadedGroup>>,
         a: &Ast,
         ext_names: &mut HashSet<String>,
         decl_params: &mut HashMap<String, HashSet<String>>,
     ) {
         if let Ast::LetInstance(inst, _) = a
             && !decl_params.contains_key(&inst.module)
-            && let Some(group) = load_group(scope, groups, &inst.module)
+            && let Some((group, _)) = load_group(scope, groups, &inst.module)
         {
             ext_names.extend(lower::free_external_names(group));
             decl_params.insert(inst.module.clone(), lower::declared_params(group));
@@ -98,7 +102,7 @@ pub(super) fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     }
     fn walk(
         scope: &mut LoadScope<'_>,
-        groups: &mut HashMap<String, Option<Vec<Module>>>,
+        groups: &mut HashMap<String, Option<LoadedGroup>>,
         a: &Ast,
     ) -> Ast {
         match a {
@@ -118,10 +122,12 @@ pub(super) fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 } else {
                     inst.name.clone()
                 };
-                let Some(group) = load_group(scope, groups, &inst.module) else {
+                let Some((group, group_stacks)) = load_group(scope, groups, &inst.module) else {
                     scope.scoping.skipped.insert(key);
                     return Ast::Let(Vec::new(), Box::new(body));
                 };
+                let group = group.as_slice();
+                let group_stacks = group_stacks.as_slice();
                 scope.bindings.implicit(&mut inst, group);
                 match scope.let_overrides.expand(&mut inst, group, &body) {
                     Ok(x) => {
@@ -211,6 +217,28 @@ pub(super) fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                         // into `LetInNode.getLets()`, so TLC's `getLevelBound` walks their TLA+
                         // bodies
                         collect_exported_standard_defs(scope, &inst.module, &prefix, &mut defs);
+                        let mut inner_stacks: HashMap<String, Vec<u32>> = HashMap::new();
+                        for d in &defs {
+                            if d.instance == lower::InstanceRole::Substitution {
+                                continue;
+                            }
+                            if let Some(inner) = d.name.strip_prefix(&prefix)
+                                && let Some(stack) = group
+                                    .iter()
+                                    .zip(group_stacks)
+                                    .rev()
+                                    .find(|(g, _)| g.defs.iter().any(|gd| gd.name == inner))
+                                    .and_then(|(_, st)| st.get(inner))
+                                && !stack.is_empty()
+                            {
+                                inner_stacks.insert(d.name.clone(), stack.clone());
+                            }
+                        }
+                        if !inner_stacks.is_empty() {
+                            let group_key: Vec<String> =
+                                defs.iter().map(|d| d.name.clone()).collect();
+                            scope.let_subst_groups.insert(group_key, inner_stacks);
+                        }
                         Ast::Let(defs, Box::new(body))
                     }
                     _ => {
@@ -227,7 +255,7 @@ pub(super) fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     {
         return;
     }
-    let mut groups: HashMap<String, Option<Vec<Module>>> = HashMap::new();
+    let mut groups: HashMap<String, Option<LoadedGroup>> = HashMap::new();
     let mut ext_names = HashSet::new();
     let mut decl_params = HashMap::new();
     for d in &m.defs {

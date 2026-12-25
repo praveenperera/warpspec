@@ -350,3 +350,378 @@ Inv == P(m)!Total(Nodes)
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     assert_eq!(v["error"]["reason"], "unsupported", "{v}");
 }
+
+#[test]
+fn unchanged_across_substituting_instance_and_wrappers_matches_tlc() {
+    let leaf = r#"---- MODULE L ----
+VARIABLE v
+vars == <<v>>
+W == v
+Keep == UNCHANGED vars
+====
+"#;
+    let mid = r#"---- MODULE Mid ----
+VARIABLE a
+I == INSTANCE L WITH v <- a
+Keep == UNCHANGED I!vars
+KeepW == UNCHANGED I!W
+EnabledBad == ENABLED (UNCHANGED I!vars)
+EnabledGood == ENABLED (UNCHANGED I!W)
+====
+"#;
+
+    // parameterized UNCHANGED across a substituting INSTANCE for a tuple -> TLC exit 75
+    let param_tuple = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+P(c) == INSTANCE Mid WITH a <- c
+Init == x = 0
+Next == P(x)!Keep
+====
+"#;
+    assert_verdict_past(
+        "parameterized UNCHANGED I!vars across instance substitution",
+        param_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf), ("Mid", mid)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // non-parameterized UNCHANGED across a substituting INSTANCE for a tuple -> TLC exit 75
+    let non_param_tuple = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == UNCHANGED I!vars
+====
+"#;
+    assert_verdict_past(
+        "non-parameterized UNCHANGED I!vars across instance substitution",
+        non_param_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // implicit substitution and bare INSTANCE still wrap in SubstInNode -> TLC exit 75
+    let implicit_tuple = r#"---- MODULE M ----
+VARIABLE v
+I == INSTANCE L
+Init == v = 0
+Next == UNCHANGED I!vars
+====
+"#;
+    assert_verdict_past(
+        "implicit substitution UNCHANGED I!vars",
+        implicit_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    let bare_tuple = r#"---- MODULE M ----
+VARIABLE x
+INSTANCE L WITH v <- x
+Init == x = 0
+Next == UNCHANGED vars
+====
+"#;
+    assert_verdict_past(
+        "bare INSTANCE UNCHANGED vars",
+        bare_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // LET INSTANCE tuple across boundary and nested inner INSTANCE inside LET INSTANCE -> exit 75
+    let let_inst_tuple = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == LET I == INSTANCE L WITH v <- x IN UNCHANGED I!vars
+====
+"#;
+    assert_verdict_past(
+        "LET INSTANCE UNCHANGED I!vars",
+        let_inst_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    let let_mid_inner = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == LET I == INSTANCE Mid WITH a <- x IN I!Keep
+====
+"#;
+    assert_verdict_past(
+        "LET INSTANCE Mid with inner UNCHANGED I!vars",
+        let_mid_inner,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf), ("Mid", mid)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // tuple ordering: assigning x first lets I!vars verify as <<0>> = <<0>>, reverse fails 75
+    let x_then_ivars = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == UNCHANGED <<x, I!vars>>
+====
+"#;
+    assert_verdict_past(
+        "UNCHANGED <<x, I!vars>> assigns x before verifying I!vars",
+        x_then_ivars,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+    let ivars_then_x = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == UNCHANGED <<I!vars, x>>
+====
+"#;
+    assert_verdict_past(
+        "UNCHANGED <<I!vars, x>> fails before x is assigned",
+        ivars_then_x,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // LET, Label, and [A]_(I!vars) tuple wrappers -> TLC exit 75
+    let let_tuple = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED (LET t == <<x>> IN t)
+====
+"#;
+    assert_verdict_past(
+        "UNCHANGED (LET t == <<x>> IN t)",
+        let_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    let label_tuple = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED (Lab :: <<x>>)
+====
+"#;
+    assert_verdict_past(
+        "UNCHANGED (Lab :: <<x>>)",
+        label_tuple,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    let square_ivars = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == [x = 1 /\ x' = 1]_(I!vars)
+====
+"#;
+    assert_verdict_past(
+        "square action subscript [A]_(I!vars)",
+        square_ivars,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // ENABLED (UNCHANGED I!vars) in both Next and INVARIANT (non-parameterized and
+    // parameterized) -> TLC exit 75
+    let enabled_inv_non_param = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == x' = x
+Inv == ENABLED (UNCHANGED I!vars)
+====
+"#;
+    assert_verdict_past(
+        "non-parameterized INVARIANT ENABLED (UNCHANGED I!vars)",
+        enabled_inv_non_param,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    let enabled_non_param = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == ENABLED (UNCHANGED I!vars) /\ x' = x
+====
+"#;
+    assert_verdict_past(
+        "non-parameterized ENABLED (UNCHANGED I!vars)",
+        enabled_non_param,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+    let enabled_param = r#"---- MODULE M ----
+VARIABLE x
+P(c) == INSTANCE Mid WITH a <- c
+Init == x = 0
+Next == P(x)!EnabledBad /\ x' = x
+====
+"#;
+    assert_verdict_past(
+        "parameterized ENABLED (UNCHANGED I!vars)",
+        enabled_param,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf), ("Mid", mid)],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+
+    // nearest valid cases that MUST still pass on ALL backends (including jit and rustc)
+    let single_var_alias = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == UNCHANGED I!W
+====
+"#;
+    assert_verdict(
+        "single-variable alias UNCHANGED I!W passes on all backends",
+        single_var_alias,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Ok(1, 2),
+    );
+    let inside_leaf = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == I!Keep
+====
+"#;
+    assert_verdict(
+        "UNCHANGED vars written inside L passes on all backends",
+        inside_leaf,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Ok(1, 2),
+    );
+    let enabled_inv_valid = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == x' = x
+Inv == ENABLED (UNCHANGED I!W) /\ ENABLED (I!Keep)
+====
+"#;
+    assert_verdict(
+        "INVARIANT ENABLED (UNCHANGED I!W) and ENABLED (I!Keep) pass on all backends",
+        enabled_inv_valid,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[("L", leaf)],
+        Verdict::Ok(1, 2),
+    );
+    let enabled_next_valid = r#"---- MODULE M ----
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == ENABLED (UNCHANGED I!W) /\ ENABLED (I!Keep) /\ x' = x
+====
+"#;
+    assert_verdict_past(
+        "Next ENABLED (UNCHANGED I!W) and ENABLED (I!Keep)",
+        enabled_next_valid,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+    let let_outside_unchanged = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == LET t == <<x>> IN UNCHANGED t
+====
+"#;
+    assert_verdict(
+        "LET t == <<x>> IN UNCHANGED t passes on all backends",
+        let_outside_unchanged,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Ok(1, 2),
+    );
+    let label_single_var = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED (Lab :: x)
+====
+"#;
+    assert_verdict(
+        "UNCHANGED (Lab :: x) passes on all backends",
+        label_single_var,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Ok(1, 2),
+    );
+    let let_single_var = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED (LET t == x IN t)
+====
+"#;
+    assert_verdict_past(
+        "UNCHANGED (LET t == x IN t) passes on interp and declines cleanly on compiled",
+        let_single_var,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+
+    // parameterized nearest valid cases: UNCHANGED I!W and UNCHANGED vars inside L
+    let param_single_var = r#"---- MODULE M ----
+VARIABLE x
+P(c) == INSTANCE Mid WITH a <- c
+Init == x = 0
+Next == P(x)!KeepW /\ P(x)!EnabledGood
+====
+"#;
+    assert_verdict_past(
+        "parameterized UNCHANGED I!W and ENABLED (UNCHANGED I!W)",
+        param_single_var,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf), ("Mid", mid)],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+    let param_inside_leaf = r#"---- MODULE M ----
+VARIABLE x
+P(c) == INSTANCE L WITH v <- c
+Init == x = 0
+Next == P(x)!Keep
+====
+"#;
+    assert_verdict_past(
+        "parameterized UNCHANGED vars written inside L",
+        param_inside_leaf,
+        "INIT Init\nNEXT Next\n",
+        &[("L", leaf)],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+}
