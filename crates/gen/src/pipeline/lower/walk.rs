@@ -1544,9 +1544,10 @@ impl<'m> Ctx<'m> {
                 if *fcap > *tcap {
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
-                let esort = match sort {
-                    Sort::Set(e) => e.as_ref(),
-                    _ => &Sort::Dynamic,
+                let esort = if let Sort::Set(e) = sort {
+                    e.as_ref()
+                } else {
+                    &Sort::Dynamic
                 };
                 let out = b.let_val("set_dst", rep.zero(u)?)?;
                 b.assign(out.place().field(0)?, len.clone())?;
@@ -1565,9 +1566,10 @@ impl<'m> Ctx<'m> {
                 if *fcap > *tcap {
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
-                let esort = match sort {
-                    Sort::Seq(e) => e.as_ref(),
-                    _ => &Sort::Dynamic,
+                let esort = if let Sort::Seq(e) = sort {
+                    e.as_ref()
+                } else {
+                    &Sort::Dynamic
                 };
                 let out = b.let_val("seq_dst", rep.zero(u)?)?;
                 b.assign(out.place().field(0)?, len.clone())?;
@@ -1583,9 +1585,10 @@ impl<'m> Ctx<'m> {
             (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
                 let src = b.share("seq_src", val)?;
                 self.guard_fail(b, src.clone().field(0)?.eq(u64v(ts.len() as u64))?, None)?;
-                let esort = match sort {
-                    Sort::Seq(e) => e.as_ref(),
-                    _ => &Sort::Dynamic,
+                let esort = if let Sort::Seq(e) = sort {
+                    e.as_ref()
+                } else {
+                    &Sort::Dynamic
                 };
                 let mut parts = Vec::with_capacity(ts.len());
                 for (i, tr) in ts.iter().enumerate() {

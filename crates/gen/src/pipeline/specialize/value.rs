@@ -251,13 +251,6 @@ impl<'a> Spec<'a> {
                 for x in xs {
                     vs.push(self.value(x, env, st)?);
                 }
-                if self.set_elements_always_clash(xs, &vs) {
-                    return self.fail(
-                        FaultCause::EvalError,
-                        "Attempted to construct a set with incomparable elements".into(),
-                        id,
-                    );
-                }
                 self.members_compared(xs, &vs, env, id)?;
                 self.make_set(vs, id)?
             }
@@ -1063,11 +1056,13 @@ impl<'a> Spec<'a> {
     pub(super) fn tuple_eq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let len_a = match (&a, sorts::of(&a)) {
             (_, Sort::Tuple(xs)) => xs.len(),
-            (CoreVal::Static(c), _) if matches!(c.node(), Node::Seq(_)) => match c.node() {
-                Node::Seq(xs) => xs.len(),
-                _ => unreachable!(),
-            },
-            _ => return self.eq(a, b, id),
+            (CoreVal::Static(c), _) => {
+                let Node::Seq(xs) = c.node() else {
+                    return self.eq(a, b, id);
+                };
+                xs.len()
+            }
+            (CoreVal::Dynamic(..), _) => return self.eq(a, b, id),
         };
         if let Sort::Tuple(ys) = sorts::of(&b)
             && ys.len() != len_a
@@ -1081,7 +1076,16 @@ impl<'a> Spec<'a> {
                 let la = self.int(len_a)?;
                 self.eq(lb, la, id)?
             }
-            _ => return self.eq(a, b, id),
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Set(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => return self.eq(a, b, id),
         };
         self.short(true, same_len, |s| {
             let mut acc = s.bool(true);
@@ -1576,23 +1580,23 @@ impl<'a> Spec<'a> {
     fn non_interval_fcn(&self, mut e: &'a Expr, env: &Env<'a>) -> bool {
         let mut env = env.clone();
         for _ in 0..16 {
-            match &e.kind {
-                ExprKind::Label(x) => e = x,
-                ExprKind::Fresh(f) => e = &f.sub,
-                ExprKind::Let(g, body) => {
-                    env = let_frame(g, &env);
-                    e = body;
-                }
-                ExprKind::FuncCons(..) => {
-                    return !over_interval(self.input, &self.facts.forms, e, &env);
-                }
-                ExprKind::Call(op, args)
-                    if args.is_empty() && !self.input.program.ops[*op].rec_fn =>
-                {
-                    env = None;
-                    e = &self.input.program.ops[*op].body;
-                }
-                ExprKind::Local(slot) => match lookup(&env, *slot) {
+            if let ExprKind::Label(x) = &e.kind {
+                e = x;
+            } else if let ExprKind::Fresh(f) = &e.kind {
+                e = &f.sub;
+            } else if let ExprKind::Let(g, body) = &e.kind {
+                env = let_frame(g, &env);
+                e = body;
+            } else if let ExprKind::FuncCons(..) = &e.kind {
+                return !over_interval(self.input, &self.facts.forms, e, &env);
+            } else if let ExprKind::Call(op, args) = &e.kind
+                && args.is_empty()
+                && !self.input.program.ops[*op].rec_fn
+            {
+                env = None;
+                e = &self.input.program.ops[*op].body;
+            } else if let ExprKind::Local(slot) = &e.kind {
+                match lookup(&env, *slot) {
                     Some((Bound::Let(def), at)) if def.params.is_empty() => {
                         env = at;
                         e = &def.body;
@@ -1601,9 +1605,10 @@ impl<'a> Spec<'a> {
                         env = xenv;
                         e = x;
                     }
-                    _ => return false,
-                },
-                _ => return false,
+                    Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => return false,
+                }
+            } else {
+                return false;
             }
         }
         false
@@ -1844,7 +1849,7 @@ impl<'a> Spec<'a> {
 
     /// Whether two elements of a set literal certainly fail TLC's `compareTo` on normalization:
     /// distinct non-model classes, or two non-empty sets whose element classes are distinct
-    fn set_elements_always_clash(&self, xs: &[Expr], vs: &[CoreVal]) -> bool {
+    pub(super) fn set_elements_always_clash(&self, xs: &[Expr], vs: &[CoreVal]) -> bool {
         let non_empty_set = |e: &Expr, v: &CoreVal| match v {
             CoreVal::Static(c) => super::members(c).is_some_and(|m| !m.is_empty()),
             CoreVal::Dynamic(_, Sort::Set(_)) => {

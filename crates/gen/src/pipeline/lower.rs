@@ -582,6 +582,13 @@ fn executable_slots(program: &CoreProgram, runtime: bool) -> Vec<ExecutableSlot<
         if !runtime
             && let Action::Choose(xs) = action
             && xs.len() > 1
+            && !matches!(
+                xs.first(),
+                Some(Action::Generate(super::core_ir::Generated::Complete {
+                    judge: super::core_ir::Judge::Prune,
+                    ..
+                }))
+            )
         {
             let prefix: Rc<[_]> = prefix.into();
             slots.extend(xs.iter().map(|body| ExecutableSlot {

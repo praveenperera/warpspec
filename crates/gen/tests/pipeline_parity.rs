@@ -337,7 +337,7 @@ Second == x' = 1 \div x
 Next == First \cdot Second",
         "",
     )
-    .declines(End::NextError, (1, 2, 1), Decline::Feature);
+    .compiles(End::NextError, (1, 2, 1));
     case(
         "Composed",
         r"EXTENDS Naturals
@@ -348,7 +348,7 @@ Init == x = 0
 Next == x < 2 /\ (A \cdot A)",
         "CHECK_DEADLOCK FALSE",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
 }
 
 #[test]

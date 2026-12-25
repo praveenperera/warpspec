@@ -118,7 +118,7 @@ struct Shape {
 fn shape(core: &CoreProgram) -> Shape {
     fn alternatives(a: &Action) -> usize {
         match a {
-            Action::Do(_, rest) => alternatives(rest),
+            Action::Do(_, rest) | Action::Repeat { body: rest, .. } => alternatives(rest),
             Action::Choose(xs) => xs.iter().map(alternatives).sum(),
             Action::Disabled
             | Action::Raise(_)

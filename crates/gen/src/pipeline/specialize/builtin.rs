@@ -82,14 +82,30 @@ impl<'a> Spec<'a> {
             return self.copies_in(key, bag, env, st, id);
         }
         // handle infinite-set and lazy-set fault contracts before eager argument evaluation
-        if let (B::Cardinality, [arg0]) = (b, args)
-            && self.is_infinite_set(arg0, env, 0)
-        {
-            return self.fail(
-                FaultCause::ModuleError,
-                "Attempted to compute the cardinality of an infinite set".into(),
-                id,
-            );
+        if let (B::Cardinality, [arg0]) = (b, args) {
+            return self.eval_cardinality(arg0, env, st, id);
+        }
+        if let (B::Permutations, [arg0]) = (b, args) {
+            let inner = if let ExprKind::Builtin(B::Subset, sargs) = &arg0.kind
+                && sargs.len() == 1
+            {
+                &sargs[0]
+            } else {
+                arg0
+            };
+            if let ExprKind::SetEnum(xs) = &inner.kind {
+                let mut vs = Vec::with_capacity(xs.len());
+                for x in xs {
+                    vs.push(self.value(x, env, st)?);
+                }
+                if self.set_elements_always_clash(xs, &vs) {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        "Attempted to normalize a set with incomparable elements".into(),
+                        id,
+                    );
+                }
+            }
         }
         if let (B::Subset, [arg0]) = (b, args)
             && self.is_infinite_set(arg0, env, 0)
@@ -123,23 +139,37 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
-        if let (B::Len, [arg0]) = (b, args)
-            && let ExprKind::Builtin(B::Union, uargs) = &arg0.kind
-            && let [a, b_arg] = uargs.as_slice()
-        {
-            let va = self.value(a, env, st)?;
-            let vb = self.value(b_arg, env, st)?;
-            let is_set = |v: &CoreVal| match v {
-                CoreVal::Static(c) => members(c).is_some(),
-                CoreVal::Dynamic(_, Sort::Set(_)) => true,
-                CoreVal::Dynamic(..) => false,
-            };
-            if is_set(&va) && is_set(&vb) {
-                return self.fail(
-                    FaultCause::ModuleError,
-                    "The argument of Len must be a sequence".into(),
-                    id,
-                );
+        if let (B::Len, [arg0]) = (b, args) {
+            if let ExprKind::SetEnum(xs) = &arg0.kind {
+                let mut vs = Vec::with_capacity(xs.len());
+                for x in xs {
+                    vs.push(self.value(x, env, st)?);
+                }
+                if self.set_elements_always_clash(xs, &vs) {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        "Attempted to normalize a set with incomparable elements".into(),
+                        id,
+                    );
+                }
+            }
+            if let ExprKind::Builtin(B::Union, uargs) = &arg0.kind
+                && let [a, b_arg] = uargs.as_slice()
+            {
+                let va = self.value(a, env, st)?;
+                let vb = self.value(b_arg, env, st)?;
+                let is_set = |v: &CoreVal| match v {
+                    CoreVal::Static(c) => members(c).is_some(),
+                    CoreVal::Dynamic(_, Sort::Set(_)) => true,
+                    CoreVal::Dynamic(..) => false,
+                };
+                if is_set(&va) && is_set(&vb) {
+                    return self.fail(
+                        FaultCause::ModuleError,
+                        "The argument of Len must be a sequence".into(),
+                        id,
+                    );
+                }
             }
         }
         let Some(arity) = arity(b) else {
@@ -410,32 +440,42 @@ impl<'a> Spec<'a> {
         if depth > 16 {
             return false;
         }
-        match &e.kind {
-            ExprKind::Label(x) => self.is_infinite_set(x, env, depth + 1),
-            ExprKind::Let(g, body) => {
-                let env = super::env::let_frame(g, env);
-                self.is_infinite_set(body, &env, depth + 1)
-            }
+        if let ExprKind::Label(x) = &e.kind {
+            return self.is_infinite_set(x, env, depth + 1);
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            let env = super::env::let_frame(g, env);
+            return self.is_infinite_set(body, &env, depth + 1);
+        }
+        if matches!(
+            &e.kind,
             ExprKind::Builtin(
                 BuiltinId::Nat
-                | BuiltinId::IntSet
-                | BuiltinId::Real
-                | BuiltinId::Strings
-                | BuiltinId::Seq,
+                    | BuiltinId::IntSet
+                    | BuiltinId::Real
+                    | BuiltinId::Strings
+                    | BuiltinId::Seq,
                 _,
-            ) => true,
-            ExprKind::Call(op, args) if args.is_empty() && !self.input.program.ops[*op].rec_fn => {
-                self.is_infinite_set(&self.input.program.ops[*op].body, &None, depth + 1)
-            }
-            ExprKind::Local(slot) => match super::env::lookup(env, *slot) {
+            )
+        ) {
+            return true;
+        }
+        if let ExprKind::Call(op, args) = &e.kind
+            && args.is_empty()
+            && !self.input.program.ops[*op].rec_fn
+        {
+            return self.is_infinite_set(&self.input.program.ops[*op].body, &None, depth + 1);
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match super::env::lookup(env, *slot) {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.is_infinite_set(&def.body, &at, depth + 1)
                 }
                 Some((Bound::Lazy(x, xenv), _)) => self.is_infinite_set(x, &xenv, depth + 1),
-                _ => false,
-            },
-            _ => false,
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => false,
+            };
         }
+        false
     }
 
     /// Evaluates `UNION {y \in A \cup B : P(y)}` when `A` and `B` are static sets of sets,
@@ -565,7 +605,7 @@ impl<'a> Spec<'a> {
     /// Static `BagUnion(S)` matching TLC's `Bags.BagUnion`
     fn bag_union(&mut self, given: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let CoreVal::Static(s) = given else {
-            return unsupported("a dynamic BagUnion");
+            return unsupported("Bags!BagUnion, a Java method without a proven operand plan");
         };
         let Some(bags) = members(&s) else {
             return self.fail(
@@ -596,7 +636,7 @@ impl<'a> Spec<'a> {
                     })
                     .collect::<R<Vec<_>>>()?,
                 Node::Fun(kvs) => kvs.to_vec(),
-                _ => {
+                Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
                     return self.fail(
                         FaultCause::ModuleError,
                         "Expected a function with a finite domain in BagUnion".into(),
@@ -620,7 +660,9 @@ impl<'a> Spec<'a> {
                             id,
                         )?;
                         let CoreVal::Static(sv) = sum else {
-                            return unsupported("non-static BagUnion sum");
+                            return unsupported(
+                                "Bags!BagUnion, a Java method without a proven operand plan",
+                            );
                         };
                         *total = sv;
                         continue 'entry;
@@ -677,10 +719,90 @@ impl<'a> Spec<'a> {
                         return self.compare(CoreBinOp::Le, count, zero, id);
                     }
                 }
-                _ => {}
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. }
+                | Sort::Dynamic => {}
             }
         }
-        unsupported("a Bags \\sqsubseteq without a proven operand plan")
+        unsupported(r"Bags!\sqsubseteq, a Java method without a proven operand plan")
+    }
+
+    /// `Cardinality(S)` with branch-level normalization and infinite-set fault handling
+    fn eval_cardinality(
+        &mut self,
+        arg0: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let (arg0, env) = unwrap_lazy(arg0, env);
+        if let ExprKind::Let(g, body) = &arg0.kind {
+            let env = super::env::let_frame(g, &env);
+            return self.eval_cardinality(body, &env, st, id);
+        }
+        if let ExprKind::If(c, a, b) = &arg0.kind {
+            let c = self.truth(c, &env, st, "an IF condition")?;
+            return self.cond(
+                c,
+                |s| s.eval_cardinality(a, &env, st, id),
+                |s| s.eval_cardinality(b, &env, st, id),
+            );
+        }
+        if self.is_infinite_set(arg0, &env, 0) {
+            return self.fail(
+                FaultCause::ModuleError,
+                "Attempted to compute the cardinality of an infinite set".into(),
+                id,
+            );
+        }
+        if let ExprKind::SetEnum(xs) = &arg0.kind {
+            let mut vs = Vec::with_capacity(xs.len());
+            for x in xs {
+                vs.push(self.value(x, &env, st)?);
+            }
+            if self.set_elements_always_clash(xs, &vs) {
+                return self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to normalize a set with incomparable elements".into(),
+                    id,
+                );
+            }
+            self.members_compared(xs, &vs, &env, Some(arg0.id()))?;
+            let set = self.make_set(vs, Some(arg0.id()))?;
+            return match set {
+                CoreVal::Static(s) => {
+                    let n = ops::cardinality(self.tree, &s);
+                    let n = self.op(n, FaultCause::ModuleError, id)?;
+                    let Ok(n) = i32::try_from(n) else {
+                        return unsupported("a cardinality past 32 bits");
+                    };
+                    Ok(CoreVal::Static(self.tree.int(n)))
+                }
+                v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
+                CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
+            };
+        }
+        match self.value(arg0, &env, st)? {
+            CoreVal::Static(s) => {
+                let n = ops::cardinality(self.tree, &s);
+                let n = self.op(n, FaultCause::ModuleError, id)?;
+                let Ok(n) = i32::try_from(n) else {
+                    return unsupported("a cardinality past 32 bits");
+                };
+                Ok(CoreVal::Static(self.tree.int(n)))
+            }
+            v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
+            CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
+        }
     }
 
     /// `BagCardinality(B)` matching TLC's `Bags.BagCardinality`
@@ -692,59 +814,56 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (bag, env) = unwrap_lazy(bag, env);
-        match &bag.kind {
-            ExprKind::Let(g, body) => {
-                let env = super::env::let_frame(g, &env);
-                return self.bag_cardinality(body, &env, st, id);
-            }
-            ExprKind::If(c, a, b) => {
-                let c = self.truth(c, &env, st, "an IF condition")?;
-                return self.cond(
-                    c,
-                    |s| s.bag_cardinality(a, &env, st, id),
-                    |s| s.bag_cardinality(b, &env, st, id),
-                );
-            }
-            ExprKind::Tuple(elems) => {
-                let mut total = 0i32;
-                for elem in elems {
-                    let v = self.value(elem, &env, st)?;
-                    let Some(n) = static_int(&v) else {
-                        return self.fail(
-                            FaultCause::ModuleError,
-                            "BagCardinality expected positive integer counts".into(),
-                            id,
-                        );
-                    };
-                    if n <= 0 {
-                        return self.fail(
-                            FaultCause::ModuleError,
-                            "BagCardinality expected positive integer counts".into(),
-                            id,
-                        );
-                    }
-                    let Some(next) = total.checked_add(n) else {
-                        return self.fail(
-                            FaultCause::ModuleError,
-                            "BagCardinality overflowed 32-bit integer range".into(),
-                            id,
-                        );
-                    };
-                    total = next;
+        if let ExprKind::Let(g, body) = &bag.kind {
+            let env = super::env::let_frame(g, &env);
+            return self.bag_cardinality(body, &env, st, id);
+        }
+        if let ExprKind::If(c, a, b) = &bag.kind {
+            let c = self.truth(c, &env, st, "an IF condition")?;
+            return self.cond(
+                c,
+                |s| s.bag_cardinality(a, &env, st, id),
+                |s| s.bag_cardinality(b, &env, st, id),
+            );
+        }
+        if let ExprKind::Tuple(elems) = &bag.kind {
+            let mut total = 0i32;
+            for elem in elems {
+                let v = self.value(elem, &env, st)?;
+                let Some(n) = static_int(&v) else {
+                    return self.fail(
+                        FaultCause::ModuleError,
+                        "BagCardinality expected positive integer counts".into(),
+                        id,
+                    );
+                };
+                if n <= 0 {
+                    return self.fail(
+                        FaultCause::ModuleError,
+                        "BagCardinality expected positive integer counts".into(),
+                        id,
+                    );
                 }
-                return Ok(CoreVal::Static(self.tree.int(total)));
+                let Some(next) = total.checked_add(n) else {
+                    return self.fail(
+                        FaultCause::ModuleError,
+                        "BagCardinality overflowed 32-bit integer range".into(),
+                        id,
+                    );
+                };
+                total = next;
             }
-            _ => {}
+            return Ok(CoreVal::Static(self.tree.int(total)));
         }
         let v = self.value(bag, &env, st)?;
         let CoreVal::Static(c) = v else {
-            return unsupported("a dynamic BagCardinality");
+            return unsupported("Bags!BagCardinality, a Java method without a proven operand plan");
         };
         let counts: Vec<&CanonValue> = match c.node() {
             Node::Seq(xs) => xs.iter().collect(),
             Node::Rec(fs) => fs.iter().map(|(_, v)| v).collect(),
             Node::Fun(kvs) => kvs.iter().map(|(_, v)| v).collect(),
-            _ => {
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
                 return self.fail(
                     FaultCause::ModuleError,
                     "BagCardinality expected a bag".into(),
@@ -809,7 +928,7 @@ impl<'a> Spec<'a> {
                     })
                     .collect::<R<Vec<_>>>()?,
                 Node::Fun(kvs) => kvs.to_vec(),
-                _ => {
+                Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
                     return self.fail(
                         FaultCause::ModuleError,
                         "CopiesIn expected a bag".into(),
@@ -819,19 +938,20 @@ impl<'a> Spec<'a> {
             };
             for (k, count) in entries {
                 if self.op(self.tree.eq(kc, &k), FaultCause::EvalError, id)? {
-                    return match count.node() {
-                        Node::Int(n) => Ok(CoreVal::Static(self.tree.int(n))),
-                        _ => self.fail(
+                    return if let Node::Int(n) = count.node() {
+                        Ok(CoreVal::Static(self.tree.int(n)))
+                    } else {
+                        self.fail(
                             FaultCause::EvalError,
                             "CopiesIn expected an integer count".into(),
                             id,
-                        ),
+                        )
                     };
                 }
             }
             return Ok(CoreVal::Static(self.tree.int(0)));
         }
-        unsupported("a dynamic CopiesIn")
+        unsupported("Bags!CopiesIn, a Java method without a proven operand plan")
     }
 
     /// Bind the Java operands exactly once, including arguments the body never reads
@@ -1734,7 +1854,15 @@ impl<'a> Spec<'a> {
                 Sort::Record(_) => Some(Sort::Str),
                 Sort::Tuple(_) => Some(Sort::Int),
                 Sort::Seq(e) if **e == Sort::Bottom => Some(Sort::Bottom),
-                _ => None,
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Variants(_)
+                | Sort::Dynamic => None,
             }
         }
         let (sf, sg) = (sorts::of(&f), sorts::of(&g));
@@ -1994,16 +2122,15 @@ fn is_sequence(s: &Sort) -> bool {
 fn unwrap_lazy<'a>(mut e: &'a Expr, env: &Env<'a>) -> (&'a Expr, Env<'a>) {
     let mut cur = env.clone();
     for _ in 0..16 {
-        match &e.kind {
-            ExprKind::Label(inner) => e = inner,
-            ExprKind::Local(slot) => match super::env::lookup(&cur, *slot) {
-                Some((Bound::Lazy(inner, inner_env), _)) => {
-                    e = inner;
-                    cur = inner_env;
-                }
-                _ => break,
-            },
-            _ => break,
+        if let ExprKind::Label(inner) = &e.kind {
+            e = inner;
+        } else if let ExprKind::Local(slot) = &e.kind
+            && let Some((Bound::Lazy(inner, inner_env), _)) = super::env::lookup(&cur, *slot)
+        {
+            e = inner;
+            cur = inner_env;
+        } else {
+            break;
         }
     }
     (e, cur)

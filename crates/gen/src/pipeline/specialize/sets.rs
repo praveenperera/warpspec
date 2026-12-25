@@ -1380,7 +1380,18 @@ impl<'a> Spec<'a> {
                     let na = self.not(ea.clone());
                     self.short(true, na, |_| Ok(eb.clone()))?
                 }
-                _ => return super::unsupported("tuple comparison of non-scalar elements"),
+                Sort::Bottom
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. }
+                | Sort::Dynamic => {
+                    return super::unsupported("tuple comparison of non-scalar elements");
+                }
             };
             let eq = self.eq(ea, eb, id)?;
             let eq_and_tail = self.short(true, eq, |_| Ok(tail))?;
@@ -1392,16 +1403,21 @@ impl<'a> Spec<'a> {
 
 fn tuple_elem_sorts(v: &CoreVal) -> Option<Vec<Sort>> {
     match v {
-        CoreVal::Static(c) => match c.node() {
-            Node::Seq(xs) if !xs.is_empty() => Some(
-                xs.iter()
-                    .map(|e| sorts::of(&CoreVal::Static(e.clone())))
-                    .collect(),
-            ),
-            _ => None,
-        },
+        CoreVal::Static(c) => {
+            if let Node::Seq(xs) = c.node()
+                && !xs.is_empty()
+            {
+                Some(
+                    xs.iter()
+                        .map(|e| sorts::of(&CoreVal::Static(e.clone())))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        }
         CoreVal::Dynamic(_, Sort::Tuple(es)) if !es.is_empty() => Some(es.clone()),
-        _ => None,
+        CoreVal::Dynamic(..) => None,
     }
 }
 
@@ -1428,6 +1444,9 @@ impl<'a> Spec<'a> {
         }
         let known = !self.tests_subsets(&shape) || self.computed(x, env);
         let xv = self.value(x, env, st)?;
+        if let Some(res) = self.try_member_clashing_set_if(&xv, s, env, st, id)? {
+            return Ok(res);
+        }
         let sv = match shape {
             MemberShape::Whole(..) => self.whole_val(s, env, st)?,
             shape @ (MemberShape::Records(_)
@@ -1440,6 +1459,75 @@ impl<'a> Spec<'a> {
         let r = self.order_free(known, id, |s| s.member(xv, &sv, st, id));
         self.unlisted = outer;
         r
+    }
+
+    /// Handles membership of a set `xv` in a conditional whose branch builds a singleton set of
+    /// an incomparable set literal (e.g. `{0} \in IF c THEN {{x, TRUE}} ELSE {{1}}`), where TLC
+    /// normalizes the nested literal only on the taken branch
+    fn try_member_clashing_set_if(
+        &mut self,
+        xv: &CoreVal,
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        fn has_nested_set_enum(e: &Expr) -> bool {
+            if let ExprKind::If(_, a, b) = &e.kind {
+                has_nested_set_enum(a) || has_nested_set_enum(b)
+            } else if let ExprKind::SetEnum(xs) = &e.kind
+                && xs.len() == 1
+            {
+                matches!(&xs[0].kind, ExprKind::SetEnum(inner) if inner.len() >= 2)
+            } else {
+                false
+            }
+        }
+        if !matches!(sorts::of(xv), Sort::Set(_)) || !has_nested_set_enum(s) {
+            return Ok(None);
+        }
+        let res = self.eval_member_clashing_set(xv, s, env, st, id)?;
+        Ok(Some(res))
+    }
+
+    fn eval_member_clashing_set(
+        &mut self,
+        xv: &CoreVal,
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let ExprKind::If(c, a, b) = &s.kind {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            return self.cond(
+                c,
+                |s| s.eval_member_clashing_set(xv, a, env, st, id),
+                |s| s.eval_member_clashing_set(xv, b, env, st, id),
+            );
+        }
+        if let ExprKind::SetEnum(xs) = &s.kind
+            && xs.len() == 1
+            && let ExprKind::SetEnum(inner) = &xs[0].kind
+        {
+            let mut ivs = Vec::with_capacity(inner.len());
+            for elem in inner {
+                ivs.push(self.value(elem, env, st)?);
+            }
+            if self.set_elements_always_clash(inner, &ivs) {
+                return self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to normalize a set with incomparable elements".into(),
+                    id,
+                );
+            }
+            self.members_compared(inner, &ivs, env, Some(xs[0].id()))?;
+            let nested = self.make_set(ivs, Some(xs[0].id()))?;
+            let outer = self.make_set(vec![nested], Some(s.id()))?;
+            return self.member(xv.clone(), &SetVal::Value(outer), st, id);
+        }
+        let sv = self.set_val(s, env, st)?;
+        self.member(xv.clone(), &sv, st, id)
     }
 
     /// Whether testing membership in a set of this shape may enter a powerset anywhere

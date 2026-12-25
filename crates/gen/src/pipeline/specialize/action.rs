@@ -68,21 +68,25 @@ pub(super) enum Cont<'a> {
     /// The parts of an `UNCHANGED` from this one on, stated by the expression
     Unchanged(Rc<[Same<'a>]>, usize, &'a Expr, Rc<Cont<'a>>),
     /// After the first action of `A \cdot B`, run `second` from its intermediate state
-    Compose {
-        second: &'a Expr,
-        env: Env<'a>,
-        outer_primed: Vec<Option<CoreVal>>,
-        outer_deferred: Vec<Option<DeferredFault>>,
-        outer_current: Option<Rc<[CoreVal]>>,
-        outer_composed: bool,
-        rest: Rc<Cont<'a>>,
-    },
+    Compose(Box<ComposeCont<'a>>),
     /// After the second action of `A \cdot B`, restore the outer current state and composition flag
     EndCompose {
         outer_current: Option<Rc<[CoreVal]>>,
         outer_composed: bool,
         rest: Rc<Cont<'a>>,
     },
+}
+
+/// Outer state carried across the first action of `A \cdot B`
+#[derive(Clone)]
+pub(super) struct ComposeCont<'a> {
+    second: &'a Expr,
+    env: Env<'a>,
+    outer_primed: Vec<Option<CoreVal>>,
+    outer_deferred: Vec<Option<DeferredFault>>,
+    outer_current: Option<Rc<[CoreVal]>>,
+    outer_composed: bool,
+    rest: Rc<Cont<'a>>,
 }
 
 /// A part of `UNCHANGED x`
@@ -175,43 +179,7 @@ impl<'a> Spec<'a> {
             Cont::Unchanged(parts, at, e, rest) => {
                 self.unchanged(parts.clone(), *at, e, rest.clone(), st)
             }
-            Cont::Compose {
-                second,
-                env,
-                outer_primed,
-                outer_deferred,
-                outer_current,
-                outer_composed,
-                rest,
-            } => {
-                if let Some(fault) = st.deferred.into_iter().flatten().next() {
-                    return self.fail(fault.cause, fault.label, fault.expr);
-                }
-                if let Some(v) = st.primed.iter().position(Option::is_none) {
-                    let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
-                    return self.fail(
-                        FaultCause::EvalError,
-                        format!(
-                            "Successor state is not completely specified by the action before \
-                             \\cdot: {name} is unassigned"
-                        ),
-                        None,
-                    );
-                }
-                let mid: Rc<[CoreVal]> = st.primed.into_iter().flatten().collect();
-                let end_k = Rc::new(Cont::EndCompose {
-                    outer_current: outer_current.clone(),
-                    outer_composed: *outer_composed,
-                    rest: rest.clone(),
-                });
-                let b_st = St {
-                    mode: Mode::Next,
-                    current: Some(mid),
-                    primed: outer_primed.clone(),
-                    deferred: outer_deferred.clone(),
-                };
-                self.act(second, env, end_k, b_st)
-            }
+            Cont::Compose(comp) => self.finish_compose(comp, st),
             Cont::EndCompose {
                 outer_current,
                 outer_composed,
@@ -471,31 +439,7 @@ impl<'a> Spec<'a> {
             ExprKind::AngleAct(a, v) => {
                 self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
             }
-            ExprKind::Compose(a, b) => {
-                if st.mode != Mode::Next {
-                    return unsupported("action composition outside Next");
-                }
-                let outer_composed = self.composed;
-                let next_k = Rc::new(Cont::Compose {
-                    second: b,
-                    env: env.clone(),
-                    outer_primed: st.primed,
-                    outer_deferred: st.deferred,
-                    outer_current: st.current.clone(),
-                    outer_composed,
-                    rest: k,
-                });
-                let mid_st = St {
-                    mode: Mode::Next,
-                    current: st.current,
-                    primed: vec![None; self.vars()],
-                    deferred: vec![None; self.vars()],
-                };
-                self.composed = true;
-                let res = self.act(a, env, next_k, mid_st);
-                self.composed = outer_composed;
-                res
-            }
+            ExprKind::Compose(a, b) => self.start_compose(a, b, env, k, st),
             ExprKind::Temporal(..) | ExprKind::Enabled(_) => {
                 unsupported("a temporal or ENABLED form in an action")
             }
@@ -823,7 +767,7 @@ impl<'a> Spec<'a> {
                         d.clone()
                     }
                 }
-                other => other.clone(),
+                other @ (Domain::Set(_) | Domain::Interval { .. }) => other.clone(),
             })
             .collect();
         let mark = self.b.mark();
@@ -1181,27 +1125,34 @@ impl<'a> Spec<'a> {
         if depth > 16 || self.facts.effects.at(e.id()).any() {
             return false;
         }
-        match &e.kind {
-            ExprKind::Label(x) => self.is_lazy_set_expr(x, env, depth + 1),
-            ExprKind::Let(g, body) => {
-                let env = let_frame(g, env);
-                self.is_lazy_set_expr(body, &env, depth + 1)
-            }
-            ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::Union, args) if args.len() == 2 => {
-                true
-            }
-            ExprKind::Call(op, args) if args.is_empty() && !self.input.program.ops[*op].rec_fn => {
-                self.is_lazy_set_expr(&self.input.program.ops[*op].body, &None, depth + 1)
-            }
-            ExprKind::Local(slot) => match lookup(env, *slot) {
+        if let ExprKind::Label(x) = &e.kind {
+            return self.is_lazy_set_expr(x, env, depth + 1);
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            let env = let_frame(g, env);
+            return self.is_lazy_set_expr(body, &env, depth + 1);
+        }
+        if let ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::Union, args) = &e.kind
+            && args.len() == 2
+        {
+            return true;
+        }
+        if let ExprKind::Call(op, args) = &e.kind
+            && args.is_empty()
+            && !self.input.program.ops[*op].rec_fn
+        {
+            return self.is_lazy_set_expr(&self.input.program.ops[*op].body, &None, depth + 1);
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match lookup(env, *slot) {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.is_lazy_set_expr(&def.body, &at, depth + 1)
                 }
                 Some((Bound::Lazy(x, xenv), _)) => self.is_lazy_set_expr(x, &xenv, depth + 1),
-                _ => false,
-            },
-            _ => false,
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => false,
+            };
         }
+        false
     }
 
     /// Evaluates a lazy `\cap` or `\cup` assignment RHS, deferring a TLC element-comparison
@@ -1213,105 +1164,105 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<(CoreVal, Option<DeferredFault>)> {
         let id = Some(e.id());
-        match &e.kind {
-            ExprKind::Label(x) => self.eval_lazy_assign(x, env, st),
-            ExprKind::Let(g, body) => {
-                let env = let_frame(g, env);
-                self.eval_lazy_assign(body, &env, st)
-            }
-            ExprKind::Call(op, args)
-                if args.is_empty()
-                    && !self.input.program.ops[*op].rec_fn
-                    && matches!(
-                        application(self.input, e, Entry::Value)?,
-                        Application::Operator(OperatorCall::Global(..))
-                    ) =>
-            {
-                let body = &self.input.program.ops[*op].body;
-                self.unfold(|s| s.eval_lazy_assign(body, &None, st))
-            }
-            ExprKind::Local(slot) => match lookup(env, *slot) {
+        if let ExprKind::Label(x) = &e.kind {
+            return self.eval_lazy_assign(x, env, st);
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            let env = let_frame(g, env);
+            return self.eval_lazy_assign(body, &env, st);
+        }
+        if let ExprKind::Call(op, args) = &e.kind
+            && args.is_empty()
+            && !self.input.program.ops[*op].rec_fn
+            && matches!(
+                application(self.input, e, Entry::Value)?,
+                Application::Operator(OperatorCall::Global(..))
+            )
+        {
+            let body = &self.input.program.ops[*op].body;
+            return self.unfold(|s| s.eval_lazy_assign(body, &None, st));
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match lookup(env, *slot) {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.no_let_effects(def)?;
                     self.unfold(|s| s.eval_lazy_assign(&def.body, &at, st))
                 }
                 Some((Bound::Lazy(x, xenv), _)) => self.eval_lazy_assign(x, &xenv, st),
-                _ => self.value(e, env, st).map(|v| (v, None)),
-            },
-            ExprKind::Builtin(b @ (BuiltinId::Intersect | BuiltinId::Union), args)
-                if args.len() == 2 =>
-            {
-                let (va, fa) = self.eval_lazy_assign(&args[0], env, st)?;
-                let (vb, fb) = self.eval_lazy_assign(&args[1], env, st)?;
-                let is_set = |v: &CoreVal| match v {
-                    CoreVal::Static(c) => members(c).is_some(),
-                    CoreVal::Dynamic(_, Sort::Set(_)) => true,
-                    CoreVal::Dynamic(..) => false,
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
+                    self.value(e, env, st).map(|v| (v, None))
+                }
+            };
+        }
+        if let ExprKind::Builtin(b @ (BuiltinId::Intersect | BuiltinId::Union), args) = &e.kind
+            && args.len() == 2
+        {
+            let (va, fa) = self.eval_lazy_assign(&args[0], env, st)?;
+            let (vb, fb) = self.eval_lazy_assign(&args[1], env, st)?;
+            let is_set = |v: &CoreVal| match v {
+                CoreVal::Static(c) => members(c).is_some(),
+                CoreVal::Dynamic(_, Sort::Set(_)) => true,
+                CoreVal::Dynamic(..) => false,
+            };
+            if fa.is_some() || fb.is_some() {
+                if is_set(&va) && is_set(&vb) {
+                    let empty = self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                    return Ok((CoreVal::Static(empty), fa.or(fb)));
+                }
+                let fault = fa.or(fb).expect("checked deferred fault");
+                return self.fail(fault.cause, fault.label, fault.expr);
+            }
+            if let (CoreVal::Static(ca), CoreVal::Static(cb)) = (&va, &vb) {
+                let res = if *b == BuiltinId::Intersect {
+                    ops::intersect::<_, OpError>(self.tree, ca, cb)
+                } else {
+                    ops::union::<_, OpError>(self.tree, ca, cb)
                 };
-                if fa.is_some() || fb.is_some() {
-                    if is_set(&va) && is_set(&vb) {
+                return match res {
+                    Ok(v) => Ok((CoreVal::Static(v), None)),
+                    Err(OpError::Tlc(f)) if members(ca).is_some() && members(cb).is_some() => {
                         let empty =
                             self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
-                        return Ok((CoreVal::Static(empty), fa.or(fb)));
+                        Ok((
+                            CoreVal::Static(empty),
+                            Some(DeferredFault {
+                                cause: FaultCause::EvalError,
+                                label: f.to_string(),
+                                expr: id,
+                            }),
+                        ))
                     }
-                    let fault = fa.or(fb).expect("checked deferred fault");
-                    return self.fail(fault.cause, fault.label, fault.expr);
-                }
-                if let (CoreVal::Static(ca), CoreVal::Static(cb)) = (&va, &vb) {
-                    let res = if *b == BuiltinId::Intersect {
-                        ops::intersect::<_, OpError>(self.tree, ca, cb)
-                    } else {
-                        ops::union::<_, OpError>(self.tree, ca, cb)
-                    };
-                    return match res {
-                        Ok(v) => Ok((CoreVal::Static(v), None)),
-                        Err(OpError::Tlc(f)) if members(ca).is_some() && members(cb).is_some() => {
+                    Err(OpError::Tlc(f)) => self.fail(FaultCause::EvalError, f.to_string(), id),
+                    Err(OpError::Decline(d)) => {
+                        if let (Some(xs), Some(ys)) = (members(ca), members(cb))
+                            && !xs.is_empty()
+                            && !ys.is_empty()
+                            && xs
+                                .iter()
+                                .all(|x| ys.iter().all(|y| always_incomparable_in_set(x, y)))
+                        {
                             let empty =
                                 self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
-                            Ok((
+                            return Ok((
                                 CoreVal::Static(empty),
                                 Some(DeferredFault {
                                     cause: FaultCause::EvalError,
-                                    label: f.to_string(),
+                                    label: d.to_string(),
                                     expr: id,
                                 }),
-                            ))
+                            ));
                         }
-                        Err(OpError::Tlc(f)) => self.fail(FaultCause::EvalError, f.to_string(), id),
-                        Err(OpError::Decline(d)) => {
-                            if let (Some(xs), Some(ys)) = (members(ca), members(cb))
-                                && !xs.is_empty()
-                                && !ys.is_empty()
-                                && xs
-                                    .iter()
-                                    .all(|x| ys.iter().all(|y| always_incomparable_in_set(x, y)))
-                            {
-                                let empty =
-                                    self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
-                                return Ok((
-                                    CoreVal::Static(empty),
-                                    Some(DeferredFault {
-                                        cause: FaultCause::EvalError,
-                                        label: d.to_string(),
-                                        expr: id,
-                                    }),
-                                ));
-                            }
-                            Err(decline(d, id).into())
-                        }
-                        Err(OpError::Stop(stop)) => {
-                            Err(crate::pipeline::types::DeclineReason::ResourceLimit {
-                                expr: id,
-                                stop,
-                            }
-                            .into())
-                        }
-                    };
-                }
-                self.value(e, env, st).map(|v| (v, None))
+                        Err(decline(d, id).into())
+                    }
+                    Err(OpError::Stop(stop)) => Err(
+                        crate::pipeline::types::DeclineReason::ResourceLimit { expr: id, stop }
+                            .into(),
+                    ),
+                };
             }
-            _ => self.value(e, env, st).map(|v| (v, None)),
+            return self.value(e, env, st).map(|v| (v, None));
         }
+        self.value(e, env, st).map(|v| (v, None))
     }
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
@@ -1367,13 +1318,97 @@ impl<'a> Spec<'a> {
         self.entries = entries;
         j.map(|j| judge_prefix(check_stmts, j))
     }
+
+    #[inline(never)]
+    fn start_compose(
+        &mut self,
+        a: &'a Expr,
+        b: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St,
+    ) -> R<Action> {
+        if st.mode != Mode::Next
+            || self.composed
+            || !matches!(k.as_ref(), Cont::Done)
+            || st.primed.iter().any(Option::is_some)
+            || !self.input.checks.invariants.is_empty()
+            || crate::pipeline::analysis::has_properties(self.input)
+        {
+            return unsupported("an unsupported action composition");
+        }
+        let outer_composed = self.composed;
+        let next_k = Rc::new(Cont::Compose(Box::new(ComposeCont {
+            second: b,
+            env: env.clone(),
+            outer_primed: st.primed,
+            outer_deferred: st.deferred,
+            outer_current: st.current.clone(),
+            outer_composed,
+            rest: k,
+        })));
+        let mid_st = St {
+            mode: Mode::Next,
+            current: st.current,
+            primed: vec![None; self.vars()],
+            deferred: vec![None; self.vars()],
+        };
+        self.composed = true;
+        let res = self.act(a, env, next_k, mid_st);
+        self.composed = outer_composed;
+        res
+    }
+
+    #[inline(never)]
+    fn finish_compose(&mut self, comp: &ComposeCont<'a>, st: St) -> R<Action> {
+        if let Some(fault) = st.deferred.into_iter().flatten().next() {
+            return self.fail(fault.cause, fault.label, fault.expr);
+        }
+        if let Some(v) = st.primed.iter().position(Option::is_none) {
+            let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
+            return self.fail(
+                FaultCause::EvalError,
+                format!(
+                    "Successor state is not completely specified by the action before \
+                     \\cdot: {name} is unassigned"
+                ),
+                None,
+            );
+        }
+        let mid: Rc<[CoreVal]> = st.primed.into_iter().flatten().collect();
+        let end_k = Rc::new(Cont::EndCompose {
+            outer_current: comp.outer_current.clone(),
+            outer_composed: comp.outer_composed,
+            rest: comp.rest.clone(),
+        });
+        let b_st = St {
+            mode: Mode::Next,
+            current: Some(mid),
+            primed: comp.outer_primed.clone(),
+            deferred: comp.outer_deferred.clone(),
+        };
+        // TLC counts each intermediate state of `A \cdot B` as generated (and against
+        // deadlock) before running `B`; emit a pruned ghost of the current state first
+        let ghost_state: Vec<CoreVal> = (0..self.vars())
+            .map(|i| {
+                let v = VarId::from_index(i);
+                let sort = self.var_sort(v);
+                self.bind(CoreExpr::ReadVar(v), sort)
+            })
+            .collect();
+        let ghost = Action::Generate(Generated::Complete {
+            state: ghost_state,
+            judge: Judge::Prune,
+        });
+        let b_act = self.region(|s| s.act(comp.second, &comp.env, end_k, b_st))?;
+        Ok(Action::Choose(vec![ghost, b_act]))
+    }
 }
 
 /// If `ms` is a non-empty contiguous ascending sequence of integers `lo..=hi`, returns `(lo, hi)`
 fn contiguous_int_range(ms: &[CanonValue]) -> Option<(i32, i32)> {
-    let first = match ms.first()?.node() {
-        Node::Int(i) => i,
-        _ => return None,
+    let Node::Int(first) = ms.first()?.node() else {
+        return None;
     };
     let mut prev = first;
     for m in &ms[1..] {
