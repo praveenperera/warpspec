@@ -5272,7 +5272,10 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             match l {
                 Lazy::Product(ss) => part_error(l, &ss.iter().collect::<Vec<_>>(), budget)?,
                 Lazy::RecSet(fs) => {
-                    part_error(l, &fs.iter().map(|(_, s)| s).collect::<Vec<_>>(), budget)?;
+                    let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+                    ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    let parts: Vec<&Value> = ordered.into_iter().map(|(_, s)| s).collect();
+                    part_error(l, &parts, budget)?;
                 }
                 Lazy::FunSet(d, r) => part_error(l, &[r, d], budget)?,
                 _ => {}
@@ -5742,18 +5745,26 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
             }
             Ok(())
         }
-        // `SetOfFcnsValue$Enumerator.<init>` lists and normalizes `domain`, then if nonempty
+        // `SetOfFcnsValue.elements()` returns `EMPTY_ENUMERATION` if `isEmpty()` holds before
+        // constructing `Enumerator`, which lists and normalizes `domain`, then if nonempty
         // initializes `range.elements()` and pulls its first element
         Lazy::FunSet(dom, range) => {
+            if tlc_is_empty(v, budget)? {
+                return Ok(());
+            }
             let ds = dom.members_for_enum(budget)?;
             if !ds.is_empty() {
                 first_element_of(range, budget)?;
             }
             Ok(())
         }
-        // `SetOfRcdsValue$Enumerator.<init>` initializes each field's enumerator and pulls its
+        // `SetOfRcdsValue.elements()` returns `EMPTY_ENUMERATION` if `isEmpty()` holds before
+        // constructing `Enumerator`, which initializes each field's enumerator and pulls its
         // first element in `UniqueString` intern order, stopping at an empty field
         Lazy::RecSet(fs) => {
+            if tlc_is_empty(v, budget)? {
+                return Ok(());
+            }
             let (mut empty, mut fault) = (false, None);
             for (_, s) in fs {
                 match first_element_of(s, budget) {
@@ -5773,9 +5784,13 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
                 ))),
             }
         }
-        // `SetOfTuplesValue$Enumerator.<init>` initializes each factor left to right and pulls
-        // its first element, stopping at an empty factor
+        // `SetOfTuplesValue.elements()` returns `EMPTY_ENUMERATION` if `isEmpty()` holds before
+        // constructing `Enumerator`, which initializes each factor left to right and pulls its
+        // first element, stopping at an empty factor
         Lazy::Product(ss) => {
+            if tlc_is_empty(v, budget)? {
+                return Ok(());
+            }
             for s in ss {
                 if first_element_of(s, budget)?.is_none() {
                     break;
@@ -5874,6 +5889,9 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 Ok(found.into_inner())
             }
             Lazy::FunSet(dom, range) => {
+                if tlc_is_empty(v, budget)? {
+                    return Ok(None);
+                }
                 let ds = dom.members_for_enum(budget)?;
                 if ds.is_empty() {
                     return Ok(Some(fun_sorted(Vec::new(), Dom::of(dom), budget)?));
@@ -5885,6 +5903,9 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 Value::fun(kv, Dom::Listed, budget).map(Some)
             }
             Lazy::RecSet(fs) => {
+                if tlc_is_empty(v, budget)? {
+                    return Ok(None);
+                }
                 let mut pairs = Vec::with_capacity(fs.len());
                 let (mut empty, mut fault) = (false, None);
                 for (k, s) in fs {
@@ -5909,6 +5930,9 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 }
             }
             Lazy::Product(ss) => {
+                if tlc_is_empty(v, budget)? {
+                    return Ok(None);
+                }
                 let mut elems = Vec::with_capacity(ss.len());
                 for s in ss {
                     let Some(val) = first_element_of(s, budget)? else {
@@ -6074,11 +6098,15 @@ fn union_walk(
     let sorted = walks_sorted(sets);
     let (mut held, mut fault) = (false, None);
     let ms = match sets {
-        // `SetOfTuplesValue`, `SetOfRcdsValue`, and `SetOfFcnsValue` walk elements lazily
-        // rather than listing every factor first; check enumerator construction (non-enumerable
-        // factors and first elements), then refuse if full listing hits a later factor error
-        // that an early-stopping walk may never reach
+        // `SetOfTuplesValue`, `SetOfRcdsValue`, and `SetOfFcnsValue` return `EMPTY_ENUMERATION`
+        // if `isEmpty()` holds before constructing an enumerator, and otherwise walk elements
+        // lazily rather than listing every factor first; check emptiness and enumerator
+        // construction, then refuse if full listing hits a later factor error that an
+        // early-stopping walk may never reach
         Value::Lazy(l) if matches!(&**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..)) => {
+            if tlc_is_empty(sets, budget)? {
+                return Ok(false);
+            }
             check_enumerator_init(sets, budget)?;
             match union_outer_members(sets, budget) {
                 Ok(ms) => ms,
@@ -7531,5 +7559,118 @@ mod tests {
         // empty leading factor short-circuits before reaching a later failing factor
         let empty_prod = Value::Lazy(LazySet::new(Lazy::Product(vec![empty.clone(), cap])));
         assert!(subseteq(&empty_prod, &empty, B).unwrap());
+    }
+
+    #[test]
+    fn empty_product_rec_fun_with_non_enumerable_factor_short_circuits() {
+        let interner = Interner::default();
+        let field_a = interner.atom("a");
+        let field_b = interner.atom("b");
+        let nat = Value::Lazy(LazySet::new(Lazy::Nat));
+        let empty = Value::empty_set();
+        let sub_empty = Value::Lazy(LazySet::new(Lazy::Subset(empty.clone())));
+
+        let prod_nat_empty = Value::Lazy(LazySet::new(Lazy::Product(vec![
+            nat.clone(),
+            empty.clone(),
+        ])));
+        let fun_nat_empty = Value::Lazy(LazySet::new(Lazy::FunSet(nat.clone(), empty.clone())));
+        let rec_nat_empty = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (field_a.clone(), nat),
+            (field_b.clone(), empty.clone()),
+        ])));
+
+        // `elements()` checks `isEmpty()` first and returns `EMPTY_ENUMERATION`
+        assert!(subseteq(&prod_nat_empty, &empty, B).unwrap());
+        assert!(subseteq(&fun_nat_empty, &empty, B).unwrap());
+        assert!(subseteq(&rec_nat_empty, &empty, B).unwrap());
+        assert!(member(&fun_nat_empty, &sub_empty, B).unwrap());
+
+        let pair_11 = Value::set(
+            vec![Value::tuple(
+                B.items(vec![Value::Int(1), Value::Int(1)]).unwrap(),
+            )],
+            B,
+            false,
+        )
+        .unwrap();
+        let cap_empty = Value::Lazy(LazySet::new(Lazy::Cap(prod_nat_empty.clone(), pair_11)));
+        let union_empty = Value::Lazy(LazySet::new(Lazy::Union(
+            Value::set(vec![prod_nat_empty], B, false).unwrap(),
+        )));
+        assert!(tlc_is_empty(&cap_empty, B).unwrap());
+        assert!(tlc_is_empty(&union_empty, B).unwrap());
+
+        // non-set factors still fail in `isEmpty()` when visited before the empty factor
+        let prod_non_set = Value::Lazy(LazySet::new(Lazy::Product(vec![
+            Value::Int(1),
+            empty.clone(),
+        ])));
+        let fun_non_set = Value::Lazy(LazySet::new(Lazy::FunSet(Value::Int(1), empty.clone())));
+        let rec_non_set_first = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (field_a.clone(), Value::Int(1)),
+            (field_b.clone(), empty.clone()),
+        ])));
+        let rec_empty_first = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (field_a, empty.clone()),
+            (field_b, Value::Int(1)),
+        ])));
+        assert!(TlcError::of(&subseteq(&prod_non_set, &empty, B).unwrap_err()).is_some());
+        assert!(TlcError::of(&subseteq(&fun_non_set, &empty, B).unwrap_err()).is_some());
+        assert!(TlcError::of(&subseteq(&rec_non_set_first, &empty, B).unwrap_err()).is_some());
+        assert!(subseteq(&rec_empty_first, &empty, B).unwrap());
+    }
+
+    #[test]
+    fn part_error_walks_record_set_fields_in_sorted_atom_order() {
+        let zero = Value::set(vec![Value::Int(0)], B, false).unwrap();
+        let sub_zero = Value::Lazy(LazySet::new(Lazy::Subset(zero)));
+
+        // when `a` is interned before `b`, sorted order is `[a, b]` so `b` advances first
+        // even when written `[b : ..., a : ...]`
+        let intern_ab = Interner::default();
+        let a1 = intern_ab.atom("a");
+        let b1 = intern_ab.atom("b");
+        let cap_a1 = Value::Lazy(LazySet::new(Lazy::Cap(
+            sub_zero.clone(),
+            Value::Lazy(LazySet::new(Lazy::Subset(
+                Value::set(vec![Value::Str(a1.clone())], B, false).unwrap(),
+            ))),
+        )));
+        let cap_b1 = Value::Lazy(LazySet::new(Lazy::Cap(
+            sub_zero.clone(),
+            Value::Lazy(LazySet::new(Lazy::Subset(
+                Value::set(vec![Value::Str(b1.clone())], B, false).unwrap(),
+            ))),
+        )));
+        let rec_ab = Lazy::RecSet(vec![(b1, cap_b1), (a1, cap_a1)]);
+        let err_ab = materialize(&rec_ab, B).unwrap_err();
+        assert!(
+            err_ab.message().contains("\"b\""),
+            "expected field b (last sorted) to fail first: {err_ab:?}"
+        );
+
+        // when `b` is interned before `a`, sorted order is `[b, a]` so `a` advances first
+        let intern_ba = Interner::default();
+        let b2 = intern_ba.atom("b");
+        let a2 = intern_ba.atom("a");
+        let cap_a2 = Value::Lazy(LazySet::new(Lazy::Cap(
+            sub_zero.clone(),
+            Value::Lazy(LazySet::new(Lazy::Subset(
+                Value::set(vec![Value::Str(a2.clone())], B, false).unwrap(),
+            ))),
+        )));
+        let cap_b2 = Value::Lazy(LazySet::new(Lazy::Cap(
+            sub_zero,
+            Value::Lazy(LazySet::new(Lazy::Subset(
+                Value::set(vec![Value::Str(b2.clone())], B, false).unwrap(),
+            ))),
+        )));
+        let rec_ba = Lazy::RecSet(vec![(b2, cap_b2), (a2, cap_a2)]);
+        let err_ba = materialize(&rec_ba, B).unwrap_err();
+        assert!(
+            err_ba.message().contains("\"a\""),
+            "expected field a (last sorted) to fail first: {err_ba:?}"
+        );
     }
 }

@@ -654,4 +654,54 @@ fn lazy_cap_and_diff_walk_prefixes_and_stop_early() {
         )
         .ends(End::Eval, 1, 1);
     }
+    // empty products, record sets, and function sets with a non-enumerable factor return
+    // `EMPTY_ENUMERATION` before constructing an enumerator, matching TLC
+    for (name, expr) in [
+        ("empty_prod_nat_subseteq", r"(Nat \X {}) \subseteq {}"),
+        ("empty_fun_nat_subseteq", r"[Nat -> {}] \subseteq {}"),
+        ("empty_rec_nat_subseteq", r"[a : Nat, b : {}] \subseteq {}"),
+        ("empty_fun_nat_in_subset", r"([Nat -> {}]) \in SUBSET {}"),
+        ("empty_cap_prod_nat", r"((Nat \X {}) \cap {<<1, 1>>}) = {}"),
+        ("empty_union_prod_nat", r"(UNION {Nat \X {}}) = {}"),
+    ] {
+        Model::new(
+            name,
+            ALL,
+            &format!("VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"),
+            inv,
+        )
+        .ends(End::Pass, 2, 1);
+    }
+    // listing a record set with two failing fields steps the last sorted (intern-ranked) field
+    // first, matching `SetOfRcdsValue$Enumerator.nextElement`
+    let cap_b = r#"((SUBSET {0}) \cap (SUBSET {"b"}))"#;
+    let rec_inv = format!(r#"[b : {cap_b}, a : {cap}] = {{[a |-> {{}}, b |-> {{}}]}}"#);
+    let report_ab = Model::new(
+        "rec_part_error_ab",
+        ALL,
+        &format!("VARIABLE x\nInit == x = [a |-> 0]\nNext == UNCHANGED x\nInv == {rec_inv}"),
+        inv,
+    )
+    .ends(End::Eval, 1, 1);
+    let Verdict::InvariantError { message, .. } = &report_ab.verdict else {
+        unreachable!()
+    };
+    assert!(
+        message.to_string().contains("\"b\""),
+        "expected field b (last sorted) to fail first: {message}"
+    );
+    let report_ba = Model::new(
+        "rec_part_error_ba",
+        ALL,
+        &format!("VARIABLE x\nInit == x = [b |-> 0]\nNext == UNCHANGED x\nInv == {rec_inv}"),
+        inv,
+    )
+    .ends(End::Eval, 1, 1);
+    let Verdict::InvariantError { message, .. } = &report_ba.verdict else {
+        unreachable!()
+    };
+    assert!(
+        message.to_string().contains("\"a\""),
+        "expected field a (last sorted) to fail first: {message}"
+    );
 }
