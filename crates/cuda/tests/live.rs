@@ -18,7 +18,7 @@ use warpspec_cuda::{Model, ModelMeta};
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, Liveness};
+use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, InitItem, Liveness};
 use warpspec_ptx::Target;
 use warpspec_ptx::host::{Machine, Program};
 
@@ -386,9 +386,10 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
         ),
         (
             "live_counter_init",
-            Verdict::InitialViolated(
-                "line 22, col 15 to line 22, col 19 of module LiveCounter".into(),
-            ),
+            Verdict::InitialViolated {
+                property: "line 22, col 15 to line 22, col 19 of module LiveCounter".into(),
+                at: InitItem::Kept(0),
+            },
             1,
             1,
         ),
@@ -420,7 +421,10 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
         // stops there with one state generated
         (
             "live_init_order",
-            Verdict::InitialViolated("NotZero".into()),
+            Verdict::InitialViolated {
+                property: "NotZero".into(),
+                at: InitItem::Kept(0),
+            },
             1,
             1,
         ),
@@ -460,9 +464,15 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
 /// than the error (exit 75)
 #[test]
 fn initial_properties_fail_in_init_order() {
-    let early = live::Verdict::InitialViolated("Early".into());
+    let early = live::Verdict::InitialViolated {
+        property: "Early".into(),
+        at: InitItem::Kept(0),
+    };
     assert_eq!(check("init_prop_then_inv").verdict, early);
-    let p = live::Verdict::InitialViolated("P".into());
+    let p = live::Verdict::InitialViolated {
+        property: "P".into(),
+        at: InitItem::Kept(0),
+    };
     assert_eq!(check("init_prop_later_error").verdict, p);
     // on one initial state x = 0, earlier P is false and later Q raises Assert: cfg order wins
     assert_eq!(check("init_prop_order").verdict, p);
@@ -690,7 +700,10 @@ fn init_order_and_initial_properties_match_tlc() {
     // TLC names it by the operator A it unfolds to
     assert_eq!(
         run_fixture("prop_order").verdict,
-        Verdict::InitialViolated("A".into())
+        Verdict::InitialViolated {
+            property: "A".into(),
+            at: InitItem::Kept(0),
+        }
     );
 
     // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate,
@@ -731,7 +744,10 @@ fn init_order_and_initial_properties_match_tlc() {
     let prop_counts = run_fixture("prop_counts");
     assert_eq!(
         prop_counts.verdict,
-        Verdict::InitialViolated("line 6, col 7 to line 6, col 11 of module PropCounts".into())
+        Verdict::InitialViolated {
+            property: "line 6, col 7 to line 6, col 11 of module PropCounts".into(),
+            at: InitItem::Kept(1),
+        }
     );
     assert_eq!(
         (

@@ -13,24 +13,23 @@ use warpspec_gpu::ChecksRefusal;
 use warpspec_gpu::abi::{NONE, P_FOUND, P_WORDS};
 use warpspec_gpu::distinct_init;
 use warpspec_gpu::live::{
-    LiveDevice, ProductWalk, RecCtl, RunParams, Sweep as SharedSweep, SweepArgs,
-    Verdict as SharedVerdict, graph_sizes, run as run_shared,
+    LiveDevice, RecCtl, RunParams, Sweep as SharedSweep, SweepArgs, graph_sizes, run as run_shared,
 };
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::meta::{AtomError, Check, LiveMeta};
+use warpspec_lir::meta::{Check, LiveMeta};
 use warpspec_lir::{GpuModule, VerdictReady};
 use warpspec_ptx::live::{
     self as abi, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS,
     Sweep as PtxSweep,
 };
-use warpspec_trace::Lasso;
 
 pub use warpspec_gpu::LiveError;
+pub use warpspec_gpu::live::Verdict;
 
+use crate::Model;
 use crate::compile::{CompileError, read_cached_with_prefix, write_cached};
 use crate::driver::{self, Buffer, Driver, DriverError, Function, Image};
 use crate::search::Totals;
-use crate::{Model, Stop};
 
 /// Threads a block
 const BLOCK: u32 = 256;
@@ -443,53 +442,6 @@ impl Options {
     }
 }
 
-/// How the pass ended
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Every check holds
-    Holds,
-    /// The search stopped on an invariant, a deadlock or an encoding overflow
-    Stopped(Stop),
-    /// Evaluating a liveness atom raised an error
-    AtomError(AtomError),
-    /// The named PROPERTY's initial predicate is false on an initial state
-    InitialViolated(String),
-    /// Check `check` of `property` failed, with a lasso the host checked against the graph
-    Temporal {
-        property: String,
-        check: usize,
-        lasso: Lasso,
-        /// The product cells the lasso walks, stuttering steps kept
-        walk: ProductWalk,
-    },
-    /// At this depth several steps or states fail differently, and which one TLC names
-    /// depends on the order a one-worker search meets them, which the GPU does not keep
-    Unordered(String),
-}
-
-impl From<SharedVerdict> for Verdict {
-    fn from(v: SharedVerdict) -> Self {
-        match v {
-            SharedVerdict::Holds => Self::Holds,
-            SharedVerdict::Stopped(s) => Self::Stopped(s),
-            SharedVerdict::AtomError(e) => Self::AtomError(e),
-            SharedVerdict::InitialViolated { property, .. } => Self::InitialViolated(property),
-            SharedVerdict::Temporal {
-                property,
-                check,
-                lasso,
-                walk,
-            } => Self::Temporal {
-                property,
-                check,
-                lasso,
-                walk,
-            },
-            SharedVerdict::Unordered(why) => Self::Unordered(why),
-        }
-    }
-}
-
 /// A finished pass
 #[derive(Debug)]
 pub struct Outcome {
@@ -898,7 +850,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     )?;
     Ok(Outcome {
         totals: out.totals,
-        verdict: out.verdict.into(),
+        verdict: out.verdict,
         device: out.device,
         slots: out.slots,
         setup_s: out.setup_s,

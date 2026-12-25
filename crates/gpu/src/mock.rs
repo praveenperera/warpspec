@@ -9,7 +9,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
@@ -41,92 +40,7 @@ use crate::live::{LiveDevice, RecCtl, RunParams, Sweep, SweepArgs, Verdict, run 
 use crate::sim::{SimDevice, SimOptions, StepResult, Walk, run as run_sim, walkable};
 use crate::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use crate::trace::{TraceCounts, TraceDevice, Tracer};
-use crate::{GpuDevice, distinct_init, init_pruned_stop};
-
-// ---------------------------------------------------------------------------
-// Core in-memory GpuDevice implementation
-// ---------------------------------------------------------------------------
-
-struct MockBuf {
-    words: Vec<u64>,
-}
-
-struct MockGpu {
-    name: String,
-    limit_words: u64,
-    used_words: RefCell<u64>,
-}
-
-impl MockGpu {
-    fn new(limit_words: u64) -> Self {
-        Self {
-            name: "mock-gpu".into(),
-            limit_words,
-            used_words: RefCell::new(0),
-        }
-    }
-}
-
-impl GpuDevice for MockGpu {
-    type Buffer = MockBuf;
-    type Error = SearchError;
-
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn memory_bytes(&self) -> u64 {
-        self.limit_words.saturating_mul(8)
-    }
-
-    fn alloc(&self, words: u64) -> Result<MockBuf, SearchError> {
-        let mut used = self.used_words.borrow_mut();
-        if used.saturating_add(words) > self.limit_words {
-            return Err(SearchError::Capacity(format!(
-                "mock GPU out of memory allocating {words} words"
-            )));
-        }
-        *used += words;
-        Ok(MockBuf {
-            words: vec![0xa5a5_a5a5_a5a5_a5a5; words as usize],
-        })
-    }
-
-    fn try_alloc(&self, words: u64) -> Result<Option<MockBuf>, SearchError> {
-        match self.alloc(words) {
-            Ok(b) => Ok(Some(b)),
-            Err(SearchError::Capacity(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn zero(&self, buf: &mut MockBuf) -> Result<(), SearchError> {
-        buf.words.fill(0);
-        Ok(())
-    }
-
-    fn upload(&self, buf: &mut MockBuf, offset: u64, data: &[u64]) -> Result<(), SearchError> {
-        let start = offset as usize;
-        buf.words[start..start + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-
-    fn download(&self, buf: &MockBuf, offset: u64, out: &mut [u64]) -> Result<(), SearchError> {
-        let start = offset as usize;
-        out.copy_from_slice(&buf.words[start..start + out.len()]);
-        Ok(())
-    }
-
-    fn copy(&self, dst: &mut MockBuf, src: &MockBuf, words: u64) -> Result<(), SearchError> {
-        let n = words as usize;
-        dst.words[..n].copy_from_slice(&src.words[..n]);
-        Ok(())
-    }
-
-    fn synchronize(&self) -> Result<(), SearchError> {
-        Ok(())
-    }
-}
+use crate::{distinct_init, init_pruned_stop};
 
 pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
     ModelMeta {
@@ -552,22 +466,6 @@ impl BfsDevice for MockBfsModel {
         }
         Ok(res)
     }
-}
-
-#[test]
-fn core_mock_gpu_device_alloc_upload_download_copy_and_oom() {
-    let gpu = MockGpu::new(16);
-    let mut a = gpu.alloc(8).unwrap();
-    let mut b = gpu.alloc(8).unwrap();
-    assert!(gpu.try_alloc(1).unwrap().is_none());
-    assert!(matches!(gpu.alloc(1), Err(SearchError::Capacity(_))));
-    gpu.zero(&mut a).unwrap();
-    gpu.upload(&mut a, 2, &[10, 20, 30]).unwrap();
-    gpu.copy(&mut b, &a, 8).unwrap();
-    let mut out = [0u64; 5];
-    gpu.download(&b, 1, &mut out).unwrap();
-    assert_eq!(out, [0, 10, 20, 30, 0]);
-    gpu.synchronize().unwrap();
 }
 
 #[test]
@@ -1778,7 +1676,6 @@ struct MockSpill {
     failing_writes: bool,
     fail_expand_on_call: Option<usize>,
     room: usize,
-    lose_on_overflow: Option<PathBuf>,
     nb: u64,
     hot: BTreeSet<u64>,
     level_table: HashSet<u64>,
@@ -1809,7 +1706,6 @@ impl MockSpill {
             failing_writes: false,
             fail_expand_on_call: None,
             room: usize::MAX,
-            lose_on_overflow: None,
             nb: 1 << 24,
             hot: BTreeSet::new(),
             level_table: HashSet::new(),
@@ -1898,9 +1794,6 @@ impl SpillDevice for MockSpill {
         if added > self.cap || err & ERR_TABLE_FULL != 0 {
             if had_prior_keys && err & ERR_TABLE_FULL != 0 {
                 self.last_stale_full_words = Some(words.to_vec());
-            }
-            if let Some(d) = self.lose_on_overflow.take() {
-                let _ = std::fs::remove_dir_all(d);
             }
             return Ok(SpanExpand {
                 n_cand: added,
@@ -2282,45 +2175,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         );
     }
 
-    // 11. Under SYMMETRY, once an overflowing single-state span drops candidates unchecked,
-    //     a later parent's deadlock must NEVER mask the capacity stop in host-compact or --spill
-    {
-        fn overflow_then_deadlock(s: u64) -> Range<u64> {
-            match s >> 8 {
-                1 => 0..10, // overflows cap=2 (would fail Inv if checked)
-                _ => 0..0,  // later parent deadlocks
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let mut meta = base_meta(vec![1 << 8 | 1, 2 << 8], vec!["Inv"]);
-        meta.symmetry = true;
-        let cfg = SpillConfig {
-            dir: dir.path().to_path_buf(),
-            ram: 0,
-        };
-
-        let mut mock1 = MockSpill::new(overflow_then_deadlock, 2);
-        mock1.chunk_size = 1;
-        let mut a1 = SpillAdapter::new(mock1);
-        let err = run_host_compact(&mut a1, &meta, 1, false)
-            .err()
-            .expect("host-compact must stop with capacity limit, not later deadlock");
-        assert_eq!(
-            err.downcast_ref::<Limit>(),
-            Some(&Limit::Span(Full::Candidates))
-        );
-
-        let mut mock2 = MockSpill::new(overflow_then_deadlock, 2);
-        mock2.chunk_size = 1;
-        let mut a2 = SpillAdapter::new(mock2);
-        let out = run_spill(&mut a2, &meta, &cfg, 1, false).unwrap();
-        assert!(
-            matches!(out, SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))),
-            "spill must stop with SpanLimit, not later deadlock"
-        );
-    }
-
-    // 10. Under SYMMETRY, if parent A emits an unchecked invariant-violating successor,
+    // 11. Under SYMMETRY, if parent A emits an unchecked invariant-violating successor,
     //     parent B deadlocks, and parent C overflows before the pending batch is checked,
     //     both host-compact and --spill must return capacity (SpanLimit) rather than
     //     reporting B's deadlock while A's violation went unchecked

@@ -211,7 +211,7 @@ struct MetalLive {
     pctl: Buffer,
     fair: Buffer,
     n_fair: u32,
-    tb: Option<[Buffer; 7]>,
+    tb: Option<[Buffer; 6]>,
     base: ProdArgs,
     gpu_s: f64,
 }
@@ -435,7 +435,6 @@ impl LiveDevice for MetalLive {
             self.small_u32(&t.so, "tableau")?,
             self.small_u32(&t.succ, "tableau")?,
             self.small_u32(&t.acc, "tableau")?,
-            self.small_u32(&[0], "unused")?,
         ];
         self.tb = Some(tb);
         self.base = ProdArgs {

@@ -143,14 +143,7 @@ fn properties(
         device: opts.device,
     };
     let ran = live::run_cuda(kernels, &sized).map_err(live_stop)?;
-    Ok(match ran.verdict {
-        live::Verdict::Holds => PassEnd::Holds,
-        live::Verdict::Temporal { check, walk, .. } => PassEnd::Cycle { check, walk },
-        live::Verdict::AtomError(e) => PassEnd::atom_error(&e.atom),
-        live::Verdict::InitialViolated(property) => PassEnd::initial(&property),
-        live::Verdict::Unordered(why) => PassEnd::unordered(&why),
-        live::Verdict::Stopped(_) => PassEnd::Contradicted,
-    })
+    Ok(ran.verdict.into())
 }
 
 /// Compiles the walks of `model` with exactly the request's compiler and settles them, compiling

@@ -34,58 +34,6 @@ use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
 pub use error::{CapacityKind, CapacityLimit, Full, Inconsistency, Limit, LiveError, SearchError};
 
-/// Minimal core abstraction over a GPU device and its u64-word buffers.
-///
-/// Both `warpspec-cuda`'s driver device and `warpspec-metal`'s runtime device (as well as
-/// in-memory mock devices in tests) expose this surface.
-pub trait GpuDevice {
-    type Buffer;
-    type Error;
-
-    /// Marketing name of the GPU device, for reports and diagnostics.
-    fn name(&self) -> String;
-
-    /// Total or recommended working-set device memory in bytes.
-    fn memory_bytes(&self) -> u64;
-
-    /// Allocates a device buffer holding `words` u64 words.
-    fn alloc(&self, words: u64) -> Result<Self::Buffer, Self::Error>;
-
-    /// Allocates a device buffer holding `words` u64 words, returning `Ok(None)` when the
-    /// device lacks memory for it.
-    fn try_alloc(&self, words: u64) -> Result<Option<Self::Buffer>, Self::Error>;
-
-    /// Zeroes every word of `buf`.
-    fn zero(&self, buf: &mut Self::Buffer) -> Result<(), Self::Error>;
-
-    /// Copies `data` into `buf` starting at word offset `offset_words`.
-    fn upload(
-        &self,
-        buf: &mut Self::Buffer,
-        offset_words: u64,
-        data: &[u64],
-    ) -> Result<(), Self::Error>;
-
-    /// Copies words from `buf` starting at `offset_words` into `out`.
-    fn download(
-        &self,
-        buf: &Self::Buffer,
-        offset_words: u64,
-        out: &mut [u64],
-    ) -> Result<(), Self::Error>;
-
-    /// Copies the first `words` words from `src` to `dst` on the device.
-    fn copy(
-        &self,
-        dst: &mut Self::Buffer,
-        src: &Self::Buffer,
-        words: u64,
-    ) -> Result<(), Self::Error>;
-
-    /// Waits for all queued work on this device to complete.
-    fn synchronize(&self) -> Result<(), Self::Error>;
-}
-
 /// A live progress hook: `(depth, generated, distinct, queue)`.
 pub type Progress = fn(u64, u64, u64, u64);
 
@@ -227,13 +175,6 @@ pub fn resolve_init_stop<E: From<InitError>>(
         });
     }
     Ok(stop)
-}
-
-/// SplitMix64's output mixing function, shared with GPU simulation kernels (`ws_mix`).
-pub fn mix(z: u64) -> u64 {
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 /// Distinct initial states in Init's order, and for each kept initial state its deduplicated
