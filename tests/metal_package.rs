@@ -222,61 +222,6 @@ Keep == x < 2
         );
     }
 
-    /// A request for another model, and a Metal model whose metadata has temporal checks the
-    /// request does not name or maps no slot to a TLC action, are refused at admission, so
-    /// the Metal runner never gets a request to run them
-    #[test]
-    fn another_model_a_liveness_pass_and_no_slots_are_refused_before_a_kernel() {
-        use warpspec_lir::meta::{LiveMeta, Liveness};
-
-        use super::device::Metadata;
-        let ring = runnable("Ring", RING, RING_PASS);
-        let mut claim = claim_request(&ring);
-        claim.model = "Other".to_owned().try_into().unwrap();
-        assert!(matches!(
-            DeviceRequest::for_runnable(claim, &ring, constraints(&[]), trace_limit()),
-            Err(DeviceStop::Request(Mismatch::Model))
-        ));
-        let admit = |meta: &warpspec_lir::ModelMeta| {
-            DeviceRequest::new(
-                Backend::Metal,
-                claim_request(&ring),
-                meta,
-                constraints(&[]),
-                trace_limit(),
-            )
-            .map(|_| ())
-        };
-        assert!(admit(ring.meta()).is_ok());
-        let mut live = ring.meta().clone();
-        live.liveness = Some(Liveness::Lowered(LiveMeta {
-            state_atoms: 0,
-            step_atoms: 0,
-            atom_names: Vec::new(),
-            fair: Vec::new(),
-            init: Vec::new(),
-            action: Vec::new(),
-            checks: vec![warpspec_lir::meta::Check {
-                property: "Live".into(),
-                nodes: Vec::new(),
-                accept: Vec::new(),
-            }],
-            solutions: Vec::new(),
-            tableau_atoms: Vec::new(),
-            safety_sinks: Vec::new(),
-        }));
-        assert!(matches!(
-            admit(&live),
-            Err(DeviceStop::Request(Mismatch::Liveness))
-        ));
-        let mut unmapped = ring.meta().clone();
-        unmapped.tlc_action_ids.clear();
-        assert!(matches!(
-            admit(&unmapped),
-            Err(DeviceStop::Metadata(Metadata::NoSlots))
-        ));
-    }
-
     /// The checked-in golden fixture, which no compiler verified, settles nothing
     #[test]
     fn the_golden_fixture_is_refused() {

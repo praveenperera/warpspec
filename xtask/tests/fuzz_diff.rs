@@ -553,22 +553,34 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     (Check::Interp, Template::TlcgetKey, 0) => {
                         result.terminal() == Terminal::Unsupported
                     }
+                    (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) => {
+                        result.terminal() == Terminal::Refused
+                    }
                     (Check::Interp | Check::ContinueTlc, _, _)
                     | (
                         _,
                         Template::CommunityIo
                         | Template::StatementCache
                         | Template::ContinuedDeadlock
-                        | Template::HostileText,
+                        | Template::HostileText
+                        | Template::RuntimeSetTuple,
                         _,
                     )
-                    | (_, Template::InfiniteCompare, 0)
+                    | (_, Template::InfiniteCompare | Template::Override | Template::Symmetry, 0)
                     | (
                         _,
-                        Template::Multiplicity | Template::TlcgetKey | Template::SetQuantifier,
+                        Template::Multiplicity
+                        | Template::TlcgetKey
+                        | Template::SetQuantifier
+                        | Template::Subseq,
                         1,
                     ) => result == CheckResult::Agree,
-                    (_, Template::RuntimeSetTuple, _) => result.terminal() == Terminal::Refused,
+                    (_, Template::LazyFunction, _)
+                    | (
+                        _,
+                        Template::Override | Template::InfiniteCompare | Template::RuntimeClassSet,
+                        1,
+                    ) => result.terminal() == Terminal::Refused,
                     _ => result.terminal() == Terminal::Unsupported,
                 };
                 if !expected {

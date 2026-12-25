@@ -719,8 +719,6 @@ pub struct ArchViolation {
     pub at: Location,
     /// The deduplicated 1-based lines of occurrences in a file, in order; empty for a crate or a path
     pub lines: Vec<usize>,
-    /// Total individual occurrences found before deduplicating display line numbers
-    pub occurrences: usize,
     /// What is wrong and what owns the job instead
     pub reason: String,
 }
@@ -806,14 +804,12 @@ impl Found {
                         .join("\n    "),
                     Location::Path(_) => hits[0].1.clone(),
                 };
-                let occurrences = hits.len();
                 let mut lines: Vec<usize> = hits.iter().filter_map(|(line, _)| *line).collect();
                 lines.dedup();
                 ArchViolation {
                     rule,
                     at,
                     lines,
-                    occurrences,
                     reason,
                 }
             })
@@ -4156,27 +4152,5 @@ mod tests {
             places(RuleKind::LegacyMechanism(Legacy::ContextInModel)),
             BTreeSet::from([PathBuf::from("crates/gen/src/model.rs")])
         );
-    }
-
-    #[test]
-    fn duplicate_occurrences_on_the_same_line_count_individually() {
-        let mut found = Found::default();
-        let file = Path::new("crates/gen/src/builder.rs");
-        found.at_path(
-            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
-            file,
-            Some(42),
-            "first call".into(),
-        );
-        found.at_path(
-            RuleKind::LegacyMechanism(Legacy::CodeTextScan),
-            file,
-            Some(42),
-            "second call on same line".into(),
-        );
-        let report = found.into_report();
-        assert_eq!(report.violations().len(), 1);
-        assert_eq!(report.violations()[0].lines, vec![42]);
-        assert_eq!(report.violations()[0].occurrences, 2);
     }
 }

@@ -463,10 +463,11 @@ pub struct ModelIntern {
     /// nonzero when it cannot, as once the model has used it
     pub install: Option<unsafe extern "C" fn(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32>,
     /// Version 20, required: when an operation the model asked of its arena got neither a
-    /// value nor TLC's error, as when the arena could not prove TLC's answer or ran out of
-    /// room, writes why through `write` and returns 1; returns 0 when every operation was
-    /// answered. The model raised that failure as an error, so the runner reads this once the
-    /// search ends and gives no verdict when it returns 1
+    /// value nor TLC's error, writes why through `write` and returns 1 for a declined
+    /// operation or resource stop (unsettled, eligible for interpreter fallback) or 2 for an
+    /// invalid arena handle (internal fault, never eligible for fallback); returns 0 when
+    /// every operation was answered. The runner reads this once the search ends and gives no
+    /// verdict when it returns nonzero
     pub unanswered: Option<unsafe extern "C" fn(ctx: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32>,
 }
 
@@ -706,19 +707,24 @@ fn dynamic_install(bytes: &[u8]) -> std::result::Result<(), String> {
 }
 
 /// `InternHooks::unanswered` of an installed model whose states hold interned handles
-fn dynamic_unanswered() -> Option<String> {
+fn dynamic_unanswered() -> Option<crate::generated::ArenaUnanswered> {
     unanswered_of(current())
 }
 
 /// Why an operation model `l` asked of its arena got neither a value nor TLC's error, as its
 /// `intern.unanswered` writes it
-fn unanswered_of(l: &Loaded) -> Option<String> {
+fn unanswered_of(l: &Loaded) -> Option<crate::generated::ArenaUnanswered> {
     let i = l.intern?;
     let mut why = Vec::new();
     // SAFETY: the ABI's unanswered contract; `why` outlives the call
     match unsafe { (i.unanswered)(l.ctx, write_vec, (&raw mut why).cast()) } {
         0 => None,
-        1 => Some(String::from_utf8_lossy(&why).into_owned()),
+        1 => Some(crate::generated::ArenaUnanswered::Unsettled(
+            String::from_utf8_lossy(&why).into_owned(),
+        )),
+        2 => Some(crate::generated::ArenaUnanswered::Internal(
+            String::from_utf8_lossy(&why).into_owned(),
+        )),
         status => fault(l, format_args!("intern.unanswered returned {status}, which the ABI does not define")),
     }
 }
@@ -3380,7 +3386,21 @@ mod tests {
         assert_eq!(interned(ABI_VERSION, all_answered), (true, true, None));
         assert_eq!(
             interned(ABI_VERSION, one_declined),
-            (true, true, Some("declined: x < y".to_string()))
+            (
+                true,
+                true,
+                Some(crate::generated::ArenaUnanswered::Unsettled("declined: x < y".to_string()))
+            )
+        );
+        assert_eq!(
+            interned(ABI_VERSION, one_invalid_handle),
+            (
+                true,
+                true,
+                Some(crate::generated::ArenaUnanswered::Internal(
+                    "no value for arena handle 0".to_string()
+                ))
+            )
         );
 
         // version 11's table ends before `init_at`, so a stray slice there is never read, and
@@ -3488,6 +3508,13 @@ mod tests {
         1
     }
 
+    unsafe extern "C" fn one_invalid_handle(_: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32 {
+        let why = b"no value for arena handle 0";
+        // SAFETY: the ABI's write contract: `why` is readable for the call
+        unsafe { write(user, why.as_ptr(), why.len()) };
+        2
+    }
+
     #[test]
     fn conform_alone_discards_an_answer_with_an_unanswered_arena_operation() {
         use crate::conform::{Match, MatchOptions, observe::RawLog};
@@ -3509,11 +3536,79 @@ mod tests {
         let previous = CURRENT.swap(std::ptr::null_mut(), Ordering::AcqRel);
         let settled = run(all_answered);
         let declined = run(one_declined);
+        let invalid = run(one_invalid_handle);
         CURRENT.store(previous, Ordering::Release);
         assert_eq!(settled.unwrap()["conform"]["matched"], 1);
         let stop = declined.unwrap();
         assert_eq!(stop["status"], "incomplete");
         assert!(stop.get("conform").is_none());
+        let err = invalid.expect_err("invalid handle must fail as an internal error");
+        assert!(err.to_string().contains("no value for arena handle 0"), "{err}");
+    }
+
+    #[test]
+    fn claim_alone_distinguishes_unsettled_from_invalid_handle() {
+        use warpspec_abi::wire::claim::{
+            Encoding, EngineStop, ExecutionId, Request, Search, SearchExit, StartupId, Stop,
+        };
+        type P = generated::trace_diehard::Params;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: P::meta().name.to_owned().try_into().expect("model name"),
+            words: (P::words() as u64).try_into().expect("state width"),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let storage = crate::Storage::default();
+        let run = |unanswered| {
+            let arena = ModelIntern {
+                export: Some(noop_export),
+                install: Some(noop_install),
+                unanswered: Some(unanswered),
+            };
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            // SAFETY: the bridge owns a fresh table and the arena lives through the scoped call
+            unsafe {
+                (*vt).intern = &arena;
+                claim_alone(
+                    vt,
+                    Width::of(P::words()).unwrap(),
+                    P::meta().code,
+                    Extras::default(),
+                    &request,
+                    &storage,
+                )
+            }
+        };
+        let previous = CURRENT.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let declined = run(one_declined);
+        let invalid = run(one_invalid_handle);
+        CURRENT.store(previous, Ordering::Release);
+        assert!(
+            matches!(
+                declined.expect("declined exit").claim().outcome(),
+                SearchExit::Stopped(EngineStop {
+                    reason: Stop::Unsettled { reason },
+                    ..
+                }) if reason.as_str() == "declined: x < y"
+            ),
+            "declined must produce Stop::Unsettled"
+        );
+        assert!(
+            matches!(
+                invalid.expect("invalid handle exit").claim().outcome(),
+                SearchExit::Stopped(EngineStop {
+                    reason: Stop::Internal { message },
+                    ..
+                }) if message.as_str() == "no value for arena handle 0"
+            ),
+            "invalid handle must produce Stop::Internal"
+        );
     }
 
     unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {

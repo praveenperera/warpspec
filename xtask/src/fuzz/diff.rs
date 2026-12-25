@@ -1336,9 +1336,11 @@ impl Case {
 }
 
 impl Shrink for Case {
-    fn size(&self) -> usize {
+    type Size = (usize, u128);
+
+    fn size(&self) -> (usize, u128) {
         match self {
-            Case::Typed(s) => s.size(),
+            Case::Typed(s) => (s.size(), 0),
             Case::Text(t) => t.size(),
         }
     }
@@ -1928,7 +1930,7 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
     util::say(&format!("minimizing {}", mismatches[0]));
     let mut n = 0;
     let start = TextCase::new(&tla, &cfg);
-    let original_size = start.size();
+    let original_size = start.bytes();
     let shrinking = oracles.with_timeout(Duration::from_secs(a.minimize_timeout));
     let m = minimize::minimize(start, a.budget, |c| {
         n += 1;
@@ -1969,7 +1971,7 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
         "mismatch": mismatches[0],
         "published": published,
         "siblings": siblings.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-        "minimized": { "size": m.value.size(), "tests": m.tests, "steps": m.steps, "budget_exhausted": m.exhausted, "kept_signature": kept },
+        "minimized": { "size": m.value.bytes(), "tests": m.tests, "steps": m.steps, "budget_exhausted": m.exhausted, "kept_signature": kept },
     });
     fs::write(
         target.join("repro.json"),
@@ -1986,7 +1988,7 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
         "{} -> {} ({} of {} bytes, {} tests)",
         module_path.display(),
         out.display(),
-        m.value.size(),
+        m.value.bytes(),
         original_size,
         m.tests
     ));

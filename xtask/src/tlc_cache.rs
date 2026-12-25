@@ -208,8 +208,8 @@ impl CacheSettings {
 /// The environment the JVM runs in
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelEnv {
-    /// This process's environment, of which the key holds only [`JVM_OPTION_VARS`] and the
-    /// locale
+    /// This process's environment, of which the key holds the locale (any non-empty
+    /// [`JVM_OPTION_VARS`] makes the run uncacheable)
     Inherited,
     /// Exactly these variables, a later one of a name winning; the key holds them all
     Exactly(Vec<(OsString, OsString)>),
@@ -778,7 +778,10 @@ impl TlcCache {
         for name in JVM_OPTION_VARS {
             let set = match &invocation.env {
                 ModelEnv::Inherited => std::env::var_os(name).is_some_and(|v| !v.is_empty()),
-                ModelEnv::Exactly(vars) => vars.iter().any(|(k, v)| k == name && !v.is_empty()),
+                ModelEnv::Exactly(vars) => vars
+                    .iter()
+                    .rfind(|(k, _)| k == name)
+                    .is_some_and(|(_, v)| !v.is_empty()),
             };
             if set {
                 return Ok(Keyed::Uncacheable(format!("{name} can change Java lookup")));
@@ -935,13 +938,6 @@ impl TlcCache {
             }
             ModelEnv::Inherited => {
                 key.field("env", b"inherited");
-                for name in JVM_OPTION_VARS {
-                    key.field("var", name.as_bytes());
-                    match std::env::var_os(name) {
-                        Some(v) => key.field("value", v.as_encoded_bytes()),
-                        None => key.field("unset", b""),
-                    }
-                }
                 let mut locale: Vec<(OsString, OsString)> = std::env::vars_os()
                     .filter(|(k, _)| k == "LANG" || k.as_encoded_bytes().starts_with(b"LC_"))
                     .collect();
@@ -1951,6 +1947,19 @@ mod tests {
             );
             inv.env = ModelEnv::Exactly(vec![(name.into(), "".into())]);
             assert!(matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)));
+            // last entry wins, matching process environment semantics
+            inv.env = ModelEnv::Exactly(vec![
+                (name.into(), "-DTLA-Library=/shared".into()),
+                (name.into(), "".into()),
+            ]);
+            assert!(matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)));
+            inv.env = ModelEnv::Exactly(vec![
+                (name.into(), "".into()),
+                (name.into(), "-DTLA-Library=/shared".into()),
+            ]);
+            assert!(
+                matches!(cache.key(&inv).unwrap(), Keyed::Uncacheable(why) if why.contains(name))
+            );
         }
     }
 

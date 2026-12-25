@@ -87,15 +87,6 @@ impl Outcome {
         }
     }
 
-    /// Parses an expected column as `sweep-check` writes it: `success d/g/depth` (counts
-    /// it cannot read, such as `?/?/?`, give no counts) or a failure as in a manifest
-    pub fn from_expected(text: &str) -> Self {
-        match text.strip_prefix("success ") {
-            Some(rest) => Self::Success(parse_counts(rest)),
-            None => Self::from_result(text, None),
-        }
-    }
-
     /// The manifest's word for it, without counts
     pub fn result_text(&self) -> String {
         match self {
@@ -195,16 +186,6 @@ impl expected::Agrees<Outcome> for Outcome {
             _ => false,
         }
     }
-}
-
-fn parse_counts(text: &str) -> Option<Counts> {
-    let mut parts = text.split('/').map(|p| p.parse::<u64>().ok());
-    let c = Counts {
-        distinct: parts.next()??,
-        generated: parts.next()??,
-        depth: parts.next()??,
-    };
-    parts.next().is_none().then_some(c)
 }
 
 /// How a checker run compares with TLC

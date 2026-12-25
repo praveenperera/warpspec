@@ -884,6 +884,32 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         if let Some(why) = summary.inconsistency() {
             bail!("{}: {why}", file.display());
         }
+        if !summary.complete_counts() {
+            bail!(
+                "{}: incomplete or inconsistent shard counts",
+                file.display()
+            );
+        }
+        if let Some((_, first)) = by_index.values().next() {
+            if summary.shard_count != first.shard_count {
+                bail!(
+                    "{}: shard_count {} disagrees with shard {} ({})",
+                    file.display(),
+                    summary.shard_count,
+                    first.shard_index,
+                    first.shard_count
+                );
+            }
+            if summary.fuzztla_ref != first.fuzztla_ref {
+                bail!(
+                    "{}: fuzztla_ref {:?} disagrees with shard {} ({:?})",
+                    file.display(),
+                    summary.fuzztla_ref,
+                    first.shard_index,
+                    first.fuzztla_ref
+                );
+            }
+        }
         by_index.insert(summary.shard_index, (shard_dir, summary));
     }
 
@@ -1824,5 +1850,49 @@ mod tests {
             assert_eq!(t["mismatched"], 2);
             assert_eq!(t["attempted"], 8);
         }
+    }
+
+    #[test]
+    fn aggregate_rejects_incomplete_counts_and_disagreeing_shard_metadata() {
+        let mix = Mix {
+            agree: 2,
+            ..Mix::default()
+        };
+
+        // incomplete overall counts (entries does not match sum of classes)
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let out = tmp.path().join("out");
+        let mut bad_counts = shard_summary(0, 1, mix);
+        bad_counts.entries += 5;
+        write_shards(&shards_dir, &[bad_counts]);
+        let err = aggregate(&args(&shards_dir, &out, 1)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("incomplete or inconsistent shard counts"),
+            "{err}"
+        );
+
+        // disagreeing shard_count across shards
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let out = tmp.path().join("out");
+        write_shards(
+            &shards_dir,
+            &[shard_summary(0, 2, mix), shard_summary(1, 3, mix)],
+        );
+        let err = aggregate(&args(&shards_dir, &out, 2)).unwrap_err();
+        assert!(err.to_string().contains("shard_count"), "{err}");
+
+        // disagreeing fuzztla_ref across shards
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let out = tmp.path().join("out");
+        let s0 = shard_summary(0, 2, mix);
+        let mut s1 = shard_summary(1, 2, mix);
+        s1.fuzztla_ref = "deadbeef".into();
+        write_shards(&shards_dir, &[s0, s1]);
+        let err = aggregate(&args(&shards_dir, &out, 2)).unwrap_err();
+        assert!(err.to_string().contains("fuzztla_ref"), "{err}");
     }
 }

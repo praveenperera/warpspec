@@ -583,7 +583,21 @@ enum Retry {
     Declined(String),
     /// The runner's own refusal, once its code ran
     Unsupported(String),
+    /// The runner's search could not prove TLC's verdict
+    Unsettled(String),
     Limit(String),
+}
+
+impl Retry {
+    /// Final outcome when a forced compiled backend cannot fall back to the interpreter
+    fn into_forced(self) -> Result<report::Completion, Stop> {
+        match self {
+            Self::Declined(why) => Ok(report::Completion::declined(why)),
+            Self::Unsupported(why) => Err(Stop::Unsupported(why)),
+            Self::Unsettled(why) => Err(Stop::MaybeEval(why)),
+            Self::Limit(why) => Err(Stop::Limit(why)),
+        }
+    }
 }
 
 /// What a check reports once the compiler declined its spec for `why` and the interpreter
@@ -621,15 +635,11 @@ impl Policy {
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
         if !self.permits_fallback() {
-            return match reason {
-                Retry::Declined(why) => Ok(report::Completion::declined(why)),
-                Retry::Unsupported(why) => Err(Stop::Unsupported(why)),
-                Retry::Limit(why) => Err(Stop::Limit(why)),
-            };
+            return reason.into_forced();
         }
         let (why, uncompiled) = match reason {
             Retry::Declined(why) => (why, true),
-            Retry::Unsupported(why) | Retry::Limit(why) => (why, false),
+            Retry::Unsupported(why) | Retry::Unsettled(why) | Retry::Limit(why) => (why, false),
         };
         if let Some(settled) = tier0.fallback(&why, output) {
             return settled;
@@ -659,6 +669,7 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
     match reason {
         ClaimStop::Internal { message } => Err(Stop::Fault(message.as_str().into())),
         ClaimStop::Refusal { .. } => Ok(Retry::Unsupported(why)),
+        ClaimStop::Unsettled { reason } => Ok(Retry::Unsettled(reason.as_str().into())),
         ClaimStop::Capacity { limit } => Err(Stop::Limit(format!(
             "search capacity exhausted: {}",
             limit.as_wire()

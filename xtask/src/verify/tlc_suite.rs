@@ -1347,7 +1347,7 @@ pub fn tlc_run(exit: i32, output: &str) -> Run {
         let last = output.lines().rfind(|l| !l.trim().is_empty());
         return Run::NoVerdict {
             exit,
-            detail: clip(last.unwrap_or("no output").trim(), 160).to_string(),
+            detail: crate::util::first_chars(last.unwrap_or("no output").trim(), 160).to_string(),
         };
     }
     let counts = COUNTS.captures_iter(output).last();
@@ -1359,7 +1359,7 @@ pub fn tlc_run(exit: i32, output: &str) -> Run {
     let error = output
         .lines()
         .find(|l| l.starts_with("Error: "))
-        .map(|l| clip(l.trim_start_matches("Error: "), 160).to_string())
+        .map(|l| crate::util::first_chars(l.trim_start_matches("Error: "), 160).to_string())
         .unwrap_or_default();
     let trace = if exit == 13 {
         output
@@ -1589,7 +1589,7 @@ pub fn warpspec_run(exit: i32, report: &str) -> Run {
 fn parse_report(exit: i32, report: &str, requested: Option<Backend>) -> Run {
     let no_verdict = |detail: String| Run::NoVerdict {
         exit,
-        detail: clip(&detail, 160).to_string(),
+        detail: crate::util::first_chars(&detail, 160).to_string(),
     };
     let Some(v) = report.lines().rev().find_map(|l| {
         serde_json::from_str::<Value>(l)
@@ -1726,7 +1726,7 @@ fn parse_report(exit: i32, report: &str, requested: Option<Backend>) -> Run {
         })
         .unwrap_or((None, None));
     let error = message
-        .map(|m| clip(m.lines().next().unwrap_or_default(), 160).to_string())
+        .map(|m| crate::util::first_chars(m.lines().next().unwrap_or_default(), 160).to_string())
         .unwrap_or_default();
     Run::Done {
         observed,
@@ -1739,13 +1739,6 @@ fn parse_report(exit: i32, report: &str, requested: Option<Backend>) -> Run {
             None => result.label().to_string(),
         },
         error,
-    }
-}
-
-fn clip(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
     }
 }
 
@@ -2250,12 +2243,6 @@ fn checkout_rev(test_model: &Path) -> Option<String> {
     git(&["rev-parse", "HEAD"])
 }
 
-/// The `X-Git-Revision` of the jar's `META-INF/MANIFEST.MF`, read directly from the ZIP
-/// archive without invoking external tools such as `unzip`
-pub(crate) fn jar_rev(jar: &Path) -> Result<Option<String>> {
-    Ok(crate::tlc_cache::JarManifest::read(jar)?.revision)
-}
-
 fn tempfile_dir_path(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()))
 }
@@ -2388,7 +2375,7 @@ struct Oracle<'a> {
     override_classes: String,
     /// Memoized content digests of model directories, keyed by `Model.dir`
     dir_digests: Mutex<HashMap<PathBuf, String>>,
-    /// Lazy validation of `jar`, `deps`, and `jar_rev` on the first cache miss
+    /// Lazy validation of `jar`, `deps`, and jar manifest revision on the first cache miss
     tlc_ready: OnceLock<std::result::Result<(), String>>,
     cache: &'a Path,
     /// Where each run's states directory goes, apart from the checkout
@@ -2458,7 +2445,7 @@ impl<'a> Oracle<'a> {
                     self.deps.display()
                 ));
             }
-            match jar_rev(self.jar) {
+            match crate::tlc_cache::JarManifest::read(self.jar).map(|m| m.revision) {
                 Ok(Some(rev)) if rev == TLAPLUS_REV => {}
                 Ok(Some(rev)) => {
                     return Err(format!(
@@ -5223,7 +5210,13 @@ mod tests {
         );
         for deflate in [false, true] {
             write_test_zip(&jar, "META-INF/MANIFEST.MF", manifest.as_bytes(), deflate);
-            assert_eq!(jar_rev(&jar).unwrap().as_deref(), Some(TLAPLUS_REV));
+            assert_eq!(
+                crate::tlc_cache::JarManifest::read(&jar)
+                    .unwrap()
+                    .revision
+                    .as_deref(),
+                Some(TLAPLUS_REV)
+            );
             let oracle = Oracle::new(
                 &jar,
                 &deps,

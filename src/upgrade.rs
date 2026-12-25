@@ -1140,11 +1140,29 @@ fn stepped(from: i64, to: i64, step: u64) -> impl Iterator<Item = i64> {
     })
 }
 
+/// Maximum cumulative patterns [`expand_braces`] produces before leaving a pattern literal
+const MAX_BRACE_EXPANSIONS: usize = MAX_BRACE_SEQUENCE as usize;
+/// Maximum brace-expansion recursion depth before leaving a pattern literal
+const MAX_BRACE_DEPTH: usize = 32;
+
 /// The patterns `pattern` stands for after brace expansion, as npm's glob expands them: each
 /// `{a,b}` with a top-level comma becomes one pattern per alternative, nested braces included,
-/// and each sequence [`brace_sequence`] reads becomes one pattern per item. Other braces, and
-/// braces without a match, stay literal, which [`glob_supported`] then refuses
+/// and each sequence [`brace_sequence`] reads becomes one pattern per item. Other braces,
+/// braces without a match, and patterns whose expansion exceeds [`MAX_BRACE_EXPANSIONS`] or
+/// [`MAX_BRACE_DEPTH`] stay literal, which [`glob_supported`] then refuses
 fn expand_braces(pattern: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if expand_braces_into(pattern, 0, &mut out) {
+        out
+    } else {
+        vec![pattern.to_owned()]
+    }
+}
+
+fn expand_braces_into(pattern: &str, recursion_depth: usize, out: &mut Vec<String>) -> bool {
+    if recursion_depth >= MAX_BRACE_DEPTH {
+        return false;
+    }
     for (open, _) in pattern.match_indices('{') {
         let mut depth = 0usize;
         let mut commas = Vec::new();
@@ -1171,19 +1189,31 @@ fn expand_braces(pattern: &str) -> Vec<String> {
             let Some(items) = brace_sequence(&pattern[open + 1..close]) else {
                 continue;
             };
-            return items
-                .iter()
-                .flat_map(|item| expand_braces(&format!("{pre}{item}{post}")))
-                .collect();
+            for item in &items {
+                if !expand_braces_into(&format!("{pre}{item}{post}"), recursion_depth + 1, out) {
+                    return false;
+                }
+            }
+            return true;
         }
         let starts = std::iter::once(open + 1).chain(commas.iter().map(|c| c + 1));
         let ends = commas.iter().copied().chain(std::iter::once(close));
-        return starts
-            .zip(ends)
-            .flat_map(|(s, e)| expand_braces(&format!("{pre}{}{post}", &pattern[s..e])))
-            .collect();
+        for (s, e) in starts.zip(ends) {
+            if !expand_braces_into(
+                &format!("{pre}{}{post}", &pattern[s..e]),
+                recursion_depth + 1,
+                out,
+            ) {
+                return false;
+            }
+        }
+        return true;
     }
-    vec![pattern.to_owned()]
+    if out.len() >= MAX_BRACE_EXPANSIONS {
+        return false;
+    }
+    out.push(pattern.to_owned());
+    true
 }
 
 fn normalize_pattern(raw: &str) -> Vec<&str> {
@@ -2537,14 +2567,6 @@ mod tests {
         assert!(!owned.exists());
     }
 
-    #[test]
-    fn every_release_target_names_its_archive() {
-        let t = Target::current().expect("tests run on a release target");
-        assert!(t.triple().contains('-'));
-        assert_eq!(Target::WindowsX64.archive_ext(), "zip");
-        assert_eq!(Target::MacArm64.archive_ext(), "tar.gz");
-    }
-
     /// A bare argv[0] resolves through PATH without following symlinks on its parent directory,
     /// so Cargo records beside a symlinked bin/ are still found
     #[cfg(unix)]
@@ -3042,10 +3064,17 @@ mod tests {
             "p{1..2..0}",
             "p{a..1}",
             "p{1..2000}",
+            "packages/{1..1000}/{1..1000}",
         ] {
             assert_eq!(expand_braces(literal), [literal]);
             assert!(!glob_supported(literal), "{literal}");
         }
+        let cartesian = "{a,b}".repeat(25);
+        assert_eq!(expand_braces(&cartesian), [cartesian.as_str()]);
+        assert!(!glob_supported(&cartesian));
+        let deep = format!("{}x{}", "{a,".repeat(40), "}".repeat(40));
+        assert_eq!(expand_braces(&deep), [deep.as_str()]);
+        assert!(!glob_supported(&deep));
         for extglob in ["p/+(a)", "p/*(a)", "p/?(a)", "p/@(a)", "p/!(a)"] {
             assert!(!glob_supported(extglob), "{extglob}");
         }

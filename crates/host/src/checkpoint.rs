@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use warpspec_abi::wire::VisitedIndex;
 
 use crate::Totals;
-use crate::generated::{InternHooks, ModelCode, Spec};
+use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec};
 use warpspec_store::spill::{as_bytes, as_bytes_mut};
 
 const MANIFEST: &str = "manifest.json";
@@ -407,6 +407,17 @@ pub(crate) enum Step {
     Go,
     Save,
     Pause,
+}
+
+/// Outcome of a checkpoint level boundary
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    /// Proceed with expanding the next level
+    Continue,
+    /// Stop cleanly at the committed checkpoint
+    Pause,
+    /// The interned-value arena left an operation unanswered, so nothing was committed
+    Unanswered(ArenaUnanswered),
 }
 
 /// A run's checkpointing: where it saves, when, and the checkpoint it resumed from
@@ -925,20 +936,24 @@ impl Session {
     }
 
     /// At the boundary before the level at `depth` (`tot.depth`) expands: saves when the step
-    /// says to, writing the visited set and the frontier through `write`. True when the run
-    /// should stop here, paused
-    pub(crate) fn boundary(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<bool> {
+    /// says to, writing the visited set and the frontier through `write`
+    pub(crate) fn boundary(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Boundary> {
         let step = self.step(tot.depth);
         if step == Step::Go || self.saved_depth == Some(tot.depth) {
-            return Ok(step == Step::Pause);
+            return Ok(if step == Step::Pause { Boundary::Pause } else { Boundary::Continue });
         }
 
-        self.save(tot, write)?;
+        if let Some(why) = self.save(tot, write)? {
+            return Ok(Boundary::Unanswered(why));
+        }
         // a signal that came during the save pauses here, on the checkpoint just written
-        Ok(step == Step::Pause || PAUSE.load(Ordering::SeqCst))
+        Ok(if step == Step::Pause || PAUSE.load(Ordering::SeqCst) { Boundary::Pause } else { Boundary::Continue })
     }
 
-    fn save(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<()> {
+    fn save(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
+        if let Some(why) = self.intern.and_then(|h| (h.unanswered)()) {
+            return Ok(Some(why));
+        }
         let t = Instant::now();
         let name = format!("ckpt-{}", self.seq);
         if self.committed.as_deref() == Some(name.as_str()) {
@@ -965,7 +980,8 @@ impl Session {
             Some(h) => {
                 let bytes = (h.export)();
                 if let Some(why) = (h.unanswered)() {
-                    bail!("cannot save the model arena: {why}");
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Ok(Some(why));
                 }
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
@@ -1012,7 +1028,7 @@ impl Session {
         self.saved_depth = Some(tot.depth);
         self.last = Instant::now();
         self.save_s += t.elapsed().as_secs_f64();
-        Ok(())
+        Ok(None)
     }
 
     /// Sequence of the last committed save
@@ -1447,5 +1463,64 @@ mod tests {
             assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(warpspec_repo_models)]
+    #[test]
+    fn boundary_returns_unanswered_without_committing_checkpoint() {
+        use std::sync::atomic::AtomicU8;
+        type P = crate::generated::trace_diehard::Params;
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        fn export_sets_unanswered() -> Vec<u8> {
+            // simulate an arena recording an unanswered state by the time export completes
+            if MODE.load(Ordering::SeqCst) == 3 {
+                MODE.store(1, Ordering::SeqCst);
+            }
+            vec![1, 2, 3]
+        }
+        fn noop_install(_: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn hook_unanswered() -> Option<ArenaUnanswered> {
+            match MODE.load(Ordering::SeqCst) {
+                1 => Some(ArenaUnanswered::Unsettled("declined op".into())),
+                2 => Some(ArenaUnanswered::Internal("invalid handle".into())),
+                _ => None,
+            }
+        }
+
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let root = std::env::temp_dir().join(format!("warpspec-ck-unanswered-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tot = Totals { init: 1, gen_all: 2, gen_in: 2, distinct: 2, depth: 1, widest: 1 };
+        let hooks = InternHooks {
+            export: export_sets_unanswered,
+            install: noop_install,
+            unanswered: hook_unanswered,
+        };
+        for (label, mode, want) in [
+            ("pre-save-unsettled", 1u8, Boundary::Unanswered(ArenaUnanswered::Unsettled("declined op".into()))),
+            ("pre-save-internal", 2u8, Boundary::Unanswered(ArenaUnanswered::Internal("invalid handle".into()))),
+            ("post-export-unsettled", 3u8, Boundary::Unanswered(ArenaUnanswered::Unsettled("declined op".into()))),
+        ] {
+            MODE.store(mode, Ordering::SeqCst);
+            let dir = root.join(label);
+            let args = CheckpointArgs { checkpoint: Some(dir.clone()), checkpoint_interval: Some(0), recover: None };
+            let mut session = Session::open::<P>(&args, true, false).expect("open session").expect("session");
+            session.intern = Some(hooks);
+            let got = session
+                .boundary(&tot, |stage| {
+                    stage.visited(|_| Ok(()))?;
+                    stage.lineage(|_| Ok(()))?;
+                    stage.frontier(P::words(), |_| Ok(()))?;
+                    Ok(())
+                })
+                .expect("boundary");
+            assert_eq!(got, want, "{label}");
+            assert!(!dir.join(MANIFEST).exists(), "{label}: manifest must not commit");
+            assert!(!dir.join("ckpt-0.tmp").exists(), "{label}: temp dir must be cleaned up");
+            assert!(!dir.join("ckpt-0").exists(), "{label}: data dir must not commit");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

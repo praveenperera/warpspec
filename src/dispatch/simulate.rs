@@ -135,21 +135,18 @@ fn execute(
         Engine::Jit
     };
     let retry = |ready: ReadyRun<'_, LiveEffects>, reason: Retry, output: &mut report::Output| {
+        if cpu != Cpu::Auto {
+            return reason.into_forced();
+        }
         let (why, uncompiled) = match reason {
             Retry::Declined(why) => (why, true),
-            Retry::Unsupported(why) | Retry::Limit(why) => (why, false),
+            Retry::Unsupported(why) | Retry::Unsettled(why) | Retry::Limit(why) => (why, false),
         };
-        match (cpu == Cpu::Auto, uncompiled) {
-            (true, _) => {
-                output.start(Path::Fallback(why.clone()));
-                match ready.walk() {
-                    Ok(done) => Ok(report::Completion::finished(done)),
-                    Err(stop) if uncompiled => super::neither(why, stop),
-                    Err(stop) => Err(stop),
-                }
-            }
-            (false, true) => Ok(report::Completion::declined(why)),
-            (false, false) => Err(Stop::Unsupported(why)),
+        output.start(Path::Fallback(why.clone()));
+        match ready.walk() {
+            Ok(done) => Ok(report::Completion::finished(done)),
+            Err(stop) if uncompiled => super::neither(why, stop),
+            Err(stop) => Err(stop),
         }
     };
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {

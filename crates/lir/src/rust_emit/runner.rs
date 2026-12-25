@@ -235,8 +235,8 @@ pub mod gm {
 
     /// The first operation the model asked of its arena that got neither a value nor TLC's
     /// error, which leaves the run with no verdict
-    pub fn unanswered() -> Option<String> {
-        arena().unanswered().map(|why| why.to_string())
+    pub fn unanswered() -> Option<::warpspec_intern::Unanswered> {
+        arena().unanswered().cloned()
     }
 
 "#,
@@ -303,7 +303,7 @@ pub mod gm {
 pub const INTERN_HOOKS: Option<(
     fn() -> Vec<u8>,
     fn(&[u8]) -> Result<(), String>,
-    fn() -> Option<String>,
+    fn() -> Option<::warpspec_intern::Unanswered>,
 )> = Some((gm::export, gm::install, gm::unanswered));
 
 "#,

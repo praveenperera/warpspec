@@ -278,6 +278,7 @@ pub fn pcal_parity(root: &Path, opts: &PcalParityOpts) -> Result<Vec<Row>> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.jobs.max(1))
         .build()?;
+    let jar_hash = jar_digest(&jar)?;
     let rows: Vec<Row> = pool.install(|| {
         files
             .par_iter()
@@ -286,6 +287,7 @@ pub fn pcal_parity(root: &Path, opts: &PcalParityOpts) -> Result<Vec<Row>> {
                 compare(
                     root,
                     &jar,
+                    &jar_hash,
                     &work.join(i.to_string()),
                     &library,
                     &extra,
@@ -348,9 +350,11 @@ pub fn pcal_parity(root: &Path, opts: &PcalParityOpts) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare(
     root: &Path,
     jar: &Path,
+    jar_hash: &[u8; 32],
     work: &Path,
     library: &[PathBuf],
     extra: &[PathBuf],
@@ -363,6 +367,7 @@ fn compare(
     let oracle = oracle(
         root,
         jar,
+        jar_hash,
         work,
         file,
         &text,
@@ -461,22 +466,39 @@ fn rust_translate(text: &str, existing_cfg: Option<&str>) -> Outcome {
     }
 }
 
+fn jar_digest(jar: &Path) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?).into())
+}
+
+fn oracle_cache_key(jar_hash: &[u8; 32], text: &str, existing_cfg: Option<&str>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(jar_hash);
+    hash.update([0]);
+    hash.update(text.as_bytes());
+    hash.update([0]);
+    match existing_cfg {
+        Some(cfg) => {
+            hash.update([1]);
+            hash.update(cfg.as_bytes());
+        }
+        None => hash.update([0]),
+    }
+    format!("{:x}", hash.finalize())
+}
+
 /// pcal.trans's translation, cached by the input's hash under `target/pcal-oracle-cache`
+#[allow(clippy::too_many_arguments)]
 fn oracle(
     root: &Path,
     jar: &Path,
+    jar_hash: &[u8; 32],
     work: &Path,
     file: &Path,
     text: &str,
     existing_cfg: Option<&str>,
     no_cache: bool,
 ) -> Result<Outcome> {
-    let mut hash = Sha256::new();
-    hash.update(jar.to_string_lossy().as_bytes());
-    hash.update(text.as_bytes());
-    hash.update([0]);
-    hash.update(existing_cfg.unwrap_or("\u{0}none").as_bytes());
-    let key = format!("{:x}", hash.finalize());
+    let key = oracle_cache_key(jar_hash, text, existing_cfg);
     let cache = root
         .join("target/pcal-oracle-cache")
         .join(format!("{key}.json"));
@@ -793,5 +815,24 @@ mod tests {
             ),
             Tlc::NotChecked(_)
         ));
+    }
+
+    #[test]
+    fn oracle_cache_key_changes_when_jar_content_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("tla2tools.jar");
+        fs::write(&jar, b"jar-v1").unwrap();
+        let h1 = jar_digest(&jar).unwrap();
+        let k1 = oracle_cache_key(&h1, "---- MODULE M ----\n====\n", None);
+
+        // overwriting the same jar path with new bytes must invalidate the cache key
+        fs::write(&jar, b"jar-v2").unwrap();
+        let h2 = jar_digest(&jar).unwrap();
+        let k2 = oracle_cache_key(&h2, "---- MODULE M ----\n====\n", None);
+        assert_ne!(k1, k2);
+        assert_ne!(
+            oracle_cache_key(&h2, "---- MODULE M ----\n====\n", Some("\u{0}none")),
+            k2
+        );
     }
 }

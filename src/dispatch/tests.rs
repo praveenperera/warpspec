@@ -123,6 +123,31 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             claim_decline(engine, &unsupported),
             Ok(Retry::Unsupported(_))
         ));
+        let unsettled = ClaimStop::Unsettled {
+            reason: "the value core declined an operation: probe"
+                .to_owned()
+                .try_into()
+                .unwrap(),
+        };
+        assert!(matches!(
+            claim_decline(engine, &unsettled),
+            Ok(Retry::Unsettled(ref m)) if m == "the value core declined an operation: probe"
+        ));
+        assert!(matches!(
+            claim_decline(engine, &unsettled).unwrap().into_forced(),
+            Err(Stop::MaybeEval(ref m)) if m == "the value core declined an operation: probe"
+        ));
+        let encoding = ClaimStop::Encoding {
+            site: NonZeroU64::new(1).unwrap(),
+        };
+        assert!(matches!(
+            claim_decline(engine, &encoding),
+            Ok(Retry::Limit(_))
+        ));
+        assert!(matches!(
+            claim_decline(engine, &encoding).unwrap().into_forced(),
+            Err(Stop::Limit(_))
+        ));
         let capacity = ClaimStop::Capacity {
             limit: warpspec_abi::CapacityKind::TableFull,
         };
@@ -250,6 +275,10 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
     );
     assert_eq!(
         report["gpu_ineligible"]["blockers"][0]["reason"], COMPILE_DEADLINE_REASON,
+        "{report}"
+    );
+    assert_eq!(
+        report["gpu_ineligible"]["blockers"][0]["hint"], "run with --cpu",
         "{report}"
     );
     assert_eq!(report["tier0"]["outcome"], "fallback", "{report}");

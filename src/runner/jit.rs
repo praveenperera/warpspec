@@ -181,7 +181,21 @@ impl JitRun {
         }
         .map_err(JitError::Refused)?;
         let result = admitted.search_with(storage);
-        if let Some(err) = self.model.traced_error() {
+        // only replace an error or damaged search result so a valid row-0 violation from the
+        // LIR interpreter is not discarded by an unused lookahead row's failed trace compile
+        let damaged = match &result {
+            Err(_) => true,
+            Ok(exit) => matches!(
+                exit.claim().outcome(),
+                warpspec_abi::wire::claim::SearchExit::Stopped(
+                    warpspec_abi::wire::claim::EngineStop {
+                        reason: warpspec_abi::wire::claim::Stop::Internal { .. },
+                        ..
+                    }
+                )
+            ),
+        };
+        if damaged && let Some(err) = self.model.traced_error() {
             return Err(JitError::Compile(err));
         }
         Ok(result?)
@@ -204,7 +218,9 @@ impl JitRun {
                 log,
             )
         };
-        if let Some(err) = self.model.traced_error() {
+        if result.is_err()
+            && let Some(err) = self.model.traced_error()
+        {
             return Err(JitError::Compile(err).into());
         }
         result
@@ -876,10 +892,14 @@ unsafe extern "C" fn intern_unanswered(
     let Some(why) = arena_of(ctx).unanswered() else {
         return 0;
     };
+    let status = match why {
+        warpspec_intern::Unanswered::Declined(_) | warpspec_intern::Unanswered::Stopped(_) => 1,
+        warpspec_intern::Unanswered::InvalidHandle(_) => 2,
+    };
     let why = why.to_string();
     // SAFETY: the ABI's unanswered contract; `why` outlives the call
     unsafe { write(user, why.as_ptr(), why.len()) };
-    1
+    status
 }
 
 unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32 {

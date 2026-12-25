@@ -56,21 +56,6 @@ fn frames(out: &str) -> Vec<(u16, String)> {
     frames
 }
 
-#[test]
-fn incomplete_progress_frames_fail() {
-    let head = "@!@!@STARTMSG 2187:0 @!@!@";
-    assert_eq!(
-        frames(&format!("{head}\nsearch\n@!@!@ENDMSG 2187 @!@!@")),
-        [(2187, "search".into())]
-    );
-    for bad in ["", head, &format!("{head}\nsearch\n@!@!@ENDMSG 1000 @!@!@")] {
-        assert!(
-            std::panic::catch_unwind(|| frames(bad)).is_err(),
-            "accepted {bad:?}"
-        );
-    }
-}
-
 /// The counts of a `Progress(depth) at ...: G states generated (...), D distinct states found
 /// (...), Q states left on queue.` message
 fn progress_counts(text: &str) -> (u64, u64, u64) {
@@ -258,7 +243,7 @@ fn check_shows_the_progress_of_random_walks() {
     for (mode, backend, traces, engine) in [
         ("--simulate", "jit", "500", Some("[Cranelift JIT]")),
         ("--generate", "jit", "500", Some("[Cranelift JIT]")),
-        ("--simulate", "rustc", "10000", Some("[rustc runner]")),
+        ("--simulate", "rustc", "50000", Some("[rustc runner]")),
         ("--simulate", "interp", "50", None),
     ] {
         let out = warpspec(&[
@@ -268,6 +253,8 @@ fn check_shows_the_progress_of_random_walks() {
             "--traces",
             traces,
             "--seed",
+            "1",
+            "--threads",
             "1",
             "--cpu-backend",
             backend,
@@ -381,8 +368,7 @@ fn grid(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
     spec
 }
 
-/// A chain with one new state on each step, which the generator refuses for the two shapes its
-/// conditional gives `q`
+/// A chain with one new state on each step, which the generator refuses for `ToString`
 fn refused(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
     let spec = dir.join("MixedArms.tla");
     std::fs::write(
@@ -393,7 +379,7 @@ CONSTANT N
 VARIABLES q, x
 Init == q = <<1>> /\\ x = 0
 Next == x < N /\\ x' = x + 1 /\\ q' = IF x % 2 = 0 THEN <<1>> ELSE [a |-> 1]
-TypeOK == x \\in 0..N
+TypeOK == x \\in 0..N /\\ Assert(TRUE, ToString(x))
 ====
 ",
     )

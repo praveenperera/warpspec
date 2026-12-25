@@ -22,8 +22,10 @@ use super::spec::{Env, Expr, Init, Kind, Site, Spec, Ty, Update, default_value};
 
 /// A case the minimizer can shrink
 pub trait Shrink: Clone {
+    /// Ordered measure that shrinking drives down; every candidate must be strictly smaller
+    type Size: Ord + Copy;
     /// What shrinking drives down; every candidate must be smaller than its source
-    fn size(&self) -> usize;
+    fn size(&self) -> Self::Size;
     /// The cases one step smaller
     fn candidates(&self) -> Vec<Self>;
     /// Identifies a case, so a rejected one is not tested twice
@@ -54,7 +56,7 @@ pub fn minimize<T: Shrink>(
     let (mut tests, mut steps) = (0, 0);
     'round: loop {
         let size = cur.size();
-        let mut cands: Vec<(usize, T)> = cur
+        let mut cands: Vec<(T::Size, T)> = cur
             .candidates()
             .into_iter()
             .map(|c| (c.size(), c))
@@ -90,6 +92,8 @@ pub fn minimize<T: Shrink>(
 }
 
 impl Shrink for Spec {
+    type Size = usize;
+
     fn size(&self) -> usize {
         Spec::size(self)
     }
@@ -302,6 +306,15 @@ impl TextCase {
         self.cfg.iter().map(|l| format!("{l}\n")).collect()
     }
 
+    /// Total serialized byte length of the module and cfg texts
+    pub fn bytes(&self) -> usize {
+        self.module
+            .iter()
+            .chain(&self.cfg)
+            .map(|l| l.len() + 1)
+            .sum()
+    }
+
     /// The lines that may go: all but the `MODULE` header and the closing `====`
     fn body(&self) -> std::ops::Range<usize> {
         let first = self
@@ -319,12 +332,18 @@ impl TextCase {
 }
 
 impl Shrink for TextCase {
-    fn size(&self) -> usize {
-        self.module
+    type Size = (usize, u128);
+
+    fn size(&self) -> (usize, u128) {
+        let chars = self.bytes();
+        // rank text length ahead of numeric literal sum so large literals never saturate out
+        // line removals, while same-digit shrinks (`40 -> 20`, `9 -> 0`) still strictly decrease
+        let numbers: u128 = self.module[self.body()]
             .iter()
-            .chain(&self.cfg)
-            .map(|l| l.len() + 1)
-            .sum()
+            .flat_map(|line| NUMBER.find_iter(line))
+            .filter_map(|m| m.as_str().parse::<u128>().ok())
+            .fold(0u128, u128::saturating_add);
+        (chars, numbers)
     }
 
     fn key(&self) -> String {
@@ -412,6 +431,7 @@ mod tests {
         #[derive(Clone)]
         struct N(usize);
         impl Shrink for N {
+            type Size = usize;
             fn size(&self) -> usize {
                 self.0
             }
@@ -502,20 +522,83 @@ mod tests {
 
     #[test]
     fn text_case_drops_lines_and_halves_numbers() {
+        // same-digit reductions must strictly decrease size
+        assert!(
+            TextCase::new("---- MODULE M ----\nX == 20\n====\n", "").size()
+                < TextCase::new("---- MODULE M ----\nX == 40\n====\n", "").size()
+        );
+        assert!(
+            TextCase::new("---- MODULE M ----\nX == 0\n====\n", "").size()
+                < TextCase::new("---- MODULE M ----\nX == 9\n====\n", "").size()
+        );
         let module = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\nBad == x \\div 0 = 1\nOther == x < 40\n====\n";
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Other\nINVARIANT Bad\n";
         let case = TextCase::new(module, cfg);
-        // the failure: the module still defines Bad as written and the cfg still checks it
+        // keep Bad and a bound of at least 15 on Other so unrelated lines drop and 40 halves to 20
         let keeps = |c: &TextCase| {
-            Ok(c.module.iter().any(|l| l == "Bad == x \\div 0 = 1")
-                && c.cfg.iter().any(|l| l == "INVARIANT Bad"))
+            let has_bad = c.module.iter().any(|l| l == "Bad == x \\div 0 = 1");
+            let has_bound = c.module.iter().any(|l| {
+                l.strip_prefix("Other == x < ")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n >= 15)
+            });
+            let has_cfg = c.cfg.iter().any(|l| l == "INVARIANT Bad");
+            Ok(has_bad && has_bound && has_cfg)
         };
         let m = minimize(case, 500, keeps).unwrap();
         assert_eq!(
             m.value.module_text(),
-            "---- MODULE M ----\nBad == x \\div 0 = 1\n====\n"
+            "---- MODULE M ----\nBad == x \\div 0 = 1\nOther == x < 20\n====\n"
         );
         assert_eq!(m.value.cfg_text(), "INIT Init\nNEXT Next\nINVARIANT Bad\n");
+        assert!(!m.exhausted);
+    }
+
+    #[test]
+    fn text_case_line_removal_ranks_ahead_of_large_literal_halving() {
+        let huge = u64::MAX;
+        let module = format!(
+            "---- MODULE M ----\nNoise == 1\nBig == {huge}\nCap == 2147483647\nSmall == 40\n====\n"
+        );
+        let start = TextCase::new(&module, "INIT Init\n");
+        let drop_noise = TextCase::new(
+            &format!("---- MODULE M ----\nBig == {huge}\nCap == 2147483647\nSmall == 40\n====\n"),
+            "INIT Init\n",
+        );
+        let halve_cap = TextCase::new(
+            &format!(
+                "---- MODULE M ----\nNoise == 1\nBig == {huge}\nCap == 1073741823\nSmall == 40\n====\n"
+            ),
+            "INIT Init\n",
+        );
+        let halve_huge = TextCase::new(
+            &format!(
+                "---- MODULE M ----\nNoise == 1\nBig == {}\nCap == 2147483647\nSmall == 40\n====\n",
+                huge / 2
+            ),
+            "INIT Init\n",
+        );
+        // line removal stays strictly smaller than start even with u64::MAX present, and ranks
+        // ahead of halving large literals
+        assert!(drop_noise.size() < start.size());
+        assert!(drop_noise.size() < halve_cap.size());
+        assert!(drop_noise.size() < halve_huge.size());
+        // and minimizing still removes Noise and halves 40 -> 20 while preserving Big & Cap
+        let keeps = |c: &TextCase| {
+            let has_big = c.module.iter().any(|l| l == &format!("Big == {huge}"));
+            let has_cap = c.module.iter().any(|l| l == "Cap == 2147483647");
+            let has_small = c.module.iter().any(|l| {
+                l.strip_prefix("Small == ")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n >= 15)
+            });
+            Ok(has_big && has_cap && has_small)
+        };
+        let m = minimize(start, 200, keeps).unwrap();
+        assert_eq!(
+            m.value.module_text(),
+            format!("---- MODULE M ----\nBig == {huge}\nCap == 2147483647\nSmall == 20\n====\n")
+        );
         assert!(!m.exhausted);
     }
 }

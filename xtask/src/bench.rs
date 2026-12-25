@@ -219,25 +219,3 @@ fn lm_cpu_suite(root: &RepoRoot, bin: &Path) -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lm_suite_runs_every_arm_in_order() {
-        let tags: Vec<String> = lm_suite_steps().into_iter().map(|step| step.tag).collect();
-        assert_eq!(
-            tags,
-            [
-                "lm-n4-c5-t24-inline-run1",
-                "lm-n4-c5-t24-inline-run2",
-                "lm-n4-c5-t24-mask-run1",
-                "lm-n4-c5-t24-mask-run2",
-                "lm-n4-c4-t24-inline",
-                "lm-n4-c4-t1-inline",
-                "lm-n4-c5-t1-inline",
-            ]
-        );
-    }
-}

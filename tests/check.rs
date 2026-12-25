@@ -7108,7 +7108,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             "--json",
         ])
     };
-    // TLC counts under automatic and explicit interpreter selection
+    // TLC counts under interpreter, JIT, and automatic selection
     for (spec, want) in [
         ("SymSeqRec", (62, 131, 10)),
         ("SymNested", (1648, 4074, 18)),
@@ -7120,7 +7120,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ("SymSingleton", (3, 5, 2)),
         ("SymEmptySeq", (1, 4, 1)),
     ] {
-        for backend in ["interp", "auto"] {
+        for backend in ["interp", "jit", "auto"] {
             let o = run(&[
                 "check",
                 &format!("specs/regress/{spec}.tla"),
@@ -7132,12 +7132,13 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             ]);
             let v = json(&o);
             assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
-            // only the state with no width is one the compiled backends take
-            let ran = match (spec, backend) {
-                ("SymZeroWidth", "auto") => "jit",
-                _ => "interp",
-            };
-            assert_eq!(v["cpu_backend"], ran, "{spec} {backend}: {v}");
+            match backend {
+                "interp" | "jit" => assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}"),
+                _ => assert!(
+                    matches!(v["cpu_backend"].as_str(), Some("interp" | "jit")),
+                    "{spec} {backend}: {v}"
+                ),
+            }
             assert_eq!(counts(&v), want, "{spec} {backend}");
         }
     }
@@ -7187,10 +7188,16 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             "--json",
         ]);
         let vc = json(&concrete);
-        for backend in ["interp", "auto"] {
+        for backend in ["interp", "jit", "auto"] {
             let sym = check_on(spec, cfg, backend);
             let vs = json(&sym);
-            assert_eq!(vs["cpu_backend"], "interp", "{cfg}: {vs}");
+            match backend {
+                "interp" | "jit" => assert_eq!(vs["cpu_backend"], backend, "{cfg} {backend}: {vs}"),
+                _ => assert!(
+                    matches!(vs["cpu_backend"].as_str(), Some("interp" | "jit")),
+                    "{cfg} {backend}: {vs}"
+                ),
+            }
             assert_eq!(vs["symmetry_liveness"]["mode"], "unreduced", "{cfg}: {vs}");
             assert_eq!(vs["symmetry_liveness"]["sound"], true, "{cfg}: {vs}");
             match want {
@@ -7224,9 +7231,12 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     // In SymInitError and SymActError the initial and [][A]_v properties raise an error there,
     // so that search must not evaluate them at all
     for spec in ["SymMixed", "SymInitError", "SymActError"] {
-        for backend in ["interp", "auto"] {
+        for backend in ["interp", "jit", "auto"] {
             let o = check_on(spec, spec, backend);
             let v = json(&o);
+            if matches!(backend, "interp" | "jit") {
+                assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}");
+            }
             assert_eq!(o.status.code(), Some(13), "{spec} {backend}: {v}");
             assert_eq!(v["violation"]["property"], "Live", "{spec} {backend}: {v}");
             let lasso = &v["lasso_trace"];

@@ -670,8 +670,8 @@ fn compare(
                         "-{} +{}: {} ~ {}",
                         only_sany.len(),
                         only_rust.len(),
-                        clip(only_sany.first().map_or("", |s| s.as_str()), 300),
-                        clip(only_rust.first().map_or("", |s| s.as_str()), 300),
+                        crate::util::first_chars(only_sany.first().map_or("", |s| s.as_str()), 300),
+                        crate::util::first_chars(only_rust.first().map_or("", |s| s.as_str()), 300),
                     );
                     let mut text = String::new();
                     for line in &only_sany {
@@ -726,13 +726,6 @@ fn multiset_diff(a: &[String], b: &[String]) -> (Vec<String>, Vec<String>) {
         }
     }
     (only_a, only_b)
-}
-
-fn clip(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
 }
 
 fn one_line(s: &str) -> String {
@@ -812,7 +805,7 @@ fn summarize(
             r.sany,
             r.rust,
             r.structure,
-            clip(&r.detail, 200)
+            crate::util::first_chars(&r.detail, 200)
         );
     }
     println!(

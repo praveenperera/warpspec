@@ -613,17 +613,6 @@ pub fn verdict_line(text: &str) -> Option<&str> {
     })
 }
 
-/// The log name for a cfg: its path below specifications/ in lowercase snake case
-pub fn oracle_slug(cfg: &str) -> String {
-    static NON_ALNUM: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new("[^a-z0-9]+").expect("slug regex"));
-    let trimmed = cfg.strip_prefix("specifications/").unwrap_or(cfg);
-    let trimmed = trimmed.strip_suffix(".cfg").unwrap_or(trimmed);
-    NON_ALNUM
-        .replace_all(&trimmed.to_lowercase(), "_")
-        .into_owned()
-}
-
 fn example_models(examples: &Path, wanted: Option<&str>) -> Result<Vec<ExampleModel>> {
     let mut manifests: Vec<PathBuf> = fs::read_dir(examples.join("specifications"))
         .wrap_err_with(|| format!("could not list {}/specifications", examples.display()))?
@@ -742,7 +731,7 @@ fn oracle_run(
     args: &OracleSettings,
     live: impl FnOnce(Command, Duration) -> Result<LiveRun>,
 ) -> Result<String> {
-    let slug = oracle_slug(&model.cfg);
+    let slug = crate::util::slug(&model.cfg);
     let log = out.join(format!("{slug}-w1.log"));
     // disabling trace exploration can change TLC's value order; redirect its files instead
     let traces = tempfile::tempdir()?;
@@ -990,7 +979,7 @@ mod tests {
         assert_eq!(verdict_line(timeout), Some("ORACLE TIMEOUT after 5 s"));
         assert_eq!(OracleLog::classify("Starting...\n"), OracleLog::Unfinished);
         assert_eq!(
-            oracle_slug("specifications/ewd840/EWD840_anim.cfg"),
+            crate::util::slug("specifications/ewd840/EWD840_anim.cfg"),
             "ewd840_ewd840_anim"
         );
     }

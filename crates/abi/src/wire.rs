@@ -1586,7 +1586,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 8;
+    pub const VERSION: u64 = 9;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -1810,6 +1810,8 @@ pub mod claim {
         Internal { message: NonEmpty },
         /// The engine cannot establish the result
         Refusal { reason: NonEmpty },
+        /// The value core declined an operation during search, leaving no proven verdict
+        Unsettled { reason: NonEmpty },
     }
 
     /// A check in its own ordered list, not identified by display name alone
@@ -4698,6 +4700,35 @@ pub mod claim {
                 ClosingTotals::Unavailable
             );
             assert_eq!(context.names.get(&(List::Invariant, 3)), Some(&"Safe"));
+        }
+
+        #[test]
+        fn unsettled_stop_round_trips_through_claim_wire() {
+            let request = Request {
+                startup: StartupId::fresh(),
+                execution: ExecutionId::fresh(),
+                encoding: Encoding::Scalar,
+                model: NonEmpty::try_from(String::from("Probe")).unwrap(),
+                words: NonZeroU64::new(1).unwrap(),
+                deadlock: false,
+                liveness: false,
+                seen_states: false,
+                search: Search::Bfs,
+            };
+            let outcome = SearchExit::Stopped(EngineStop {
+                reason: Stop::Unsettled {
+                    reason: NonEmpty::try_from(String::from(
+                        "the value core declined an operation: cannot test membership",
+                    ))
+                    .unwrap(),
+                },
+                progress: Progress::Unavailable,
+            });
+            let claim = ExitClaim::new(request.clone(), outcome.clone()).unwrap();
+            let encoded = serde_json::to_vec(&claim).unwrap();
+            let decoded = ExitClaim::decode(&encoded, &request).unwrap();
+            assert_eq!(decoded.outcome(), &outcome);
+            assert_eq!(decoded.unverified_totals(), ClosingTotals::Unavailable);
         }
     }
 }

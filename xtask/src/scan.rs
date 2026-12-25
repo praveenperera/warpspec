@@ -100,16 +100,7 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, 
     Value::deserialize(deserializer).map(Some)
 }
 
-/// Formats a JSON value the way Python's `str()` prints the decoded value
-fn py_str(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        other => other.to_string(),
-    }
-}
+use crate::util::py_str;
 
 /// Operator families, matched on comment-stripped module text
 const MODULE_FEATURES: [(&str, &str); 26] = [
@@ -279,15 +270,10 @@ struct Cfg(HashMap<CfgKey, Vec<String>>);
 
 impl Cfg {
     fn parse(text: &str) -> Self {
-        static LINE_COMMENT: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\\\*[^\n]*").expect("cfg comment regex"));
-        static BLOCK_COMMENT: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?s)\(\*.*?\*\)").expect("cfg comment regex"));
         static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"[A-Za-z_][A-Za-z0-9_!]*|<-|=|\{|\}|,|\S").expect("cfg token regex")
         });
-        let text = LINE_COMMENT.replace_all(text, "");
-        let text = BLOCK_COMMENT.replace_all(&text, "");
+        let text = strip_comments(text);
         let mut sections: HashMap<CfgKey, Vec<String>> = HashMap::new();
         let mut current = None;
         for token in TOKEN.find_iter(&text).map(|m| m.as_str()) {
@@ -803,6 +789,19 @@ mod tests {
         );
         assert!(cfg.tokens(CfgKey::Constant).iter().any(|t| t == "<-"));
         assert_eq!(cfg.tokens(CfgKey::CheckDeadlock), ["FALSE"]);
+        assert!(!cfg.has(CfgKey::Symmetry));
+    }
+
+    #[test]
+    fn cfg_parse_handles_nested_block_comments() {
+        let cfg = Cfg::parse(
+            "INIT Init\n(* outer (* inner *) INVARIANT Ignored\nSYMMETRY IgnoredSym *)\n\
+             INVARIANT Kept\n",
+        );
+        assert_eq!(
+            cfg.identifiers(CfgKey::Invariant).collect::<Vec<_>>(),
+            ["Kept"]
+        );
         assert!(!cfg.has(CfgKey::Symmetry));
     }
 }

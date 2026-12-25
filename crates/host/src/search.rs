@@ -209,7 +209,7 @@ fn begin<P: Spec>(
     let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
-        return Err(eyre!("cannot initialize the model arena: {why}"));
+        return Ok(why.into_stop(Progress::BeforeInit));
     }
     if request.liveness != checked.checks_temporal() {
         return Err(eyre!("the request and the model disagree about temporal checks"));
