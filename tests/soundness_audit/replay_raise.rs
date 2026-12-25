@@ -524,7 +524,9 @@ const DFID: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 
 enum DfidStop {
     Invariant(i32),
-    NextError,
+    /// TLC exits 255 (`next_evaluation`); compiled DFID declines the incomplete action vector
+    /// (exit 1 `unsupported`)
+    NextErrorCompiledUnsupported,
 }
 
 fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: DfidStop) {
@@ -534,20 +536,23 @@ fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: DfidStop) {
     for backend in DFID {
         let at = format!("{name} --dfid {depth} on {backend}");
         let (code, v) = check(&p, &f, backend, &extra);
-        let DfidStop::Invariant(want) = want else {
-            if matches!(backend, "jit" | "rustc") && code == Some(1) {
+        match want {
+            DfidStop::Invariant(want) => {
+                assert_eq!(code, Some(want), "{at}: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+            }
+            DfidStop::NextErrorCompiledUnsupported if matches!(backend, "jit" | "rustc") => {
+                assert_eq!(code, Some(1), "{at}: {v}");
                 assert_eq!(v["result"], "stopped", "{at}: {v}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-                continue;
             }
-            assert_eq!(code, Some(255), "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
-            assert_eq!(xs(&v), [0], "{at}: {v}");
-            continue;
-        };
-        assert_eq!(code, Some(want), "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+            DfidStop::NextErrorCompiledUnsupported => {
+                assert_eq!(code, Some(255), "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+                assert_eq!(xs(&v), [0], "{at}: {v}");
+            }
+        }
     }
 }
 
@@ -632,14 +637,14 @@ fn dfid_exits_with_the_first_check_its_replay_fails() {
             DfidStop::Invariant(76),
         ),
         // a false invariant before an error in the same action, which TLC computes first
-        // (exit 255)
+        // (exit 255); compiled DFID declines the incomplete action vector (exit 1)
         (
             "DfidSameAction",
             "",
             "IF x = 0 THEN (x' = 1 \\/ x' = <<1>>[x + 2]) ELSE UNCHANGED x",
             "x # 1".to_string(),
             "",
-            DfidStop::NextError,
+            DfidStop::NextErrorCompiledUnsupported,
         ),
         // a CONSTRAINT raising on the sibling, which TLC evaluates after it checked the
         // successors before it, ends the replay (exit 255)
@@ -653,14 +658,15 @@ fn dfid_exits_with_the_first_check_its_replay_fails() {
         ),
         // a call whose argument folds to 0 but reads x is one TLC action (`Tool.getActionsAppl`
         // splits only where SANY levels every argument constant), so the error computing its
-        // second successor comes first (exit 255); its slots share the operator's name
+        // second successor comes first (exit 255); its slots share the operator's name, and
+        // compiled DFID declines the incomplete action vector (exit 1)
         (
             "DfidStateArgument",
             "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2",
             "Step(IF TRUE THEN 0 ELSE x)",
             "x # 1".to_string(),
             "",
-            DfidStop::NextError,
+            DfidStop::NextErrorCompiledUnsupported,
         ),
     ] {
         let c = Case {

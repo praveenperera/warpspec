@@ -5008,6 +5008,10 @@ fn action_splitting_memoizes_let_chains_without_colliding_across_calls() {
     };
     let const_chain = make_chain("TRUE");
     let state_chain = make_chain("x = 0");
+    let mut param_chain = String::from("    P0(a) == a\n");
+    for i in 1..=30 {
+        param_chain.push_str(&format!("    P{i}(a) == P{p}(a) \\/ P{p}(a)\n", p = i - 1));
+    }
     let tla = format!(
         "---- MODULE SplitLetChain ----\n\
          EXTENDS Naturals, Sequences\n\
@@ -5017,13 +5021,21 @@ fn action_splitting_memoizes_let_chains_without_colliding_across_calls() {
          A2 == x' = <<1>>[x + 2]\n\
          Step(p) == A1 \\/ A2\n\
          F(p) == LET D == p IN D + D\n\
+         G(p) == LET D(a) == p + a IN D(0) + D(1)\n\
          NextConst == LET\n\
          {const_chain}\
          IN Step(D30)\n\
          NextState == LET\n\
          {state_chain}\
          IN Step(D30)\n\
+         NextParamConst == LET\n\
+         {param_chain}\
+         IN Step(P30(TRUE))\n\
+         NextParamState == LET\n\
+         {param_chain}\
+         IN Step(P30(x = 0))\n\
          NextMixed == Step(F(0) + F(x))\n\
+         NextParamMixed == Step(G(0) + G(x))\n\
          Inv == x # 1\n\
          ====\n"
     );
@@ -5056,41 +5068,138 @@ fn action_splitting_memoizes_let_chains_without_colliding_across_calls() {
         .report
     };
 
-    // constant 30-deep doubling LET chain splits Step(D30) into A1 and A2, hitting Inv on A1
-    let start = Instant::now();
-    let r = run_dfid("const.cfg", "NextConst");
-    assert!(
-        start.elapsed() < Duration::from_secs(10),
-        "constant chain action splitting took {:?}",
-        start.elapsed()
-    );
-    assert_eq!(
-        r.verdict,
-        Verdict::Violated {
-            invariant: "Inv".into()
+    // constant 30-deep doubling LET chains split Step into A1 and A2, hitting Inv on A1
+    for (cfg_name, next) in [
+        ("const.cfg", "NextConst"),
+        ("param_const.cfg", "NextParamConst"),
+    ] {
+        let start = Instant::now();
+        let r = run_dfid(cfg_name, next);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{next} action splitting took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next}"
+        );
+    }
+
+    // state-level 30-deep doubling LET chains keep Step one action, hitting A2's error
+    for (cfg_name, next) in [
+        ("state.cfg", "NextState"),
+        ("param_state.cfg", "NextParamState"),
+    ] {
+        let start = Instant::now();
+        let r = run_dfid(cfg_name, next);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{next} action splitting took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(r.verdict, Verdict::NextError { .. }),
+            "{next}: expected NextError, got {:?}",
+            r.verdict
+        );
+    }
+
+    // F(0) + F(x) and G(0) + G(x) have state level (the constant call's memo must not poison
+    // the state call), so Step stays one action and A2's error runs before A1's invariant check
+    for (cfg_name, next) in [
+        ("mixed.cfg", "NextMixed"),
+        ("param_mixed.cfg", "NextParamMixed"),
+    ] {
+        let r = run_dfid(cfg_name, next);
+        assert!(
+            matches!(r.verdict, Verdict::NextError { .. }),
+            "{next}: expected NextError, got {:?}",
+            r.verdict
+        );
+    }
+}
+
+/// Bound names from quantifiers and function constructors survive unfolding into operators and
+/// LET definitions, even when an extended module's bound name matches a root state variable
+/// (TLC 2026.11.28 `-workers 1 -dfid 3`: exit 12, Inv violated, 2 states generated / distinct)
+#[test]
+fn bound_names_survive_unfold_during_action_splitting() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-    );
+    }
 
-    // state-level 30-deep doubling LET chain keeps Step(D30) one action, hitting A2's error
-    let start = Instant::now();
-    let r = run_dfid("state.cfg", "NextState");
-    assert!(
-        start.elapsed() < Duration::from_secs(10),
-        "state chain action splitting took {:?}",
-        start.elapsed()
-    );
-    assert!(
-        matches!(r.verdict, Verdict::NextError { .. }),
-        "expected NextError, got {:?}",
-        r.verdict
-    );
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("warpspec_bound_unfold_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
 
-    // F(0) + F(x) has state level (F(0) constant must not poison F(x)), so Step stays one
-    // action and A2's error runs before A1's invariant check
-    let r = run_dfid("mixed.cfg", "NextMixed");
-    assert!(
-        matches!(r.verdict, Verdict::NextError { .. }),
-        "expected NextError, got {:?}",
-        r.verdict
-    );
+    let lib = "\
+---- MODULE Lib ----
+EXTENDS Naturals
+Id(a) == a
+Some(S) == \\E v \\in S : Id(v) = v
+Iter(S) ==
+    LET iter[s \\in SUBSET S] == LET x == s IN x
+    IN iter[S]
+====
+";
+    let main = "\
+---- MODULE BoundUnfold ----
+EXTENDS Naturals, Sequences, Lib
+VARIABLE v, s
+Init == v = 0 /\\ s = 0
+A1 == v' = 1 /\\ s' = 0
+A2 == v' = <<1>>[v + 2] /\\ s' = 0
+Step(p) == A1 \\/ A2
+NextSome == Step(Some({1}))
+NextIter == Step(Iter({1}))
+Inv == v # 1
+====
+";
+    std::fs::write(dir.0.join("Lib.tla"), lib).expect("write Lib.tla");
+    let spec_path = dir.0.join("BoundUnfold.tla");
+    std::fs::write(&spec_path, main).expect("write BoundUnfold.tla");
+
+    for (cfg_name, next) in [("some.cfg", "NextSome"), ("iter.cfg", "NextIter")] {
+        let cfg_path = dir.0.join(cfg_name);
+        std::fs::write(
+            &cfg_path,
+            format!("INIT Init\nNEXT {next}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .expect("write cfg");
+        let opts = Options {
+            dfid: std::num::NonZeroU32::new(3),
+            ..Options::default()
+        };
+        let r = warpspec_interp::startup(
+            &spec_path,
+            &cfg_path,
+            warpspec_interp::RunConfig::recorded(opts, Limits::default()),
+            |out| {
+                let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search to start for {next}");
+                };
+                let (searched, exit) = ready.search()?;
+                searched.finish(exit)
+            },
+        )
+        .expect("dfid check runs")
+        .report;
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next}"
+        );
+        assert_eq!(r.stats.generated, 2, "{next}");
+        assert_eq!(r.stats.distinct, 2, "{next}");
+    }
 }

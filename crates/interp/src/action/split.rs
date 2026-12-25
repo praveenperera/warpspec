@@ -191,6 +191,10 @@ impl<'p> AstLevelContext<'p> for SanyLevels<'p> {
     fn bind_let(&self, env: &Self::Env, defs: &'p [Arc<Def>]) -> Self::Env {
         bind_let_lex(env, defs)
     }
+
+    fn bind_constants(&self, env: &Self::Env, names: &[&'p str]) -> Self::Env {
+        env.constants(names.iter().copied())
+    }
 }
 
 type Result<T> = std::result::Result<T, HostError<Fault>>;

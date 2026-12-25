@@ -136,4 +136,8 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
         let rounds = 1 + defs.iter().filter(|d| d.in_recursive).count();
         (0..rounds).fold(env.clone(), |env, _| env.bind_let(defs))
     }
+
+    fn bind_constants(&self, env: &Self::Env, names: &[&'b str]) -> Self::Env {
+        env.constants(names.iter().copied())
+    }
 }
