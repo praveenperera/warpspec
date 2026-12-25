@@ -15,6 +15,7 @@
 //! order come from the interned-value arena, so a module without one calls no arena function
 //! and runs on a GPU
 
+use warpspec_lir::build::state::{Leaf, read as read_leaf, write as write_leaf};
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ConstRef, ModuleBuilder, StagedArg, StagedLocal, StagedVal as V,
 };
@@ -24,6 +25,7 @@ use warpspec_value::canon::{CanonValue, Node, Tree};
 use super::compare::eq;
 use super::mask::{self, Bits, UniverseId, each};
 use super::rep::{Keys, Kind, Rep, Universes, index};
+use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::words_ty;
@@ -36,6 +38,9 @@ pub(super) const CANON: &str = "canon";
 /// The table of the position each member sends each model value to, and what the name of a
 /// listed universe's own starts with
 const IMAGES: &str = "SYMMETRY_IMAGES";
+
+/// The inverse of [`IMAGES`]: which model value member `k` maps to position `j`
+const INV_IMAGES: &str = "SYMMETRY_INV_IMAGES";
 
 /// Declines a layout that holds a value and not each of its images under `group`, since an
 /// image outside its layout would be stored as another value. The hints are closed over the
@@ -124,6 +129,146 @@ fn universes(rep: &Rep, u: &Universes, out: &mut Vec<UniverseId>) {
     }
 }
 
+/// Whether a value of this form can hold an interned arena handle
+fn holds_handle(rep: &Rep, u: &Universes) -> bool {
+    match rep {
+        Rep::Handle => true,
+        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
+        Rep::Mask(id) => holds_handle(u.universe(*id).rep(), u),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_handle(e, u),
+        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(|x| holds_handle(x, u)),
+        Rep::Record(fs) => fs.iter().any(|(_, x)| holds_handle(x, u)),
+    }
+}
+
+/// The scalar leaf holding a field when it packs into a single word slice whose raw code
+/// uniquely identifies its value, or `Some(None)` when the field has a single possible value
+fn single_scalar_leaf(field: &Field) -> Option<Option<Leaf>> {
+    match field {
+        Field::Bool(leaf) => Some(Some(*leaf)),
+        Field::Int { leaf, .. } | Field::Enum { leaf, .. } => Some(*leaf),
+        Field::Handle(_)
+        | Field::BitSet { .. }
+        | Field::Tuple(_)
+        | Field::Record(_)
+        | Field::Fun { .. }
+        | Field::Map { .. }
+        | Field::Seq { .. }
+        | Field::Sparse { .. } => None,
+    }
+}
+
+/// Whether two scalar slots encode values identically, so swapping their raw leaf codes
+/// permutes their TLA+ values without changing any value's meaning
+fn same_scalar_encoding(a: &Field, b: &Field) -> bool {
+    match (a, b) {
+        (Field::Bool(la), Field::Bool(lb)) => la.width() == lb.width(),
+        (
+            Field::Int {
+                leaf: la,
+                min: mina,
+                max: maxa,
+            },
+            Field::Int {
+                leaf: lb,
+                min: minb,
+                max: maxb,
+            },
+        ) => mina == minb && maxa == maxb && la.map(Leaf::width) == lb.map(Leaf::width),
+        (
+            Field::Enum {
+                leaf: la,
+                values: va,
+            },
+            Field::Enum {
+                leaf: lb,
+                values: vb,
+            },
+        ) => la.map(Leaf::width) == lb.map(Leaf::width) && va.all().eq(vb.all()),
+        _ => false,
+    }
+}
+
+/// When `canon` is only used to key orbits (no VIEW and no arena handle whose TLC order could
+/// fail), a single moving total-domain function on model keys with a non-model single-leaf
+/// range under the full symmetric group on its moved keys is canonicalized by sorting those
+/// leaves directly without iterating over the group
+fn full_symmetric_fun_leaves(
+    l: &Lowering<'_>,
+    group: &Group,
+    moving: &[usize],
+) -> Option<Vec<Leaf>> {
+    if l.view.is_some() || moving.len() != 1 {
+        return None;
+    }
+    let var = moving[0];
+    let rep = &l.var_reps[var];
+    if holds_handle(rep, l.u) {
+        return None;
+    }
+    let Rep::Fun(Keys::Scalar(Kind::Model), elem) = rep else {
+        return None;
+    };
+    if holds_model(elem, l.u) {
+        return None;
+    }
+    let Field::Fun { keys, range } = &l.fields[var] else {
+        return None;
+    };
+    let moved_atoms = group.atoms();
+    if moved_atoms.len() < 2 || moved_atoms.len() > 12 {
+        return None;
+    }
+    let factorial = (1..=moved_atoms.len() as u64).try_fold(1u64, u64::checked_mul)?;
+    if factorial != group.len() as u64 + 1 {
+        return None;
+    }
+    let mut leaves = Vec::with_capacity(moved_atoms.len());
+    let mut first_slot: Option<&Field> = None;
+    let mut matched = 0usize;
+    for (key, slot) in keys.iter().zip(range) {
+        if moved_atoms.contains(key) {
+            matched += 1;
+            let leaf = single_scalar_leaf(slot)?;
+            match first_slot {
+                None => first_slot = Some(slot),
+                Some(first) if !same_scalar_encoding(first, slot) => return None,
+                Some(_) => {}
+            }
+            if let Some(leaf) = leaf {
+                leaves.push(leaf);
+            }
+        }
+    }
+    (matched == moved_atoms.len()).then_some(leaves)
+}
+
+/// Whether `v` is a fixed-domain model-keyed function whose domain is closed under `group`
+/// and whose range values never move under `group`
+fn is_fixed_model_fun(l: &Lowering<'_>, group: &Group, var: usize) -> bool {
+    let Field::Fun { keys, .. } = &l.fields[var] else {
+        return false;
+    };
+    let Rep::Fun(Keys::Scalar(Kind::Model), elem) = &l.var_reps[var] else {
+        return false;
+    };
+    !holds_model(elem, l.u) && group.atoms().iter().all(|a| keys.contains(a))
+}
+
+/// Builds the inverse of `table` (`models` entries per member)
+fn invert_table(table: &[u32], models: usize) -> Vec<u32> {
+    let mut inv = vec![0u32; table.len()];
+    if models == 0 {
+        return inv;
+    }
+    for (row, inv_row) in table.chunks_exact(models).zip(inv.chunks_exact_mut(models)) {
+        for (from, &to) in row.iter().enumerate() {
+            inv_row[to as usize] = from as u32;
+        }
+    }
+    inv
+}
+
 /// Emits [`CANON`], which every function that keys a state calls. Where no variable can hold a
 /// model value it gives each state itself
 pub(super) fn canon(
@@ -135,6 +280,39 @@ pub(super) fn canon(
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
+    if let Some(leaves) = full_symmetric_fun_leaves(l, group, &moving) {
+        return carry(|_| {
+            out.func(CANON, words_ty(words), false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let mut b = f.body();
+                if leaves.len() < 2 {
+                    return b.ret(s.get());
+                }
+                let mut vals = Vec::with_capacity(leaves.len());
+                for (i, &leaf) in leaves.iter().enumerate() {
+                    let v = read_leaf(s.get(), leaf)?;
+                    vals.push(b.let_val(&format!("slot{i}"), v)?);
+                }
+                // branchless insertion sorting network over the packed leaf codes
+                for i in 1..vals.len() {
+                    for j in (0..i).rev() {
+                        let a = b.let_val("a", vals[j].get())?;
+                        let c = vals[j + 1].get();
+                        let ordered = b.share("ord", a.get().le(c.clone())?)?;
+                        let lo = V::select(ordered.clone(), a.get(), c.clone())?;
+                        let hi = V::select(ordered, c, a.get())?;
+                        b.assign_local(&vals[j], lo)?;
+                        b.assign_local(&vals[j + 1], hi)?;
+                    }
+                }
+                let t = b.let_val("t", s.get())?;
+                for (&leaf, val) in leaves.iter().zip(&vals) {
+                    write_leaf(&mut b, t.place(), leaf, val.get())?;
+                }
+                b.ret(t.get())
+            })
+        });
+    }
     let images = if moving.is_empty() {
         None
     } else {
@@ -151,9 +329,16 @@ pub(super) fn canon(
         }
         let models = l.u.values(Kind::Model);
         let table = group.table(models, l.tree)?;
+        let inv_table = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
+            let inv = invert_table(&table, models.len());
+            Some(out.add_u32_table(INV_IMAGES, &inv)?)
+        } else {
+            None
+        };
         Some(Images {
             l,
             table: out.add_u32_table(IMAGES, &table)?,
+            inv_table,
             models: models.len() as u64,
             masks,
         })
@@ -174,6 +359,7 @@ pub(super) fn canon(
                 vars.push(Moving {
                     var: i,
                     rep: &l.var_reps[i],
+                    fixed_model_fun: is_fixed_model_fun(l, group, i),
                     own,
                     least,
                 });
@@ -200,6 +386,7 @@ pub(super) fn least(b: &mut BlockBuilder<'_, '_>, s: &StagedLocal) -> BuildResul
 struct Moving<'a> {
     var: usize,
     rep: &'a Rep,
+    fixed_model_fun: bool,
     own: StagedLocal,
     least: StagedLocal,
 }
@@ -208,6 +395,8 @@ struct Moving<'a> {
 struct Images<'a> {
     l: &'a Lowering<'a>,
     table: ConstRef,
+    /// Inverse of `table` when some moving variable is a fixed-domain model-keyed function
+    inv_table: Option<ConstRef>,
     /// The model values each member's row of the table has
     models: u64,
     /// The table of each listed universe whose values some member may move
@@ -220,8 +409,36 @@ impl Images<'_> {
     fn keep_least(&self, b: &mut BlockBuilder<'_, '_>, vars: &[Moving<'_>], k: V) -> LR<()> {
         let tied = b.let_val("tied", V::bool(true))?;
         let smaller = b.let_val("smaller", V::bool(false))?;
-        let mut images = Vec::with_capacity(vars.len());
+        let mut images: Vec<Option<StagedLocal>> = Vec::with_capacity(vars.len());
         for v in vars {
+            if v.fixed_model_fun
+                && let (Some(inv), Rep::Fun(_, elem)) = (self.inv_table.as_ref(), v.rep)
+            {
+                // compare entry-by-entry via the inverse permutation with immediate exit on
+                // the first differing key; materialize into `least` only if this member wins
+                let row = b.share("inv_row", k.clone().wrapping_mul(u64v(self.models))?)?;
+                carry(|held| {
+                    b.if_then(tied.get(), |b| {
+                        b.for_range_val("key", u64v(0), u64v(self.models), |b, j| {
+                            let from = inv
+                                .val()
+                                .index(row.clone().wrapping_add(j.clone())?)?
+                                .cast(Int::U64)?;
+                            let cand = b.share("cand", v.own.get().field(1)?.index(from)?)?;
+                            let best = b.share("best", v.least.get().field(1)?.index(j)?)?;
+                            let same = eq(b, elem, &cand, &best, self.l.u)?;
+                            b.if_then(same.logical_not()?, |b| {
+                                let less = held.hold(self.l.less(b, elem, cand, best))?;
+                                b.assign_local(&smaller, less)?;
+                                b.assign_local(&tied, V::bool(false))?;
+                                b.break_loop()
+                            })
+                        })
+                    })
+                })?;
+                images.push(None);
+                continue;
+            }
             let image = b.let_val(&format!("image{}", v.var), v.own.get())?;
             carry(|held| {
                 b.if_then(tied.get().or(smaller.get())?, |b| {
@@ -238,12 +455,29 @@ impl Images<'_> {
                     })
                 })
             })?;
-            images.push(image);
+            images.push(Some(image));
         }
         Ok(b.if_then(smaller.get(), |b| {
-            vars.iter()
-                .zip(&images)
-                .try_for_each(|(v, image)| b.assign_local(&v.least, image.get()))
+            for (v, image) in vars.iter().zip(&images) {
+                match image {
+                    Some(image) => b.assign_local(&v.least, image.get())?,
+                    None => {
+                        let Some(inv) = self.inv_table.as_ref() else {
+                            continue;
+                        };
+                        let row = b.share("inv_row", k.clone().wrapping_mul(u64v(self.models))?)?;
+                        b.for_range_val("key", u64v(0), u64v(self.models), |b, j| {
+                            let from = inv
+                                .val()
+                                .index(row.clone().wrapping_add(j.clone())?)?
+                                .cast(Int::U64)?;
+                            let val = v.own.get().field(1)?.index(from)?;
+                            b.assign(v.least.place().field(1)?.index(j)?, val)
+                        })?;
+                    }
+                }
+            }
+            Ok(())
         })?)
     }
 

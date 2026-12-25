@@ -382,10 +382,7 @@ impl Universes {
             });
         }
         // sets of integers are lists unless every integer any of them may hold is known
-        let mut listed_ints = false;
-        for var in &layout.schema.vars {
-            listed_ints |= lists_integers(&var.sort, &var.repr);
-        }
+        let listed_ints = layout_lists_integers(layout);
         if let Some(ints) = integers.filter(|_| !listed_ints && layout.view.is_none()) {
             let ints = ints.iter().map(|i| tree.int(*i));
             let ints: Vec<_> = ints.chain(self.ints.iter().cloned()).collect();
@@ -646,7 +643,7 @@ fn depth(sort: &Sort) -> usize {
 
 /// Calls `f` with the member sort and universe of every set of sort `s` stored as `r` that
 /// the layout holds as bits
-fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) {
+pub(crate) fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) {
     match (s, r) {
         (Sort::Set(e), VarRepr::BitSet { universe, .. }) => f(e, universe),
         (Sort::Set(e), VarRepr::SparseSet { elem, .. })
@@ -669,8 +666,26 @@ fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) 
     }
 }
 
+/// Whether `layout` stores a `VarRepr::BitSet` whose element sort equals `elem`
+pub(crate) fn layout_has_bitset(layout: &LayoutPlan, elem: &Sort) -> bool {
+    let mut found = false;
+    for var in layout
+        .schema
+        .vars
+        .iter()
+        .chain(layout.view.iter().flat_map(|v| &v.vars))
+    {
+        stored_bits(&var.sort, &var.repr, &mut |e, _| {
+            if e == elem {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
 /// Whether the layout stores a set of integers inside `s` as a list
-fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
+pub(crate) fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
     match (s, r) {
         (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
             **e == Sort::Int || lists_integers(e, elem)
@@ -688,6 +703,15 @@ fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `layout` stores any set of integers as a `VarRepr::SparseSet`
+pub(crate) fn layout_lists_integers(layout: &LayoutPlan) -> bool {
+    layout
+        .schema
+        .vars
+        .iter()
+        .any(|var| lists_integers(&var.sort, &var.repr))
 }
 
 /// Every key a layout's functions may have

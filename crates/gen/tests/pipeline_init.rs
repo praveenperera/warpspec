@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect};
-use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
+use warpspec_gen::pipeline::core_ir::{
+    Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
+};
 use warpspec_gen::pipeline::lower::init::{
     InitEmission, InitEnd, InitEntry, InitStage, InitStates,
 };
@@ -18,8 +20,8 @@ use warpspec_gen::pipeline::lower::{LowerError, init_states};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
-    compile,
+    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, CoreVal, DeclineReason,
+    EffectGrant, VarRepr, compile,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
 use warpspec_lir::ModelMeta;
@@ -556,7 +558,7 @@ fn the_cli_gives_tlcs_answer_on_every_init_case() {
     }
 }
 
-/// Golden words from the interpreter's settled Value::hash64, not the packed encodings
+/// Golden structural key words from the compiled VIEW hasher, independent of packed layout
 #[test]
 fn view_fingerprints_match_structural_values() {
     for (expr, hash) in [
@@ -601,4 +603,337 @@ V == x",
         package(&handles, CompileTarget::Gpu),
         Err(LowerError::Declined(DeclineReason::InternedHandle { .. }))
     ));
+}
+
+fn collect_set_sources_in_block(block: &Block, out: &mut Vec<SetSource>) {
+    for stmt in &block.stmts {
+        collect_set_sources_in_stmt(stmt, out);
+    }
+}
+
+fn collect_set_sources_in_stmt(stmt: &Stmt, out: &mut Vec<SetSource>) {
+    match stmt {
+        Stmt::Let {
+            def: Def::Expr(CoreExpr::Set(set)),
+            ..
+        } => {
+            out.push(set.source.clone());
+            if let SetSource::Comprehension { body, .. } = &set.source {
+                collect_set_sources_in_block(body, out);
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            collect_set_sources_in_block(then, out);
+            collect_set_sources_in_block(els, out);
+        }
+        Stmt::Fold { body, .. } => collect_set_sources_in_block(body, out),
+        _ => {}
+    }
+}
+
+fn collect_set_sources_in_action(action: &Action, out: &mut Vec<SetSource>) {
+    match action {
+        Action::Do(stmts, rest) => {
+            for stmt in stmts {
+                collect_set_sources_in_stmt(stmt, out);
+            }
+            collect_set_sources_in_action(rest, out);
+        }
+        Action::Choose(branches) => {
+            for branch in branches {
+                collect_set_sources_in_action(branch, out);
+            }
+        }
+        Action::If { then, els, .. } => {
+            collect_set_sources_in_action(then, out);
+            collect_set_sources_in_action(els, out);
+        }
+        Action::ForEach { body, .. } => collect_set_sources_in_action(body, out),
+        Action::Disabled | Action::Raise(_) | Action::Generate { .. } | Action::Found => {}
+    }
+}
+
+#[test]
+fn bitmask_filter_and_subset_folding_preserve_semantics_and_faults() {
+    // 2-word record bitmask set (70 elements) with constant filter and SUBSET check
+    let folded = Case {
+        name: "MaskFold",
+        body: r"VARIABLE s
+M == [id: 0..69]
+Init == s = {[id |-> 0], [id |-> 65]}
+Next == \E x \in {m \in s : m.id >= 64} :
+            \/ s' = s \cup {[id |-> x.id - 64]}
+            \/ s' = s \cup {[id |-> 66]}
+Inv == s \in SUBSET M",
+        cfg: "INIT Init\nNEXT Next\nINVARIANT Inv",
+    };
+    // assert directly on the specialized CoreProgram that both folds fired
+    {
+        let snap = frozen(&folded);
+        let input = snap
+            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
+            .unwrap();
+        let solved = analyze(&input, CompileOptions::default()).unwrap();
+        let layout = infer_schema(solved).unwrap();
+        assert!(
+            matches!(
+                &layout.plan().schema.vars[0].repr,
+                VarRepr::BitSet { universe, .. } if universe.len() > 64
+            ),
+            "expected multi-word BitSet for s, got {:?}",
+            layout.plan().schema.vars[0].repr
+        );
+        let spec = specialize(layout).unwrap();
+        let mut sources = Vec::new();
+        for slot in &spec.program().next {
+            collect_set_sources_in_action(&slot.body, &mut sources);
+        }
+        assert!(
+            sources.iter().any(|src| matches!(
+                src,
+                SetSource::Combine(SetOp::Intersect, _, CoreVal::Static(_))
+            )),
+            "expected constant Intersect mask in Next, got {sources:?}"
+        );
+        assert!(
+            !sources
+                .iter()
+                .any(|src| matches!(src, SetSource::Comprehension { .. })),
+            "filter comprehension should have folded away: {sources:?}"
+        );
+        let inv = &spec.program().invariants[0].body;
+        assert!(
+            matches!(&inv.end, CoreEnd::Yield(CoreVal::Static(_)))
+                && !inv
+                    .stmts
+                    .iter()
+                    .any(|s| matches!(s, Stmt::Fold { .. } | Stmt::Check { .. })),
+            "s \\in SUBSET M should fold to a static Boolean with no loop or check, got {inv:?}"
+        );
+    }
+    // mixed BitSet + SparseSet integer variables: SparseSet filter must NOT fold to a static
+    // Intersect mask because lower/rep.rs does not give Sort::Int a bitmask universe here
+    let mixed_sparse = Case {
+        name: "MaskMixedSparse",
+        body: r"VARIABLES b, sparse
+Init == b = {0, 1} /\ sparse = {10, 150}
+Next == /\ b' = b \cup {2}
+        /\ \E x \in {m \in sparse : m < 100} :
+               sparse' = IF x < 12 THEN sparse \cup {x + 1} ELSE sparse",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    {
+        let snap = frozen(&mixed_sparse);
+        let input = snap
+            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
+            .unwrap();
+        let solved = analyze(&input, CompileOptions::default()).unwrap();
+        let layout = infer_schema(solved).unwrap();
+        assert!(
+            matches!(layout.plan().schema.vars[0].repr, VarRepr::BitSet { .. }),
+            "expected BitSet for b, got {:?}",
+            layout.plan().schema.vars[0].repr
+        );
+        assert!(
+            matches!(layout.plan().schema.vars[1].repr, VarRepr::SparseSet { .. }),
+            "expected SparseSet for sparse, got {:?}",
+            layout.plan().schema.vars[1].repr
+        );
+        let spec = specialize(layout).unwrap();
+        let mut sources = Vec::new();
+        for slot in &spec.program().next {
+            collect_set_sources_in_action(&slot.body, &mut sources);
+        }
+        assert!(
+            !sources.iter().any(|src| matches!(
+                src,
+                SetSource::Combine(SetOp::Intersect, _, CoreVal::Static(_))
+            )),
+            "SparseSet integer filter must not fold to a static Intersect mask: {sources:?}"
+        );
+    }
+    // filter over a small 2-element set drawn from a 0..20 bitset universe: preserving the
+    // tighter base cardinality (2 instead of 20) keeps the 3-tuple set map within MAX_UNROLL
+    let tight_card = Case {
+        name: "MaskTightCard",
+        body: r"VARIABLES x, y, b, out
+U == 0..20
+F == {m \in {x, y} : m > 0}
+Init == x \in {0, 1, 20} /\ y \in {0, 2, 20} /\ b = {0, 20} /\ out = FALSE
+Next == /\ x' = x /\ y' = y /\ b' = b
+        /\ out' = (<<1, 1, 1>> \in {<<a, p, c>> : a \in F, p \in F, c \in F})",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    {
+        let pkg = package(&tight_card, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+        assert!(pkg.lir().is_some());
+    }
+    // fault-raising filter predicate: member 0 faults at runtime and must NOT be folded away
+    let fault_hit = Case {
+        name: "MaskFaultHit",
+        body: r"VARIABLE s
+Init == s = {0, 2}
+Next == s' = {m \in s : 10 \div m > 0}",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    // fault-possible universe (0 in {0, 1, 2}) where runtime set avoids 0: must fall back cleanly
+    let fault_avoided = Case {
+        name: "MaskFaultAvoided",
+        body: r"VARIABLE s
+Init == s = {1, 2} \/ s = {1}
+Next == s' = {m \in s : 10 \div m > 0}",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    for (case, expected_exit) in [
+        (&folded, 0),
+        (&mixed_sparse, 0),
+        (&tight_card, 0),
+        (&fault_hit, 255),
+        (&fault_avoided, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(case, dir.path());
+        let mut results = Vec::new();
+        for backend in ["jit", "interp"] {
+            let out = Command::new(binary())
+                .args(["check", "--json", "--cpu-backend", backend])
+                .arg(&spec)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{} ({backend}): {out:?}",
+                case.name
+            );
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            results.push(r);
+        }
+        if expected_exit == 0 {
+            assert_eq!(
+                results[0]["stats"]["distinct"], results[1]["stats"]["distinct"],
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                results[0]["stats"]["generated"], results[1]["stats"]["generated"],
+                "{}",
+                case.name
+            );
+            assert_eq!(results[0]["result"], "ok", "{}", case.name);
+        }
+    }
+}
+
+#[test]
+fn full_symmetric_function_canonicalization_matches_interpreter() {
+    // S_3 on a total function N -> 0..2: C(3 + 3 - 1, 3) = 10 distinct orbits
+    let orbits = Case {
+        name: "SymFunOrbits",
+        body: r"CONSTANT N
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> 0]
+Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]",
+        cfg: "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next",
+    };
+    // symmetric Next with a single step [1,0,0] -> [2,0,0]: exercises full S_3 sorting network
+    // and checks that an asymmetric invariant on n1 catches the violation
+    let asym_hit = Case {
+        name: "SymFunAsymHit",
+        body: r"CONSTANT N, n1, n2, n3
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> IF n = n1 THEN 1 ELSE 0]
+Next == \E n \in N : f[n] = 1 /\ f' = [f EXCEPT ![n] = 2]
+Inv == f[n1] < 2",
+        cfg: "CONSTANT N = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nCONSTANT n3 = n3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    };
+    // same transition, asymmetric invariant on n3: canon puts 2 in slot 2, but actual f[n3] stays 0
+    let asym_pass = Case {
+        name: "SymFunAsymPass",
+        body: r"CONSTANT N, n1, n2, n3
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> IF n = n1 THEN 1 ELSE 0]
+Next == \E n \in N : f[n] = 1 /\ f' = [f EXCEPT ![n] = 2]
+Inv == f[n3] < 2",
+        cfg: "CONSTANT N = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nCONSTANT n3 = n3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    };
+    // VIEW + SYMMETRY uses the TLC-ordered path and must match the interpreter
+    let with_view = Case {
+        name: "SymFunView",
+        body: r"CONSTANT N
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> 0]
+Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]
+V == f",
+        cfg: "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next",
+    };
+    // verify the sorting network fired for `orbits` (no SYMMETRY_IMAGES table) and fell back to
+    // the TLC-ordered inverse-permutation path for `with_view` (emits SYMMETRY_IMAGES)
+    let orbits_pkg = package(&orbits, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    assert!(
+        !orbits_pkg
+            .lir()
+            .unwrap()
+            .module()
+            .consts
+            .iter()
+            .any(|c| c.name == "SYMMETRY_IMAGES"),
+        "expected S_3 sorting network without SYMMETRY_IMAGES table"
+    );
+    let view_pkg = package(&with_view, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    assert!(
+        view_pkg
+            .lir()
+            .unwrap()
+            .module()
+            .consts
+            .iter()
+            .any(|c| c.name == "SYMMETRY_IMAGES"),
+        "expected VIEW + SYMMETRY to use TLC-ordered group loop"
+    );
+    for (case, expected_exit, expected_distinct) in [
+        (&orbits, 0, Some(10)),
+        (&asym_hit, 12, None),
+        (&asym_pass, 0, Some(2)),
+        (&with_view, 0, Some(10)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(case, dir.path());
+        let mut results = Vec::new();
+        for backend in ["jit", "interp"] {
+            let out = Command::new(binary())
+                .args(["check", "--json", "--cpu-backend", backend])
+                .arg(&spec)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{} ({backend}): {out:?}",
+                case.name
+            );
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if let Some(d) = expected_distinct {
+                assert_eq!(r["stats"]["distinct"], d, "{} ({backend}): {r}", case.name);
+            } else {
+                assert_eq!(
+                    r["violation"]["property"], "Inv",
+                    "{} ({backend}): {r}",
+                    case.name
+                );
+            }
+            results.push(r);
+        }
+        if expected_distinct.is_some() {
+            assert_eq!(
+                results[0]["stats"]["generated"], results[1]["stats"]["generated"],
+                "{}: generated mismatch",
+                case.name
+            );
+        }
+    }
 }

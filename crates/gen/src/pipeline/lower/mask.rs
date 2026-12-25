@@ -678,11 +678,18 @@ impl Universe {
         let mut found = StagedVal::bool(true);
         let mut rank = u64v(0);
         for (d, part) in digits.iter().zip(parts) {
-            let code = part
-                .cast(Int::I64)?
-                .wrapping_sub(StagedVal::i64(d.lo))?
-                .cast(Int::U64)?;
-            let code = b.share("code", code)?;
+            if d.span == 1 {
+                let matches = b.share("inside", part.cast(Int::I64)?.eq(StagedVal::i64(d.lo))?)?;
+                found = found.and(matches)?;
+                continue;
+            }
+            let raw = part.cast(Int::I64)?;
+            let shifted = if d.lo == 0 {
+                raw
+            } else {
+                raw.wrapping_sub(StagedVal::i64(d.lo))?
+            };
+            let code = b.share("code", shifted.cast(Int::U64)?)?;
             let inside = b.share("inside", code.clone().lt(u64v(d.span))?)?;
             let code = StagedVal::select(inside.clone(), code, u64v(0))?;
             found = found.and(inside)?;
@@ -696,7 +703,12 @@ impl Universe {
                     StagedVal::select(named, digit.cast(Int::U64)?, u64v(0))?
                 }
             };
-            rank = rank.wrapping_add(digit.wrapping_mul(u64v(d.stride))?)?;
+            let term = if d.stride == 1 {
+                digit
+            } else {
+                digit.wrapping_mul(u64v(d.stride))?
+            };
+            rank = rank.wrapping_add(term)?;
         }
         let at = b.const_val(&self.table(*positions))?.index(rank)?;
         let at = b.share("position", at)?;
@@ -968,7 +980,7 @@ pub fn each(
     x: &StagedVal,
     body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
 ) -> BuildResult<()> {
-    let mut word = |b: &mut BlockBuilder<'_, '_>, w: StagedVal, from: StagedVal| {
+    let mut word = |b: &mut BlockBuilder<'_, '_>, w: StagedVal, from: Option<StagedVal>| {
         let rest = b.let_val("rest", w)?;
         let more = rest.get().ne(u64v(0))?;
         let more = match go {
@@ -977,7 +989,11 @@ pub fn each(
         };
         b.while_loop(more, |b| {
             let zeros = TypedVal::<u64>::from_val(rest.get())?.trailing_zeros();
-            let at = zeros.into_val().cast(Int::U64)?.wrapping_add(from)?;
+            let pos = zeros.into_val().cast(Int::U64)?;
+            let at = match &from {
+                Some(from) => pos.wrapping_add(from.clone())?,
+                None => pos,
+            };
             let at = b.let_val("at", at)?;
             let next = rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?;
             b.assign_local(&rest, next)?;
@@ -986,12 +1002,23 @@ pub fn each(
     };
     match (bits.wide, bits.words.as_slice()) {
         (true, words) if words.len() > 1 => {
-            b.for_range_val("w", u64v(0), u64v(words.len() as u64), |b, i| {
-                let from = i.clone().shift_left(u64v(6))?;
-                word(b, x.clone().index(i)?, from)
+            let any = bits.clone().none()?.logical_not()?;
+            b.if_then(any, |b| {
+                let idx = b.let_val("w", u64v(0))?;
+                let cont = idx.get().lt(u64v(words.len() as u64))?;
+                let cont = match go {
+                    Some(go) => cont.and(go.clone())?,
+                    None => cont,
+                };
+                b.while_loop(cont, |b| {
+                    let i = idx.get();
+                    let from = b.share("base", i.clone().shift_left(u64v(6))?)?;
+                    word(b, x.clone().index(i)?, Some(from))?;
+                    b.assign_local(&idx, idx.get().wrapping_add(u64v(1))?)
+                })
             })
         }
-        (_, words) => words.iter().try_for_each(|w| word(b, w.clone(), u64v(0))),
+        (_, words) => words.iter().try_for_each(|w| word(b, w.clone(), None)),
     }
 }
 

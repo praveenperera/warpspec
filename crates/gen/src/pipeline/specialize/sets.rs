@@ -20,6 +20,8 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::collections::HashSet;
+
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
@@ -36,17 +38,30 @@ use super::{
     too_large, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, LazyForm, MemberShape, OperatorCall, Origin, SetClass, Shape, ShapeFrames,
-    ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
+    Application, LazyForm, MAX_SET_BITS, MemberShape, OperatorCall, Origin, SetClass, Shape,
+    ShapeFrames, ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
 };
 use crate::pipeline::core_ir::{
-    ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, End,
+    ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, stmts_need_runtime,
 };
+use crate::pipeline::lower::rep::{layout_has_bitset, layout_lists_integers};
 use crate::pipeline::types::DeclineReason;
+use warpspec_lir::budget::{NODE_LIMIT, NodeBudget};
 
 /// Most members a register has room for of a set no stored form bounds
 const UNSIZED_ROOM: u32 = 64;
+
+/// Largest finite element universe probed to precompute a constant bitmask for a filter or
+/// subset test
+const MASK_UNIVERSE_LIMIT: usize = 512;
+
+/// Isolated node budget for one speculative constant-mask probe so a complex or failing
+/// predicate never burns the enclosing compilation's `NODE_LIMIT`
+const FOLD_TRIAL_LIMIT: u64 = 8_192;
+
+/// Cumulative node cap across all speculative constant-mask probes in one specialization run
+const FOLD_TOTAL_LIMIT: u64 = 65_536;
 
 /// The members `x' \in S` assigns, in TLC's order
 pub(super) enum Stream {
@@ -993,6 +1008,15 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (binds, sets) = domains;
+        if kind == Collect::Filter
+            && binds.len() == 1
+            && sets.len() == 1
+            && self.regs.is_none()
+            && let Some(folded) =
+                self.try_static_filter_mask(&sets[0], &binds[0], body, env, st, id)?
+        {
+            return Ok(folded);
+        }
         let filtered = sets.first().cloned();
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let body_in = |s: &mut Self, members: Vec<CoreVal>| {
@@ -1095,6 +1119,275 @@ impl<'a> Spec<'a> {
         r
     }
 
+    /// Runs a speculative constant-mask probe under an isolated per-probe and cumulative node
+    /// budget so a declined or over-budget probe never consumes the enclosing compilation's
+    /// `NODE_LIMIT` or inflates its unroll counter
+    fn fold_trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        if self.fold_spent >= FOLD_TOTAL_LIMIT {
+            return Ok(None);
+        }
+        self.charge(1)?;
+        let remaining = FOLD_TOTAL_LIMIT.saturating_sub(self.fold_spent);
+        let limit = FOLD_TRIAL_LIMIT.min(remaining);
+        let saved_budget = self.budget;
+        let saved_unrolled = self.unrolled;
+        let saved_in_fold = self.in_fold_trial;
+        let mut local = NodeBudget::default();
+        let precharge = NODE_LIMIT.get().saturating_sub(limit);
+        let _ = local.charge(precharge);
+        self.budget = local;
+        self.in_fold_trial = true;
+        let res = self.trial(f);
+        self.in_fold_trial = saved_in_fold;
+        self.budget = saved_budget;
+        self.unrolled = saved_unrolled;
+        match res {
+            Ok(v) => Ok(v),
+            Err(Halt::Halted(h)) => Err(Halt::Halted(h)),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+        }
+    }
+
+    /// Precomputes a constant intersection mask for `{x \in base : body}` when `base` lowers to a
+    /// bitmask over a small finite universe and `body` evaluates purely to a static Boolean for
+    /// every possible member of `base`
+    fn try_static_filter_mask(
+        &mut self,
+        base: &CoreVal,
+        bind: &'a Bind,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let CoreVal::Dynamic(_, Sort::Set(_)) = base else {
+            return Ok(None);
+        };
+        let base_shape = self.shape(base);
+        let elem_shape = self.shapes.elem(base_shape);
+        if !self.is_bitmask_set(&sorts::of(base)) {
+            return Ok(None);
+        }
+        let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
+            return Ok(None);
+        };
+        let kept = self.fold_trial(|s| {
+            let mut kept = Vec::with_capacity(universe.len());
+            for x in &universe {
+                s.open();
+                let res = s
+                    .bind_context(std::slice::from_ref(bind), std::slice::from_ref(x), env, id)
+                    .and_then(|inner| s.truth(body, &inner, st, "a set filter's predicate"));
+                let stmts = s.close();
+                if !stmts.is_empty() {
+                    return Ok(None);
+                }
+                match res {
+                    Ok(v) => match static_bool(&v) {
+                        Some(true) => kept.push(x.clone()),
+                        Some(false) => {}
+                        None => return Ok(None),
+                    },
+                    Err(Halt::Halted(h)) => return Err(Halt::Halted(h)),
+                    Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(None),
+                }
+            }
+            Ok(Some(kept))
+        })?;
+        let Some(kept) = kept else {
+            return Ok(None);
+        };
+        if kept.len() == universe.len() {
+            return Ok(Some(base.clone()));
+        }
+        let mask_val = self.op(self.tree.set(kept.clone()), FaultCause::EvalError, id)?;
+        if kept.is_empty() {
+            return Ok(Some(CoreVal::Static(mask_val)));
+        }
+        let mask = CoreVal::Static(mask_val);
+        let sort = sorts::join(&sorts::of(base), &sorts::of(&mask));
+        let set = self.produce(
+            SetSource::Combine(SetOp::Intersect, base.clone(), mask),
+            sort,
+            id,
+        )?;
+        if let CoreVal::Dynamic(t, _) = &set {
+            let ids: Vec<ShapeId> = kept.iter().map(|v| self.shapes.value(v.clone())).collect();
+            let elem = self.shapes.join_all(ids);
+            let kept_len = u32::try_from(kept.len()).ok();
+            let card = match (self.capacity(base_shape), kept_len) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let shape = self.shapes.set(elem, card);
+            self.holds(*t, shape);
+        }
+        Ok(Some(set))
+    }
+
+    /// Precomputes a constant membership decision for `left \subseteq target` when every
+    /// possible member of `left`'s finite universe tests purely against `target` without
+    /// runtime statements, effects, or faults
+    fn try_static_all_members(
+        &mut self,
+        left: &CoreVal,
+        target: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let CoreVal::Dynamic(_, Sort::Set(_)) = left else {
+            return Ok(None);
+        };
+        let base_shape = self.shape(left);
+        let elem_shape = self.shapes.elem(base_shape);
+        let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
+            return Ok(None);
+        };
+        let bitmask = self.is_bitmask_set(&sorts::of(left));
+        let decision = self.fold_trial(|s| {
+            let mut kept = if bitmask {
+                Vec::with_capacity(universe.len())
+            } else {
+                Vec::new()
+            };
+            let mut all_in = true;
+            for x in &universe {
+                s.open();
+                let res = s.member(CoreVal::Static(x.clone()), target, st, id);
+                let stmts = s.close();
+                if !stmts.is_empty() {
+                    return Ok(None);
+                }
+                match res {
+                    Ok(v) => match static_bool(&v) {
+                        Some(true) => {
+                            if bitmask {
+                                kept.push(x.clone());
+                            }
+                        }
+                        Some(false) => {
+                            if !bitmask {
+                                return Ok(None);
+                            }
+                            all_in = false;
+                        }
+                        None => return Ok(None),
+                    },
+                    Err(Halt::Halted(h)) => return Err(Halt::Halted(h)),
+                    Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(None),
+                }
+            }
+            Ok(Some((all_in, kept)))
+        })?;
+        let Some((all_in, kept)) = decision else {
+            return Ok(None);
+        };
+        if all_in {
+            return Ok(Some(self.bool(true)));
+        }
+        let allowed = self.op(self.tree.set(kept), FaultCause::EvalError, id)?;
+        let allowed = CoreVal::Static(allowed);
+        let unlisted = self.unlisted;
+        self.compared(&sorts::of(left), &sorts::of(&allowed), id, |_| unlisted)?;
+        self.subseteq(left.clone(), allowed, id).map(Some)
+    }
+
+    /// Whether a set of `sort` lowers to a bitmask (`Rep::Set` or `Rep::Mask`) rather than a
+    /// capacity-bounded member array, reading the shared layout rules owned by `lower/rep.rs`
+    fn is_bitmask_set(&mut self, sort: &Sort) -> bool {
+        let Sort::Set(elem) = sort else {
+            return false;
+        };
+        if sorts::has_dynamic(elem) {
+            return false;
+        }
+        match &**elem {
+            Sort::Bool => true,
+            Sort::Str => self.input.names.len() <= 64 || layout_has_bitset(self.layout, elem),
+            Sort::Model => {
+                let models_fit = self.models.as_ref().is_some_and(|m| match m.node() {
+                    Node::Set(xs) => xs.len() <= 64,
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => false,
+                });
+                models_fit || layout_has_bitset(self.layout, elem)
+            }
+            Sort::Int => {
+                self.layout.view.is_none()
+                    && !layout_lists_integers(self.layout)
+                    && layout_has_bitset(self.layout, elem)
+                    && self.int_sets_bounded()
+            }
+            Sort::Bottom
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => layout_has_bitset(self.layout, elem),
+        }
+    }
+
+    /// Whether every integer set shape known so far across state variables and temporaries has a
+    /// finite element range within `MAX_SET_BITS`
+    fn int_sets_bounded(&mut self) -> bool {
+        let shapes: Vec<ShapeId> = self
+            .vars
+            .iter()
+            .chain(self.held.values())
+            .copied()
+            .collect();
+        let mut seen = HashSet::new();
+        shapes
+            .into_iter()
+            .all(|id| self.shape_int_sets_bounded(id, &mut seen))
+    }
+
+    fn shape_int_sets_bounded(&mut self, id: ShapeId, seen: &mut HashSet<ShapeId>) -> bool {
+        let id = self.shapes.open(id);
+        if !seen.insert(id) {
+            return true;
+        }
+        match self.shapes.get(id).clone() {
+            Shape::Set { elem, .. } => {
+                let elem_id = self.shapes.open(elem);
+                match self.shapes.get(elem_id) {
+                    Shape::Int(_) => self
+                        .shapes
+                        .count(elem_id)
+                        .is_some_and(|n| n <= MAX_SET_BITS as u64),
+                    Shape::Dynamic => false,
+                    Shape::Bottom
+                    | Shape::Value(_)
+                    | Shape::Atoms(_)
+                    | Shape::Set { .. }
+                    | Shape::Seq { .. }
+                    | Shape::Tuple(_)
+                    | Shape::Records(_)
+                    | Shape::Fun { .. }
+                    | Shape::Map { .. } => self.shape_int_sets_bounded(elem_id, seen),
+                }
+            }
+            Shape::Seq { elem, .. }
+            | Shape::Fun { range: elem, .. }
+            | Shape::Map { range: elem, .. } => self.shape_int_sets_bounded(elem, seen),
+            Shape::Tuple(xs) => xs.iter().all(|&x| self.shape_int_sets_bounded(x, seen)),
+            Shape::Records(rows) => rows.iter().all(|r| {
+                r.0.iter()
+                    .all(|(_, s)| self.shape_int_sets_bounded(*s, seen))
+            }),
+            Shape::Bottom | Shape::Value(_) | Shape::Atoms(_) | Shape::Int(_) | Shape::Dynamic => {
+                true
+            }
+        }
+    }
+
     fn all_members(
         &mut self,
         left: CoreVal,
@@ -1106,6 +1399,11 @@ impl<'a> Spec<'a> {
             let unlisted = self.unlisted;
             self.compared(&sorts::of(&left), &sorts::of(v), id, |_| unlisted)?;
             return self.subseteq(left, v.clone(), id);
+        }
+        if self.regs.is_none()
+            && let Some(folded) = self.try_static_all_members(&left, target, st, id)?
+        {
+            return Ok(folded);
         }
         match self.enumerable(left, id)? {
             CoreVal::Static(s) if self.raising == Raising::Unordered => {
@@ -1417,6 +1715,31 @@ impl<'a> Spec<'a> {
     }
 
     fn member(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
+        if self.regs.is_some() || matches!(s, SetVal::Value(_)) {
+            return self.member_inner(x, s, st, id);
+        }
+        let mark = self.b.mark();
+        self.open();
+        let r = self.member_inner(x, s, st, id);
+        if let Ok(ref v) = r
+            && static_bool(v).is_some()
+            && stmts_pure(self.b.top_stmts())
+        {
+            self.close();
+            self.forget(mark);
+            return r;
+        }
+        self.merge_scope();
+        r
+    }
+
+    fn member_inner(
+        &mut self,
+        x: CoreVal,
+        s: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         self.charge(1)?;
         match s {
             SetVal::Value(set) => {
@@ -2113,4 +2436,55 @@ fn ranked_set<'a>(fields: Vec<(warpspec_value::canon::Name, SetVal<'a>)>) -> R<S
             "a record product whose fields TLC cannot rank: {e:?}"
         )),
     }
+}
+
+/// Whether every statement in `stmts` is a pure, non-failing binding that can be dropped once
+/// its enclosing membership test folds to a constant Boolean
+fn stmts_pure(stmts: &[Stmt]) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        Stmt::Let {
+            def: Def::Expr(expr),
+            ..
+        } => expr_pure(expr),
+        Stmt::Let {
+            def: Def::ReadRegister { .. },
+            ..
+        }
+        | Stmt::Check { .. }
+        | Stmt::Effect { .. }
+        | Stmt::If { .. }
+        | Stmt::Fold { .. }
+        | Stmt::Witness { .. } => false,
+    })
+}
+
+fn expr_pure(expr: &CoreExpr) -> bool {
+    matches!(
+        expr,
+        CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(
+                CoreUnOp::Not | CoreUnOp::Domain | CoreUnOp::Card | CoreUnOp::Len,
+                _,
+            )
+            | CoreExpr::Binary(
+                CoreBinOp::Apply
+                    | CoreBinOp::Eq
+                    | CoreBinOp::Ne
+                    | CoreBinOp::Lt
+                    | CoreBinOp::Le
+                    | CoreBinOp::Gt
+                    | CoreBinOp::Ge
+                    | CoreBinOp::In
+                    | CoreBinOp::SubsetEq
+                    | CoreBinOp::And
+                    | CoreBinOp::Or,
+                _,
+                _,
+            )
+            | CoreExpr::Select { .. }
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+    )
 }

@@ -971,6 +971,11 @@ impl CoreBuilder {
         self.scopes.push(Scope::default());
     }
 
+    /// The statements accumulated in the innermost scope so far
+    pub fn top_stmts(&self) -> &[Stmt] {
+        &self.scopes.last().expect("the root scope stays open").stmts
+    }
+
     /// Closes the innermost nested scope and gives its statements
     ///
     /// # Panics
@@ -979,6 +984,22 @@ impl CoreBuilder {
     pub fn close(&mut self) -> Vec<Stmt> {
         assert!(self.scopes.len() > 1, "closing the root scope");
         self.scopes.pop().expect("a nested scope").stmts
+    }
+
+    /// Commits the innermost nested scope into its parent, keeping both its statements and its
+    /// CSE table visible to later code in the parent scope
+    ///
+    /// # Panics
+    ///
+    /// Panics when only the root scope is open, which is a builder misuse
+    pub fn merge_scope(&mut self) {
+        assert!(self.scopes.len() > 1, "merging the root scope");
+        let child = self.scopes.pop().expect("a nested scope");
+        let parent = self.top();
+        parent.stmts.extend(child.stmts);
+        for (key, entries) in child.cse.entries {
+            parent.cse.entries.entry(key).or_default().extend(entries);
+        }
     }
 
     /// Finishes a program from its parts, with the fault sites and temporaries this builder

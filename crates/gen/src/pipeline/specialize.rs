@@ -473,6 +473,10 @@ impl St {
 /// the current walk
 pub(crate) struct Spec<'a> {
     budget: NodeBudget,
+    /// Cumulative node cost spent across speculative constant-mask probes
+    fold_spent: u64,
+    /// Whether `charge` is currently running inside a speculative constant-mask probe
+    in_fold_trial: bool,
     /// The most contexts a quantifier over sets known at compile time is unrolled to
     unroll: usize,
     /// The most one was unrolled to
@@ -572,6 +576,8 @@ impl<'a> Spec<'a> {
         );
         let mut s = Spec {
             budget: NodeBudget::default(),
+            fold_spent: 0,
+            in_fold_trial: false,
             unroll,
             unrolled: 0,
             control,
@@ -616,8 +622,12 @@ impl<'a> Spec<'a> {
 
     fn charge(&mut self, n: usize) -> R<()> {
         self.control.tick()?;
+        let cost = u64::try_from(n).unwrap_or(u64::MAX);
+        if self.in_fold_trial {
+            self.fold_spent = self.fold_spent.saturating_add(cost);
+        }
         self.budget
-            .charge(u64::try_from(n).unwrap_or(u64::MAX))
+            .charge(cost)
             .map_err(|e| DeclineReason::from(e).into())
     }
 
@@ -651,6 +661,15 @@ impl<'a> Spec<'a> {
     fn close(&mut self) -> Vec<Stmt> {
         self.names.pop();
         self.b.close()
+    }
+
+    /// Commits the innermost scope into its parent, keeping statements, CSE entries, and
+    /// resolved zero-argument definitions visible in the parent scope
+    fn merge_scope(&mut self) {
+        if let (Some(child), Some(parent)) = (self.names.pop(), self.names.last_mut()) {
+            parent.extend(child);
+        }
+        self.b.merge_scope();
     }
 
     /// Runs `f` where a run comes only under a condition known at run time
