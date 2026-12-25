@@ -8,6 +8,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
 use super::super::types::CoreVal;
+use super::Mode;
 
 /// The frames of local names, innermost first
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
@@ -15,7 +16,21 @@ pub type Env<'a> = Option<Rc<Frame<'a>>>;
 /// One frame of local names
 pub struct Frame<'a> {
     pub slots: Vec<Bound<'a>>,
+    /// Where the values of the frame come from
+    pub from: Source<'a>,
     pub next: Env<'a>,
+}
+
+/// Where the values of a frame come from
+pub enum Source<'a> {
+    /// The walk does not say
+    Unknown,
+    /// Startup, which normalized them
+    Startup,
+    /// Each is a member of the set `.0` written in `.1`, or a part of one
+    MemberOf(&'a Expr, Env<'a>),
+    /// Each is a part of the value of `.0` written in `.1`
+    PartOf(&'a Expr, Env<'a>),
 }
 
 /// What a local name stands for
@@ -45,8 +60,14 @@ pub enum Callable<'a> {
 
 /// `env` with one more frame of `slots`
 pub fn push<'a>(env: &Env<'a>, slots: Vec<Bound<'a>>) -> Env<'a> {
+    push_from(env, slots, Source::Unknown)
+}
+
+/// [`push`] of values that come `from` a place the walk knows
+pub fn push_from<'a>(env: &Env<'a>, slots: Vec<Bound<'a>>, from: Source<'a>) -> Env<'a> {
     Some(Rc::new(Frame {
         slots,
+        from,
         next: env.clone(),
     }))
 }
@@ -66,4 +87,12 @@ pub fn lookup<'a>(env: &Env<'a>, slot: LocalSlot) -> Option<(Bound<'a>, Env<'a>)
     let frame = at.clone()?;
     let b = frame.slots.get(slot.idx as usize)?.clone();
     Some((b, at))
+}
+
+/// A value a name was given where the walk stands, which every later use on the same path has
+pub(super) struct Named<'a> {
+    pub frame: Rc<Frame<'a>>,
+    pub idx: u32,
+    pub mode: Mode,
+    pub value: CoreVal,
 }

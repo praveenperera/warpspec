@@ -12,6 +12,7 @@ use std::fmt;
 use warpspec_lir::build::{BuildError, BuildResult};
 use warpspec_value::ResourceStop;
 
+use crate::pipeline::control::{ControlledError, Halt};
 use crate::pipeline::types::{Budget, DeclineReason, GenerationLimit};
 
 /// Refuse the artifact without turning a generation budget into a TLC fault
@@ -36,6 +37,8 @@ pub enum Stop {
     Bug(String),
     /// The LIR builder refused what the lowering emitted
     Build(BuildError),
+    /// The caller stopped the compilation
+    Halted(Halt),
 }
 
 /// The result of a lowering step
@@ -44,6 +47,12 @@ pub type LR<T> = Result<T, Stop>;
 impl From<BuildError> for Stop {
     fn from(e: BuildError) -> Self {
         Stop::Build(e)
+    }
+}
+
+impl From<Halt> for Stop {
+    fn from(halt: Halt) -> Self {
+        Stop::Halted(halt)
     }
 }
 
@@ -85,11 +94,12 @@ impl From<DeclineReason> for LowerError {
     }
 }
 
-impl From<Stop> for LowerError {
+impl From<Stop> for ControlledError {
     fn from(s: Stop) -> Self {
-        match s {
+        Self::Lower(match s {
             Stop::Decline(d) => LowerError::Declined(d),
             Stop::Bug(why) => LowerError::Internal(why),
+            Stop::Halted(halt) => return Self::Halted(halt),
             Stop::Build(BuildError::Budget(e)) => LowerError::Declined(e.into()),
             Stop::Build(BuildError::CapacityOverflow(table)) => {
                 LowerError::Declined(DeclineReason::ResourceLimit {
@@ -98,7 +108,7 @@ impl From<Stop> for LowerError {
                 })
             }
             Stop::Build(e) => LowerError::Internal(format!("the LIR module does not build: {e}")),
-        }
+        })
     }
 }
 

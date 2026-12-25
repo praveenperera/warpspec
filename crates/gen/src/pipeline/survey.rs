@@ -7,6 +7,7 @@ pub use warpspec_sema::hir::OpId;
 pub use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 use warpspec_sema::startup::CompilerInput;
 
+use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::lower::LowerError;
 use super::types::{CompileOptions, CompiledPackage, DeclineReason};
 use super::{analysis, schema};
@@ -56,33 +57,27 @@ impl Survey {
                 refusals.push(reason.into());
             }
         }
-        let solved = match analysis::survey(input, options) {
-            Ok((solved, effects)) => {
-                refusals.extend(
-                    schema::unpacked(&solved)
-                        .into_iter()
-                        .map(GpuRefusal::Declined),
-                );
+        let state = PollState::default();
+        let control = Polling::new(&Unbounded, &state);
+        match analysis::survey(input, options, control) {
+            Ok((facts, effects)) => {
+                let unpacked = schema::unpacked(facts);
+                refusals.extend(unpacked.into_iter().map(GpuRefusal::Declined));
                 refusals.extend(effects);
-                Some(solved)
             }
-            Err(refusal) => {
-                refusals.push(refusal);
-                None
-            }
-        };
+            Err(e) => match ControlledError::unbounded(e) {
+                LowerError::Declined(reason) => refusals.push(reason.into()),
+                LowerError::Internal(why) => return Err(why),
+            },
+        }
         let mut refusals = refusals.into_iter();
-        let solved = match (refusals.next(), solved) {
-            (None, Some(solved)) => solved,
-            (Some(first), _) => {
-                return Ok(Self::Refused {
-                    first,
-                    rest: refusals.collect(),
-                });
-            }
-            (None, None) => return Err("a check with no solve gave no refusal".into()),
-        };
-        match super::package(solved) {
+        if let Some(first) = refusals.next() {
+            return Ok(Self::Refused {
+                first,
+                rest: refusals.collect(),
+            });
+        }
+        match super::compile(input, options) {
             Ok(package) => Ok(Self::Admitted(Box::new(package))),
             Err(LowerError::Declined(reason)) => Ok(Self::one(reason.into())),
             Err(LowerError::Internal(why)) => Err(why),

@@ -16,8 +16,9 @@
 //! - A generated successor is complete or not ([`Generated`]); a complete one is judged by
 //!   the constraints in order ([`Judge`]), the first false one pruning it with no constraint
 //!   after it evaluated, an error in one raising on the candidate.
-//! - `ENABLED` is a statement ([`Stmt::Enabled`]) over an action region whose paths end in
-//!   [`Action::Found`] instead of a successor: the first witness ends the search.
+//! - `ENABLED` is a statement ([`Stmt::Witness`]) over an action region whose paths end in
+//!   [`Action::Found`] instead of a successor: the first witness ends the search. An action
+//!   quantified over a set known only at run time counts the paths of each member's instead.
 //! - What the liveness pass reads are Booleans of their own ([`LiveProgram`]): a block over one
 //!   state or over a step, whose checks stop the pass at that atom.
 //!
@@ -41,15 +42,14 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 
-use warpspec_abi::FaultKind;
-use warpspec_sema::hir::ExprId;
+use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::types::DeclineReason;
 pub use super::types::{
-    Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr, SetOp,
-    SetSource, Sort, TempId,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr,
+    SetOp, SetSource, SiteCause, Sort, TempId, Trap,
 };
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
@@ -75,7 +75,7 @@ pub struct EffectSite {
 }
 
 /// An ordered effect with no result, over Core operands or their frozen values
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Effect<V = CoreVal> {
     /// `Print(value, label)`: the label's text, then the value's
     Print { label: V, value: V },
@@ -86,7 +86,7 @@ pub enum Effect<V = CoreVal> {
 }
 
 /// What a [`Stmt::Let`] binds
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Def {
     /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
     /// `Head`, `Tail`) follows the check that guards it or is total on its operands
@@ -99,7 +99,7 @@ pub enum Def {
 }
 
 /// One ordered statement of a region
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Stmt {
     /// Binds `dst`, defined here and nowhere else
     Let { dst: TempId, sort: Sort, def: Def },
@@ -122,10 +122,36 @@ pub enum Stmt {
         plan: FoldPlan,
         body: Block,
     },
-    /// Binds whether the action region `search` has a witness from the current state: its
-    /// paths run in order until one ends in [`Action::Found`]
-    Enabled { dst: TempId, search: Box<Action> },
+    /// Walks the paths of the action region `search` in order, each witness of which ends in
+    /// [`Action::Found`], and binds what `seek` asks of them
+    Witness {
+        dst: TempId,
+        seek: Seek,
+        search: Box<Action>,
+    },
 }
+
+/// What a [`Stmt::Witness`] binds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Seek {
+    /// Whether there is a witness, looking no further than the first, as ENABLED does
+    Any,
+    /// How many there are, as an integer that stays at [`MANY`] from there on
+    Count,
+}
+
+impl Seek {
+    /// The sort of what it binds
+    pub fn sort(self) -> Sort {
+        match self {
+            Seek::Any => Sort::Bool,
+            Seek::Count => Sort::Int,
+        }
+    }
+}
+
+/// The most witnesses [`Seek::Count`] tells apart
+pub const MANY: i32 = 1 << 15;
 
 impl Stmt {
     /// A Boolean fold over run-time domains, stopping on the first decisive result
@@ -139,7 +165,7 @@ impl Stmt {
 }
 
 /// How the accumulator starts, when it is visible and what stops iteration
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FoldPlan {
     /// The initial Boolean is also the only result that permits another iteration
     Quantifier { forall: bool, plan: IterPlan },
@@ -152,7 +178,7 @@ pub enum FoldPlan {
 }
 
 /// A value fold visits a domain or repeats the body for each copy of one bag key
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FoldSource {
     /// The members in the order of a proven listing
     Members(IterPlan),
@@ -164,7 +190,7 @@ pub enum FoldSource {
 }
 
 /// Ordered statements and the one way they end
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub end: End,
@@ -172,7 +198,7 @@ pub struct Block {
 
 /// How a block ends: a normal edge with its value, a fault, which has no value, or a
 /// conditional whose arms end as the block would
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum End {
     Yield(CoreVal),
     Raise(FaultSiteId),
@@ -184,7 +210,7 @@ pub enum End {
 }
 
 /// One bound of an [`IterPlan`]: the member it binds and the domain, evaluated before the plan
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bound {
     pub elem: TempId,
     pub sort: Sort,
@@ -192,7 +218,7 @@ pub struct Bound {
 }
 
 /// What a bound ranges over
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Domain {
     /// The members of a set value
     Set(CoreVal),
@@ -213,13 +239,13 @@ impl Domain {
 
 /// Iteration over the product of run-time domains in TLC's `ContextEnumerator` order: the
 /// first bound varies fastest
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IterPlan {
     pub bounds: Vec<Bound>,
 }
 
 /// An action region
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     /// The path generates nothing
     Disabled,
@@ -238,12 +264,12 @@ pub enum Action {
     ForEach { plan: IterPlan, body: Box<Action> },
     /// One generated successor, which ends the path
     Generate(Generated),
-    /// A witness of the [`Stmt::Enabled`] this region searches, which ends the search
+    /// A witness of the [`Stmt::Witness`] this region belongs to
     Found,
 }
 
 /// A generated successor
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Generated {
     /// TLC counts it and stops: a variable is left unassigned. `site` names TLC's error
     Incomplete {
@@ -255,7 +281,7 @@ pub enum Generated {
 }
 
 /// The constraints on a complete candidate, in order
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Judge {
     /// Every constraint holds
     Keep,
@@ -336,7 +362,7 @@ fn init_stmts(
             }
             | Stmt::If { .. }
             | Stmt::Fold { .. }
-            | Stmt::Enabled { .. } => {
+            | Stmt::Witness { .. } => {
                 return Err(dynamic_init());
             }
             Stmt::Let {
@@ -430,7 +456,26 @@ fn walk_init(
         Action::If { cond, then, els } => {
             return walk_init(if truth(&p, cond)? { then } else { els }, p, emit);
         }
-        Action::ForEach { .. } | Action::Found => return Err(dynamic_init()),
+        Action::ForEach { plan, body } => {
+            let mut domains = Vec::with_capacity(plan.bounds.len());
+            for b in &plan.bounds {
+                let Domain::Set(set) = &b.domain else {
+                    return Err(dynamic_init());
+                };
+                match value(&p, set)?.node() {
+                    Node::Set(xs) => domains.push((b.elem, xs.to_vec())),
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => return Err(dynamic_init()),
+                }
+            }
+            return each_context(&domains, &mut p, &mut |p| walk_init(body, p.clone(), emit));
+        }
+        Action::Found => return Err(dynamic_init()),
         Action::Generate(Generated::Complete { state, judge }) => {
             let values = state
                 .iter()
@@ -459,6 +504,59 @@ fn walk_init(
     } else {
         ControlFlow::Continue(())
     })
+}
+
+/// Runs `f` once per member of the product of `domains`, the first of which varies fastest
+fn each_context(
+    domains: &[(TempId, Vec<CanonValue>)],
+    p: &mut Temps,
+    f: &mut dyn FnMut(&mut Temps) -> Result<ControlFlow<()>, DeclineReason>,
+) -> Result<ControlFlow<()>, DeclineReason> {
+    let Some(((elem, members), inner)) = domains.split_last() else {
+        return f(p);
+    };
+    for m in members {
+        p.insert(*elem, m.clone());
+        if each_context(inner, p, f)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Whether the walk of Init ends with an error before it generates a state
+pub(super) fn init_only_fails(init: &Action) -> Result<bool, DeclineReason> {
+    let mut first = None;
+    let _ = walk_init(init, HashMap::new(), &mut |event| {
+        match event {
+            InitEvent::Effect(_) => {}
+            InitEvent::Generated { .. } => first = first.or(Some(false)),
+            InitEvent::Raise(_) => first = first.or(Some(true)),
+        }
+        Ok(())
+    })?;
+    Ok(first == Some(true))
+}
+
+/// The value every generated initial state gives each of `vars`, none where two differ
+pub(super) fn agreed(
+    init: &Action,
+    vars: &[VarId],
+) -> Result<Vec<Option<CanonValue>>, DeclineReason> {
+    let mut seen: Option<Vec<Option<CanonValue>>> = None;
+    let _ = walk_init(init, HashMap::new(), &mut |event| {
+        if let InitEvent::Generated { values, .. } = event {
+            let here = vars.iter().map(|v| values.get(v.index()).cloned());
+            seen = Some(match seen.take() {
+                None => here.collect(),
+                Some(old) => (old.into_iter().zip(here))
+                    .map(|(a, b)| if a == b { a } else { None })
+                    .collect(),
+            });
+        }
+        Ok(())
+    })?;
+    Ok(seen.unwrap_or_else(|| vec![None; vars.len()]))
 }
 
 /// Prove every initial row is discarded before specializing an unreachable VIEW
@@ -616,12 +714,46 @@ pub struct CoreProgram {
     pub temps: Vec<Sort>,
 }
 
-/// A structural digest of `(expr, sort)`, used only to find candidate entries; two keys with
+impl CoreProgram {
+    /// Every point that stops a run without an answer
+    pub fn traps(&self) -> Vec<Trap> {
+        (self.sites.iter())
+            .filter_map(|s| match s.cause {
+                SiteCause::Fault(_) => None,
+                SiteCause::Trap { reason, .. } => Some(Trap {
+                    reason,
+                    label: s.label.clone(),
+                    expr: s.expr,
+                }),
+            })
+            .collect()
+    }
+}
+
+/// A digest of a node's form and operands, used only to find candidate entries; two keys with
 /// one digest are still compared for equality
-fn digest(expr: &CoreExpr, sort: &Sort) -> u64 {
+fn digest(expr: &CoreExpr) -> u64 {
     let mut h = DefaultHasher::new();
-    format!("{expr:?}").hash(&mut h);
-    format!("{sort:?}").hash(&mut h);
+    std::mem::discriminant(expr).hash(&mut h);
+    match expr {
+        CoreExpr::ReadVar(v) | CoreExpr::ReadPrime(v) => v.index().hash(&mut h),
+        CoreExpr::Unary(op, _) => op.hash(&mut h),
+        CoreExpr::Binary(op, ..) => op.hash(&mut h),
+        CoreExpr::Insert { key, .. } => key.hash(&mut h),
+        CoreExpr::Arena { op, .. } => op.hash(&mut h),
+        CoreExpr::Val(_)
+        | CoreExpr::Select { .. }
+        | CoreExpr::Set(_)
+        | CoreExpr::First(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::Convert { .. } => {}
+    }
+    each_operand(expr, &mut |v| match v {
+        CoreVal::Static(c) => c.hash(&mut h),
+        CoreVal::Dynamic(t, _) => t.hash(&mut h),
+    });
     h.finish()
 }
 
@@ -636,7 +768,7 @@ impl CseTable {
         self.entries
             .get(&key)?
             .iter()
-            .find(|(e, s, _)| e == expr && s == sort)
+            .find(|(e, s, _)| s == sort && same(e, expr))
             .map(|(_, _, t)| *t)
     }
 
@@ -645,11 +777,42 @@ impl CseTable {
     }
 }
 
+/// Whether the bound `a` has the value `b` would. A run past a bound operation found it holds
+/// its value, so the site a second one would stop at does not matter
+fn same(a: &CoreExpr, b: &CoreExpr) -> bool {
+    match (a, b) {
+        (CoreExpr::Convert { value: x, .. }, CoreExpr::Convert { value: y, .. }) => x == y,
+        (
+            CoreExpr::Arena { op, args, .. },
+            CoreExpr::Arena {
+                op: o, args: xs, ..
+            },
+        ) => op == o && args == xs,
+        _ => a == b,
+    }
+}
+
 /// One block the builder is filling, with the pure bindings it made
 #[derive(Default)]
 struct Scope {
     stmts: Vec<Stmt>,
     cse: CseTable,
+}
+
+/// A place in a builder's work ([`CoreBuilder::mark`])
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    temps: usize,
+    sites: usize,
+    scopes: usize,
+    effects: u64,
+}
+
+impl Mark {
+    /// How many temporaries were made before this place
+    pub fn temps(self) -> usize {
+        self.temps
+    }
 }
 
 /// Writes ordered statements into nested scopes, with exact structural CSE over the scopes
@@ -689,14 +852,14 @@ impl CoreBuilder {
     /// Records a fault site and gives its id
     pub fn site(
         &mut self,
-        fault: FaultKind,
+        cause: SiteCause,
         label: impl Into<String>,
         expr: Option<ExprId>,
     ) -> FaultSiteId {
         let id = FaultSiteId(u32::try_from(self.sites.len()).unwrap_or(u32::MAX));
         self.sites.push(FaultSite {
             id,
-            fault,
+            cause,
             label: label.into(),
             expr,
         });
@@ -706,6 +869,25 @@ impl CoreBuilder {
     /// The fault sites recorded so far
     pub fn sites(&self) -> &[FaultSite] {
         &self.sites
+    }
+
+    /// Where the builder stands, to take back what a trial walk writes from here
+    pub fn mark(&self) -> Mark {
+        Mark {
+            temps: self.temps.len(),
+            sites: self.sites.len(),
+            scopes: self.scopes.len(),
+            effects: self.effects,
+        }
+    }
+
+    /// Takes back every temporary, site and effect number written since `mark`, whose nested
+    /// scopes the caller has closed and dropped
+    pub fn rewind(&mut self, mark: Mark) {
+        self.scopes.truncate(mark.scopes);
+        self.temps.truncate(mark.temps);
+        self.sites.truncate(mark.sites);
+        self.effects = mark.effects;
     }
 
     /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
@@ -744,7 +926,7 @@ impl CoreBuilder {
             });
             return CoreVal::Dynamic(dst, sort);
         }
-        let key = digest(&expr, &sort);
+        let key = digest(&expr);
         if let Some(t) = self
             .scopes
             .iter()
@@ -870,7 +1052,8 @@ pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
             f(base);
             f(value);
         }
-        CoreExpr::InternOp { args, .. } => args.iter().for_each(f),
+        CoreExpr::Convert { value, .. } => f(value),
+        CoreExpr::Arena { args, .. } => args.iter().for_each(f),
     }
 }
 
@@ -884,7 +1067,7 @@ pub fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
                 each_block_stmt(els, f);
             }
             Stmt::Fold { body, .. } => each_block_stmt(body, f),
-            Stmt::Enabled { search, .. } => each_action_stmt(search, f),
+            Stmt::Witness { search, .. } => each_action_stmt(search, f),
             Stmt::Let {
                 def: Def::Expr(CoreExpr::Set(set)),
                 ..
@@ -986,56 +1169,77 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
 /// Whether evaluating a block stops at a check on some path, which decides whether TLC's
 /// order among the atoms shows
 pub(super) fn block_raises(b: &Block) -> bool {
-    fn stmts(xs: &[Stmt]) -> bool {
+    Raises(&|_| true).block(b)
+}
+
+/// Whether walking an action stops at a check on some path
+pub(super) fn action_raises(a: &Action) -> bool {
+    Raises(&|_| true).action(a)
+}
+
+/// The stops a region may reach whose sites a test counts
+struct Raises<'t>(&'t dyn Fn(FaultSiteId) -> bool);
+
+impl Raises<'_> {
+    fn block(&self, b: &Block) -> bool {
+        self.stmts(&b.stmts) || self.end(&b.end)
+    }
+
+    fn stmts(&self, xs: &[Stmt]) -> bool {
         let mut found = false;
         each_stmt(xs, &mut |s| {
             found |= match s {
-                Stmt::Check { .. } => true,
-                Stmt::Enabled { search, .. } => action(search),
-                Stmt::If { then, els, .. } => end(&then.end) || end(&els.end),
+                Stmt::Check { site, .. } => (self.0)(*site),
+                Stmt::Witness { search, .. } => self.action(search),
+                Stmt::If { then, els, .. } => self.end(&then.end) || self.end(&els.end),
                 Stmt::Fold { plan, body, .. } => {
-                    end(&body.end)
+                    self.end(&body.end)
                         || matches!(
                             plan,
                             FoldPlan::Value {
-                                source: FoldSource::Copies { .. },
+                                source: FoldSource::Copies { invalid, .. },
                                 ..
-                            }
+                            } if (self.0)(*invalid)
                         )
                 }
                 Stmt::Let {
                     def: Def::Expr(CoreExpr::Set(set)),
                     ..
                 } => match &set.source {
-                    SetSource::Comprehension { body, .. } => end(&body.end),
+                    SetSource::Comprehension { body, .. } => self.end(&body.end),
                     SetSource::Listed(_)
                     | SetSource::Combine(..)
                     | SetSource::Power(_)
                     | SetSource::Flatten(_) => false,
                 },
+                Stmt::Let {
+                    def: Def::Expr(CoreExpr::Convert { site, .. } | CoreExpr::Arena { site, .. }),
+                    ..
+                } => (self.0)(*site),
                 Stmt::Let { .. } | Stmt::Effect { .. } => false,
             }
         });
         found
     }
-    fn end(e: &End) -> bool {
+
+    fn end(&self, e: &End) -> bool {
         match e {
             End::Yield(_) => false,
-            End::Raise(_) => true,
-            End::If { then, els, .. } => block_raises(then) || block_raises(els),
+            End::Raise(site) => (self.0)(*site),
+            End::If { then, els, .. } => self.block(then) || self.block(els),
         }
     }
-    fn action(a: &Action) -> bool {
+
+    fn action(&self, a: &Action) -> bool {
         match a {
-            Action::Raise(_) => true,
+            Action::Raise(site) => (self.0)(*site),
             Action::Disabled | Action::Found | Action::Generate(_) => false,
-            Action::Do(xs, rest) => stmts(xs) || action(rest),
-            Action::Choose(xs) => xs.iter().any(action),
-            Action::If { then, els, .. } => action(then) || action(els),
-            Action::ForEach { body, .. } => action(body),
+            Action::Do(xs, rest) => self.stmts(xs) || self.action(rest),
+            Action::Choose(xs) => xs.iter().any(|x| self.action(x)),
+            Action::If { then, els, .. } => self.action(then) || self.action(els),
+            Action::ForEach { body, .. } => self.action(body),
         }
     }
-    stmts(&b.stmts) || end(&b.end)
 }
 
 fn calls_runtime(stmt: &Stmt) -> bool {
@@ -1049,9 +1253,23 @@ fn calls_runtime(stmt: &Stmt) -> bool {
     )
 }
 
+/// Whether running `stmts` calls the checker's runtime
+pub(super) fn stmts_need_runtime(stmts: &[Stmt]) -> bool {
+    let mut found = false;
+    each_stmt(stmts, &mut |s| found |= calls_runtime(s));
+    found
+}
+
 /// Whether evaluating a state check needs the checker's runtime
 pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
     block_needs_runtime(&inv.body)
+}
+
+/// Whether walking an action observes or modifies the runtime
+pub(super) fn action_needs_runtime(a: &Action) -> bool {
+    let mut found = false;
+    each_action_stmt(a, &mut |s| found |= calls_runtime(s));
+    found
 }
 
 /// Whether evaluating a block would observe or modify the runtime
@@ -1073,7 +1291,6 @@ pub fn needs_runtime(p: &CoreProgram) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_sema::hir::VarId;
 
     fn x() -> CoreVal {
         CoreVal::Dynamic(TempId(100), Sort::Int)

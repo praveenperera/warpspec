@@ -1,10 +1,12 @@
-//! Application proofs from real startup snapshots, through specialization
+//! How operators and functions are applied, from real startup snapshots through specialization
 
 use std::sync::Arc;
-use warpspec_gen::pipeline::analysis::{Application, Proof, Selection, Solved, analyze};
-use warpspec_gen::pipeline::core_ir::{Action, CoreVal, Generated, Judge, verify_core};
+use warpspec_gen::pipeline::core_ir::{
+    Action, CoreVal, Generated, Judge, VerifiedCore, verify_core,
+};
+use warpspec_gen::pipeline::lower::LowerError;
+use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
 };
@@ -12,8 +14,7 @@ use warpspec_interp::{
     AfterAssigned, CompilerInput, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot,
     startup,
 };
-use warpspec_sema::evaluation::{Entry, JavaOperator, Startup};
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::evaluation::Startup;
 
 const REQUEST: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
@@ -47,19 +48,16 @@ fn frozen(body: &str, after_assigned: AfterAssigned) -> Arc<StartupSnapshot> {
     .unwrap()
 }
 
-fn body<'a>(input: &'a CompilerInput<'_>, name: &str) -> &'a Expr {
-    &input.program.ops[input.program.op_named(name).unwrap()].body
-}
-
-fn rhs(e: &Expr) -> &Expr {
-    let ExprKind::Eq(_, rhs) = &e.kind else {
-        panic!("expected assignment: {e:?}")
-    };
-    rhs
-}
-
-fn solved<'a, 's>(input: &'a CompilerInput<'s>) -> Solved<'a, 's> {
-    analyze(input, CompileOptions::default()).unwrap()
+/// The verified region program of `input`, or why a pass before it declines
+fn compiled<'a, 's>(input: &'a CompilerInput<'s>) -> Result<VerifiedCore<'a, 's>, DeclineReason> {
+    let core = analyze(input, CompileOptions::default())
+        .and_then(|facts| Ok(infer_schema(facts)?))
+        .and_then(specialize);
+    match core {
+        Ok(core) => Ok(verify_core(core).unwrap()),
+        Err(LowerError::Declined(why)) => Err(why),
+        Err(other) => panic!("a pass failed: {other}"),
+    }
 }
 
 fn generates(input: &CompilerInput<'_>, action: &Action, n: i32) {
@@ -74,10 +72,7 @@ fn generates(input: &CompilerInput<'_>, action: &Action, n: i32) {
 
 #[test]
 fn one_operator_has_separate_action_and_value_entries() {
-    for (after, entry, count) in [
-        (AfterAssigned::Test, Entry::BoundNext, 2),
-        (AfterAssigned::Walk, Entry::EnumerateNext, 4),
-    ] {
+    for (after, count) in [(AfterAssigned::Test, 2), (AfterAssigned::Walk, 4)] {
         let snap = frozen(
             r"Step(a) == x' = a \/ x' = a
 Init == x = 0 /\ (TRUE \/ TRUE)
@@ -85,47 +80,7 @@ Next == Step(0) /\ Step(0) /\ (IF Step(0) THEN TRUE ELSE FALSE)",
             after,
         );
         let input = snap.compiler_input(REQUEST).unwrap();
-        let s = solved(&input);
-        let ExprKind::And(init) = &body(&input, "Init").kind else {
-            panic!()
-        };
-        let ExprKind::And(next) = &body(&input, "Next").kind else {
-            panic!()
-        };
-        assert!(matches!(
-            s.application(init[0].id(), Entry::Init),
-            Ok(Application::Walk)
-        ));
-        assert!(matches!(
-            s.application(init[1].id(), Entry::BoundInit),
-            Ok(Application::Predicate)
-        ));
-        let ExprKind::And(next) = &next[0].kind else {
-            panic!()
-        };
-        assert!(matches!(
-            s.application(next[0].id(), Entry::PartialNext),
-            Ok(Application::LazyOperator(_))
-        ));
-        assert!(matches!(
-            (after, s.application(next[1].id(), entry)),
-            (AfterAssigned::Test, Ok(Application::Predicate))
-                | (AfterAssigned::Walk, Ok(Application::LazyOperator(_)))
-        ));
-        let step = body(&input, "Step").id();
-        assert!(matches!(
-            s.application(step, Entry::PartialNext),
-            Ok(Application::Walk)
-        ));
-        assert!(matches!(
-            s.application(step, Entry::Value),
-            Ok(Application::Value)
-        ));
-        assert!(matches!(
-            s.application(step, Entry::Init),
-            Err(DeclineReason::UnsupportedFeature { .. })
-        ));
-        let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+        let core = compiled(&input).unwrap();
         generates(&input, &core.program().init, 0);
         fn leaves(action: &Action) -> usize {
             match action {
@@ -146,66 +101,34 @@ Next == [i \in {1} |-> x' = i][1]",
         AfterAssigned::Test,
     );
     let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    assert!(matches!(
-        s.application(body(&input, "Next").id(), Entry::PartialNext),
-        Ok(Application::Selected(Selection::Constructor { .. }))
-    ));
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+    let core = compiled(&input).unwrap();
     generates(&input, &core.program().next[0].body, 1);
 }
 
 #[test]
 fn function_keys_are_eager_but_operator_and_lambda_arguments_are_deferred() {
+    declines_effect(
+        r#"Ignore(a) == TRUE
+Init == Ignore(Print("no", 1)) /\ x = 0
+Next == UNCHANGED x"#,
+    );
     let snap = frozen(
         r#"Ignore(a) == TRUE
 Use(P(_), b) == P(b)
-Init == /\ Ignore(Print("no", 1))
+Init == /\ Ignore(1 \div 0)
         /\ Use(LAMBDA a : IF TRUE THEN TRUE ELSE a, 1 \div 0 = 1)
         /\ x = <<7>>[1]
 Next == UNCHANGED x"#,
         AfterAssigned::Test,
     );
     let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    let ExprKind::And(init) = &body(&input, "Init").kind else {
-        panic!()
-    };
-    for e in &init[..2] {
-        assert!(matches!(
-            s.application(e.id(), Entry::Init),
-            Ok(Application::LazyOperator(_))
-        ));
-        let ExprKind::Call(_, args) = &e.kind else {
-            panic!()
-        };
-        assert_eq!(s.proof(args.last().unwrap().id()), Proof::Unreached);
-    }
-    assert!(matches!(
-        s.application(body(&input, "Use").id(), Entry::Init),
-        Ok(Application::LazyOperator(_))
-    ));
-    let app = rhs(&init[2]);
-    assert!(matches!(
-        s.application(app.id(), Entry::Value),
-        Ok(Application::EagerFunction(..))
-    ));
-    let ExprKind::App(_, keys) = &app.kind else {
-        panic!()
-    };
-    assert!(matches!(
-        s.proof(keys[0].id()),
-        Proof::Proven {
-            may_fault: false,
-            ..
-        }
-    ));
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+    let core = compiled(&input).unwrap();
     generates(&input, &core.program().init, 7);
 }
 
 #[test]
 fn recursive_entries_use_the_saved_domain_not_its_printing_expression() {
+    // startup printed the domain, so no walk may evaluate its expression again
     let snap = frozen(
         r#"F[n \in Print("domain", {0,1,2})] == IF n = 0 THEN 0 ELSE F[n-1] + 1
 Init == x = F[2]
@@ -216,109 +139,50 @@ Next == x' = F[2]"#,
     assert_eq!(input.output.prints, [vec![r#""domain""#, "{0, 1, 2}"]]);
     let owner = input.program.op_named("F").unwrap();
     assert_eq!(input.program.ops[owner].startup, Startup::Domain);
-    let s = solved(&input);
-    let ExprKind::FuncCons(binds, call) = &body(&input, "F").kind else {
-        panic!()
-    };
-    assert_eq!(s.proof(binds[0].set.id()), Proof::Unreached);
-    for e in [rhs(body(&input, "Init")), rhs(body(&input, "Next")), call] {
-        let Application::Selected(Selection::SavedDomain {
-            owner: id, domain, ..
-        }) = s.application(e.id(), Entry::Value).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(*id, owner);
-        assert_eq!(
-            domain,
-            input.startup.rec_doms[owner.index()].as_ref().unwrap()[0]
-                .as_ref()
-                .unwrap()
-        );
-    }
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+    let core = compiled(&input).unwrap();
     generates(&input, &core.program().init, 2);
     generates(&input, &core.program().next[0].body, 2);
 }
 
 #[test]
 fn java_checks_literal_operators_only_when_the_method_uses_them() {
-    for (test, kind) in [
-        ("Op", JavaOperator::Literal),
-        ("LAMBDA a : 1", JavaOperator::Literal),
-        ("LAMBDA a : a = 1", JavaOperator::Callable),
+    for (test, compiles) in [
+        ("Op", false),
+        ("LAMBDA a : 1", false),
+        ("LAMBDA a : a = 1", true),
     ] {
         let snap = frozen(
-            &format!("Op(a) == 1\nInit == x = SelectSeq(<<1>>, {test})\nNext == UNCHANGED x"),
+            &format!("Op(a) == 1\nInit == x = 0\nNext == x' = Len(SelectSeq(<<1>>, {test}))"),
             AfterAssigned::Test,
         );
         let input = snap.compiler_input(REQUEST).unwrap();
-        let s = solved(&input);
-        let app = rhs(body(&input, "Init"));
-        assert!(
-            matches!(s.application(app.id(), Entry::Value), Ok(Application::SelectSeq(_, actual, _)) if *actual == kind)
-        );
-        assert!(
-            matches!(s.proof(app.id()), Proof::Proven { may_fault, .. } if may_fault == (kind == JavaOperator::Literal))
-        );
+        assert_eq!(compiled(&input).is_ok(), compiles, "{test}");
     }
-    let snap = frozen(
-        "Init == x = 1\nNext == x' = SortSeq(<<>>, LAMBDA a,b : 1)",
-        AfterAssigned::Test,
-    );
-    let input = snap.compiler_input(REQUEST).unwrap();
-    assert!(matches!(
-        analyze(&input, CompileOptions::default()),
-        Err(DeclineReason::UnsupportedFeature { .. })
-    ));
-    let snap = frozen(
-        "Init == TLCSet(0, 3) /\\ x = 1\nNext == UNCHANGED x",
-        AfterAssigned::Test,
-    );
-    let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    let ExprKind::And(xs) = &body(&input, "Init").kind else {
-        panic!()
-    };
-    assert!(matches!(
-        s.application(xs[0].id(), Entry::Value),
-        Ok(Application::EagerOperands(..))
-    ));
-    assert!(matches!(s.proof(xs[0].id()), Proof::Proven { effects, .. } if effects.any()));
+    // SortSeq casts its operator before it looks at the sequence, SelectSeq only at a member
+    declines("Init == x = 1\nNext == x' = Len(SortSeq(<<>>, LAMBDA a,b : 1))");
+    accepts("Op(a) == 1\nInit == x = 0\nNext == x' = Len(SelectSeq(<<>>, Op))");
 }
 
 #[test]
 fn an_ordinary_operator_parameter_does_not_convert_a_literal_definition() {
     let snap = frozen(
-        r#"Use(P(_), n) == P(n)
+        r"Use(P(_), n) == P(n)
 Op(n) == 1
 Init == x = 0
-Next == x' = Use(Op, Print("unused", x))"#,
+Next == x' = Use(Op, 1 \div x)",
         AfterAssigned::Test,
     );
     let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    assert!(matches!(
-        s.application(body(&input, "Use").id(), Entry::Value),
-        Ok(Application::LazyOperator(_))
-    ));
-    assert!(!s.analysis().uses_runtime_effects);
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+    let core = compiled(&input).unwrap();
     generates(&input, &core.program().next[0].body, 1);
 }
 
 #[test]
 fn unproven_dynamic_action_targets_decline_instead_of_building_the_function() {
-    let snap = frozen(
+    declines_identity(
         r"Init == x = 0
 Next == (IF x = 0 THEN [i \in {0} |-> x' = i] ELSE [i \in {1} |-> FALSE])[0]",
-        AfterAssigned::Test,
     );
-    let input = snap.compiler_input(REQUEST).unwrap();
-    assert!(matches!(
-        analyze(&input, CompileOptions::default()),
-        Err(DeclineReason::UnsupportedFeature { .. })
-    ));
 }
 
 #[test]
@@ -330,24 +194,7 @@ Next == /\ (TRUE \/ x' = 0)
         AfterAssigned::Test,
     );
     let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    let ExprKind::And(xs) = &body(&input, "Next").kind else {
-        panic!()
-    };
-    let site = xs[1].id();
-    assert!(matches!(
-        s.application(site, Entry::PartialNext),
-        Ok(Application::Selected(Selection::Constructor { .. }))
-    ));
-    assert!(matches!(
-        s.application(site, Entry::BoundNext),
-        Ok(Application::Predicate)
-    ));
-    assert!(matches!(
-        s.application(site, Entry::Value),
-        Ok(Application::Selected(Selection::Constructor { .. }))
-    ));
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+    let core = compiled(&input).unwrap();
     let Action::Choose(branches) = &core.program().next[0].body else {
         panic!()
     };
@@ -361,7 +208,7 @@ Next == /\ (TRUE \/ x' = 0)
 }
 
 #[test]
-fn specialization_consumes_the_java_operand_proof() {
+fn java_operands_are_checked_where_the_method_calls_them() {
     for (args, result) in [
         ("<<>>, Op", Some(0)),
         ("<<1>>, Op", None),
@@ -372,10 +219,10 @@ fn specialization_consumes_the_java_operand_proof() {
             AfterAssigned::Test,
         );
         let input = snap.compiler_input(REQUEST).unwrap();
-        let specialized = specialize(infer_schema(solved(&input)).unwrap());
+        let specialized = compiled(&input);
         match result {
             Some(n) => {
-                let core = verify_core(specialized.unwrap()).unwrap();
+                let core = specialized.unwrap();
                 generates(&input, &core.program().next[0].body, n);
             }
             None => assert!(matches!(
@@ -387,53 +234,26 @@ fn specialization_consumes_the_java_operand_proof() {
 }
 
 #[test]
-fn recursive_actions_prove_each_entry_against_the_same_domain() {
-    let snap = frozen(
-        r#"F[n \in Print("domain", {0,1,2})] == IF n = 0 THEN TRUE \/ TRUE ELSE F[n-1]
+fn recursive_actions_enter_the_same_saved_domain() {
+    // TLC may already have built F where a second step applies it, so which entries it walks
+    // as actions depends on the run
+    declines_identity(
+        r"F[n \in {0,1,2}] == IF n = 0 THEN TRUE \/ TRUE ELSE F[n-1]
 Init == F[2] /\ x = 0
-Next == F[2] /\ x' = 0 /\ F[0]"#,
-        AfterAssigned::Test,
+Next == F[2] /\ x' = 0 /\ F[0]",
     );
-    let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    let ExprKind::FuncCons(binds, call) = &body(&input, "F").kind else {
-        panic!()
-    };
-    assert_eq!(s.proof(binds[0].set.id()), Proof::Unreached);
-    let owner = input.program.op_named("F").unwrap();
-    let saved = input.startup.rec_doms[owner.index()].as_ref().unwrap()[0]
-        .as_ref()
-        .unwrap();
-    for entry in [Entry::Init, Entry::PartialNext, Entry::Value] {
-        assert!(matches!(s.application(call.id(), entry),
-            Ok(Application::Selected(Selection::SavedDomain { domain, .. })) if domain == saved));
-    }
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
-    for action in [&core.program().init, &core.program().next[0].body] {
-        let Action::Choose(choices) = action else {
-            panic!("{action:?}")
-        };
-        assert_eq!(choices.len(), 2);
-        for choice in choices {
-            generates(&input, choice, 0);
-        }
-    }
 }
 
 #[test]
-fn conflicting_java_operands_at_one_forwarding_site_decline() {
-    let snap = frozen(
-        r"Use(P(_)) == SelectSeq(<<>>, P)
-Op(a) == 1
-Init == x = Use(Op)
-Next == x' = Use(LAMBDA a : a = 1)",
-        AfterAssigned::Test,
-    );
-    let input = snap.compiler_input(REQUEST).unwrap();
-    assert!(matches!(
-        analyze(&input, CompileOptions::default()),
-        Err(DeclineReason::UnsupportedFeature { .. })
-    ));
+fn java_operands_at_one_forwarding_site_are_checked_for_each_caller() {
+    let caller = |init: &str, next: &str| {
+        format!(
+            "Use(s, P(_)) == SelectSeq(s, P)\nOp(a) == 1\nInit == x = Len(Use({init}))\nNext == x' = Len(Use({next}))"
+        )
+    };
+    let test = "LAMBDA a : a = 1";
+    accepts(&caller("<<>>, Op", &format!("<<1>>, {test}")));
+    declines(&caller("<<>>, Op", "<<1>>, Op"));
 }
 
 #[test]
@@ -446,18 +266,7 @@ Next == x' = [i \in {Print(10,1),2} |-> Print(30,0)][Print(20,1)]",
         AfterAssigned::Test,
     );
     let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    let app = rhs(body(&input, "Next"));
-    let Application::Selected(Selection::Constructor {
-        bind, key, body, ..
-    }) = s.application(app.id(), Entry::Value).unwrap()
-    else {
-        panic!()
-    };
-    for e in [&bind.set, *key, *body] {
-        assert!(matches!(s.proof(e.id()), Proof::Proven { effects, .. } if effects.any()));
-    }
-    let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+    let core = compiled(&input).unwrap();
     let Action::Do(stmts, end) = &core.program().next[0].body else {
         panic!()
     };
@@ -478,14 +287,30 @@ Next == x' = [i \in {Print(10,1),2} |-> Print(30,0)][Print(20,1)]",
     generates(&input, end, 0);
 }
 
-fn declines(body: &str) {
+/// Asserts that the pipeline declines `body` for a reason `why` accepts
+fn declines_for(body: &str, why: impl Fn(&DeclineReason) -> bool) {
     let snap = frozen(body, AfterAssigned::Test);
     let input = snap.compiler_input(REQUEST).unwrap();
-    let result = analyze(&input, CompileOptions::default());
-    assert!(
-        matches!(result, Err(DeclineReason::UnsupportedFeature { .. })),
-        "{body}: {result:?}"
-    );
+    let result = compiled(&input);
+    assert!(result.as_ref().is_err_and(why), "{body}: {result:?}");
+}
+
+fn declines_identity(body: &str) {
+    declines_for(body, |d| {
+        matches!(d, DeclineReason::IdentitySensitive { .. })
+    });
+}
+
+fn declines_effect(body: &str) {
+    declines_for(body, |d| {
+        matches!(d, DeclineReason::UnsupportedEffect { .. })
+    });
+}
+
+fn declines(body: &str) {
+    declines_for(body, |d| {
+        matches!(d, DeclineReason::UnsupportedFeature { .. })
+    });
 }
 
 #[test]
@@ -493,7 +318,6 @@ fn keep_lazy_reaches_nested_constructors_before_the_key() {
     for expression in [
         r"[a |-> [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0]].a[0]",
         r"Head(<< [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0] >>)[0]",
-        r#"<<0, [i \in {0,1} |-> Print("entry", i)]>>[Print("key", 1)]"#,
         r"Wrap([i \in {0,1} |-> 1 \div i])[1]",
         r"LET t == <<0, [i \in {0,1} |-> 1 \div i]>> IN t[1]",
     ] {
@@ -501,6 +325,11 @@ fn keep_lazy_reaches_nested_constructors_before_the_key() {
             "Wrap(a) == <<0, a>>\nInit == x = 0\nNext == x' = {expression}"
         ));
     }
+    // TLC prints the key alone
+    declines_effect(
+        r#"Init == x = 0
+Next == x' = <<0, [i \in {0,1} |-> Print("entry", i)]>>[Print("key", 1)]"#,
+    );
     // TLC never evaluates an entry no key asks for, which only an entry that may fail shows
     for expression in [
         r"[a |-> [i \in {0,1} |-> i]].a[0]",
@@ -517,29 +346,24 @@ fn keep_lazy_reaches_nested_constructors_before_the_key() {
 }
 
 #[test]
-fn a_shared_target_is_proven_in_each_callers_frame() {
+fn a_shared_target_is_read_in_each_callers_frame() {
     let spec =
         |a: &str, b: &str| format!("Op(f) == f[1]\nInit == x = 0\nNext == x' = Op({a}) + Op({b})");
-    let snap = frozen(&spec("<<x>>", "<<0>>"), AfterAssigned::Test);
-    let input = snap.compiler_input(REQUEST).unwrap();
-    let s = solved(&input);
-    assert!(matches!(
-        s.application(body(&input, "Op").id(), Entry::Value),
-        Ok(Application::EagerFunction(..))
-    ));
+    accepts(&spec("<<x>>", "<<0>>"));
     let lazy = r"[i \in {1,2} |-> i-1]";
     accepts(&spec("<<x>>", lazy));
     accepts(&spec(lazy, "<<x>>"));
+    // `Op` applies the constructor its argument is, so TLC never reaches the failing entry
     let fails = r"[i \in {1,2} |-> 1 \div (2-i)]";
-    declines(&spec("<<x>>", fails));
-    declines(&spec(fails, "<<x>>"));
+    accepts(&spec("<<x>>", fails));
+    accepts(&spec(fails, "<<x>>"));
 }
 
 /// Asserts that the pipeline accepts `body`
 fn accepts(body: &str) {
     let snap = frozen(body, AfterAssigned::Test);
     let input = snap.compiler_input(REQUEST).unwrap();
-    verify_core(specialize(infer_schema(solved(&input)).unwrap()).unwrap()).unwrap();
+    compiled(&input).unwrap();
 }
 
 #[test]
@@ -552,27 +376,12 @@ fn init_reduction_depends_on_the_evaluated_domain() {
     for domain in ["{0,1}", "0..1", "IF TRUE THEN {0} ELSE Nat"] {
         let snap = frozen(&spec(domain, "0"), AfterAssigned::Test);
         let input = snap.compiler_input(REQUEST).unwrap();
-        let s = solved(&input);
-        let ExprKind::And(parts) = &body(&input, "Init").kind else {
-            panic!()
-        };
-        assert!(matches!(
-            s.application(parts[0].id(), Entry::Init),
-            Ok(Application::EagerFunction(..))
-        ));
-        let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+        let core = compiled(&input).unwrap();
         generates(&input, &core.program().init, 0);
     }
-    // TLC keeps a function over a set it does not list unbuilt, in an initial predicate too
-    for (domain, key) in [("Nat", "0"), ("SUBSET {0,1}", "{}")] {
-        let snap = frozen(&spec(domain, key), AfterAssigned::Test);
-        let input = snap.compiler_input(REQUEST).unwrap();
-        let result = analyze(&input, CompileOptions::default());
-        assert!(
-            matches!(result, Err(DeclineReason::IdentitySensitive { .. })),
-            "{domain}: {result:?}"
-        );
-    }
+    // the function stays unbuilt over a set TLC does not list, and only the entry applied runs
+    accepts(&spec("SUBSET {0,1}", "{}"));
+    declines(&spec("Nat", "0"));
 }
 
 #[test]
@@ -585,8 +394,7 @@ Next == x' = [a \in {1} |-> <<7>>][IF [i \in {1} |-> i] = [i \in {1} |-> i] THEN
     ] {
         let snap = frozen(body, AfterAssigned::Test);
         let input = snap.compiler_input(REQUEST).unwrap();
-        let s = solved(&input);
-        let core = verify_core(specialize(infer_schema(s).unwrap()).unwrap()).unwrap();
+        let core = compiled(&input).unwrap();
         generates(&input, &core.program().next[0].body, 7);
     }
 }

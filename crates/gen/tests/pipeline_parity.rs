@@ -7,9 +7,12 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{Answer, Case, Decline, End, each_gives, invariant_error, rustc_agrees, violated};
+use parity::{
+    Answer, Case, Decline, End, each_gives, invariant_error, on_checker_stack, rustc_agrees,
+    violated,
+};
 use warpspec_cranelift::Arena;
-use warpspec_gen::pipeline::VarRepr;
+use warpspec_gen::pipeline::{TrapReason, VarRepr};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet};
 
@@ -185,7 +188,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewUnlikeInOneBranch",
-            Answer::DeclinesUncounted(End::InitError, Decline::Identity),
+            Answer::DeclinesUncounted(End::InitError, Decline::Interned),
             "VIEW Sometimes",
         ),
         (
@@ -510,9 +513,9 @@ fn many_actions_over_wide_states() {
             ),
             "INVARIANT OK\nCHECK_DEADLOCK FALSE",
         )
-        .declines(End::Pass, (514, 514, 2), Decline::Budget);
+        .compiles(End::Pass, (514, 514, 2));
     }
-    // as many successors of one state, which compile
+    // as many successors of one state
     for (name, answer, next) in [
         (
             "DispatchFamily",
@@ -595,16 +598,13 @@ OK == {ok}"
         .expect("a compiled model");
         assert!(matches!(
             m.package.plan().schema.vars[0].repr,
-            VarRepr::SparseSet { cap: 2, .. }
+            VarRepr::SparseSet { .. }
         ));
     }
     // both of Next's disjuncts test the fields a member of the set has
     let cases = [
         ("PacketFields", Answer::Compiles(End::Deadlock, (4, 5, 3))),
-        (
-            "GuardedPacket",
-            Answer::Declines(End::Deadlock, (2, 2, 2), Decline::Feature),
-        ),
+        ("GuardedPacket", Answer::Compiles(End::Deadlock, (2, 2, 2))),
     ];
     each_gives(cases.map(|(name, answer)| (Case::repo("tests/specs", name, name), answer)));
 }
@@ -666,7 +666,7 @@ Next == dst' = src /\ UNCHANGED src
 Inv == dst # [k \in 0..1 |-> k + 1]",
         "INVARIANT TypeOK Inv",
     )
-    .declines(violated("Inv"), (2, 2, 2), Decline::Identity);
+    .compiles(violated("Inv"), (2, 2, 2));
     case(
         "VariantCopy",
         r"EXTENDS Naturals
@@ -677,7 +677,7 @@ Next == dst' = src /\ UNCHANGED src
 Inv == dst # [b |-> 2]",
         "INVARIANT TypeOK Inv",
     )
-    .declines(violated("Inv"), (2, 2, 2), Decline::Feature);
+    .compiles(violated("Inv"), (2, 2, 2));
     case(
         "EmptyLogs",
         r"EXTENDS Naturals, Sequences
@@ -689,7 +689,7 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
          /\ SubSeq([i \in 1..Len(logs[2]) |-> i], 1, 0) = <<>>",
         "INVARIANTS TypeOK Empty",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
     case(
         "ConstrainedEnumChain",
         r#"EXTENDS Naturals, Sequences, TLC
@@ -703,7 +703,7 @@ Inv == Len(q) < 5
 Con == Len(q) < 2"#,
         "INVARIANT Inv\nCONSTRAINT Con",
     )
-    .declines(End::Pass, (10, 42, 2), Decline::Feature);
+    .compiles(End::Pass, (10, 42, 2));
 }
 
 #[test]
@@ -762,7 +762,7 @@ Init == q = << >> /\ flag = TRUE
 Next == UNCHANGED <<q,flag>>",
         "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+    .compiles(End::Pass, (1, 2, 1));
     case(
         "SymmetryView",
         r"EXTENDS Naturals, TLC
@@ -801,7 +801,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymWalk",
-            Answer::Declines(End::NextError, (1, 2, 1), Decline::Identity),
+            Answer::Stops(End::NextError, (1, 2, 1), Some(TrapReason::SetOrder)),
             "SymWalk",
         ),
         (
@@ -852,13 +852,13 @@ Next == UNCHANGED x"
         ),
         &format!("CONSTANTS b_1 = b_1 u = u\n{three}"),
     )
-    .declines(End::InitError, (0, 1, 1), Decline::Identity);
-    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).declines(
+    .stops(End::InitError, Some((0, 1, 1)), None);
+    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).stops(
         End::InitError,
-        (0, 1, 1),
-        Decline::Identity,
+        Some((0, 1, 1)),
+        None,
     );
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).refused(Decline::Identity);
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(End::Refused, None, None);
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
@@ -895,7 +895,11 @@ Next == Grow \/ Prune
 TypeOK == q \in Seq(Seq({F}))",
         &format!("{two}INVARIANT TypeOK"),
     )
-    .declines(End::InitError, (0, 1, 1), Decline::Identity);
+    .stops(
+        End::InitError,
+        Some((0, 1, 1)),
+        Some(TrapReason::OutsideUniverse),
+    );
 }
 
 /// Every kind of PROPERTY compiles into the module's liveness tables, beside the safety search
@@ -1056,14 +1060,7 @@ fn a_fork_past_the_packed_count() {
             .collect::<Vec<_>>()
             .join("\n    ")
     };
-    for (name, forks) in [
-        ("ForkWide", fork(1024)),
-        ("ForkFits", fork(1023)),
-        (
-            "ForkNested",
-            r"/\ \A i \in 1..31 : (TRUE \/ TRUE)".to_string(),
-        ),
-    ] {
+    for (name, forks) in [("ForkWide", fork(1024)), ("ForkFits", fork(1023))] {
         let r = case(
             name,
             &format!(
@@ -1072,8 +1069,15 @@ fn a_fork_past_the_packed_count() {
             "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
         )
         .compile_only();
-        assert_eq!(r.err(), Some(Decline::Budget), "{name}");
+        assert!(r.is_ok(), "{name}: {:?}", r.err());
     }
+    let r = case(
+        "ForkNested",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    /\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)\n    /\\ x' = 1\nInv == x = 0",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compile_only();
+    assert_eq!(r.err(), Some(Decline::Budget), "ForkNested");
 }
 
 /// Actions of one name keep their own TLC index
@@ -1097,7 +1101,7 @@ fn recursion() {
     let cases = [
         (
             "RecursiveRoot",
-            Answer::Declines(invariant_error("Inv"), (3, 3, 2), Decline::Recursion),
+            Answer::Compiles(invariant_error("Inv"), (3, 3, 2)),
             r#"EXTENDS Naturals, TLC
 Nodes == 1..2
 RECURSIVE Root(_, _)
@@ -1110,7 +1114,7 @@ Inv == \A n \in Nodes : parent[Root(parent, n)] = Root(parent, n)"#,
         ),
         (
             "RecursiveSum",
-            Answer::Declines(End::Pass, (100, 101, 100), Decline::Recursion),
+            Answer::Compiles(End::Pass, (100, 101, 100)),
             r"EXTENDS Integers
 VARIABLE x
 RECURSIVE Sum(_)
@@ -1123,7 +1127,7 @@ Inv == Sum(x) >= 0",
         ),
         (
             "TailRecursiveSum",
-            Answer::Declines(End::Pass, (100, 101, 100), Decline::Recursion),
+            Answer::Compiles(End::Pass, (100, 101, 100)),
             r"EXTENDS Integers
 VARIABLE n
 RECURSIVE SumTo(_, _)
@@ -1147,7 +1151,9 @@ Inv == R(x)",
             "INVARIANT Inv",
         ),
     ];
-    each_gives(cases.map(|(name, answer, body, checks)| (case(name, body, checks), answer)));
+    on_checker_stack(|| {
+        each_gives(cases.map(|(name, answer, body, checks)| (case(name, body, checks), answer)));
+    });
 }
 
 /// A SUBSET family whose continuation forks, and 2^10 subsets of a state's set
@@ -1186,12 +1192,12 @@ fn a_filter_over_subsets() {
         ),
         (
             "SubsetAssert",
-            Answer::Declines(End::InitError, (2, 2, 1), Decline::Feature),
+            Answer::Declines(End::InitError, (2, 2, 1), Decline::Identity),
             "Assert(e # 2, \"e = 2\")",
         ),
         (
             "SubsetInt",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Feature),
+            Answer::Declines(End::InitError, (1, 1, 1), Decline::Identity),
             "e",
         ),
     ] {
@@ -1250,17 +1256,11 @@ fn regression_specs() {
         ),
         (
             "DyadicMsgs",
-            Answer::Declines(End::Pass, (10, 22, 6), Decline::Feature),
+            Answer::Stops(End::Pass, (10, 22, 6), Some(TrapReason::Unsupported)),
         ),
-        (
-            "RecTailLoop",
-            Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Recursion),
-        ),
+        ("RecTailLoop", Answer::Compiles(End::Pass, (1296, 4321, 5))),
         ("AngleWitness", Answer::Compiles(End::Pass, (2, 4, 1))),
-        (
-            "SeqTailWord",
-            Answer::Declines(End::Pass, (7, 22, 4), Decline::Resource),
-        ),
+        ("SeqTailWord", Answer::Compiles(End::Pass, (7, 22, 4))),
         (
             "TraceWideSeq",
             Answer::Compiles(violated("Bad"), (35, 36, 4)),
@@ -1271,7 +1271,7 @@ fn regression_specs() {
         ),
         (
             "RuntimePrintPrunedFamily",
-            Answer::Declines(violated("Inv"), (2, 5, 2), Decline::Identity),
+            Answer::Compiles(violated("Inv"), (2, 5, 2)),
         ),
         (
             "InternLoopEffects",
@@ -1279,17 +1279,14 @@ fn regression_specs() {
         ),
         (
             "InternLazyProduct",
-            Answer::Declines(End::Pass, (2, 2, 2), Decline::Feature),
+            Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::Unsupported)),
         ),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
-        (
-            "FamilyLoops",
-            Answer::Declines(End::Pass, (42, 1476, 11), Decline::Feature),
-        ),
+        ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),
         ("FamilyCut", Answer::Compiles(violated("Safe"), (1, 2, 1))),
         (
             "InternActionNest",
-            Answer::Declines(End::Pass, (158, 727, 8), Decline::Feature),
+            Answer::Compiles(End::Pass, (158, 727, 8)),
         ),
         (
             "InitPrunedInvError",
@@ -1308,41 +1305,29 @@ fn regression_specs() {
             "GuardedEnumCounter",
             Answer::Compiles(violated("Inv"), (2, 2, 2)),
         ),
-        (
-            "Unlift",
-            Answer::Declines(violated("Inv"), (3, 3, 3), Decline::Identity),
-        ),
-        (
-            "Lift",
-            Answer::Declines(violated("Inv"), (3, 3, 3), Decline::Resource),
-        ),
+        ("Unlift", Answer::Compiles(violated("Inv"), (3, 3, 3))),
+        ("Lift", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         (
             "SparseSet",
-            Answer::Declines(End::Pass, (18810, 101421, 22), Decline::Identity),
+            Answer::Searched(End::Pass, (18810, 101421, 22)),
         ),
         (
             "SparseInts",
             Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Feature),
         ),
-        (
-            "SparseNested",
-            Answer::Declines(End::Pass, (350, 1163, 15), Decline::Identity),
-        ),
-        (
-            "SparseMem",
-            Answer::Declines(End::Pass, (2292, 7727, 5), Decline::Identity),
-        ),
+        ("SparseNested", Answer::Compiles(End::Pass, (350, 1163, 15))),
+        ("SparseMem", Answer::Compiles(End::Pass, (2292, 7727, 5))),
         (
             "SparseStoreWide",
             Answer::Compiles(End::Pass, (598, 1130, 8)),
         ),
         (
             "SparseBitsetUnion",
-            Answer::Declines(End::Pass, (301, 301, 301), Decline::Set),
+            Answer::Stops(End::Pass, (301, 301, 301), None),
         ),
         (
             "SparseNatField",
-            Answer::Declines(End::Pass, (590, 2270, 15), Decline::Feature),
+            Answer::Compiles(End::Pass, (590, 2270, 15)),
         ),
         (
             "SparseGuardedCup",
@@ -1350,11 +1335,11 @@ fn regression_specs() {
         ),
         (
             "SparseUnionNewBitset",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Feature),
+            Answer::Compiles(End::Pass, (4, 4, 4)),
         ),
         (
             "SanyFront",
-            Answer::Declines(End::Pass, (20, 36, 8), Decline::Feature),
+            Answer::Stops(End::Pass, (20, 36, 8), Some(TrapReason::Unsupported)),
         ),
         ("InvBoundLt", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         ("InvBoundIn", Answer::Compiles(violated("Inv"), (3, 3, 3))),
@@ -1368,7 +1353,9 @@ fn regression_specs() {
             Answer::Compiles(violated("TypeOK"), (2, 2, 2)),
         ),
     ];
-    each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
+    on_checker_stack(|| {
+        each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
+    });
     for (cfg, answer) in [
         (
             "InvBoundConViol",
@@ -1433,7 +1420,7 @@ Next == x' = LET x1 == Leaf(x)  f[n \in 0..3] == IF n = 0 THEN x1 ELSE f[n - 1] 
 Inv == x \in 0..4",
         "INVARIANT Inv",
     )
-    .declines(End::Pass, (4, 5, 4), Decline::Recursion);
+    .compiles(End::Pass, (4, 5, 4));
 }
 
 /// Constant arithmetic, sequences, powersets and CHOOSE fold at startup to TLC's values
@@ -1536,4 +1523,233 @@ Next == x' = 1 - x"
         )
         .compiles(End::Pass, (2, 3, 2));
     }
+}
+
+/// Arena and Convert expressions carry their own runtime checks and must never constant-fold
+/// to a singleton shape value and drop an evaluation error
+#[test]
+fn arena_and_convert_nodes_never_fold_away_runtime_faults() {
+    case(
+        "ArenaBindApply",
+        r#"VARIABLE s
+Init == s = <<5>>
+Next == s' = <<>>
+Inv == s["a"] = 5"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "ArenaBindHead",
+        r"EXTENDS Sequences
+VARIABLE s
+Init == s = <<5>>
+Next == s' = <<>>
+Inv == Head(s) = 5",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "ArenaBindFirst",
+        r"VARIABLE s
+Init == s = {5}
+Next == s' = {}
+Inv == (CHOOSE x \in s : TRUE) = 5",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "ArenaBindConvert",
+        r#"EXTENDS Naturals
+VARIABLE s
+Init == s = <<5>>
+Next == s' = <<>>
+Inv == s["a"] + 1 = 6"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "ConvertShapeMismatch",
+        r#"EXTENDS Naturals
+VARIABLE x
+Init == x = "a"
+Next == x' = 1
+Inv == x + 1 = 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+}
+
+/// UNCHANGED on a tuple short-circuits at the first differing member even for dynamic values
+#[test]
+fn unchanged_tuple_short_circuits_dynamic_comparisons() {
+    case(
+        "UnchangedShortCircuit",
+        r#"VARIABLES x, y
+Init == x = 0 /\ y = 1
+Next == (x' = 1 /\ y' = "a" /\ ~UNCHANGED <<x, y>>) \/ (x' = x /\ y' = y)"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 4, 2));
+}
+
+/// Comparing variant records under SYMMETRY must not touch inactive handle payloads
+#[test]
+fn symmetry_over_variant_records_with_handles_skips_inactive_payloads() {
+    case(
+        "SymVariantHandle",
+        r"EXTENDS TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init == x \in {[a |-> 1], [a |-> p1], [b |-> p2]}
+Next == x' = x",
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 6, 1));
+}
+
+/// CHOOSE over a set represented as a universe bitmask decodes the first set bit
+#[test]
+fn choose_first_lowers_mask_represented_sets() {
+    case(
+        "MaskChooseFirst",
+        r"VARIABLE msgs
+Init == msgs = {[a |-> 1], [a |-> 2]}
+Next == msgs # {} /\ msgs' = msgs \ {CHOOSE m \in msgs : TRUE}",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 3, 3));
+}
+
+/// Pruned initial-state checks run with an arena sink when invariants call arena operations
+#[test]
+fn pruned_initial_checks_run_with_arena_sink() {
+    // exact repro: pruned ordinal-0 state (x = m1) violates Inv without ICE
+    let viol = case(
+        "PrunedInitArenaViol",
+        r"CONSTANT m1
+VARIABLE x
+Init == x \in {1, m1}
+Next == x' = x
+C == x = 1
+Inv == x = 1",
+        "CONSTANT m1 = m1\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .run();
+    assert_eq!(viol.reference.end, violated("Inv"));
+    assert_eq!(viol.reference.counts, Some((0, 1, 0)));
+    let model = viol
+        .compiled
+        .expect("startup gives snapshot")
+        .expect("compiles with arena sink");
+    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.init_at, vec![1, 0]);
+    assert_eq!(
+        model.found().stop,
+        Some(warpspec_cranelift::bfs::Stop::Pruned(1))
+    );
+    model.engines_agree();
+    // pruned ordinal-1 state (x = 1) violates Inv after kept x = m1
+    case(
+        "PrunedInitArenaViolLast",
+        r"CONSTANT m1
+VARIABLE x
+Init == x \in {1, m1}
+Next == x' = x
+C == x = m1
+Inv == x = m1",
+        "CONSTANT m1 = m1\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(violated("Inv"), (1, 2, 0));
+    case(
+        "PrunedInitArenaPass",
+        r"CONSTANT m1
+VARIABLE x
+Init == x \in {1, m1}
+Next == x' = x
+C == x = 1
+Inv == x = 1 \/ x = m1",
+        "CONSTANT m1 = m1\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1, 3, 1));
+}
+
+/// Mutually recursive LET groups of three or more definitions propagate effects to fixpoint
+#[test]
+fn mutually_recursive_let_effects_reach_fixpoint() {
+    case(
+        "LetMutRecEffectsNext",
+        r"EXTENDS Naturals, TLC
+VARIABLE x
+SetViaLet(n) ==
+  LET RECURSIVE A(_), B(_), C(_)
+      A(k) == IF k = 0 THEN TRUE ELSE B(k)
+      B(k) == C(k)
+      C(k) == TLCSet(1, k) /\ A(k - 1)
+  IN A(n)
+Init == x = 0
+Next == (x = 0 /\ SetViaLet(1) /\ x' = 1) \/ (x = 1 /\ x' = TLCGet(1))",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .declines(End::Pass, (2, 3, 2), Decline::Effect);
+}
+
+/// Negative divisors use floor division for `\div` and never form inverted spans for `%`
+#[test]
+fn negative_divisor_div_and_mod_match_tlc() {
+    case(
+        "NegDivStep",
+        r"EXTENDS Integers
+VARIABLE y
+Init == y = 0
+Next == y' \in {-2, -1, 0}
+Inv == y = 0 \/ (0 - 7) \div y >= 4",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(violated("Inv"), (2, 2, 2));
+    case(
+        "NegModStep",
+        r"EXTENDS Integers
+VARIABLE y
+Init == y = 0
+Next == y > -2 /\ y' = y - 1
+Inv == y = 0 \/ (0 - 7) % y >= 0",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+}
+
+/// Reflexive `\subseteq` never folds to TRUE on non-set or dynamic operands
+#[test]
+fn subseteq_on_non_set_raises_eval_error() {
+    case(
+        "NonSetSubset",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x \subseteq x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    case(
+        "NonSetSubsetLater",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x = 0 \/ x \subseteq x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "DynamicNonSetSubset",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = {1}
+Next == x' = 0
+Inv == x \subseteq x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
 }

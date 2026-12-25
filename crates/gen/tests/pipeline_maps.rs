@@ -81,13 +81,13 @@ fn a_function_of_bags_packs_presence_bits_then_values() {
             (0, 0, 2),
             (0, 2, w),
             (0, 2 + w, w),
-            (0, 2 + 2 * w, 2),
-            (0, 4 + 2 * w, w),
-            (0, 4 + 3 * w, w),
+            (1, 0, 2),
+            (1, 2, w),
+            (1, 2 + w, w),
         ]
     );
     // every bag is empty, so every slot is zero
-    assert_eq!(p.lir().unwrap().meta.init, [0]);
+    assert_eq!(p.lir().unwrap().meta.init, [0, 0]);
 }
 
 /// Adding and removing a key gives back the very words of the state before, and a word that
@@ -126,11 +126,11 @@ Next == \/ 9 \notin DOMAIN f /\ f' = [y \in DOMAIN f \union {9} |-> 3]
     assert_eq!(shrunk[0], init);
     assert_eq!(step(&shrunk[1])[0], init, "whatever value the key had");
 
-    // the presence bit of key 9, with the value it stored left behind
+    // the presence bit of key 9, the last from 5 up, with the value it stored left behind
     let slots = slots(&p, 0);
-    assert_eq!(slots[0], (0, 0, 2));
-    assert_eq!(slots.len(), 3);
-    let stale = vec![grown[0][0] & !0b10];
+    assert_eq!(slots[0], (0, 0, 5));
+    assert_eq!(slots.len(), 6);
+    let stale = vec![grown[0][0] & !0b1_0000];
     assert_ne!(stale, init);
     assert_eq!(
         layout.try_decode_var(&stale, 0),
@@ -310,10 +310,17 @@ Sym == Permutations(P)",
     );
 }
 
+/// The traps of a check whose steps reach an operation the compiler has no plan for
+fn trapped(body: &str) -> String {
+    let p = compile(body, "", CPU).unwrap_or_else(|e| panic!("{body}: {e}"));
+    let labels = p.traps().iter().map(|t| t.label.as_str());
+    labels.collect::<Vec<_>>().join("\n")
+}
+
 /// Each Bags operator TLC runs in Java on operands the compiler has no proven plan for, and
-/// the recursive `SubBag`, declines by name
+/// the recursive `SubBag`, stops the step that reaches it by name
 #[test]
-fn bag_operators_without_a_plan_decline_by_name() {
+fn bag_operators_without_a_plan_stop_by_name() {
     let next = |e: &str| {
         format!(
             "VARIABLES b, n\nId(x) == x\nInit == b = SetToBag({{1}}) /\\ n = 0\n\
@@ -333,16 +340,10 @@ fn bag_operators_without_a_plan_decline_by_name() {
         ("(IF BagIn(1, b) THEN b ELSE b)", "Bags!BagIn"),
         ("(IF CopiesIn(1, b) = 1 THEN b ELSE b)", "Bags!CopiesIn"),
     ] {
-        match declined(&next(e), "", CPU) {
-            DeclineReason::UnsupportedFeature { why } => assert!(why.contains(op), "{e}: {why}"),
-            other => panic!("{e}: {other:?}"),
-        }
+        let traps = trapped(&next(e));
+        assert!(traps.contains(op), "{e}: {traps}");
     }
-    match declined(&next("(IF SubBag(b) # {} THEN b ELSE b)"), "", CPU) {
-        DeclineReason::UnboundedRecursion { why, .. } => {
-            assert!(why.contains("SubBag"), "{why}");
-        }
-        other => panic!("{other:?}"),
-    }
+    let traps = trapped(&next("(IF SubBag(b) # {} THEN b ELSE b)"));
+    assert!(traps.contains("set of functions"), "{traps}");
     compile(&next("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
 }

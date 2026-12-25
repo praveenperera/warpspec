@@ -123,3 +123,93 @@ fn a_symmetry_set_tlc_rejects_is_no_pass_though_it_would_reduce_nothing() {
     // TLC exits 255: a name alone has no operands, whatever its cfg value
     assert_symmetry("P", "P", "CONSTANT P = {}\n", &Tlc::Refused);
 }
+
+#[test]
+fn view_with_symmetry_does_not_freeze_unchanged_variables() {
+    // Under SYMMETRY, VIEW is evaluated on the canonical permuted image of a state, so a
+    // variable that never changes in Next can still take a different model value in VIEW.
+    // TLC 2026.11.28:
+    // - small: exit 0, 9 generated, 2 distinct, depth 1
+    // - inv: exit 12, Inv violated, 12 generated, 7 distinct, depth 4
+    let small_tla = r"---- MODULE ViewSymFrozenSmall ----
+EXTENDS TLC
+CONSTANTS p1, p2, p3
+VARIABLES y, x
+P == {p1, p2, p3}
+V == <<y, x>>
+Sym == Permutations(P)
+Init == x = p2 /\ y \in P
+Next == y' \in P /\ x' = x
+====";
+    let small_cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+    let inv_tla = r"---- MODULE ViewSymFrozenInv ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLES y, x, c
+P == {p1, p2, p3}
+V == <<y, x, c>>
+Sym == Permutations(P)
+Init == x = p2 /\ y = p1 /\ c = 0
+Next == c < 3 /\ y' \in P /\ x' = x /\ c' = c + 1
+Inv == ~(c = 3 /\ y = x)
+====";
+    let inv_cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spill = dir.path().join("spill");
+    let spill_arg = crate::support::arg(&spill).to_string();
+    let modes: [&[&str]; 2] = [&[], &["--spill", &spill_arg, "--spill-ram", "0"]];
+
+    let (small_spec, small_cfg_path) =
+        crate::support::write_spec(dir.path(), "ViewSymFrozenSmall", small_tla, small_cfg);
+    let (inv_spec, inv_cfg_path) =
+        crate::support::write_spec(dir.path(), "ViewSymFrozenInv", inv_tla, inv_cfg);
+
+    for backend in crate::support::BACKENDS.into_iter().chain(["interp"]) {
+        for (i, mode) in modes.iter().enumerate() {
+            if backend == "interp" && i > 0 {
+                continue;
+            }
+            if i == 1 {
+                let _ = std::fs::remove_dir_all(&spill);
+            }
+            let at = format!("{backend} {mode:?}");
+            let extra: Vec<String> = mode.iter().map(|s| (*s).to_string()).collect();
+            let (code, v) = crate::support::check(&small_spec, &small_cfg_path, backend, &extra);
+            assert_eq!(code, Some(0), "small {at}: {v}");
+            assert_eq!(crate::harness::counts(&v), (2, 9, 1), "small {at}: {v}");
+
+            if i == 1 {
+                let _ = std::fs::remove_dir_all(&spill);
+            }
+            let (code, v) = crate::support::check(&inv_spec, &inv_cfg_path, backend, &extra);
+            assert_eq!(code, Some(12), "inv {at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "inv {at}: {v}");
+            assert_eq!(crate::harness::counts(&v), (7, 12, 4), "inv {at}: {v}");
+        }
+    }
+}
+
+#[test]
+fn symmetry_over_variant_handle_records_does_not_abort() {
+    // Variant records with interned handle fields leave inactive variant payloads zeroed;
+    // symmetry ordering must not pass inactive Handle(0) payloads to SymLess.
+    // TLC: exit 0, 6 generated, 3 distinct, depth 1.
+    let tla = r"---- MODULE SymVariantHandle ----
+EXTENDS TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init == x \in {[a |-> 1], [a |-> p1], [b |-> p2]}
+Next == x' = x
+====";
+    let cfg =
+        "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (spec, cfg_path) = crate::support::write_spec(dir.path(), "SymVariantHandle", tla, cfg);
+    for backend in crate::support::BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg_path, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(crate::harness::counts(&v), (3, 6, 1), "{backend}: {v}");
+    }
+}

@@ -1,0 +1,717 @@
+//! What the stored forms say of the values a walk computes
+//!
+//! Each temporary has a [`ShapeId`] that every value it may take belongs to, read from the
+//! layout where it reads the state and carried through each node bound. A store checks its
+//! value against the layout, so these shapes hold of every run and may size a register, bound
+//! an unrolled walk or answer a test
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use warpspec_sema::hir::{BuiltinId, VarId};
+use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
+
+use super::Spec;
+use crate::pipeline::analysis::{
+    MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span, joined,
+};
+use crate::pipeline::core_ir::{
+    ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp,
+    SetSource, Sort, TempId,
+};
+use crate::pipeline::types::VarRepr;
+
+/// Most values a shape is listed for to compare two of them
+const COMPARED: usize = 64;
+
+/// Most integers the sets of a model are held as bits over
+const INT_SET: usize = 256;
+
+/// What comparing any value of one shape with any of another gives
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Compared {
+    /// The stored forms list too many values, or some pair TLC fails to compare
+    Unknown,
+    /// No two are equal
+    Never,
+    /// TLC compares every pair without an error
+    Sometimes,
+}
+
+/// What the stored forms say of a program's temporaries, which the verifier proves each
+/// unchecked operation total with
+pub(crate) struct Stored<'a> {
+    shapes: Shapes<'a>,
+    held: HashMap<TempId, ShapeId>,
+    joined: u32,
+}
+
+/// What the registers of a program hold, as far as the stored forms tell
+pub(crate) struct Registers {
+    /// Every integer some set may hold, where the stored forms list them
+    pub set_integers: Option<BTreeSet<i32>>,
+    /// The most elements a `\o` of the program gives, among those the stored forms bound by no
+    /// more than the sequences built at run time have room for
+    pub joined: u32,
+}
+
+impl Stored<'_> {
+    fn shape(&mut self, v: &CoreVal) -> Option<ShapeId> {
+        match v {
+            CoreVal::Static(c) => Some(self.shapes.value(c.clone())),
+            CoreVal::Dynamic(t, _) => self.held.get(t).copied(),
+        }
+    }
+
+    /// Whether no values the operands of the partial `e` may take make it fail, where a test
+    /// just before found an application's key in `tested`
+    pub fn total(&mut self, e: &CoreExpr, tested: Option<&CanonValue>) -> bool {
+        self.totals(e, tested).unwrap_or(false)
+    }
+
+    /// What the registers of a program with the temporaries `temps` hold
+    pub fn registers(&mut self, temps: &[Sort]) -> Registers {
+        Registers {
+            set_integers: self.set_integers(temps),
+            joined: self.joined,
+        }
+    }
+
+    /// Every integer a set in a temporary of `temps` may hold, none where the stored forms
+    /// leave one open or allow more than a few words of bits hold
+    fn set_integers(&mut self, temps: &[Sort]) -> Option<BTreeSet<i32>> {
+        let mut out = BTreeSet::new();
+        let mut seen = HashSet::new();
+        for (t, _) in (0..).zip(temps).filter(|(_, s)| holds_integers(s)) {
+            let shape = *self.held.get(&TempId(t))?;
+            self.integers(shape, &mut out, &mut seen)?;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn integers(
+        &self,
+        shape: ShapeId,
+        out: &mut BTreeSet<i32>,
+        seen: &mut HashSet<ShapeId>,
+    ) -> Option<()> {
+        if !seen.insert(shape) {
+            return Some(());
+        }
+        match self.shapes.get(shape) {
+            Shape::Bottom | Shape::Atoms(_) | Shape::Int(_) => Some(()),
+            Shape::Value(v) => {
+                set_members_of(v, out);
+                (out.len() <= INT_SET).then_some(())
+            }
+            Shape::Set { elem, .. } => match self.shapes.span(*elem) {
+                Some(span) => {
+                    let (lo, hi) = (i32::try_from(span.lo?).ok()?, i32::try_from(span.hi?).ok()?);
+                    (hi.checked_sub(lo)? < INT_SET as i32).then_some(())?;
+                    out.extend(lo..=hi);
+                    (out.len() <= INT_SET).then_some(())
+                }
+                None => self.integers(*elem, out, seen),
+            },
+            Shape::Seq { elem, .. } => self.integers(*elem, out, seen),
+            Shape::Tuple(xs) => xs.iter().try_for_each(|x| self.integers(*x, out, seen)),
+            Shape::Records(rows) => rows
+                .iter()
+                .flat_map(|row| row.0.iter())
+                .try_for_each(|(_, x)| self.integers(*x, out, seen)),
+            Shape::Fun { keys, range } | Shape::Map { keys, range } => {
+                keys.iter().for_each(|k| set_members_of(k, out));
+                self.integers(*range, out, seen)
+            }
+            Shape::Dynamic => None,
+        }
+    }
+
+    fn totals(&mut self, e: &CoreExpr, tested: Option<&CanonValue>) -> Option<bool> {
+        let excludes =
+            |s: Span, i: i64| s.hi.is_some_and(|hi| hi < i) || s.lo.is_some_and(|lo| lo > i);
+        match e {
+            CoreExpr::Binary(CoreBinOp::Apply, f, k) => {
+                let f = self.shape(f)?;
+                let keys = self.shapes.builtin(BuiltinId::Domain, &[f]);
+                let keys = self.shapes.known(keys).cloned();
+                if let Some(tested) = tested {
+                    return ops::is_subseteq::<_, OpError>(self.shapes.tree, tested, &keys?).ok();
+                }
+                let k = self.shape(k)?;
+                if let Some(key) = self.shapes.known(k)
+                    && self.shapes.every_row_has(f, key)
+                {
+                    return Some(true);
+                }
+                let keys = keys?;
+                Some(all_in(&self.shapes, k, &keys) == Some(true))
+            }
+            CoreExpr::Binary(CoreBinOp::Div, _, q) => {
+                let q = self.shape(q)?;
+                let q = self.shapes.span(q)?;
+                Some(excludes(q, 0) && excludes(q, -1))
+            }
+            CoreExpr::Binary(CoreBinOp::Mod, _, q) => {
+                let q = self.shape(q)?;
+                Some(self.shapes.span(q)?.lo? > 0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether a value of `sort` may hold a set of integers
+fn holds_integers(sort: &Sort) -> bool {
+    match sort {
+        Sort::Set(e) => **e == Sort::Int || holds_integers(e),
+        Sort::Seq(e) => holds_integers(e),
+        Sort::Tuple(xs) => xs.iter().any(holds_integers),
+        Sort::Record(fs) => fs.values().any(holds_integers),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(holds_integers)),
+        Sort::Function { dom, range } => holds_integers(dom) || holds_integers(range),
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => false,
+    }
+}
+
+/// Adds the integers in every set inside `v`
+fn set_members_of(v: &CanonValue, out: &mut BTreeSet<i32>) {
+    match v.node() {
+        Node::Set(xs) => xs.iter().for_each(|x| match x.node() {
+            Node::Int(i) => {
+                out.insert(i);
+            }
+            _ => set_members_of(x, out),
+        }),
+        Node::Seq(xs) => xs.iter().for_each(|x| set_members_of(x, out)),
+        Node::Rec(fs) => fs.iter().for_each(|(_, x)| set_members_of(x, out)),
+        Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
+            set_members_of(k, out);
+            set_members_of(x, out);
+        }),
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
+    }
+}
+
+/// Whether every value of `elem` is in the known `set`, or none is
+fn all_in(shapes: &Shapes<'_>, elem: ShapeId, set: &CanonValue) -> Option<bool> {
+    let xs = shapes.list(elem, MAX_SET_BITS)?;
+    let mut held = xs
+        .iter()
+        .map(|x| ops::mem::<_, OpError>(shapes.tree, x, set).ok());
+    let first = held.next()??;
+    held.all(|h| h == Some(first)).then_some(first)
+}
+
+impl Spec<'_> {
+    /// The program built so far and the stored-form facts of its temporaries, once the walk
+    /// is over. `tree` is the one the walk read, borrowed for as long as the facts are kept
+    pub(super) fn into_stored(self, tree: &Tree) -> (CoreBuilder, Stored<'_>) {
+        let stored = Stored {
+            shapes: self.shapes.over(tree),
+            held: self.held,
+            joined: self.joined,
+        };
+        (self.b, stored)
+    }
+
+    /// The shape of the values a variable stored as `repr` holds
+    pub(super) fn stored(&mut self, repr: &VarRepr) -> ShapeId {
+        let values = |s: &mut Self, vs: &[CanonValue]| {
+            let ids: Vec<ShapeId> = vs.iter().map(|v| s.shapes.value(v.clone())).collect();
+            s.shapes.join_all(ids)
+        };
+        let size = |n: usize| u32::try_from(n).ok();
+        match repr {
+            VarRepr::Bool => self.shapes.booleans(),
+            VarRepr::Int { min, max, .. } => self.shapes.int(Span::new(*min, *max)),
+            VarRepr::Enum { values: vs, .. } => values(self, vs),
+            VarRepr::BitSet { universe, .. } => {
+                let elem = values(self, universe);
+                self.shapes.set(elem, size(universe.len()))
+            }
+            VarRepr::SparseSet { cap, elem } => {
+                let elem = self.stored(elem);
+                self.shapes.set(elem, Some(*cap))
+            }
+            VarRepr::Seq { max_len, elem, .. } => {
+                let elem = self.stored(elem);
+                self.shapes.add(Shape::Seq {
+                    elem,
+                    len: Some(*max_len),
+                })
+            }
+            VarRepr::Tuple(xs) => {
+                let xs = xs.iter().map(|x| self.stored(x)).collect();
+                self.shapes.add(Shape::Tuple(xs))
+            }
+            VarRepr::Record(fs) => {
+                let fs = fs.iter().map(|(n, x)| (n.as_str().into(), self.stored(x)));
+                let fs = fs.collect();
+                self.shapes.record(fs)
+            }
+            VarRepr::Function { keys, range } => {
+                let range = self.stored(range);
+                self.shapes.function(keys.clone(), vec![range; keys.len()])
+            }
+            VarRepr::Map { universe, range } => {
+                let range = self.stored(range);
+                self.shapes.map(universe.clone(), range)
+            }
+            VarRepr::Interned => Shapes::DYNAMIC,
+        }
+    }
+
+    /// The shape of every value of `sort`
+    fn sorted(&mut self, sort: &Sort) -> ShapeId {
+        let shape = match sort {
+            Sort::Bool => return self.shapes.booleans(),
+            Sort::Int => Shape::Int(Span::OPEN),
+            Sort::Bottom => Shape::Bottom,
+            Sort::Set(e) => Shape::Set {
+                elem: self.sorted(e),
+                card: None,
+            },
+            Sort::Seq(e) => Shape::Seq {
+                elem: self.sorted(e),
+                len: None,
+            },
+            Sort::Tuple(xs) => Shape::Tuple(xs.iter().map(|x| self.sorted(x)).collect()),
+            Sort::Record(fs) => {
+                let fs = fs.iter().map(|(n, x)| (n.as_str().into(), self.sorted(x)));
+                Shape::Records([Row(fs.collect())].into())
+            }
+            Sort::Str | Sort::Model | Sort::Variants(_) | Sort::Function { .. } | Sort::Dynamic => {
+                Shape::Dynamic
+            }
+        };
+        self.shapes.add(shape)
+    }
+
+    /// The shape of the values `v` may take
+    pub(super) fn shape(&mut self, v: &CoreVal) -> ShapeId {
+        match v {
+            CoreVal::Static(c) => self.shapes.value(c.clone()),
+            CoreVal::Dynamic(t, sort) => match self.held.get(t) {
+                Some(id) => *id,
+                None => self.sorted(sort),
+            },
+        }
+    }
+
+    /// Records that every value of the temporary `t` belongs to `shape`
+    pub(super) fn holds(&mut self, t: TempId, shape: ShapeId) {
+        if shape != Shapes::DYNAMIC {
+            self.held.insert(t, shape);
+        }
+    }
+
+    /// Binds the node `expr` of `sort` with the shape its operands give it, or folds a pure
+    /// non-failing node to the single value its shape has
+    pub(super) fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
+        let shape = self.computed_shape(&expr, &sort);
+        if !may_fail_or_run(&expr)
+            && let Some(v) = self.shapes.known(shape)
+        {
+            return CoreVal::Static(v.clone());
+        }
+        let v = self.b.bind(expr, sort);
+        if let CoreVal::Dynamic(t, _) = v {
+            self.holds(t, shape);
+        }
+        v
+    }
+
+    /// Whether every value described by `shape` is representable in `sort`
+    fn shape_matches_sort(&self, shape: ShapeId, sort: &Sort) -> bool {
+        if matches!(sort, Sort::Dynamic) {
+            return true;
+        }
+        match self.shapes.get(shape) {
+            Shape::Bottom => true,
+            Shape::Dynamic => false,
+            Shape::Value(v) => super::sorts::join(&super::sorts::of_value(v), sort) == *sort,
+            Shape::Atoms(vs) => vs
+                .iter()
+                .all(|v| super::sorts::join(&super::sorts::of_value(v), sort) == *sort),
+            Shape::Int(_) => matches!(sort, Sort::Int),
+            Shape::Set { elem, .. } => {
+                matches!(sort, Sort::Set(e) if self.shape_matches_sort(*elem, e))
+            }
+            Shape::Seq { elem, .. } => {
+                matches!(sort, Sort::Seq(e) if self.shape_matches_sort(*elem, e))
+            }
+            Shape::Tuple(xs) => match sort {
+                Sort::Tuple(ys) => {
+                    xs.len() == ys.len()
+                        && xs
+                            .iter()
+                            .zip(ys)
+                            .all(|(x, y)| self.shape_matches_sort(*x, y))
+                }
+                Sort::Seq(e) => xs.iter().all(|x| self.shape_matches_sort(*x, e)),
+                _ => false,
+            },
+            Shape::Records(rows) => match sort {
+                Sort::Record(fs) => rows.iter().all(|row| {
+                    row.0.len() == fs.len()
+                        && row.0.iter().zip(fs).all(|((rn, rs), (fn_, fs_))| {
+                            rn.as_ref() == fn_.as_str() && self.shape_matches_sort(*rs, fs_)
+                        })
+                }),
+                Sort::Variants(cases) => rows.iter().all(|row| {
+                    cases.iter().any(|fs| {
+                        row.0.len() == fs.len()
+                            && row.0.iter().zip(fs).all(|((rn, rs), (fn_, fs_))| {
+                                rn.as_ref() == fn_.as_str() && self.shape_matches_sort(*rs, fs_)
+                            })
+                    })
+                }),
+                _ => false,
+            },
+            Shape::Fun { keys, range } | Shape::Map { keys, range } => match sort {
+                Sort::Function { dom, range: r } => {
+                    keys.iter()
+                        .all(|k| super::sorts::join(&super::sorts::of_value(k), dom) == **dom)
+                        && self.shape_matches_sort(*range, r)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// A temporary of `sort` some statement will give values of `shape`
+    pub(super) fn temp(&mut self, sort: Sort, shape: ShapeId) -> TempId {
+        let t = self.b.fresh_temp(sort);
+        self.holds(t, shape);
+        t
+    }
+
+    /// The shape of the members a loop over `domain` visits
+    pub(super) fn member_shape(&mut self, domain: &Domain) -> ShapeId {
+        match domain {
+            Domain::Set(set) => {
+                let set = self.shape(set);
+                self.shapes.elem(set)
+            }
+            Domain::Interval { lo, hi } => {
+                let (lo, hi) = (self.shape(lo), self.shape(hi));
+                let set = self.shapes.builtin(BuiltinId::Range, &[lo, hi]);
+                self.shapes.elem(set)
+            }
+        }
+    }
+
+    /// The most members a set of `shape` has
+    pub(super) fn capacity(&mut self, shape: ShapeId) -> Option<u32> {
+        self.shapes.most(shape)
+    }
+
+    /// The most members the set `v` has
+    pub(super) fn most(&mut self, v: &CoreVal) -> Option<u32> {
+        let shape = self.shape(v);
+        self.capacity(shape)
+    }
+
+    /// The integers `v` may be
+    pub(super) fn range_of(&mut self, v: &CoreVal) -> Span {
+        let shape = self.shape(v);
+        self.shapes.span(shape).unwrap_or(Span::OPEN)
+    }
+
+    /// What comparing any value of `a` with any value of `b` gives
+    pub(super) fn compares(&mut self, a: &CoreVal, b: &CoreVal) -> Compared {
+        let (a, b) = (self.shape(a), self.shape(b));
+        let (Some(xs), Some(ys)) = (self.shapes.list(a, COMPARED), self.shapes.list(b, COMPARED))
+        else {
+            return Compared::Unknown;
+        };
+        let mut equal = false;
+        for (x, y) in xs.iter().flat_map(|x| ys.iter().map(move |y| (x, y))) {
+            match self.tree.eq(x, y) {
+                Ok(same) => equal |= same,
+                Err(_) => return Compared::Unknown,
+            }
+        }
+        match equal {
+            true => Compared::Sometimes,
+            false => Compared::Never,
+        }
+    }
+
+    /// Whether every value `x` may take is in the known `set`, or none is
+    pub(super) fn contains_all(&mut self, x: &CoreVal, set: &CoreVal) -> Option<bool> {
+        let CoreVal::Static(set) = set else {
+            return None;
+        };
+        let x = self.shape(x);
+        all_in(&self.shapes, x, set)
+    }
+
+    /// Whether every member the set `a` may have is in the known set `b`
+    pub(super) fn within(&mut self, a: &CoreVal, b: &CoreVal) -> bool {
+        let CoreVal::Static(b) = b else {
+            return false;
+        };
+        let a = self.shape(a);
+        let elem = self.shapes.elem(a);
+        all_in(&self.shapes, elem, b) == Some(true)
+    }
+
+    /// How deep the definition `plan` belongs to may call itself where its shrinking argument
+    /// is `v`, none where no stored form bounds that
+    pub(super) fn levels(&mut self, plan: RecursionPlan, v: &CoreVal) -> Option<u32> {
+        use crate::pipeline::analysis::Shrink;
+        let (_, by) = plan.measure()?;
+        let shape = self.shape(v);
+        match by {
+            Shrink::Set => self.capacity(shape),
+            Shrink::Sequence => self.shapes.run(shape).1,
+            // a definition stops where its count reaches 0 or some smaller literal
+            Shrink::Integer => {
+                let hi = self.shapes.span(shape)?.hi?;
+                u32::try_from(hi.max(0).checked_add(2)?).ok()
+            }
+        }
+    }
+
+    /// How many values the stored form of `v` may have, none where nothing bounds them
+    pub(super) fn values(&mut self, v: &CoreVal) -> Option<u64> {
+        let shape = self.shape(v);
+        self.shapes.count(shape)
+    }
+
+    /// The shape of what the arena computes, which follows its operands' as a register's does
+    fn arena_shape(&mut self, op: ArenaOp, args: &[CoreVal]) -> ShapeId {
+        use BuiltinId as B;
+        let xs: Vec<ShapeId> = args.iter().map(|x| self.shape(x)).collect();
+        let b = match op {
+            ArenaOp::Eq | ArenaOp::In | ArenaOp::SubsetEq => return self.shapes.booleans(),
+            ArenaOp::First => return self.shapes.elem(xs[0]),
+            ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
+            ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),
+            ArenaOp::Single | ArenaOp::Merge => return Shapes::DYNAMIC,
+            ArenaOp::Combine(SetOp::Union) => B::Union,
+            ArenaOp::Combine(SetOp::Intersect) => B::Intersect,
+            ArenaOp::Combine(SetOp::Difference) => B::SetMinus,
+            ArenaOp::Flatten => B::BigUnion,
+            ArenaOp::Power => B::Subset,
+            ArenaOp::Card => B::Cardinality,
+            ArenaOp::Domain => B::Domain,
+            ArenaOp::Len => B::Len,
+            ArenaOp::Head => B::Head,
+            ArenaOp::Tail => B::Tail,
+            ArenaOp::Append => B::Append,
+            ArenaOp::Concat => B::Concat,
+            ArenaOp::SubSeq => B::SubSeq,
+        };
+        self.shapes.builtin(b, &xs)
+    }
+
+    fn computed_shape(&mut self, expr: &CoreExpr, sort: &Sort) -> ShapeId {
+        use BuiltinId as B;
+        match expr {
+            CoreExpr::Val(v) => self.shape(v),
+            CoreExpr::ReadVar(v) | CoreExpr::ReadPrime(v) => self.var_shape(*v),
+            CoreExpr::Unary(op, v) => {
+                let b = match op {
+                    CoreUnOp::Not => return self.shapes.booleans(),
+                    CoreUnOp::Neg => B::Neg,
+                    CoreUnOp::Card => B::Cardinality,
+                    CoreUnOp::Domain => B::Domain,
+                    CoreUnOp::Len => B::Len,
+                    CoreUnOp::Head => B::Head,
+                    CoreUnOp::Tail => B::Tail,
+                };
+                let v = self.shape(v);
+                self.shapes.builtin(b, &[v])
+            }
+            CoreExpr::Binary(op, x, y) => {
+                let b = match op {
+                    CoreBinOp::Lt | CoreBinOp::Le | CoreBinOp::Gt | CoreBinOp::Ge => {
+                        return self.ordered_shape(*op, x, y);
+                    }
+                    CoreBinOp::Eq
+                    | CoreBinOp::Ne
+                    | CoreBinOp::In
+                    | CoreBinOp::SubsetEq
+                    | CoreBinOp::And
+                    | CoreBinOp::Or => return self.shapes.booleans(),
+                    CoreBinOp::Add => B::Plus,
+                    CoreBinOp::Sub => B::Minus,
+                    CoreBinOp::Mul => B::Times,
+                    CoreBinOp::Div => B::Div,
+                    CoreBinOp::Mod => B::Mod,
+                    CoreBinOp::Pow => B::Pow,
+                    CoreBinOp::Range => B::Range,
+                    CoreBinOp::Append => B::Append,
+                    CoreBinOp::Concat => B::Concat,
+                    CoreBinOp::Apply => {
+                        let (f, k) = (self.shape(x), self.shape(y));
+                        return self.shapes.apply(f, k);
+                    }
+                };
+                let xs = [self.shape(x), self.shape(y)];
+                self.shapes.builtin(b, &xs)
+            }
+            CoreExpr::Select {
+                then_val, else_val, ..
+            } => {
+                let (x, y) = (self.shape(then_val), self.shape(else_val));
+                self.shapes.join(x, y)
+            }
+            CoreExpr::Set(set) => self.set_shape(&set.source),
+            CoreExpr::First(set) => {
+                let set = self.shape(set);
+                self.shapes.elem(set)
+            }
+            CoreExpr::MakeSeq(xs) => {
+                let xs = xs.iter().map(|x| self.shape(x)).collect();
+                self.shapes.add(Shape::Tuple(xs))
+            }
+            CoreExpr::MakeRecord(fs) => {
+                let fs = fs.iter().map(|(n, x)| (n.as_str().into(), self.shape(x)));
+                let fs = fs.collect();
+                self.shapes.record(fs)
+            }
+            CoreExpr::Except { base, key, value } => {
+                let (f, k, v) = (self.shape(base), self.shape(key), self.shape(value));
+                self.shapes.updated(f, k, v)
+            }
+            CoreExpr::Insert { base, key, value } => {
+                let (f, v) = (self.shape(base), self.shape(value));
+                self.inserted(f, key, v)
+            }
+            CoreExpr::Convert { value, .. } => match self.shape(value) {
+                Shapes::DYNAMIC => self.sorted(sort),
+                shape if self.shape_matches_sort(shape, sort) => shape,
+                _ => self.sorted(sort),
+            },
+            CoreExpr::Arena { op, args, .. } => self.arena_shape(*op, args),
+        }
+    }
+
+    /// The outcomes of the integer comparison `x op y`, one where the operands' stored forms
+    /// already decide it
+    fn ordered_shape(&mut self, op: CoreBinOp, x: &CoreVal, y: &CoreVal) -> ShapeId {
+        let (x, y) = (self.shape(x), self.shape(y));
+        let (Some(x), Some(y)) = (self.shapes.span(x), self.shapes.span(y)) else {
+            return self.shapes.booleans();
+        };
+        let below = |a: Option<i64>, b: Option<i64>| a.zip(b).is_some_and(|(a, b)| a < b);
+        let up_to = |a: Option<i64>, b: Option<i64>| a.zip(b).is_some_and(|(a, b)| a <= b);
+        let (holds, fails) = match op {
+            CoreBinOp::Lt => (below(x.hi, y.lo), up_to(y.hi, x.lo)),
+            CoreBinOp::Le => (up_to(x.hi, y.lo), below(y.hi, x.lo)),
+            CoreBinOp::Gt => (below(y.hi, x.lo), up_to(x.hi, y.lo)),
+            CoreBinOp::Ge => (up_to(y.hi, x.lo), below(x.hi, y.lo)),
+            _ => return self.shapes.booleans(),
+        };
+        match (holds, fails) {
+            (true, _) | (_, true) => self.shapes.value(self.tree.bool(holds)),
+            (false, false) => self.shapes.booleans(),
+        }
+    }
+
+    /// The functions of `f` with `key` added, which `f` is known not to hold
+    fn inserted(&mut self, f: ShapeId, key: &CanonValue, v: ShapeId) -> ShapeId {
+        let f = self.shapes.open(f);
+        let (mut keys, range) = match self.shapes.get(f) {
+            Shape::Fun { keys, range } => (keys.to_vec(), *range),
+            Shape::Map { keys, range } => {
+                let (keys, range) = (keys.to_vec(), *range);
+                let range = self.shapes.join(range, v);
+                return self
+                    .shapes
+                    .map(joined(keys, std::slice::from_ref(key)), range);
+            }
+            Shape::Seq { len: Some(0), .. } => (Vec::new(), Shapes::BOTTOM),
+            _ => return Shapes::DYNAMIC,
+        };
+        keys.push(key.clone());
+        let Some(keys) = self.shapes.sorted(keys) else {
+            return Shapes::DYNAMIC;
+        };
+        let range = self.shapes.join(range, v);
+        self.shapes.add(Shape::Fun {
+            keys: keys.into(),
+            range,
+        })
+    }
+
+    pub(super) fn set_shape(&mut self, source: &SetSource) -> ShapeId {
+        use BuiltinId as B;
+        match source {
+            SetSource::Listed(xs) => {
+                let ids: Vec<ShapeId> = xs.iter().map(|x| self.shape(x)).collect();
+                let elem = self.shapes.join_all(ids);
+                self.shapes.set(elem, u32::try_from(xs.len()).ok())
+            }
+            SetSource::Power(x) => {
+                let x = self.shape(x);
+                self.shapes.builtin(B::Subset, &[x])
+            }
+            SetSource::Flatten(x) => {
+                let x = self.shape(x);
+                self.shapes.builtin(B::BigUnion, &[x])
+            }
+            SetSource::Combine(op, x, y) => {
+                let xs = [self.shape(x), self.shape(y)];
+                let op = match op {
+                    SetOp::Union => B::Union,
+                    SetOp::Intersect => B::Intersect,
+                    SetOp::Difference => B::SetMinus,
+                };
+                self.shapes.builtin(op, &xs)
+            }
+            SetSource::Comprehension { kind, plan, body } => {
+                let contexts = plan.bounds.iter().try_fold(1u32, |n, b| {
+                    let most = match &b.domain {
+                        Domain::Set(set) => self.most(set)?,
+                        Domain::Interval { .. } => return None,
+                    };
+                    n.checked_mul(most)
+                });
+                let elem = match (kind, &body.end) {
+                    (Collect::Filter, _) => match plan.bounds.as_slice() {
+                        [b] => self.member_shape(&b.domain),
+                        _ => Shapes::DYNAMIC,
+                    },
+                    (Collect::Map, End::Yield(v)) => self.shape(v),
+                    (Collect::Map, End::If { .. } | End::Raise(_)) => Shapes::DYNAMIC,
+                };
+                self.shapes.set(elem, contexts)
+            }
+        }
+    }
+
+    /// The shape of the values the layout stores for `v`
+    pub(super) fn var_shape(&self, v: VarId) -> ShapeId {
+        self.vars.get(v.index()).copied().unwrap_or(Shapes::DYNAMIC)
+    }
+}
+
+/// Whether `expr` may raise, trap, or run side effects at run time without a preceding
+/// `Stmt::Check` having already proved it succeeds
+fn may_fail_or_run(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::Arena { .. } | CoreExpr::Convert { .. } => true,
+        CoreExpr::Set(set) => match set.source {
+            SetSource::Comprehension { .. }
+            | SetSource::Power(_)
+            | SetSource::Flatten(_)
+            | SetSource::Combine(..)
+            | SetSource::Listed(_) => true,
+        },
+        CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Binary(..)
+        | CoreExpr::Select { .. }
+        | CoreExpr::First(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::Insert { .. } => false,
+    }
+}

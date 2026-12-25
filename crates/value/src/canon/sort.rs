@@ -13,9 +13,16 @@
 //!
 //! - Booleans, integers and strings compare only within their kind. A model value typed by a
 //!   letter (`a_1`) compares only with model values of its letter or untyped ones; an untyped
-//!   model value compares with every value, so its sort is [`Sort::Never`], the sort that
-//!   constrains nothing. It never erases a constraint: `{a_1, z, 1}` joins `a`-typed model
-//!   values with integers, which fails whatever `z` adds.
+//!   model value compares with every value, so its sort is [`Sort::UntypedModel`], which joins
+//!   with every sort without erasing its constraint (`{a_1, z, 1}` joins `a`-typed model values
+//!   with integers, which fails whatever `z` adds). Joining it with [`Sort::Int`] yields
+//!   [`Sort::IntOrModel`], kept distinct from pure [`Sort::Int`]: TLC's `FcnRcdValue` on an
+//!   integer interval checks `instanceof IntValue` on every key of a same-sized function with a
+//!   listed domain, failing even on an untyped model value, while one canonical form stands for
+//!   both interval and listed integer domains. So same-sized [`FcnClass::Funs`] functions with
+//!   pure integer keys do not join with functions whose keys are untyped model values or a mix
+//!   of integers and untyped model values. [`Sort::Never`] is reserved for empty collections
+//!   (no value at all).
 //! - Two sets compare by size and then member by member, so their element sorts must join.
 //! - Tuples, records and other functions are kept apart: TLC's `RecordValue` converts the other
 //!   operand to a record before comparing sizes, failing on a nonempty tuple or a function
@@ -39,7 +46,7 @@ use std::sync::{PoisonError, RwLock};
 pub struct SortId(u32);
 
 impl SortId {
-    /// No constraint: the members of the empty set, and untyped model values
+    /// No constraint: the members of the empty set, or no value at all
     pub const NEVER: SortId = SortId(0);
     /// `TRUE` and `FALSE`
     pub const BOOL: SortId = SortId(1);
@@ -51,6 +58,10 @@ impl SortId {
     pub const EMPTY_FCN: SortId = SortId(4);
     /// `{}`
     pub const EMPTY_SET: SortId = SortId(5);
+    /// Untyped model values
+    pub const UNTYPED_MODEL: SortId = SortId(6);
+    /// Integers mixed with untyped model values
+    pub const INT_OR_MODEL: SortId = SortId(7);
 
     /// The id's index in its table, for a store that keeps it beside each value
     pub fn raw(self) -> u32 {
@@ -61,8 +72,12 @@ impl SortId {
 /// What TLC's comparison of values of this sort may depend on (see the module documentation)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Sort {
-    /// No constraint: an untyped model value, or no value at all
+    /// No value at all (the members of `{}` or an empty accumulator)
     Never,
+    /// Untyped model values
+    UntypedModel,
+    /// Integers mixed with untyped model values
+    IntOrModel,
     Bool,
     Int,
     Str,
@@ -170,6 +185,8 @@ impl Sorts {
                 }),
             ),
             (SortId::EMPTY_SET, Sort::Set(SortId::NEVER)),
+            (SortId::UNTYPED_MODEL, Sort::UntypedModel),
+            (SortId::INT_OR_MODEL, Sort::IntOrModel),
         ] {
             assert_eq!(t.intern(s), want, "the fixed sorts take their ids in order");
         }
@@ -213,11 +230,11 @@ impl Sorts {
         self.write().intern(sort)
     }
 
-    /// The sort of a model value: typed by its letter, or [`SortId::NEVER`] when untyped
+    /// The sort of a model value: typed by its letter, or [`SortId::UNTYPED_MODEL`] when untyped
     pub fn model(&self, typed: Option<char>) -> SortId {
         match typed {
             Some(c) => self.intern(Sort::Model(c)),
-            None => SortId::NEVER,
+            None => SortId::UNTYPED_MODEL,
         }
     }
 
@@ -290,11 +307,8 @@ impl Sorts {
     /// The sort of every value of sort `a` or `b`, or `None` when TLC's comparison of one
     /// value of each is not proven to agree in both directions without error
     pub fn join(&self, a: SortId, b: SortId) -> Option<SortId> {
-        if a == b || b == SortId::NEVER {
-            return Some(a);
-        }
-        if a == SortId::NEVER {
-            return Some(b);
+        if let Some(j) = fast_join(a, b) {
+            return Some(j);
         }
         let key = (a.min(b), a.max(b));
         if let Some(&j) = self.read().joins.get(&key) {
@@ -317,7 +331,7 @@ impl Sorts {
         /// The kind TLC's class of a value of this sort has, none for a model value
         fn kind(s: &Sort) -> Option<u8> {
             match s {
-                Sort::Never | Sort::Model(_) => None,
+                Sort::Never | Sort::UntypedModel | Sort::IntOrModel | Sort::Model(_) => None,
                 Sort::Bool => Some(0),
                 Sort::Int => Some(1),
                 Sort::Str => Some(2),
@@ -342,6 +356,24 @@ impl Sorts {
     }
 }
 
+/// Joins that depend only on fixed sort ids and need no table lookup
+fn fast_join(a: SortId, b: SortId) -> Option<SortId> {
+    if a == b || b == SortId::NEVER {
+        return Some(a);
+    }
+    if a == SortId::NEVER {
+        return Some(b);
+    }
+    match (a, b) {
+        (SortId::INT, SortId::UNTYPED_MODEL | SortId::INT_OR_MODEL)
+        | (SortId::UNTYPED_MODEL | SortId::INT_OR_MODEL, SortId::INT)
+        | (SortId::UNTYPED_MODEL, SortId::INT_OR_MODEL)
+        | (SortId::INT_OR_MODEL, SortId::UNTYPED_MODEL) => Some(SortId::INT_OR_MODEL),
+        (SortId::UNTYPED_MODEL, other) | (other, SortId::UNTYPED_MODEL) => Some(other),
+        _ => None,
+    }
+}
+
 /// A size as a sort key, saturating: no collection a store holds reaches `u32::MAX`
 fn len(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
@@ -359,11 +391,8 @@ impl Table {
     }
 
     fn join(&mut self, a: SortId, b: SortId) -> Option<SortId> {
-        if a == b || b == SortId::NEVER {
-            return Some(a);
-        }
-        if a == SortId::NEVER {
-            return Some(b);
+        if let Some(j) = fast_join(a, b) {
+            return Some(j);
         }
         let key = (a.min(b), a.max(b));
         if let Some(&j) = self.joins.get(&key) {
@@ -407,7 +436,19 @@ impl Table {
                 &x,
                 &y,
                 |(n, _, _)| *n,
-                |t, (n, k, r), (_, l, q)| Some((*n, t.join(*k, *l)?, t.join_row(r, q, *n)?)),
+                |t, (n, k, r), (_, l, q)| {
+                    // TLC's interval-backed FcnRcdValue checks `instanceof IntValue` on every
+                    // key of a same-sized listed-domain function, failing even on an untyped
+                    // model value, and one canonical form stands for both integer domains
+                    if matches!(
+                        (*k, *l),
+                        (SortId::INT, SortId::UNTYPED_MODEL | SortId::INT_OR_MODEL)
+                            | (SortId::UNTYPED_MODEL | SortId::INT_OR_MODEL, SortId::INT)
+                    ) {
+                        return None;
+                    }
+                    Some((*n, t.join(*k, *l)?, t.join_row(r, q, *n)?))
+                },
             )?),
             _ => return None,
         };
@@ -478,7 +519,48 @@ mod tests {
         assert_eq!(s.join(a, z), Some(a));
         assert_eq!(s.join_all([z, a, SortId::INT]), None);
         assert_eq!(s.join_all([SortId::INT, z, a]), None);
-        assert_eq!(s.join_all([z, z, SortId::INT]), Some(SortId::INT));
+        assert_eq!(s.join_all([z, z, SortId::INT]), Some(SortId::INT_OR_MODEL));
+        assert_eq!(s.join(SortId::INT_OR_MODEL, a), None);
+        assert_eq!(s.join(SortId::INT_OR_MODEL, SortId::BOOL), None);
+    }
+
+    #[test]
+    fn interval_keyed_funs_stay_apart_from_untyped_model_keys() {
+        let s = Sorts::new();
+        let z = s.model(None);
+        let mixed = s.join(SortId::INT, z).unwrap();
+        assert_eq!(mixed, SortId::INT_OR_MODEL);
+
+        let f_int_1 = s.fun(SortId::INT, &[SortId::INT]);
+        let f_model_1 = s.fun(z, &[SortId::INT]);
+        let f_int_2 = s.fun(SortId::INT, &[SortId::INT, SortId::INT]);
+        let f_mixed_2 = s.fun(mixed, &[SortId::INT, SortId::INT]);
+        let f_model_2 = s.fun(z, &[SortId::INT, SortId::INT]);
+
+        // same-sized integer-keyed funs do not join with untyped-model or mixed int/model keys
+        assert_eq!(s.join(f_int_1, f_model_1), None);
+        assert_eq!(s.join(f_model_1, f_int_1), None);
+        assert_eq!(s.join(f_int_2, f_mixed_2), None);
+        assert_eq!(s.join(f_mixed_2, f_int_2), None);
+
+        // different sizes compare by size alone
+        assert!(s.compatible(f_int_1, f_model_2));
+        assert!(s.compatible(f_int_1, f_mixed_2));
+
+        // mixed/model-keyed funs cannot be interval-backed, so they join with each other
+        assert!(s.compatible(f_mixed_2, f_mixed_2));
+        assert!(s.compatible(f_mixed_2, f_model_2));
+        assert!(s.compatible(f_model_1, f_model_1));
+
+        // set keys ({}, {m}, {2}) are not confused with scalar integer or model keys
+        let f_empty_set_key = s.fun(SortId::EMPTY_SET, &[SortId::INT]);
+        let f_model_set_key = s.fun(s.set(z), &[SortId::INT]);
+        let f_int_set_key = s.fun(s.set(SortId::INT), &[SortId::INT]);
+        assert_eq!(s.join(f_int_1, f_empty_set_key), None);
+        assert_eq!(s.join(f_int_1, f_model_set_key), None);
+        assert!(s.compatible(f_empty_set_key, f_int_set_key));
+        assert!(s.compatible(f_empty_set_key, f_model_set_key));
+        assert!(s.compatible(f_model_set_key, f_int_set_key));
     }
 
     #[test]

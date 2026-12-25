@@ -1,96 +1,79 @@
 //! State schema and layout selection pass
 //!
-//! [`infer_schema`] encodes the covers [`crate::pipeline::analysis::analyze`] solved: each
-//! variable's cover of every value a generated state gives it, and the VIEW's of every value
-//! a kept state gives it, mapped once to `Sort -> Bounds -> VarRepr` with a checked
-//! [`Width`] (`repr`). It evaluates nothing and solves nothing again: no generated code, no
-//! retry, no feedback from a later pass. `repr::place` then places every packed leaf in the
-//! order the lowering reads it, starting a leaf on the next 64-bit word where it would span
-//! two, so the offsets and widths in the plan are where the lowering finds each leaf, and a
-//! state has at least one word. A layout past a checked width, or one the target cannot
-//! hold, is a [`DeclineReason::LayoutLimit`]
+//! [`infer_schema`] is the one reader of the analysis's layout hints: it maps each variable's
+//! hint once to `Sort -> Bounds -> VarRepr` with a checked [`Width`] (`repr`) and drops the
+//! hints, so what it returns, a [`Layout`], tells later passes only how each variable is
+//! stored and what holds of every run. A hint too narrow never gives a wrong answer: every
+//! store checks its value against the layout and stops the run where it does not fit.
+//! `repr::place` places every packed leaf in the order the lowering reads it, starting a leaf
+//! on the next 64-bit word where it would span two, so the offsets and widths in the plan are
+//! where the lowering finds each leaf, and a state has at least one word. A layout past a
+//! checked width, or one the target cannot hold, is a [`DeclineReason::LayoutLimit`]
 //!
-//! Under a SYMMETRY the covers hold every image of the values the search generates, so a
-//! layout holds each image of a state it holds. A value of no fixed shape is a handle the
-//! arena compares, so TLC must order any two images of it
-//!
-//! Before any variable is laid out, [`state_shape`] says what the check's states hold. A check
-//! of no variables and a check whose Init generates no state both give no state to pack, and
-//! neither is laid out as a state of zero words: TLC generates no initial state from a spec of
-//! no variables, so one packed state of no variables would count a state TLC never has, and
-//! an Init that generates nothing leaves its variables with no value to size
+//! A check of no variables is not laid out as a state of zero words: TLC generates no initial
+//! state from it, so one packed state of no variables would count a state TLC never has
 
 pub(crate) mod repr;
 
-use std::num::NonZeroUsize;
-
-use warpspec_sema::hir::VarId;
+use warpspec_abi::MAX_WORDS;
+use warpspec_sema::hir::{Expr, VarId};
+use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::startup::CompilerInput;
-use warpspec_value::canon::Tree;
 
 pub use self::repr::{OPEN_LEN, Placement, Position, placement};
-use crate::pipeline::analysis::{Cover, Solved};
+use crate::pipeline::analysis::{Maps, PipelineFacts, ProgramFacts};
+use crate::pipeline::symmetry::Group;
 #[cfg(feature = "fixtures")]
-use crate::pipeline::types::{Bounds, Sort, VarRepr};
+use crate::pipeline::types::VarRepr;
 use crate::pipeline::types::{
-    CompileOptions, DeclineReason, LayoutPlan, StateSchema, VarLayout, Width,
+    Bounds, CompileOptions, DeclineReason, LayoutPlan, Sort, StateSchema, VarLayout, Width,
 };
 
 /// The name of the layout slot a VIEW's value occupies
 pub const VIEW_SLOT: &str = "VIEW";
 
-/// A solved check with its state layout: what [`infer_schema`] hands the specializer, and the
-/// only way a layout reaches it, so the layout a model is specialized and lowered for is the
-/// one its own solve sized
+/// A check with its state layout: what [`infer_schema`] hands the specializer. It holds no
+/// layout hint, so no later pass can take one for a fact
 pub struct Layout<'i, 's> {
-    solved: Solved<'i, 's>,
+    pub(super) program: ProgramFacts<'i, 's>,
     plan: LayoutPlan,
+    view_values: Option<Vec<warpspec_value::canon::CanonValue>>,
 }
 
 impl<'i, 's> Layout<'i, 's> {
-    /// The solved check the layout is for
-    pub fn solved(&self) -> &Solved<'i, 's> {
-        &self.solved
+    /// What holds of every run of the check
+    pub fn program(&self) -> &ProgramFacts<'i, 's> {
+        &self.program
     }
 
-    /// The input the check was solved for
+    /// The input the layout is for
     pub fn input(&self) -> &'i CompilerInput<'s> {
-        self.solved.input()
+        self.program.input()
     }
 
     /// The state layout, and the VIEW's
     pub fn plan(&self) -> &LayoutPlan {
         &self.plan
     }
+
+    /// Finite canonical values of the VIEW projection when bounded, checked at run time
+    pub(super) fn view_values(&self) -> Option<&[warpspec_value::canon::CanonValue]> {
+        self.view_values.as_deref()
+    }
 }
 
 #[cfg(feature = "fixtures")]
 impl<'i, 's> Layout<'i, 's> {
-    /// A layout of `input` from parts a test states: the classes `analysis` gives and the
-    /// layout `plan`, with no solve behind them, to check one later pass apart from the rest
+    /// A layout of `input` a test states, to check one later pass apart from the rest
     pub fn from_parts(
         input: &'i CompilerInput<'s>,
         opts: CompileOptions,
-        analysis: crate::pipeline::types::Analysis,
         plan: LayoutPlan,
     ) -> Result<Self, DeclineReason> {
         Ok(Layout {
-            solved: Solved::from_parts(input, opts, analysis)?,
+            program: crate::pipeline::analysis::checked_facts(input, opts)?,
             plan,
-        })
-    }
-
-    /// A fixture layout whose solved applications skip the analysis state walk so later-pass
-    /// tests can directly exercise constructs that analysis still declines
-    pub fn from_parts_unsolved(
-        input: &'i CompilerInput<'s>,
-        opts: CompileOptions,
-        analysis: crate::pipeline::types::Analysis,
-        plan: LayoutPlan,
-    ) -> Result<Self, DeclineReason> {
-        Ok(Layout {
-            solved: Solved::from_parts_unsolved(input, opts, analysis)?,
-            plan,
+            view_values: None,
         })
     }
 }
@@ -103,120 +86,64 @@ impl std::fmt::Debug for Layout<'_, '_> {
     }
 }
 
-/// What the states of a check hold, before any is laid out
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StateShape {
-    /// The check declares no state variable. TLC generates no initial state from it, not one
-    /// state of no variables
-    NoVariables,
-    /// No state the search generates gives `var` a value, so Init generates no state the
-    /// layout could size, though the check declares `vars` variables
-    Unassigned { vars: NonZeroUsize, var: String },
-    /// Every one of the `vars` variables has a value in some state the search generates
-    Assigned { vars: NonZeroUsize },
-}
-
-/// What the states of the solved check hold
-pub fn state_shape(solved: &Solved<'_, '_>) -> StateShape {
-    let names = &solved.input().program.vars;
-    let Some(vars) = NonZeroUsize::new(names.len()) else {
-        return StateShape::NoVariables;
-    };
-    match names
-        .iter()
-        .zip(solved.generated())
-        .find(|(_, c)| c.is_none())
-    {
-        Some((name, _)) => StateShape::Unassigned {
-            vars,
-            var: name.to_string(),
-        },
-        None => StateShape::Assigned { vars },
-    }
-}
-
-/// The state layout of a solved check, and of its VIEW
-pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, DeclineReason> {
-    let input = solved.input();
-    let opts = solved.options();
-    let target = input.request.target();
-    match state_shape(&solved) {
-        StateShape::Assigned { .. } => {}
-        StateShape::NoVariables => {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "a check of no variables, from which TLC generates no initial state".into(),
-            });
-        }
-        StateShape::Unassigned { var, .. } => {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: format!("no state the search generates gives variable {var} a value"),
-            });
-        }
-    }
-    if target.is_gpu() && !solved.analysis().gpu_eligible {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "the analysis found effects a GPU target cannot perform".into(),
+/// The state layout of an analyzed check
+pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, 's>, DeclineReason> {
+    let (program, hints) = facts.into_parts();
+    let input = program.input();
+    if input.program.vars.is_empty() {
+        return Err(DeclineReason::UnsupportedFeature {
+            why: "a check of no variables, from which TLC generates no initial state".into(),
         });
     }
-    let tree = &input.startup.tree;
-    let symmetry = solved.symmetry();
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut end = Width::ZERO;
-    for (i, (name, c)) in input
-        .program
-        .vars
-        .iter()
-        .zip(solved.generated())
-        .enumerate()
-    {
-        let Some(c) = c else {
+    let (shapes, view, view_values) = hints.project(maps(input));
+    for (i, (name, shape)) in (input.program.vars.iter()).zip(shapes).enumerate() {
+        let var = VarId::from_index(i);
+        let Some(shape) = shape else {
             return Err(DeclineReason::UnsupportedFeature {
                 why: format!("no state the search generates gives variable {name} a value"),
             });
         };
-        let var = VarId::from_index(i);
-        let mut options = *opts;
-        options.seq_cap_room &= solved.applications.constrained_sequences.contains(&var);
-        let slot = Slot {
-            var,
-            name,
-            kept: solved.applications.kept_sets.get(&var).copied(),
-        };
-        let placed = layout(slot, c, tree, &options, input, &mut end)?;
-        if let Some(group) = symmetry
-            && placed.repr.uses_intern()
-            && !c.ordered(group, tree)?
-        {
-            return Err(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: None,
-                why: format!(
-                    "a SYMMETRY under which TLC may not order two images of variable {name}"
-                ),
-            });
-        }
+        let mut opts = *program.options();
+        opts.seq_cap_room &= program.constrained_sequences().contains(&var);
+        let placed = layout(var, name, shape, &program, &opts, &mut end)?;
         vars.push(placed);
     }
+    if end.words_u64() > MAX_WORDS as u64 {
+        return Err(DeclineReason::LayoutLimit {
+            var: None,
+            why: format!(
+                "a state of {} words, past the {MAX_WORDS} a search holds",
+                end.words_u64()
+            ),
+        });
+    }
     let schema = pack(vars, end);
-    let view = match solved.view() {
+    if let (Some(group), Some(view)) = (program.symmetry(), &input.plan.view) {
+        view_order(input, group, view, &schema)?;
+    }
+    let view = match view.flatten() {
+        Some((_, bounds)) if repr::holds_map(&bounds) => {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "a VIEW of a function whose domain changes".into(),
+            });
+        }
         // the VIEW's value occupies one slot past the state's variables
-        Some(v) => {
-            if repr::holds_map(&repr::project(v, tree, repr::Maps::Stored).1) {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: "a VIEW of a function whose domain changes".into(),
-                });
-            }
+        Some(shape) => {
             let slot = VarId::from_index(input.program.vars.len());
             let mut end = Width::ZERO;
-            let slot = Slot {
-                var: slot,
-                name: VIEW_SLOT,
-                kept: None,
-            };
-            let view = layout(slot, v, tree, opts, input, &mut end)?;
+            let view = layout(
+                slot,
+                VIEW_SLOT,
+                shape,
+                &program,
+                program.options(),
+                &mut end,
+            )?;
             Some(pack(vec![view], end))
         }
+        // a run that reaches a state whose VIEW has a value then stops at it
         None => None,
     };
     let has_constraints = !input.checks.constraints.is_empty();
@@ -224,58 +151,91 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
     let plan = LayoutPlan {
         schema,
         view,
-        has_symmetry: symmetry.is_some(),
+        has_symmetry: program.symmetry().is_some(),
         has_constraints,
         has_action_constraints,
         has_pruned_checks: has_constraints || has_action_constraints,
         has_liveness: super::analysis::temporal_plan(input)
             .is_some_and(|plan| !plan.schedule.is_vacuous()),
     };
-    Ok(Layout { solved, plan })
+    Ok(Layout {
+        program,
+        plan,
+        view_values,
+    })
 }
 
-/// Every state variable of a GPU target's check whose values no packed type holds, where
-/// [`infer_schema`] stops at the first
-pub(super) fn unpacked(solved: &Solved<'_, '_>) -> Vec<DeclineReason> {
-    let input = solved.input();
+/// How the states of `input` hold functions on several domains
+fn maps(input: &CompilerInput<'_>) -> Maps {
+    match input.plan.symmetry.is_some() || input.request.target().is_gpu() {
+        true => Maps::Interned,
+        false => Maps::Stored,
+    }
+}
+
+/// Declines a VIEW whose value may tell which of a state's images it is evaluated on. TLC
+/// takes the least image comparing the variables in the order of SANY's symbol table, so with
+/// two variables that move, the image the compiled code takes may be another
+fn view_order(
+    input: &CompilerInput<'_>,
+    group: &Group,
+    view: &Expr,
+    schema: &StateSchema,
+) -> Result<(), DeclineReason> {
+    let moved: Vec<bool> = schema.vars.iter().map(|v| v.repr.moved(group)).collect();
+    if moved.iter().filter(|&&m| m).count() < 2 {
+        return Ok(());
+    }
+    let program = input.program;
+    let reads = ViewProjection::analyze(view, program.ops.as_slice(), program.vars.len());
+    if reads.order_independent(&moved) {
+        return Ok(());
+    }
+    Err(DeclineReason::IdentitySensitive {
+        op: None,
+        expr: Some(view.id()),
+        why: "a VIEW with SYMMETRY that may tell which image TLC picks by the order of SANY's \
+              symbol table"
+            .into(),
+    })
+}
+
+/// Every state variable of a check whose values no packed type holds, where [`infer_schema`]
+/// stops at the first
+pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
+    let (program, hints) = facts.into_parts();
+    let input = program.input();
     let tree = &input.startup.tree;
-    solved
-        .generated()
-        .iter()
+    (input.program.vars.iter().zip(hints.project(maps(input)).0))
         .enumerate()
-        .filter_map(|(i, c)| {
-            let (sort, bounds) = repr::project(c.as_ref()?, tree, repr::Maps::of(input));
-            let var = Some(VarId::from_index(i));
-            match repr::repr_of(&sort, &bounds, solved.options(), input, tree, var) {
+        .filter_map(|(i, (name, shape))| {
+            let var = VarId::from_index(i);
+            let (sort, bounds) = shape?;
+            match repr::repr_of(&sort, &bounds, program.options(), input, tree, Some(var)) {
+                Ok((repr, _)) if !repr.uses_intern() => None,
+                Ok(_) => Some(DeclineReason::InternedHandle {
+                    variable: Some((var, name.to_string())),
+                }),
                 Err(reason @ DeclineReason::InternedHandle { .. }) => Some(reason),
-                Err(_) | Ok(_) => None,
+                Err(_) => None,
             }
         })
         .collect()
 }
 
-/// A slot to place: a state variable or the VIEW's value
-struct Slot<'n> {
-    var: VarId,
-    name: &'n str,
-    /// The most members the set the slot holds has in a state the search keeps, where it
-    /// holds one
-    kept: Option<u32>,
-}
-
-/// One slot placed after the preceding variables
+/// One variable placed after the preceding ones
 fn layout(
-    slot: Slot<'_>,
-    c: &Cover,
-    tree: &Tree,
+    var: VarId,
+    name: &str,
+    (sort, bounds): (Sort, Bounds),
+    program: &ProgramFacts<'_, '_>,
     opts: &CompileOptions,
-    input: &CompilerInput<'_>,
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
-    let Slot { var, name, kept } = slot;
-    let (sort, bounds) = repr::project(c, tree, repr::Maps::of(input));
+    let input = program.input();
+    let tree = &input.startup.tree;
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
-    repr::admit(name, &bounds, &repr, kept, opts, input.config.integers)?;
+    repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
     let bit_offset = *end;
     let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
     *end = width_of(placement.end(), Some(var))?;

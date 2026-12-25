@@ -79,7 +79,7 @@ fn spec(kind: Chain, n: usize) -> String {
             }
             Chain::Decode => {
                 init = "[a |-> <<0,1>>,b |-> {0,1}]".into();
-                val = "x".into();
+                val = "[a |-> <<1 - x.a[1],1>>,b |-> {0,1}]".into();
                 write!(guard, r"/\ x.a[1] <= {j} ").unwrap();
             }
             Chain::Arithmetic => val = format!(r"(({val} \div 2) % 3)"),
@@ -201,11 +201,16 @@ fn generated_chains_stay_small_through_emission() {
 fn only_automatic_selection_recovers_from_expansion_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Growth.tla");
-    let guards = r"/\ (x = 0 \/ x = 1) ".repeat(12);
+    // Build a binary call DAG whose specialization blows past the compiler's node limit while
+    // staying short-circuited (`x = 1 \/ ...`) for the interpreter.
+    let mut defs = String::from("F0 == x = 0\n");
+    for i in 1..=19 {
+        writeln!(defs, "F{i} == F{p} \\/ F{p}", p = i - 1).unwrap();
+    }
     std::fs::write(
         &path,
         format!(
-            "---- MODULE Growth ----\nVARIABLE x\nInit == x = 0\nNext == {guards}/\\ x' = x\n====\n"
+            "---- MODULE Growth ----\nVARIABLE x\n{defs}Init == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ (x = 1 \\/ F19) /\\ x' = 0)\n====\n"
         ),
     )
     .unwrap();
@@ -219,14 +224,14 @@ fn only_automatic_selection_recovers_from_expansion_limit() {
             .unwrap();
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         if engine == "auto" {
-            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(out.status.code(), Some(0), "{report}");
             assert_eq!(report["result"], "ok");
             assert_eq!(report["cpu_backend"], "interp");
-            assert_eq!(report["stats"]["generated"], 2);
-            assert_eq!(report["stats"]["distinct"], 1);
-            assert_eq!(report["stats"]["depth"], 1);
+            assert_eq!(report["stats"]["generated"], 3);
+            assert_eq!(report["stats"]["distinct"], 2);
+            assert_eq!(report["stats"]["depth"], 2);
         } else {
-            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(out.status.code(), Some(1), "{report}");
             assert_eq!(report["result"], "stopped");
             assert_eq!(report["error"]["reason"], "unsupported");
             for key in ["stats", "trace", "violation", "simulation", "lasso_trace"] {

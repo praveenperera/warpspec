@@ -536,10 +536,10 @@ Next == UNCHANGED <<x, d>>",
     .compiles(End::Pass, (1, 4, 1));
 }
 
-/// Two images TLC cannot order stop it, on a state it reaches: no compiled check, unless the
-/// sizes of the values already order them
+/// Two images TLC cannot order stop it, on a state it reaches: the compiled check stops there
+/// too, with no answer, unless the sizes of the values already order them
 #[test]
-fn symmetry_without_an_order_declines() {
+fn symmetry_without_an_order_stops() {
     let body = |second: &str| {
         format!(
             r"EXTENDS Naturals, TLC
@@ -550,6 +550,6 @@ Init == f = (p1 :> (0 :> 1)) @@ (p2 :> {second}) /\ x = p1
 Next == UNCHANGED <<f, x>>"
         )
     };
-    case("SymUnordered", &body("(TRUE :> 1)"), "").refused(Decline::Identity);
+    case("SymUnordered", &body("(TRUE :> 1)"), "").stops(End::Refused, None, None);
     case("SymOrdered", &body("(3 :> 1 @@ 4 :> 1)"), "").compiles(End::Pass, (1, 2, 1));
 }

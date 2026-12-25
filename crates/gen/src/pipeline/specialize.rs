@@ -24,53 +24,123 @@
 //! Whatever the walk cannot compile exactly is a [`DeclineReason`] for the whole check, which
 //! `warpspec-interp` then runs: a value whose TLC behavior depends on its Java form, an
 //! argument or LET definition with effects, recursion with no static bound, a choice TLC makes
-//! by an option `CompilerInput` does not carry, or a construct this pass does not lower
+//! by an option `CompilerInput` does not carry, or a construct this pass does not lower. On a
+//! path a run takes only where a condition known at run time holds, it is a trap instead: that
+//! path stops the run without an answer and the rest of the check compiles
+//!
+//! The walk knows of the state only what the layout says it stores ([`stored`])
 
 mod action;
+mod apply;
 mod builtin;
 mod env;
+mod guard;
+mod kinds;
 mod sets;
 pub(crate) mod sorts;
+mod steps;
+mod stored;
 mod value;
+mod varying;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::AfterAssigned;
-use warpspec_sema::hir::{Expr, ExprId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
 };
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
-    AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
+    AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree,
 };
 
-use super::analysis::{self, Applications, Capture, Cover, Scoped, SearchPlan, SetFacts};
+use super::analysis::{
+    self, Capture, ProgramFacts, Scoped, SearchPlan, ShapeId, Shapes, kept_domain,
+};
+use super::control::{self, ControlledError, Polling};
 use super::core_ir::{
     Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
-    Invariant, Judge, LiveProgram, Slot, StateAtom, StateValue, StepAtom, Stmt, needs_runtime,
+    Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
+    TempId, needs_runtime,
 };
+use super::lower::LowerError;
 use super::schema::Layout;
-use super::types::{Analysis, CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort};
+use super::types::{
+    CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort, TrapReason,
+};
 
 pub use env::Env;
+pub(crate) use stored::{Registers, Stored};
+use varying::ModelTypes;
 
 /// How deep the specializer unfolds operator calls before it declines: recursion whose depth
 /// static arguments do not bound is no loop this pass can lower
 const MAX_UNFOLD: u32 = 256;
 
-/// How many members a set known at compile time may have for the specializer to unroll a
-/// quantifier, filter or map over it
+/// How many members a set known at compile time may have for the specializer to list
 const MAX_UNROLL: usize = 4096;
+
+/// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
+/// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
+/// a program too large otherwise
+const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
+
+/// Compiles a program with the most unrolling that keeps it in bounds. `compile` answers the
+/// most contexts it unrolled a quantifier to beside what it made, and `fits` whether that is
+/// small enough; of those that are not, the least by `under` is given
+pub(crate) fn unrolled<T>(
+    mut compile: impl FnMut(usize) -> Result<(T, usize), ControlledError>,
+    fits: impl Fn(&T) -> bool,
+    under: impl Fn(&T, &T) -> bool,
+) -> Result<T, ControlledError> {
+    let mut least: Option<T> = None;
+    let mut large = None;
+    let mut used = usize::MAX;
+    for unroll in UNROLLS {
+        // a program with nothing more to loop over is as large as it was
+        if used <= unroll {
+            continue;
+        }
+        match compile(unroll) {
+            Ok((made, contexts)) => {
+                if fits(&made) {
+                    return Ok(made);
+                }
+                used = contexts;
+                if least.as_ref().is_none_or(|least| under(&made, least)) {
+                    least = Some(made);
+                }
+            }
+            Err(ControlledError::Lower(LowerError::Declined(
+                why @ DeclineReason::Expansion(_),
+            ))) => {
+                large.get_or_insert(why);
+            }
+            // a program that needs a set's members apart is as large as it was
+            Err(ControlledError::Lower(LowerError::Declined(_)))
+                if least.is_some() || large.is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match (least, large) {
+        (Some(made), _) => Ok(made),
+        (None, Some(why)) => Err(why.into()),
+        (None, None) => Err(LowerError::Internal("no limit on unrolling was tried".into()).into()),
+    }
+}
 
 /// A check specialized for its layout: the region program and the layout it was written for,
 /// which only [`specialize`] pairs and [`verify_core`](super::core_ir::verify_core) checks
 pub struct Specialized<'i, 's> {
     budget: NodeBudget,
-    layout: Layout<'i, 's>,
+    layout: Rc<Layout<'i, 's>>,
     program: CoreProgram,
+    stored: Stored<'i>,
+    unrolled: usize,
 }
 
 impl<'i, 's> Specialized<'i, 's> {
@@ -84,23 +154,48 @@ impl<'i, 's> Specialized<'i, 's> {
         &self.program
     }
 
-    /// The layout and the program, for the verifier
-    pub(crate) fn into_parts(self) -> (Layout<'i, 's>, CoreProgram, NodeBudget) {
-        (self.layout, self.program, self.budget)
+    /// The most contexts a quantifier over sets known at compile time was unrolled to
+    pub(crate) fn unrolled(&self) -> usize {
+        self.unrolled
+    }
+
+    /// The layout and the program, with what its stored forms prove, for the verifier
+    pub(crate) fn into_parts(self) -> (Rc<Layout<'i, 's>>, CoreProgram, NodeBudget, Stored<'i>) {
+        (self.layout, self.program, self.budget, self.stored)
     }
 }
 
-/// Specializes the check `layout` was solved and laid out for into a region program, or
-/// declines it
+/// Specializes the check `layout` was laid out for into a region program, or declines it
 ///
-/// The layout gives the sort of each state variable, which a read of it carries; its solve's
-/// classes and the input's request gate what may be compiled (effects, GPU targets). The
-/// program still has to pass [`verify_core`](super::core_ir::verify_core) before lowering
-pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>, DeclineReason> {
+/// The layout gives the sort of each state variable, which a read of it carries. The program
+/// still has to pass [`verify_core`](super::core_ir::verify_core) before lowering
+pub fn specialize<'i, 's>(
+    layout: Layout<'i, 's>,
+) -> Result<Specialized<'i, 's>, super::lower::LowerError> {
+    let state = super::control::PollState::default();
+    let control = Polling::new(&super::control::Unbounded, &state);
+    let layout = Rc::new(layout);
+    unrolled(
+        |unroll| {
+            let made = specialize_under(layout.clone(), unroll, control)?;
+            let contexts = made.unrolled();
+            Ok((made, contexts))
+        },
+        |_| true,
+        |_, _| false,
+    )
+    .map_err(ControlledError::unbounded)
+}
+
+/// Specializes `layout` with quantifiers unrolled up to `unroll` contexts, checked against
+/// `control`
+pub(crate) fn specialize_under<'i, 's>(
+    layout: Rc<Layout<'i, 's>>,
+    unroll: usize,
+    control: Polling<'_>,
+) -> Result<Specialized<'i, 's>, ControlledError> {
     let input = layout.input();
-    let analysis = layout.solved().analysis();
     let plan = layout.plan();
-    let target = input.request.target();
     let vars = input.program.vars.len();
     if plan.schema.vars.len() != vars {
         return Err(DeclineReason::LayoutLimit {
@@ -109,33 +204,13 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
                 "the layout places {} variables, the program declares {vars}",
                 plan.schema.vars.len()
             ),
-        });
+        }
+        .into());
     }
-    if (analysis.uses_runtime_effects && target.effects() == EffectGrant::Denied)
-        || (target.is_gpu() && !analysis.gpu_eligible)
-    {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "the search performs effects this target does not allow".into(),
-        });
-    }
-    let search = &layout.solved().search;
-    let applications = &layout.solved().applications;
-    #[cfg(feature = "fixtures")]
-    let fixture = layout
-        .solved()
-        .fixture_applications(&plan.schema)
-        .transpose()?;
-    #[cfg(feature = "fixtures")]
-    let applications = fixture.as_ref().unwrap_or(applications);
-    let mut s = Spec::new(
-        input,
-        analysis,
-        applications,
-        plan,
-        layout.solved().generated(),
-    );
+    let search = &layout.program().search;
+    let mut s = Spec::new(layout.program(), plan, unroll, control);
     let init = s.init(search.init)?;
+    s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
     let next = s.next(search, can_expand)?;
@@ -147,7 +222,10 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     };
     let live = s.live(search)?;
     let init_reads = s.init_reads;
-    let program = s.b.finish(CoreParts {
+    let budget = s.budget;
+    let unrolled = s.unrolled;
+    let (builder, stored) = s.into_stored(&input.startup.tree);
+    let program = builder.finish(CoreParts {
         vars,
         init,
         next,
@@ -161,13 +239,15 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
         return Err(DeclineReason::UnsupportedEffect {
             op: None,
             why: "an Init that reads a register, with effects the run replays".into(),
-        });
+        }
+        .into());
     }
-    let budget = s.budget;
     Ok(Specialized {
+        budget,
         layout,
         program,
-        budget,
+        stored,
+        unrolled,
     })
 }
 
@@ -268,17 +348,42 @@ pub(crate) fn judge_prefix(stmts: Vec<Stmt>, j: Judge) -> Judge {
 pub(crate) enum Halt {
     /// Every path from here fails: the regions that raise, which close the enclosing one
     Fails(Fails),
-    /// The walk reached this expression, which the analysis evaluated on no state the search
-    /// meets. No run takes the path that holds it, so the path stops a run that would with no
-    /// answer ([`Spec::fails`])
-    Unreached(ExprId),
-    /// The whole check is declined
-    Decline(DeclineReason),
+    /// The compiler does not know TLC's answer from here: a trap on a path a run takes only
+    /// under a condition, otherwise the whole check is declined
+    Decline(Doubt),
+    /// The control stopped the compilation
+    Halted(control::Halt),
+}
+
+/// Why the compiler does not know TLC's answer past a point
+#[derive(Debug)]
+pub(crate) struct Doubt {
+    /// The reason a trap there gives, none where the decline is about the whole check
+    trap: Option<TrapReason>,
+    reason: DeclineReason,
+}
+
+impl Doubt {
+    pub fn new(trap: TrapReason, reason: DeclineReason) -> Self {
+        Doubt {
+            trap: Some(trap),
+            reason,
+        }
+    }
 }
 
 impl From<DeclineReason> for Halt {
-    fn from(d: DeclineReason) -> Self {
-        Halt::Decline(d)
+    fn from(reason: DeclineReason) -> Self {
+        Halt::Decline(Doubt {
+            trap: TrapReason::of(&reason),
+            reason,
+        })
+    }
+}
+
+impl From<control::Halt> for Halt {
+    fn from(h: control::Halt) -> Self {
+        Halt::Halted(h)
     }
 }
 
@@ -291,8 +396,10 @@ pub(crate) enum Mode {
     Init,
     /// Next: an unprimed variable is the current state's, a primed one the successor's
     Next,
-    /// An invariant or VIEW over one state
+    /// An invariant over one state
     State,
+    /// A VIEW over one state, which under SYMMETRY is the state's least image
+    View,
     /// A CONSTRAINT over a complete candidate: an unprimed variable is the candidate's, and
     /// a primed one names nothing, as TLC evaluates it with no next state
     Candidate,
@@ -316,14 +423,17 @@ pub(crate) struct St {
     pub primed: Vec<Option<CoreVal>>,
 }
 
-/// The class TLC reports an error in, by where it is raised
+/// What an error raised at a point does to the run
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Raising {
-    /// The error's own class
+    /// TLC reports it there
     Own,
-    /// In an entry of a function TLC builds, whose conversion wraps any exception of an entry
-    /// in one of its evaluator's
+    /// In an entry of a function TLC may leave unbuilt or build later, where the point says
+    /// nothing of when, or whether, TLC reports it: the run stops without an answer
     Entry,
+    /// In a walk of a set TLC may list in another order, where which member fails first, or
+    /// whether TLC reaches one that does, is not known: the run stops without an answer
+    Unordered,
     /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
     /// source to wrap with, so an error in an entry keeps its class
     Fingerprint,
@@ -334,22 +444,8 @@ impl Raising {
     fn entry(self) -> Self {
         match self {
             Self::Own | Self::Entry => Self::Entry,
+            Self::Unordered => Self::Unordered,
             Self::Fingerprint => Self::Fingerprint,
-        }
-    }
-
-    /// The cause TLC reports for an error of `cause`
-    fn reported(self, cause: FaultCause) -> FaultCause {
-        match (self, cause) {
-            (
-                Self::Entry,
-                FaultCause::EvalError
-                | FaultCause::AssertFalse
-                | FaultCause::ModuleError
-                | FaultCause::UndefinedIdent,
-            ) => FaultCause::EvalError,
-            (Self::Entry, FaultCause::EncodingLimit | FaultCause::UnknownError)
-            | (Self::Own | Self::Fingerprint, _) => cause,
         }
     }
 }
@@ -362,7 +458,7 @@ impl St {
             Mode::Edge => Mode::Post,
             Mode::Primed | Mode::Post => return unsupported("a doubly primed expression"),
             Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
-            Mode::Init | Mode::State | Mode::Atom => {
+            Mode::Init | Mode::State | Mode::View | Mode::Atom => {
                 return unsupported("a primed expression outside an action");
             }
         };
@@ -377,13 +473,33 @@ impl St {
 /// the current walk
 pub(crate) struct Spec<'a> {
     budget: NodeBudget,
+    /// The most contexts a quantifier over sets known at compile time is unrolled to
+    unroll: usize,
+    /// The most one was unrolled to
+    unrolled: usize,
+    control: Polling<'a>,
     input: &'a CompilerInput<'a>,
-    analysis: &'a Analysis,
-    applications: &'a Applications<'a>,
-    generated: &'a [Option<Cover>],
-    current: BTreeMap<VarId, CanonValue>,
+    facts: &'a ProgramFacts<'a, 'a>,
     tree: &'a Tree,
     layout: &'a LayoutPlan,
+    shapes: Shapes<'a>,
+    /// The shape of what the layout stores for each variable
+    vars: Vec<ShapeId>,
+    /// The shape of each temporary that has one
+    held: HashMap<TempId, ShapeId>,
+    /// The value of each variable no step changes, where the initial states agree on it
+    fixed: HashMap<VarId, CanonValue>,
+    /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
+    joined: u32,
+    /// The domains startup kept ([`kept_domains`])
+    kept_domains: HashMap<ExprId, CanonValue>,
+    /// The values names were given in each open scope of the builder
+    names: Vec<Vec<env::Named<'a>>>,
+    /// The recursive definitions being unfolded, innermost last
+    levels: Vec<apply::Level>,
+    /// How many members the sets built on the current path may have listed in all, which
+    /// bounds the repeats any one of them lists
+    entries: u64,
     /// The effects the target grants, from the input's request
     effects: EffectGrant,
     b: CoreBuilder,
@@ -397,17 +513,23 @@ pub(crate) struct Spec<'a> {
     after_assigned: AfterAssigned,
     /// Whether the walk searches for a witness of an ENABLED
     searching: bool,
+    /// The guards whose branches the walk has to go on from one by one
+    branching: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
     /// names a variable A left unassigned with an error of its own
     changing: bool,
+    /// How many conditions known only at run time guard the current point
+    guards: u32,
     /// How many run-time loops enclose the current point, inside which an effect has no
     /// number
     loops: u32,
     /// Operator calls unfolded around the current point
     depth: u32,
-    /// Whether startup holds a name a typed model value (`A_1`) could have, which compares
-    /// with model values of another type only to fail
-    typed_models: bool,
+    types: ModelTypes,
+    /// Every model value a run may name, none where some constant has no canonical form
+    models: Option<CanonValue>,
+    /// Whether TLC may hold a set it has not listed in the member being tested
+    unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, Result<CanonValue, AdmissionError>>>,
@@ -419,23 +541,54 @@ pub(crate) struct Spec<'a> {
     init_reads: bool,
 }
 
+/// The domain startup kept of each recursive function, by the set expression it evaluated. TLC
+/// never evaluates that expression again
+fn kept_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
+    let mut kept = HashMap::new();
+    for (id, op) in input.program.ops.iter() {
+        if op.rec_fn
+            && let ExprKind::FuncCons(binds, _) = &op.body.kind
+            && let [b] = binds.as_slice()
+            && let Some(domain) = kept_domain(input, id)
+        {
+            kept.insert(b.set.id(), domain);
+        }
+    }
+    kept
+}
+
 impl<'a> Spec<'a> {
     fn new(
-        input: &'a CompilerInput<'a>,
-        analysis: &'a Analysis,
-        applications: &'a Applications<'a>,
+        facts: &'a ProgramFacts<'a, 'a>,
         layout: &'a LayoutPlan,
-        generated: &'a [Option<Cover>],
+        unroll: usize,
+        control: Polling<'a>,
     ) -> Self {
-        Spec {
+        let input = facts.input();
+        let models = varying::model_values(
+            &input.startup.tree,
+            input.startup.cfg.iter().map(|v| v.as_ref().ok()),
+            input.made_models,
+        );
+        let mut s = Spec {
             budget: NodeBudget::default(),
+            unroll,
+            unrolled: 0,
+            control,
             input,
-            analysis,
-            applications,
-            generated,
-            current: BTreeMap::new(),
+            facts,
             tree: &input.startup.tree,
             layout,
+            shapes: Shapes::new(&input.startup.tree),
+            vars: Vec::new(),
+            held: HashMap::new(),
+            fixed: HashMap::new(),
+            names: vec![Vec::new()],
+            joined: 0,
+            kept_domains: kept_domains(input),
+            levels: Vec::new(),
+            entries: 0,
+            guards: 0,
             effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
@@ -443,24 +596,96 @@ impl<'a> Spec<'a> {
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
             searching: false,
+            branching: HashSet::new(),
             changing: false,
             loops: 0,
             depth: 0,
-            typed_models: input
-                .names
-                .iter()
-                .chain(input.made_models)
-                .any(|n| model_type(n).is_some()),
+            unlisted: false,
+            types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
+            models,
             regs: None,
             int_registers: BTreeSet::new(),
             init_reads: false,
+        };
+        for v in &layout.schema.vars {
+            let shape = s.stored(&v.repr);
+            s.vars.push(shape);
         }
+        s
     }
 
-    fn charge(&mut self, n: usize) -> Result<(), DeclineReason> {
+    fn charge(&mut self, n: usize) -> R<()> {
+        self.control.tick()?;
         self.budget
             .charge(u64::try_from(n).unwrap_or(u64::MAX))
-            .map_err(DeclineReason::from)
+            .map_err(|e| DeclineReason::from(e).into())
+    }
+
+    /// Notes the value of each variable no step changes, where every initial state gives it
+    /// the same one
+    fn freeze(&mut self, init: &Action) -> Result<(), DeclineReason> {
+        let frozen: Vec<VarId> = (0..self.vars())
+            .map(VarId::from_index)
+            .filter(|v| self.facts.frozen.holds(*v))
+            .collect();
+        if !frozen.is_empty() {
+            let values = super::core_ir::agreed(init, &frozen)?;
+            self.fixed = frozen
+                .into_iter()
+                .zip(values)
+                .filter_map(|(v, x)| Some((v, x?)))
+                .collect();
+        }
+        Ok(())
+    }
+
+    // scopes
+
+    /// Opens a nested scope of the builder
+    fn open(&mut self) {
+        self.b.open();
+        self.names.push(Vec::new());
+    }
+
+    /// Closes the innermost scope and gives its statements
+    fn close(&mut self) -> Vec<Stmt> {
+        self.names.pop();
+        self.b.close()
+    }
+
+    /// Runs `f` where a run comes only under a condition known at run time
+    fn conditional<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.guards += 1;
+        let r = f(self);
+        self.guards -= 1;
+        r
+    }
+
+    /// Runs `f` as the body of a loop over members known only at run time
+    fn looped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.loops += 1;
+        let r = self.conditional(f);
+        self.loops -= 1;
+        r
+    }
+
+    /// Runs `f` and takes back everything it wrote
+    fn trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let mark = self.b.mark();
+        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
+        self.open();
+        let r = f(self);
+        self.names.truncate(names);
+        self.levels.truncate(levels);
+        self.entries = entries;
+        self.forget(mark);
+        r
+    }
+
+    /// Takes back every temporary made since `mark`, whose scopes are closed
+    fn forget(&mut self, mark: Mark) {
+        self.b.rewind(mark);
+        self.held.retain(|t, _| (t.0 as usize) < mark.temps());
     }
 
     /// The number of state variables
@@ -473,14 +698,14 @@ impl<'a> Spec<'a> {
         self.layout.schema.vars[v.index()].sort.clone()
     }
 
-    fn init(&mut self, init: &'a Expr) -> Result<Action, DeclineReason> {
+    fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
         self.phase = EffectPhase::Init;
         let st = St {
             mode: Mode::Init,
             primed: vec![None; self.vars()],
         };
-        let r = self.action_root(init, &None, st);
+        let r = self.action_root(init, &None, st).map_err(refused);
         let left = self.regs.take().unwrap_or_default();
         self.int_registers = left
             .into_iter()
@@ -494,7 +719,7 @@ impl<'a> Spec<'a> {
         &mut self,
         search: &SearchPlan<'a>,
         can_expand: bool,
-    ) -> Result<Vec<Slot>, DeclineReason> {
+    ) -> Result<Vec<Slot>, ControlledError> {
         self.phase = EffectPhase::Successor;
         let mut slots = Vec::with_capacity(search.actions.len());
         for action in &search.actions {
@@ -516,7 +741,7 @@ impl<'a> Spec<'a> {
                 args: a.args.clone(),
                 scope: a.scope.clone(),
                 body: if can_expand {
-                    self.action_root(a.expr, &env, st)?
+                    self.action_root(a.expr, &env, st).map_err(refused)?
                 } else {
                     Action::Disabled
                 },
@@ -525,7 +750,7 @@ impl<'a> Spec<'a> {
         Ok(slots)
     }
 
-    fn invariants(&mut self, search: &SearchPlan<'a>) -> Result<Vec<Invariant>, DeclineReason> {
+    fn invariants(&mut self, search: &SearchPlan<'a>) -> Result<Vec<Invariant>, ControlledError> {
         self.phase = EffectPhase::State;
         let mut out = Vec::with_capacity(search.invariants.len());
         for (index, check) in search.invariants.iter().enumerate() {
@@ -549,7 +774,7 @@ impl<'a> Spec<'a> {
     /// The atoms the PROPERTIES read, in startup's numbering: the temporal checks' own, then
     /// one per initial-state PROPERTY among the state atoms and one per `[][A]_v` PROPERTY
     /// among the step atoms
-    fn live(&mut self, search: &SearchPlan<'a>) -> Result<Option<LiveProgram>, DeclineReason> {
+    fn live(&mut self, search: &SearchPlan<'a>) -> Result<Option<LiveProgram>, ControlledError> {
         if !analysis::has_properties(self.input) {
             return Ok(None);
         }
@@ -609,7 +834,7 @@ impl<'a> Spec<'a> {
         &mut self,
         check: &Scoped<'a, ActiveCheck<'a>>,
         mode: Mode,
-    ) -> Result<AtomEval, DeclineReason> {
+    ) -> Result<AtomEval, ControlledError> {
         let e = check.root.expr;
         let env = environment(&check.frames);
         Ok(AtomEval {
@@ -625,7 +850,7 @@ impl<'a> Spec<'a> {
         &mut self,
         atom: &Scoped<'a, TemporalAtom<'a>>,
         mode: Mode,
-    ) -> Result<AtomEval, DeclineReason> {
+    ) -> Result<AtomEval, ControlledError> {
         let env = environment(&atom.frames);
         let (source, body) = match atom.root.test {
             TemporalTest::Pred(p) => (
@@ -672,72 +897,102 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The block of an invariant or atom `f` evaluates in `mode`. One the analysis evaluated
-    /// on no state, as a step whose guard holds nowhere, stops a run that would evaluate it
+    /// The block of an invariant or atom `f` evaluates in `mode`
     fn atom(
         &mut self,
         mode: Mode,
         f: impl FnOnce(&mut Self, &St) -> R<CoreVal>,
-    ) -> Result<Block, DeclineReason> {
+    ) -> Result<Block, ControlledError> {
         let st = St {
             mode,
             primed: vec![None; self.vars()],
         };
-        self.block(|s| f(s, &st))
+        self.block(|s| f(s, &st)).map_err(refused)
     }
 
-    fn view(&mut self) -> Result<Option<Block>, DeclineReason> {
+    fn view(&mut self) -> Result<Option<Block>, ControlledError> {
         let Some(e) = &self.input.plan.view else {
             return Ok(None);
         };
         self.phase = EffectPhase::State;
         let st = St {
-            mode: Mode::State,
+            mode: Mode::View,
             primed: vec![None; self.vars()],
         };
-        let block = self.raising(Raising::Fingerprint, |s| {
-            s.block(|s| s.value(e, &None, &st))
-        })?;
+        let block = self
+            .raising(Raising::Fingerprint, |s| {
+                s.block(|s| s.value(e, &None, &st))
+            })
+            .map_err(refused)?;
         if super::core_ir::block_needs_runtime(&block) {
             return Err(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "a VIEW key cannot use the checker's runtime".into(),
-            });
+            }
+            .into());
         }
         Ok(Some(block))
     }
 
     /// Runs `f` in a scope of its own, giving the block of what it wrote and how it ended
-    fn block(&mut self, f: impl FnOnce(&mut Self) -> R<CoreVal>) -> Result<Block, DeclineReason> {
-        self.b.open();
+    fn block(&mut self, f: impl FnOnce(&mut Self) -> R<CoreVal>) -> R<Block> {
+        self.open();
         let r = f(self);
-        let stmts = self.b.close();
-        match r {
-            Ok(v) => Ok(Block {
-                stmts,
-                end: End::Yield(v),
-            }),
-            Err(h) => self.fails(h).map(|f| Block {
-                stmts,
-                end: f.end(),
-            }),
-        }
+        let end = match r {
+            Ok(v) => Ok(End::Yield(v)),
+            Err(h) => self.closed(h).map(Fails::end),
+        };
+        let stmts = self.close();
+        Ok(Block { stmts, end: end? })
     }
 
     // checks, faults and declines
 
-    /// The regions a halted walk ends its path with, or why the check is declined. A path the
-    /// analysis found no state to take raises the engine's own limit, which stops a run that
-    /// takes it without an answer, never as TLC's error
-    fn fails(&mut self, h: Halt) -> Result<Fails, DeclineReason> {
+    /// The regions a path that stopped ends with. Doubt on a path a run takes only under a
+    /// condition is a trap there; anywhere else it goes on to decline the check
+    fn closed(&mut self, h: Halt) -> R<Fails> {
         match h {
             Halt::Fails(f) => Ok(f),
-            Halt::Unreached(at) => Ok(Fails::Raise(self.site(
-                FaultCause::EncodingLimit,
-                "an expression the analysis found no state to evaluate".into(),
-                Some(at),
+            Halt::Decline(Doubt {
+                trap: Some(reason),
+                reason: why,
+            }) if self.guards > 0 => {
+                Ok(Fails::Raise(self.trap(reason, why.to_string(), why.expr())))
+            }
+            h @ (Halt::Decline(_) | Halt::Halted(_)) => Err(h),
+        }
+    }
+
+    fn trap(&mut self, reason: TrapReason, label: String, expr: Option<ExprId>) -> FaultSiteId {
+        let stage = self.stage;
+        self.b.site(SiteCause::Trap { reason, stage }, label, expr)
+    }
+
+    /// Stops the run without an answer where `ok` does not hold
+    fn trap_unless(
+        &mut self,
+        ok: CoreVal,
+        reason: TrapReason,
+        label: &str,
+        expr: Option<ExprId>,
+    ) -> R<()> {
+        match static_bool(&ok) {
+            Some(true) => Ok(()),
+            Some(false) => Err(Halt::Decline(Doubt::new(
+                reason,
+                DeclineReason::ResourceLimit {
+                    expr,
+                    stop: ResourceStop::TooLarge {
+                        what: "a value past its register",
+                        size: u64::MAX,
+                    },
+                },
             ))),
-            Halt::Decline(d) => Err(d),
+            None => {
+                let site = self.trap(reason, label.into(), expr);
+                self.b.check(ok, site);
+                Ok(())
+            }
         }
     }
 
@@ -751,8 +1006,14 @@ impl<'a> Spec<'a> {
 
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
-        let cause = self.raising.reported(cause);
-        self.b.site(FaultKind::new(cause, self.stage), label, expr)
+        match self.raising {
+            Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
+            Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
+            Raising::Own | Raising::Fingerprint => {
+                let fault = FaultKind::new(cause, self.stage);
+                self.b.site(SiteCause::Fault(fault), label, expr)
+            }
+        }
     }
 
     /// Writes a check that `ok` holds where the current point is reached; a check that
@@ -800,52 +1061,47 @@ impl<'a> Spec<'a> {
         CoreVal::Static(self.tree.bool(b))
     }
 
-    /// How TLC holds the set `e` evaluates to, as the analysis joined it over every
-    /// evaluation; nothing is known of an expression the solve never evaluated
-    fn set_facts(&self, e: &Expr) -> SetFacts {
-        self.facts_at(Some(e.id())).unwrap_or(SetFacts::UNKNOWN)
-    }
-
-    /// Whether some value `e` evaluates to is or holds a set TLC lists in an order of its own,
-    /// as the analysis joined it over every evaluation; one the solve never evaluated may
-    fn contains_unordered(&self, e: &Expr) -> bool {
-        self.applications
-            .unordered
-            .get(&e.id())
-            .copied()
-            .unwrap_or(true)
-    }
-
-    fn facts_at(&self, id: Option<ExprId>) -> Option<SetFacts> {
-        id.and_then(|i| self.applications.set_facts.get(&i).copied())
-    }
-
-    /// The facts of the set built at `id`, or a decline where TLC may raise its
-    /// `-maxSetSize` error building it: the one check of every set construction, against the
-    /// entries the analysis proved TLC's growing vectors hold
-    fn built(&self, id: Option<ExprId>) -> R<SetFacts> {
-        analysis::constructed(self.facts_at(id).as_ref(), self.input.config.max_set_size)
-            .map_err(|why| Halt::Decline(analysis::unproven(self.input, id, why)))
-    }
-
-    /// Declines where the analysis proved no bound within TLC's `-maxSetSize` on building the
-    /// set at `id`, before a set known at compile time is computed, so TLC's error is not
-    /// passed by one the computation raises later; an expression the solve never evaluated
-    /// has no bound and declines
-    fn bounded(&self, id: Option<ExprId>) -> R<()> {
-        self.built(id).map(drop)
+    /// Counts `n` members listed to build the set at `expr`, or stops where TLC may raise its
+    /// `-maxSetSize` error growing it. The count runs over the whole path, so it covers the
+    /// repeats a set TLC keeps lazily lists
+    fn lists(&mut self, n: Option<u64>, expr: Option<ExprId>) -> R<()> {
+        let limit = self.input.config.max_set_size.max(10);
+        let entries = n.and_then(|n| self.entries.checked_add(n));
+        match entries {
+            Some(n) if n <= limit => {
+                self.entries = n;
+                Ok(())
+            }
+            Some(_) | None => Err(DeclineReason::UnboundedSet {
+                expr,
+                entries,
+                limit,
+            }
+            .into()),
+        }
     }
 }
 
-/// Bind the same frames the solver used, without evaluating startup expressions again
+/// A walk that stopped a whole root
+fn refused(h: Halt) -> ControlledError {
+    match h {
+        Halt::Decline(doubt) => doubt.reason.into(),
+        Halt::Halted(h) => ControlledError::Halted(h),
+        // a root closes every path that fails into its regions
+        Halt::Fails(_) => DeclineReason::InitialEvaluation.into(),
+    }
+}
+
+/// The frames startup froze, whose values need no evaluation
 fn environment<'a>(frames: &[Capture<'a>]) -> Env<'a> {
     frames.iter().fold(None, |env, frame| match frame {
-        Capture::Values(values) => env::push(
+        Capture::Values(values) => env::push_from(
             &env,
             values
                 .iter()
                 .map(|&v| env::Bound::Val(CoreVal::Static(v.clone())))
                 .collect(),
+            env::Source::Startup,
         ),
         Capture::Definitions(group) => env::let_frame(group, &env),
     })
@@ -876,7 +1132,7 @@ fn decline(d: Decline, expr: Option<ExprId>) -> DeclineReason {
 /// limit of the engine, never a TLC error
 fn too_large<T>(what: &'static str, size: Option<usize>, expr: Option<ExprId>) -> R<T> {
     let size = size.and_then(|n| u64::try_from(n).ok()).unwrap_or(u64::MAX);
-    Err(Halt::Decline(DeclineReason::ResourceLimit {
+    Err(Halt::from(DeclineReason::ResourceLimit {
         expr,
         stop: ResourceStop::TooLarge { what, size },
     }))
@@ -884,14 +1140,14 @@ fn too_large<T>(what: &'static str, size: Option<usize>, expr: Option<ExprId>) -
 
 /// A construct this pass does not compile
 fn unsupported<T>(why: impl Into<String>) -> R<T> {
-    Err(Halt::Decline(DeclineReason::UnsupportedFeature {
+    Err(Halt::from(DeclineReason::UnsupportedFeature {
         why: why.into(),
     }))
 }
 
 /// A startup value that did not admit as canonical, named by `slot`
 fn admission(slot: String, err: &AdmissionError) -> Halt {
-    Halt::Decline(DeclineReason::StartupAdmission {
+    Halt::from(DeclineReason::StartupAdmission {
         slot,
         err: err.clone(),
     })
@@ -940,8 +1196,22 @@ pub(crate) fn model_member(x: &CoreVal, typed_models: bool) -> Option<bool> {
 impl Spec<'_> {
     /// TLC's error `cause` raised here, as the halt that ends the path
     fn raise(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> Halt {
-        let site = self.site(cause, label, expr);
-        Halt::Fails(Fails::Raise(site))
+        match self.raising {
+            Raising::Entry => Halt::from(DeclineReason::UnsupportedFeature {
+                why: format!("a function entry that fails, which TLC may never build: {label}"),
+            }),
+            Raising::Unordered => Halt::from(DeclineReason::IdentitySensitive {
+                op: None,
+                expr,
+                why: format!(
+                    "a test that fails on a member of a set whose order the syntax does not \
+                     tell: {label}"
+                ),
+            }),
+            Raising::Own | Raising::Fingerprint => {
+                Halt::Fails(Fails::Raise(self.site(cause, label, expr)))
+            }
+        }
     }
 }
 

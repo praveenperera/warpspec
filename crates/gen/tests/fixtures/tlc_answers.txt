@@ -1,0 +1,4697 @@
+@@ Bag compiles 0 65 16
+EXTENDS Naturals
+VARIABLE s
+Init == s = {}
+Next == \E e \in 1..4 : s' = s \cup {e}
+@ cfg
+INIT Init
+NEXT Next
+@@ BindFunction may_stop 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E <<a,b>> \in {[i \in 1..2 |-> (x % 2) + i]} : x' = a
+@ cfg
+INIT Init
+NEXT Next
+@@ BindProduct compiles 0 7 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E <<a, b>> \in {0, 1} \X {2} : x' = a + b
+@ cfg
+INIT Init
+NEXT Next
+@@ BindTuple compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E <<a,b>> \in {<<(x % 2) + 1, (x % 2) + 2>>} : x' = a
+@ cfg
+INIT Init
+NEXT Next
+@@ Callback compiles 255 1 1
+EXTENDS Naturals
+VARIABLE x
+Apply(F(_), n) == F(n)
+Bad(n) == 1 \div n
+Init == x = 0
+Next == x' = Apply(Bad, x)
+@ cfg
+INIT Init
+NEXT Next
+@@ CallbackLocal compiles 255 1 1
+EXTENDS Naturals
+VARIABLE x
+Apply(F(_), n) == F(n)
+Init == x = 0
+Next == LET Bad(n) == 1 \div n IN x' = Apply(LAMBDA n : Bad(n), x)
+@ cfg
+INIT Init
+NEXT Next
+@@ CallbackSafe compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Apply(F(_), n) == F(n)
+Inc(n) == (n + 1) % 3
+Init == x = 0
+Next == x' = Apply(Inc, x)
+@ cfg
+INIT Init
+NEXT Next
+@@ Chain compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = LET a0 == x + 1 IN LET a1 == a0 + a0 IN LET a2 == a1 + a1 IN LET a3 == a2 + a2 IN LET a4 == a3 + a3 IN LET a5 == a4 + a4 IN LET a6 == a5 + a5 IN LET a7 == a6 + a6 IN LET a8 == a7 + a7 IN LET a9 == a8 + a8 IN LET a10 == a9 + a9 IN LET a11 == a10 + a10 IN LET a12 == a11 + a11 IN LET a13 == a12 + a12 IN LET a14 == a13 + a13 IN LET a15 == a14 + a14 IN LET a16 == a15 + a15 IN LET a17 == a16 + a16 IN LET a18 == a17 + a17 IN a18 % 3
+@ cfg
+INIT Init
+NEXT Next
+@@ ChooseNone compiles 75 261 261
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..260
+Next == x' = CHOOSE z \in {1} : z = x
+@ cfg
+INIT Init
+NEXT Next
+@@ ChooseSure compiles 0 3 2
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = CHOOSE z \in {1, 2} : z = 2
+@ cfg
+INIT Init
+NEXT Next
+@@ Counter compiles 0 11 10
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Bound == x < 10
+@ cfg
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+@@ DefAlias compiles 0 5 2
+EXTENDS Naturals
+VARIABLE x
+V == x
+Init == x = 0
+Next == V' = 1 \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ DieHard compiles 0 97 16
+EXTENDS Naturals
+VARIABLES big, small
+TypeOK == small \in 0..3 /\ big \in 0..5
+Init == big = 0 /\ small = 0
+FillSmallJug == small' = 3 /\ big' = big
+FillBigJug == big' = 5 /\ small' = small
+EmptySmallJug == small' = 0 /\ big' = big
+EmptyBigJug == big' = 0 /\ small' = small
+Min(m,n) == IF m < n THEN m ELSE n
+SmallToBig == big' = Min(big + small, 5) /\ small' = small - (big' - big)
+BigToSmall == small' = Min(big + small, 3) /\ big' = big - (small' - small)
+Next == FillSmallJug \/ FillBigJug \/ EmptySmallJug \/ EmptyBigJug \/ SmallToBig \/ BigToSmall
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+@@ DiffBinder compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E <<a, b>> \in {<<(x % 2) + 1, (x % 2) + 2>>} : x' = a
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffClock compiles 0 24 12
+EXTENDS Naturals
+VARIABLE hr
+Init == hr \in 1..12
+Next == hr' = IF hr # 12 THEN hr + 1 ELSE 1
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffEmptyFun may_stop 0 3 2
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 1
+Next == x' = Len([i \in {j \in BOOLEAN : x # x} |-> 0])
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffForall compiles 0 7 6
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {1} : x' = x + 1
+Bound == x < 6
+@ cfg
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+@@ DiffImplies compiles 0 102 101
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 100 => x' = x + 1) /\ (x >= 100 => x' = x)
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffJugs compiles 0 97 16
+EXTENDS Naturals
+VARIABLES big, small
+Init == big = 0 /\ small = 0
+Min(m,n) == IF m < n THEN m ELSE n
+Next == \/ small' = 3 /\ big' = big
+        \/ big' = 5 /\ small' = small
+        \/ small' = 0 /\ big' = big
+        \/ big' = 0 /\ small' = small
+        \/ big' = Min(big + small, 5) /\ small' = small - (big' - big)
+        \/ small' = Min(big + small, 3) /\ big' = big - (small' - small)
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffPartialKey compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 1
+Next == x' = <<2, 3, 1>>[x]
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffPow may_stop 0 6 3
+EXTENDS Integers
+VARIABLES x, y
+Init == x \in 1..3 /\ y = (-2)^x
+Next == x' = (x % 3) + 1 /\ y' = (-2)^x'
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffPrimeArg compiles 0 3 2
+EXTENDS Naturals
+VARIABLES x, y
+P(a) == a'
+Init == x = 0 /\ y = 0
+Next == IF x = 0 THEN x' = 1 /\ y' = P(x) ELSE UNCHANGED <<x, y>>
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffQueue compiles 0 5 4
+EXTENDS Naturals, Sequences
+VARIABLE q
+Init == q = <<>>
+Next == q' = IF Len(q) < 3 THEN Append(q, Len(q) + 1) ELSE <<>>
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffRecord compiles 0 4 3
+EXTENDS Naturals
+VARIABLE r
+Init == r = [a |-> 0, b |-> "x"]
+Next == r' = [r EXCEPT !.a = (@ + 1) % 3]
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffRounds compiles 0 22651 22650
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = (x + 1) % 150 /\ y' = (y + x) % 151
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffSets compiles 0 25 8
+EXTENDS Naturals
+VARIABLE s
+Init == s = {}
+Next == \E e \in 1..3 : s' = s \cup {e}
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffStale compiles 0 7 6
+EXTENDS Naturals
+VARIABLES x, y
+RECURSIVE Get(_)
+Get(n) == IF n <= 0 THEN x ELSE Get(n - 1)
+Init == x = 0 /\ y = 0
+Next == x' = (x + 1) % 5 /\ y' = Get(3)
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffStringRank compiles 0 3 2
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {"a-second", "z-first"} : IF i = "a-second" THEN x' = 1 ELSE x' > 0
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffStrings compiles 0 3 2
+EXTENDS Naturals
+VARIABLE s
+Init == s = "a"
+Next == s' = IF s = "a" THEN "b" ELSE "a"
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffUniversal compiles 0 3 2
+EXTENDS Naturals
+VARIABLES x, y, z
+Init == x = 0 /\ y = 0 /\ z = 0
+Next == \A i \in 1..3 : IF i = 1 THEN x' = 1 ELSE IF i = 2 THEN y' = 2 ELSE z' = 3
+@ cfg
+INIT Init
+NEXT Next
+@@ DiffWiden compiles 0 301 300
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Bound == x < 300
+@ cfg
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+@@ Discarded compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Bound == x < 3
+View == IF x = 3 THEN 1 \div 0 ELSE x
+Step == x' = 3 => 1 \div 0 = 0
+@ cfg
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+ACTION_CONSTRAINT Step
+@@ EagerDomain may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, DOMAIN x>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ EagerMap may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, {1 : i \in x}>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ EagerRange may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, x..{}>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ EagerSetEnum may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, {1, "a"}>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ EmptyLambda may_stop 75 1 1
+EXTENDS Naturals, SequencesExt
+VARIABLE x
+Op(a) == 1
+Init == x = <<>>
+Next == x' = RemoveFirstMatch(x, LAMBDA a : 1)
+@ cfg
+INIT Init
+NEXT Next
+@@ EmptySelect may_stop 0 2 1
+EXTENDS Naturals, Sequences
+VARIABLE x
+Op(a) == 1
+Init == x = <<>>
+Next == x' = SelectSeq(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ EmptyString may_stop 75 1 1
+EXTENDS Naturals, SequencesExt
+VARIABLE x
+Op(a) == "hello"
+Init == x = <<>>
+Next == x' = RemoveFirstMatch(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ EmptyType may_stop 75 1 1
+EXTENDS Naturals, SequencesExt
+VARIABLE x
+Op(a) == 1
+Init == x = <<>>
+Next == x' = RemoveFirstMatch(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ EmptyValue may_stop 0 2 1
+EXTENDS Naturals, SequencesExt
+VARIABLE x
+Op(a) == a
+Init == x = <<>>
+Next == x' = RemoveFirstMatch(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ FilterModel may_stop 75 1 1
+EXTENDS Naturals
+CONSTANT M
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == {i \in Nat : i = x} # M
+@ cfg
+CONSTANT M = m
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ FiniteCap may_stop 75 1 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet(Nat \cap {i \in Nat : i > x}) THEN 1 ELSE 2
+@ cfg
+INIT Init
+NEXT Next
+@@ FiniteDiff may_stop 75 1 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet(Nat \ {i \in Nat : i > x}) THEN 1 ELSE 2
+@ cfg
+INIT Init
+NEXT Next
+@@ FiniteFilter may_stop 75 1 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet({i \in Nat : i > x}) THEN 1 ELSE 2
+@ cfg
+INIT Init
+NEXT Next
+@@ FiniteFun may_stop 0 3 2
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet([i \in {"p", "q"} |-> 1]) THEN 7 ELSE 9
+@ cfg
+INIT Init
+NEXT Next
+@@ FiniteRec may_stop 0 3 2
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet([a |-> 1]) THEN 7 ELSE 9
+@ cfg
+INIT Init
+NEXT Next
+@@ FiniteTuple may_stop 0 3 2
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet(<<1, 2>>) THEN 7 ELSE 9
+@ cfg
+INIT Init
+NEXT Next
+@@ ForallLast compiles 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {"z", "b", "a"} : IF i = "b" THEN x' = 1 ELSE x' > 0
+@ cfg
+INIT Init
+NEXT Next
+@@ ForallMiddle compiles 0 3 2
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \A i \in {"z", "b", "a"} : IF i = "a" THEN x' = 1 ELSE IF i = "z" THEN y' = x' ELSE y' > 0
+@ cfg
+INIT Init
+NEXT Next
+@@ ForallSeen compiles 0 3 2
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {"z", "b", "a"} : IF i = "a" THEN x' = 1 ELSE x' > 0
+@ cfg
+INIT Init
+NEXT Next
+@@ FullFun may_stop 255 1 1
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x=1
+Next == x'=Len([i \in {j \in BOOLEAN : x = x} |-> 0])
+Inv == x = 1
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Fun compiles 0 9 4
+EXTENDS Naturals
+CONSTANT P
+VARIABLE f
+Init == f = [p \in P |-> 0]
+Next == \E p \in P : f' = [f EXCEPT ![p] = 1 - @]
+@ cfg
+CONSTANT P = {p1, p2}
+INIT Init
+NEXT Next
+@@ Growing may_stop 0 3 2
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {p \in y \X y : FALSE}
+Inv == x \in {0, 1}
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Growing_2 may_stop 0 3 2
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {s \in SUBSET y : FALSE}
+Inv == x \in {0, 1}
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Grows compiles 0 514 257
+EXTENDS Integers, Sequences
+VARIABLES x, q
+Init == x \in 1..257 /\ q = <<1, 2>>
+Next == x' = x /\ q' = IF (Len(q) * x * 501) % 1000 < 2 THEN Append(q, 1) ELSE q
+@ cfg
+INIT Init
+NEXT Next
+@@ Guarded compiles 0 2405 1202
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ y < 600 /\ y' = y + 1 /\ x' = x
+        \/ y = 600 /\ y' = 0 /\ x' = 1 - x
+        \/ x' = 1 - x /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ Guarded_2 compiles 0 2405 1202
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ ~(y >= 600) /\ y' = y + 1 /\ x' = x
+        \/ y = 600 /\ y' = 0 /\ x' = 1 - x
+        \/ x' = 1 - x /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ Guarded_3 compiles 0 2405 1202
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ 600 > y /\ y' = y + 1 /\ x' = x
+        \/ y = 600 /\ y' = 0 /\ x' = 1 - x
+        \/ x' = 1 - x /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ Guarded_4 compiles 0 2405 1202
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ y <= 599 /\ y' = y + 1 /\ x' = x
+        \/ y = 600 /\ y' = 0 /\ x' = 1 - x
+        \/ x' = 1 - x /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ HeldDiscarded may_stop 0 2 1
+EXTENDS Naturals
+A == {[a |-> 2, b |-> 0]}
+B == [a : {1}, b : {0}]
+VARIABLES u, x
+Init == u = {} /\ x = 0
+Next == x = 0 /\ x' = 1 /\ u' = A \cup B
+Con == x = 0
+Inv == x = 0 \/ ~(u \subseteq [a : {1}, b : {"bad"}])
+@ cfg
+INIT Init
+NEXT Next
+CONSTRAINT Con
+INVARIANT Inv
+@@ HeldInv may_stop 0 2 1
+EXTENDS Naturals
+A == {[a |-> 2, b |-> 0]}
+B == [a : {1}, b : {0}]
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 => ~((A \cup B) \subseteq [a : {1}, b : {"bad"}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Hetero may_stop 0 3 2
+VARIABLE m
+Init == m = [t |-> "a"]
+Next == m' = IF m.t = "a" THEN [t |-> "b", v |-> 1] ELSE [t |-> "a"]
+@ cfg
+INIT Init
+NEXT Next
+@@ HourClock compiles 0 24 12
+EXTENDS Naturals
+VARIABLE hr
+HCini == hr \in (1 .. 12)
+HCnxt == hr' = IF hr # 12 THEN hr + 1 ELSE 1
+HC == HCini /\ [][HCnxt]_hr
+@ cfg
+INIT HCini
+NEXT HCnxt
+@@ HugeSet may_stop 0 2 1
+EXTENDS Naturals
+VARIABLE s
+Init == s = 1..150000000
+Next == UNCHANGED s
+@ cfg
+INIT Init
+NEXT Next
+@@ InArg compiles 0 5 2
+EXTENDS Naturals
+VARIABLE x
+In(v, S) == v' \in S
+Init == x = 0
+Next == In(x, {1}) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ InfiniteEq may_stop 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Nat = {x}
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ InitArg compiles 0 5 2
+EXTENDS Naturals
+VARIABLE x
+InitVar(v) == v = 0
+Init == InitVar(x)
+Next == x' = 1 \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Joined may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {1} \X {1} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {m} : FALSE}
+Inv == <<"a", 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_2 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {1} \X {1} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {} : FALSE}
+Inv == <<"a", 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_3 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {1} \X {1} \X {1} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {1} : FALSE}
+Inv == <<"a", 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_4 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {1} \X {1} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {m} : FALSE}
+Inv == <<1, 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_5 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {"a"} \X {1} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {1} : FALSE}
+Inv == <<"a", 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_6 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {1} \X {} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {1} : FALSE}
+Inv == <<"a", 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_7 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {"a"} \X {1} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {1} : FALSE}
+Inv == <<1, 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ Joined_8 may_stop 0 2 2
+EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {p \in {1} \X {} : FALSE}
+Next == x = 0 /\ x' = 1 /\ y' = {p \in {1} \X {1} : FALSE}
+Inv == <<1, 1>> \notin y
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ LabelLhs compiles 0 5 2
+EXTENDS Naturals
+VARIABLE x
+A == L :: x'
+Init == x = 0
+Next == A = 1 \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LambdaModel may_stop 75 1 1
+EXTENDS Naturals
+CONSTANT M
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == [i \in Nat |-> x] # M
+@ cfg
+CONSTANT M = m
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ LazyCap may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, x \cap 2>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyCup may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, x \cup 2>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyCupMixed may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, {1} \cup {"a"}>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyDiff may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, x \ 2>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyFunc may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, [i \in x |-> 1]>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyFuncSet may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, [x -> 2]>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyPowersetMember may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF {} \in (SUBSET x) THEN 1 ELSE 0) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyProduct may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, x \X 2>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyRecSet may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, [a : x]>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazySeqSet may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, Seq(x)>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazySubset may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, SUBSET x>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazySubseteq compiles 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF {} \subseteq (SUBSET x) THEN 1 ELSE 0) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LazyUnion may_stop 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, UNION x>>)) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LenSet compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Len({})) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LetAlias compiles 0 5 2
+EXTENDS Naturals
+VARIABLE x
+
+Init == x = 0
+Next == (LET v == x IN v' = 1) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ LetLhs compiles 0 3 2
+EXTENDS Naturals
+VARIABLE x
+
+Init == x = 0
+Next == (LET v == x IN v)' = 1
+@ cfg
+INIT Init
+NEXT Next
+@@ Loops compiles 0 3 2
+EXTENDS Naturals, Sequences
+VARIABLE x
+RECURSIVE Count(_, _)
+Count(s, n) == IF s = <<>> THEN n ELSE Count(Tail(s), n + 1)
+fact[n \in 0..5] == IF n = 0 THEN 1 ELSE n * fact[n - 1]
+RECURSIVE F(_, _)
+F(n, acc) == IF n <= 0 THEN acc ELSE F(n - 1, acc + 1)
+Init == x = fact[2] - 2
+Next == x' = (Count(<<x, x>>, 0) + fact[3] + F(2, 0)) % 4
+@ cfg
+INIT Init
+NEXT Next
+@@ MapFault compiles 0 525 262
+EXTENDS Naturals
+VARIABLES x, z
+Init == x \in 0..260 /\ z = 0
+Next == (x % 1000 = 260 /\ x' = x /\ z' = IF {(260 - x) + 2147483647 : i \in {1}} = {2147483647} THEN 1 ELSE 0) \/ UNCHANGED <<x, z>>
+@ cfg
+INIT Init
+NEXT Next
+@@ Member compiles 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF [i \in {} |-> 1] \in Seq({1}) THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_2 compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF {1} \in Nat THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_3 may_stop 255 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF [i \in {2, 3} |-> 1] \in Seq({1}) THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_4 may_stop 255 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF {1} \in STRING THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_5 compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF <<1>> \in Nat THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_6 compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF <<2, "a">> \in Seq({1, 2}) THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_7 compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF <<"a">> \in Seq({1}) THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Member_8 compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF TRUE \in Nat THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ MemberShortCircuit compiles 0 4 2
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = IF <<2, "a">> \in Seq({1}) THEN 1 ELSE 2) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Mixed may_stop 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = "a" THEN 1 ELSE (x + 1) % 3
+@ cfg
+INIT Init
+NEXT Next
+@@ NatFinite may_stop 0 3 2
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet(Nat) THEN 1 ELSE 2
+@ cfg
+INIT Init
+NEXT Next
+@@ NatMember compiles 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Inv == x \in Nat
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ NegFact may_stop 255 1 1
+EXTENDS Integers
+VARIABLE x
+RECURSIVE Fact(_)
+Fact(n) == IF n = 0 THEN 1 ELSE n * Fact(n - 1)
+Init == x = 0
+Next == x' = Fact(-1)
+@ cfg
+INIT Init
+NEXT Next
+@@ NoKeptDomain compiles 0 3 2
+EXTENDS Naturals
+VARIABLE x
+f[n \in 0..x] == IF n = 0 THEN 0 ELSE f[n - 1]
+Init == x = 2
+Next == x' = f[x]
+@ cfg
+INIT Init
+NEXT Next
+@@ Pow compiles 0 6 3
+EXTENDS Integers
+VARIABLES x, y
+Init == x \in 1..3 /\ y = (-2)^x
+Next == UNCHANGED <<x, y>>
+@ cfg
+INIT Init
+NEXT Next
+@@ PrunedInit may_stop 75 2 1
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {0, 5}
+Next == x' = x
+Bound == x < 3
+Inv == x = 5 => 1 \div 0 = 0
+@ cfg
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+INVARIANT Inv
+@@ RecStr may_stop 0 4 3
+EXTENDS Naturals, TLC
+VARIABLES r, s
+Init == r = [a |-> 0] /\ s = ""
+Next == r' = [r EXCEPT !.a = 1 - @] /\ s' = ToString(r)
+@ cfg
+INIT Init
+NEXT Next
+@@ RemoveTrue may_stop 0 3 2
+EXTENDS Naturals, SequencesExt
+VARIABLE x
+Op(a) == TRUE
+Init == x = <<0>>
+Next == x' = RemoveFirstMatch(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ RemoveType may_stop 75 1 1
+EXTENDS Naturals, SequencesExt
+VARIABLE x
+Op(a) == 1
+Init == x = <<0>>
+Next == x' = RemoveFirstMatch(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ Repro compiles 0 3 2
+VARIABLE y
+Init == y = 0
+Next == LET a == <<0>> IN
+        IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]
+TypeOK == y \in {0, 1}
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+@@ SelectType may_stop 255 1 1
+EXTENDS Naturals, Sequences
+VARIABLE x
+Op(a) == 1
+Init == x = <<0>>
+Next == x' = SelectSeq(x, Op)
+@ cfg
+INIT Init
+NEXT Next
+@@ SelfFn may_stop 255 1 1
+EXTENDS Naturals
+VARIABLE x
+f[n \in 0..3] == IF n = 0 THEN 0 ELSE f[n]
+Init == x = 0
+Next == x' = f[2]
+@ cfg
+INIT Init
+NEXT Next
+@@ SetArg compiles 0 5 2
+EXTENDS Naturals
+VARIABLE x
+Set(v, e) == v' = e
+Init == x = 0
+Next == Set(x, 1) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ SetVsSeq may_stop 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = IF (1..5000) = <<1, 2>> THEN 1 ELSE 2
+@ cfg
+INIT Init
+NEXT Next
+@@ Shared compiles 0 1203 1202
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == LET z == y IN
+        \/ y < 600 /\ z >= 0 /\ y' = y + 1 /\ x' = x
+        \/ y >= 600 /\ y' = 0 /\ x' = z
+@ cfg
+INIT Init
+NEXT Next
+@@ Single compiles 0 2 1
+VARIABLE x
+Init == x = "only"
+Next == x' = x
+@ cfg
+INIT Init
+NEXT Next
+@@ SmallCard compiles 0 5 4
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = Cardinality(1..((x + 1) % 4))
+@ cfg
+INIT Init
+NEXT Next
+@@ StayArg compiles 0 4 2
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+Stay(v) == UNCHANGED v
+Init == x = 0 /\ y = 0
+Next == (x = 0 /\ x' = 1 /\ Stay(y)) \/ UNCHANGED <<x, y>>
+@ cfg
+CONSTANT N = 1
+INIT Init
+NEXT Next
+@@ StayLet compiles 0 4 2
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+
+Init == x = 0 /\ y = 0
+Next == (x = 0 /\ x' = 1 /\ LET v == y IN UNCHANGED v) \/ UNCHANGED <<x, y>>
+@ cfg
+CONSTANT N = 1
+INIT Init
+NEXT Next
+@@ StringLen may_stop 0 4 3
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = Len(IF x = 0 THEN "abc" ELSE "de")
+@ cfg
+INIT Init
+NEXT Next
+@@ StringOp0 compiles 0 2 1
+EXTENDS Sequences
+VARIABLE x
+Init == x = Len("")
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ StringOp1 compiles 0 2 1
+EXTENDS Sequences
+VARIABLE x
+Init == x = Len(Tail("ab"))
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ StringOp2 compiles 0 2 1
+EXTENDS Sequences
+VARIABLE x
+Init == x = Len("a" \o "b")
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ StringOp3 compiles 0 2 1
+EXTENDS Sequences
+VARIABLE x
+Init == x = Len(SubSeq("abc", 1, 2))
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ StringOrder compiles 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {"z-first", "a-second"} : IF i = "a-second" THEN x' = 1 ELSE x' > 0
+@ cfg
+INIT Init
+NEXT Next
+@@ Strs compiles 0 3 2
+VARIABLE s
+Init == s = "a"
+Next == s' = IF s = "a" THEN "b" ELSE "a"
+@ cfg
+INIT Init
+NEXT Next
+@@ SubArg compiles 0 7 2
+EXTENDS Naturals
+VARIABLE x
+Sub(v, S) == v' \subseteq S
+Init == x = {}
+Next == Sub(x, {1}) \/ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ SubSeqLoop may_stop 255 1 1
+EXTENDS Naturals, Sequences
+VARIABLE x
+RECURSIVE F(_)
+F(s) == IF Len(s) > 5 THEN 0 ELSE F(SubSeq(s, 2, Len(s)))
+Init == x = 0
+Next == x' = F(<<x>>)
+@ cfg
+INIT Init
+NEXT Next
+@@ Subsets compiles 0 8 4
+EXTENDS Naturals
+VARIABLE x
+Init == x \subseteq {1, 2}
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Sym may_stop 0 4 1
+EXTENDS TLC
+CONSTANT P
+VARIABLE y
+Perms == Permutations(P)
+Init == Perms # {} /\ y \in P
+Next == \E p \in P : y' = p
+@ cfg
+CONSTANT P = {p1, p2}
+INIT Init
+NEXT Next
+SYMMETRY Perms
+@@ Trade may_stop 255 1 1
+EXTENDS Naturals
+VARIABLE x
+RECURSIVE G(_, _)
+G(a, b) == IF a > 0 /\ b > 0 THEN (IF a > b THEN G(a - 1, b + 1) ELSE G(a + 1, b - 1)) ELSE 0
+Init == x = 2
+Next == x' = G(x, 1)
+@ cfg
+INIT Init
+NEXT Next
+@@ TupleBind compiles 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E <<a,b>> \in {<<1>>} : x' = a
+@ cfg
+INIT Init
+NEXT Next
+@@ TupleLen compiles 0 4 3
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = Len(IF x = 0 THEN <<1, 2, 3>> ELSE <<1, 2>>)
+@ cfg
+INIT Init
+NEXT Next
+@@ Typed may_stop 75 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = "a"
+Next == UNCHANGED x
+Inv == x < 3
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Unbounded compiles 0 5 4
+EXTENDS Naturals
+VARIABLE x
+RECURSIVE G(_)
+G(n) == IF n = 0 THEN 0 ELSE 1 + G(n - 1)
+Init == x = 0
+Next == x' = (G(x) + 1) % 4
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Init == (CHOOSE t \in {[b \in 1..2 |-> TRUE \/ TRUE]} \X {0} : TRUE)[1][1] /\ x = 0
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_2 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+VARIABLE x
+Init == x = 0
+Next == F[{}] /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_3 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == (IF x = 0 THEN [b \in 1..2 |-> TRUE \/ TRUE] ELSE <<TRUE>>)[1] /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_4 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == (CHOOSE g \in (CHOOSE s \in SUBSET {[b \in 1..2 |-> TRUE \/ TRUE]} : s # {}) : TRUE)[1] /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_5 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == (\E g \in {LET h == [b \in 1..2 |-> TRUE \/ TRUE] IN IF h[2] THEN h ELSE h} : g[1]) /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_6 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+A(f) == <<DOMAIN f>>[1] = {1, 2} /\ \E g \in {f} : g[1]
+Init == x = 0
+Next == A([b \in 1..2 |-> TRUE \/ TRUE]) /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_7 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+VARIABLE x
+Init == F[{}] /\ x = 0
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ Unbuilt_8 may_stop 0 3 1
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+A(f) == (\E h \in {[S \in SUBSET {1}, i \in {1} |-> f]} : h[{1}, 1][1] = TRUE) /\ \E g \in {f} : g[1]
+Init == x = 0
+Next == A([b \in 1..2 |-> TRUE \/ TRUE]) /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ UnchArgs may_stop 75 1 1
+EXTENDS Naturals
+VARIABLES x, y
+Pair(a, b) == <<a, b>>
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED Pair(y, y)
+@ cfg
+INIT Init
+NEXT Next
+@@ UnchBound may_stop 0 3 2
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ \E v \in {1} : UNCHANGED <<y, v>>
+@ cfg
+CONSTANT N = 1
+INIT Init
+NEXT Next
+@@ UnchConst may_stop 0 3 2
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED <<y, N>>
+@ cfg
+CONSTANT N = 1
+INIT Init
+NEXT Next
+@@ UnchExpr compiles 11 1 1
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y /\ UNCHANGED (x + y)
+@ cfg
+INIT Init
+NEXT Next
+@@ UnchKept may_stop 0 3 2
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+K == 1
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED <<y, K>>
+@ cfg
+CONSTANT N = 1
+INIT Init
+NEXT Next
+@@ UnchLet may_stop 0 3 2
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED (LET v == y IN v)
+@ cfg
+CONSTANT N = 1
+INIT Init
+NEXT Next
+@@ UniversalOne compiles 0 3 2
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {1} : x' = i
+@ cfg
+INIT Init
+NEXT Next
+@@ UniversalTwo compiles 11 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {1, 2} : x' = i
+@ cfg
+INIT Init
+NEXT Next
+@@ UniversalVaries may_stop 0 4 3
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \A i \in {x} : x' = (i + 1) % 3
+@ cfg
+INIT Init
+NEXT Next
+@@ ValueLhs compiles 11 1 1
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E v \in {x} : v' = 1
+@ cfg
+INIT Init
+NEXT Next
+@@ Verdict compiles 0 4 3
+EXTENDS Naturals, TLC
+CONSTANTS a, b
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+TypeOK == x \in 0..2
+Always == [](x < 3)
+Starts == x = 0
+Grows == [][x' # x]_x
+Reaches == []<>(x = 0)
+Key == x
+Sym == Permutations({a, b})
+@ cfg
+CONSTANTS a = a b = b
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+PROPERTY Starts
+@@ Verdict_2 compiles 0 4 3
+EXTENDS Naturals, TLC
+CONSTANTS a, b
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+TypeOK == x \in 0..2
+Always == [](x < 3)
+Starts == x = 0
+Grows == [][x' # x]_x
+Reaches == []<>(x = 0)
+Key == x
+Sym == Permutations({a, b})
+@ cfg
+CONSTANTS a = a b = b
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+PROPERTY Grows
+@@ Verdict_3 compiles 0 4 3
+EXTENDS Naturals, TLC
+CONSTANTS a, b
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+TypeOK == x \in 0..2
+Always == [](x < 3)
+Starts == x = 0
+Grows == [][x' # x]_x
+Reaches == []<>(x = 0)
+Key == x
+Sym == Permutations({a, b})
+@ cfg
+CONSTANTS a = a b = b
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+@@ WideSet may_stop 0 2 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF Cardinality({i + j : i \in 1 .. 100, j \in 1 .. 100}) > 0 THEN 0 ELSE 1
+@ cfg
+INIT Init
+NEXT Next
+@@ WideSet_2 may_stop 0 2 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF Cardinality([1 .. 5 -> 1 .. 6]) > 0 THEN 0 ELSE 1
+@ cfg
+INIT Init
+NEXT Next
+@@ WideSet_3 may_stop 0 2 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF Cardinality([a : 1 .. 100, b : 1 .. 100]) > 0 THEN 0 ELSE 1
+@ cfg
+INIT Init
+NEXT Next
+@@ WideSet_4 may_stop 0 2 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF Cardinality((1 .. 100) \X (1 .. 100)) > 0 THEN 0 ELSE 1
+@ cfg
+INIT Init
+NEXT Next
+@@ WideSet_5 compiles 0 2 1
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = IF Cardinality(SUBSET (1 .. 13)) > 0 THEN 0 ELSE 1
+@ cfg
+INIT Init
+NEXT Next
+@@ Hd1 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ F[{}] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hd9 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+Pick == CHOOSE f \in {F} : TRUE
+Init == x = 0
+Next == x < 2 /\ Pick[{}] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi0 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE r \in [a : {[b \in 1..2 |-> TRUE \/ TRUE]}, unused : {[S \in SUBSET {1} |-> TRUE \/ TRUE]}] : TRUE).a[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi1 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE t \in {[b \in 1..2 |-> TRUE \/ TRUE]} \X {0} : TRUE)[1][1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE g \in [{7} -> {[b \in 1..2 |-> TRUE \/ TRUE]}] : TRUE)[7][1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi3 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE g \in {[b \in 1..2 |-> TRUE \/ TRUE]} \cup {} : TRUE)[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Ht4 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ (CHOOSE g \in UNION {{[b \in 1..2 |-> TRUE \/ TRUE]}} : TRUE)[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi4 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE g \in UNION {{[b \in 1..2 |-> TRUE \/ TRUE]}} : TRUE)[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi5 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE t \in {<<[b \in 1..2 |-> TRUE \/ TRUE]>>} : TRUE)[1][1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi6 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CHOOSE r \in {[a |-> [b \in 1..2 |-> TRUE \/ TRUE]]} : TRUE).a[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi7 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ <<[b \in 1..2 |-> TRUE \/ TRUE]>>[1][1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi8 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ [a |-> [b \in 1..2 |-> TRUE \/ TRUE]].a[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi9 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ [[a |-> 0] EXCEPT !.a = [b \in 1..2 |-> TRUE \/ TRUE]].a[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi10 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ [[b \in 1..2 |-> TRUE \/ TRUE] EXCEPT ![2] = FALSE][1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi11 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (IF x = 0 THEN [b \in 1..2 |-> TRUE \/ TRUE] ELSE <<TRUE>>)[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Ht12 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ (CASE x < 9 -> [b \in 1..2 |-> TRUE \/ TRUE])[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi12 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (CASE x < 9 -> [b \in 1..2 |-> TRUE \/ TRUE])[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi13 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ [q \in {1} |-> [b \in 1..2 |-> TRUE \/ TRUE]][1][1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi14 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ Head(<<[b \in 1..2 |-> TRUE \/ TRUE]>>)[1]
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi15 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (\E g \in {<<[b \in 1..2 |-> TRUE \/ TRUE]>>[1]} : g[1])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi16 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (\E s \in {<<[a : {[b \in 1..2 |-> TRUE \/ TRUE]}]>>[1]} : \E g \in s : g.a[1])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi17 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (\E g \in {[S \in SUBSET {1} |-> [b \in 1..2 |-> TRUE \/ TRUE]]} : g[{1}][1])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi18 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (\E g \in {LET h == [b \in 1..2 |-> TRUE \/ TRUE] IN IF h[2] THEN h ELSE h} : g[1])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi19 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (\E g \in {[b \in 1..2 |-> TRUE \/ TRUE]} : g[1])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Ht20 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ (\E g \in {[S \in SUBSET {1} |-> TRUE \/ TRUE]} : g[{}]) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hi20 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+Init == x = 0 /\ (\E g \in {[S \in SUBSET {1} |-> TRUE \/ TRUE]} : g[{}])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm0 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == f[2] = TRUE /\ \E g \in {f} : g[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv0 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ f[2] = TRUE /\ \E g \in {f} : g[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hj1 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == \E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][{1}]
+Init == x = 0
+Next == x < 2 /\ A([S \in SUBSET {1} |-> TRUE \/ TRUE]) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm1 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == \E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv1 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ \E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hl2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET f == [b \in 1..2 |-> TRUE \/ TRUE] IN \A i \in 1..2 : IF i = 2 THEN \E g \in {f} : g[1] ELSE f[1] = TRUE /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ \A i \in 1..2 : IF i = 2 THEN \E g \in {f} : g[1] ELSE f[1] = TRUE /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == \A i \in 1..2 : IF i = 2 THEN \E g \in {f} : g[1] ELSE f[1] = TRUE
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ \A i \in 1..2 : IF i = 2 THEN \E g \in {f} : g[1] ELSE f[1] = TRUE /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm3 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == (\E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1] = TRUE) /\ \E g \in {f} : g[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv3 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ (\E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1] = TRUE) /\ \E g \in {f} : g[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hl4 may_stop 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET f == [b \in 1..2 |-> TRUE \/ TRUE] IN <<DOMAIN f>>[1] = {1, 2} /\ \E g \in {f} : g[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hj4 compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == <<DOMAIN f>>[{1}] = SUBSET {1} /\ \E g \in {f} : g[{1}]
+Init == x = 0
+Next == x < 2 /\ A([S \in SUBSET {1} |-> TRUE \/ TRUE]) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm4 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == <<DOMAIN f>>[1] = {1, 2} /\ \E g \in {f} : g[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv4 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ <<DOMAIN f>>[1] = {1, 2} /\ \E g \in {f} : g[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm5 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == f[1] = TRUE /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv5 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ f[1] = TRUE /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg6 may_stop 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ f = f /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm6 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == f = f /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv6 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ f = f /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm7 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == DOMAIN f = {1,2} /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv7 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ DOMAIN f = {1,2} /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg8 may_stop 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ f[1] /\ f[2] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm8 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == f[1] /\ f[2]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv8 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ f[1] /\ f[2] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm9 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == (IF f = f THEN f[1] ELSE f[2])
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv9 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ (IF f = f THEN f[1] ELSE f[2]) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg10 may_stop 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ {f} = {f} /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm10 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == {f} = {f} /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv10 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ {f} = {f} /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm11 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == f[1] /\ f = f /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv11 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ f[1] /\ f = f /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg12 may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ x # f /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm12 may_stop 75 0 0
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == x # f /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv12 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ x # 9 /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm13 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == (\E q \in {1} : f = f) /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv13 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ (\E q \in {1} : f = f) /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg14 may_stop 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ f[1] = TRUE /\ (\E q \in {f} : q = q) /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm14 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == f[1] = TRUE /\ (\E q \in {f} : q = q) /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv14 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ f[1] = TRUE /\ (\E q \in {f} : q = q) /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm15 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == [a |-> f].a = f /\ f[1]
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv15 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ [a |-> f].a = f /\ f[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hg16 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+f == [b \in 1..2 |-> TRUE \/ TRUE]
+Init == x = 0
+Next == x < 2 /\ (f = f \/ f[1]) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm16 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == (f = f \/ f[1])
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv16 compiles 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ (f = f \/ f[1]) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hm17 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A(f) == (f[1] \/ f = f)
+Init == x = 0 /\ A([b \in 1..2 |-> TRUE \/ TRUE])
+Next == x < 2 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hv17 compiles 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+f == y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE]
+Next == x < 2 /\ y' = y /\ (f[1] \/ f = f) /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hp1 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = [S \in SUBSET {1} |-> TRUE \/ TRUE] /\ y[{}]
+Next == x < 2 /\ x' = x + 1 /\ y' = [S \in SUBSET {1} |-> TRUE \/ TRUE] /\ y'[{}]
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hp2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = [b \in 1..2 |-> TRUE \/ TRUE] /\ y[1]
+Next == x < 2 /\ x' = x + 1 /\ y' = [b \in 1..2 |-> TRUE \/ TRUE] /\ y'[1]
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hp3 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = [S \in SUBSET {1} |-> TRUE \/ TRUE]
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y[{}]
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hp4 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = <<[S \in SUBSET {1} |-> TRUE \/ TRUE]>>
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y[1][{}]
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hp5 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y \in {[S \in SUBSET {1} |-> TRUE \/ TRUE]} /\ y[{}]
+Next == x < 2 /\ x' = x + 1 /\ UNCHANGED y /\ y'[{}]
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P == [i \in 1..2 |-> i > 0 /\ i < 3]
+Init == x = 0
+Next == x < 2 /\ P[1] /\ P[2] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq4 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P == [i \in 1..2 |-> [j \in 1..2 |-> i # j]]
+Init == x = 0
+Next == x < 2 /\ P[1][2] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq5 compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P == [i \in 1..2 |-> x # 9 \/ x = 1]
+Init == x = 0
+Next == x < 2 /\ P[1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq6 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in 0..3] == IF i = 0 THEN TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq7 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in 0..3] == IF i = 0 THEN TRUE \/ TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq9 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET P[i \in 0..3] == IF i = 0 THEN TRUE ELSE P[i-1] IN P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq10 compiles 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = [i \in 1..2 |-> TRUE]
+Next == x < 2 /\ (\E i \in 1..2 : y[i]) /\ y' = [y EXCEPT ![1] = TRUE] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Hq11 compiles 0 9 6
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+A[i \in 1..2] == x' = x + i
+Init == x = 0
+Next == x < 4 /\ \E i \in 1..2 : A[i]
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq2 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET P[i \in 0..3] == IF i = 0 THEN i = 0 ELSE P[i-1] IN P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq3 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET P[i \in 0..3] == IF i = 0 THEN TRUE ELSE P[i-1] IN P[3] = TRUE /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq4 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET P == [i \in 0..3 |-> IF i = 0 THEN TRUE ELSE i > 1] IN P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq5 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in 0..3] == IF i = 0 THEN TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[3] = TRUE /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq6 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in {0,1,2,3}] == IF i = 0 THEN TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[3] = TRUE /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq7 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in {0,1,2,3}] == IF i = 0 THEN TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq8 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in {0,1,2,3}] == IF i = 0 THEN TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[x+1] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rq9 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in Nat] == IF i = 0 THEN 0 ELSE i + P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[3] = 6 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rr1 may_stop 0 5 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x < 2 /\ LET P[i \in 0..3] == IF i = 0 THEN TRUE \/ TRUE ELSE P[i-1] IN P[3] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rr3 compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in 0..3] == IF i = 0 THEN TRUE ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[4] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rr4 compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in 0..(1 \div 0)] == IF i = 0 THEN 0 ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[1] = 1 /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rr5 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in 0..3] == IF i = 0 THEN x ELSE P[i-1]
+Init == x = 0
+Next == x < 2 /\ P[1] = P[2] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ Rr6 compiles 0 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+P[i \in BOOLEAN] == IF i THEN P[~i] ELSE x = 0 \/ x = 1
+Init == x = 0
+Next == x < 2 /\ P[TRUE] /\ x' = x + 1
+@ cfg
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+@@ TbExCon may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {[i \in 1..2 |-> x + i]} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbExTup compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {<<x, x + 1>>} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbExVar compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {t} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbExExc compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {[t EXCEPT ![1] = x]} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbExApp compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {Append(<<x>>, 1)} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbExSub compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {SubSeq(<<x, 1, 2>>, 1, 2)} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbExDefS may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\E <<a, b>> \in {DS} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbAllVar compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\A <<a, b>> \in {t} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbAllExcC may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\A <<a, b>> \in {[[i \in 1..2 |-> x + i] EXCEPT ![1] = x]} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbAllAp2 may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == (\A <<a, b>> \in {[k \in {1} |-> [i \in 1..2 |-> x + i]][1]} : a + b >= 0) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFilTup compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({<<a, b>> \in {<<x, x + 1>>} : a + b >= 0} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFilVar compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({<<a, b>> \in {t} : a + b >= 0} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFilExc compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({<<a, b>> \in {[t EXCEPT ![1] = x]} : a + b >= 0} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFilApp compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({<<a, b>> \in {Append(<<x>>, 1)} : a + b >= 0} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFilSub compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({<<a, b>> \in {SubSeq(<<x, 1, 2>>, 1, 2)} : a + b >= 0} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbMapTup compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({a + b : <<a, b>> \in {<<x, x + 1>>}} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbMapVar compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({a + b : <<a, b>> \in {t}} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbMapExc compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({a + b : <<a, b>> \in {[t EXCEPT ![1] = x]}} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbMapExcC may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({a + b : <<a, b>> \in {[[i \in 1..2 |-> x + i] EXCEPT ![1] = x]}} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbMapApp compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({a + b : <<a, b>> \in {Append(<<x>>, 1)}} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbMapSub compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ({a + b : <<a, b>> \in {SubSeq(<<x, 1, 2>>, 1, 2)}} # {}) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoCon compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[i \in 1..2 |-> x + i]} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoConE compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[i \in {1,2} |-> x + i]} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoTup compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {<<x, x + 1>>} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoVar compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {t} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoVarC compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {u} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoExc compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[t EXCEPT ![1] = x]} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoExcC compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[[i \in 1..2 |-> x + i] EXCEPT ![1] = x]} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoApp may_stop 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {Append(<<x>>, 1)} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoIf compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {(IF x = 0 THEN [i \in 1..2 |-> x + i] ELSE <<1, 2>>)} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoDef compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {D} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoStat compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[i \in 1..2 |-> i]} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoDefS compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {DS} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoAp2 compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[k \in {1} |-> [i \in 1..2 |-> x + i]][1]} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbChoFld compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ((CHOOSE <<a, b>> \in {[a |-> [i \in 1..2 |-> x + i]].a} : a + b >= 0) # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFunTup compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ([<<a, b>> \in {<<x, x + 1>>} |-> a + b] # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFunVar compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ([<<a, b>> \in {t} |-> a + b] # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TbFunExc compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t, u
+D == [i \in 1..2 |-> x + i]
+DS == [i \in 1..2 |-> i]
+Init == x = 0 /\ t = <<1, 2>> /\ u = [i \in 1..2 |-> i]
+Next == ([<<a, b>> \in {[t EXCEPT ![1] = x]} |-> a + b] # <<>>) /\ x' = (x+1)%3 /\ UNCHANGED <<t, u>>
+@ cfg
+INIT Init
+NEXT Next
+@@ TsSet may_stop 0 4 4
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+Init == x = 0 /\ s = {<<1,2>>}
+Next == x < 3 /\ (\A <<a, b>> \in s : a + b >= 0) /\ x' = x+1 /\ s' = s \cup {<<x, 1>>}
+Inv == \A <<a, b>> \in s : a + b < 10
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ TcDefT compiles 0 7 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT S
+DS == {<<i, 1>> : i \in 1..2}
+VARIABLE x
+Init == x = 0
+Next == \E <<a, b>> \in S : x' = (a + b) % 5
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT S <- DS
+@@ TcSplit may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == \E e \in {[i \in 1..2 |-> i], [i \in 1..2 |-> 2]} : \E <<a, b>> \in {e} : x' = (a + b) % 5
+@ cfg
+INIT Init
+NEXT Next
+@@ TcSeq compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, t
+Init == x = 0 /\ t = <<1, 2>>
+Next == (\E <<a, b>> \in {t} : x' = (a + b) % 5) /\ t' = [t EXCEPT ![1] = 0]
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeParam compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Up(a) == a' = (a + 1) % 3
+Init == x = 0 /\ y = {1}
+Next == Up(x) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeParam2 compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Up(a) == a' = (a + 1) % 3
+Via(b) == Up(b)
+Init == x = 0 /\ y = {1}
+Next == Via(x) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeLambda compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Do(P(_)) == P(x)
+Init == x = 0 /\ y = {1}
+Next == Do(LAMBDA a : a' = (a + 1) % 3) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeOpArg compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Up(a) == a' = (a + 1) % 3
+Do(P(_)) == P(x)
+Init == x = 0 /\ y = {1}
+Next == Do(Up) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeLet compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == LET Up(a) == a' = (a + 1) % 3 IN Up(x) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeIn compiles 0 10 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Pick(a) == a' \in 0..2
+Init == x = 0 /\ y = {1}
+Next == Pick(x) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeDef compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+z == x
+Up(a) == a' = (a + 1) % 3
+Init == x = 0 /\ y = {1}
+Next == Up(z) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeArg compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Set(a, v) == a = v
+Init == x = 0 /\ y = {1}
+Next == Set(x', (x + 1) % 3) /\ Set(y', y)
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeLetName compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == LET z == x IN z' = (z + 1) % 3 /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeNest compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Up(a) == LET b == a IN b' = (b + 1) % 3
+Init == x = 0 /\ y = {1}
+Next == Up(x) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeUnch compiles 0 6 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Keep(a) == UNCHANGED a
+Init == x \in 0..2 /\ y = {1}
+Next == Keep(x) /\ Keep(<<y>>)
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeSub compiles 0 17 4
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Up(a) == a' \subseteq {1, 2}
+Init == x = 0 /\ y = {1}
+Next == Up(y) /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ PrimeForm compiles 0 4 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Up(a) == a' \in {{i \in SUBSET {1,2} : TRUE}}
+Init == x = 0 /\ y = {}
+Next == Up(y) /\ x' = Cardinality(y)
+Inv == \A i \in y : PrintT(i)
+@ cfg
+INIT Init
+NEXT Next
+@@ CapLet compiles 0 7 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == LET To(b) == x' = b IN (To(1) /\ UNCHANGED y) \/ (To(2) /\ UNCHANGED y)
+@ cfg
+INIT Init
+NEXT Next
+@@ CapLetVal compiles 0 11 4
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == LET s == {x + 1, 0} IN (x' \in s /\ x < 3 /\ UNCHANGED y) \/ (x' = 2 /\ UNCHANGED y)
+@ cfg
+INIT Init
+NEXT Next
+@@ CapEx compiles 0 17 4
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == \E i \in {1, 2} : LET To(b) == x' = b + i IN (To(1) /\ UNCHANGED y) \/ (To(2) /\ UNCHANGED y)
+@ cfg
+INIT Init
+NEXT Next
+@@ CapForm compiles 0 15 7
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == LET To(s) == y' = s IN (To({i \in SUBSET {1,2} : i # {}}) /\ x' = Cardinality(y)) \/ (To({{1}}) /\ UNCHANGED x)
+Inv == \A i \in y : i # {5}
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ PrimeInB compiles 0 10 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Pick(a) == a' \in 0 .. 2
+Init == x = 0 /\ y = {1}
+Next == Pick(x) /\ UNCHANGED y
+@ cfg
+INIT Init
+NEXT Next
+@@ InNatQ compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ({1} \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InNatM may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mt \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InNatI compiles 0 3 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (5 \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InIntQ compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ({1} \in Int)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InIntI compiles 0 3 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (5 \in Int)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InIvlQ compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ({1} \in 1..3)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InIvlM compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mt \in 1..3)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InStrU may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mv \in STRING)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InSeqNU may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mv \in Seq(Nat))
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InBoolS compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ("a" \in BOOLEAN)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InBoolF compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ([i \in {2} |-> 1] \in BOOLEAN)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InSubNS compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ("a" \in SUBSET Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InSubNF compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ([i \in {2} |-> 1] \in SUBSET Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InSubB compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (TRUE \in SUBSET (1..3))
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InSubR compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ([a |-> 1] \in SUBSET (1..3))
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InSubI compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (5 \in SUBSET (1..3))
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InFunNQ compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ({1} \in [{1} -> Nat])
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InFunNM compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mt \in [{1} -> Nat])
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InRecQ compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ({1} \in [a : Nat])
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InRecI compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (5 \in [a : Nat])
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InProdQ compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = ({1} \in Nat \X Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InProdM compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mt \in Nat \X Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InEnumT compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (<<1>> \in {7, 8})
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InEnumU compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mv \in {7, 8})
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InAnyT compiles 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (<<1>> \in {"b"})
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ InAnyU compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv, mt
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mv \in {"b"})
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+CONSTANT mt = A_1
+@@ AmbLazy may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT m
+VARIABLE v
+Init == v = 0
+Next == v = 0 /\ v' = 1
+Inv == IF v = 0 THEN TRUE ELSE
+  LET f == [i \in SUBSET {1}, j \in {1} |-> 0]
+  IN (\E n \in {f, m, <<1>>} : TRUE) /\ f[<<{}, 1, 2>>] = 0
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+CONSTANT m = m
+@@ SelEmptyNum compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Op(a) == 1
+Init == x = 0
+Next == x' = Len(SelectSeq(<<>>, Op))
+@ cfg
+INIT Init
+NEXT Next
+@@ KeyPrintStr may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = <<0, [i \in {0,1} |-> i]>>[Print("key", 1)]
+@ cfg
+INIT Init
+NEXT Next
+@@ OpSum compiles 11 3 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Op(a) == a[1]
+Init == x = 1
+Next == x < 3 /\ x' = Op(<<x>>) + Op([i \in {1,2} |-> 1 \div (2-i)])
+@ cfg
+INIT Init
+NEXT Next
+@@ RecD may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE s
+Init == s = [b |-> 1, a |-> 2]
+Next == s' = s
+Inv == s \in [a : {1}, b : {"bad"}]
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ RegB0 may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0 /\ (TLCSet(1, 3) \/ TLCSet(1, 4))
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ AppNext compiles 0 3 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+Init == x = 1 /\ y = 0
+Next == [i \in {1} |-> y' = i][1] /\ UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+@@ CupLazyPrint may_stop 0 7 3
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = <<0, 1>>
+Next == x' \in ({Print(5,1)} \X {1}) \cup {Print(2, <<3, 3>>)} /\ PrintT(x'[1])
+@ cfg
+INIT Init
+NEXT Next
+@@ FilterConst may_stop 75 0 0
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT S
+VARIABLE x
+Init == x = (1 \in {y \in S : 1 \div y = 1})
+Next == UNCHANGED x
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT S = {0, 1}
+@@ FilterVar compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES s, x
+Init == s = {0, 1} /\ x = FALSE
+Next == UNCHANGED s /\ x' = (1 \in {y \in s : 1 \div y = 1})
+@ cfg
+INIT Init
+NEXT Next
+@@ FilterVarOut compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES s, x
+Init == s = {0, 1} /\ x = FALSE
+Next == UNCHANGED s /\ x' = (5 \in {y \in s : 1 \div y = 1})
+@ cfg
+INIT Init
+NEXT Next
+@@ ModelNatU compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mv \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+@@ ModelIntU compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT mv
+VARIABLE x
+Init == x = FALSE
+Next == x' = (mv \in Int)
+@ cfg
+INIT Init
+NEXT Next
+CONSTANT mv = mv
+@@ NatTrue compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = FALSE
+Next == x' = (TRUE \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+@@ NatStr compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = FALSE
+Next == x' = ("a" \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+@@ NatTup compiles 255 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = FALSE
+Next == x' = (<<1>> \in Nat)
+@ cfg
+INIT Init
+NEXT Next
+@@ Set1 compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE s
+Init == s = 1..3
+Next == s' = s
+Inv == {} \in ((SUBSET s) \cup (SUBSET s))
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Set5 may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE s
+Init == s = 1..10
+Next == s' = s
+Inv == Cardinality({2} \cup {1 : i \in s}) = 2
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ Set20 compiles 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE s
+Init == s = {1, 2, 3}
+Next == s' = s
+Inv == Cardinality({x % 2 : x \in s, y \in s}) = 2
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ SubGuard may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES s
+Init == s = <<>>
+Next == s' = SubSeq((IF (s = <<>>) THEN s ELSE Tail(s)), 1, (IF (0 <= Len((IF (s = <<>>) THEN s ELSE Tail(s)))) THEN 0 ELSE Len((IF (s = <<>>) THEN s ELSE Tail(s)))))
+TypeOK == s \in Seq(0..1) /\ Len(s) <= 2
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+@@ SubGuard2 compiles 0 3 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES s
+Init == s = <<1>>
+Next == s' = SubSeq(s, 1, (IF 0 <= Len(s) THEN 0 ELSE 1))
+@ cfg
+INIT Init
+NEXT Next
+@@ SubGuard3 compiles 0 3 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES s
+Init == s = <<1>>
+Next == s' = IF s = <<>> THEN s ELSE Tail(s)
+@ cfg
+INIT Init
+NEXT Next
+@@ DomE may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES n
+F == [k \in {1} |-> 1 \div n]
+G(m) == [k \in {1} |-> 1 \div m]
+Init == n = 0
+Next == n' = n /\ DOMAIN ([k \in {1} |-> 1 \div n]) # {5}
+@ cfg
+INIT Init
+NEXT Next
+@@ DomIL may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES n
+F == [k \in {1} |-> 1 \div n]
+G(m) == [k \in {1} |-> 1 \div m]
+Init == n = 0
+Next == n' = n
+Inv == 5 \notin DOMAIN ([k \in SUBSET {1} |-> 1 \div n])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ DomQA may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES n
+F == [k \in {1} |-> 1 \div n]
+G(m) == [k \in {1} |-> 1 \div m]
+Init == n = 0
+Next == n' = n /\ \A j \in DOMAIN (G(n)) : j # 5
+@ cfg
+INIT Init
+NEXT Next
+@@ DomIf may_stop 75 1 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES n
+F == [k \in {1} |-> 1 \div n]
+G(m) == [k \in {1} |-> 1 \div m]
+Init == n = 0
+Next == n' = n /\ DOMAIN ((IF n = 0 THEN [k \in {1} |-> 1 \div n] ELSE <<>>)) # {5}
+@ cfg
+INIT Init
+NEXT Next
+@@ DomLet3 may_stop 0 2 1
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES n
+Init == n = 0
+Next == n' = n /\ LET f == [k \in {1,2} |-> 1 \div (k-1)] IN f[2] = 1 /\ DOMAIN f # {5}
+@ cfg
+INIT Init
+NEXT Next
+@@ K0x0 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([b : {"bad"}, a : {1}] = [b : {0}, c : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K0x8 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<[b : {"bad"}, a : {1}]>> # <<[b : {0}, c : {1}]>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K0x16 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[b : {"bad"}, a : {1}]} \subseteq {[b : {0}, c : {1}]})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K0x25 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[b : {"bad"}, a : {1}], 1, [b : {0}, c : {1}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K1x2 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([b : {0}, a : {1, 2}] \subseteq [b : {0}, a : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K1x6 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[b : {0}, a : {1, 2}]} \cup {[b : {0}, a : {1}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K1x10 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[b : {0}, a : {1, 2}]} \ {[b : {0}, a : {1}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K1x14 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([[b : {0}, a : {1, 2}] -> {0}] = [[b : {0}, a : {1}] -> {0}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K1x18 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (UNION {[b : {0}, a : {1, 2}], [b : {0}, a : {1}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K1x24 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (Len(<<[b : {0}, a : {1, 2}], [b : {0}, a : {1}]>>) = 2)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x0 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([b : {0}, a : {1}] = [b : {0}, a : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x4 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([b : {0}, a : {1}] \notin {[b : {0}, a : {1}]})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x8 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<[b : {0}, a : {1}]>> # <<[b : {0}, a : {1}]>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x12 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([b : {0}, a : {1}] \ [b : {0}, a : {1}] = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x16 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[b : {0}, a : {1}]} \subseteq {[b : {0}, a : {1}]})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x21 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\E q \in {[b : {0}, a : {1}]} : q = [b : {0}, a : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K2x23 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([j \in {1,2} |-> IF j = 1 THEN [b : {0}, a : {1}] ELSE [b : {0}, a : {1}]][1] = 3)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ KW2 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+
+Init == x = 0 /\ s = [b : {0}, a : {1}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (\E q \in s : q \in [b : {0}, a : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K3x6 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({{1} \X {2}} \cup {{"a"} \X {2}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K3x14 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{1} \X {2} -> {0}] = [{"a"} \X {2} -> {0}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K3x22 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\A q \in {1} \X {2} : q \in {"a"} \X {2})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K4x2 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{1} -> {2}] \subseteq [{1} -> {"a"}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K4x10 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[{1} -> {2}]} \ {[{1} -> {"a"}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K4x18 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (UNION {[{1} -> {2}], [{1} -> {"a"}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ KW4 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+
+Init == x = 0 /\ s = [{1} -> {2}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (\E q \in s : q \in [{1} -> {"a"}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K5x0 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{1} -> {2}] = [{1} -> {2,3}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K5x4 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{1} -> {2}] \notin {[{1} -> {2,3}]})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K5x8 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<[{1} -> {2}]>> # <<[{1} -> {2,3}]>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K5x12 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{1} -> {2}] \ [{1} -> {2,3}] = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K5x16 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[{1} -> {2}]} \subseteq {[{1} -> {2,3}]})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K5x21 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\E q \in {[{1} -> {2}]} : q = [{1} -> {2,3}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ KW5 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+
+Init == x = 0 /\ s = [{1} -> {2}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (\E q \in s : q \in [{1} -> {2,3}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K6x3 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (SUBSET {1} \in {SUBSET {"a"}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K6x13 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([i \in {1} |-> SUBSET {1}] = [i \in {1} |-> SUBSET {"a"}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K6x21 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\E q \in {SUBSET {1}} : q = SUBSET {"a"})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x0 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (SUBSET {1} = SUBSET {1,2})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x4 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (SUBSET {1} \notin {SUBSET {1,2}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x8 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<SUBSET {1}>> # <<SUBSET {1,2}>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x14 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([SUBSET {1} -> {0}] = [SUBSET {1,2} -> {0}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x18 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (UNION {SUBSET {1}, SUBSET {1,2}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x24 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (Len(<<SUBSET {1}, SUBSET {1,2}>>) = 2)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K7x25 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({SUBSET {1}, 1, SUBSET {1,2}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K8x0 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ((SUBSET {1}) \cup {{2}} = {{1},{2},{}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K8x4 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ((SUBSET {1}) \cup {{2}} \notin {{{1},{2},{}}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K8x8 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<(SUBSET {1}) \cup {{2}}>> # <<{{1},{2},{}}>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K8x14 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([(SUBSET {1}) \cup {{2}} -> {0}] = [{{1},{2},{}} -> {0}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K8x18 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (UNION {(SUBSET {1}) \cup {{2}}, {{1},{2},{}}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K8x22 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\A q \in (SUBSET {1}) \cup {{2}} : q \in {{1},{2},{}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ KX8 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+
+Init == x = 0 /\ s \in {(SUBSET {1}) \cup {{2}}}
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (s \in {{{1},{2},{}}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K9x5 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({{1}} = {{"a"}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K9x13 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([i \in {1} |-> {1}] = [i \in {1} |-> {"a"}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K9x21 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\E q \in {{1}} : q = {"a"})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x2 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([a : {}] \subseteq {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x6 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[a : {}]} \cup {{}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x10 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[a : {}]} \ {{}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x14 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([[a : {}] -> {0}] = [{} -> {0}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x18 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (UNION {[a : {}], {}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x22 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (\A q \in [a : {}] : q \in {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K10x25 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[a : {}], 1, {}} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K11x2 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([a : {}] \subseteq [b : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K11x6 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[a : {}]} \cup {[b : {1}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K11x10 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[a : {}]} \ {[b : {1}]} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K11x15 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (Cardinality({[a : {}], [b : {1}]}) = 1)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K11x19 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ((CHOOSE q \in {[a : {}]} : TRUE) = [b : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ KV11 may_stop 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+
+Init == x = 0 /\ s = [a : {}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (s = [b : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K12x0 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{} -> {1}] = {<<>>})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K12x4 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{} -> {1}] \notin {{<<>>}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K12x8 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<[{} -> {1}]>> # <<{<<>>}>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K12x12 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([{} -> {1}] \ {<<>>} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K12x16 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({[{} -> {1}]} \subseteq {{<<>>}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K12x20 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([i \in {[{} -> {1}]} |-> 1][{<<>>}] = 1)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x0 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({1} \X {} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x4 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({1} \X {} \notin {{}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x8 compiles 12 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (<<{1} \X {}>> # <<{}>>)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x12 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({1} \X {} \ {} = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x16 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({{1} \X {}} \subseteq {{}})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x20 compiles 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([i \in {{1} \X {}} |-> 1][{}] = 1)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K13x23 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ([j \in {1,2} |-> IF j = 1 THEN {1} \X {} ELSE {}][1] = 3)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K14x3 may_stop 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (Seq({1}) \in {Seq({1})})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K14x11 may_stop 76 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ (Seq({1}) \cap Seq({1}) = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ K14x19 may_stop 0 2 2
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ((CHOOSE q \in {Seq({1})} : TRUE) = Seq({1}))
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ KW14 may_stop 75 1 0
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, s
+
+Init == x = 0 /\ s = Seq({1})
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (\E q \in s : q \in Seq({1}))
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ EmptySet0 compiles 0 2 2
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = [a : {}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (s = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ EmptySet1 compiles 12 2 2
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = [a : {}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (s = [b : {1}])
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ EmptySet2 compiles 0 2 2
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = [{1} -> {}]
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (s = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ EmptySet3 compiles 0 2 2
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = {} \X {1}
+Next == x = 0 /\ x' = 1 /\ s' = s
+Inv == x = 0 \/ (s = {})
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+@@ Grow40 compiles 0 1641 41
+EXTENDS Naturals
+VARIABLE s
+Init == s = {}
+Next == \E e \in 1..40 : s' = {e}
+@ cfg
+INIT Init
+NEXT Next
+@@ FoldApartKeys compiles 0 8 4
+EXTENDS Naturals, Functions, SequencesExt
+VARIABLE f
+Init == f \in [{5, 2} -> {1, 2}]
+Next == UNCHANGED f
+Op(e, a) == a * 10 + e
+Inv == /\ FoldFunction(Op, 0, f) = f[2] * 10 + f[5]
+       /\ FoldSeq(Op, 0, f) = f[2] * 10 + f[5]
+       /\ FoldFunctionOnSet(Op, 0, f, {5, 2}) = f[2] * 10 + f[5]
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ FoldBagAnyOrder compiles 0 8 4
+EXTENDS Naturals, BagsExt
+VARIABLE b
+Init == b \in [{2, 3} -> 1..2]
+Next == UNCHANGED b
+Inv == FoldBag(LAMBDA a, k : a * k, 1, b) # 5
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+@@ JoinPastStored compiles 0 4 4
+EXTENDS Naturals, Sequences
+VARIABLE q
+Init == q = <<>>
+Next == Len(q) < 3 /\ q' = Append(q, Len(q) + 1)
+Inv == Len(q \o q \o q) = 3 * Len(q)
+@ cfg
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE

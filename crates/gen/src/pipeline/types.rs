@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 
-use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
+use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::meta::ChecksRefusal;
@@ -162,6 +162,31 @@ pub enum DeclineReason {
     UncompiledTemporal { name: String },
 }
 
+impl DeclineReason {
+    /// The source expression the decline is about, where it names one
+    pub fn expr(&self) -> Option<ExprId> {
+        match self {
+            Self::IdentitySensitive { expr, .. }
+            | Self::ResourceLimit { expr, .. }
+            | Self::UnboundedSet { expr, .. } => *expr,
+            Self::Expansion(_)
+            | Self::Budget { .. }
+            | Self::InitialEvaluation
+            | Self::IntegerWidth
+            | Self::StateArithmetic
+            | Self::Encoding { .. }
+            | Self::StartupAdmission { .. }
+            | Self::UnsupportedEffect { .. }
+            | Self::UnboundedRecursion { .. }
+            | Self::InternedHandle { .. }
+            | Self::LayoutLimit { .. }
+            | Self::UnsupportedFeature { .. }
+            | Self::DeviceLiveness(_)
+            | Self::UncompiledTemporal { .. } => None,
+        }
+    }
+}
+
 impl From<BudgetExceeded> for DeclineReason {
     fn from(e: BudgetExceeded) -> Self {
         Self::Expansion(e)
@@ -232,47 +257,6 @@ impl fmt::Display for DeclineReason {
 
 impl std::error::Error for DeclineReason {}
 
-/// Semantic classification of an expression or operator (Class A/B/C/D)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ExprClass {
-    /// Class A: value-determined and total within its proved sorts
-    ValuePure,
-    /// Class B: value-determined with explicit ordered TLA+ runtime checks
-    ValueFault,
-    /// Class C: depends on TLC Java class, insertion order, normalization history, or lazy
-    /// cache identity; never compiled
-    IdentitySensitive,
-    /// Class D: performs observable host or register effects; CPU-only under capability grant
-    Effectful,
-}
-
-impl ExprClass {
-    /// Monotone join of two expression classes
-    pub const fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::IdentitySensitive, _) | (_, Self::IdentitySensitive) => Self::IdentitySensitive,
-            (Self::Effectful, _) | (_, Self::Effectful) => Self::Effectful,
-            (Self::ValueFault, _) | (_, Self::ValueFault) => Self::ValueFault,
-            (Self::ValuePure, Self::ValuePure) => Self::ValuePure,
-        }
-    }
-}
-
-/// How an operator's call-graph strongly connected component is handled
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RecursionKind {
-    /// Not part of any call cycle
-    NonRecursive,
-    /// Static call depth is bounded by known canonical arguments
-    BoundedStatic,
-    /// Matches a proven tail/accumulator loop or fold lowering shape
-    LoopFoldable,
-    /// Recursive function over a finite domain computed in dependency order
-    FiniteDomain,
-    /// Cycle cannot be lowered cleanly; must decline to `warpspec-interp`
-    Unsupported,
-}
-
 /// Summary of Class D effects reachable from an expression or operator
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EffectSummary {
@@ -309,59 +293,6 @@ impl EffectSummary {
             unknown_call: self.unknown_call || other.unknown_call,
         }
     }
-}
-
-/// What the analysis proved about one operator. An operator nothing the search evaluates
-/// reached has no proof, so no caller can read its missing summary as "no effects"
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpFacts {
-    /// Startup computed the definition, so the search only reads its value
-    Kept,
-    /// The solve reached the body and proved its class and effects
-    Solved {
-        class: ExprClass,
-        effects: EffectSummary,
-    },
-    /// Nothing the search evaluates reached the body, so nothing is proven of it
-    Unsolved,
-}
-
-impl OpFacts {
-    /// The operator's proven class, none where no proof covers it
-    pub fn class(self) -> Option<ExprClass> {
-        match self {
-            OpFacts::Kept => Some(ExprClass::ValuePure),
-            OpFacts::Solved { class, .. } => Some(class),
-            OpFacts::Unsolved => None,
-        }
-    }
-
-    /// The effects the search may perform evaluating the operator, none where no proof
-    /// covers it
-    pub fn effects(self) -> Option<EffectSummary> {
-        match self {
-            OpFacts::Kept => Some(EffectSummary::default()),
-            OpFacts::Solved { effects, .. } => Some(effects),
-            OpFacts::Unsolved => None,
-        }
-    }
-}
-
-/// Immutable output of static semantic analysis over `CompilerInput`
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Analysis {
-    /// What the analysis proved of each operator, indexed by `OpId`
-    pub op_facts: Vec<OpFacts>,
-    /// Recursion classification of each operator, indexed by `OpId`
-    pub op_recursion: Vec<RecursionKind>,
-    /// Call-graph strongly connected components in reverse topological order
-    pub sccs: Vec<Vec<OpId>>,
-    /// Per-expression semantic classification for reachable expressions
-    pub expr_classes: BTreeMap<ExprId, ExprClass>,
-    /// Whether any reachable search expression performs Class D runtime effects
-    pub uses_runtime_effects: bool,
-    /// Whether the analyzed program has zero host effects and satisfies GPU admissibility
-    pub gpu_eligible: bool,
 }
 
 /// Checked bit-width newtype preventing silent `u32` wrap or overflow in layout calculations
@@ -427,7 +358,7 @@ impl Width {
 
 /// Mathematical value sort inferred by abstract interpretation (distinct from [`Bounds`] and
 /// [`VarRepr`])
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Sort {
     /// Uninhabited / not yet constrained
     Bottom,
@@ -570,7 +501,7 @@ pub struct TempId(pub u32);
 pub struct FaultSiteId(pub u32);
 
 /// Residual or constant value manipulated by the specializer
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CoreVal {
     Static(CanonValue),
     Dynamic(TempId, Sort),
@@ -580,8 +511,90 @@ pub enum CoreVal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultSite {
     pub id: FaultSiteId,
-    pub fault: FaultKind,
+    pub cause: SiteCause,
     pub label: String,
+    pub expr: Option<ExprId>,
+}
+
+/// What reaching a [`FaultSite`] means
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteCause {
+    /// TLC raises this error here
+    Fault(FaultKind),
+    /// The compiled model does not know TLC's answer past here, so the run stops without one
+    Trap {
+        reason: TrapReason,
+        /// The check stage the point belongs to
+        stage: FaultStage,
+    },
+}
+
+impl FaultSite {
+    /// The fault a run reports for a stop here: a trap's is the engine's own limit, which no
+    /// report takes for an error of the model
+    pub fn fault(&self) -> FaultKind {
+        match self.cause {
+            SiteCause::Fault(fault) => fault,
+            SiteCause::Trap { stage, .. } => FaultKind::new(FaultCause::EncodingLimit, stage),
+        }
+    }
+}
+
+/// Why a compiled model stops at a point rather than go on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrapReason {
+    /// A construct the compiler does not lower
+    Unsupported,
+    /// A result that depends on the order TLC lists a set in, which its Java form decides
+    SetOrder,
+    /// A set TLC may refuse to build under its `-maxSetSize`
+    SetCharge,
+    /// Values of kinds TLC compares only by their Java class
+    MixedKinds,
+    /// A value outside the values a stored set can hold
+    OutsideUniverse,
+    /// More entries than a register or a stored form holds
+    Capacity,
+    /// An integer interval wider than its register
+    IntervalRoom,
+    /// Recursion deeper than the compiled levels
+    RecursionDepth,
+}
+
+impl TrapReason {
+    /// The reason a path the compiler declines for `reason` stops a run that takes it, none
+    /// for a decline that is about the whole check
+    pub fn of(reason: &DeclineReason) -> Option<Self> {
+        Some(match reason {
+            DeclineReason::IdentitySensitive { .. } => Self::SetOrder,
+            DeclineReason::UnboundedSet { .. } => Self::SetCharge,
+            DeclineReason::UnsupportedFeature { .. } => Self::Unsupported,
+            DeclineReason::ResourceLimit { .. }
+            | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::IntegerWidth => Self::Capacity,
+            DeclineReason::UnboundedRecursion { .. } => Self::RecursionDepth,
+            DeclineReason::Expansion(_)
+            | DeclineReason::Budget { .. }
+            | DeclineReason::InitialEvaluation
+            | DeclineReason::StateArithmetic
+            | DeclineReason::Encoding { .. }
+            | DeclineReason::StartupAdmission { .. }
+            | DeclineReason::UnsupportedEffect { .. }
+            | DeclineReason::InternedHandle { .. }
+            | DeclineReason::DeviceLiveness(_)
+            | DeclineReason::UncompiledTemporal { .. } => return None,
+        })
+    }
+}
+
+/// A point of a compiled model that stops a run reaching it without an answer
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trap {
+    /// Why the run stops there
+    pub reason: TrapReason,
+    /// What the compiler could not decide
+    pub label: String,
+    /// The source expression the point belongs to
     pub expr: Option<ExprId>,
 }
 
@@ -623,7 +636,7 @@ pub enum CoreBinOp {
 }
 
 /// A set combination on normalized operands
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SetOp {
     Union,
     Intersect,
@@ -631,7 +644,7 @@ pub enum SetOp {
 }
 
 /// How a bounded set collects results in TLC enumeration order
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Collect {
     /// Retain the single bound member when the body is true
     Filter,
@@ -640,7 +653,7 @@ pub enum Collect {
 }
 
 /// A producer of canonical members, separate from the capacity of a stored state
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SetSource {
     /// All operands in source order, including repetitions
     Listed(Vec<CoreVal>),
@@ -659,7 +672,7 @@ pub enum SetSource {
 }
 
 /// Maximum live entries of a temporary, independent of the member universe
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SetExpr {
     /// Bound on the distinct result count
     pub capacity: u32,
@@ -668,7 +681,7 @@ pub struct SetExpr {
 }
 
 /// ANF expression node over [`CoreVal`] operands
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CoreExpr {
     Val(CoreVal),
     ReadVar(VarId),
@@ -699,10 +712,69 @@ pub enum CoreExpr {
         key: CanonValue,
         value: CoreVal,
     },
-    InternOp {
-        op: String,
-        args: Vec<CoreVal>,
+    /// `value` in the sort of the temporary it is bound to, where one of the two holds values
+    /// of varying shape: a run stops at `site` on a value the sort has none for
+    Convert {
+        value: CoreVal,
+        site: FaultSiteId,
     },
+    /// `op` on whole values of varying shape, which a run stops at `site` where it fails
+    Arena {
+        op: ArenaOp,
+        args: Vec<CoreVal>,
+        site: FaultSiteId,
+    },
+}
+
+/// An operation the run's arena computes as TLC does on whole canonical values of any kinds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArenaOp {
+    Eq,
+    /// Membership of the first operand in the second
+    In,
+    SubsetEq,
+    Combine(SetOp),
+    Flatten,
+    Power,
+    Card,
+    /// The first member of a set in TLC's order, which an empty one fails to give
+    First,
+    Domain,
+    Len,
+    Head,
+    Tail,
+    Append,
+    Concat,
+    /// `SubSeq`, whose bounds are integers in registers
+    SubSeq,
+    Apply,
+    Except,
+    /// `x :> y`
+    Single,
+    /// `f @@ g`
+    Merge,
+}
+
+impl ArenaOp {
+    /// The sorts of the operands and of the result
+    pub fn sorts(self) -> (&'static [Sort], Sort) {
+        const ANY: Sort = Sort::Dynamic;
+        match self {
+            Self::Eq | Self::In | Self::SubsetEq => (&[ANY, ANY], Sort::Bool),
+            Self::Card | Self::Len => (&[ANY], Sort::Int),
+            Self::Flatten | Self::Power | Self::First | Self::Domain | Self::Head | Self::Tail => {
+                (&[ANY], ANY)
+            }
+            Self::Combine(_)
+            | Self::Append
+            | Self::Concat
+            | Self::Apply
+            | Self::Single
+            | Self::Merge => (&[ANY, ANY], ANY),
+            Self::Except => (&[ANY, ANY, ANY], ANY),
+            Self::SubSeq => (&[ANY, Sort::Int, Sort::Int], ANY),
+        }
+    }
 }
 
 /// Verified LIR artifact distinguishing verdict-ready models from probes at the type level
@@ -723,6 +795,7 @@ pub struct CompiledPackage {
     request: CompileRequest,
     plan: LayoutPlan,
     decoder: Layout,
+    traps: Vec<Trap>,
     arena: Option<std::sync::Arc<RunArena>>,
 }
 
@@ -747,6 +820,7 @@ impl CompiledPackage {
         request: CompileRequest,
         plan: LayoutPlan,
         decoder: Layout,
+        traps: Vec<Trap>,
     ) -> Result<Self, LowerError> {
         let (module, purpose) = match &artifact {
             CompiledArtifact::Verdict(m) => (m.module(), ModelPurpose::VerdictReady),
@@ -793,11 +867,18 @@ impl CompiledPackage {
             startup,
             artifact_id,
             decoder,
+            traps,
             arena: None,
             artifact,
             request,
             plan,
         })
+    }
+
+    /// Every point at which a run of the model stops without an answer because the compiler
+    /// could not vouch for what follows, apart from the checks each store and register makes
+    pub fn traps(&self) -> &[Trap] {
+        &self.traps
     }
 
     /// Resolve a handle only against the installed arena of this run
@@ -947,8 +1028,7 @@ mod tests {
 
     use super::{
         CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, DeclineReason,
-        EffectGrant, EffectSummary, ExprClass, LayoutPlan, LowerError, ProbePlatform, StateSchema,
-        Width,
+        EffectGrant, EffectSummary, LayoutPlan, LowerError, ProbePlatform, StateSchema, Width,
     };
     use crate::fixtures::width;
 
@@ -986,6 +1066,7 @@ mod tests {
                 CompileRequest::verdict(target),
                 plan.clone(),
                 decoder.clone(),
+                Vec::new(),
             )
         };
         for target in [
@@ -1021,6 +1102,7 @@ mod tests {
                 CompileRequest::probe(ProbePlatform::Cpu),
                 plan.clone(),
                 decoder.clone(),
+                Vec::new(),
             ),
             CompiledPackage::new(
                 super::StartupIdentity {
@@ -1031,6 +1113,7 @@ mod tests {
                 CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
                 plan.clone(),
                 decoder.clone(),
+                Vec::new(),
             ),
         ];
         let whys: Vec<String> = mismatched
@@ -1046,22 +1129,6 @@ mod tests {
                 "a VerdictReady module under a request for Probe",
                 "a Probe module under a request for VerdictReady",
             ]
-        );
-    }
-
-    #[test]
-    fn expr_class_join_is_monotone_and_identity_absorbs() {
-        assert_eq!(
-            ExprClass::ValuePure.join(ExprClass::ValueFault),
-            ExprClass::ValueFault
-        );
-        assert_eq!(
-            ExprClass::ValueFault.join(ExprClass::Effectful),
-            ExprClass::Effectful
-        );
-        assert_eq!(
-            ExprClass::Effectful.join(ExprClass::IdentitySensitive),
-            ExprClass::IdentitySensitive
         );
     }
 

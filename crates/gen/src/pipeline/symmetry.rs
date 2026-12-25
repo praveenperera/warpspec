@@ -7,11 +7,10 @@
 //! group's images, and the lowering reads each member's images from the table
 //! [`Group::table`] gives, so no pass restates which values move or where to
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::startup::CompilerInput;
-use warpspec_value::canon::{CanonValue, CheckError, Node, OpError, Tree};
+use warpspec_value::canon::{CanonValue, Node, OpError, Tree};
 
 use crate::pipeline::types::DeclineReason;
 
@@ -45,11 +44,6 @@ fn identity(why: String) -> DeclineReason {
         expr: None,
         why,
     }
-}
-
-/// What TLC's order on two images of one state says of a check that needs it
-fn incomparable(e: CheckError) -> DeclineReason {
-    identity(format!("a SYMMETRY whose images TLC compares: {e}"))
 }
 
 fn unbuilt(e: OpError) -> DeclineReason {
@@ -184,31 +178,20 @@ impl Group {
         }
     }
 
-    /// Whether some member gives `v` another value
-    pub fn moves(&self, v: &CanonValue, tree: &Tree) -> Result<bool, DeclineReason> {
-        if !self.touches(v) {
-            return Ok(false);
-        }
-        for &k in &self.generators {
-            if self.image(k, v, tree)? != *v {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// `values` with every image of each, in the order they are met, stopping once there are
-    /// more than `limit`
+    /// `values` with every image of each, in the order they are met, none past `limit` of them
     pub fn close(
         &self,
         values: Vec<CanonValue>,
         limit: usize,
         tree: &Tree,
-    ) -> Result<Vec<CanonValue>, DeclineReason> {
+    ) -> Result<Option<Vec<CanonValue>>, DeclineReason> {
         let mut seen: HashSet<CanonValue> = values.iter().cloned().collect();
         let mut out = values;
         let mut next = 0;
-        while next < out.len() && out.len() <= limit {
+        while next < out.len() {
+            if out.len() > limit {
+                return Ok(None);
+            }
             for &k in &self.generators {
                 let image = self.image(k, &out[next], tree)?;
                 if seen.insert(image.clone()) {
@@ -217,53 +200,12 @@ impl Group {
             }
             next += 1;
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
-    /// The least image of the state `values` in TLC's order, its first variable deciding
-    /// first (`TLCStateMut.fingerPrint`); declined where TLC does not order two images
-    pub fn least(
-        &self,
-        values: &[CanonValue],
-        tree: &Tree,
-    ) -> Result<Vec<CanonValue>, DeclineReason> {
-        let mut least = values.to_vec();
-        for k in 0..self.members.len() {
-            let image = values
-                .iter()
-                .map(|v| self.image(k, v, tree))
-                .collect::<Result<Vec<_>, _>>()?;
-            for (x, y) in image.iter().zip(&least) {
-                match tree.cmp(x, y).map_err(incomparable)? {
-                    Ordering::Equal => {}
-                    Ordering::Greater => break,
-                    Ordering::Less => {
-                        least = image;
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(least)
-    }
-
-    /// Whether TLC orders every two images of each of `values`, whichever variable or member
-    /// it compares first
-    pub fn orders(&self, values: &[CanonValue], tree: &Tree) -> Result<bool, DeclineReason> {
-        let mut seen: HashSet<CanonValue> = HashSet::new();
-        for v in values {
-            if seen.contains(v) {
-                continue;
-            }
-            let orbit = self.close(vec![v.clone()], usize::MAX, tree)?;
-            for (i, x) in orbit.iter().enumerate() {
-                if orbit[..i].iter().any(|y| tree.cmp(x, y).is_err()) {
-                    return Ok(false);
-                }
-            }
-            seen.extend(orbit);
-        }
-        Ok(true)
+    /// Whether some member gives a value of `values` another value
+    pub fn moves(&self, values: &[CanonValue]) -> bool {
+        values.iter().any(|v| self.touches(v))
     }
 
     /// Whether `values` holds every image of each of its values
@@ -279,12 +221,12 @@ impl Group {
         Ok(true)
     }
 
-    /// The position in `universe` each of its model values goes to, member by member
-    pub fn table(&self, universe: &[CanonValue]) -> Result<Vec<u32>, DeclineReason> {
+    /// The position in `universe` each of its values goes to, member by member
+    pub fn table(&self, universe: &[CanonValue], tree: &Tree) -> Result<Vec<u32>, DeclineReason> {
         let n = self.members.len().saturating_mul(universe.len());
         if n > MAX_TABLE {
             return Err(unsupported(format!(
-                "a SYMMETRY of {} permutations of {} model values, too large a table to compile",
+                "a SYMMETRY of {} permutations of {} values, too large a table to compile",
                 self.members.len() + 1,
                 universe.len()
             )));
@@ -294,9 +236,9 @@ impl Group {
         let mut out = Vec::with_capacity(n);
         for k in 0..self.members.len() {
             for v in universe {
-                let Some(&j) = at.get(&self.atom(k, v)) else {
+                let Some(&j) = at.get(&self.image(k, v, tree)?) else {
                     return Err(unsupported(format!(
-                        "a SYMMETRY that maps {v} outside the model values the state holds"
+                        "a SYMMETRY that maps {v} outside the values the state holds"
                     )));
                 };
                 out.push(j as u32);
@@ -339,22 +281,6 @@ fn generators(members: &[Member], atoms: usize) -> Result<Vec<usize>, DeclineRea
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::{Group, HashMap};
-    use warpspec_value::canon::CanonValue;
-
-    /// The group that swaps the model values `a` and `b`
-    pub(crate) fn swap(a: &CanonValue, b: &CanonValue) -> Group {
-        Group {
-            atoms: vec![a.clone(), b.clone()],
-            at: HashMap::from([(a.clone(), 0), (b.clone(), 1)]),
-            members: vec![[1, 0].into()],
-            generators: vec![0],
-        }
-    }
 }
 
 #[cfg(test)]

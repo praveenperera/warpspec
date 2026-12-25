@@ -230,14 +230,15 @@ Next == f' = [f EXCEPT !["node-1"] = 1]"#,
 fn sequence_and_sparse_set_layouts_decode_and_emit_rust_runners() {
     let p = Fixture::load(
         "SeqSparse",
-        "---- MODULE SeqSparse ----\n\
-         EXTENDS Naturals, Sequences\n\
-         VARIABLES q, s, f\n\
-         Init == q = <<1, 2>> /\\ s = {1, 2} /\\ f = [k \\in {1, 2} |-> k]\n\
-         Next == /\\ Len(q) < 3 /\\ q' = Append(q, 3)\n\
-                 /\\ s' = IF 65 \\in s THEN s ELSE s \\cup {65}\n\
-                 /\\ f' = f\n\
-         ====\n",
+        r#"---- MODULE SeqSparse ----
+EXTENDS Naturals, Sequences
+VARIABLES q, s, f
+Init == q = <<1, 2>> /\ s = {1, 2} /\ f = [k \in {1, 2} |-> k]
+Next == /\ Len(q) < 3 /\ q' = Append(q, 3)
+        /\ s' = IF 65 \in s THEN s ELSE s \cup {65}
+        /\ f' = f
+====
+"#,
         "INIT Init\nNEXT Next\n",
     )
     .unwrap()

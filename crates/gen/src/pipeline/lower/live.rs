@@ -11,18 +11,24 @@
 //! `[][A]_v` PROPERTY one it evaluates on the steps Next generates and never on the
 //! stuttering step the liveness pass adds. The fault functions replay one atom and answer its
 //! fault code
+//!
+//! An atom several places test is a function of its own ([`Atoms::functions`]), as an
+//! `ENABLED` or a step of Next walks the whole of its action
 
 use std::collections::BTreeMap;
 
-use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
+use warpspec_lir::build::{
+    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
+};
 use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
 
+use super::rep::may_stop;
 use super::stop::{LR, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
 use super::{U32, words_ty};
-use crate::pipeline::core_ir::{Block, LiveProgram, StateValue, block_raises};
+use crate::pipeline::core_ir::{Block, LiveProgram, StateValue};
 
 /// One evaluation of `live_state` that can stop it
 enum Step<'a> {
@@ -31,6 +37,11 @@ enum Step<'a> {
     /// A tableau node's literals, tested while they hold, up to the last that can stop
     Node(&'a [u32]),
 }
+
+/// Set beside the truth value in what a state atom's function answers, and in no fault code,
+/// which it answers where the evaluation stops
+const DECIDED: u32 = 1 << 31;
+const _: () = assert!(warpspec_abi::FAULT_VALID_MASK & DECIDED == 0);
 
 /// The atom a literal `atom << 1 | positive` tests
 fn atom_of(lit: u32) -> usize {
@@ -63,7 +74,7 @@ impl<'m> Atoms<'m> {
         let mut stops: Vec<bool> = Vec::with_capacity(live.state.len());
         for atom in &live.state {
             stops.push(match &atom.value {
-                StateValue::Eval(e) => can_stop(l, &e.body),
+                StateValue::Eval(e) => may_stop(&e.body, l.u),
                 StateValue::Compound(c) => c.parts.iter().any(|p| stops[atom_of(*p)]),
             });
         }
@@ -73,6 +84,107 @@ impl<'m> Atoms<'m> {
             schedule,
             stops,
         }
+    }
+
+    /// Whether state atom `k` is a function: one that is evaluated and that several places test
+    fn is_function(&self, k: usize) -> bool {
+        let guards = || self.live.step.iter().any(|a| a.guard == Some(k));
+        matches!(self.live.state[k].value, StateValue::Eval(_)) && (self.stops[k] || guards())
+    }
+
+    /// Whether step atom `k` is a function: one several places test, or, in a program too large
+    /// to write in place, any
+    fn step_is_function(&self, k: usize) -> bool {
+        self.step_stops(k) || self.l.codecs.pass() == Pass::Value
+    }
+
+    /// Whether evaluating step atom `k` can stop, which several places then test
+    fn step_stops(&self, k: usize) -> bool {
+        may_stop(&self.live.step[k].eval.body, self.l.u)
+    }
+
+    /// Defines the functions of the atoms several places test
+    fn functions(&self, out: &mut ModuleBuilder, words: u64) -> LR<()> {
+        for (k, atom) in self.live.state.iter().enumerate() {
+            if let StateValue::Eval(e) = &atom.value
+                && self.is_function(k)
+            {
+                self.function(out, state_atom(k), &e.body, false, words)?;
+            }
+        }
+        for (k, atom) in self.live.step.iter().enumerate() {
+            if self.step_is_function(k) {
+                self.function(out, step_atom(k), &atom.eval.body, true, words)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Defines the function `name` answering what [`Self::called`] reads of an atom's `body` on
+    /// a state, or on an `edge`
+    fn function(
+        &self,
+        out: &mut ModuleBuilder,
+        name: String,
+        body: &Block,
+        edge: bool,
+        words: u64,
+    ) -> LR<()> {
+        carry(|held| {
+            out.func(name, U32, false, |f| {
+                let pass = self.l.codecs.pass();
+                let s = f.param("s", words_ty(words), pass)?;
+                let t = match edge {
+                    true => Some(f.param("t", words_ty(words), pass)?),
+                    false => None,
+                };
+                let mut b = f.body();
+                let mut cx = Ctx::new(self.l, Role::Fault, s, t, None);
+                held.hold(cx.truth(&mut b, body, &|b, x| {
+                    let (no, yes) = (StagedVal::u32(DECIDED), StagedVal::u32(DECIDED | 1));
+                    b.ret(StagedVal::select(x, yes, no)?)
+                }))
+            })
+        })
+    }
+
+    /// Calls the function of state atom `k` on `s`, handing its truth value to `then` and the
+    /// fault code to `stop` where the evaluation stops
+    fn call(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        k: usize,
+        stop: &dyn Fn(StagedVal) -> StagedVal,
+        then: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
+    ) -> LR<()> {
+        let answer = b.call(&state_atom(k), vec![StagedArg::local_ref(s)])?;
+        self.called(b, answer, self.stops[k], stop, then)
+    }
+
+    /// Reads what an atom's function answered, a fault code only where it `stops`
+    fn called(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        answer: StagedVal,
+        stops: bool,
+        stop: &dyn Fn(StagedVal) -> StagedVal,
+        then: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
+    ) -> LR<()> {
+        let answer = b.let_val("atom", answer)?;
+        if stops {
+            let decided = answer.get().bit_and(StagedVal::u32(DECIDED))?;
+            b.guard(decided.ne(StagedVal::u32(0))?, |b| {
+                b.ret(stop(answer.get()))
+            })?;
+        }
+        Ok(then(
+            b,
+            answer
+                .get()
+                .bit_and(StagedVal::u32(1))?
+                .ne(StagedVal::u32(0))?,
+        )?)
     }
 
     fn solutions(&self) -> &'m [TemporalSolution] {
@@ -155,6 +267,12 @@ impl<'m> Atoms<'m> {
         k: usize,
     ) -> LR<()> {
         match &self.live.state[k].value {
+            StateValue::Eval(_) if self.is_function(k) => {
+                let stopped = code(k)?;
+                self.call(b, s, k, &|_| StagedVal::u32(stopped), &|b, x| {
+                    set_bit(b, bits, k, x)
+                })
+            }
             StateValue::Eval(e) => {
                 let mut cx = Ctx::new(self.l, Role::Atom(code(k)?), s.clone(), None, None);
                 carry(|held| {
@@ -316,13 +434,12 @@ impl<'m> Atoms<'m> {
         let Some(guard) = self.live.step[k].guard else {
             return Ok(None);
         };
-        let Some(StateValue::Eval(e)) = self.live.state.get(guard).map(|a| &a.value) else {
+        let Some(StateValue::Eval(_)) = self.live.state.get(guard).map(|a| &a.value) else {
             return bug("a step atom guarded by no ENABLED");
         };
         let holds = b.let_val("holds", StagedVal::bool(false))?;
-        let mut cx = Ctx::new(self.l, role, s.clone(), None, None);
-        carry(|held| {
-            b.block(|b| held.hold(cx.truth(b, &e.body, &|b, x| b.assign_local(&holds, x))))
+        self.call(b, s, guard, &|fault| stopped(role, fault), &|b, x| {
+            b.assign_local(&holds, x)
         })?;
         Ok(Some(holds))
     }
@@ -337,6 +454,17 @@ impl<'m> Atoms<'m> {
         then: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
     ) -> LR<()> {
         let run = |b: &mut BlockBuilder<'_, '_>| {
+            if self.step_is_function(k) {
+                let args = [&edge.s, &edge.t].map(StagedArg::local_ref);
+                let answer = b.call(&step_atom(k), args.into())?;
+                return self.called(
+                    b,
+                    answer,
+                    self.step_stops(k),
+                    &|fault| stopped(role, fault),
+                    then,
+                );
+            }
             let t = Some(edge.t.clone());
             let mut cx = Ctx::new(self.l, role, edge.s.clone(), t, None);
             cx.truth(b, &self.live.step[k].eval.body, then)
@@ -422,9 +550,22 @@ struct Edge {
     t: StagedLocal,
 }
 
-/// Whether evaluating `body` can stop: at a check, or where an interned value's arena is full
-fn can_stop(l: &Lowering<'_>, body: &Block) -> bool {
-    l.u.seed.is_some() || block_raises(body)
+/// The name of the function of state atom `k`
+fn state_atom(k: usize) -> String {
+    format!("state_atom_{k}")
+}
+
+/// The name of the function of step atom `k`
+fn step_atom(k: usize) -> String {
+    format!("step_atom_{k}")
+}
+
+/// What a walk in `role` answers where an atom's function stopped at `fault`
+fn stopped(role: Role, fault: StagedVal) -> StagedVal {
+    match role {
+        Role::Atom(code) => StagedVal::u32(code),
+        _ => fault,
+    }
 }
 
 fn num(x: usize) -> Table {
@@ -473,6 +614,7 @@ pub fn build(
     words: u64,
 ) -> LR<()> {
     let atoms = Atoms::new(l, live, schedule);
+    atoms.functions(out, words)?;
     let (ns, ne) = (live.state.len(), live.step.len());
     let view = l.view.is_some();
     let bit_words = |n: usize| words_ty((n as u64).div_ceil(64).max(1));
@@ -528,7 +670,7 @@ pub fn build(
                 let mut b = f.body();
                 let edge = Edge { s, t };
                 for k in atoms.live.first_action..ne {
-                    if can_stop(l, &atoms.live.step[k].eval.body) {
+                    if atoms.step_stops(k) {
                         held.hold(atoms.step(&mut b, &edge, Role::Fault, k, &|_, _| Ok(())))?;
                     }
                 }
@@ -541,23 +683,16 @@ pub fn build(
                 let mut b = f.body();
                 let edge = Edge { s, t };
                 let at = |i: usize| BuildResult::Ok(StagedVal::u32(held.hold(code(i))? - 1));
-                for (i, atom) in atoms.live.state.iter().enumerate() {
+                for i in 0..ns {
                     // a compound's error is one of its parts'
-                    let StateValue::Eval(e) = &atom.value else {
-                        continue;
-                    };
-                    if !atoms.stops[i] {
+                    if !atoms.stops[i] || !atoms.is_function(i) {
                         continue;
                     }
                     b.if_then(k.get().eq(at(i)?)?, |b| {
-                        let mut cx = Ctx::new(l, Role::Fault, edge.s.clone(), None, None);
-                        held.hold(cx.truth(b, &e.body, &|_, _| Ok(())))
+                        held.hold(atoms.call(b, &edge.s, i, &|fault| fault, &|_, _| Ok(())))
                     })?;
                 }
-                for (i, atom) in atoms.live.step.iter().enumerate() {
-                    if !can_stop(l, &atom.eval.body) {
-                        continue;
-                    }
+                for i in (0..ne).filter(|&i| atoms.step_stops(i)) {
                     b.if_then(k.get().eq(at(ns + i)?)?, |b| {
                         held.hold(atoms.step(b, &edge, Role::Fault, i, &|_, _| Ok(())))
                     })?;
@@ -579,9 +714,10 @@ pub fn pruned_properties<'a>(
 ) -> LR<()> {
     carry(|held| {
         out.func(PRUNED_PROPERTIES, U32, false, |f| {
-            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let pass = l.codecs.pass();
+            let s = f.param("s", words_ty(words), pass)?;
             let t = match edge {
-                true => Some(f.param("t", words_ty(words), Pass::Ref)?),
+                true => Some(f.param("t", words_ty(words), pass)?),
                 false => None,
             };
             let mut b = f.body();

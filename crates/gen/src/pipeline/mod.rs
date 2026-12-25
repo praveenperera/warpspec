@@ -3,8 +3,9 @@
 //!
 //! `CompilerInput` (`warpspec-sema` HIR, `CanonStartup`, the active checks, Next's actions
 //! and the `CompileRequest`)
-//!   -> [`analysis::analyze`] -> `Solved` (Class A/B/C/D, SCCs, effects, reachable covers)
-//!   -> [`schema::infer_schema`] -> `Layout` (`Sort -> Bounds -> VarRepr` with checked `Width`)
+//!   -> `analysis::analyze` -> `PipelineFacts` (what holds of every run, and layout hints)
+//!   -> [`schema::infer_schema`] -> `Layout` (`Sort -> Bounds -> VarRepr` with checked `Width`,
+//!      and what holds of every run; the hints end here)
 //!   -> [`specialize::specialize`] -> `Specialized` (region program with ordered checks and
 //!      effects)
 //!   -> [`core_ir::verify_core`] -> `VerifiedCore`
@@ -22,14 +23,20 @@
 //! [`CompiledPackage::gpu_module`] and [`CompiledPackage::runnable_gpu`], never by a probe or
 //! a fallback that drops checks.
 //!
-//! A SYMMETRY's permutations are parsed once, before the solve, into the group (`symmetry`) that
-//! the solve closes its covers over and lowering canonicalizes each state with.
-//! Nothing in this module imports `warpspec-tlc-value`, tracks TLC heap history, emits raw
-//! Rust text, or retries through a feedback side channel
+//! A SYMMETRY's permutations are parsed once into the group (`symmetry`) that lowering
+//! canonicalizes each state with. A layout hint only sizes storage: every stored value is
+//! checked against its stored form, and a path the compiler cannot vouch for is a [`Trap`]
+//! that stops the run without an answer. A caller may end a compilation early through a
+//! [`CompileControl`](control::CompileControl). Nothing in this module imports
+//! `warpspec-tlc-value`, tracks TLC heap history, emits raw Rust text, or retries through a
+//! feedback side channel
 
 pub mod analysis;
+pub mod control;
 pub mod core_ir;
 pub mod lower;
+#[cfg(feature = "fixtures")]
+pub mod passes;
 pub mod schema;
 pub mod specialize;
 pub mod survey;
@@ -38,13 +45,18 @@ pub mod types;
 
 pub use survey::{GpuRefusal, Survey};
 pub use types::{
-    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
-    CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
-    EffectSummary, ExprClass, FaultSite, FaultSiteId, LayoutPlan, ModelPurpose, OpFacts,
-    ProbePlatform, RecursionKind, Sort, StateSchema, TempId, VarLayout, VarRepr, Width,
+    Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
+    CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant, EffectSummary, FaultSite,
+    FaultSiteId, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause, Sort, StateSchema, TempId,
+    Trap, TrapReason, VarLayout, VarRepr, Width,
 };
 
-use lower::LowerError;
+use std::rc::Rc;
+
+use analysis::PipelineFacts;
+use control::{CompileControl, ControlledError, PollState, Polling, Unbounded};
+use lower::{LowerError, Weight};
+use schema::Layout;
 use warpspec_lir::{Blocker, Dialect, GpuModule, RunnableGpu, VerdictReady};
 use warpspec_sema::startup::CompilerInput;
 
@@ -54,28 +66,61 @@ pub fn compile(
     input: &CompilerInput<'_>,
     options: CompileOptions,
 ) -> Result<CompiledPackage, LowerError> {
-    package(analysis::analyze(input, options)?)
+    compile_under(input, options, &Unbounded).map_err(ControlledError::unbounded)
+}
+
+/// [`compile`] that asks `control` now and then whether to go on, and ends with
+/// [`ControlledError::Halted`] where it says to stop
+pub fn compile_under(
+    input: &CompilerInput<'_>,
+    options: CompileOptions,
+    control: &dyn CompileControl,
+) -> Result<CompiledPackage, ControlledError> {
+    let state = PollState::default();
+    let control = Polling::new(control, &state);
+    package(analysis::analyze_under(input, options, control)?, control)
 }
 
 /// The passes after the analysis, whose first decline is the check's
-fn package(solved: analysis::Solved<'_, '_>) -> Result<CompiledPackage, LowerError> {
-    if matches!(
-        solved.proof(solved.search.init.id()),
-        analysis::Proof::Proven {
-            may_fault: true,
-            ..
+fn package(
+    facts: PipelineFacts<'_, '_>,
+    control: Polling<'_>,
+) -> Result<CompiledPackage, ControlledError> {
+    control.check()?;
+    let layout = Rc::new(schema::infer_schema(facts)?);
+    let (package, weight) = specialize::unrolled(
+        |unroll| written(layout.clone(), unroll, control),
+        |(_, weight)| weight.light(),
+        |(_, weight), (_, least)| weight.under(*least),
+    )?;
+    if weight.heavy() {
+        return Err(DeclineReason::UnsupportedFeature {
+            why: "a function too large to compile in the memory a check may take".into(),
         }
-    ) && matches!(
-        schema::state_shape(&solved),
-        schema::StateShape::Unassigned { .. }
-    ) {
+        .into());
+    }
+    Ok(package)
+}
+
+/// The package of `layout` with quantifiers unrolled up to `unroll` contexts, and the most
+/// one was
+fn written(
+    layout: Rc<Layout<'_, '_>>,
+    unroll: usize,
+    control: Polling<'_>,
+) -> Result<((CompiledPackage, Weight), usize), ControlledError> {
+    control.check()?;
+    let specialized = specialize::specialize_under(layout, unroll, control)?;
+    let contexts = specialized.unrolled();
+    // a run would report the error, but the interpreter owns what TLC shows of it
+    if core_ir::init_only_fails(&specialized.program().init)? {
         return Err(DeclineReason::InitialEvaluation.into());
     }
-    let layout = schema::infer_schema(solved)?;
-    let specialized = specialize::specialize(layout)?;
+    control.check()?;
     let core =
         core_ir::verify_core(specialized).map_err(|e| LowerError::Internal(format!("{e:?}")))?;
-    lower::lower(core)
+    control.check()?;
+    Ok((lower::lower_under(&core, control)?, contexts))
 }
 
 impl CompiledPackage {

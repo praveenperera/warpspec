@@ -8,6 +8,7 @@ use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
+use super::mask::{Bits, each};
 use super::mix;
 use super::rep::{Rep, index};
 use super::stop::{LR, bug, carry};
@@ -142,6 +143,22 @@ impl Lowering<'_> {
                 }
                 Ok(h.get())
             }
+            Rep::Mask(id) => {
+                let universe = self.u.universe(*id);
+                let Some(bits) = Bits::of(rep, &x, self.u)? else {
+                    return bug("a set of bits without words");
+                };
+                let n = bits.clone().count()?.cast(Int::U64)?;
+                let h = start(b, LIST, n)?;
+                carry(|held| {
+                    each(b, &bits, None, &x, &mut |b, at| {
+                        let member = universe.member(b, &at, self.u)?;
+                        let child = held.hold(self.view_hash(b, member, universe.rep()))?;
+                        add(b, &h, child)
+                    })
+                })?;
+                Ok(finish(b, SET, h)?)
+            }
             Rep::Handle => self.no("a VIEW handle without a proven structural key"),
         }
     }
@@ -237,7 +254,7 @@ impl super::walk::ViewShape<'_> {
             let Some(key) = self.rep.konst(value, u)? else {
                 return Err(super::unsupported("an unrepresentable interned VIEW value").into());
             };
-            let same = super::state::eq(b, &self.rep, x, &key, u)?;
+            let same = super::compare::eq(b, &self.rep, x, &key, u)?;
             carry(|held| {
                 b.if_then(same, |b| {
                     if let Some(out) = hash {

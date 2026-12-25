@@ -22,8 +22,9 @@ use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Lowering, Role, u64v};
 use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite};
+use crate::pipeline::lower::mask::{self, Bits};
 use crate::pipeline::lower::rep::Rep;
-use crate::pipeline::lower::stop::{LR, carry};
+use crate::pipeline::lower::stop::{LR, bug, carry};
 
 /// A print being written: its token and the text not yet passed to the runtime, which goes
 /// before any piece known only at run time so the pieces stay in order
@@ -82,7 +83,7 @@ impl Ctx<'_> {
     /// does it. An invariant's print or write is declined: TLC does it on every check, which
     /// neither the numbered effects nor a trace's recovery replays
     fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
-        let in_slot = matches!(self.role, Role::Search | Role::Build | Role::Fault);
+        let in_slot = matches!(self.role, Role::Search | Role::Build | Role::BuildValue);
         match (site.phase, site.number) {
             (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
             (EffectPhase::Successor, None) => self.l.no_effect(
@@ -296,6 +297,33 @@ impl Ctx<'_> {
                         Printer::once(b, &tok, &text)
                     })?;
                 }
+                out.text.push('}');
+                Ok(())
+            }
+            Rep::Mask(id) => {
+                out.text.push('{');
+                out.flush(b)?;
+                let universe = u.universe(*id);
+                let Some(bits) = Bits::of(rep, &x, u)? else {
+                    return bug("a mask without words");
+                };
+                let first = b.let_val("first", StagedVal::bool(true))?;
+                let tok = out.tok.clone();
+                carry(|held| {
+                    mask::each(b, &bits, None, &x, &mut |b, at| {
+                        b.if_then(first.get().eq(StagedVal::bool(false))?, |b| {
+                            Printer::once(b, &tok, ", ")
+                        })?;
+                        b.assign_local(&first, StagedVal::bool(false))?;
+                        let mut p = Printer {
+                            tok: tok.clone(),
+                            text: String::new(),
+                        };
+                        let member = universe.member(b, &at, u)?;
+                        held.hold(self.print_rep(b, &mut p, member, universe.rep()))?;
+                        p.flush(b)
+                    })
+                })?;
                 out.text.push('}');
                 Ok(())
             }

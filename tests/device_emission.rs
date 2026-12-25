@@ -135,18 +135,9 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
     assert_eq!(m.meta.tlc_action_ids, [0]);
     assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
     assert!(!m.meta.dropped_checks && !m.meta.runtime);
-    // both partial operations of `(x + 1) % 3` keep their fault sites
-    assert_eq!(
-        m.meta
-            .sites
-            .iter()
-            .map(|s| s.label.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "integer exceeds the canonical width",
-            "The second argument of % should be a positive number"
-        ]
-    );
+    // `(x + 1) % 3` on `x \in 0..2` cannot overflow 64-bit arithmetic and divides by a
+    // positive literal, so neither partial operation needs a dead fault site
+    assert!(m.meta.sites.is_empty(), "{:?}", m.meta.sites);
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let run = emitted(&pkg, "Cut", dialect);
         // the successor the CONSTRAINT discards is rebuilt and checked, never dropped

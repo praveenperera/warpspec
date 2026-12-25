@@ -24,15 +24,21 @@
 //! decline
 
 mod arena;
+mod codec;
+mod compare;
 mod decode;
 pub mod init;
 mod live;
+mod mask;
+mod parts;
+mod regions;
 pub(crate) mod rep;
 mod state;
 mod stop;
 mod symmetry;
 mod view;
 mod walk;
+mod weight;
 
 pub use self::stop::LowerError;
 
@@ -50,14 +56,20 @@ use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 
+use self::codec::Codecs;
+use self::compare::Compared;
+use self::parts::{Parts, Vars};
+use self::regions::Regions;
 use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{
-    Ctx, Cursor, Lowering, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role, SinkWalk, ViewKey,
-    ViewShape, one, write_text,
+    Ctx, Cursor, FAULT_SHIFT, Lowering, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role,
+    SinkWalk, ViewKey, ViewShape, stopped, write_text,
 };
+pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
+use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::{
     Action, CoreProgram, CoreVal, Effect, End, InitAction, Slot, Stmt, VerifiedCore,
     each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
@@ -85,7 +97,18 @@ const WRONG_REBUILD: u32 = warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVER
 /// Lowers `core` into a verified LIR module for the purpose its input requests, declines it,
 /// or reports a defect in the compiler
 pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> {
-    let opts = core.layout().solved().options();
+    let state = super::control::PollState::default();
+    lower_under(&core, Polling::new(&super::control::Unbounded, &state))
+        .map(|(package, _)| package)
+        .map_err(ControlledError::unbounded)
+}
+
+/// Lowers `core` checked against `control`, returning the package and its heaviest weight
+pub(super) fn lower_under(
+    core: &VerifiedCore<'_, '_>,
+    control: Polling<'_>,
+) -> Result<(CompiledPackage, Weight), ControlledError> {
+    let opts = core.layout().program().options();
     if let Some(limit) = opts.max_temps {
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
@@ -95,7 +118,7 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if request.purpose() == ModelPurpose::VerdictReady
         && let Some(inv) = core.program().invariants.iter().find(|inv| {
             matches!(inv.body.end, End::Raise(site)
-                if !core.program().sites[site.0 as usize].fault.is_encoding_limit())
+                if !core.program().sites[site.0 as usize].fault().is_encoding_limit())
         })
     {
         return Err(unsupported(format!(
@@ -104,17 +127,19 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
         ))
         .into());
     }
-    let mut budget = core.budget;
-    let (raw, decoder) = build_raw(&core, &mut budget)?;
-    let m = match raw {
-        CompiledArtifact::Verdict(m) => m.into_module(),
-        CompiledArtifact::Probe(m) => m.into_module(),
+    let (optimized, decoder, weight) = match optimized(core, Repeats::InPlace, control) {
+        Ok(made @ (_, _, weight)) if !weight.light() => {
+            match optimized(core, Repeats::Called, control) {
+                Ok(other) if other.2.under(weight) => other,
+                Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => made,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
+            optimized(core, Repeats::Called, control)?
+        }
+        other => other?,
     };
-    let optimized = warpspec_lir::opt::optimize_lowered(&m);
-    let (expressions, statements) = warpspec_lir::opt::node_counts(&optimized);
-    budget
-        .charge(u64::try_from(expressions.saturating_add(statements)).unwrap_or(u64::MAX))
-        .map_err(DeclineReason::from)?;
     let artifact = verified(optimized, request.purpose())?;
     if let Some(limit) = opts.max_code_bytes {
         use warpspec_lir::rust_emit::emit_rust;
@@ -132,13 +157,76 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if request.target().is_gpu() {
         gpu_admitted(&artifact)?;
     }
-    CompiledPackage::new(
+    let package = CompiledPackage::new(
         core.layout().input().identity.clone(),
         artifact,
         request,
         core.layout().plan().clone(),
         decoder,
-    )
+        core.program().traps(),
+    )?;
+    Ok((package, weight))
+}
+
+/// How the lowering writes a statement the program repeats
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Repeats {
+    /// At each place, which runs fastest
+    #[default]
+    InPlace,
+    /// As a call of one function, for a program too large otherwise
+    Called,
+}
+
+impl Repeats {
+    /// The fewest leaves a part of a state has a function to read or write it for
+    fn packed(self) -> usize {
+        match self {
+            Self::InPlace => 8,
+            Self::Called => 2,
+        }
+    }
+
+    /// The fewest parts a form has a function to compare its values for
+    fn compared(self) -> usize {
+        match self {
+            Self::InPlace => 8,
+            Self::Called => 4,
+        }
+    }
+
+    /// How a function takes what it only reads. The CPU's code generator writes the body of one
+    /// taking a reference out at every call, which a call meant to save code may not do
+    fn pass(self) -> Pass {
+        match self {
+            Self::InPlace => Pass::Ref,
+            Self::Called => Pass::Value,
+        }
+    }
+}
+
+/// The optimized module of `core`, how its states decode and what compiling it takes, within
+/// the limit on code
+fn optimized(
+    core: &VerifiedCore<'_, '_>,
+    repeats: Repeats,
+    control: Polling<'_>,
+) -> Result<(warpspec_lir::ir::Module, warpspec_trace::Layout, Weight), ControlledError> {
+    let mut budget = core.budget;
+    let (raw, decoder) = build_raw(core, repeats, &mut budget, control)?;
+    let m = match raw {
+        CompiledArtifact::Verdict(m) => m.into_module(),
+        CompiledArtifact::Probe(m) => m.into_module(),
+    };
+    control.check()?;
+    let optimized = warpspec_lir::opt::optimize_lowered(&m);
+    let (expressions, statements) = warpspec_lir::opt::node_counts(&optimized);
+    // the backend works through the optimized module, whatever building it took
+    NodeBudget::default()
+        .charge(u64::try_from(expressions.saturating_add(statements)).unwrap_or(u64::MAX))
+        .map_err(DeclineReason::from)?;
+    let weight = Weight::of(&optimized);
+    Ok((optimized, decoder, weight))
 }
 
 /// Declines a module a GPU target cannot run as compiled: one whose kernels reach the
@@ -212,31 +300,36 @@ pub fn check_fixture_layout(
 ) -> Result<(), LowerError> {
     let mut plan = core.layout().plan().clone();
     damage(&mut plan);
-    prepare_layout(core, &plan).map(drop)
+    let state = PollState::default();
+    (prepare_layout(core, &plan, Polling::new(&Unbounded, &state)).map(drop))
+        .map_err(ControlledError::unbounded)
 }
 
 /// Checks the layout contract and the features lowering holds, then places every variable
-fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
-    prepare_layout(core, core.layout().plan())
+fn prepare(core: &VerifiedCore<'_, '_>, control: Polling<'_>) -> Result<Prepared, ControlledError> {
+    prepare_layout(core, core.layout().plan(), control)
 }
 
 fn prepare_layout(
     core: &VerifiedCore<'_, '_>,
     layout: &LayoutPlan,
-) -> Result<Prepared, LowerError> {
+    control: Polling<'_>,
+) -> Result<Prepared, ControlledError> {
     let input = core.layout().input();
     let program = core.program();
-    let symmetry = core.layout().solved().symmetry();
+    let symmetry = core.layout().program().symmetry();
     if layout.has_symmetry != symmetry.is_some() {
         return Err(LowerError::Internal(
             "a layout that disagrees with the check on its SYMMETRY".into(),
-        ));
+        )
+        .into());
     }
     let words = layout.schema.state_words;
     if words == 0 {
         return Err(LowerError::Internal(
             "a layout of no words, which the layout contract rules out".into(),
-        ));
+        )
+        .into());
     }
     if layout.schema.vars.is_empty() {
         return Err(unsupported("a state of no variables").into());
@@ -246,26 +339,24 @@ fn prepare_layout(
             "a layout of {} variables for a program of {}",
             layout.schema.vars.len(),
             program.vars
-        )));
+        ))
+        .into());
     }
     check_schema(&layout.schema, &input.startup.tree)?;
     if let Some(v) = &layout.view {
         check_schema(v, &input.startup.tree)?;
     }
-    let solved = core.layout().solved();
-    // the storage limit applies to states, not to an intermediate consumed by Len or Tail
-    let sequence_room = solved.applications.sequence_room;
     let u = Universes::collect(
         program,
         layout,
         &input.startup.tree,
-        sequence_room,
         input.names,
         match input.request.target().is_gpu() {
             true => CompoundKeys::Refused,
             false => CompoundKeys::Indexed,
         },
         symmetry,
+        core.registers(),
     )?;
     if let Some(group) = symmetry {
         symmetry::check_layout(layout, group, &input.startup.tree)?;
@@ -273,7 +364,7 @@ fn prepare_layout(
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
-        let f = Field::of(v, words)?;
+        let f = Field::of(v, words, control)?;
         let r = Rep::of(&v.sort, &u)?;
         if !f.fits_rep(&r, &u)? {
             return Err(DeclineReason::LayoutLimit {
@@ -299,13 +390,13 @@ fn prepare_layout(
 /// Init's whole evidence for `core`, in TLC's order: the states it generates, kept and pruned,
 /// and whether it ran to its end or stopped with an error after some of them
 pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, LowerError> {
-    let p = prepare(core)?;
-    Ok(init::states(
-        core.verified(),
-        &p.fields,
-        &p.u,
-        p.words as usize,
-    )?)
+    let state = PollState::default();
+    prepare(core, Polling::new(&Unbounded, &state))
+        .and_then(|p| {
+            let words = p.words as usize;
+            Ok(init::states(core.verified(), &p.fields, &p.u, words)?)
+        })
+        .map_err(ControlledError::unbounded)
 }
 
 /// Lower without optimization for differential execution of the verified entries
@@ -313,30 +404,59 @@ pub fn lower_raw(
     core: &VerifiedCore<'_, '_>,
 ) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
     let mut budget = core.budget;
-    build_raw(core, &mut budget)
+    let state = PollState::default();
+    build_raw(
+        core,
+        Repeats::InPlace,
+        &mut budget,
+        Polling::new(&Unbounded, &state),
+    )
+    .map_err(ControlledError::unbounded)
 }
 
 fn build_raw(
     core: &VerifiedCore<'_, '_>,
+    repeats: Repeats,
     budget: &mut NodeBudget,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
+    control: Polling<'_>,
+) -> Result<(CompiledArtifact, warpspec_trace::Layout), ControlledError> {
     let input = core.layout().input();
     let request = input.request;
     let layout = core.layout().plan();
     let program = core.program();
     let Prepared {
-        u,
+        mut u,
         fields,
         var_reps,
         words,
-    } = prepare(core)?;
+    } = prepare(core, control)?;
+    u.compared = Compared::of(program, &var_reps, &u, repeats);
     let mut init = init::states(core.verified(), &fields, &u, words as usize)?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {
-        view_key(program, input, layout, &u, core.layout().solved().view())?
+        view_key(
+            program,
+            input,
+            layout,
+            core.layout().view_values(),
+            &u,
+            control,
+        )?
     };
     let tested = rep::tested_sets(program);
+    let vars = Vars {
+        fields: &fields,
+        reps: &var_reps,
+        u: &u,
+        words: words as usize,
+    };
+    let parts = Parts::of(program, vars);
+    let codecs = Codecs::of(program, vars, &parts, repeats);
+    let regions = match repeats {
+        Repeats::InPlace => Regions::default(),
+        Repeats::Called => Regions::of(program, &u, &parts, &tested),
+    };
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -344,11 +464,16 @@ fn build_raw(
         sites: &program.sites,
         tree: &input.startup.tree,
         view,
-        symmetry: core.layout().solved().symmetry(),
+        symmetry: core.layout().program().symmetry(),
         tested: &tested,
+        parts: &parts,
+        codecs: &codecs,
+        regions: &regions,
+        words,
+        control,
     };
     if l.view.is_some() {
-        initial_views(budget, &l, &mut init, words)?;
+        initial_views(budget, &l, input, &mut init, words)?;
     }
     if let init::InitEnd::Fault(f) = &init.end {
         // no runner replays an Init that stops partway, so the interpreter checks it
@@ -381,7 +506,7 @@ fn build_raw(
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
-            init: initial_pruned(budget, &l, program, &init, words)?,
+            init: initial_pruned(budget, &l, input, program, &init, words)?,
         }
     } else {
         PrunedChecks::Dropped
@@ -544,27 +669,27 @@ fn view_key<'m>(
     program: &'m CoreProgram,
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
+    view_values: Option<&'m [warpspec_value::canon::CanonValue]>,
     u: &Universes,
-    cover: Option<&'m super::analysis::Cover>,
-) -> Result<Option<ViewKey<'m>>, LowerError> {
+    control: Polling<'_>,
+) -> Result<Option<ViewKey<'m>>, ControlledError> {
     let (Some(body), Some(schema)) = (&program.view, &layout.view) else {
         return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
-            (Some(body), None, Some(_)) if cover.is_none() => {
-                Ok(Some(ViewKey { body, shape: None }))
-            }
+            (Some(body), None, Some(_)) => Ok(Some(ViewKey { body, shape: None })),
             _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
         };
     };
     let [v] = schema.vars.as_slice() else {
         return Err(LowerError::Internal(
             "a view layout that does not place the VIEW's value in one field".into(),
-        ));
+        )
+        .into());
     };
     if schema.state_words == 0 {
-        return Err(LowerError::Internal("a view layout of no words".into()));
+        return Err(LowerError::Internal("a view layout of no words".into()).into());
     }
-    let field = Field::of(v, schema.state_words)?;
+    let field = Field::of(v, schema.state_words, control)?;
     let rep = Rep::of(&v.sort, u)?;
     if !field.fits_rep(&rep, u)? {
         return Err(DeclineReason::LayoutLimit {
@@ -577,10 +702,10 @@ fn view_key<'m>(
         .into());
     }
     let alternatives = if schema.uses_intern {
-        let Some(super::analysis::Cover::Exact(values)) = cover else {
-            return Err(DeclineReason::InternedHandle { variable: None }.into());
-        };
-        Some(values.as_slice())
+        match view_values {
+            Some(values) if !values.is_empty() && !input.request.target().is_gpu() => Some(values),
+            _ => return Err(DeclineReason::InternedHandle { variable: None }.into()),
+        }
     } else {
         None
     };
@@ -600,10 +725,12 @@ fn view_key<'m>(
 fn initial_views(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
+    input: &CompilerInput<'_>,
     init: &mut init::InitStates,
     words: u64,
-) -> Result<(), LowerError> {
+) -> Result<(), ControlledError> {
     let mut out = ModuleBuilder::with_budget(*budget);
+    l.declare(&mut out)?;
     if let Some(group) = l.symmetry {
         symmetry::canon(&mut out, l, group, words)?;
     }
@@ -620,10 +747,17 @@ fn initial_views(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
+    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
     for (i, s) in init.words.chunks_exact(words as usize).enumerate() {
         let code = it
-            .call("view_fault", &mut [packed(s)], None)
+            .call(
+                "view_fault",
+                &mut [packed(s)],
+                sink.as_mut()
+                    .map(|s| s as &mut dyn warpspec_lir::interp::Sink),
+            )
             .map_err(|e| ran("the VIEW check", e))?;
+        check_arena_sink("the VIEW check", sink.as_ref())?;
         if code.bits() != Some(0) {
             let raised = code
                 .bits()
@@ -691,10 +825,11 @@ struct FailingInit {
 fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
+    input: &CompilerInput<'_>,
     program: &CoreProgram,
     init: &init::InitStates,
     words: u64,
-) -> Result<Vec<FailingInit>, LowerError> {
+) -> Result<Vec<FailingInit>, ControlledError> {
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
@@ -707,12 +842,14 @@ fn initial_pruned(
         .into());
     }
     let mut out = ModuleBuilder::with_budget(*budget);
+    l.declare(&mut out)?;
     invariants_fn(&mut out, l, program, words)?;
     let properties = program.live.iter().flat_map(|l| l.init_properties());
     live::pruned_properties(&mut out, l, properties, false, words)?;
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the initial checks", e))?;
+    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
     let mut failing = Vec::new();
     for (j, p) in init.pruned.iter().enumerate() {
         let Some(s) = &p.words else {
@@ -724,9 +861,17 @@ fn initial_pruned(
             }
             .into());
         };
-        let check = |name: &str| {
-            it.call(name, &mut [packed(s)], None)
-                .map_err(|e| ran("the initial checks", e))?
+        let mut check = |name: &str| -> Result<u32, LowerError> {
+            let result = it
+                .call(
+                    name,
+                    &mut [packed(s)],
+                    sink.as_mut()
+                        .map(|s| s as &mut dyn warpspec_lir::interp::Sink),
+                )
+                .map_err(|e| ran("the initial checks", e))?;
+            check_arena_sink("the initial checks", sink.as_ref())?;
+            result
                 .bits()
                 .and_then(|c| u32::try_from(c).ok())
                 .ok_or_else(|| LowerError::Internal("a check's code out of range".into()))
@@ -744,6 +889,51 @@ fn initial_pruned(
         }
     }
     Ok(failing)
+}
+
+/// Builds the module's interning seed descriptor (including symmetry permutations) once
+/// lowering has registered all constant handles
+fn intern_spec(
+    l: &Lowering<'_>,
+    input: &CompilerInput<'_>,
+) -> Result<Option<warpspec_lir::ir::Intern>, DeclineReason> {
+    let Some(seed) = &l.u.seed else {
+        return Ok(None);
+    };
+    let mut spec = seed.borrow().descriptor();
+    use warpspec_value::canon::{Node, Read, Reader};
+    let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
+        Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
+        _ => Err(unsupported("SYMMETRY over typed or non-model values")),
+    };
+    for permutation in &input.permutations {
+        spec.perms.push(
+            permutation
+                .moves
+                .iter()
+                .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
+                .collect::<Result<_, DeclineReason>>()?,
+        );
+    }
+    Ok(Some(spec))
+}
+
+/// Checks whether the compile-time LIR arena sink recorded an unanswered operation
+fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), LowerError> {
+    let Some(unanswered) = sink.and_then(arena::ArenaSink::unanswered) else {
+        return Ok(());
+    };
+    match unanswered {
+        warpspec_intern::Unanswered::InvalidHandle(h) => Err(LowerError::Internal(format!(
+            "{what} passed an invalid arena handle: {h:?}"
+        ))),
+        warpspec_intern::Unanswered::Declined(d) => {
+            Err(unsupported(format!("{what} hit an arena decline: {d}")).into())
+        }
+        warpspec_intern::Unanswered::Stopped(s) => {
+            Err(unsupported(format!("{what} hit an arena limit: {s}")).into())
+        }
+    }
 }
 
 fn module(
@@ -807,7 +997,7 @@ fn module(
             .iter()
             .map(|s| warpspec_lir::ir::FaultSite {
                 id: s.id.0,
-                fault: s.fault,
+                fault: s.fault(),
                 label: s.label.clone(),
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
             })
@@ -863,6 +1053,7 @@ fn module(
         }
     }
     out.add_abi_model_consts()?;
+    l.declare(&mut out)?;
     out.add_runner_metadata()?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;
@@ -909,9 +1100,9 @@ fn module(
     if edge_checks.properties {
         live::pruned_properties(&mut out, l, action_properties, true, words)?;
     }
-    slot_fn(&mut out, l, &actions, words, Role::Build, "build")?;
-    slot_fn(&mut out, l, &actions, words, Role::Fault, "fault")?;
+    slot_fn(&mut out, l, &actions, words, "build", Some("fault"))?;
     if checking {
+        edge_checks.declare(&mut out, words)?;
         out.func("pruned", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let k = f.param("k", U32, Pass::Value)?;
@@ -946,87 +1137,242 @@ fn module(
         let schedule = temporal_plan(input).map(|p| p.schedule);
         live::build(&mut out, l, program, schedule, words)?;
     }
-    if let Some(seed) = &l.u.seed {
-        let mut spec = seed.borrow().descriptor();
-        use warpspec_value::canon::{Node, Read, Reader};
-        let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
-            Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
-            _ => Err(unsupported("SYMMETRY over typed or non-model values")),
-        };
-        for permutation in &input.permutations {
-            spec.perms.push(
-                permutation
-                    .moves
-                    .iter()
-                    .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
-                    .collect::<Result<_, DeclineReason>>()?,
-            );
-        }
+    if let Some(spec) = intern_spec(l, input)? {
         out.set_intern(spec);
     }
     *budget = out.budget();
     Ok((out.finish()?, decoder))
 }
 
-/// `build` or `fault` (by `role`) under `name`: slot `k`'s walk from `s` into `t`, returning at
-/// the emission the cursor `it` names
+/// Slot `k`'s walk from `s` into `t`, returning at the emission the cursor `it` names: `build`
+/// answers how it ended and `fault` the code of the fault that ended it, 0 for none
 fn slot_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
     words: u64,
-    role: Role,
-    name: &str,
+    build: &str,
+    fault: Option<&str>,
 ) -> LR<()> {
-    carry(|held| {
+    const CHUNK: usize = 16;
+    let u64s = Ty::Int(Int::U64);
+    let by_value = fault.is_some() && l.codecs.pass() == Pass::Value;
+    let emit_arms = |sw: &mut warpspec_lir::build::SwitchBuilder<'_, '_>,
+                     offset: usize,
+                     slice: &[ExecutableSlot<'_>],
+                     s: &warpspec_lir::build::StagedLocal,
+                     t: &warpspec_lir::build::StagedLocal,
+                     it: &warpspec_lir::build::StagedLocal,
+                     mark: Option<&warpspec_lir::build::StagedLocal>,
+                     role: Role,
+                     held: &stop::Carry|
+     -> warpspec_lir::build::BuildResult<()> {
+        for (i, slot) in slice.iter().enumerate() {
+            let (s, t, it, mark) = (s.clone(), t.clone(), it.clone(), mark.cloned());
+            sw.arm(&[(offset + i) as i128], |b| {
+                let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
+                let at = b.let_val("at", StagedVal::u64(0))?;
+                let cursor = Cursor {
+                    it: it.clone(),
+                    want,
+                    at,
+                    mark_site: mark,
+                };
+                let mut cx = Ctx::new(l, role, s, Some(t.clone()), Some(cursor));
+                let exhausted = |b: &mut BlockBuilder<'_, '_>| {
+                    b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
+                    let ended = StagedVal::u64(warpspec_abi::DISABLED.into());
+                    match role {
+                        Role::BuildValue => b.ret(StagedVal::tuple(vec![ended, t.get(), it.get()])),
+                        _ => b.ret(ended),
+                    }
+                };
+                // a failed guard ends this slot, so later checks need no nested block
+                for part in slot.prefix.iter() {
+                    match part {
+                        Prefix::Statements(stmts) => held.hold(cx.stmts(b, stmts))?,
+                        Prefix::Guard(cond) => b.guard(held.hold(cx.boolean(cond))?, exhausted)?,
+                    }
+                }
+                held.hold(cx.action(b, slot.body))?;
+                exhausted(b)
+            })?;
+        }
+        Ok(())
+    };
+    if fault.is_none() {
+        return carry(|held| {
+            out.func(build, u64s, false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let t = f.param("t", words_ty(words), Pass::RefMut)?;
+                let k = f.param("k", U32, Pass::Value)?;
+                let it = f.param("it", words_ty(1), Pass::RefMut)?;
+                f.body().switch(k.get(), |sw| {
+                    emit_arms(sw, 0, slots, &s, &t, &it, None, Role::Build, held)?;
+                    sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
+                })
+            })
+        });
+    }
+    let walk = format!("{build}_walk");
+    if by_value {
+        let ret_ty = Ty::Tuple(vec![u64s.clone(), words_ty(words), words_ty(1)]);
+        if slots.len() > CHUNK {
+            for (g, chunk) in slots.chunks(CHUNK).enumerate() {
+                let cname = format!("{build}_chunk_{g}");
+                let offset = g * CHUNK;
+                carry(|held| {
+                    out.func(cname.as_str(), ret_ty.clone(), false, |f| {
+                        let s = f.param("s", words_ty(words), Pass::Value)?;
+                        let t_in = f.param("t", words_ty(words), Pass::Value)?;
+                        let k = f.param("k", U32, Pass::Value)?;
+                        let it_in = f.param("it", words_ty(1), Pass::Value)?;
+                        let mark = f.param("mark", Ty::Bool, Pass::Value)?;
+                        let mut b = f.body();
+                        let t = b.let_val("t_mut", t_in.get())?;
+                        let it = b.let_val("it_mut", it_in.get())?;
+                        b.switch(k.get(), |sw| {
+                            emit_arms(
+                                sw,
+                                offset,
+                                chunk,
+                                &s,
+                                &t,
+                                &it,
+                                Some(&mark),
+                                Role::BuildValue,
+                                held,
+                            )?;
+                            sw.default(|b| {
+                                b.ret(StagedVal::tuple(vec![
+                                    stopped(warpspec_abi::FAULT_OVERFLOW),
+                                    t.get(),
+                                    it.get(),
+                                ]))
+                            })
+                        })
+                    })
+                })?;
+            }
+            out.func(walk.as_str(), ret_ty.clone(), false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Value)?;
+                let t = f.param("t", words_ty(words), Pass::Value)?;
+                let k = f.param("k", U32, Pass::Value)?;
+                let it = f.param("it", words_ty(1), Pass::Value)?;
+                let mark = f.param("mark", Ty::Bool, Pass::Value)?;
+                let mut b = f.body();
+                let group = k.get().shift_right(StagedVal::u32(4))?;
+                b.switch(group, |sw| {
+                    let count = slots.len().div_ceil(CHUNK);
+                    for g in 0..count {
+                        let cname = format!("{build}_chunk_{g}");
+                        let (s, t, k, it, mark) =
+                            (s.clone(), t.clone(), k.clone(), it.clone(), mark.clone());
+                        sw.arm(&[g as i128], |b| {
+                            let res = b.call(
+                                &cname,
+                                vec![
+                                    StagedArg::local_ref(&s),
+                                    StagedArg::local_ref(&t),
+                                    StagedArg::value(k.get()),
+                                    StagedArg::local_ref(&it),
+                                    StagedArg::value(mark.get()),
+                                ],
+                            )?;
+                            b.ret(res)
+                        })?;
+                    }
+                    sw.default(|b| {
+                        b.ret(StagedVal::tuple(vec![
+                            stopped(warpspec_abi::FAULT_OVERFLOW),
+                            t.get(),
+                            it.get(),
+                        ]))
+                    })
+                })
+            })?;
+        } else {
+            carry(|held| {
+                out.func(walk.as_str(), ret_ty.clone(), false, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Value)?;
+                    let t_in = f.param("t", words_ty(words), Pass::Value)?;
+                    let k = f.param("k", U32, Pass::Value)?;
+                    let it_in = f.param("it", words_ty(1), Pass::Value)?;
+                    let mark = f.param("mark", Ty::Bool, Pass::Value)?;
+                    let mut b = f.body();
+                    let t = b.let_val("t_mut", t_in.get())?;
+                    let it = b.let_val("it_mut", it_in.get())?;
+                    b.switch(k.get(), |sw| {
+                        emit_arms(
+                            sw,
+                            0,
+                            slots,
+                            &s,
+                            &t,
+                            &it,
+                            Some(&mark),
+                            Role::BuildValue,
+                            held,
+                        )?;
+                        sw.default(|b| {
+                            b.ret(StagedVal::tuple(vec![
+                                stopped(warpspec_abi::FAULT_OVERFLOW),
+                                t.get(),
+                                it.get(),
+                            ]))
+                        })
+                    })
+                })
+            })?;
+        }
+    } else {
+        carry(|held| {
+            out.func(walk.as_str(), u64s, false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let t = f.param("t", words_ty(words), Pass::RefMut)?;
+                let k = f.param("k", U32, Pass::Value)?;
+                let it = f.param("it", words_ty(1), Pass::RefMut)?;
+                let mark = f.param("mark", Ty::Bool, Pass::Value)?;
+                f.body().switch(k.get(), |sw| {
+                    emit_arms(sw, 0, slots, &s, &t, &it, Some(&mark), Role::Build, held)?;
+                    sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
+                })
+            })
+        })?;
+    }
+    let answers = [(Some(build), 0, true), (fault, FAULT_SHIFT, false)];
+    for (name, shift, mark_site) in answers {
+        let Some(name) = name else { continue };
         out.func(name, U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let t = f.param("t", words_ty(words), Pass::RefMut)?;
             let k = f.param("k", U32, Pass::Value)?;
             let it = f.param("it", words_ty(1), Pass::RefMut)?;
-            f.body().switch(k.get(), |sw| {
-                for (i, slot) in slots.iter().enumerate() {
-                    let (s, t, it) = (s.clone(), t.clone(), it.clone());
-                    sw.arm(&[i as i128], |b| {
-                        let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
-                        let at = b.let_val("at", StagedVal::u64(0))?;
-                        let cursor = Cursor {
-                            it: it.clone(),
-                            want,
-                            at,
-                        };
-                        let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor));
-                        let exhausted = |b: &mut BlockBuilder<'_, '_>| {
-                            if role == Role::Build {
-                                b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
-                                b.ret(StagedVal::u32(warpspec_abi::DISABLED))
-                            } else {
-                                b.ret(StagedVal::u32(0))
-                            }
-                        };
-                        // a failed guard ends this slot, so later checks need no nested block
-                        for part in slot.prefix.iter() {
-                            match part {
-                                Prefix::Statements(stmts) => held.hold(cx.stmts(b, stmts))?,
-                                Prefix::Guard(cond) => {
-                                    b.guard(held.hold(cx.boolean(cond))?, exhausted)?
-                                }
-                            }
-                        }
-                        held.hold(cx.action(b, slot.body))?;
-                        exhausted(b)
-                    })?;
-                }
-                sw.default(|b| {
-                    b.ret(StagedVal::u32(if role == Role::Build {
-                        one(warpspec_abi::OVERFLOW)
-                    } else {
-                        warpspec_abi::FAULT_OVERFLOW
-                    }))
-                })
-            })
-        })
-    })
+            let mut b = f.body();
+            let args = vec![
+                StagedArg::local_ref(&s),
+                StagedArg::local_ref(&t),
+                StagedArg::value(k.get()),
+                StagedArg::local_ref(&it),
+                StagedArg::value(StagedVal::bool(mark_site)),
+            ];
+            let ended = b.call(&walk, args)?;
+            if by_value {
+                let res = b.let_val("walk_res", ended)?;
+                b.assign_local(&t, res.get().field(1)?)?;
+                b.assign_local(&it, res.get().field(2)?)?;
+                b.ret(
+                    res.get()
+                        .field(0)?
+                        .shift_right(StagedVal::u64(shift))?
+                        .cast(Int::U32)?,
+                )
+            } else {
+                b.ret(ended.shift_right(StagedVal::u64(shift))?.cast(Int::U32)?)
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn invariants_fn(
@@ -1047,14 +1393,32 @@ fn invariants_fn(
             return l.no("more invariants than an invariant code holds");
         };
         let name = warpspec_lir::build::invariant_entry(i + 1);
-        carry(|held| {
+        if l.codecs.pass() == Pass::Value {
+            let body = format!("invariant_body_{}", i + 1);
+            carry(|held| {
+                out.func(&body, U32, false, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Value)?;
+                    let mut b = f.body();
+                    held.hold(Ctx::check(l, s, None, &mut b, &inv.body, code))?;
+                    b.ret(StagedVal::u32(0))
+                })
+            })?;
             out.func(&name, U32, false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let mut b = f.body();
-                held.hold(Ctx::check(l, s, None, &mut b, &inv.body, code))?;
-                b.ret(StagedVal::u32(0))
-            })
-        })?;
+                let result = b.call(&body, vec![StagedArg::local_ref(&s)])?;
+                b.ret(result)
+            })?;
+        } else {
+            carry(|held| {
+                out.func(&name, U32, false, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Ref)?;
+                    let mut b = f.body();
+                    held.hold(Ctx::check(l, s, None, &mut b, &inv.body, code))?;
+                    b.ret(StagedVal::u32(0))
+                })
+            })?;
+        }
         checks.push((code, name));
     }
     out.func("invariants_hold", U32, false, |f| {
