@@ -677,4 +677,50 @@ Next == F[{}] /\ x' = 0",
         "",
     )
     .ends(End::Pass, 2, 1);
+
+    // Unbuilt function nested inside a lazy union constant or a function domain refuses as
+    // shared rather than falling back to a built copy and emitting the wrong count, while an
+    // inline domain holding an unbuilt function walks and matches TLC (5 generated, 2 distinct)
+    Model::new(
+        "lazy_cup_const_unbuilt",
+        "Integers",
+        r"VARIABLE x
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+S == {F} \cup {1}
+Init == x = 0
+Next == (CHOOSE g \in S : g # 1)[{}] /\ x' = 1",
+        "",
+    )
+    .refuses();
+    Model::new(
+        "lazy_cup_empty_const_unbuilt",
+        "Integers",
+        r"VARIABLE x
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+S == {F} \cup ((SUBSET {}) \ {{}})
+Init == x = 0
+Next == (CHOOSE g \in S : TRUE)[{}] /\ x' = 1",
+        "",
+    )
+    .refuses();
+    Model::new(
+        "domain_key_const_unbuilt",
+        "Integers",
+        r"VARIABLE x
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+G == [k \in {F} |-> 1]
+Init == x = 0
+Next == (CHOOSE h \in DOMAIN G : TRUE)[{}] /\ x' = 1",
+        "",
+    )
+    .refuses();
+    Model::new(
+        "domain_key_inline_unbuilt",
+        "Integers",
+        r"VARIABLE x
+Init == x = 0
+Next == (CHOOSE h \in DOMAIN [k \in {[S \in SUBSET {1} |-> TRUE \/ TRUE]} |-> 1] : TRUE)[{}] /\ x' = 1",
+        "",
+    )
+    .ends(End::Pass, 5, 2);
 }

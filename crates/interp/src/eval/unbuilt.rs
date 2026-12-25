@@ -14,12 +14,13 @@ use std::collections::HashSet;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, Ops};
 use warpspec_tlc_value::RuntimeClass;
 
+use super::function::LazyFunSlot;
 use super::{Binding, Ctx, Deferral, Env, Machine, lookup};
 use crate::error::{Fault, R};
 use crate::java::Reach;
 use crate::load::PropPart;
 use crate::par::value_holds_opaque;
-use crate::value::{Lazy, Value};
+use crate::value::{Lazy, Origin, Value};
 
 /// How an action's target reads a definition startup computed
 #[derive(Clone, Debug, Default)]
@@ -156,66 +157,77 @@ impl<'p> Machine<'p> {
             .chain(prog.plan.checked_exprs())
             .chain(prog.plan.assumes.iter().map(|(_, e)| e))
             .chain(prog.prop_parts.iter().map(PropPart::expr))
-            .any(|e| shared_in(e, id, v))
+            .any(|e| self.shared_in(e, id, v))
     }
-}
 
-/// Whether some use of `id` within `e` may share one of the functions `v` holds
-fn shared_in(e: &Expr, id: OpId, v: &Value) -> bool {
-    let mut path = Vec::new();
-    let mut at = e;
-    let mut keys = Vec::new();
-    loop {
-        match &at.kind {
-            ExprKind::App(f, args) => {
-                path.push(Step::Entry);
-                keys.extend(args.iter());
-                at = f;
+    /// Whether some use of `id` within `e` may share one of the functions `v` holds
+    fn shared_in(&self, e: &Expr, id: OpId, v: &Value) -> bool {
+        let mut path = Vec::new();
+        let mut at = e;
+        let mut keys = Vec::new();
+        loop {
+            match &at.kind {
+                ExprKind::App(f, args) => {
+                    path.push(Step::Entry);
+                    keys.extend(args.iter());
+                    at = f;
+                }
+                ExprKind::Field(r, _) => {
+                    path.push(Step::Entry);
+                    at = r;
+                }
+                ExprKind::Builtin(BuiltinId::Domain, args) if args.len() == 1 => {
+                    path.push(Step::Domain);
+                    at = &args[0];
+                }
+                ExprKind::Label(x) => at = x,
+                _ => break,
             }
-            ExprKind::Field(r, _) => {
-                path.push(Step::Entry);
-                at = r;
-            }
-            ExprKind::Builtin(BuiltinId::Domain, args) if args.len() == 1 => {
-                path.push(Step::Domain);
-                at = &args[0];
-            }
-            ExprKind::Label(x) => at = x,
-            _ => break,
         }
+        let used = match &at.kind {
+            ExprKind::Call(op, args) => {
+                (*op == id && args.is_empty() && self.reaches_function(v, &path))
+                    || args.iter().any(|a| self.shared_in(a, id, v))
+            }
+            ExprKind::OpRef(op) => *op == id,
+            _ => {
+                let mut any = false;
+                at.each_child(&mut |c| any = any || self.shared_in(c, id, v));
+                any
+            }
+        };
+        used || keys.into_iter().any(|k| self.shared_in(k, id, v))
     }
-    let used = match &at.kind {
-        ExprKind::Call(op, args) => {
-            (*op == id && args.is_empty() && reaches_function(v, &path))
-                || args.iter().any(|a| shared_in(a, id, v))
-        }
-        ExprKind::OpRef(op) => *op == id,
-        _ => {
-            let mut any = false;
-            at.each_child(&mut |c| any = any || shared_in(c, id, v));
-            any
-        }
-    };
-    used || keys.into_iter().any(|k| shared_in(k, id, v))
-}
 
-/// Whether selecting `path` (outermost last to first) from `v` gives a value holding one of
-/// `v`'s own unbuilt functions, which an entry computed for the selection is not
-fn reaches_function(v: &Value, path: &[Step]) -> bool {
-    let Some((step, rest)) = path.split_last() else {
-        return value_holds_opaque(v);
-    };
-    match (step, v) {
-        (Step::Domain, _) | (_, Value::LazyFun(_)) => false,
-        (Step::Entry, Value::Seq(xs, _)) => xs.iter().any(|x| reaches_function(x, rest)),
-        (Step::Entry, Value::Rec(fs, _)) => {
-            fs.snapshot_iter().any(|(_, x)| reaches_function(x, rest))
+    /// Whether selecting `path` (outermost last to first) from `v` gives a value holding one
+    /// of `v`'s own unbuilt functions, which an entry computed for the selection is not
+    fn reaches_function(&self, v: &Value, path: &[Step]) -> bool {
+        let Some((step, rest)) = path.split_last() else {
+            return value_holds_opaque(v);
+        };
+        match (step, v) {
+            (Step::Domain, Value::Fun(kv, _)) => kv
+                .snapshot_iter()
+                .any(|(k, _)| self.reaches_function(k, rest)),
+            (Step::Domain, Value::LazyFun(id)) => match self.lazy_fun_slot(*id) {
+                LazyFunSlot::Built(built) => self.reaches_function(&built, path),
+                LazyFunSlot::Pending(pending) => pending
+                    .entry()
+                    .sets
+                    .iter()
+                    .any(|set| self.reaches_function(set, rest)),
+            },
+            (Step::Domain, _) | (Step::Entry, Value::LazyFun(_)) => false,
+            (Step::Entry, Value::Seq(xs, _)) => xs.iter().any(|x| self.reaches_function(x, rest)),
+            (Step::Entry, Value::Rec(fs, _)) => fs
+                .snapshot_iter()
+                .any(|(_, x)| self.reaches_function(x, rest)),
+            (Step::Entry, Value::Fun(kv, _)) => kv
+                .snapshot_iter()
+                .any(|(_, x)| self.reaches_function(x, rest)),
+            (Step::Entry, Value::Lazy(l)) if matches!(&**l, Lazy::Interval(..)) => false,
+            (Step::Entry, _) => value_holds_opaque(v),
         }
-        (Step::Entry, Value::Fun(kv, _)) => {
-            kv.snapshot_iter().any(|(_, x)| reaches_function(x, rest))
-        }
-        (Step::Entry, Value::Lazy(l)) if matches!(&**l, Lazy::Interval(..)) => false,
-        (Step::Entry, _) => value_holds_opaque(v),
     }
 }
 
@@ -273,8 +285,10 @@ impl Scan<'_> {
             ExprKind::App(f, _) => self.target(f),
             ExprKind::Choose(b, _) | ExprKind::SetFilter(b, _) => self.target(&b.set),
             ExprKind::SetMap(body, _) => self.target(body),
-            ExprKind::FuncCons(_, body) => self.action(body) || self.target(body),
-            ExprKind::FuncSet(_, codomain) => self.target(codomain),
+            ExprKind::FuncCons(bs, body) => {
+                bs.iter().any(|b| self.target(&b.set)) || self.action(body) || self.target(body)
+            }
+            ExprKind::FuncSet(dom, cod) => self.target(dom) || self.target(cod),
             ExprKind::Record(fields) | ExprKind::RecordSet(fields) => {
                 fields.iter().any(|(_, x)| self.target(x))
             }
@@ -310,7 +324,6 @@ impl Scan<'_> {
             | BuiltinId::IntSet
             | BuiltinId::Real
             | BuiltinId::Subseteq
-            | BuiltinId::Domain
             | BuiltinId::Boolean
             | BuiltinId::Strings
             | BuiltinId::Len
@@ -328,11 +341,13 @@ impl Scan<'_> {
             | BuiltinId::SelectLastInSeq
             | BuiltinId::SelectLastInSubSeq
             | BuiltinId::DotDiGraph => false,
-            BuiltinId::Print | BuiltinId::ColonGt => args.get(1).is_some_and(|v| self.target(v)),
+            BuiltinId::Print => args.get(1).is_some_and(|v| self.target(v)),
             BuiltinId::SelectSeq | BuiltinId::SortSeq | BuiltinId::RemoveFirstMatch => {
                 args.first().is_some_and(|s| self.target(s))
             }
             BuiltinId::BagMethod(_)
+            | BuiltinId::Domain
+            | BuiltinId::ColonGt
             | BuiltinId::Union
             | BuiltinId::Intersect
             | BuiltinId::SetMinus
@@ -396,14 +411,43 @@ impl Scan<'_> {
 /// Whether `v` holds any unbuilt function (either a lazy closure handle or a function whose
 /// domain TLC keeps as a `FcnLambdaValue`)
 fn value_holds_unbuilt(v: &Value) -> bool {
-    if v.runtime_class() == RuntimeClass::FcnLambda || value_holds_opaque(v) {
+    if v.runtime_class() == RuntimeClass::FcnLambda {
         return true;
     }
     match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::LazyFun(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_unbuilt),
         Value::Rec(fs, _) => fs.snapshot_iter().any(|(_, x)| value_holds_unbuilt(x)),
-        Value::Fun(kv, _) => kv.snapshot_iter().any(|(_, x)| value_holds_unbuilt(x)),
-        _ => false,
+        Value::Fun(kv, _) => kv
+            .snapshot_iter()
+            .any(|(k, x)| value_holds_unbuilt(k) || value_holds_unbuilt(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Filter(_) => true,
+            Lazy::Unreduced(xs, _, origin) => {
+                xs.iter().any(value_holds_unbuilt)
+                    || match origin {
+                        Origin::Filter(s, _) => value_holds_unbuilt(s),
+                        Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                            value_holds_unbuilt(a) || value_holds_unbuilt(b)
+                        }
+                        Origin::Enum => false,
+                    }
+            }
+            Lazy::Held(xs, held) => value_holds_unbuilt(held) || xs.iter().any(value_holds_unbuilt),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
+                value_holds_unbuilt(s)
+            }
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                value_holds_unbuilt(a) || value_holds_unbuilt(b)
+            }
+            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_unbuilt(s)),
+            Lazy::Product(ss) => ss.iter().any(value_holds_unbuilt),
+            Lazy::FailedFilter(s, passed, _) => {
+                value_holds_unbuilt(s) || passed.iter().any(value_holds_unbuilt)
+            }
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+        },
     }
 }
 
