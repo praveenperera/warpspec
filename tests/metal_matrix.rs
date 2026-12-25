@@ -896,18 +896,24 @@ Inv == h = 0
             "{forced}"
         );
 
-        // Auto mode (with GPU enabled) falls back cleanly and matches TLC's exit 75, counts,
-        // and trace
+        // Auto mode (with GPU enabled and tier 0 off so the GPU path is tried first) falls back
+        // cleanly and matches TLC's exit 75, counts, and trace
         let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         auto.arg("check")
             .arg(&spec)
             .args(["--json", "--cache-dir"])
             .arg(dir.path())
+            .env("WARPSPEC_TIER0", "off")
             .env_remove("WARPSPEC_NO_GPU")
             .env_remove("WARPSPEC_ARCH")
             .env_remove("WARPSPEC_CUDA_BACKEND")
             .env_remove("WARPSPEC_CACHE_MAX");
         let v = json_of(&mut auto, 75);
+        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            "{v}"
+        );
         assert_eq!(v["result"], "error", "{v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
         assert_eq!(v["error"]["action"], "Next", "{v}");

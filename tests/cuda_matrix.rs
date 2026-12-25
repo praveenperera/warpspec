@@ -673,12 +673,14 @@ View == Weight[x]
         "{forced}"
     );
 
-    // Auto mode (with GPU enabled) falls back cleanly and matches TLC's exit 75, counts, and trace
+    // Auto mode (with GPU enabled and tier 0 off so the GPU path is tried first) falls back
+    // cleanly and matches TLC's exit 75, counts, and trace
     let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     auto.arg("check")
         .arg(&spec)
         .args(["--json", "--cache-dir"])
         .arg(dir.path())
+        .env("WARPSPEC_TIER0", "off")
         .env_remove("WARPSPEC_NO_GPU")
         .env_remove("WARPSPEC_ARCH")
         .env_remove("WARPSPEC_CACHE_MAX")
@@ -687,6 +689,11 @@ View == Weight[x]
     assert_eq!(out.status.code(), Some(75), "{auto:?}: {out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["exit_code"], 75, "{v}");
+    assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+    assert_eq!(
+        v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+        "{v}"
+    );
     assert_eq!(v["result"], "error", "{v}");
     assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
     assert_eq!(v["error"]["action"], "Next", "{v}");

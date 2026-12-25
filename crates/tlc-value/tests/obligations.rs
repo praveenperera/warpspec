@@ -1,17 +1,12 @@
 //! Value-carried obligations: `Carried` and `ObligationSet` keep every obligation across
-//! `map`, `bind`, `zip_with` and rebinding, and shed one only with evidence checked on the
-//! value, by forcing a lazy set, or by finishing with nothing owed.
+//! `map`, `bind`, `zip_with` and rebinding, and shed one only by forcing a lazy value or by
+//! finishing with nothing owed.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use warpspec_tlc_value::LazySet;
 
-use warpspec_tlc_value::{
-    Budget, Carried, Evidence, Interner, Lazy, Obligation, ObligationSet, Site, Value,
-};
+use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site};
 use warpspec_value::{Fault, FaultClass, TlcError};
-
-const B: Budget<'static> = Budget::TLC32_TEST;
 
 thread_local! {
     static SITES: RefCell<HashMap<String, Site>> = RefCell::new(HashMap::new());
@@ -28,27 +23,19 @@ fn site(s: &str) -> Site {
     })
 }
 
-fn set(xs: &[i64]) -> Value {
-    Value::set(xs.iter().map(|&x| Value::Int(x)).collect(), B, true).unwrap()
-}
-
-fn lazy(l: Lazy) -> Value {
-    Value::Lazy(LazySet::new(l))
-}
-
-/// One obligation of each kind, each about its own site.
+/// Distinct obligations covering every live kind.
 fn every_obligation() -> Vec<Obligation> {
     vec![
-        Obligation::Finite(site("finite")),
-        Obligation::Enumerable(site("enumerable")),
-        Obligation::NonEmpty(site("nonempty")),
-        Obligation::Comparable(site("comparable")),
-        Obligation::Forced(site("forced")),
+        Obligation::Forced(site("forced_a")),
+        Obligation::Forced(site("forced_b")),
         Obligation::Deferred {
-            site: site("deferred"),
+            site: site("deferred_a"),
             fault: TlcError::Module("division by zero".into()),
         },
-        Obligation::unproven(site("unproven"), "no proof"),
+        Obligation::Deferred {
+            site: site("deferred_b"),
+            fault: TlcError::Eval("out of domain".into()),
+        },
     ]
 }
 
@@ -59,7 +46,7 @@ fn owed<T>(c: &Carried<T>) -> Vec<Obligation> {
 #[test]
 fn combinators_never_drop_obligations() {
     let all = every_obligation();
-    let (left, right) = all.split_at(3);
+    let (left, right) = all.split_at(2);
     let a = Carried::new(1_i64, left.iter().cloned().collect());
     let b = Carried::new(2_i64, right.iter().cloned().collect());
 
@@ -105,11 +92,14 @@ fn combinators_never_drop_obligations() {
 #[test]
 fn union_keeps_order_and_deduplicates() {
     let all = every_obligation();
-    let a: ObligationSet = all[..4].iter().cloned().collect();
-    let b: ObligationSet = all[2..].iter().cloned().collect();
+    let a: ObligationSet = all[..3].iter().cloned().collect();
+    let b: ObligationSet = all[1..].iter().cloned().collect();
     let u = a.clone().union(b);
     assert_eq!(u.iter().cloned().collect::<Vec<_>>(), all);
+    assert_eq!((&u).into_iter().cloned().collect::<Vec<_>>(), all);
     assert_eq!(u.len(), all.len());
+    assert!(u.contains(&all[0]));
+    assert!(!ObligationSet::new().contains(&all[0]));
     assert_eq!(a.clone().union(a.clone()), a);
     assert!(ObligationSet::new().is_empty());
     assert_eq!(
@@ -118,26 +108,28 @@ fn union_keeps_order_and_deduplicates() {
             .len(),
         1
     );
+    assert_eq!(all[0].site(), &site("forced_a"));
+    assert_eq!(all[2].site(), &site("deferred_a"));
 }
 
 #[test]
 fn finish_gives_the_value_only_when_nothing_is_owed() {
     assert_eq!(Carried::pure(7).finish(), Ok(7));
 
-    let unproven = Obligation::unproven(site("DOMAIN f"), "a lazy bound");
+    let forced = Obligation::Forced(site("DOMAIN f"));
     let unmet = Carried::pure(7)
-        .with_obligation(unproven.clone())
+        .with_obligation(forced.clone())
         .finish()
         .unwrap_err();
-    assert_eq!(unmet.obligations(), &ObligationSet::one(unproven));
+    assert_eq!(unmet.obligations(), &ObligationSet::one(forced));
     assert_eq!(
         unmet.into_fault(),
-        Fault::unsupported("unmet obligations: DOMAIN f is unproven: a lazy bound")
+        Fault::unsupported("unmet obligations: DOMAIN f must be listed")
     );
 
     // an unforced error is one TLC might raise: a refusal, never TLC's error itself
     let unforced = Carried::pure(7)
-        .with_obligation(Obligation::Finite(site("S")))
+        .with_obligation(Obligation::Forced(site("S")))
         .with_obligation(Obligation::Deferred {
             site: site("{x \\in S : x \\div 0 = 1}"),
             fault: TlcError::Module("division by zero".into()),
@@ -150,102 +142,6 @@ fn finish_gives_the_value_only_when_nothing_is_owed() {
         unforced.message(),
         "a lazy set held an error that was never forced: division by zero"
     );
-}
-
-#[test]
-fn discharge_removes_only_the_proven_obligation() {
-    let all = every_obligation();
-    let c = Carried::new((), all.iter().cloned().collect());
-
-    let finite = Evidence::finite(site("finite"), &set(&[1, 2]), B)
-        .unwrap()
-        .unwrap();
-    let left = c.clone().discharge(&finite);
-    assert_eq!(owed(&left), all[1..]);
-
-    // evidence about another site discharges nothing
-    let elsewhere = Evidence::finite(site("other"), &set(&[1]), B)
-        .unwrap()
-        .unwrap();
-    assert_eq!(owed(&c.clone().discharge(&elsewhere)), all);
-
-    // evidence of another kind at the same site discharges nothing
-    let enumerable_at_finite = Evidence::enumerable(site("finite"), &set(&[1])).unwrap();
-    assert_eq!(owed(&c.clone().discharge(&enumerable_at_finite)), all);
-
-    let interner = Interner::default();
-    let proofs = [
-        Evidence::enumerable(site("enumerable"), &set(&[])).unwrap(),
-        Evidence::non_empty(site("nonempty"), &set(&[3]), B)
-            .unwrap()
-            .unwrap(),
-        Evidence::comparable(
-            site("comparable"),
-            &Value::Int(1),
-            &Value::Model(interner.atom("m")),
-        )
-        .unwrap(),
-        Evidence::forced(site("forced"), &set(&[1])).unwrap(),
-    ];
-    let rest = proofs.iter().fold(left, |c, e| c.discharge(e));
-    // deferred errors and unproven facts outlive every piece of evidence
-    assert_eq!(owed(&rest), all[5..]);
-    let unmet = rest.finish().unwrap_err();
-    assert_eq!(unmet.obligations().len(), 2);
-}
-
-#[test]
-fn evidence_is_only_built_where_the_check_passes() {
-    let nat = lazy(Lazy::Nat);
-    assert_eq!(Evidence::finite(site("Nat"), &nat, B).unwrap(), None);
-    assert_eq!(Evidence::enumerable(site("Nat"), &nat), None);
-    assert_eq!(Evidence::forced(site("Nat"), &nat), None);
-    // an interval is finite and enumerable, but held lazily
-    let interval = lazy(Lazy::Interval(1, 3));
-    assert!(
-        Evidence::finite(site("1..3"), &interval, B)
-            .unwrap()
-            .is_some()
-    );
-    assert!(Evidence::enumerable(site("1..3"), &interval).is_some());
-    assert_eq!(Evidence::forced(site("1..3"), &interval), None);
-
-    assert_eq!(Evidence::non_empty(site("{}"), &set(&[]), B).unwrap(), None);
-    assert_eq!(
-        Evidence::non_empty(site("3..1"), &lazy(Lazy::Interval(3, 1)), B).unwrap(),
-        None
-    );
-
-    // TLC's error for a non-set reaches the caller instead of a proof
-    let err = Evidence::finite(site("1"), &Value::Int(1), B).unwrap_err();
-    assert_eq!(err.class(), FaultClass::Core);
-    let err = Evidence::non_empty(site("TRUE"), &Value::Bool(true), B).unwrap_err();
-    assert_eq!(err.class(), FaultClass::Core);
-    assert_eq!(Evidence::enumerable(site("1"), &Value::Int(1)), None);
-
-    let interner = Interner::default();
-    let (a1, b1) = (interner.atom("a_1"), interner.atom("b_1"));
-    let s = interner.atom("s");
-    // kinds TLC stops on comparing
-    assert_eq!(
-        Evidence::comparable(site("1 = \"s\""), &Value::Int(1), &Value::Str(s)),
-        None
-    );
-    assert_eq!(
-        Evidence::comparable(site("a_1 = b_1"), &Value::Model(a1), &Value::Model(b1)),
-        None
-    );
-    // composites may clash between members, so no shallow proof covers them
-    let seq = Value::seq(vec![Value::Int(1)], B).unwrap();
-    assert_eq!(
-        Evidence::comparable(site("<<1>> = <<1>>"), &seq, &seq),
-        None
-    );
-    assert_eq!(
-        Evidence::comparable(site("{1} = {1}"), &set(&[1]), &set(&[1])),
-        None
-    );
-    assert!(Evidence::comparable(site("1 = 2"), &Value::Int(1), &Value::Int(2)).is_some());
 }
 
 #[test]
@@ -294,33 +190,29 @@ fn forcing_raises_the_held_error_or_sheds_only_its_own_obligation() {
 
 #[test]
 fn sites_that_read_alike_are_distinct_subjects() {
-    // `DOMAIN f` under two bindings of `f`: one finite, one `Nat`
+    // `DOMAIN f` under two bindings of `f`
     let (first, second) = (Site::new("DOMAIN f"), Site::new("DOMAIN f"));
     assert_ne!(first, second);
     assert_eq!(first.as_str(), second.as_str());
+    assert_eq!(first.to_string(), "DOMAIN f");
     assert_eq!(first.clone(), first);
 
-    let small = Carried::pure(1).with_obligation(Obligation::Finite(first.clone()));
-    let nat = Carried::pure(2).with_obligation(Obligation::Finite(second.clone()));
-    let both = small.zip_with(nat, |a, b| (a, b));
+    let a = Carried::pure(1).with_obligation(Obligation::Forced(first.clone()));
+    let b = Carried::pure(2).with_obligation(Obligation::Forced(second.clone()));
+    let both = a.zip_with(b, |x, y| (x, y));
     assert_eq!(
         owed(&both),
         vec![
-            Obligation::Finite(first.clone()),
-            Obligation::Finite(second.clone())
+            Obligation::Forced(first.clone()),
+            Obligation::Forced(second.clone())
         ],
         "both subjects stay owed"
     );
 
-    let proof = Evidence::finite(first, &set(&[1]), B).unwrap().unwrap();
-    let left = both.discharge(&proof);
-    assert_eq!(owed(&left), vec![Obligation::Finite(second.clone())]);
-    assert!(
-        Evidence::finite(second, &lazy(Lazy::Nat), B)
-            .unwrap()
-            .is_none()
-    );
-    assert!(left.finish().is_err(), "Nat's finiteness is never proven");
+    let left = both.force(&first).unwrap();
+    assert_eq!(owed(&left), vec![Obligation::Forced(second.clone())]);
+    assert!(left.clone().finish().is_err());
+    assert_eq!(left.force(&second).unwrap().finish(), Ok((1, 2)));
 
     // forcing one lazy set never raises an error another set whose text matches holds
     let (p, q) = (Site::new("{x \\in S : P}"), Site::new("{x \\in S : P}"));

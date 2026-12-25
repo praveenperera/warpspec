@@ -521,8 +521,11 @@ pub fn is_subseteq<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     // member by member even when `a` is larger, as TLC tests it
     super::ComparablePair::new(s, "test inclusion of", a, b).map_err(checked::<E>)?;
     for x in xs {
-        let probe = Probe::for_set(s, "\\subseteq", s.child(x), b).map_err(checked::<E>)?;
-        if probe.search(ys.len(), |i| s.child(&ys[i])).is_err() {
+        let x = s.child(x);
+        if ys
+            .binary_search_by(|y| cmp_proven(s, s.child(y), x))
+            .is_err()
+        {
             return Ok(false);
         }
     }
@@ -967,6 +970,42 @@ mod tests {
         assert!(matches!(
             FunctionParts::new(&t, vec![(t.int(1), 1), (t.int(1), 2)]),
             Err(Decline::Layout(_))
+        ));
+    }
+
+    #[test]
+    fn is_subseteq_checks_inclusion_empty_sets_and_comparability() {
+        let t = Tree::new(NameTable::new(["a"]));
+        let other = Tree::new(NameTable::new(["a"]));
+        let empty = t.set(vec![]).unwrap();
+        let s1 = t.set(vec![t.int(1)]).unwrap();
+        let s13 = t.set(vec![t.int(1), t.int(3)]).unwrap();
+        let s123 = t.set(vec![t.int(1), t.int(2), t.int(3)]).unwrap();
+        let s14 = t.set(vec![t.int(1), t.int(4)]).unwrap();
+        let s_str = t.set(vec![t.str(t.names().name("a")).unwrap()]).unwrap();
+        let foreign = other.set(vec![other.int(1)]).unwrap();
+
+        let sub = |a: &_, b: &_| is_subseteq::<_, OpError>(&t, a, b);
+        assert_eq!(sub(&empty, &t.int(1)), Ok(true));
+        assert_eq!(sub(&s13, &empty), Ok(false));
+        assert_eq!(sub(&s13, &s123), Ok(true));
+        assert_eq!(sub(&s14, &s123), Ok(false));
+        assert_eq!(sub(&s123, &s13), Ok(false));
+        assert!(matches!(
+            sub(&s13, &t.int(1)),
+            Err(OpError::Tlc(OpFault::TypeMismatch { .. }))
+        ));
+        assert!(matches!(
+            sub(&s1, &s_str),
+            Err(OpError::Tlc(OpFault::KindClash { .. }))
+        ));
+        assert!(matches!(
+            sub(&s123, &s_str),
+            Err(OpError::Decline(Decline::Incomparable { .. }))
+        ));
+        assert!(matches!(
+            sub(&s13, &foreign),
+            Err(OpError::Decline(Decline::Layout(_)))
         ));
     }
 }
