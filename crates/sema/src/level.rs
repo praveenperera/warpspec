@@ -23,6 +23,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use warpspec_syntax::lower::{Ast, Def, Name};
 
@@ -456,6 +457,9 @@ pub enum Resolved<'a, E> {
     Applied { body: &'a Ast, env: E },
     /// TLC reads expression arguments but an OpArgNode has bound zero
     BoundCall {
+        /// The definition's identity: the address of its body paired with its binding frame id
+        /// (`0` for global or non-frame definitions)
+        key: (usize, u64),
         body: &'a Ast,
         env: E,
         arities: &'a [usize],
@@ -466,8 +470,9 @@ pub enum Resolved<'a, E> {
     /// parameters to the arguments; under [`LevelSemantics::TlcBound`] it leaves them
     /// unbound, so they read as constants
     Unfold {
-        /// The definition's identity: the address of its body
-        key: usize,
+        /// The definition's identity: the address of its body paired with its binding frame id
+        /// (`0` for global or non-frame definitions)
+        key: (usize, u64),
         body: &'a Ast,
         env: E,
         /// See [`Unfold::memo`]
@@ -495,6 +500,10 @@ pub trait AstLevelContext<'a> {
     /// `env` with the LET definitions `defs` bound, which [`LevelSemantics::SanyLexical`]
     /// reads its body in
     fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env;
+
+    /// `env` with `names` bound as constants (quantifier, function, set, and `CHOOSE`
+    /// variables, `LAMBDA` parameters, and under [`LevelSemantics::TlcBound`] `LET` names)
+    fn bind_constants(&self, env: &Self::Env, names: &[&'a str]) -> Self::Env;
 }
 
 impl<'a, C: AstLevelContext<'a>> AstLevelContext<'a> for &C {
@@ -513,47 +522,22 @@ impl<'a, C: AstLevelContext<'a>> AstLevelContext<'a> for &C {
     fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env {
         (**self).bind_let(env, defs)
     }
-}
 
-/// Names bound inside a formula the walk entered, which read as constants: a quantifier's,
-/// a LAMBDA's parameters, and under [`LevelSemantics::TlcBound`] a LET's definitions
-#[derive(Clone, Default)]
-pub struct Bound<'a>(Option<Rc<(&'a str, Bound<'a>)>>);
-
-impl<'a> Bound<'a> {
-    fn with(&self, names: impl IntoIterator<Item = &'a str>) -> Bound<'a> {
-        names
-            .into_iter()
-            .fold(self.clone(), |up, n| Bound(Some(Rc::new((n, up)))))
-    }
-
-    fn has(&self, n: &str) -> bool {
-        let mut b = &self.0;
-        while let Some(f) = b {
-            if f.0 == n {
-                return true;
-            }
-            b = &(f.1).0;
-        }
-        false
+    fn bind_constants(&self, env: &Self::Env, names: &[&'a str]) -> Self::Env {
+        (**self).bind_constants(env, names)
     }
 }
 
-/// A lowered expression in an engine's scope, with the names bound inside it since
+/// A lowered expression in an engine's scope
 pub struct AstNode<'a, E> {
     pub ast: &'a Ast,
     pub env: E,
-    pub bound: Bound<'a>,
 }
 
 impl<'a, E> AstNode<'a, E> {
-    /// `ast` read in `env`, with no name bound inside it yet
+    /// `ast` read in `env`
     pub fn new(ast: &'a Ast, env: E) -> Self {
-        AstNode {
-            ast,
-            env,
-            bound: Bound::default(),
-        }
+        AstNode { ast, env }
     }
 }
 
@@ -585,18 +569,12 @@ pub fn ast_level<'a, C: AstLevelContext<'a>>(
 
 impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
     type Node = AstNode<'a, C::Env>;
-    type Key = usize;
+    type Key = (usize, u64);
 
-    fn form(&self, n: &Self::Node, sem: LevelSemantics) -> Form<Self::Node, usize> {
-        let kid = |a: &'a Ast| AstNode {
-            ast: a,
-            env: n.env.clone(),
-            bound: n.bound.clone(),
-        };
-        let under = |a: &'a Ast, names: Vec<&'a str>| AstNode {
-            ast: a,
-            env: n.env.clone(),
-            bound: n.bound.with(names),
+    fn form(&self, n: &Self::Node, sem: LevelSemantics) -> Form<Self::Node, (usize, u64)> {
+        let kid = |a: &'a Ast| AstNode::new(a, n.env.clone());
+        let under = |a: &'a Ast, names: Vec<&'a str>| {
+            AstNode::new(a, self.ctx.bind_constants(&n.env, &names))
         };
         let kids = |xs: Vec<&'a Ast>| xs.into_iter().map(kid).collect::<Vec<_>>();
         match n.ast {
@@ -607,17 +585,6 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                     _ => &[],
                 };
                 let args_kids = || args.iter().map(kid).collect::<Vec<_>>();
-                if n.bound.has(x) {
-                    return if args.is_empty() {
-                        Form::Constant
-                    } else {
-                        Form::Use {
-                            least: Level::Constant,
-                            args: args_kids(),
-                            unfold: None,
-                        }
-                    };
-                }
                 match self.ctx.resolve(x, args, &n.env, sem) {
                     Resolved::Variable => Form::Variable,
                     Resolved::Constant if args.is_empty() => Form::Constant,
@@ -642,6 +609,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                         Form::Other(kids)
                     }
                     Resolved::BoundCall {
+                        key,
                         body,
                         env,
                         arities,
@@ -655,7 +623,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                             .map(|(_, a)| kid(a))
                             .collect(),
                         unfold: Some(Unfold {
-                            key: key(body),
+                            key,
                             body: AstNode::new(body, env),
                             memo,
                             by_args: false,
@@ -689,11 +657,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
             Ast::Let(defs, body) => match sem {
                 LevelSemantics::SanyLexical => Form::Let {
                     defs: Vec::new(),
-                    body: AstNode {
-                        ast: body,
-                        env: self.ctx.bind_let(&n.env, defs),
-                        bound: n.bound.clone(),
-                    },
+                    body: AstNode::new(body, self.ctx.bind_let(&n.env, defs)),
                 },
                 // TLC walks each definition with those before it bound to a constant, and the
                 // body with all of them so
@@ -750,23 +714,42 @@ impl<'a, R: Clone> Clone for LexScope<'a, R> {
 }
 
 struct LexFrame<'a, R> {
-    name: &'a str,
-    b: LexBinding<'a, R>,
+    id: u64,
+    kind: LexFrameKind<'a, R>,
     up: Option<Rc<LexFrame<'a, R>>>,
+}
+
+enum LexFrameKind<'a, R> {
+    Single { name: &'a str, b: LexBinding<'a, R> },
+    Let { defs: &'a [Arc<Def>], limit: usize },
+}
+
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 enum LexBinding<'a, R> {
     /// A parameter of a body [`LevelSemantics::TlcBound`] reads, a constant there
     Constant,
-    /// A parameter bound to its argument, or a LET definition without parameters, read in
-    /// its scope
+    /// A parameter bound to its argument, read in its scope
     Lazy(&'a Ast, LexScope<'a, R>),
-    /// A LET definition with parameters, and its scope
-    Op(&'a Def, LexScope<'a, R>),
 }
 
 fn key(a: &Ast) -> usize {
     a as *const Ast as usize
+}
+
+fn let_def_visible(defs: &[Arc<Def>], limit: usize, i: usize) -> bool {
+    i < limit
+        || defs[i].in_recursive
+        || defs[i].origin.is_some()
+        || !matches!(
+            defs[i].instance,
+            warpspec_syntax::lower::InstanceRole::Plain
+        )
+        || (i == limit && defs[i].name.ends_with(warpspec_syntax::lower::FUNCTION_APP))
 }
 
 impl<'a, R: Clone> LexScope<'a, R> {
@@ -779,8 +762,8 @@ impl<'a, R: Clone> LexScope<'a, R> {
         LexScope {
             outer: self.outer.clone(),
             local: Some(Rc::new(LexFrame {
-                name,
-                b,
+                id: next_frame_id(),
+                kind: LexFrameKind::Single { name, b },
                 up: self.local.clone(),
             })),
         }
@@ -812,16 +795,41 @@ impl<'a, R: Clone> LexScope<'a, R> {
         })
     }
 
-    /// This scope with the LET definitions `defs` bound, each read in the scope before it
+    /// This scope with the LET definitions `defs` bound in a single lexical frame
     pub fn bind_let(&self, defs: &'a [Arc<Def>]) -> Self {
-        defs.iter().fold(self.clone(), |s, d| {
-            let b = if d.params.is_empty() {
-                LexBinding::Lazy(&d.body, s.clone())
-            } else {
-                LexBinding::Op(d, s.clone())
+        if defs.is_empty() {
+            return self.clone();
+        }
+        LexScope {
+            outer: self.outer.clone(),
+            local: Some(Rc::new(LexFrame {
+                id: next_frame_id(),
+                kind: LexFrameKind::Let {
+                    defs,
+                    limit: defs.len(),
+                },
+                up: self.local.clone(),
+            })),
+        }
+    }
+
+    /// Narrow the innermost `LET` frame to the scope visible inside definition `d`, keeping the
+    /// same frame id so recursive references share one unfold key
+    pub fn for_let_def(&self, d: &Def) -> Self {
+        if let Some(frame) = &self.local
+            && let LexFrameKind::Let { defs, .. } = frame.kind
+            && let Some(i) = defs.iter().position(|x| std::ptr::eq(x.as_ref(), d))
+        {
+            return LexScope {
+                outer: self.outer.clone(),
+                local: Some(Rc::new(LexFrame {
+                    id: frame.id,
+                    kind: LexFrameKind::Let { defs, limit: i },
+                    up: frame.up.clone(),
+                })),
             };
-            s.bind(&d.name, b)
-        })
+        }
+        self.clone()
     }
 
     /// What `n` applied to `args` stands for among the names the walk bound, if it bound it
@@ -833,20 +841,66 @@ impl<'a, R: Clone> LexScope<'a, R> {
     ) -> Option<Resolved<'a, Self>> {
         let mut f = &self.local;
         while let Some(x) = f {
-            if x.name == n {
-                return Some(match &x.b {
-                    LexBinding::Constant => Resolved::Constant,
-                    LexBinding::Lazy(b, e) => Resolved::bound(b, e.clone(), args),
-                    // a LET operator's body closes over its scope, so its level is not kept
-                    LexBinding::Op(d, e) => Resolved::call(
-                        &d.body,
-                        e.call(&d.params, args, self, sem),
-                        Some(&d.op_arity),
-                        args.len(),
-                        sem,
-                        false,
-                    ),
-                });
+            match &x.kind {
+                LexFrameKind::Single { name, b } if *name == n => {
+                    return Some(match b {
+                        LexBinding::Constant => Resolved::Constant,
+                        LexBinding::Lazy(b, e) if args.is_empty() => Resolved::Unfold {
+                            key: (key(b), x.id),
+                            body: b,
+                            env: e.clone(),
+                            memo: true,
+                            by_args: false,
+                        },
+                        LexBinding::Lazy(b, e) => Resolved::Applied {
+                            body: b,
+                            env: e.clone(),
+                        },
+                    });
+                }
+                LexFrameKind::Single { .. } => {}
+                LexFrameKind::Let { defs, limit } => {
+                    if let Some((i, d)) = defs
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|&(i, d)| let_def_visible(defs, *limit, i) && d.name == n)
+                    {
+                        let def_env = LexScope {
+                            outer: self.outer.clone(),
+                            local: Some(Rc::new(LexFrame {
+                                id: x.id,
+                                kind: LexFrameKind::Let { defs, limit: i },
+                                up: x.up.clone(),
+                            })),
+                        };
+                        return Some(if d.params.is_empty() {
+                            if args.is_empty() {
+                                Resolved::Unfold {
+                                    key: (key(&d.body), x.id),
+                                    body: &d.body,
+                                    env: def_env,
+                                    memo: true,
+                                    by_args: false,
+                                }
+                            } else {
+                                Resolved::Applied {
+                                    body: &d.body,
+                                    env: def_env,
+                                }
+                            }
+                        } else {
+                            Resolved::call(
+                                &d.body,
+                                def_env.call(&d.params, args, self, sem),
+                                Some(&d.op_arity),
+                                args.len(),
+                                sem,
+                                Some(x.id),
+                            )
+                        });
+                    }
+                }
             }
             f = &x.up;
         }
@@ -855,33 +909,38 @@ impl<'a, R: Clone> LexScope<'a, R> {
 }
 
 impl<'a, E> Resolved<'a, E> {
-    /// Resolve a call in its bound scope, keeping levels only for closed definitions
+    /// Resolve a call in its bound scope, keeping levels for definitions keyed by `scope`
+    /// (`Some(0)` for closed global definitions, `Some(frame_id)` for local `LET` operators,
+    /// `None` when the call's captured scope has no key)
     pub fn call(
         body: &'a Ast,
         env: E,
         arities: Option<&'a [usize]>,
         argc: usize,
         sem: LevelSemantics,
-        closed: bool,
+        scope: Option<u64>,
     ) -> Self {
+        let memo_scope = scope.is_some();
+        let key = (key(body), scope.unwrap_or(0));
         if let (LevelSemantics::TlcBound, Some(arities)) = (sem, arities) {
             if argc == 0 && !arities.is_empty() {
                 return Self::Constant;
             }
             return Self::BoundCall {
+                key,
                 body,
                 env,
                 arities,
-                memo: closed,
+                memo: memo_scope,
             };
         }
         // a lambda has no declared arities, so read its parameters in their scope
         let by_args = arities.is_some_and(|a| reads_by_args(sem, a.iter().copied(), argc));
         Self::Unfold {
-            key: key(body),
+            key,
             body,
             env,
-            memo: closed && (arities.is_some_and(<[_]>::is_empty) || by_args),
+            memo: memo_scope && (arities.is_some_and(<[_]>::is_empty) || by_args),
             by_args,
         }
     }
@@ -892,7 +951,7 @@ impl<'a, E> Resolved<'a, E> {
     pub fn bound(body: &'a Ast, env: E, args: &[Ast]) -> Self {
         if args.is_empty() {
             Resolved::Unfold {
-                key: key(body),
+                key: (key(body), 0),
                 body,
                 env,
                 memo: false,
@@ -941,7 +1000,7 @@ impl<'a> Global<'a> {
                 Some(&d.op_arity),
                 args.len(),
                 sem,
-                true,
+                Some(0),
             ),
         }
     }
@@ -976,6 +1035,10 @@ impl<'a, N: ModuleNames<'a>> AstLevelContext<'a> for ModuleLevels<N> {
 
     fn bind_let(&self, env: &Self::Env, defs: &'a [Arc<Def>]) -> Self::Env {
         env.bind_let(defs)
+    }
+
+    fn bind_constants(&self, env: &Self::Env, names: &[&'a str]) -> Self::Env {
+        env.constants(names.iter().copied())
     }
 }
 
@@ -1401,6 +1464,354 @@ mod tests {
         assert_eq!(
             both(&m, app(&top, vec![id("N")])),
             (Level::Constant, Level::Constant)
+        );
+    }
+
+    #[test]
+    fn chained_zero_arg_let_defs_are_memoized_per_frame() {
+        // D0 == base, D1 == D0 + D0, ..., D30 == D29 + D29: without per-frame memoization
+        // SanyLexical visits 2^31 nodes
+        let chain = |base: Ast| {
+            let mut defs = Vec::with_capacity(31);
+            defs.push(def("D0", &[], base));
+            for i in 1..=30 {
+                let prev = format!("D{}", i - 1);
+                defs.push(def(
+                    &format!("D{i}"),
+                    &[],
+                    Ast::Bin("+", Box::new(id(&prev)), Box::new(id(&prev))),
+                ));
+            }
+            Ast::Let(defs, Box::new(id("D30")))
+        };
+        let m = module();
+        assert_eq!(
+            both(&m, chain(Ast::Num(0))),
+            (Level::Constant, Level::Constant)
+        );
+        assert_eq!(both(&m, chain(id("x"))), (Level::State, Level::State));
+    }
+
+    #[test]
+    fn parameterized_operator_let_defs_keep_distinct_levels_per_call() {
+        // F(p) == LET D == p IN D + D: F(0) and F(x) bind distinct LexFrame ids for D and p
+        // and must never collide in LevelWalk::done
+        let f_body = Ast::Let(
+            vec![def("D", &[], id("p"))],
+            Box::new(Ast::Bin("+", Box::new(id("D")), Box::new(id("D")))),
+        );
+        let m = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: [(String::from("F"), def("F", &["p"], f_body))]
+                .into_iter()
+                .collect(),
+        };
+        let mut w = LevelWalk::new(AstHost::new(ModuleLevels(&m)), SanyLexical);
+        let f0: &'static Ast = leak(app("F", vec![Ast::Num(0)]));
+        let fx: &'static Ast = leak(app("F", vec![id("x")]));
+        let both_sum: &'static Ast = leak(Ast::Bin(
+            "+",
+            Box::new(app("F", vec![Ast::Num(0)])),
+            Box::new(app("F", vec![id("x")])),
+        ));
+        assert_eq!(
+            w.level(&AstNode::new(f0, LexScope::new(()))),
+            Level::Constant
+        );
+        assert_eq!(w.level(&AstNode::new(fx, LexScope::new(()))), Level::State);
+        assert_eq!(
+            w.level(&AstNode::new(both_sum, LexScope::new(()))),
+            Level::State
+        );
+    }
+
+    #[test]
+    fn bound_names_survive_operator_and_let_unfolding() {
+        let bound = |name: &str, set: Ast| warpspec_syntax::lower::Bound {
+            names: vec![name.into()],
+            tuple: false,
+            set,
+            shares_set: false,
+        };
+        let m = Module {
+            vars: ["v", "s", "x"].into_iter().collect(),
+            defs: [(String::from("Id"), def("Id", &["a"], id("a")))]
+                .into_iter()
+                .collect(),
+        };
+        // \E v \in S : Id(v) = v with state variable v: unfolding Id(v) must keep v constant
+        let quant = Ast::Quant(
+            false,
+            vec![bound("v", id("S"))],
+            Box::new(Ast::Bin(
+                "=",
+                Box::new(app("Id", vec![id("v")])),
+                Box::new(id("v")),
+            )),
+        );
+        assert_eq!(both(&m, quant), (Level::Constant, Level::Constant));
+
+        // [s \in S |-> LET y == s IN y] with state variable s: unfolding y must keep s constant
+        let func_let = Ast::FuncCons(
+            vec![bound("s", id("S"))],
+            Box::new(Ast::Let(vec![def("y", &[], id("s"))], Box::new(id("y")))),
+        );
+        assert_eq!(both(&m, func_let), (Level::Constant, Level::Constant));
+
+        // inner LET shadowing an outer quantifier variable resolves to the LET's body
+        let shadow = Ast::Quant(
+            false,
+            vec![bound("v", id("S"))],
+            Box::new(Ast::Let(vec![def("v", &[], id("x"))], Box::new(id("v")))),
+        );
+        assert_eq!(both(&m, shadow), (Level::State, Level::State));
+    }
+
+    #[test]
+    fn chained_parameterized_let_ops_are_memoized_per_frame() {
+        // D0(a) == a, D1(a) == D0(a) + D0(a), ..., D30(a) == D29(a) + D29(a): without
+        // per-frame memoization on LexBinding::Op, SanyLexical visits 2^31 nodes
+        let chain = |arg: Ast| {
+            let mut defs = Vec::with_capacity(31);
+            defs.push(def("D0", &["a"], id("a")));
+            for i in 1..=30 {
+                let prev = format!("D{}", i - 1);
+                defs.push(def(
+                    &format!("D{i}"),
+                    &["a"],
+                    Ast::Bin(
+                        "+",
+                        Box::new(app(&prev, vec![id("a")])),
+                        Box::new(app(&prev, vec![id("a")])),
+                    ),
+                ));
+            }
+            Ast::Let(defs, Box::new(app("D30", vec![arg])))
+        };
+        let m = module();
+        assert_eq!(
+            both(&m, chain(Ast::Num(0))),
+            (Level::Constant, Level::Constant)
+        );
+        assert_eq!(both(&m, chain(id("x"))), (Level::State, Level::State));
+
+        // F(p) == LET D(a) == p + a IN D(0) + D(1): F(0) and F(x) get distinct LexFrame ids
+        // for D so F(0)'s constant memo never collides with F(x)'s state level
+        let f_body = Ast::Let(
+            vec![def(
+                "D",
+                &["a"],
+                Ast::Bin("+", Box::new(id("p")), Box::new(id("a"))),
+            )],
+            Box::new(Ast::Bin(
+                "+",
+                Box::new(app("D", vec![Ast::Num(0)])),
+                Box::new(app("D", vec![Ast::Num(1)])),
+            )),
+        );
+        let m2 = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: [(String::from("F"), def("F", &["p"], f_body))]
+                .into_iter()
+                .collect(),
+        };
+        let mut w = LevelWalk::new(AstHost::new(ModuleLevels(&m2)), SanyLexical);
+        let f0: &'static Ast = leak(app("F", vec![Ast::Num(0)]));
+        let fx: &'static Ast = leak(app("F", vec![id("x")]));
+        let both_sum: &'static Ast = leak(Ast::Bin(
+            "+",
+            Box::new(app("F", vec![Ast::Num(0)])),
+            Box::new(app("F", vec![id("x")])),
+        ));
+        assert_eq!(
+            w.level(&AstNode::new(f0, LexScope::new(()))),
+            Level::Constant
+        );
+        assert_eq!(w.level(&AstNode::new(fx, LexScope::new(()))), Level::State);
+        assert_eq!(
+            w.level(&AstNode::new(both_sum, LexScope::new(()))),
+            Level::State
+        );
+    }
+
+    #[test]
+    fn let_frame_visibility_handles_recursion_function_app_and_shadowing() {
+        let rec_def = |name: &str, params: &[&str], body: Ast| {
+            Arc::new(Def {
+                name: name.into(),
+                params: params.iter().map(|s| (*s).into()).collect(),
+                op_arity: vec![0; params.len()],
+                body,
+                in_recursive: true,
+                origin: None,
+                instance: Default::default(),
+            })
+        };
+
+        // recursive LET RECURSIVE s(_) with root VARIABLE s: s(2) is Constant, s(v) is State
+        let s_def = rec_def(
+            "s",
+            &["n"],
+            Ast::If(
+                Box::new(Ast::Bin("=", Box::new(id("n")), Box::new(Ast::Num(0)))),
+                Box::new(Ast::Num(0)),
+                Box::new(app(
+                    "s",
+                    vec![Ast::Bin("-", Box::new(id("n")), Box::new(Ast::Num(1)))],
+                )),
+            ),
+        );
+        let m_rec = Module {
+            vars: ["v", "s"].into_iter().collect(),
+            defs: HashMap::new(),
+        };
+        assert_eq!(
+            both(
+                &m_rec,
+                Ast::Let(vec![s_def.clone()], Box::new(app("s", vec![Ast::Num(2)])))
+            ),
+            (Level::Constant, Level::Constant)
+        );
+        assert_eq!(
+            both(
+                &m_rec,
+                Ast::Let(vec![s_def], Box::new(app("s", vec![id("v")])))
+            ),
+            (Level::State, Level::State)
+        );
+
+        // mutually recursive LET RECURSIVE f(_), g(_) with root VARIABLE f, g -> Constant
+        let f_def = rec_def("f", &["n"], app("g", vec![id("n")]));
+        let g_def = rec_def("g", &["n"], app("f", vec![id("n")]));
+        let m_mutual = Module {
+            vars: ["f", "g"].into_iter().collect(),
+            defs: HashMap::new(),
+        };
+        assert_eq!(
+            both(
+                &m_mutual,
+                Ast::Let(vec![f_def, g_def], Box::new(app("f", vec![Ast::Num(0)])))
+            ),
+            (Level::Constant, Level::Constant)
+        );
+
+        // recursive LET function (iter!app + iter) with root iter!app referencing VARIABLE v
+        let iter_app = format!("iter{}", warpspec_syntax::lower::FUNCTION_APP);
+        let let_iter_app = def(
+            &iter_app,
+            &["n"],
+            Ast::If(
+                Box::new(Ast::Bin("=", Box::new(id("n")), Box::new(Ast::Num(0)))),
+                Box::new(Ast::Num(0)),
+                Box::new(app(
+                    &iter_app,
+                    vec![Ast::Bin("-", Box::new(id("n")), Box::new(Ast::Num(1)))],
+                )),
+            ),
+        );
+        let let_iter = def("iter", &[], app(&iter_app, vec![Ast::Num(2)]));
+        let root_iter_app = def(
+            &iter_app,
+            &["n"],
+            Ast::Bin("+", Box::new(id("v")), Box::new(id("n"))),
+        );
+        let m_fn = Module {
+            vars: ["v"].into_iter().collect(),
+            defs: [(iter_app, root_iter_app)].into_iter().collect(),
+        };
+        assert_eq!(
+            both(
+                &m_fn,
+                Ast::Let(vec![let_iter_app, let_iter], Box::new(id("iter")))
+            ),
+            (Level::Constant, Level::Constant)
+        );
+
+        // non-recursive LET x == x + 1 IN x with root VARIABLE x does not self-bind under
+        // SanyLexical -> State (TlcBound binds all LET names as constants when walking defs)
+        let m_x = module();
+        assert_eq!(
+            both(
+                &m_x,
+                Ast::Let(
+                    vec![def(
+                        "x",
+                        &[],
+                        Ast::Bin("+", Box::new(id("x")), Box::new(Ast::Num(1)))
+                    )],
+                    Box::new(id("x")),
+                )
+            ),
+            (Level::State, Level::Constant)
+        );
+
+        // non-recursive LET A == B, B == x IN A with outer constant B and VARIABLE x -> Constant
+        // under SanyLexical (TlcBound counts every LET definition, so B == x makes it State)
+        let m_ab = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: [(String::from("B"), def("B", &[], Ast::Num(0)))]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            both(
+                &m_ab,
+                Ast::Let(
+                    vec![def("A", &[], id("B")), def("B", &[], id("x"))],
+                    Box::new(id("A")),
+                )
+            ),
+            (Level::Constant, Level::State)
+        );
+        // expanded nested LET INSTANCE copies (with origin or non-Plain InstanceRole) are
+        // appended after the enclosing module's definitions, so earlier defs must see them
+        let inst_arg = Arc::new(Def {
+            name: "I!Arg".into(),
+            params: vec![],
+            op_arity: vec![],
+            body: Ast::If(
+                Box::new(Ast::Bool(true)),
+                Box::new(Ast::Num(0)),
+                Box::new(id("I!J!Val")),
+            ),
+            in_recursive: false,
+            origin: Some(("Mid".into(), "Arg".into())),
+            instance: warpspec_syntax::lower::InstanceRole::Plain,
+        });
+        let nested_val_origin = Arc::new(Def {
+            name: "I!J!Val".into(),
+            params: vec![],
+            op_arity: vec![],
+            body: id("x"),
+            in_recursive: false,
+            origin: Some(("Leaf".into(), "Val".into())),
+            instance: warpspec_syntax::lower::InstanceRole::Plain,
+        });
+        let nested_val_sub = Arc::new(Def {
+            name: "I!J!Val".into(),
+            params: vec![],
+            op_arity: vec![],
+            body: id("x"),
+            in_recursive: false,
+            origin: None,
+            instance: warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
+        });
+        assert_eq!(
+            both(
+                &m_x,
+                Ast::Let(
+                    vec![inst_arg.clone(), nested_val_origin],
+                    Box::new(id("I!Arg"))
+                )
+            ),
+            (Level::State, Level::State)
+        );
+        assert_eq!(
+            both(
+                &m_x,
+                Ast::Let(vec![inst_arg, nested_val_sub], Box::new(id("I!Arg")))
+            ),
+            (Level::State, Level::State)
         );
     }
 

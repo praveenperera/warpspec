@@ -47,6 +47,7 @@ impl Scheduled<'_> {
     ) -> L<Program> {
         let Scheduled {
             loader,
+            orig_index,
             const_names,
             fresh_names,
             applied,
@@ -191,9 +192,20 @@ impl Scheduled<'_> {
             .expect("loaded root module")
             .name
             .clone();
+        let java_ops = orig_index
+            .iter()
+            .filter_map(|(name, &id)| {
+                let (m, on) = &loader.origins[id.index()];
+                let op = warpspec_sema::level::JavaOp::in_module(m, on)?;
+                Some((name.clone(), op))
+            })
+            .collect();
         let action_source = crate::action::split::Source {
             defs: loader.defs,
             spec: spec_action,
+            written_defs: orig_index,
+            variables: loader.vars.keys().cloned().collect(),
+            java_ops,
             declared: loader
                 .modules
                 .iter()

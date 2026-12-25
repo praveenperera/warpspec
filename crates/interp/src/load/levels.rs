@@ -119,7 +119,7 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
             }
             // a LET operator's body closes over its scope, so its level is not kept
             Some(SpecBound::Let(d, s)) => Resolved::Unfold {
-                key: &d.body as *const Ast as usize,
+                key: (&d.body as *const Ast as usize, 0),
                 body: &d.body,
                 env: LexScope::new(s.clone()).call(&d.params, args, env, sem),
                 memo: false,
@@ -130,10 +130,10 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
     }
 
     fn bind_let(&self, env: &Self::Env, defs: &'b [Arc<Def>]) -> Self::Env {
-        // a round binds each definition to read the ones before it and those of the round before.
-        // only one a RECURSIVE declares is named by an earlier one, and a path of names meets
-        // each once, so it goes back at most that many rounds
-        let rounds = 1 + defs.iter().filter(|d| d.in_recursive).count();
-        (0..rounds).fold(env.clone(), |env, _| env.bind_let(defs))
+        env.bind_let(defs)
+    }
+
+    fn bind_constants(&self, env: &Self::Env, names: &[&'b str]) -> Self::Env {
+        env.constants(names.iter().copied())
     }
 }

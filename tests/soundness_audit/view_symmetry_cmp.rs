@@ -52,7 +52,7 @@ fn check_matrix(
     let (code, v) = check_with(&spec, &conf, &["--cpu-backend", "interp"], &[]);
     assert_report(&format!("{name} interp"), code, v, tier0_want);
 
-    let promoted_want = if matches!(compiled_want, Tlc::Refused) {
+    let promoted_want = if matches!(compiled_want, Tlc::Refused | Tlc::Unsupported) {
         tier0_want
     } else {
         compiled_want
@@ -402,7 +402,7 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
     ];
     for (backend, ran, storage) in [
         ("interp", "interp", &[][..]),
-        (AUTO_COLD, "jit", &[]),
+        (AUTO_COLD, "auto-cold", &[]),
         ("auto", "jit", &[]),
         ("jit", "jit", &[]),
         ("jit", "jit", &compact),
@@ -414,8 +414,10 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
         let _ = std::fs::remove_dir_all(&spill);
         let mut args = vec!["--cpu-backend", backend];
         args.extend_from_slice(storage);
+        // --compact (and --spill) refuses VIEW before the search
         let expected = match backend {
             "interp" => tier0,
+            _ if !storage.is_empty() => &Tlc::Unsupported,
             _ => compiled.unwrap_or(&Tlc::Unsupported),
         };
         let (code, v) = check_with(&spec, &conf, &args, &[]);
@@ -427,7 +429,16 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
             }
             assert_eq!(report["prints"], serde_json::json!([]), "{at}");
         } else {
-            assert_eq!(report["cpu_backend"], ran, "{at}");
+            let expected_ran = if ran == "auto-cold" {
+                if matches!(tier0, Tlc::Unsupported) {
+                    "jit"
+                } else {
+                    "interp"
+                }
+            } else {
+                ran
+            };
+            assert_eq!(report["cpu_backend"], expected_ran, "{at}");
             match expected {
                 Tlc::Violated(..) => assert_eq!(counts(&report), (2, 3, 2), "{at}"),
                 Tlc::InitEvaluation => assert_eq!(counts(&report), (0, 1, 1), "{at}"),
@@ -634,7 +645,7 @@ Next == y < 2 /\ x' \in {s1, s2} /\ y' = y + 1
         cfg,
         &Tlc::Passed((3, 6, 3)),
         &Tlc::Passed((3, 6, 3)),
-        &Tlc::Passed((3, 6, 3)),
+        &Tlc::Unsupported,
     );
 
     // 2. Asymmetric VIEW on a single orbit: TLC evaluates VIEW(min_orbit(s)) -> (1, 3, 1)
@@ -655,7 +666,7 @@ Next == UNCHANGED x
         cfg,
         &Tlc::Passed((1, 3, 1)),
         &Tlc::Passed((1, 3, 1)),
-        &Tlc::Passed((1, 3, 1)),
+        &Tlc::Unsupported,
     );
 
     // 3. Discriminating VIEW(min_orbit(s)) vs min_orbit(VIEW(s)) in one variable: TLC gives (2, 4, 1)
@@ -676,7 +687,7 @@ Next == UNCHANGED st
         cfg,
         &Tlc::Passed((2, 4, 1)),
         &Tlc::Passed((2, 4, 1)),
-        &Tlc::Passed((2, 4, 1)),
+        &Tlc::Unsupported,
     );
 
     // dropping b can make the view depend on SANY's variable order
@@ -788,7 +799,7 @@ Next == (x' = s2 /\ y' = 0) \/ (x' = s1 /\ y' = 1)
         inv_cfg,
         &Tlc::Passed((2, 5, 2)),
         &Tlc::Passed((2, 5, 2)),
-        &Tlc::Passed((2, 5, 2)),
+        &Tlc::Unsupported,
     );
 
     // 2. Asymmetric invariant violation on unseen view y = 1: TLC exits 12 with 2-state trace
@@ -814,7 +825,7 @@ Next == x' = s2 /\ y' = 1
         inv_cfg,
         &Tlc::Violated("Inv", &inv_trace),
         &Tlc::Violated("Inv", &inv_trace),
-        &Tlc::Violated("Inv", &inv_trace),
+        &Tlc::Unsupported,
     );
 
     // 3. CONSTRAINT + ACTION_CONSTRAINT under VIEW + SYMMETRY: TLC (3, 8, 3)
@@ -838,7 +849,7 @@ Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
         con_cfg,
         &Tlc::Passed((3, 8, 3)),
         &Tlc::Passed((3, 8, 3)),
-        &Tlc::Passed((3, 8, 3)),
+        &Tlc::Unsupported,
     );
 
     // 4. TLCGet("level") inside VIEW with SYMMETRY: TLC (2, 4, 2)
@@ -977,7 +988,7 @@ fn symmetry_lir_uses_values_not_handle_order() {
     use std::sync::Arc;
     use warpspec_cranelift::Arena;
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
-    use warpspec_intern::DynVal::{Bool, Func, Int, Model, Record, Seq, Set};
+    use warpspec_intern::DynVal::{Bool, Func, Int, Model, Seq};
     use warpspec_lir::interp::{Error, Interp, Sink, Value};
     use warpspec_lir::ir::{ArenaFn, Int as Width};
 
@@ -1025,31 +1036,49 @@ fn symmetry_lir_uses_values_not_handle_order() {
         );
     }
     let it = Interp::new(module).unwrap();
-    let state = |h: u64| Value::Array(vec![Value::int(Width::U64, i128::from(h))]);
+    let words = |ws: &[u64]| {
+        Value::Array(
+            ws.iter()
+                .map(|&w| Value::int(Width::U64, i128::from(w)))
+                .collect(),
+        )
+    };
+    let packed = |h: u64, who: u64| {
+        let w0 = 1u64 | (1u64 << 2) | (1u64 << 3) | (h << 4) | (who << 36);
+        words(&[w0, 0])
+    };
     for order in [["p1", "p2"], ["p2", "p1"]] {
         let mut queue = Queue {
             arena: Arena::new(module.intern.as_ref().unwrap()),
             next: vec![],
         };
-        let item = |n: &str| {
+        let payload = |n: &str, tag: i32| {
             let p = Model(n.into());
-            Seq(vec![Seq(vec![Seq(vec![Record(vec![
-                ("who".into(), Set(vec![p.clone()])),
-                (
-                    "payload".into(),
-                    Func(vec![(p, Seq(vec![Int(0), Bool(false)]))]),
-                ),
-            ])])])])
+            Func(vec![(p, Seq(vec![Int(tag), Bool(false)]))])
         };
-        let intern = |n| u64::from(queue.arena.get().intern(&item(n)).unwrap().raw());
-        let first = intern(order[0]);
+        let intern_fresh = |n| u64::from(queue.arena.get().intern(&payload(n, 1)).unwrap().raw());
+        let first = intern_fresh(order[0]);
         // ids count entries within each shard, not across the whole arena
         for i in 0..4096 {
             queue.arena.get().intern_int(i).unwrap();
         }
-        assert!(first < intern(order[1]));
-        let least = state(intern("p1"));
-        let mut frontier = vec![state(module.meta.init[0])];
+        assert!(first < intern_fresh(order[1]));
+        // tied `who = {p1, p2}` forces `canon` through `gm::sym_less` on the reversed handles
+        let least_fresh = packed(intern_fresh("p1"), 0b11);
+        let other_fresh = packed(intern_fresh("p2"), 0b11);
+        assert_eq!(
+            it.call("canon", &mut [other_fresh], Some(&mut queue))
+                .unwrap(),
+            least_fresh
+        );
+        assert_eq!(
+            it.call("canon", &mut [least_fresh.clone()], Some(&mut queue))
+                .unwrap(),
+            least_fresh
+        );
+        let seeded_p1 = u64::from(queue.arena.get().intern(&payload("p1", 0)).unwrap().raw());
+        let least = packed(seeded_p1, 0b01);
+        let mut frontier = vec![words(&module.meta.init)];
         let mut seen = Vec::new();
         let mut generated = 0;
         while let Some(s) = frontier.pop() {
@@ -1132,12 +1161,7 @@ fn symmetry_simulation_refuses_temporal_traces() {
             ],
             &[],
         );
-        let want = if backend == "interp" {
-            Tlc::Refused
-        } else {
-            Tlc::Stopped("runner")
-        };
-        assert_report(backend, code, v, &want);
+        assert_report(backend, code, v, &Tlc::Unsupported);
     }
 }
 

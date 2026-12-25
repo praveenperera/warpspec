@@ -5,19 +5,26 @@ use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Env, LetFrom, Machine, Members, bind_slots, let_frame, lookup, push,
 };
-use crate::level::{Outer, expr_level};
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use warpspec_sema::actions::{self, ActionHost, Body, Callee, HostError, Lookup, Written};
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup};
-use warpspec_sema::level::{Level, LevelSemantics};
-use warpspec_syntax::lower::{Ast, Bound, Def, strip_hygiene_suffix};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, OpId};
+use warpspec_sema::level::{
+    AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, Resolved, ast_level,
+};
+use warpspec_syntax::lower::{Ast, Bound, Def, Name, strip_hygiene_suffix};
 
 pub(crate) struct Source {
     pub(crate) defs: Vec<Arc<Def>>,
     pub(crate) spec: Option<Ast>,
+    /// Pre-cfg written definitions by lowered name, for SANY's lexical level
+    pub(crate) written_defs: HashMap<String, OpId>,
+    /// Declared state variables, for SANY's lexical level
+    pub(crate) variables: HashSet<String>,
+    /// Pre-cfg standard/library Java operators with non-constant minLevel, by lowered name
+    pub(crate) java_ops: HashMap<String, JavaOp>,
     pub(crate) declared: HashSet<String>,
     pub(crate) substituted: HashSet<String>,
     pub(crate) origins: HashMap<String, String>,
@@ -110,6 +117,81 @@ enum Arg<'p> {
     Op(Closure<'p>),
 }
 
+/// Evaluation frames paired with SANY's pre-cfg lexical scope for `ActionHost::level`
+#[derive(Clone)]
+struct SplitEnv<'p> {
+    eval: Env<'p>,
+    lex: LexScope<'p, ()>,
+    lets: Option<Rc<LetScope<'p>>>,
+}
+
+struct LetScope<'p> {
+    frame: usize,
+    lex: LexScope<'p, ()>,
+    up: Option<Rc<LetScope<'p>>>,
+}
+
+impl<'p> SplitEnv<'p> {
+    fn top() -> Self {
+        Self {
+            eval: None,
+            lex: LexScope::new(()),
+            lets: None,
+        }
+    }
+
+    fn find_let(&self, frame: usize) -> Option<Rc<LetScope<'p>>> {
+        let mut cur = self.lets.as_ref();
+        while let Some(node) = cur {
+            if node.frame == frame {
+                return Some(node.clone());
+            }
+            cur = node.up.as_ref();
+        }
+        None
+    }
+}
+
+/// SANY's pre-cfg lexical level context over the written AST (ignoring cfg `=`/`<-` bindings)
+#[derive(Clone, Copy)]
+struct SanyLevels<'p>(&'p Source);
+
+impl<'p> AstLevelContext<'p> for SanyLevels<'p> {
+    type Env = LexScope<'p, ()>;
+
+    fn resolve(
+        &self,
+        n: &'p Name,
+        args: &'p [Ast],
+        env: &Self::Env,
+        sem: LevelSemantics,
+    ) -> Resolved<'p, Self::Env> {
+        if let Some(r) = env.resolve_local(n, args, sem) {
+            return r;
+        }
+        let global = if self.0.variables.contains(n.as_str()) {
+            Global::Variable
+        } else if self.0.declared.contains(n.as_str()) {
+            Global::Constant
+        } else if let Some(&op) = self.0.java_ops.get(n.as_str()) {
+            Global::Java(op)
+        } else if let Some(&id) = self.0.written_defs.get(n.as_str()) {
+            Global::Def(&self.0.defs[id.index()])
+        } else {
+            JavaOp::named(n).map_or(Global::Opaque(Level::Constant), Global::Java)
+        };
+        global.resolve(args, env, (), sem)
+    }
+
+    fn bind_let(&self, env: &Self::Env, defs: &'p [Arc<Def>]) -> Self::Env {
+        env.bind_let(defs)
+    }
+
+    fn bind_constants(&self, env: &Self::Env, names: &[&'p str]) -> Self::Env {
+        env.constants(names.iter().copied())
+    }
+}
+
 type Result<T> = std::result::Result<T, HostError<Fault>>;
 fn fault(f: Fault) -> HostError<Fault> {
     match f {
@@ -127,12 +209,17 @@ fn body(d: &Def, substituted: bool) -> Body<'_> {
 }
 
 impl<'p> ActionHost<'p> for Host<'_, 'p> {
-    type Env = Env<'p>;
+    type Env = SplitEnv<'p>;
     type Value = Arg<'p>;
     type Op = String;
     type Fault = Fault;
     type Domain = (Members, u128);
-    fn lookup(&self, site: &'p Ast, n: &'p str, env: &Env<'p>) -> Lookup<'p, Env<'p>, String> {
+    fn lookup(
+        &self,
+        site: &'p Ast,
+        n: &'p str,
+        env: &SplitEnv<'p>,
+    ) -> Lookup<'p, SplitEnv<'p>, String> {
         let src = &self.m.prog.action_source;
         let name = src.display(n);
         let written = if src.declared.contains(n) {
@@ -159,15 +246,23 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     def: src.display(def),
                     params: &d.params,
                     body: body(d, src.substituted.contains(def)),
-                    env: None,
+                    env: SplitEnv::top(),
                 })
             }
             Some(ExprKind::Local(s) | ExprKind::CallLocal(s, _)) => {
-                let (b, frame) = lookup(env, *s);
+                let (b, frame) = lookup(&env.eval, *s);
                 let Binding::Let(l, ..) = b else {
                     return Lookup::Opaque(Written::NotDefinition);
                 };
                 let d = self.sites.locals[&l.body.id()];
+                let found = env.find_let(Rc::as_ptr(frame) as usize);
+                let callee_env = SplitEnv {
+                    eval: Some(frame.clone()),
+                    lex: found
+                        .as_ref()
+                        .map_or_else(|| LexScope::new(()), |n| n.lex.for_let_def(d)),
+                    lets: found,
+                };
                 Lookup::Def(Callee {
                     written: Written::Definition(name.clone()),
                     def: name,
@@ -176,7 +271,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                         d,
                         l.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
                     ),
-                    env: Some(frame.clone()),
+                    env: callee_env,
                 })
             }
             Some(ExprKind::Var(_) | ExprKind::Fresh(_)) => Lookup::Opaque(Written::NotDefinition),
@@ -195,26 +290,23 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
             _ => Lookup::BuiltIn,
         }
     }
-    fn level(&self, a: &'p Ast, env: &Env<'p>) -> Level {
-        self.sites.get(a).map_or(Level::Constant, |e| {
-            expr_level(
-                self.m.prog.hir.ops.defs(),
-                e,
-                env,
-                LevelSemantics::SanyLexical,
-                Outer::Formal,
-            )
-        })
+    fn level(&self, a: &'p Ast, env: &SplitEnv<'p>) -> Level {
+        ast_level(
+            SanyLevels(&self.m.prog.action_source),
+            a,
+            &env.lex,
+            LevelSemantics::SanyLexical,
+        )
     }
-    fn eval(&mut self, a: &'p Ast, env: &Env<'p>) -> Result<Arg<'p>> {
+    fn eval(&mut self, a: &'p Ast, env: &SplitEnv<'p>) -> Result<Arg<'p>> {
         let e = self.sites.get(a).ok_or_else(|| {
             HostError::Refuses(Fault::unsupported("an unresolved action argument"))
         })?;
         match &e.kind {
             ExprKind::OpRef(id) => return Ok(Arg::Op(Closure::Global(*id))),
-            ExprKind::Lambda(l) => return Ok(Arg::Op(Closure::Lambda(l, env.clone()))),
+            ExprKind::Lambda(l) => return Ok(Arg::Op(Closure::Lambda(l, env.eval.clone()))),
             ExprKind::Local(s) => {
-                let (b, f) = lookup(env, *s);
+                let (b, f) = lookup(&env.eval, *s);
                 match b {
                     Binding::Op(c) => return Ok(Arg::Op(c.clone())),
                     Binding::Let(d, ..) if !d.params.is_empty() => {
@@ -226,11 +318,11 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
             _ => {}
         }
         self.m
-            .eval(e, env, &Ctx::CONSTANT)
+            .eval(e, &env.eval, &Ctx::CONSTANT)
             .map(Arg::Val)
             .map_err(fault)
     }
-    fn domains(&mut self, bs: &'p [Bound], env: &Env<'p>) -> Result<Vec<Self::Domain>> {
+    fn domains(&mut self, bs: &'p [Bound], env: &SplitEnv<'p>) -> Result<Vec<Self::Domain>> {
         let mut last = None;
         bs.iter()
             .map(|b| {
@@ -243,7 +335,11 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     })?;
                 let set = match &last {
                     Some(s) if b.shares_set => s,
-                    _ => last.insert(self.m.eval(&v.set, env, &Ctx::CONSTANT).map_err(fault)?),
+                    _ => last.insert(
+                        self.m
+                            .eval(&v.set, &env.eval, &Ctx::CONSTANT)
+                            .map_err(fault)?,
+                    ),
                 };
                 Ok((Members::normalized(set, self.m.budget()).map_err(fault)?, 0))
             })
@@ -263,29 +359,46 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
         d.1 = 0;
         Ok(())
     }
-    fn bind(&mut self, env: &Env<'p>, b: &'p Bound, v: Arg<'p>) -> Result<Env<'p>> {
+    fn bind(&mut self, env: &SplitEnv<'p>, b: &'p Bound, v: Arg<'p>) -> Result<SplitEnv<'p>> {
         let Arg::Val(v) = v else { unreachable!() };
-        Ok(push(
-            env,
-            bind_slots(self.sites.bounds[&std::ptr::from_ref(b)], &v).map_err(fault)?,
-        ))
+        Ok(SplitEnv {
+            eval: push(
+                &env.eval,
+                bind_slots(self.sites.bounds[&std::ptr::from_ref(b)], &v).map_err(fault)?,
+            ),
+            lex: env.lex.constants(b.names.iter().map(String::as_str)),
+            lets: env.lets.clone(),
+        })
     }
-    fn bind_let(&self, env: &Env<'p>, ds: &'p [Arc<Def>]) -> Env<'p> {
-        let_frame(self.sites.groups[&ds.as_ptr()], env, LetFrom::Action)
+    fn bind_let(&self, env: &SplitEnv<'p>, ds: &'p [Arc<Def>]) -> SplitEnv<'p> {
+        let eval = let_frame(self.sites.groups[&ds.as_ptr()], &env.eval, LetFrom::Action);
+        let lex = env.lex.bind_let(ds);
+        let lets = eval.as_ref().map(|frame| {
+            Rc::new(LetScope {
+                frame: Rc::as_ptr(frame) as usize,
+                lex: lex.clone(),
+                up: env.lets.clone(),
+            })
+        });
+        SplitEnv { eval, lex, lets }
     }
-    fn bind_args(&self, c: &Callee<'p, Env<'p>, String>, args: &[Arg<'p>]) -> Env<'p> {
+    fn bind_args(&self, c: &Callee<'p, SplitEnv<'p>, String>, args: &[Arg<'p>]) -> SplitEnv<'p> {
         if args.is_empty() {
             return c.env.clone();
         }
-        push(
-            &c.env,
-            args.iter()
-                .map(|a| match a {
-                    Arg::Val(v) => Binding::Val(v.clone()),
-                    Arg::Op(c) => Binding::Op(c.clone()),
-                })
-                .collect(),
-        )
+        SplitEnv {
+            eval: push(
+                &c.env.eval,
+                args.iter()
+                    .map(|a| match a {
+                        Arg::Val(v) => Binding::Val(v.clone()),
+                        Arg::Op(c) => Binding::Op(c.clone()),
+                    })
+                    .collect(),
+            ),
+            lex: c.env.lex.constants(c.params.iter().map(String::as_str)),
+            lets: c.env.lets.clone(),
+        }
     }
 }
 
@@ -321,7 +434,8 @@ impl<'p> Machine<'p> {
         };
         let mut host = Host { m: self, sites };
         self.startup.splitting_actions.set(true);
-        let actions = self.with_levels(1, None, || actions::split(&mut host, root, &None, name));
+        let top = SplitEnv::top();
+        let actions = self.with_levels(1, None, || actions::split(&mut host, root, &top, name));
         self.startup.splitting_actions.set(false);
         let actions = actions.map_err(|e| match e {
             actions::SplitError::Throws(t) => match t {
@@ -389,7 +503,7 @@ impl<'p> Machine<'p> {
                     .ok_or_else(|| Fault::unsupported("an unresolved action predicate"))?;
                 Ok(Planned {
                     pred,
-                    env: a.env,
+                    env: a.env.eval,
                     act,
                 })
             })

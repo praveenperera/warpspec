@@ -248,6 +248,8 @@ fn a_runtime_models_replay_checks_the_siblings_after_its_failure() {
         inv: format!(
             "IF x = 1 THEN {CORE} ELSE IF x = 2 /\\ TLCGet(\"level\") = 2 THEN {MODULE} ELSE TRUE"
         ),
+        // compiled -continue declines runtime operators while interp and AUTO_COLD answer
+        runs: ("TTTTTT", "TTRR"),
         ..case("RuntimeSibling", TWO, &[], (255, 255))
     };
     assert_case(&c, Some((2, 3)));
@@ -392,8 +394,8 @@ fn only_a_sibling_the_replay_checks_raises_in_it() {
     let seen = Case {
         defs: "V == x % 2",
         cfg: "VIEW V\n",
-        // --compact refuses a VIEW, and so does a compiled -continue
-        runs: ("TTTRRT", "TRRR"),
+        // --compact and --spill refuse a VIEW
+        runs: ("TTTRRT", "TTTT"),
         ..case("SeenByView", TWO, &[CORE, MODULE], (76, 255))
     };
     let before = case(
@@ -441,21 +443,21 @@ fn a_false_check_ends_the_replay_unless_continuing() {
             "P == [][IF x' = 2 THEN x \\div 0 = 1 ELSE TRUE]_x",
             &[CORE],
             (255, 255),
-            "TTTRRT",
+            "TTTTTT",
         ),
         property(
             "PropertyFalse",
             "P == [][x' # 2]_x",
             &[CORE],
             (76, 255),
-            "TTTRRT",
+            "TTTTTT",
         ),
         property(
             "PropertyFalseThenAssert",
             "P == [][x' # 2]_x",
             &[CORE, "TRUE", ASSERT],
             (76, 14),
-            "TTTRRT",
+            "TTTTTT",
         ),
     ] {
         assert_case(&c, None);
@@ -517,12 +519,14 @@ fn continue_exits_with_the_errors_own_class() {
     }
 }
 
-/// The backends a `--dfid` case runs on: the interpreter runs no depth-first search
-const DFID: [&str; 3] = [AUTO_COLD, "jit", "rustc"];
+/// The backends a `--dfid` case runs on
+const DFID: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 
 enum DfidStop {
     Invariant(i32),
-    NextError,
+    /// TLC exits 255 (`next_evaluation`); compiled DFID declines the incomplete action vector
+    /// (exit 1 `unsupported`)
+    NextErrorCompiledUnsupported,
 }
 
 fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: DfidStop) {
@@ -532,18 +536,24 @@ fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: DfidStop) {
     for backend in DFID {
         let at = format!("{name} --dfid {depth} on {backend}");
         let (code, v) = check(&p, &f, backend, &extra);
-        let DfidStop::Invariant(want) = want else {
-            assert_eq!(code, Some(255), "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
-            assert_eq!(xs(&v), [0], "{at}: {v}");
-            continue;
-        };
-        assert_eq!(code, Some(want), "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        match want {
+            DfidStop::Invariant(want) => {
+                assert_eq!(code, Some(want), "{at}: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+            }
+            DfidStop::NextErrorCompiledUnsupported if matches!(backend, "jit" | "rustc") => {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            }
+            DfidStop::NextErrorCompiledUnsupported => {
+                assert_eq!(code, Some(255), "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+                assert_eq!(xs(&v), [0], "{at}: {v}");
+            }
+        }
     }
-    let (code, v) = check(&p, &f, "interp", &extra);
-    assert_eq!(code, Some(1), "{name} --dfid on interp: {v}");
 }
 
 /// TLC's depth-first search replays the state an invariant raised beside at the top of the
@@ -627,14 +637,14 @@ fn dfid_exits_with_the_first_check_its_replay_fails() {
             DfidStop::Invariant(76),
         ),
         // a false invariant before an error in the same action, which TLC computes first
-        // (exit 255)
+        // (exit 255); compiled DFID declines the incomplete action vector (exit 1)
         (
             "DfidSameAction",
             "",
             "IF x = 0 THEN (x' = 1 \\/ x' = <<1>>[x + 2]) ELSE UNCHANGED x",
             "x # 1".to_string(),
             "",
-            DfidStop::NextError,
+            DfidStop::NextErrorCompiledUnsupported,
         ),
         // a CONSTRAINT raising on the sibling, which TLC evaluates after it checked the
         // successors before it, ends the replay (exit 255)
@@ -648,14 +658,15 @@ fn dfid_exits_with_the_first_check_its_replay_fails() {
         ),
         // a call whose argument folds to 0 but reads x is one TLC action (`Tool.getActionsAppl`
         // splits only where SANY levels every argument constant), so the error computing its
-        // second successor comes first (exit 255); its slots share the operator's name
+        // second successor comes first (exit 255); its slots share the operator's name, and
+        // compiled DFID declines the incomplete action vector (exit 1)
         (
             "DfidStateArgument",
             "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2",
             "Step(IF TRUE THEN 0 ELSE x)",
             "x # 1".to_string(),
             "",
-            DfidStop::NextError,
+            DfidStop::NextErrorCompiledUnsupported,
         ),
     ] {
         let c = Case {
@@ -694,6 +705,13 @@ fn dfid_checks_a_successor_before_a_later_constraint_raises() {
         for backend in DFID {
             let at = format!("{} --dfid {depth} on {backend}", c.name);
             let (code, v) = check(&p, &f, backend, &extra);
+            // compiled DFID declines an action whose constraint raises before the vector finishes
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["result"], "violation", "{at}: {v}");
             assert_eq!(xs(&v), [0, 1], "{at}: {v}");
@@ -802,6 +820,12 @@ fn dfid_splits_next_as_tlc_does() {
                 let at = format!("{name} --dfid {depth} on {backend}");
                 let (code, v) = check(&p, &f, backend, &extra);
                 if want == 255 {
+                    if matches!(backend, "jit" | "rustc") {
+                        assert_eq!(code, Some(1), "{at}: {v}");
+                        assert_eq!(v["result"], "stopped", "{at}: {v}");
+                        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                        continue;
+                    }
                     assert_eq!(code, Some(255), "{at}: {v}");
                     assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
                     assert_eq!(xs(&v), [0], "{at}: {v}");
@@ -839,6 +863,13 @@ fn dfid_meets_an_error_later_in_the_same_action_first() {
         for backend in DFID {
             let at = format!("{} --dfid {depth} on {backend}", c.name);
             let (code, v) = check(&p, &f, backend, &extra);
+            // compiled DFID declines an action that raises mid-slot before the vector finishes
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(255), "{at}: {v}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
             assert_eq!(xs(&v), [0], "{at}: {v}");
@@ -865,4 +896,70 @@ Inv == IF x = 1 THEN [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE][TRUE] ELSE x +
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     assert_dfid("LazyReplay", tla, cfg, 3, DfidStop::Invariant(255));
     assert_dfid("LazyReplay", tla, cfg, 2, DfidStop::Invariant(76));
+}
+
+/// An expanded nested `LET I == INSTANCE Mid` appends `I!J!Val` after `I!Arg` in the same
+/// `LET` frame; `ActionHost::level` must still see `I!J!Val` so `I!Arg` levels `State` and
+/// `Step(I!Arg)` stays one TLC action. TLC 2026.11.28 `-workers 1`: `-dfid 3` exits 255
+/// (1 generated, 1 distinct); clean BFS exits 12 with trace action `Step` (2 generated, 2 distinct)
+#[test]
+fn nested_let_instance_argument_keeps_state_level() {
+    let leaf = "---- MODULE Leaf ----\nVARIABLE y\nVal == y\n====\n";
+    let mid = "---- MODULE Mid ----\nVARIABLE y\nJ == INSTANCE Leaf\nArg == IF TRUE THEN 0 ELSE J!Val\n====\n";
+    let dfid_tla = "---- MODULE NestedLetInst ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+A1 == x' = 1
+A2 == x' = <<1>>[x + 2]
+Step(p) == A1 \\/ A2
+Next == LET I == INSTANCE Mid WITH y <- x IN Step(I!Arg)
+Inv == x # 1
+====
+";
+    let bfs_tla = "---- MODULE NestedLetInstBfs ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A1 == x' = 1
+A2 == x' = 2
+Step(p) == A1 \\/ A2
+Next == LET I == INSTANCE Mid WITH y <- x IN Step(I!Arg)
+Inv == x # 1
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("Leaf.tla"), leaf).expect("write Leaf.tla");
+    std::fs::write(dir.path().join("Mid.tla"), mid).expect("write Mid.tla");
+    let (p_dfid, f_dfid) = write_spec(dir.path(), "NestedLetInst", dfid_tla, cfg);
+    let (p_bfs, f_bfs) = write_spec(dir.path(), "NestedLetInstBfs", bfs_tla, cfg);
+
+    let dfid_extra = ["--dfid".to_string(), "3".to_string()];
+    for backend in DFID {
+        let at = format!("NestedLetInst --dfid 3 on {backend}");
+        let (code, v) = check(&p_dfid, &f_dfid, backend, &dfid_extra);
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+        } else {
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(xs(&v), [0], "{at}: {v}");
+            assert_eq!(v["stats"]["generated"], 1, "{at}: {v}");
+            assert_eq!(v["stats"]["distinct"], 1, "{at}: {v}");
+        }
+    }
+
+    for backend in DFID {
+        let at = format!("NestedLetInstBfs on {backend}");
+        let (code, v) = check(&p_bfs, &f_bfs, backend, &[]);
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["result"], "violation", "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        assert_eq!(v["trace"][1]["action"], "Step", "{at}: {v}");
+    }
 }

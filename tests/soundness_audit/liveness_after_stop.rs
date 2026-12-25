@@ -96,7 +96,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: "SPECIFICATION Spec\nCONSTRAINT Cons\nPROPERTY Live\n",
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 1, 0),
     },
     Case {
@@ -120,7 +120,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: "SPECIFICATION Spec\nCONSTRAINT Cons\nPROPERTY Live\n",
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 1, 0),
     },
     Case {
@@ -133,7 +133,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT Cons\nPROPERTY Live\n",
-        exits: exits(76, 76, 1, 1),
+        exits: exits(76, 76, 76, 76),
         counts: (2, 1, 0),
     },
     Case {
@@ -144,7 +144,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 2)",
         cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\n",
-        exits: exits(76, 76, 1, 1),
+        exits: exits(76, 76, 76, 76),
         counts: (2, 2, 0),
     },
     Case {
@@ -155,7 +155,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 2)",
         cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\n",
-        exits: exits(76, 76, 1, 1),
+        exits: exits(76, 76, 76, 76),
         counts: (2, 3, 1),
     },
     Case {
@@ -292,7 +292,7 @@ Live == []<>p
 ",
         cfg: LIVE,
         args: &[],
-        exits: exits(75, 75, 1, 1),
+        exits: exits(75, 75, 75, 75),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -337,7 +337,7 @@ Live == []<><<x > 5>>_v
 ",
         cfg: "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
         args: &[],
-        exits: exits(75, 75, 1, 1),
+        exits: exits(75, 75, 75, 75),
         counts: (3, 3, 1),
         trace: 2,
     },
@@ -459,7 +459,7 @@ Live == <>(x = 1)
 ",
         cfg: "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT Cons\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
         args: &["--tlc-ints"],
-        exits: exits(76, 76, 1, 1),
+        exits: exits(76, 76, 76, 76),
         counts: (2, 1, 0),
         trace: 2,
     },
@@ -526,9 +526,10 @@ Prop == {prop}"#
                 continue;
             }
             assert_eq!(code, Some(255), "{backend}: {v}");
-            assert_eq!(v["stats"]["generated"], 2, "{v}");
-            assert_eq!(v["stats"]["distinct"], 2, "{v}");
-            assert_eq!(v["stats"]["queue"], 1, "{v}");
+            let bfs = totals(&v);
+            assert_eq!(bfs["generated"], 2, "{v}");
+            assert_eq!(bfs["distinct"], 2, "{v}");
+            assert_eq!(bfs["queue"], 1, "{v}");
             assert_eq!(v["trace"].as_array().unwrap().len(), 1);
             assert_eq!(v["trace"][0]["vars"]["x"], 0);
             assert_eq!(
@@ -610,8 +611,9 @@ fn the_liveness_step_prints_after_a_stop_without_a_call_stack() {
                 continue;
             }
             assert_eq!(code, Some(exit), "{at}: {v}");
-            assert_eq!(v["stats"]["generated"], generated, "{at}: {v}");
-            assert_eq!(v["stats"]["distinct"], distinct, "{at}: {v}");
+            let bfs = totals(&v);
+            assert_eq!(bfs["generated"], generated, "{at}: {v}");
+            assert_eq!(bfs["distinct"], distinct, "{at}: {v}");
             assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
             let xs: Vec<Value> = v["trace"]
                 .as_array()
@@ -634,10 +636,9 @@ const POST: &str = "Post == PrintT(<<\"POST\", TLCGet(\"stats\").distinct>>)";
 const LIVE_PRINT: &str = "Live == <>[](PrintT(<<\"LIVE\", x>>))";
 
 /// What a stop's liveness step prints comes after the trace, its recovery's prints, the ALIAS
-/// rows and the POSTCONDITIONs' output. TLC then prints what Next or the invariant prints again
-/// as it expands the stopped state to rebuild the call stack; that expansion is diagnostic, so
-/// these lists leave its prints out and the check prints each once. TLC's answers are from TLC
-/// 2026.11.28, one worker, `-fp 0`, on these modules
+/// rows and the POSTCONDITIONs' output. TLC then prints what Next prints again as it expands
+/// the stopped state to rebuild the call stack (`PrintPhase::Replay`). TLC's answers are from
+/// TLC 2026.11.28, one worker, `-fp 0`, on these modules
 #[test]
 fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
     const NEXT_ERR: &str =
@@ -702,6 +703,8 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
                 r#""STEP""#,
                 r#""STEP""#,
                 r#"<<"LIVE", 1>>"#,
+                r#""STEP""#,
+                r#""ERR""#,
             ],
         ),
         (
@@ -721,6 +724,8 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
                 r#"<<"ALIAS", 1>>"#,
                 r#"<<"POST", 2>>"#,
                 r#"<<"LIVE", 1>>"#,
+                r#""STEP""#,
+                r#""ERR""#,
             ],
         ),
         // an invariant's error, which runs no POSTCONDITION
@@ -739,6 +744,7 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
                 r#""STEP""#,
                 r#"<<"ALIAS", 1>>"#,
                 r#"<<"LIVE", 0>>"#,
+                r#""STEP""#,
             ],
         ),
     ];
@@ -754,12 +760,9 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
                 continue;
             }
             assert_eq!(code, Some(*exit), "{at}: {v}");
+            let bfs = totals(&v);
             assert_eq!(
-                (
-                    &v["stats"]["generated"],
-                    &v["stats"]["distinct"],
-                    &v["stats"]["queue"]
-                ),
+                (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
                 (&2.into(), &2.into(), &0.into()),
                 "{at}: {v}"
             );
@@ -830,12 +833,9 @@ fn a_safety_temporal_violation_waits_for_the_rest_of_the_liveness_step() {
             };
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Prop", "{at}: {v}");
+            let bfs = totals(&v);
             assert_eq!(
-                (
-                    &v["stats"]["generated"],
-                    &v["stats"]["distinct"],
-                    &v["stats"]["queue"]
-                ),
+                (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
                 (&2.into(), &2.into(), &1.into()),
                 "{at}: {v}"
             );

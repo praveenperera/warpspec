@@ -4982,3 +4982,342 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
         assert_eq!(unsupported(run(name, z, defs, "0")), shown, "{name}");
     }
 }
+
+/// Action splitting levels a 30-deep doubling LET chain passed as an action argument in
+/// linear time, and keeps distinct levels for a parameterized operator's LET definition
+#[test]
+fn action_splitting_memoizes_let_chains_without_colliding_across_calls() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("warpspec_split_let_chain_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
+    let make_chain = |base: &str| {
+        let mut s = format!("    D0 == {base}\n");
+        for i in 1..=30 {
+            s.push_str(&format!("    D{i} == D{p} \\/ D{p}\n", p = i - 1));
+        }
+        s
+    };
+    let const_chain = make_chain("TRUE");
+    let state_chain = make_chain("x = 0");
+    let mut param_chain = String::from("    P0(a) == a\n");
+    for i in 1..=30 {
+        param_chain.push_str(&format!("    P{i}(a) == P{p}(a) \\/ P{p}(a)\n", p = i - 1));
+    }
+    let tla = format!(
+        "---- MODULE SplitLetChain ----\n\
+         EXTENDS Naturals, Sequences\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         A1 == x' = 1\n\
+         A2 == x' = <<1>>[x + 2]\n\
+         Step(p) == A1 \\/ A2\n\
+         F(p) == LET D == p IN D + D\n\
+         G(p) == LET D(a) == p + a IN D(0) + D(1)\n\
+         NextConst == LET\n\
+         {const_chain}\
+         IN Step(D30)\n\
+         NextState == LET\n\
+         {state_chain}\
+         IN Step(D30)\n\
+         NextParamConst == LET\n\
+         {param_chain}\
+         IN Step(P30(TRUE))\n\
+         NextParamState == LET\n\
+         {param_chain}\
+         IN Step(P30(x = 0))\n\
+         NextMixed == Step(F(0) + F(x))\n\
+         NextParamMixed == Step(G(0) + G(x))\n\
+         Inv == x # 1\n\
+         ====\n"
+    );
+    let spec_path = dir.0.join("SplitLetChain.tla");
+    std::fs::write(&spec_path, tla).expect("write spec");
+    let run_dfid = |cfg_name: &str, next: &str| -> Report {
+        let cfg_path = dir.0.join(cfg_name);
+        std::fs::write(
+            &cfg_path,
+            format!("INIT Init\nNEXT {next}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .expect("write cfg");
+        let opts = Options {
+            dfid: std::num::NonZeroU32::new(3),
+            ..Options::default()
+        };
+        warpspec_interp::startup(
+            &spec_path,
+            &cfg_path,
+            warpspec_interp::RunConfig::recorded(opts, Limits::default()),
+            |out| {
+                let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search to start for {next}");
+                };
+                let (searched, exit) = ready.search()?;
+                searched.finish(exit)
+            },
+        )
+        .expect("dfid check runs")
+        .report
+    };
+
+    // constant 30-deep doubling LET chains split Step into A1 and A2, hitting Inv on A1
+    for (cfg_name, next) in [
+        ("const.cfg", "NextConst"),
+        ("param_const.cfg", "NextParamConst"),
+    ] {
+        let start = Instant::now();
+        let r = run_dfid(cfg_name, next);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{next} action splitting took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next}"
+        );
+    }
+
+    // state-level 30-deep doubling LET chains keep Step one action, hitting A2's error
+    for (cfg_name, next) in [
+        ("state.cfg", "NextState"),
+        ("param_state.cfg", "NextParamState"),
+    ] {
+        let start = Instant::now();
+        let r = run_dfid(cfg_name, next);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{next} action splitting took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(r.verdict, Verdict::NextError { .. }),
+            "{next}: expected NextError, got {:?}",
+            r.verdict
+        );
+    }
+
+    // F(0) + F(x) and G(0) + G(x) have state level (the constant call's memo must not poison
+    // the state call), so Step stays one action and A2's error runs before A1's invariant check
+    for (cfg_name, next) in [
+        ("mixed.cfg", "NextMixed"),
+        ("param_mixed.cfg", "NextParamMixed"),
+    ] {
+        let r = run_dfid(cfg_name, next);
+        assert!(
+            matches!(r.verdict, Verdict::NextError { .. }),
+            "{next}: expected NextError, got {:?}",
+            r.verdict
+        );
+    }
+}
+
+/// Bound names from quantifiers and function constructors survive unfolding into operators and
+/// LET definitions, even when an extended module's bound name matches a root state variable
+/// (TLC 2026.11.28 `-workers 1 -dfid 3`: exit 12, Inv violated, 2 states generated / distinct)
+#[test]
+fn bound_names_survive_unfold_during_action_splitting() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("warpspec_bound_unfold_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+    let lib = "\
+---- MODULE Lib ----
+EXTENDS Naturals
+Id(a) == a
+Some(S) == \\E v \\in S : Id(v) = v
+Iter(S) ==
+    LET iter[s \\in SUBSET S] == LET x == s IN x
+    IN iter[S]
+====
+";
+    let main = "\
+---- MODULE BoundUnfold ----
+EXTENDS Naturals, Sequences, Lib
+VARIABLE v, s
+Init == v = 0 /\\ s = 0
+A1 == v' = 1 /\\ s' = 0
+A2 == v' = <<1>>[v + 2] /\\ s' = 0
+Step(p) == A1 \\/ A2
+NextSome == Step(Some({1}))
+NextIter == Step(Iter({1}))
+Inv == v # 1
+====
+";
+    std::fs::write(dir.0.join("Lib.tla"), lib).expect("write Lib.tla");
+    let spec_path = dir.0.join("BoundUnfold.tla");
+    std::fs::write(&spec_path, main).expect("write BoundUnfold.tla");
+
+    for (cfg_name, next) in [("some.cfg", "NextSome"), ("iter.cfg", "NextIter")] {
+        let cfg_path = dir.0.join(cfg_name);
+        std::fs::write(
+            &cfg_path,
+            format!("INIT Init\nNEXT {next}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .expect("write cfg");
+        let opts = Options {
+            dfid: std::num::NonZeroU32::new(3),
+            ..Options::default()
+        };
+        let r = warpspec_interp::startup(
+            &spec_path,
+            &cfg_path,
+            warpspec_interp::RunConfig::recorded(opts, Limits::default()),
+            |out| {
+                let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search to start for {next}");
+                };
+                let (searched, exit) = ready.search()?;
+                searched.finish(exit)
+            },
+        )
+        .expect("dfid check runs")
+        .report;
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next}"
+        );
+        assert_eq!(r.stats.generated, 2, "{next}");
+        assert_eq!(r.stats.distinct, 2, "{next}");
+    }
+}
+
+/// Recursive LET operators (`LET RECURSIVE s(_)`) and recursive LET functions (`LET iter[n \in ...]`)
+/// resolve self-calls inside their own lexical frame rather than falling through to a root state
+/// variable or root function of the same name (TLC 2026.11.28 `-workers 1`: DFID 3 exits 12 with
+/// Inv violated and 2 states generated/distinct; BFS trace reports action `A1`, not `Step`)
+#[test]
+fn recursive_let_defs_and_functions_stay_scoped_during_action_splitting() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("warpspec_rec_let_split_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+    let lib = "\
+---- MODULE Lib ----
+EXTENDS Naturals
+Iter(k) ==
+    LET RECURSIVE s(_)
+        s(n) == IF n = 0 THEN 0 ELSE s(n - 1)
+    IN s(k)
+====
+";
+    let lib_f = "\
+---- MODULE LibF ----
+EXTENDS Naturals
+IterF(k) ==
+    LET iter[n \\in 0..3] == IF n = 0 THEN 0 ELSE iter[n - 1]
+    IN iter[k]
+====
+";
+    let main = "\
+---- MODULE RecLetSplit ----
+EXTENDS Naturals, Sequences, Lib, LibF
+VARIABLE v, s
+Init == v = 0 /\\ s = 0
+iter[n \\in 0..3] == v + n
+A1 == v' = 1 /\\ s' = 0
+A2 == v' = <<1>>[v + 2] /\\ s' = 0
+Step(p) == A1 \\/ A2
+NextRec == Step(Iter(2))
+NextRecFn == Step(IterF(2))
+Inv == v # 1
+====
+";
+    std::fs::write(dir.0.join("Lib.tla"), lib).expect("write Lib.tla");
+    std::fs::write(dir.0.join("LibF.tla"), lib_f).expect("write LibF.tla");
+    let spec_path = dir.0.join("RecLetSplit.tla");
+    std::fs::write(&spec_path, main).expect("write RecLetSplit.tla");
+
+    for (cfg_name, next) in [("rec.cfg", "NextRec"), ("recfn.cfg", "NextRecFn")] {
+        let cfg_path = dir.0.join(cfg_name);
+        std::fs::write(
+            &cfg_path,
+            format!("INIT Init\nNEXT {next}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .expect("write cfg");
+
+        // DFID 3 splits Step into A1 and A2, violating Inv on A1 before A2 runs
+        let dfid_opts = Options {
+            dfid: std::num::NonZeroU32::new(3),
+            ..Options::default()
+        };
+        let r = warpspec_interp::startup(
+            &spec_path,
+            &cfg_path,
+            warpspec_interp::RunConfig::recorded(dfid_opts, Limits::default()),
+            |out| {
+                let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search to start for {next}");
+                };
+                let (searched, exit) = ready.search()?;
+                searched.finish(exit)
+            },
+        )
+        .expect("dfid check runs")
+        .report;
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next} dfid"
+        );
+        assert_eq!(r.stats.generated, 2, "{next} dfid");
+        assert_eq!(r.stats.distinct, 2, "{next} dfid");
+
+        // Default BFS search reports split action name A1 (not Step) on the violating step
+        let bfs = check(
+            &spec_path,
+            &cfg_path,
+            &Options::default(),
+            Limits::default(),
+        )
+        .expect("bfs check runs");
+        assert_eq!(
+            bfs.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next} bfs"
+        );
+        let trace = bfs.trace.as_ref().expect("bfs trace");
+        let states = trace.json["trace"].as_array().expect("trace states");
+        assert_eq!(
+            states[1]["action"].as_str(),
+            Some("A1"),
+            "{next} bfs action: {}",
+            trace.json
+        );
+    }
+}
