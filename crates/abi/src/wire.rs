@@ -1586,7 +1586,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 7;
+    pub const VERSION: u64 = 8;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -2078,6 +2078,8 @@ pub mod claim {
             /// Its state, which can differ under a VIEW or SYMMETRY
             representative: Vec<u64>,
         },
+        /// An earlier visited state stands for it in a [`StopPath`] expansion
+        Visited {},
     }
 
     /// An actual transition, even a self-loop, or the implicit stuttering edge
@@ -2620,14 +2622,22 @@ pub mod claim {
         Recorded(History),
         /// During Init
         InitFailure(InitExit),
-        /// During a worker expansion
+        /// During a worker expansion (with full history)
         ExpansionFailure(ExpansionExit),
-        /// A temporal atom raised on a completed expansion
+        /// During a worker expansion (with lineage stop path)
+        ExpansionStop(ExpansionStop),
+        /// A temporal atom raised on a completed expansion (with full history)
         TemporalNext(TemporalNextExit),
-        /// Finite temporal counterexample
+        /// A temporal atom raised on a completed expansion (with lineage stop path)
+        TemporalNextStop(TemporalNextStop),
+        /// Finite temporal counterexample (with full history)
         SafetyTemporal(FiniteTemporalExit),
-        /// Infinite behavior
+        /// Finite temporal counterexample (with lineage stop path)
+        SafetyTemporalStop(FiniteTemporalStop),
+        /// Infinite behavior (with full history)
         Lasso(LassoExit),
+        /// Infinite behavior (with lineage stop path)
+        LassoStop(LassoStop),
         /// Committed frontier
         Paused(Checkpoint),
     }
@@ -2730,9 +2740,8 @@ pub mod claim {
         /// Temporal counterexample
         Lasso(LassoExit),
     }
-    /// Discoveries are numbered in insertion order, roots first. A breadth-first search that
-    /// stops carries only the rows its evidence needs, each row after a gap saying what the
-    /// search counted before it ([`Visit::Resumed`])
+    /// Discoveries are numbered in insertion order, roots first. Complete histories are used
+    /// for recorded graphs, DFID, continued searches, and device exits
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct History {
@@ -2745,10 +2754,7 @@ pub mod claim {
     impl History {
         /// Whether the history holds every row the search expanded
         pub fn complete(&self) -> bool {
-            !self
-                .rows
-                .iter()
-                .any(|row| matches!(row.visit, Visit::Resumed(_)))
+            true
         }
 
         /// The dequeue of discovery `parent` in a breadth-first history
@@ -2761,12 +2767,54 @@ pub mod claim {
         }
     }
 
+    /// One step along the path from an initial state to the row that stopped a search
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PathStep {
+        /// Which build produced this state
+        #[serde(deserialize_with = "object")]
+        pub occurrence: Occurrence,
+        /// State words in model layout order
+        pub state: Vec<u64>,
+    }
+
+    /// The path from an initial state to the row that stopped a breadth-first search, without
+    /// carrying the earlier rows of the search
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct StopPath {
+        /// Zero-based Init occurrence
+        pub root: u64,
+        /// Concrete initial state words in model layout order
+        pub root_state: Vec<u64>,
+        /// Transitions from the initial state to the parent of `last`
+        #[serde(deserialize_with = "objects")]
+        pub steps: Vec<PathStep>,
+        /// The row that stopped
+        #[serde(deserialize_with = "object")]
+        pub last: Expansion,
+        /// Search counts immediately before `last`
+        #[serde(deserialize_with = "object")]
+        pub before: Passed,
+    }
+
+    impl StopPath {
+        /// Concrete state words of the parent of `last`
+        pub fn end_state(&self) -> &[u64] {
+            self.steps
+                .last()
+                .map_or(self.root_state.as_slice(), |step| step.state.as_slice())
+        }
+    }
+
     /// The counts of a breadth-first search before a row whose predecessors a claim leaves out
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Passed {
         /// The level the row belongs to, before any of its states was expanded
         pub level: BfsFrontier,
+        /// Distinct initial states after constraints and deduplication
+        pub roots: u64,
         /// Generations before the row
         pub generated: u64,
         /// Discoveries before the row
@@ -2796,11 +2844,8 @@ pub mod claim {
         New,
         /// Reference an existing representative
         Seen { discovery: u64 },
-        /// Reference a representative that a row the claim leaves out discovered
-        Recalled {
-            discovery: u64,
-            representative: Vec<u64>,
-        },
+        /// Reference an earlier visited state in a [`StopPath`] expansion without a discovery ID
+        Visited,
         /// No fingerprint lookup
         Pruned,
         /// Checking failed before admission
@@ -2828,8 +2873,6 @@ pub mod claim {
     pub enum Visit {
         /// Serial BFS dequeue of the discovery after the previous row's
         Dequeue,
-        /// Serial BFS dequeue after rows the claim leaves out
-        Resumed(Passed),
         /// DFID iteration, depth and unchecked vector suffix
         Iteration {
             limit: NonZeroU64,
@@ -2982,6 +3025,32 @@ pub mod claim {
         /// No emissions
         Deadlock,
     }
+    /// A failed breadth-first expansion backed by a [`StopPath`]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ExpansionStop {
+        /// Path to the failing row and its expansion
+        #[serde(deserialize_with = "object")]
+        pub path: StopPath,
+        /// First fatal failure
+        #[serde(deserialize_with = "object")]
+        pub failure: ExpansionFault,
+        /// How TLC's liveness step on the failing row's parent ended
+        pub step: Option<StoppedStep>,
+    }
+
+    /// A temporal predicate raised after a complete row backed by a [`StopPath`]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct TemporalNextStop {
+        /// Path to the completed row and its expansion
+        #[serde(deserialize_with = "object")]
+        pub path: StopPath,
+        /// The predicate and the step it raised on
+        #[serde(deserialize_with = "object")]
+        pub raised: RaisedStep,
+    }
+
     /// A finite bad behavior at a liveness check
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -2995,6 +3064,22 @@ pub mod claim {
         /// Whether work remains
         pub status: TemporalStatus,
     }
+    /// A finite bad behavior backed by a [`StopPath`] to the row that triggered the check
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct FiniteTemporalStop {
+        /// Path to the row whose expansion triggered the check
+        #[serde(deserialize_with = "object")]
+        pub stop: StopPath,
+        /// Temporal predicate
+        #[serde(deserialize_with = "object")]
+        pub property: Check,
+        /// Finite counterexample
+        #[serde(deserialize_with = "object")]
+        pub path: Path,
+        /// Whether work remains
+        pub status: TemporalStatus,
+    }
     /// A temporal cycle at a particular search point
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -3002,6 +3087,19 @@ pub mod claim {
         /// Search at the check
         pub history: History,
         /// Product walk
+        pub lasso: Lasso,
+        /// Whether work remains
+        pub status: TemporalStatus,
+    }
+    /// A temporal cycle backed by a [`StopPath`] to the final row expanded before the check
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct LassoStop {
+        /// Path to the final row expanded before the liveness check
+        #[serde(deserialize_with = "object")]
+        pub stop: StopPath,
+        /// Product walk
+        #[serde(deserialize_with = "object")]
         pub lasso: Lasso,
         /// Whether work remains
         pub status: TemporalStatus,
@@ -3266,15 +3364,7 @@ pub mod claim {
                     self.discovery(discovery)?;
                     self.identify(&c.state, discovery)?;
                 }
-                Admission::Recalled {
-                    discovery,
-                    ref representative,
-                } => {
-                    // a representative the claim carries is `Seen`
-                    require(discovery < self.found && !self.states.contains_key(&discovery))?;
-                    self.identify(representative, discovery)?;
-                    self.identify(&c.state, discovery)?;
-                }
+                Admission::Visited => return Err(ClaimError::Evidence),
                 Admission::Pruned | Admission::BeforeInsertion => {}
             }
             Ok(())
@@ -3294,6 +3384,7 @@ pub mod claim {
                     self.identify(representative, *discovery)?;
                     self.identify(&later.state, *discovery)
                 }
+                Standing::Visited {} => Err(ClaimError::Evidence),
             }
         }
         fn identify(&mut self, state: &'a [u64], discovery: u64) -> ResultOf<()> {
@@ -3302,33 +3393,16 @@ pub mod claim {
         fn discovery(&self, id: u64) -> ResultOf<&'a [u64]> {
             self.states.get(&id).copied().ok_or(ClaimError::Evidence)
         }
-        /// Admits the place of a breadth-first `row`: the next dequeue, or a later one with
-        /// what `bfs` counted before it
-        fn dequeue(
-            &mut self,
-            row: &Expansion,
-            bfs: &mut Option<BreadthFirst>,
-            deadlock: bool,
-        ) -> ResultOf<Option<u64>> {
-            let widest = match row.visit {
+        /// Admits the place of a breadth-first `row`: the next dequeue
+        fn dequeue(&mut self, row: &Expansion) -> ResultOf<()> {
+            match row.visit {
                 Visit::Dequeue => {
                     require(row.parent == self.dequeued)?;
-                    None
-                }
-                Visit::Resumed(ref passed) => {
-                    require(row.parent > self.dequeued && passed.distinct >= self.found)?;
-                    let bfs = bfs.as_mut().ok_or(ClaimError::Counts)?;
-                    counts(passed.level.reachable_with_deadlock(deadlock))?;
-                    *bfs = bfs
-                        .resume(passed.level, row.parent, passed.generated, passed.distinct)
-                        .ok_or(ClaimError::Counts)?;
-                    self.found = passed.distinct;
-                    Some(passed.widest)
                 }
                 Visit::Iteration { .. } => return Err(ClaimError::WrongMode),
-            };
+            }
             self.dequeued = row.parent.checked_add(1).ok_or(ClaimError::Counts)?;
-            Ok(widest)
+            Ok(())
         }
         fn path(&self, path: &Path, history: &History) -> ResultOf<()> {
             self.root(path.initial.ordinal, &path.initial.state, history)?;
@@ -3380,7 +3454,7 @@ pub mod claim {
         fn fate(&self) -> Option<Fate> {
             match self {
                 Self::New => Some(Fate::Kept),
-                Self::Seen { .. } | Self::Recalled { .. } => Some(Fate::Seen),
+                Self::Seen { .. } | Self::Visited => Some(Fate::Seen),
                 Self::Pruned => Some(Fate::Pruned),
                 Self::BeforeInsertion => None,
             }
@@ -3389,14 +3463,19 @@ pub mod claim {
         /// The earlier discovery a repeated state stands for
         pub fn repeats(&self) -> Option<u64> {
             match self {
-                Self::Seen { discovery } | Self::Recalled { discovery, .. } => Some(*discovery),
-                Self::New | Self::Pruned | Self::BeforeInsertion => None,
+                Self::Seen { discovery } => Some(*discovery),
+                Self::New | Self::Visited | Self::Pruned | Self::BeforeInsertion => None,
             }
+        }
+
+        /// Whether this occurrence repeated an earlier visited state
+        pub fn is_repeat(&self) -> bool {
+            matches!(self, Self::Seen { .. } | Self::Visited)
         }
 
         /// Whether the constraints kept the state
         pub fn kept(&self) -> bool {
-            matches!(self, Self::New | Self::Seen { .. } | Self::Recalled { .. })
+            matches!(self, Self::New | Self::Seen { .. } | Self::Visited)
         }
     }
 
@@ -3667,7 +3746,7 @@ pub mod claim {
                 self.state(&c.state)?;
                 require(!matches!(
                     c.admission,
-                    Admission::BeforeInsertion | Admission::Recalled { .. }
+                    Admission::BeforeInsertion | Admission::Visited
                 ))?;
                 self.graph.insert(c)?;
             }
@@ -3695,15 +3774,9 @@ pub mod claim {
             for (i, row) in h.rows.iter().enumerate() {
                 let parent = self.graph.discovery(row.parent)?;
                 let unchecked = match row.visit {
-                    Visit::Dequeue | Visit::Resumed(_) => {
+                    Visit::Dequeue => {
                         require(self.mode != CheckMode::Dfid)?;
-                        // the events of a continued search name every row by its place
-                        require(row.visit == Visit::Dequeue || self.mode == CheckMode::Bfs)?;
-                        let deadlock = self.request.deadlock;
-                        if let Some(widest) = self.graph.dequeue(row, &mut bfs, deadlock)? {
-                            counts(widest >= self.index.widest)?;
-                            self.index.widest = widest;
-                        }
+                        self.graph.dequeue(row)?;
                         0
                     }
                     Visit::Iteration {
@@ -3780,14 +3853,220 @@ pub mod claim {
 
         fn raised(&mut self, history: &'a History, step: &'a RaisedStep) -> ResultOf<()> {
             let parent = history.rows.last().ok_or(ClaimError::Evidence)?;
+            let source = self.graph.discovery(parent.parent)?;
+            self.raised_on(source, step)
+        }
+
+        fn raised_on(&mut self, source: &'a [u64], step: &'a RaisedStep) -> ResultOf<()> {
             self.name(List::Atom, &step.atom)?;
             step.fault.admit(FaultContext::TemporalAction)?;
             step.edge.admit(&mut self.index)?;
             if let Edge::Real { occurrence } = &step.edge {
-                let source = self.graph.discovery(parent.parent)?;
                 require(self.graph.transitions.contains_key(&(source, occurrence)))?;
             }
             Ok(())
+        }
+
+        /// Admits a breadth-first [`StopPath`], checking its stem shape, counts before `last`,
+        /// and `last`'s emissions and terminal fault
+        fn stop_path(
+            &mut self,
+            stop: &'a StopPath,
+            end: Option<&'a ExpansionFault>,
+        ) -> ResultOf<ClosingTotals> {
+            require(self.mode == CheckMode::Bfs)?;
+            require(stop.last.visit == Visit::Dequeue)?;
+            let before = &stop.before;
+            counts(
+                before.roots > 0
+                    && before.roots <= before.level.initial
+                    && before.roots <= before.distinct,
+            )?;
+            counts(before.level.reachable_with_deadlock(self.request.deadlock))?;
+            let init = InitPrefix {
+                emitted: before.level.initial,
+                inserted: before.roots,
+            };
+            let mut bfs = BreadthFirst::begin(init).ok_or(ClaimError::Counts)?;
+            if stop.last.parent == 0 {
+                counts(
+                    before.level.level.get() == 1
+                        && before.level.width.get() == before.roots
+                        && before.level.generated == before.level.initial
+                        && before.level.distinct == before.roots
+                        && before.generated == before.level.initial
+                        && before.distinct == before.roots,
+                )?;
+            } else {
+                bfs = bfs
+                    .resume(
+                        before.level,
+                        stop.last.parent,
+                        before.generated,
+                        before.distinct,
+                    )
+                    .ok_or(ClaimError::Counts)?;
+            }
+            counts(before.widest >= before.roots.max(before.level.width.get()))?;
+            counts(stop.root < before.level.initial)?;
+            self.state(&stop.root_state)?;
+            require(size(&stop.steps) + 1 == before.level.level.get())?;
+            for step in &stop.steps {
+                self.state(&step.state)?;
+                step.occurrence.admit(&mut self.index)?;
+            }
+            self.index.initial = before.roots;
+            self.index.widest = before.widest;
+
+            let parent_state = stop.end_state();
+            let from = source(stop.last.parent, before.roots);
+            let emissions = &stop.last.emissions;
+            let mut builds = Builds::default();
+            let mut seen_new: HashSet<&'a [u64]> = HashSet::new();
+            let mut inserted = 0u64;
+            for (i, e) in emissions.iter().enumerate() {
+                let c = &e.candidate;
+                self.state(&c.state)?;
+                builds.emit(&mut self.index, &e.occurrence, &c.state)?;
+                require(
+                    c.admission != Admission::BeforeInsertion
+                        || (i + 1 == emissions.len()
+                            && matches!(end, Some(ExpansionFault::Check(_)))),
+                )?;
+                match c.admission {
+                    Admission::New => {
+                        require(seen_new.insert(c.state.as_slice()))?;
+                        inserted = inserted.checked_add(1).ok_or(ClaimError::Counts)?;
+                    }
+                    Admission::Visited => {}
+                    Admission::Seen { .. } => return Err(ClaimError::Evidence),
+                    Admission::Pruned | Admission::BeforeInsertion => {}
+                }
+                if c.admission.kept() {
+                    let target = self
+                        .graph
+                        .transitions
+                        .entry((parent_state, &e.occurrence))
+                        .or_insert(&c.state);
+                    require(*target == c.state)?;
+                }
+            }
+            let deadlocked = self.request.deadlock && emissions.is_empty();
+            require(!deadlocked || end.is_some())?;
+            let mut order = Order::default();
+            let placement = match end {
+                None => VisitEnd::Settled,
+                Some(ExpansionFault::Next { occurrence, fault }) => {
+                    builds.incomplete(&mut self.index, occurrence)?;
+                    fault.admit(FaultContext::Next)?;
+                    VisitEnd::Settled
+                }
+                Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
+                    builds.incomplete(&mut self.index, occurrence)?;
+                    self.partial(state)?;
+                    VisitEnd::Incomplete
+                }
+                Some(ExpansionFault::Constraint {
+                    occurrence,
+                    constraint,
+                    fault,
+                }) => {
+                    builds.incomplete(&mut self.index, occurrence)?;
+                    fault.admit(constraint.context())?;
+                    require(self.mode.succ_order().contains(&constraint.step()))?;
+                    VisitEnd::Incomplete
+                }
+                Some(ExpansionFault::Deadlock) => {
+                    require(deadlocked)?;
+                    VisitEnd::Settled
+                }
+                Some(ExpansionFault::Check(f)) => {
+                    let last = &emissions.last().ok_or(ClaimError::Evidence)?.candidate;
+                    order.succ(0, size(emissions) - 1, f)?;
+                    require(self.successor(last, f, from)? == SearchContinuation::Ending)?;
+                    if let SuccessorCheck::Unclassified { later, .. } = f {
+                        require(later.is_empty() || last.admission == Admission::New)?;
+                        for l in later {
+                            self.state(&l.state)?;
+                            match &l.standing {
+                                Standing::Pruned {} | Standing::Visited {} => {}
+                                Standing::New {} => {
+                                    require(!seen_new.contains(l.state.as_slice()))?;
+                                }
+                                Standing::Repeats { .. } => return Err(ClaimError::Evidence),
+                            }
+                        }
+                    }
+                    if last.admission == Admission::New {
+                        VisitEnd::Inserted
+                    } else {
+                        VisitEnd::Settled
+                    }
+                }
+            };
+            let delta = ExpansionDelta::from_visit(size(emissions), 0, inserted, placement)
+                .ok_or(ClaimError::Counts)?;
+            let counts = bfs.expand(delta).ok_or(ClaimError::Counts)?;
+            self.index.widest = self.index.widest.max(bfs.width());
+            Ok(ClosingTotals::Bfs(counts))
+        }
+
+        fn expansion_stop(&mut self, exit: &'a ExpansionStop) -> ResultOf<ClosingTotals> {
+            let totals = self.stop_path(&exit.path, Some(&exit.failure))?;
+            let stepped = self
+                .mode
+                .parent_order()
+                .contains(&ParentStep::TemporalNextAtoms);
+            match &exit.step {
+                None => {}
+                Some(step) => {
+                    require(self.request.liveness && stepped)?;
+                    if let StoppedStep::Raised(raised) = step {
+                        self.raised_on(exit.path.end_state(), raised)?;
+                    }
+                }
+            }
+            Ok(totals)
+        }
+
+        fn temporal_next_stop(&mut self, exit: &'a TemporalNextStop) -> ResultOf<ClosingTotals> {
+            require(
+                self.request.liveness
+                    && self
+                        .mode
+                        .parent_order()
+                        .contains(&ParentStep::TemporalNextAtoms),
+            )?;
+            let totals = self.stop_path(&exit.path, None)?;
+            self.raised_on(exit.path.end_state(), &exit.raised)?;
+            Ok(totals)
+        }
+
+        fn finite_stop(&mut self, exit: &'a FiniteTemporalStop) -> ResultOf<ClosingTotals> {
+            require(self.request.liveness)?;
+            let totals = self.stop_path(&exit.stop, None)?;
+            if let ClosingTotals::Bfs(b) = totals {
+                counts((b.queue == 0) == (exit.status == TemporalStatus::Complete))?;
+            }
+            self.name(List::Temporal, &exit.property)?;
+            counts(exit.path.initial.ordinal < exit.stop.before.level.initial)?;
+            self.state(&exit.path.initial.state)?;
+            for step in &exit.path.steps {
+                self.state(&step.state)?;
+                step.occurrence.admit(&mut self.index)?;
+            }
+            Ok(totals)
+        }
+
+        fn cycle_stop(&mut self, exit: &'a LassoStop) -> ResultOf<ClosingTotals> {
+            require(self.request.liveness)?;
+            let totals = self.stop_path(&exit.stop, None)?;
+            if let ClosingTotals::Bfs(b) = totals {
+                counts((b.queue == 0) == (exit.status == TemporalStatus::Complete))?;
+            }
+            counts(exit.lasso.initial < exit.stop.before.level.initial)?;
+            self.lasso(&exit.lasso, None)?;
+            Ok(totals)
         }
 
         /// A failed expansion, with the liveness step only a search with temporal checks makes
@@ -4145,9 +4424,13 @@ pub mod claim {
                         }
                         BfsExit::InitFailure(i) => self.init(i, &[]),
                         BfsExit::ExpansionFailure(e) => self.expansion(e, &[]),
+                        BfsExit::ExpansionStop(e) => self.expansion_stop(e),
                         BfsExit::TemporalNext(x) => self.temporal_next(x, &[]),
+                        BfsExit::TemporalNextStop(x) => self.temporal_next_stop(x),
                         BfsExit::Lasso(x) => self.cycle(x, &[]),
+                        BfsExit::LassoStop(x) => self.cycle_stop(x),
                         BfsExit::SafetyTemporal(x) => self.finite(x, &[]),
+                        BfsExit::SafetyTemporalStop(x) => self.finite_stop(x),
                     }
                 }
                 SearchExit::Dfid(d) => {

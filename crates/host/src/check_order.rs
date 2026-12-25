@@ -8,7 +8,6 @@
 //! exact, `--compact`, `--spill`, `--dfid`, `--simulate` and `--conform` runs
 //! and the liveness passes settle every stop the same way.
 
-pub(crate) mod trail;
 pub(crate) mod walk;
 
 use std::collections::HashSet;
@@ -3185,9 +3184,9 @@ mod tests {
             }
         }
 
-        fn expansion(exit: &SearchExit) -> &warpspec_abi::wire::claim::ExpansionExit {
+        fn expansion(exit: &SearchExit) -> &warpspec_abi::wire::claim::ExpansionStop {
             match exit {
-                SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => e,
+                SearchExit::Bfs(BfsExit::ExpansionStop(e)) => e,
                 other => panic!("{other:?}"),
             }
         }
@@ -3276,13 +3275,13 @@ mod tests {
             // A twice (the second build with 2 copies), B once: TLC actions 0, 0, 0, 1
             let exit = settle_with(vec![(0, 1, KEPT, 1), (0, 2, KEPT, 2), (1, 1, KEPT, 9)], Count::Exact, Search::Bfs, false);
             let e = expansion(&exit);
-            let row: Vec<_> = e.history.rows[0].emissions.iter().map(|e| (e.occurrence.clone(), e.candidate.admission.clone())).collect();
+            let row: Vec<_> = e.path.last.emissions.iter().map(|e| (e.occurrence.clone(), e.candidate.admission.clone())).collect();
             assert_eq!(
                 row,
                 [
                     (at(0, 0), Admission::New),
                     (at(0, 1), Admission::New),
-                    (Occurrence { emission: 2, copy: 1, ..at(0, 1) }, Admission::Seen { discovery: 2 }),
+                    (Occurrence { emission: 2, copy: 1, ..at(0, 1) }, Admission::Visited),
                     (at(1, 0), Admission::New),
                 ]
             );
@@ -3315,9 +3314,9 @@ mod tests {
         fn bitmap_returns_the_original_discovery() {
             let _runtime = crate::rt::test_support::runtime_alone();
             let exit = indexed_claim(&Default::default(), 255);
-            let row = &expansion(&exit).history.rows[0];
+            let row = &expansion(&exit).path.last;
             assert_eq!(row.emissions[0].candidate.admission, Admission::New);
-            assert_eq!(row.emissions[1].candidate.admission, Admission::Seen { discovery: 1 });
+            assert_eq!(row.emissions[1].candidate.admission, Admission::Visited);
             assert_eq!(row.emissions[2].candidate.state, [9]);
         }
 
@@ -3330,9 +3329,9 @@ mod tests {
             for spill in [None, Some((dir.clone(), 32))] {
                 let storage = Storage { table: StorageTable::Wide, spill, ..Default::default() };
                 let exit = indexed_claim(&storage, 256);
-                let row = &expansion(&exit).history.rows[0];
+                let row = &expansion(&exit).path.last;
                 assert_eq!(row.emissions[0].candidate.admission, Admission::New);
-                assert_eq!(row.emissions[1].candidate.admission, Admission::Seen { discovery: 1 });
+                assert_eq!(row.emissions[1].candidate.admission, Admission::Visited);
                 assert_eq!(row.emissions[2].candidate.state, [9]);
             }
             assert_eq!(dir.read_dir().unwrap().count(), 0);
@@ -3355,7 +3354,7 @@ mod tests {
             let e = expansion(&exit);
             assert!(matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Pruned, .. }) if which.index == 0));
             assert_eq!(
-                e.history.rows[0].emissions[1],
+                e.path.last.emissions[1],
                 Emission { occurrence: at(1, 0), candidate: Candidate { state: vec![5], admission: Admission::Pruned } }
             );
             assert_eq!(encoding(&pruned(PRUNED_TRUNC)), warpspec_abi::TRUNCATED_SITE);
@@ -3370,7 +3369,7 @@ mod tests {
                     predicate: Predicate::EncodingOverflow {},
                 })
             );
-            assert_eq!(e.history.rows[0].emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });
+            assert_eq!(e.path.last.emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });
             // the code of a raised invariant keeps no class, which the claim says
             for (search, mode) in [(Search::Bfs, CheckMode::Bfs), (Search::Continue, CheckMode::Continue)] {
                 let exit = settle_with(
@@ -3379,16 +3378,16 @@ mod tests {
                     search,
                     false,
                 );
-                let e = match (&exit, mode) {
+                let failure = match (&exit, mode) {
                     (SearchExit::Continue(warpspec_abi::wire::claim::ContinueExit::Interrupted { earlier, terminal }), CheckMode::Continue) => {
                         assert!(earlier.is_empty());
                         let warpspec_abi::wire::claim::FatalEvent::Expansion(e) = &**terminal else { panic!("{exit:?}") };
-                        e
+                        &e.failure
                     }
-                    _ => expansion(&exit),
+                    _ => &expansion(&exit).failure,
                 };
                 assert_eq!(
-                    e.failure,
+                    *failure,
                     ExpansionFault::Check(SuccessorCheck::Unclassified {
                         which: Check { index: 0, name: "Inv".to_owned().try_into().unwrap() },
                         fate: Fate::Pruned,
@@ -3419,7 +3418,7 @@ mod tests {
                 let exit = failed(FAULT_EVAL | FAULT_MODULE, site);
                 let e = expansion(&exit);
                 assert_eq!(e.failure, ExpansionFault::Next { occurrence: at(0, 1), fault: ClaimFault { site, raised: RaisedKind::Module } });
-                assert_eq!(e.history.rows[0].emissions.len(), 1);
+                assert_eq!(e.path.last.emissions.len(), 1);
             }
             let exit = failed(FAULT_ASSERT, 0);
             assert!(matches!(expansion(&exit).failure, ExpansionFault::Next { fault: ClaimFault { raised: RaisedKind::Assert, .. }, .. }));
@@ -3441,7 +3440,7 @@ mod tests {
                     let e = expansion(&exit);
                     let fault = ClaimFault { site, raised: RaisedKind::Assert };
                     assert_eq!(e.failure, ExpansionFault::Constraint { occurrence: at(0, 1), constraint, fault });
-                    assert_eq!(e.history.rows[0].emissions.len(), 1);
+                    assert_eq!(e.path.last.emissions.len(), 1);
                 }
                 assert_eq!(encoding(&failed(FAULT_OVERFLOW | stage, 4)), 4);
                 assert_eq!(damage(&failed(FAULT_EVAL | stage, warpspec_abi::NO_SITE)), "invalid raised fault site");

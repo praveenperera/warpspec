@@ -6,6 +6,7 @@
 //! of which only the newest stay in memory
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use color_eyre::eyre::{Result, ensure};
@@ -16,9 +17,6 @@ use crate::generated::Spec;
 
 /// States a block holds at most: the piece of work a worker takes
 pub(crate) const BLOCK: usize = 256;
-/// Rows between two counts a search notes as it goes, at least a block, so that a block holds
-/// one of them at most
-pub(crate) const SPACING: usize = 256;
 /// States an unfinished block may hold when a level starts without being ended. Reading them
 /// again costs less than a block of a few states takes
 const LOOSE: usize = 16;
@@ -26,22 +24,37 @@ const LOOSE: usize = 16;
 /// States packed in blocks of at most [`BLOCK`], `W` words each. The padding words of a
 /// driver's wider state pack to nothing
 pub(crate) struct Packed {
-    /// The finished blocks, and the one being filled
-    packer: Packer,
-    /// States before each finished block
-    first: Vec<usize>,
-    /// States in the finished blocks
+    /// The block being filled; finished blocks move out into `blocks` on seal
+    pending: Packer,
+    /// Finished blocks still live
+    blocks: VecDeque<Block>,
+    /// First discovery ID in each block of `blocks`
+    first: VecDeque<usize>,
+    /// First discovery ID still readable (earlier levels were dropped)
+    dropped: usize,
+    /// Total discoveries through the finished blocks (including dropped)
     ended: usize,
+    /// Total discoveries ever pushed (including dropped)
     len: usize,
+    /// Bytes held in live finished blocks
+    bytes: u64,
 }
 
 impl Packed {
-    fn new(width: usize) -> Self {
-        Self { packer: Packer::new(width), first: Vec::new(), ended: 0, len: 0 }
+    fn from_offset(width: usize, offset: usize) -> Self {
+        Self {
+            pending: Packer::new(width),
+            blocks: VecDeque::new(),
+            first: VecDeque::new(),
+            dropped: offset,
+            ended: offset,
+            len: offset,
+            bytes: 0,
+        }
     }
 
     fn push(&mut self, words: &[u64]) {
-        self.packer.push(words);
+        self.pending.push(words);
         self.len += 1;
         if self.len - self.ended == BLOCK {
             self.end_block();
@@ -50,9 +63,18 @@ impl Packed {
 
     fn end_block(&mut self) {
         if self.len > self.ended {
-            self.packer.seal();
-            self.first.push(self.ended);
-            self.ended = self.len;
+            self.pending.seal();
+            for block in self.pending.blocks.drain(..) {
+                if block.n == 0 {
+                    continue;
+                }
+                self.first.push_back(self.ended);
+                self.ended += block.n as usize;
+                self.bytes = self.bytes.saturating_add(block.bytes());
+                self.blocks.push_back(block);
+            }
+            self.pending.bytes = 0;
+            debug_assert_eq!(self.ended, self.len);
         }
     }
 
@@ -63,52 +85,113 @@ impl Packed {
             if block.n == 0 {
                 continue;
             }
-            self.first.push(self.ended);
+            self.first.push_back(self.ended);
             self.ended += block.n as usize;
-            self.packer.bytes = self.packer.bytes.saturating_add(block.bytes());
-            self.packer.blocks.push(block);
+            self.bytes = self.bytes.saturating_add(block.bytes());
+            self.blocks.push_back(block);
         }
         self.len = self.ended;
         Ok(())
     }
 
-    /// The finished block that holds state `id`, None for the one being filled
-    fn block_of(&self, id: usize) -> Option<usize> {
-        (id < self.ended).then(|| self.first.partition_point(|&f| f <= id) - 1)
+    /// Drops finished blocks whose states are all strictly before `id`
+    fn drop_before(&mut self, id: usize) {
+        let id = id.min(self.len);
+        if id <= self.dropped {
+            return;
+        }
+        self.dropped = id;
+        while let Some(block) = self.blocks.front() {
+            let end = self.first[0] + block.n as usize;
+            if end <= id {
+                let old = self.blocks.pop_front().expect("front block");
+                self.first.pop_front();
+                self.bytes = self.bytes.saturating_sub(old.bytes());
+            } else {
+                break;
+            }
+        }
     }
 
-    /// The states of the block that holds state `id`
-    pub(crate) fn block(&self, id: usize) -> Range<usize> {
-        match self.block_of(id) {
-            Some(b) => self.first[b]..self.first.get(b + 1).copied().unwrap_or(self.ended),
-            None => self.ended..self.len,
+    /// The live finished block that holds state `id`, None for the one being filled
+    fn block_of(&self, id: usize) -> Option<usize> {
+        if id >= self.ended || self.first.is_empty() {
+            return None;
         }
+        let pos = self.first.partition_point(|&f| f <= id);
+        pos.checked_sub(1)
+    }
+
+    /// Full raw range of finished block `b`
+    fn raw_block(&self, b: usize) -> Range<usize> {
+        self.first[b]..self.first.get(b + 1).copied().unwrap_or(self.ended)
+    }
+
+    /// The live states of the block that holds state `id`
+    pub(crate) fn block(&self, id: usize) -> Range<usize> {
+        let raw = match self.block_of(id) {
+            Some(b) => self.raw_block(b),
+            None => self.ended..self.len,
+        };
+        raw.start.max(self.dropped)..raw.end
     }
 
     /// Reads states `ids`, which one block holds, into `out`
     pub(crate) fn read<P: Spec>(&self, ids: Range<usize>, out: &mut Vec<P::St>) -> Result<()> {
         out.clear();
-        let whole = self.block(ids.start);
-        let mut at = whole.start;
-        let mut buf = vec![0; P::W];
-        let mut take = |w: &[u64]| {
-            if ids.contains(&at) {
-                out.push(P::load(w));
-            }
-            at += 1;
-        };
-        match self.block_of(ids.start) {
-            Some(b) => self.packer.blocks[b].each(P::W, &mut buf, &mut take),
-            None => self.packer.each_from((self.packer.blocks.len(), 0), &mut buf, &mut take),
+        ensure!(
+            ids.start >= self.dropped && ids.end <= self.len,
+            "states {ids:?} outside live frontier {}..{}",
+            self.dropped,
+            self.len
+        );
+        if ids.is_empty() {
+            return Ok(());
         }
-        ensure!(out.len() == ids.len(), "states {ids:?} are not of the block {whole:?}");
+        let mut buf = vec![0; P::W];
+        let mut at;
+        match self.block_of(ids.start) {
+            Some(b) => {
+                let whole = self.raw_block(b);
+                at = whole.start;
+                self.blocks[b].each(P::W, &mut buf, |w| {
+                    if ids.contains(&at) {
+                        out.push(P::load(w));
+                    }
+                    at += 1;
+                });
+                ensure!(out.len() == ids.len(), "states {ids:?} are not of the block {whole:?}");
+            }
+            None => {
+                let whole = self.ended..self.len;
+                at = whole.start;
+                self.pending.each_from((self.pending.blocks.len(), 0), &mut buf, |w| {
+                    if ids.contains(&at) {
+                        out.push(P::load(w));
+                    }
+                    at += 1;
+                });
+                ensure!(out.len() == ids.len(), "states {ids:?} are not of the block {whole:?}");
+            }
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.bytes
     }
 }
 
 enum Kept {
     Packed(Packed),
-    Paged(Pages),
+    Paged {
+        pages: Pages,
+        /// First discovery stored in `pages` (nonzero after checkpoint resume)
+        offset: usize,
+        /// First discovery still readable
+        dropped: usize,
+    },
 }
 
 /// The discovered states
@@ -120,9 +203,14 @@ pub(crate) struct Discovered<P: Spec> {
 
 impl<P: Spec> Discovered<P> {
     pub(crate) fn new(spill: Option<&Config>) -> Result<Self> {
+        Self::from_offset(0, spill)
+    }
+
+    /// A frontier starting at discovery `offset` (for checkpoint recovery without earlier levels)
+    pub(crate) fn from_offset(offset: usize, spill: Option<&Config>) -> Result<Self> {
         let kept = match spill {
-            None => Kept::Packed(Packed::new(P::W)),
-            Some(_) => Kept::Paged(Pages::new(P::words(), spill)?),
+            None => Kept::Packed(Packed::from_offset(P::W, offset)),
+            Some(_) => Kept::Paged { pages: Pages::new(P::words(), spill)?, offset, dropped: offset },
         };
         Ok(Self { kept, read: RefCell::new((0..0, Vec::new())) })
     }
@@ -130,7 +218,31 @@ impl<P: Spec> Discovered<P> {
     pub(crate) fn len(&self) -> usize {
         match &self.kept {
             Kept::Packed(packed) => packed.len,
-            Kept::Paged(pages) => pages.len() as usize,
+            Kept::Paged { pages, offset, .. } => offset + pages.len() as usize,
+        }
+    }
+
+    pub(crate) fn dropped(&self) -> usize {
+        match &self.kept {
+            Kept::Packed(packed) => packed.dropped,
+            Kept::Paged { dropped, .. } => *dropped,
+        }
+    }
+
+    /// Drops packed state blocks strictly before `id`, freeing expanded BFS levels
+    pub(crate) fn drop_before(&mut self, id: usize) {
+        let mut read = self.read.borrow_mut();
+        if read.0.start < id {
+            read.0 = 0..0;
+            read.1.clear();
+        }
+        drop(read);
+        match &mut self.kept {
+            Kept::Packed(packed) => packed.drop_before(id),
+            Kept::Paged { pages, offset, dropped } => {
+                let len = *offset + pages.len() as usize;
+                *dropped = (*dropped).max(id.min(len));
+            }
         }
     }
 
@@ -140,7 +252,7 @@ impl<P: Spec> Discovered<P> {
                 packed.push(state.as_ref());
                 Ok(())
             }
-            Kept::Paged(pages) => pages.push(&state.as_ref()[..P::words()]),
+            Kept::Paged { pages, .. } => pages.push(&state.as_ref()[..P::words()]),
         }
     }
 
@@ -148,7 +260,7 @@ impl<P: Spec> Discovered<P> {
     pub(crate) fn append(&mut self, blocks: Vec<Block>) -> Result<()> {
         let pages = match &mut self.kept {
             Kept::Packed(packed) => return packed.append(blocks),
-            Kept::Paged(pages) => pages,
+            Kept::Paged { pages, .. } => pages,
         };
         let mut state = vec![0; P::W];
         let mut pushed = Ok(());
@@ -162,10 +274,11 @@ impl<P: Spec> Discovered<P> {
         pushed
     }
 
-    /// Ends the block being filled where reading the next level would decode much of the last
-    pub(crate) fn start_level(&mut self) {
+    /// Ends the block being filled at a level boundary. When `seal_all` is true, always seals
+    /// so every block of the finished level can be dropped cleanly
+    pub(crate) fn start_level(&mut self, seal_all: bool) {
         if let Kept::Packed(packed) = &mut self.kept
-            && packed.len - packed.ended >= LOOSE
+            && (seal_all || packed.len - packed.ended >= LOOSE)
         {
             packed.end_block();
         }
@@ -175,7 +288,7 @@ impl<P: Spec> Discovered<P> {
     pub(crate) fn packed(&self) -> Option<&Packed> {
         match &self.kept {
             Kept::Packed(packed) => Some(packed),
-            Kept::Paged(_) => None,
+            Kept::Paged { .. } => None,
         }
     }
 
@@ -183,7 +296,7 @@ impl<P: Spec> Discovered<P> {
     pub(crate) fn piece(&self, id: usize) -> usize {
         match &self.kept {
             Kept::Packed(packed) => packed.block(id).end,
-            Kept::Paged(_) => (id + 1).next_multiple_of(BLOCK),
+            Kept::Paged { .. } => (id + 1).next_multiple_of(BLOCK),
         }
     }
 
@@ -200,11 +313,11 @@ impl<P: Spec> Discovered<P> {
     }
 
     fn with<T>(&self, id: usize, f: impl FnOnce(&P::St) -> T) -> Result<T> {
-        ensure!(id < self.len(), "state {id} of {}", self.len());
+        ensure!(id >= self.dropped() && id < self.len(), "state {id} outside {}..{}", self.dropped(), self.len());
         let packed = match &self.kept {
             Kept::Packed(packed) => packed,
-            Kept::Paged(pages) => {
-                return pages.with(id as u64, |words| {
+            Kept::Paged { pages, offset, .. } => {
+                return pages.with((id - *offset) as u64, |words| {
                     if words.len() == P::W {
                         return f(&P::load(words));
                     }
@@ -255,7 +368,7 @@ mod tests {
         assert_eq!(oversized.len(), 1);
         assert_eq!(oversized[0].n as usize, BLOCK + 1);
 
-        let mut packed = Packed::new(1);
+        let mut packed = Packed::from_offset(1, 0);
         let err = packed.append(oversized).unwrap_err();
         assert!(err.to_string().contains("exceeds"), "{err:#}");
 
@@ -269,5 +382,29 @@ mod tests {
         packed.append(blocks).unwrap();
         assert_eq!(packed.len, BLOCK);
         assert_eq!(packed.block(0), 0..BLOCK);
+    }
+
+    #[test]
+    fn drop_before_frees_expanded_blocks_and_refuses_dropped_reads() {
+        let mut packed = Packed::from_offset(1, 0);
+        for i in 0..(BLOCK * 3 + 10) as u64 {
+            packed.push(&[i]);
+        }
+        let initial_bytes = packed.live_bytes();
+        assert!(initial_bytes > 0);
+        assert_eq!(packed.blocks.len(), 3);
+
+        // drop past the first two full blocks and 5 states into the third
+        packed.drop_before(BLOCK * 2 + 5);
+        assert_eq!(packed.blocks.len(), 1);
+        assert!(packed.live_bytes() < initial_bytes);
+        assert_eq!(packed.block(BLOCK * 2 + 5), (BLOCK * 2 + 5)..(BLOCK * 3));
+        assert_eq!(packed.block(BLOCK * 3), (BLOCK * 3)..(BLOCK * 3 + 10));
+
+        // drop all sealed blocks, leaving only pending states
+        packed.drop_before(BLOCK * 3);
+        assert!(packed.blocks.is_empty());
+        assert_eq!(packed.live_bytes(), 0);
+        assert_eq!(packed.block(BLOCK * 3), (BLOCK * 3)..(BLOCK * 3 + 10));
     }
 }

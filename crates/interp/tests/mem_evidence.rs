@@ -12,10 +12,11 @@ use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::BfsFrontier;
 use warpspec_abi::wire::claim::{
-    Admission, ArtifactId, BfsExit, Candidate, Check, ConstraintKind, DfidExit, Emission,
-    ExitClaim, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault,
-    InitTail, InitialCheck, Later, Occurrence, Passed, Predicate, SearchExit, Standing,
-    SuccessorCheck, Visit,
+    Acceptance, Admission, ArtifactId, BfsExit, Candidate, Check, ConstraintKind, DfidExit, Edge,
+    Emission, ExitClaim, Expansion, ExpansionFault, ExpansionStop, Fault, FiniteTemporalStop,
+    InitExit, InitFault, InitTail, Initial, InitialCheck, Lasso, LassoStop, Later, Node,
+    Occurrence, Passed, Path, PathStep, Predicate, SearchExit, Standing, Step, StopPath,
+    SuccessorCheck, TemporalStatus, Visit,
 };
 use warpspec_interp::{
     CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, EffectGrant, FinalReport,
@@ -72,9 +73,9 @@ impl PackedModel for Words<'_> {
 }
 
 /// What the interpreter makes of the claim that the search ended as `exit`
-fn settle(body: &str, checks: &str, exit: ExpansionExit) -> Result<FinalReport, Stop> {
+fn settle(body: &str, checks: &str, exit: ExpansionStop) -> Result<FinalReport, Stop> {
     let text = format!("VARIABLE x\nInit == x = 0\n{NEXT}\n{body}");
-    let exit = SearchExit::Bfs(BfsExit::ExpansionFailure(exit));
+    let exit = SearchExit::Bfs(BfsExit::ExpansionStop(exit));
     confirm(&text, checks, None, None, exit)
 }
 
@@ -168,8 +169,8 @@ fn row(parent: u64, visit: Visit, emissions: &[(u32, u64, Admission)]) -> Expans
     }
 }
 
-/// The search to row 3, whose predecessor the history leaves out, with `last` emitted there
-fn gapped(last: &[(u32, u64, Admission)]) -> History {
+/// The [`StopPath`] to row 3, whose earlier rows are omitted, with `last` emitted there
+fn stop_path(last: &[(u32, u64, Admission)]) -> StopPath {
     let level = BfsFrontier {
         initial: 1,
         generated: 6,
@@ -177,39 +178,33 @@ fn gapped(last: &[(u32, u64, Admission)]) -> History {
         width: 3.try_into().unwrap(),
         level: 3.try_into().unwrap(),
     };
-    let passed = Passed {
+    let before = Passed {
         level,
+        roots: 1,
         generated: 6,
         distinct: 6,
-        widest: 2,
+        widest: 3,
     };
-    History {
-        roots: vec![Candidate {
-            state: vec![0],
-            admission: Admission::New,
-        }],
-        rows: vec![
-            row(
-                0,
-                Visit::Dequeue,
-                &[(2, 1, Admission::New), (3, 10, Admission::New)],
-            ),
-            row(
-                1,
-                Visit::Dequeue,
-                &[(2, 2, Admission::New), (3, 11, Admission::New)],
-            ),
-            row(3, Visit::Resumed(passed), last),
+    StopPath {
+        root: 0,
+        root_state: vec![0],
+        steps: vec![
+            PathStep {
+                occurrence: at(2),
+                state: vec![1],
+            },
+            PathStep {
+                occurrence: at(2),
+                state: vec![2],
+            },
         ],
+        last: row(3, Visit::Dequeue, last),
+        before,
     }
 }
 
-fn recalled(x: u64) -> (u32, u64, Admission) {
-    let admission = Admission::Recalled {
-        discovery: 5,
-        representative: vec![x],
-    };
-    (1, 20, admission)
+fn visited(x: u64) -> (u32, u64, Admission) {
+    (1, x, Admission::Visited)
 }
 
 fn invariant(predicate: Predicate) -> ExpansionFault {
@@ -223,9 +218,9 @@ fn invariant(predicate: Predicate) -> ExpansionFault {
     })
 }
 
-fn failed(last: &[(u32, u64, Admission)], failure: ExpansionFault) -> ExpansionExit {
-    ExpansionExit {
-        history: gapped(last),
+fn failed(last: &[(u32, u64, Admission)], failure: ExpansionFault) -> ExpansionStop {
+    ExpansionStop {
+        path: stop_path(last),
         failure,
         step: None,
     }
@@ -244,8 +239,8 @@ fn assert_trace(r: &FinalReport, want: &[u64]) {
 }
 
 #[test]
-fn a_history_with_a_gap_gives_the_whole_trace_and_totals() {
-    let last = [recalled(20), (2, 3, Admission::New)];
+fn a_stop_path_gives_the_whole_trace_and_totals() {
+    let last = [visited(20), (2, 3, Admission::New)];
     let r = settle(
         "Inv == x # 3",
         "INVARIANT Inv",
@@ -257,8 +252,8 @@ fn a_history_with_a_gap_gives_the_whole_trace_and_totals() {
 }
 
 #[test]
-fn a_repeat_must_recall_the_state_it_stands_for() {
-    let last = [recalled(21), (2, 3, Admission::New)];
+fn a_visited_repeat_must_match_the_emitted_state() {
+    let last = [visited(21), (2, 3, Admission::New)];
     let r = settle(
         "Inv == x # 3",
         "INVARIANT Inv",
@@ -270,7 +265,7 @@ fn a_repeat_must_recall_the_state_it_stands_for() {
 #[test]
 fn an_unclassified_invariant_takes_its_class_from_the_replay() {
     const RAISES: &str = "Inv == x # 3 \\/ Assert(FALSE, \"three\")";
-    let last = [recalled(20), (2, 3, Admission::New)];
+    let last = [visited(20), (2, 3, Admission::New)];
     let check = |later| {
         let which = Check {
             index: 0,
@@ -297,12 +292,16 @@ fn an_unclassified_invariant_takes_its_class_from_the_replay() {
         settle(RAISES, "INVARIANT Inv", check(vec![])),
         Err(Stop::Unsupported(_))
     ));
-    let repeat = Standing::Repeats {
-        discovery: 4,
-        representative: vec![11],
-    };
-    let r = settle(RAISES, "INVARIANT Inv", check(vec![twelve(repeat)]));
-    assert!(matches!(r, Err(Stop::Fault(_))), "{r:?}");
+    // a later state already visited can be reported as Standing::Visited
+    let r = settle(
+        RAISES,
+        "INVARIANT Inv",
+        check(vec![twelve(Standing::Visited {})]),
+    )
+    .expect("visited standing skips invariant");
+    assert!(
+        matches!(&r.report.verdict, Verdict::InvariantError { invariant, .. } if invariant == "Inv")
+    );
     // an invariant that is only false, or holds, raises nothing
     for inv in ["x # 3", "x < 30"] {
         let r = settle(&format!("Inv == {inv}"), "INVARIANT Inv", claim());
@@ -314,7 +313,7 @@ fn an_unclassified_invariant_takes_its_class_from_the_replay() {
 fn a_constraint_fault_is_confirmed_on_the_successor_it_names() {
     let claim = |constraint| {
         failed(
-            &[recalled(20)],
+            &[visited(20)],
             ExpansionFault::Constraint {
                 occurrence: at(2),
                 constraint,
@@ -379,8 +378,8 @@ fn assert_records(r: &FinalReport, want: &[u64]) {
     assert_eq!(json!(got), json!(want));
 }
 
-fn packed(exit: ExpansionExit) -> Result<FinalReport, Stop> {
-    let exit = SearchExit::Bfs(BfsExit::ExpansionFailure(exit));
+fn packed(exit: ExpansionStop) -> Result<FinalReport, Stop> {
+    let exit = SearchExit::Bfs(BfsExit::ExpansionStop(exit));
     confirm(RECORDS, "INVARIANT Inv", None, Some(records), exit)
 }
 
@@ -388,7 +387,7 @@ fn packed(exit: ExpansionExit) -> Result<FinalReport, Stop> {
 /// is after the run compares it with the claim
 #[test]
 fn a_record_still_in_the_order_it_was_written_matches_its_packed_state() {
-    let last = [recalled(20), (2, 3, Admission::New)];
+    let last = [visited(20), (2, 3, Admission::New)];
     let violated = || invariant(Predicate::Violated {});
     let r = packed(failed(&last, violated())).expect("a verified violation");
     assert_eq!(
@@ -400,18 +399,18 @@ fn a_record_still_in_the_order_it_was_written_matches_its_packed_state() {
     assert_records(&r, &[0, 1, 2, 3]);
     assert_eq!((r.report.stats.generated, r.report.stats.distinct), (8, 7));
     // the comparison is no weaker for it, for a successor kept or repeated
-    let r = packed(failed(&[recalled(20), (2, 4, Admission::New)], violated()));
+    let r = packed(failed(&[visited(20), (2, 4, Admission::New)], violated()));
     assert!(matches!(r, Err(Stop::Fault(_))), "{r:?}");
-    let r = packed(failed(&[recalled(21), (2, 3, Admission::New)], violated()));
+    let r = packed(failed(&[visited(21), (2, 3, Admission::New)], violated()));
     assert!(matches!(r, Err(Stop::Fault(_))), "{r:?}");
 }
 
-/// The claim of [`a_history_with_a_gap_gives_the_whole_trace_and_totals`] with one fact wrong
-/// gives no verdict
+/// The claim of [`a_stop_path_gives_the_whole_trace_and_totals`] with one fact wrong gives no
+/// verdict
 #[test]
 fn a_claim_wrong_in_one_fact_gives_no_verdict() {
     let valid = || {
-        let last = [recalled(20), (2, 3, Admission::New)];
+        let last = [visited(20), (2, 3, Admission::New)];
         failed(&last, invariant(Predicate::Violated {}))
     };
     let run = |exit| settle("Inv == x # 3", "INVARIANT Inv", exit);
@@ -422,28 +421,28 @@ fn a_claim_wrong_in_one_fact_gives_no_verdict() {
             .verdict,
         Verdict::Violated { .. }
     ));
-    type Corrupt = fn(&mut ExpansionExit);
+    type Corrupt = fn(&mut ExpansionStop);
     let corrupt: [(&str, Corrupt); 9] = [
         ("the failing state", |e| {
-            e.history.rows[2].emissions[1].candidate.state[0] = 4;
+            e.path.last.emissions[1].candidate.state[0] = 4;
         }),
         ("a state on the path", |e| {
-            e.history.rows[1].emissions[0].candidate.state[0] = 5;
+            e.path.steps[1].state[0] = 5;
         }),
         ("the initial state", |e| {
-            e.history.roots[0].state[0] = 1;
+            e.path.root_state[0] = 1;
         }),
         ("the failing action", |e| {
-            e.history.rows[2].emissions[1].occurrence = at(3);
+            e.path.last.emissions[1].occurrence = at(3);
         }),
         ("an action on the path", |e| {
-            e.history.rows[1].emissions[0].occurrence = at(1);
+            e.path.steps[1].occurrence = at(1);
         }),
         ("the failing emission", |e| {
-            e.history.rows[2].emissions[1].occurrence.emission = 1;
+            e.path.last.emissions[1].occurrence.emission = 1;
         }),
         ("the successors before the failure", |e| {
-            e.history.rows[2].emissions.remove(0);
+            e.path.last.emissions.remove(0);
         }),
         ("the check", |e| {
             let raised = Fault {
@@ -453,7 +452,7 @@ fn a_claim_wrong_in_one_fact_gives_no_verdict() {
             e.failure = invariant(Predicate::Raised { fault: raised });
         }),
         ("the kind of failure", |e| {
-            e.history.rows[2].emissions.clear();
+            e.path.last.emissions.clear();
             e.failure = ExpansionFault::Deadlock;
         }),
     ];
@@ -463,6 +462,110 @@ fn a_claim_wrong_in_one_fact_gives_no_verdict() {
         let r = run(exit);
         assert!(matches!(r, Err(Stop::Fault(_))), "{what}: {r:?}");
     }
+}
+
+/// Wire v8 temporal exits backed by [`StopPath`] verify finite temporal and lasso counterexamples
+#[test]
+fn stop_path_verifies_finite_temporal_and_lasso_exits() {
+    let text = "VARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nLive == <> (x = 2)";
+    let last = StopPath {
+        root: 0,
+        root_state: vec![0],
+        steps: vec![PathStep {
+            occurrence: at(0),
+            state: vec![1],
+        }],
+        last: row(1, Visit::Dequeue, &[(0, 0, Admission::Visited)]),
+        before: Passed {
+            level: BfsFrontier {
+                initial: 1,
+                generated: 2,
+                distinct: 2,
+                width: 1.try_into().unwrap(),
+                level: 2.try_into().unwrap(),
+            },
+            roots: 1,
+            generated: 2,
+            distinct: 2,
+            widest: 1,
+        },
+    };
+    let lasso_exit = SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
+        stop: last.clone(),
+        lasso: Lasso {
+            property: Check {
+                index: 0,
+                name: "Live".to_owned().try_into().unwrap(),
+            },
+            initial: 0,
+            nodes: vec![
+                Node {
+                    state: vec![0],
+                    tableau: 0,
+                    edge: Edge::Real { occurrence: at(0) },
+                },
+                Node {
+                    state: vec![1],
+                    tableau: 0,
+                    edge: Edge::Real { occurrence: at(0) },
+                },
+            ],
+            close_to: 0,
+            acceptance: Acceptance::Unconditional {},
+        },
+        status: TemporalStatus::Complete,
+    }));
+    let r = confirm(text, "PROPERTY Live", None, None, lasso_exit).expect("verified lasso");
+    assert!(matches!(
+        &r.report.verdict,
+        Verdict::LivenessViolated { property, .. } if property == "Live"
+    ));
+
+    // finite temporal exit backed by StopPath (nested temporal safety property violated at 0 -> 1)
+    let finite_text = "VARIABLE x\nInit == x = 0\nNext == x' = 1\nSafe == [] (x = 0 => [] (x = 0))";
+    let finite_stop = StopPath {
+        root: 0,
+        root_state: vec![0],
+        steps: vec![],
+        last: row(0, Visit::Dequeue, &[(0, 1, Admission::New)]),
+        before: Passed {
+            level: BfsFrontier {
+                initial: 1,
+                generated: 1,
+                distinct: 1,
+                width: 1.try_into().unwrap(),
+                level: 1.try_into().unwrap(),
+            },
+            roots: 1,
+            generated: 1,
+            distinct: 1,
+            widest: 1,
+        },
+    };
+    let finite_exit = SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop {
+        stop: finite_stop,
+        property: Check {
+            index: 0,
+            name: "Safe".to_owned().try_into().unwrap(),
+        },
+        path: Path {
+            initial: Initial {
+                ordinal: 0,
+                state: vec![0],
+            },
+            steps: vec![Step {
+                occurrence: at(0),
+                state: vec![1],
+            }],
+        },
+        status: TemporalStatus::Partial,
+    }));
+    let r = confirm(finite_text, "PROPERTY Safe", None, None, finite_exit)
+        .expect("verified finite temporal");
+    assert!(matches!(
+        &r.report.verdict,
+        Verdict::PropertyViolated { property, .. } if property == "Safe"
+    ));
 }
 
 /// An iterative search generates every initial state before it checks the first, so its claim

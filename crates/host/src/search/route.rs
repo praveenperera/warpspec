@@ -44,8 +44,6 @@ pub(crate) enum OrderedBecause {
     Continue,
     /// The request asks for the whole state graph
     Graph,
-    /// A checkpoint saves every row
-    Checkpoint,
     /// Next writes registers, so its rows have one order and no second expansion
     RegisterWrites,
     /// Next prints, which the same holds of
@@ -82,7 +80,6 @@ impl Route {
             }
             Search::Continue => OrderedBecause::Continue,
             Search::Bfs if storage.graph => OrderedBecause::Graph,
-            Search::Bfs if storage.checkpoint.active() => OrderedBecause::Checkpoint,
             Search::Bfs => match (quiet, runtime) {
                 (Some(quiet), _) => return Some(Self::Parallel(quiet)),
                 (None, Some(rt)) if rt.one_worker => OrderedBecause::RegisterWrites,
@@ -102,7 +99,6 @@ impl Route {
                 OrderedBecause::DepthFirst { .. }
                 | OrderedBecause::Continue
                 | OrderedBecause::Graph
-                | OrderedBecause::Checkpoint
                 | OrderedBecause::RegisterWrites
                 | OrderedBecause::Prints => true,
                 OrderedBecause::RuntimeReads => false,

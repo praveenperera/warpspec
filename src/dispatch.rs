@@ -17,9 +17,9 @@ use std::{
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::{
-    BfsExit, Check, DfidExit, Discovery, ExitClaim, ExpansionExit, ExpansionFault, InitExit,
-    InitFault, InitialCheck, Predicate, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
-    SuccessorCheck,
+    BfsExit, Check, DfidExit, Discovery, ExitClaim, ExpansionExit, ExpansionFault, ExpansionStop,
+    InitExit, InitFault, InitialCheck, Predicate, Request as ClaimRequest, SearchExit,
+    Stop as ClaimStop, SuccessorCheck,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
@@ -1014,16 +1014,22 @@ fn invariant_overflow<'c>(
     package: &CompiledPackage,
 ) -> Result<Option<(&'c Check, report::OverflowPath<'c>)>, Stop> {
     let broken = || Stop::Fault("a malformed encoding overflow claim".into());
+    enum OverflowOutcome<'a> {
+        Init(&'a InitExit),
+        History(&'a ExpansionExit),
+        Stop(&'a ExpansionStop),
+    }
     let outcome = match claim.outcome() {
         SearchExit::Bfs(BfsExit::InitFailure(e)) | SearchExit::Dfid(DfidExit::InitFailure(e)) => {
-            Ok(e)
+            OverflowOutcome::Init(e)
         }
         SearchExit::Bfs(BfsExit::ExpansionFailure(e))
-        | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => Err(e),
+        | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => OverflowOutcome::History(e),
+        SearchExit::Bfs(BfsExit::ExpansionStop(e)) => OverflowOutcome::Stop(e),
         _ => return Ok(None),
     };
     match outcome {
-        Ok(InitExit {
+        OverflowOutcome::Init(InitExit {
             failure:
                 InitFault::Check(InitialCheck::Invariant {
                     which,
@@ -1043,7 +1049,7 @@ fn invariant_overflow<'c>(
                 },
             )))
         }
-        Err(ExpansionExit {
+        OverflowOutcome::History(ExpansionExit {
             history,
             failure:
                 ExpansionFault::Check(SuccessorCheck::Invariant {
@@ -1087,6 +1093,46 @@ fn invariant_overflow<'c>(
             }
             states.reverse();
             steps.reverse();
+            let pruned = match fate {
+                Fate::Kept => {
+                    states.push(failing.candidate.state.clone());
+                    steps.push(&failing.occurrence);
+                    None
+                }
+                Fate::Pruned => Some((&failing.occurrence, failing.candidate.state.clone())),
+                // a seen state was checked when it was first found
+                Fate::Seen => return Err(broken()),
+            };
+            Ok(Some((
+                which,
+                report::OverflowPath {
+                    states,
+                    steps,
+                    pruned,
+                },
+            )))
+        }
+        OverflowOutcome::Stop(ExpansionStop {
+            path,
+            failure:
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which,
+                    fate,
+                    predicate: Predicate::EncodingOverflow {},
+                }),
+            ..
+        }) => {
+            if !package.matches_slots(claim) {
+                return Err(broken());
+            }
+            let failing = path.last.emissions.last().ok_or_else(broken)?;
+            let mut states = Vec::with_capacity(path.steps.len() + 2);
+            let mut steps = Vec::with_capacity(path.steps.len() + 1);
+            states.push(path.root_state.clone());
+            for step in &path.steps {
+                states.push(step.state.clone());
+                steps.push(&step.occurrence);
+            }
             let pruned = match fate {
                 Fate::Kept => {
                     states.push(failing.candidate.state.clone());

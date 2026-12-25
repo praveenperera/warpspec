@@ -47,6 +47,11 @@ impl Pos {
     pub(crate) fn row(self) -> u32 {
         (self.0 >> KEPT_BITS) as u32
     }
+
+    #[inline(always)]
+    pub(crate) fn kept(self) -> u64 {
+        self.0 & ((1 << KEPT_BITS) - 1)
+    }
 }
 
 /// A key's place in the claims table

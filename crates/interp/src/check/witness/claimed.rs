@@ -37,7 +37,7 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
     /// Runs again the part of the search the claim says decided it, and gives the claim's
     /// verdict if every step agrees
     pub(in crate::check) fn verify(&mut self, publish: &mut dyn FnMut(Progress)) -> R<Explored> {
-        if let Terminal::Cycle(_) = self.evidence.0.terminal()? {
+        if let Terminal::Cycle { .. } = self.evidence.0.terminal()? {
             return self.verify_cycle();
         }
         if self.evidence.0.continued.is_some() {
@@ -46,7 +46,7 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
         // the graph limit bounds exploration, not the supplied witness
         self.limits.max_distinct = None;
         match self.evidence.0.terminal()? {
-            Terminal::Expansion(_) | Terminal::TemporalNext(_) => {
+            Terminal::Expansion { .. } | Terminal::TemporalNext { .. } => {
                 let stem = self.evidence.0.stem()?;
                 // the witness holds one path of the graph TLC's liveness step runs over
                 if let Some(g) = self.live.take()
@@ -56,9 +56,9 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
                 }
                 self.witness_expansion(stem)
             }
-            Terminal::SafetyTemporal(_) => self.witness_safety(),
+            Terminal::SafetyTemporal { .. } => self.witness_safety(),
             Terminal::Init(_) => self.initial_failure(publish, mismatch()),
-            Terminal::Pass(_) | Terminal::Cycle(_) => Err(mismatch()),
+            Terminal::Pass(_) | Terminal::Cycle { .. } => Err(mismatch()),
         }
         .map(Explored::from)
     }
@@ -66,14 +66,19 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
     fn verify_cycle(&mut self) -> R<Explored> {
         self.stats = self.evidence.0.stats();
         let w = &self.evidence.0;
-        let Terminal::Cycle(exit) = w.terminal()? else {
+        let Terminal::Cycle {
+            source,
+            lasso,
+            status,
+        } = w.terminal()?
+        else {
             return Err(mismatch());
         };
         if w.continued.is_some() {
             require(w.events()?.is_empty())?;
         }
         let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
-        let (verdict, states) = w.cycle(self, plan, exit)?;
+        let (verdict, states) = w.cycle(self, plan, source, lasso, status)?;
         self.install_counts();
         self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
@@ -140,12 +145,12 @@ impl Evidence for Claimed {
         plan: &Plan<'p>,
         from: &List<Value>,
     ) -> R<Option<Expansion>> {
-        let Terminal::TemporalNext(exit) = self.0.terminal()? else {
+        let Terminal::TemporalNext { raised, .. } = self.0.terminal()? else {
             return Ok(None);
         };
         Ok(Some(Expansion::AtomFault {
-            atom: exit.raised.atom.name.as_str().to_owned(),
-            fault: self.0.atom_fault(m, plan, from, &exit.raised)?,
+            atom: raised.atom.name.as_str().to_owned(),
+            fault: self.0.atom_fault(m, plan, from, raised)?,
         }))
     }
 
@@ -157,10 +162,10 @@ impl Evidence for Claimed {
         plan: &Plan<'p>,
         from: &List<Value>,
     ) -> R<Expansion> {
-        let Terminal::Expansion(exit) = self.0.terminal()? else {
+        let Terminal::Expansion { step, .. } = self.0.terminal()? else {
             return Err(mismatch());
         };
-        Ok(match &exit.step {
+        Ok(match step {
             Some(claim::StoppedStep::Passed) => Expansion::Complete,
             Some(claim::StoppedStep::Raised(raised)) => Expansion::AtomFault {
                 atom: raised.atom.name.as_str().to_owned(),
@@ -265,11 +270,10 @@ impl WireReplay {
         let len = match self.terminal()? {
             Terminal::Pass(Some(h)) => self.row_len(h.rows.len())?,
             Terminal::Init(e) => e.checked.len(),
-            Terminal::Expansion(_) | Terminal::TemporalNext(_) => {
-                let rows = &self.stopped_history()?.rows;
-                rows.last().ok_or_else(mismatch)?.emissions.len()
+            Terminal::Expansion { .. } | Terminal::TemporalNext { .. } => {
+                self.last_row()?.emissions.len()
             }
-            Terminal::Pass(None) | Terminal::SafetyTemporal(_) | Terminal::Cycle(_) => {
+            Terminal::Pass(None) | Terminal::SafetyTemporal { .. } | Terminal::Cycle { .. } => {
                 return Err(mismatch());
             }
         };
@@ -294,14 +298,14 @@ impl WireReplay {
         use claim::{ExpansionFault as X, InitFault, InitialCheck as I, SuccessorCheck as S};
         let (initial, expansion) = match self.terminal()? {
             Terminal::Init(i) => (Some(&i.failure), None),
-            Terminal::Expansion(e) => (None, Some(&e.failure)),
-            Terminal::TemporalNext(e) => {
+            Terminal::Expansion { failure, .. } => (None, Some(failure)),
+            Terminal::TemporalNext { raised, .. } => {
                 let Failure::Liveness { atom, error, .. } = f else {
                     return Err(mismatch());
                 };
-                return require(raises(&e.raised.atom, e.raised.fault, atom, error));
+                return require(raises(&raised.atom, raised.fault, atom, error));
             }
-            Terminal::Pass(_) | Terminal::SafetyTemporal(_) | Terminal::Cycle(_) => {
+            Terminal::Pass(_) | Terminal::SafetyTemporal { .. } | Terminal::Cycle { .. } => {
                 return Err(mismatch());
             }
         };
@@ -449,10 +453,8 @@ impl WireReplay {
         let to = match &step.edge {
             claim::Edge::Stutter {} => from.clone(),
             claim::Edge::Real { occurrence } => {
-                let rows = &self.stopped_history()?.rows;
-                let emission = rows
-                    .last()
-                    .ok_or_else(mismatch)?
+                let emission = self
+                    .last_row()?
                     .emissions
                     .iter()
                     .find(|e| e.occurrence == *occurrence)

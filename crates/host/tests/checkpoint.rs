@@ -278,16 +278,24 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
 
     let data = dir.join("ckpt-4");
     let frontier = data.join("frontier.bin");
-    let history = data.join("history.bin");
+    let visited = data.join("visited.bin");
+    let lineage = data.join("lineage.bin");
     let manifest = dir.join("manifest.json");
-    let (keep_f, keep_h, keep_m) = (std::fs::read(&frontier).unwrap(), std::fs::read(&history).unwrap(), std::fs::read(&manifest).unwrap());
+    let (keep_f, keep_v, keep_l, keep_m) = (
+        std::fs::read(&frontier).unwrap(),
+        std::fs::read(&visited).unwrap(),
+        std::fs::read(&lineage).unwrap(),
+        std::fs::read(&manifest).unwrap(),
+    );
 
     // a flipped byte keeps the size, so only the checksum sees it
-    let mut bad = keep_h.clone();
-    bad[keep_h.len() / 2] ^= 0x40;
-    std::fs::write(&history, &bad).unwrap();
-    refuse(&base, "is corrupt: its contents differ from what the checkpoint saved");
-    std::fs::write(&history, &keep_h).unwrap();
+    for (path, keep) in [(&visited, &keep_v), (&lineage, &keep_l)] {
+        let mut bad = keep.clone();
+        bad[keep.len() / 2] ^= 0x40;
+        std::fs::write(path, &bad).unwrap();
+        refuse(&base, "is corrupt: its contents differ from what the checkpoint saved");
+        std::fs::write(path, keep).unwrap();
+    }
 
     std::fs::write(&frontier, &keep_f[..keep_f.len() - 8]).unwrap();
     refuse(&base, "is truncated or corrupt");
@@ -295,9 +303,12 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
 
     std::fs::write(&manifest, &keep_m[..keep_m.len() / 2]).unwrap();
     refuse(&base, "manifest.json is corrupt or truncated");
-    let other = String::from_utf8(keep_m.clone()).unwrap().replace("\"version\": 1", "\"version\": 99");
+    let v1 = String::from_utf8(keep_m.clone()).unwrap().replace("\"version\": 2", "\"version\": 1");
+    std::fs::write(&manifest, v1).unwrap();
+    refuse(&base, "checkpoint format version 1 is not this build's 2");
+    let other = String::from_utf8(keep_m.clone()).unwrap().replace("\"version\": 2", "\"version\": 99");
     std::fs::write(&manifest, other).unwrap();
-    refuse(&base, "checkpoint format version 99 is not this build's 1");
+    refuse(&base, "checkpoint format version 99 is not this build's 2");
     // valid JSON with a wrong count fails the manifest's own checksum
     let text = String::from_utf8(keep_m.clone()).unwrap();
     let n = json_u64(&text, "generated_all");
@@ -352,7 +363,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
     let dir = pause("german_cmp", Mode::Plain, 10, "interrupted");
     let staged = dir.join("ckpt-10.tmp");
     std::fs::create_dir(&staged).unwrap();
-    std::fs::write(staged.join("history.bin"), [7u8; 100]).unwrap();
+    std::fs::write(staged.join("visited.bin"), [7u8; 100]).unwrap();
     std::fs::write(dir.join("manifest.json.tmp"), "{\"format\": \"warpspec-chec").unwrap();
     // names a save never makes are someone else's, which no save removes
     std::fs::create_dir(dir.join("ckpt-notes")).unwrap();
@@ -372,7 +383,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
     // starts over in its place
     let first = fresh("first-save");
     std::fs::create_dir_all(first.join("ckpt-0.tmp")).unwrap();
-    std::fs::write(first.join("ckpt-0.tmp").join("history.bin"), [7u8; 100]).unwrap();
+    std::fs::write(first.join("ckpt-0.tmp").join("visited.bin"), [7u8; 100]).unwrap();
     std::fs::write(first.join("manifest.json.tmp"), "{").unwrap();
     std::fs::write(first.join("lock"), "").unwrap();
     let o = run("german_cmp", Mode::Plain, &["--checkpoint", s(&first), "--checkpoint-interval", "0"], Some(5));

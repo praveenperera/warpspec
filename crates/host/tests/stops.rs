@@ -395,20 +395,27 @@ fn original_init_stops_before_the_next_check() {
 fn deadlock_ends_the_original_dequeue_even_under_continue() {
     for search in [Search::Bfs, Search::Continue] {
         let claim = both("trace_deadinv", search);
-        let expansion = match claim.outcome() {
-            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => e,
+        match claim.outcome() {
+            SearchExit::Bfs(BfsExit::ExpansionStop(stop)) => {
+                assert_eq!(stop.failure, ExpansionFault::Deadlock);
+                assert_eq!(stop.path.root, 0);
+                assert_eq!(stop.path.root_state, [0]);
+                assert_eq!(stop.path.steps.len(), 1);
+                assert_eq!(stop.path.steps[0].state, [1]);
+                assert_eq!(stop.path.last.parent, 1);
+                assert!(stop.path.last.emissions.is_empty());
+            }
             SearchExit::Continue(ContinueExit::Interrupted { earlier, terminal }) => {
                 assert!(earlier.is_empty());
                 let FatalEvent::Expansion(e) = terminal.as_ref() else {
                     panic!("{terminal:?}")
                 };
-                e
+                assert_eq!(e.failure, ExpansionFault::Deadlock);
+                assert_eq!(e.history.rows.len(), 2);
+                assert_eq!(e.history.rows[0].emissions[1].candidate.state, [2]);
             }
             _ => panic!("{claim:?}"),
         };
-        assert_eq!(expansion.failure, ExpansionFault::Deadlock);
-        assert_eq!(expansion.history.rows.len(), 2);
-        assert_eq!(expansion.history.rows[0].emissions[1].candidate.state, [2]);
         assert_eq!(
             claim.unverified_totals(),
             ClosingTotals::Bfs(WorkerStop {
@@ -575,7 +582,7 @@ fn successor_failure_binds_discovery_order() {
     use warpspec_abi::wire::claim::SuccessorCheck;
     use warpspec_host::{HostExit, SeenStates};
     let (claim, registers, states) = search_model::<warpspec_host::generated::Models>("trace_invdepths", 1).into_parts();
-    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = claim.outcome() else { panic!("{claim:?}") };
+    let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = claim.outcome() else { panic!("{claim:?}") };
     assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv2"));
     assert_eq!(states, SeenStates::Recorded { states: vec![vec![0], vec![1]] });
     assert!(HostExit::admit(claim, registers, SeenStates::Recorded { states: vec![vec![1], vec![0]] }).is_err());
@@ -632,11 +639,11 @@ fn an_ordered_family_model_settles_a_kept_violation_in_replay_coordinates() {
     // TLC v1.8.0: Inv fails at x = 2 after 3 generated and 3 distinct, one state left on the
     // queue, the trace x = 0, then Take's second successor x = 2
     let run = ordered_claim("ordered_family_inv");
-    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
+    let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = run.claim().outcome() else { panic!("{run:?}") };
     assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Kept, .. }) if which.name.as_str() == "Inv" && which.index == 0), "{exit:?}");
-    assert_eq!(exit.history.rows.len(), 1);
+    assert!(exit.path.steps.is_empty());
     // Take emits from two successive family cursors
-    let row = emissions(&exit.history.rows[0]);
+    let row = emissions(&exit.path.last);
     assert_eq!(row.iter().map(|(o, _, a)| (o.clone(), a.clone())).collect::<Vec<_>>(), [(replayed(0, 0), Admission::New), (replayed(0, 1), Admission::New)]);
     assert_ne!(row[0].1, row[1].1);
     assert_eq!(run.claim().unverified_totals(), ClosingTotals::Bfs(WorkerStop { initial: 1, generated: 3, distinct: 3, queue: 1, diameter: 2 }));
@@ -656,18 +663,27 @@ fn continued_search_records_a_pruned_successor() {
 
 #[test]
 fn an_ordered_model_settles_a_pruned_violation() {
-    use warpspec_abi::wire::claim::{Admission, SuccessorCheck};
+    use warpspec_abi::wire::claim::{Admission, PathStep, SuccessorCheck};
     use warpspec_abi::check_order::Fate;
     // TLC v1.8.0 on both: Inv fails on x = 2, which Keep prunes, exit 12, 3 generated and 2
     // distinct. OrderedCut's trace is 0, 1, 2 and OrderedFamilyCut's 0, 2
-    for (model, rows) in [
-        ("ordered_cut", vec![vec![(replayed(0, 0), vec![1], Admission::New)], vec![(replayed(0, 0), vec![2], Admission::Pruned)]]),
-        ("ordered_family_cut", vec![vec![(replayed(0, 0), vec![1], Admission::New), (replayed(1, 0), vec![2], Admission::Pruned)]]),
+    for (model, want_steps, want_last) in [
+        (
+            "ordered_cut",
+            vec![PathStep { occurrence: replayed(0, 0), state: vec![1] }],
+            vec![(replayed(0, 0), vec![2], Admission::Pruned)],
+        ),
+        (
+            "ordered_family_cut",
+            vec![],
+            vec![(replayed(0, 0), vec![1], Admission::New), (replayed(1, 0), vec![2], Admission::Pruned)],
+        ),
     ] {
         let run = ordered_claim(model);
-        let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{model}: {run:?}") };
+        let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = run.claim().outcome() else { panic!("{model}: {run:?}") };
         assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Pruned, .. }) if which.name.as_str() == "Inv"), "{model}: {exit:?}");
-        assert_eq!(exit.history.rows.iter().map(emissions).collect::<Vec<_>>(), rows, "{model}");
+        assert_eq!(exit.path.steps, want_steps, "{model}");
+        assert_eq!(emissions(&exit.path.last), want_last, "{model}");
         let ClosingTotals::Bfs(totals) = run.claim().unverified_totals() else { panic!("{model}") };
         assert_eq!((totals.initial, totals.generated, totals.distinct), (1, 3, 2), "{model}");
         let (_, _, states) = run.into_parts();
@@ -680,12 +696,13 @@ fn an_error_in_next_settles_at_its_replay_occurrence() {
     use warpspec_abi::RaisedKind;
     // TLC v1.8.0: Up divides by zero from x = 1, exit 255, 2 generated and 2 distinct
     let run = ordered_claim("ordered_div");
-    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
+    let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = run.claim().outcome() else { panic!("{run:?}") };
     let ExpansionFault::Next { occurrence, fault } = &exit.failure else { panic!("{exit:?}") };
     assert_eq!(*occurrence, replayed(0, 0));
     assert_eq!(fault.raised, RaisedKind::Module);
     // the failed build is no emission
-    assert_eq!(exit.history.rows.iter().map(|r| r.emissions.len()).collect::<Vec<_>>(), [1, 0]);
+    assert_eq!(exit.path.steps.len(), 1);
+    assert!(exit.path.last.emissions.is_empty());
     let ClosingTotals::Bfs(totals) = run.claim().unverified_totals() else { panic!("{run:?}") };
     assert_eq!((totals.initial, totals.generated, totals.distinct), (1, 2, 2));
 }
@@ -708,13 +725,12 @@ fn a_raising_constraint_is_an_answer_on_the_successor_it_names() {
     use warpspec_abi::wire::claim::ConstraintKind;
     // TLC v1.8.0 stops on C's Assert at x = 2 with exit 14
     let run = ordered_claim("ordered_constraint_fault");
-    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
+    let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = run.claim().outcome() else { panic!("{run:?}") };
     let ExpansionFault::Constraint { occurrence, constraint: ConstraintKind::State, fault } = &exit.failure else { panic!("{exit:?}") };
     assert_eq!(*occurrence, replayed(0, 0));
     assert_eq!(fault.raised, RaisedKind::Assert);
     // the successor is counted and listed by no emission
-    let row = exit.history.rows.last().unwrap();
-    assert_eq!((row.parent, row.emissions.len()), (1, 0));
+    assert_eq!((exit.path.last.parent, exit.path.last.emissions.len()), (1, 0));
     let ClosingTotals::Bfs(totals) = run.claim().unverified_totals() else { panic!("{run:?}") };
     assert_eq!((totals.generated, totals.distinct), (3, 2));
 }

@@ -11,6 +11,7 @@ mod direct;
 mod evidence;
 mod frontier;
 mod init;
+mod lineage;
 mod ordered;
 pub(crate) mod pool;
 mod route;
@@ -132,7 +133,7 @@ impl<P: Spec> Discoveries<P> {
     }
 
     fn admit(&mut self, table: &mut Visited, mode: CheckMode, state: P::St) -> Result<Admitted, IndexStop> {
-        let admitted = table.admit::<P>(&self.states, &state)?;
+        let admitted = table.admit::<P>(self.states.len() as u64, &state)?;
         match admitted {
             // TLC's random depth-first order picks which state stands for a merged class,
             // so no verdict of this search's own representative is TLC's
@@ -196,7 +197,11 @@ fn begin<P: Spec>(
     let mode = request.search.mode();
     let meta = P::meta();
     if seen.checkpoint.is_none() {
-        seen.checkpoint = crate::checkpoint::Session::claim::<P>(&storage.checkpoint, request)?;
+        seen.checkpoint = crate::checkpoint::Session::claim::<P>(
+            &storage.checkpoint,
+            request,
+            storage.table == crate::StorageTable::Wide,
+        )?;
     }
     let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
     // recovery installs the saved arena first. A fresh run seeds here, before Init
@@ -239,7 +244,9 @@ fn begin<P: Spec>(
         bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
     };
     let mut history = History { roots: vec![], rows: vec![] };
-    if let Some(exit) = init::admit(seen, table, request, evidence, &mut rows, live.as_mut(), &mut history.roots)? {
+    let mut lineage = lineage::Lineage::new(storage.state_spill().as_ref())?;
+    let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut history.roots };
+    if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut())? {
         return Ok(exit);
     }
     if meta.runtime.is_some() {
@@ -275,7 +282,7 @@ fn begin<P: Spec>(
     };
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
-        let search = ordered::Search { seen, table, request, storage, rows, live, history, prefix };
+        let search = ordered::Search { seen, table, request, storage, rows, live, history, lineage, prefix };
         search.run(&mut pool, route, resume, sizes)
     })
 }

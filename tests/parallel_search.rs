@@ -418,3 +418,105 @@ fn the_rustc_runner_answers_the_same_on_any_threads() {
     let v = model.agree("rustc", &format!("{PLAIN}INVARIANT Hole\n"));
     assert_eq!(v["exit_code"], 12, "{v}");
 }
+
+/// Checkpoint v2 save + resume under parallel BFS matches an uninterrupted run across plain,
+/// SYMMETRY, VIEW + CONSTRAINT with pruned initial states, and `--spill`
+#[test]
+fn checkpoint_v2_resumes_parallel_plain_symmetry_view_constraint_and_spill() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = dir.path().join("CkView.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE CkView ----
+EXTENDS Integers, TLC
+CONSTANTS P, a, b
+VARIABLES x, y, p, h
+Init == x \in 0..2 /\ y = 0 /\ p \in P /\ h = 0
+Next == \/ (x < 4 /\ x' = x + 1 /\ y' = y /\ p' = p /\ h' = 1)
+        \/ (y < 4 /\ y' = y + 1 /\ x' = x /\ p' = p /\ h' = 2)
+        \/ (x' = x /\ y' = y /\ p' \in P \ {p} /\ h' = h)
+View == <<x, y, p>>
+Perms == Permutations(P)
+InitPrune == x >= 1 /\ x + y <= 6
+TypeOK == x \in 0..4 /\ y \in 0..4 /\ p \in P /\ h \in 0..2
+Bad == ~(x = 4 /\ y = 2 /\ p = a)
+====
+"#,
+    )
+    .expect("write spec");
+
+    let run_with_env = |args: &[&str], pause_at: Option<&str>| -> Value {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args(args).env_remove("TLAGPU_PAUSE_AT_DEPTH");
+        if let Some(d) = pause_at {
+            cmd.env("TLAGPU_PAUSE_AT_DEPTH", d);
+        }
+        let out = cmd.output().expect("run warpspec");
+        json(&out)
+    };
+
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "plain",
+            "CONSTANTS P = {a, b} a = a b = b\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\n",
+            false,
+        ),
+        (
+            "symmetry",
+            "CONSTANTS P = {a, b} a = a b = b\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nSYMMETRY Perms\nINVARIANT TypeOK\n",
+            false,
+        ),
+        (
+            "view_constraint_pruned_init",
+            "CONSTANTS P = {a, b} a = a b = b\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW View\nCONSTRAINT InitPrune\nINVARIANT Bad\n",
+            false,
+        ),
+        (
+            "spill",
+            "CONSTANTS P = {a, b} a = a b = b\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW View\nCONSTRAINT InitPrune\nINVARIANT TypeOK\n",
+            true,
+        ),
+    ];
+
+    for (name, cfg_text, use_spill) in cases {
+        let cfg = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&cfg, cfg_text).expect("write cfg");
+        let ck_dir = dir.path().join(format!("ck-{name}"));
+        let spill_dir = dir.path().join(format!("spill-{name}"));
+        let mut base = vec![
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "4",
+            "--json",
+        ];
+        if *use_spill {
+            base.extend(["--spill", arg(&spill_dir), "--spill-ram", "0"]);
+        }
+
+        let whole = run_with_env(&base, None);
+        let mut save_args = base.clone();
+        save_args.extend(["--checkpoint", arg(&ck_dir), "--checkpoint-interval", "0"]);
+        let paused = run_with_env(&save_args, Some("3"));
+        assert_eq!(paused["exit_code"], 3, "{name}: {paused}");
+
+        let manifest = std::fs::read_to_string(ck_dir.join("manifest.json")).expect("manifest");
+        assert!(
+            manifest.contains("\"version\": 2"),
+            "{name}: expected v2 manifest:\n{manifest}"
+        );
+
+        let mut resume_args = base.clone();
+        resume_args.extend(["--recover", arg(&ck_dir)]);
+        let resumed = run_with_env(&resume_args, None);
+        assert_eq!(
+            outcome(&resumed),
+            outcome(&whole),
+            "{name}: resumed differs from uninterrupted"
+        );
+    }
+}

@@ -57,7 +57,7 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 // the temporary set now fits, so use the real violation history to test
                 // overflow recovery independently of the generated storage layout
                 let mut outcome = exit.claim().outcome().clone();
-                let SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+                let SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop {
                     failure: ExpansionFault::Check(SuccessorCheck::Invariant { predicate, .. }),
                     ..
                 })) = &mut outcome
@@ -85,10 +85,10 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 );
                 for (slot, action, cursor) in [(7, 0, vec![0]), (1, 1, vec![0]), (1, 0, vec![])] {
                     let mut outcome = claim.outcome().clone();
-                    let SearchExit::Bfs(BfsExit::ExpansionFailure(e)) = &mut outcome else {
+                    let SearchExit::Bfs(BfsExit::ExpansionStop(e)) = &mut outcome else {
                         panic!("missing failure")
                     };
-                    let occurrence = &mut e.history.rows[0].emissions[1].occurrence;
+                    let occurrence = &mut e.path.last.emissions[1].occurrence;
                     occurrence.slot = slot;
                     occurrence.action = action;
                     occurrence.cursor = cursor;

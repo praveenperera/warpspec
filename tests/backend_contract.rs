@@ -521,16 +521,16 @@ fn damaged_evidence_never_settles() {
                 ExitClaim::decode(b"{}", &request),
                 Err(ClaimError::Malformed(_))
             ));
-            let SearchExit::Bfs(BfsExit::ExpansionFailure(mut failure)) = claim.outcome().clone()
+            let SearchExit::Bfs(BfsExit::ExpansionStop(mut failure)) = claim.outcome().clone()
             else {
                 panic!("{claim:?}")
             };
             let mut missing = failure.clone();
-            missing.history.rows[0].emissions.clear();
+            missing.path.last.emissions.clear();
             assert!(matches!(
                 ExitClaim::new(
                     request.clone(),
-                    SearchExit::Bfs(BfsExit::ExpansionFailure(missing))
+                    SearchExit::Bfs(BfsExit::ExpansionStop(missing))
                 ),
                 Err(ClaimError::Evidence)
             ));
@@ -542,8 +542,7 @@ fn damaged_evidence_never_settles() {
             assert_eq!(which.name.as_str(), "P");
             which.name = "Inv".to_owned().try_into().unwrap();
             let swapped =
-                ExitClaim::new(request, SearchExit::Bfs(BfsExit::ExpansionFailure(failure)))
-                    .unwrap();
+                ExitClaim::new(request, SearchExit::Bfs(BfsExit::ExpansionStop(failure))).unwrap();
             let bind = |claim| {
                 ready.bind_packed_claim(
                     &bound,
@@ -651,7 +650,7 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert!(matches!(runner::rustc::prepare(&passing, &request),
             Err(runner::rustc::Refused::Request(_))));
         let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search_with(&Default::default()).unwrap();
-        assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionFailure(e))
+        assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionStop(e))
             if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));
         let reject = |claim| ready.bind_packed_claim(&bound, &failing, claim,
             CompiledRegisters::Unused(ready.prove_unused().unwrap()),

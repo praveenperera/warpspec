@@ -382,28 +382,38 @@ impl Failure {
                 | InitFault::Generation(_)
                 | InitFault::Incomplete(_) => Self::Init,
             },
-            BfsExit::TemporalNext(_) | BfsExit::SafetyTemporal(_) | BfsExit::Lasso(_) => Self::Property(PropertyFailure::Other),
-            BfsExit::ExpansionFailure(e) => match &e.failure {
-                ExpansionFault::Deadlock => Self::Stop(Cause::Deadlock),
-                ExpansionFault::Next { .. }
-                | ExpansionFault::SuccessorUnassigned { .. }
-                | ExpansionFault::Constraint { .. }
-                | ExpansionFault::Check(
-                    SuccessorCheck::View { .. } | SuccessorCheck::Constraint { .. } | SuccessorCheck::ActionConstraint { .. },
-                ) => Self::Stop(Cause::Overflow),
-                ExpansionFault::Check(SuccessorCheck::ActionProperty { which, predicate, .. }) => Self::Property(PropertyFailure::Action {
-                    errored: !matches!(predicate, Predicate::Violated {}),
-                    property: which.name.as_str().to_owned(),
-                }),
-                ExpansionFault::Check(SuccessorCheck::Invariant { which, predicate, .. }) => {
-                    invariant::<P>(which.index, match predicate {
-                        Predicate::Violated {} => 0,
-                        Predicate::EncodingOverflow {} => INV_OVERFLOW,
-                        Predicate::Raised { .. } | Predicate::Unclassified {} => INV_EVAL_ERROR,
-                    })?
-                }
-                ExpansionFault::Check(SuccessorCheck::Unclassified { which, .. }) => invariant::<P>(which.index, INV_EVAL_ERROR)?,
-            },
+            BfsExit::TemporalNext(_)
+            | BfsExit::TemporalNextStop(_)
+            | BfsExit::SafetyTemporal(_)
+            | BfsExit::SafetyTemporalStop(_)
+            | BfsExit::Lasso(_)
+            | BfsExit::LassoStop(_) => Self::Property(PropertyFailure::Other),
+            BfsExit::ExpansionFailure(e) => Self::expansion_fault::<P>(&e.failure)?,
+            BfsExit::ExpansionStop(e) => Self::expansion_fault::<P>(&e.failure)?,
+        })
+    }
+
+    fn expansion_fault<P: Spec>(failure: &ExpansionFault) -> Result<Self> {
+        Ok(match failure {
+            ExpansionFault::Deadlock => Self::Stop(Cause::Deadlock),
+            ExpansionFault::Next { .. }
+            | ExpansionFault::SuccessorUnassigned { .. }
+            | ExpansionFault::Constraint { .. }
+            | ExpansionFault::Check(
+                SuccessorCheck::View { .. } | SuccessorCheck::Constraint { .. } | SuccessorCheck::ActionConstraint { .. },
+            ) => Self::Stop(Cause::Overflow),
+            ExpansionFault::Check(SuccessorCheck::ActionProperty { which, predicate, .. }) => Self::Property(PropertyFailure::Action {
+                errored: !matches!(predicate, Predicate::Violated {}),
+                property: which.name.as_str().to_owned(),
+            }),
+            ExpansionFault::Check(SuccessorCheck::Invariant { which, predicate, .. }) => {
+                invariant::<P>(which.index, match predicate {
+                    Predicate::Violated {} => 0,
+                    Predicate::EncodingOverflow {} => INV_OVERFLOW,
+                    Predicate::Raised { .. } | Predicate::Unclassified {} => INV_EVAL_ERROR,
+                })?
+            }
+            ExpansionFault::Check(SuccessorCheck::Unclassified { which, .. }) => invariant::<P>(which.index, INV_EVAL_ERROR)?,
         })
     }
 

@@ -1396,18 +1396,23 @@ fn a_constraint_fault_needs_a_build_of_its_own() {
     );
 }
 
-/// The search 0 -> {1, 2}, 1 -> 3, 2 -> 4, 3 -> {4, 5}, stopped at 5, with every row or
-/// without the one that expands 2
-fn gapped(sparse: bool) -> History {
-    let mut rows = vec![
-        row(0, vec![child(1), child(2)]),
-        row(1, vec![child(3)]),
-        row(2, vec![child(4)]),
-        row(3, vec![emit(4, seen(4)), child(5)]),
-    ];
-    if sparse {
-        rows.remove(2);
-        rows[2].visit = Visit::Resumed(Passed {
+/// The search 0 -> {1, 2}, 1 -> 3, 2 -> 4, 3 -> {4, 5}, stopped at 5, as a Wire v8 [`StopPath`]
+fn stop_path_example() -> StopPath {
+    StopPath {
+        root: 0,
+        root_state: vec![0],
+        steps: vec![
+            PathStep {
+                occurrence: occ(1),
+                state: vec![1],
+            },
+            PathStep {
+                occurrence: occ(3),
+                state: vec![3],
+            },
+        ],
+        last: row(3, vec![emit(4, candidate(4, Admission::Visited)), child(5)]),
+        before: Passed {
             level: BfsFrontier {
                 initial: 1,
                 generated: 5,
@@ -1415,91 +1420,159 @@ fn gapped(sparse: bool) -> History {
                 width: nz(2),
                 level: nz(3),
             },
+            roots: 1,
             generated: 5,
             distinct: 5,
             widest: 2,
-        });
-        rows[2].emissions[0].candidate.admission = Admission::Recalled {
-            discovery: 4,
-            representative: vec![4],
-        };
+        },
     }
-    history(rows)
 }
 
 #[test]
-fn a_history_with_a_gap_closes_with_the_whole_searchs_totals() {
-    let stop = |h| stopped(h, ExpansionFault::Check(invariant(violated())));
+fn stop_path_closes_with_the_whole_searchs_totals() {
+    let whole = stopped(
+        history(vec![
+            row(0, vec![child(1), child(2)]),
+            row(1, vec![child(3)]),
+            row(2, vec![child(4)]),
+            row(3, vec![emit(4, seen(4)), child(5)]),
+        ]),
+        ExpansionFault::Check(invariant(violated())),
+    );
+    let via_stop = SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop {
+        path: stop_path_example(),
+        failure: ExpansionFault::Check(invariant(violated())),
+        step: None,
+    }));
     let totals = bfs(1, 7, 6, 1, 4);
-    assert_eq!(round(Search::Bfs, stop(gapped(false))), totals);
-    assert_eq!(round(Search::Bfs, stop(gapped(true))), totals);
+    assert_eq!(round(Search::Bfs, whole.clone()), totals);
+    assert_eq!(round(Search::Bfs, via_stop.clone()), totals);
 
-    let claim = |h| ExitClaim::new(request(Search::Bfs), stop(h)).unwrap();
-    let (whole, sparse) = (claim(gapped(false)), claim(gapped(true)));
-    assert_eq!(whole.history_widths(), sparse.history_widths());
-    let ids = |c: &ExitClaim| c.discoveries().map(|(id, _)| id).collect::<Vec<_>>();
-    assert_eq!(ids(&whole), [0, 1, 2, 3, 4, 5]);
-    assert_eq!(ids(&sparse), [0, 1, 2, 3, 5]);
-    assert!(gapped(false).complete());
-    assert!(!gapped(true).complete());
+    let w_claim = ExitClaim::new(request(Search::Bfs), whole).unwrap();
+    let s_claim = ExitClaim::new(request(Search::Bfs), via_stop).unwrap();
+    assert_eq!(w_claim.history_widths(), s_claim.history_widths());
+
+    // temporal exits backed by StopPath roundtrip with the same closing totals
+    let tnext = SearchExit::Bfs(BfsExit::TemporalNextStop(TemporalNextStop {
+        path: stop_path_example(),
+        raised: raised_step(real(5)),
+    }));
+    assert_eq!(round(Search::Bfs, tnext), bfs(1, 7, 6, 2, 4));
+
+    let finite = SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop {
+        stop: stop_path_example(),
+        property: check(),
+        path: path(2),
+        status: TemporalStatus::Partial,
+    }));
+    assert_eq!(round(Search::Bfs, finite), bfs(1, 7, 6, 2, 4));
+
+    // complete queue for a lasso backed by StopPath (parent 3 is the last state of level 4)
+    let lasso_stop = StopPath {
+        root: 0,
+        root_state: vec![0],
+        steps: vec![
+            PathStep {
+                occurrence: occ(1),
+                state: vec![1],
+            },
+            PathStep {
+                occurrence: occ(2),
+                state: vec![2],
+            },
+            PathStep {
+                occurrence: occ(3),
+                state: vec![3],
+            },
+        ],
+        last: row(3, vec![emit(0, candidate(0, Admission::Visited))]),
+        before: Passed {
+            level: BfsFrontier {
+                initial: 1,
+                generated: 4,
+                distinct: 4,
+                width: nz(1),
+                level: nz(4),
+            },
+            roots: 1,
+            generated: 4,
+            distinct: 4,
+            widest: 1,
+        },
+    };
+    let lasso = SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
+        stop: lasso_stop,
+        lasso: cycle(),
+        status: TemporalStatus::Complete,
+    }));
+    assert_eq!(round(Search::Bfs, lasso), bfs(1, 5, 4, 0, 4));
 }
 
 #[test]
-fn a_history_with_a_gap_admits_only_a_reachable_place() {
-    type Change = fn(&mut Passed);
-    let changes: [(&str, Change); 7] = [
-        ("fewer discoveries than carried", |p| p.distinct = 3),
-        ("discoveries past the level's", |p| p.distinct = 6),
-        ("fewer generations than carried", |p| p.generated = 3),
-        ("another initial count", |p| p.level.initial = 2),
-        ("a level already left", |p| p.level.level = nz(2)),
-        ("a level the row is not in", |p| p.level.width = nz(1)),
-        ("a widest level below a carried one", |p| p.widest = 1),
+fn stop_path_admits_only_a_reachable_place_and_valid_admissions() {
+    type Change = fn(&mut StopPath);
+    let changes: [(&str, Change); 11] = [
+        ("fewer discoveries than level", |p| p.before.distinct = 3),
+        ("discoveries past the level", |p| p.before.distinct = 6),
+        ("fewer generations than level", |p| p.before.generated = 3),
+        ("more distinct roots than initial", |p| p.before.roots = 2),
+        ("initial past generated", |p| p.before.level.initial = 6),
+        ("a level already left", |p| p.before.level.level = nz(2)),
+        ("a level the row is not in", |p| {
+            p.before.level.width = nz(1)
+        }),
+        ("a widest level below the current", |p| p.before.widest = 1),
+        ("wrong stem depth", |p| {
+            p.steps.pop();
+        }),
+        ("root ordinal past initial count", |p| p.root = 1),
+        ("Seen admission inside StopPath", |p| {
+            p.last.emissions[0].candidate.admission = Admission::Seen { discovery: 4 };
+        }),
     ];
-    let stop = |h| stopped(h, ExpansionFault::Check(invariant(violated())));
+    let stop = |p| {
+        SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop {
+            path: p,
+            failure: ExpansionFault::Check(invariant(violated())),
+            step: None,
+        }))
+    };
     for (what, change) in changes {
-        let mut h = gapped(true);
-        let Visit::Resumed(passed) = &mut h.rows[2].visit else {
-            panic!("no gap")
-        };
-        change(passed);
+        let mut p = stop_path_example();
+        change(&mut p);
         assert!(
-            ExitClaim::new(request(Search::Bfs), stop(h.clone())).is_err(),
+            ExitClaim::new(request(Search::Bfs), stop(p.clone())).is_err(),
             "{what}"
         );
-        reject(Search::Bfs, stop(h));
+        reject(Search::Bfs, stop(p));
     }
-    let recalled = |discovery, representative| {
-        let mut h = gapped(true);
-        h.rows[2].emissions[0].candidate.admission = Admission::Recalled {
-            discovery,
-            representative,
-        };
-        stop(h)
-    };
-    // a discovery the history carries, one not yet made and one other state's
-    reject(Search::Bfs, recalled(2, vec![2]));
-    reject(Search::Bfs, recalled(5, vec![4]));
-    reject(Search::Bfs, recalled(4, vec![3]));
-    // a row expands a discovery the history carries
-    let mut h = gapped(true);
-    h.rows.remove(1);
-    reject(Search::Bfs, stop(h));
-    // only a plain breadth-first search leaves rows out
-    reject(
-        Search::Continue,
-        interrupted(
-            vec![],
-            FatalEvent::Expansion(ExpansionExit {
-                history: gapped(true),
-                failure: ExpansionFault::Check(invariant(raised())),
-                step: None,
-            }),
-        ),
-    );
+    // Admission::Visited is rejected inside a complete History
+    let mut bad_h = history(vec![
+        row(0, vec![child(1)]),
+        row(1, vec![emit(0, candidate(0, Admission::Visited))]),
+    ]);
     reject(
         Search::Bfs,
-        SearchExit::Bfs(BfsExit::Recorded(gapped(true))),
+        stopped(bad_h.clone(), ExpansionFault::Check(invariant(violated()))),
+    );
+    bad_h.rows[1].emissions[0].candidate.admission = Admission::New;
+    // Standing::Visited is accepted in StopPath unclassified later, rejected in History
+    let later = vec![Later {
+        state: vec![4],
+        standing: Standing::Visited {},
+    }];
+    let sp_unclassified = SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop {
+        path: stop_path_example(),
+        failure: ExpansionFault::Check(unclassified(Fate::Kept, later.clone())),
+        step: None,
+    }));
+    assert_eq!(round(Search::Bfs, sp_unclassified), bfs(1, 7, 6, 1, 4));
+    reject(
+        Search::Bfs,
+        stopped(
+            history(vec![row(0, vec![child(1)])]),
+            ExpansionFault::Check(unclassified(Fate::Kept, later)),
+        ),
     );
 }
 

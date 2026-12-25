@@ -178,7 +178,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     // kept violation of promoted P: TLC exit 12, 3 generated, 3 distinct, trace 0 -> 1 -> 2
     let kept = check(work.path(), "Cut", CUT, RING_CHECKS[1]);
     assert_eq!(kept.settled, p_kept());
-    let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = kept.claim.outcome() else {
+    let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = kept.claim.outcome() else {
         panic!("kept: {:?}", kept.claim.outcome());
     };
     assert!(
@@ -192,17 +192,13 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
         ),
         "kept: {exit:?}"
     );
-    assert_eq!(exit.history.rows.len(), 2);
-    assert_eq!(exit.history.rows[0].emissions[0].occurrence, replayed);
-    assert_eq!(exit.history.rows[0].emissions[0].candidate.state, vec![1]);
+    assert_eq!(exit.path.steps.len(), 1);
+    assert_eq!(exit.path.steps[0].occurrence, replayed);
+    assert_eq!(exit.path.steps[0].state, vec![1]);
+    assert_eq!(exit.path.last.emissions[0].occurrence, replayed);
+    assert_eq!(exit.path.last.emissions[0].candidate.state, vec![2]);
     assert_eq!(
-        exit.history.rows[0].emissions[0].candidate.admission,
-        Admission::New
-    );
-    assert_eq!(exit.history.rows[1].emissions[0].occurrence, replayed);
-    assert_eq!(exit.history.rows[1].emissions[0].candidate.state, vec![2]);
-    assert_eq!(
-        exit.history.rows[1].emissions[0].candidate.admission,
+        exit.path.last.emissions[0].candidate.admission,
         Admission::New
     );
     let ClosingTotals::Bfs(totals) = kept.claim.unverified_totals() else {
@@ -220,7 +216,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     for cfg in &RING_CHECKS[2..] {
         let pruned = check(work.path(), "Cut", CUT, cfg);
         assert_eq!(pruned.settled, p_pruned(), "{cfg}");
-        let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = pruned.claim.outcome() else {
+        let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = pruned.claim.outcome() else {
             panic!("{cfg}: {:?}", pruned.claim.outcome());
         };
         assert!(
@@ -234,15 +230,11 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
             ),
             "{cfg}: {exit:?}"
         );
-        assert_eq!(exit.history.rows.len(), 2, "{cfg}");
-        assert_eq!(exit.history.rows[0].emissions[0].candidate.state, vec![1]);
+        assert_eq!(exit.path.steps.len(), 1, "{cfg}");
+        assert_eq!(exit.path.steps[0].state, vec![1]);
+        assert_eq!(exit.path.last.emissions[0].candidate.state, vec![2]);
         assert_eq!(
-            exit.history.rows[0].emissions[0].candidate.admission,
-            Admission::New
-        );
-        assert_eq!(exit.history.rows[1].emissions[0].candidate.state, vec![2]);
-        assert_eq!(
-            exit.history.rows[1].emissions[0].candidate.admission,
+            exit.path.last.emissions[0].candidate.admission,
             Admission::Pruned
         );
         let ClosingTotals::Bfs(totals) = pruned.claim.unverified_totals() else {
