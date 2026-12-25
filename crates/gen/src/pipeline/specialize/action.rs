@@ -29,12 +29,13 @@ use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::Stream;
 use super::value::static_domains;
 use super::{
-    DeferredFault, Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, decline, judge_prefix, members,
-    prefix, sorts, static_bool, too_large, unsupported,
+    DeferredFault, Fails, Halt, MAX_UNROLL, MidState, Mode, R, Spec, St, decline, judge_prefix,
+    members, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
-    Generated, IterPlan, Judge, MANY, Seek, Sort, Stmt, each_action_stmt,
+    Generated, IterPlan, Judge, MANY, Seek, Sort, Stmt, action_needs_runtime, action_raises,
+    each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -71,7 +72,7 @@ pub(super) enum Cont<'a> {
     Compose(Box<ComposeCont<'a>>),
     /// After the second action of `A \cdot B`, restore the outer current state and composition flag
     EndCompose {
-        outer_current: Option<Rc<[CoreVal]>>,
+        outer_current: Option<MidState>,
         outer_composed: bool,
         rest: Rc<Cont<'a>>,
     },
@@ -84,7 +85,7 @@ pub(super) struct ComposeCont<'a> {
     env: Env<'a>,
     outer_primed: Vec<Option<CoreVal>>,
     outer_deferred: Vec<Option<DeferredFault>>,
-    outer_current: Option<Rc<[CoreVal]>>,
+    outer_current: Option<MidState>,
     outer_composed: bool,
     rest: Rc<Cont<'a>>,
 }
@@ -770,6 +771,25 @@ impl<'a> Spec<'a> {
                 other @ (Domain::Set(_) | Domain::Interval { .. }) => other.clone(),
             })
             .collect();
+        // prove `body` walks as at most one pure, non-raising branch per bound element in action
+        // mode (rejecting disjuncts, nested existentials, and branching operator/function calls)
+        let assigned = st.primed.iter().flatten().count();
+        let done = Rc::new(Cont::Passed(assigned));
+        let single_branch = match self.trial(|s| {
+            let (_, bound_vals) = s.plan(fold_domains.clone());
+            s.looped(|s| {
+                let benv = s.bind_members(binds, bound_vals, env, id)?;
+                s.region(|s| s.act(body, &benv, done, st.clone()))
+            })
+            .map(|a| one_path(&a) && !action_raises(&a) && !action_needs_runtime(&a))
+        }) {
+            Ok(ok) => ok,
+            Err(h @ Halt::Halted(_)) => return Err(h),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => false,
+        };
+        if !single_branch {
+            return Ok(None);
+        }
         let mark = self.b.mark();
         let entries = self.entries;
         self.open();
@@ -1006,16 +1026,23 @@ impl<'a> Spec<'a> {
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
                 Same::Var(v) => {
-                    let now = if let Some(cur) = &st.current {
-                        cur[v.index()].clone()
+                    if let Some(cur) = &st.current {
+                        if st.primed[v.index()].is_none()
+                            && let Some(val) = &cur.values[v.index()]
+                        {
+                            st.primed[v.index()] = Some(val.clone());
+                            st.deferred[v.index()] = cur.deferred[v.index()].clone();
+                            continue;
+                        }
+                        (*v, self.read_mid(cur, *v, Some(e.id()))?)
                     } else {
                         let sort = self.var_sort(*v);
-                        match self.fixed.get(v) {
+                        let now = match self.fixed.get(v) {
                             Some(x) => CoreVal::Static(x.clone()),
                             None => self.bind(CoreExpr::ReadVar(*v), sort),
-                        }
-                    };
-                    (*v, now)
+                        };
+                        (*v, now)
+                    }
                 }
                 Same::Apart(v, sub, env) => (*v, self.value(sub, env, &st)?),
                 Same::Whole(x, env) => {
@@ -1123,9 +1150,81 @@ impl<'a> Spec<'a> {
         ))
     }
 
-    /// Whether `e` is a side-effect-free lazy set intersection or union (possibly through
-    /// labels, LETs, or zero-argument definitions) whose element-comparison fault TLC defers
-    /// until the assigned variable is read or fingerprinted
+    /// Whether `e` is guaranteed to evaluate to a non-`Reducible` TLC set value (such as
+    /// `SUBSET`, `\X`, `[S -> T]`, `[a : S]`, `{x \in S : P}`, `UNION`, lazy `\`, lazy `\cap`,
+    /// lazy `\cup`, or an infinite set), rather than an eager `SetEnumValue` or `IntervalValue`
+    pub(super) fn is_non_reducible_set_expr(&self, e: &'a Expr, env: &Env<'a>, depth: u32) -> bool {
+        if depth > 16 || self.facts.effects.at(e.id()).any() {
+            return false;
+        }
+        if let ExprKind::Label(x) = &e.kind {
+            return self.is_non_reducible_set_expr(x, env, depth + 1);
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            let env = let_frame(g, env);
+            return self.is_non_reducible_set_expr(body, &env, depth + 1);
+        }
+        if let ExprKind::Call(op, args) = &e.kind
+            && args.is_empty()
+            && !self.input.program.ops[*op].rec_fn
+        {
+            return self.is_non_reducible_set_expr(
+                &self.input.program.ops[*op].body,
+                &None,
+                depth + 1,
+            );
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match lookup(env, *slot) {
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.is_non_reducible_set_expr(&def.body, &at, depth + 1)
+                }
+                Some((Bound::Lazy(x, xenv), _)) => {
+                    self.is_non_reducible_set_expr(x, &xenv, depth + 1)
+                }
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => false,
+            };
+        }
+        if matches!(
+            &e.kind,
+            ExprKind::Product(_)
+                | ExprKind::FuncSet(..)
+                | ExprKind::RecordSet(_)
+                | ExprKind::SetFilter(..)
+        ) {
+            return true;
+        }
+        if let ExprKind::Builtin(b, args) = &e.kind {
+            if matches!(
+                b,
+                BuiltinId::Subset
+                    | BuiltinId::BigUnion
+                    | BuiltinId::Nat
+                    | BuiltinId::IntSet
+                    | BuiltinId::Real
+                    | BuiltinId::Strings
+                    | BuiltinId::Seq
+            ) {
+                return true;
+            }
+            if *b == BuiltinId::SetMinus && args.len() == 2 {
+                return self.is_non_reducible_set_expr(&args[0], env, depth + 1);
+            }
+            if *b == BuiltinId::Intersect && args.len() == 2 {
+                return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
+                    && self.is_non_reducible_set_expr(&args[1], env, depth + 1);
+            }
+            if *b == BuiltinId::Union && args.len() == 2 {
+                return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
+                    || self.is_non_reducible_set_expr(&args[1], env, depth + 1);
+            }
+        }
+        false
+    }
+
+    /// Whether `e` is a side-effect-free lazy set intersection (both sides non-reducible) or
+    /// lazy set union (at least one side non-reducible) whose element-comparison fault TLC
+    /// defers until the assigned variable is read or fingerprinted
     fn is_lazy_set_expr(&self, e: &'a Expr, env: &Env<'a>, depth: u32) -> bool {
         if depth > 16 || self.facts.effects.at(e.id()).any() {
             return false;
@@ -1137,10 +1236,17 @@ impl<'a> Spec<'a> {
             let env = let_frame(g, env);
             return self.is_lazy_set_expr(body, &env, depth + 1);
         }
-        if let ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::Union, args) = &e.kind
+        if let ExprKind::Builtin(BuiltinId::Intersect, args) = &e.kind
             && args.len() == 2
         {
-            return true;
+            return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
+                && self.is_non_reducible_set_expr(&args[1], env, depth + 1);
+        }
+        if let ExprKind::Builtin(BuiltinId::Union, args) = &e.kind
+            && args.len() == 2
+        {
+            return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
+                || self.is_non_reducible_set_expr(&args[1], env, depth + 1);
         }
         if let ExprKind::Call(op, args) = &e.kind
             && args.is_empty()
@@ -1161,7 +1267,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Evaluates a lazy `\cap` or `\cup` assignment RHS, deferring a TLC element-comparison
-    /// fault between two sets until the assigned variable is read or fingerprinted
+    /// fault between two sets only where TLC itself builds a lazy `SetCapValue` or `SetCupValue`
     fn eval_lazy_assign(
         &mut self,
         e: &'a Expr,
@@ -1202,6 +1308,16 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(b @ (BuiltinId::Intersect | BuiltinId::Union), args) = &e.kind
             && args.len() == 2
         {
+            let lazy_here = if *b == BuiltinId::Intersect {
+                self.is_non_reducible_set_expr(&args[0], env, 0)
+                    && self.is_non_reducible_set_expr(&args[1], env, 0)
+            } else {
+                self.is_non_reducible_set_expr(&args[0], env, 0)
+                    || self.is_non_reducible_set_expr(&args[1], env, 0)
+            };
+            if !lazy_here {
+                return self.value(e, env, st).map(|v| (v, None));
+            }
             let (va, fa) = self.eval_lazy_assign(&args[0], env, st)?;
             let (vb, fb) = self.eval_lazy_assign(&args[1], env, st)?;
             let is_set = |v: &CoreVal| match v {
@@ -1343,22 +1459,38 @@ impl<'a> Spec<'a> {
             return unsupported("an unsupported action composition");
         }
         let outer_composed = self.composed;
+        let mid_st = St {
+            mode: Mode::Next,
+            current: st.current.clone(),
+            primed: vec![None; self.vars()],
+            deferred: vec![None; self.vars()],
+        };
+        // TLC collects every intermediate state of `A` before running `B` on any of them;
+        // inline CPS only preserves TLC's error and state-count order when `A` has at most
+        // one path per current state
+        self.composed = true;
+        let probe =
+            self.trial(|s| s.region(|s| s.act(a, env, Rc::new(Cont::Found), mid_st.clone())));
+        match probe {
+            Ok(act) if one_path(&act) => {}
+            Ok(_) => {
+                self.composed = outer_composed;
+                return unsupported("multi-successor action composition");
+            }
+            Err(h) => {
+                self.composed = outer_composed;
+                return Err(h);
+            }
+        }
         let next_k = Rc::new(Cont::Compose(Box::new(ComposeCont {
             second: b,
             env: env.clone(),
             outer_primed: st.primed,
             outer_deferred: st.deferred,
-            outer_current: st.current.clone(),
+            outer_current: st.current,
             outer_composed,
             rest: k,
         })));
-        let mid_st = St {
-            mode: Mode::Next,
-            current: st.current,
-            primed: vec![None; self.vars()],
-            deferred: vec![None; self.vars()],
-        };
-        self.composed = true;
         let res = self.act(a, env, next_k, mid_st);
         self.composed = outer_composed;
         res
@@ -1366,21 +1498,10 @@ impl<'a> Spec<'a> {
 
     #[inline(never)]
     fn finish_compose(&mut self, comp: &ComposeCont<'a>, st: St) -> R<Action> {
-        if let Some(fault) = st.deferred.into_iter().flatten().next() {
-            return self.fail(fault.cause, fault.label, fault.expr);
-        }
-        if let Some(v) = st.primed.iter().position(Option::is_none) {
-            let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
-            return self.fail(
-                FaultCause::EvalError,
-                format!(
-                    "Successor state is not completely specified by the action before \
-                     \\cdot: {name} is unassigned"
-                ),
-                None,
-            );
-        }
-        let mid: Rc<[CoreVal]> = st.primed.into_iter().flatten().collect();
+        let mid = MidState {
+            values: st.primed.into(),
+            deferred: st.deferred.into(),
+        };
         let end_k = Rc::new(Cont::EndCompose {
             outer_current: comp.outer_current.clone(),
             outer_composed: comp.outer_composed,

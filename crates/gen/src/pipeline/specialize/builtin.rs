@@ -615,6 +615,13 @@ impl<'a> Spec<'a> {
         let [left, right] = uargs.as_slice() else {
             return Ok(None);
         };
+        // TLC only keeps `A \cup B` lazy when at least one side is non-reducible; two
+        // reducible sets merge eagerly before the filter predicate runs
+        if !self.is_non_reducible_set_expr(left, env, 0)
+            && !self.is_non_reducible_set_expr(right, env, 0)
+        {
+            return Ok(None);
+        }
         let mark = self.b.mark();
         let entries = self.entries;
         self.open();

@@ -401,11 +401,19 @@ pub(super) fn u64v(v: u64) -> StagedVal {
     StagedVal::u64(v)
 }
 
+/// High bit set on a shared region's returned fault code when the fault occurred inside
+/// action composition (`A \cdot B`), so callers preserve [`warpspec_abi::COMPOSED_SITE`]
+const REGION_COMPOSED: u32 = 1 << 31;
+
+fn region_fault_code(kind: FaultKind, composed: bool) -> u32 {
+    kind.to_code() | if composed { REGION_COMPOSED } else { 0 }
+}
+
 /// How the function of a shared statement ends without a value
 #[derive(Clone)]
 pub(super) struct Ending {
-    /// The faults it ends with
-    pub raised: Rc<RefCell<Vec<FaultKind>>>,
+    /// The faults it ends with, paired with whether each occurred inside action composition
+    pub raised: Rc<RefCell<Vec<(FaultKind, bool)>>>,
     /// What it answers beside the fault's code
     pub none: StagedLocal,
 }
@@ -1422,7 +1430,11 @@ impl<'m> Ctx<'m> {
                 self.ret_build(b, ended)
             }
             Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
-            Role::Region => self.leave_region(b, StagedVal::u32(kind.to_code()), &[kind]),
+            Role::Region => self.leave_region(
+                b,
+                StagedVal::u32(region_fault_code(kind, composed)),
+                &[(kind, composed)],
+            ),
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Atom(code) => Ok(b.ret(StagedVal::u32(code))?),
             Role::Check(code) => {
@@ -1441,15 +1453,15 @@ impl<'m> Ctx<'m> {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         code: StagedVal,
-        kinds: &[FaultKind],
+        kinds: &[(FaultKind, bool)],
     ) -> LR<()> {
         let Some(Ending { raised, none }) = &self.ending else {
             return bug("a shared statement that cannot stop has a stop");
         };
         let mut raised = raised.borrow_mut();
-        for kind in kinds {
-            if !raised.contains(kind) {
-                raised.push(*kind);
+        for &entry in kinds {
+            if !raised.contains(&entry) {
+                raised.push(entry);
             }
         }
         Ok(b.ret(StagedVal::tuple(vec![code, none.get()]))?)
@@ -1460,24 +1472,26 @@ impl<'m> Ctx<'m> {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         code: &StagedVal,
-        kinds: &[FaultKind],
+        kinds: &[(FaultKind, bool)],
     ) -> LR<()> {
         if self.role == Role::Region {
             return self.leave_region(b, code.clone(), kinds);
         }
-        let Some((last, others)) = kinds.split_last() else {
+        let Some((&(last_kind, last_composed), others)) = kinds.split_last() else {
             // it stops only where a check of its own fails, so the code is always 0
             return self.fail(b, None);
         };
         // these answer alike whatever the fault is (except a post-generation search check,
         // where an encoding limit does not count the successor generated)
         if !(matches!(self.role, Role::Atom(_)) || (self.role == Role::Search && !self.generated)) {
-            for kind in others {
-                let hit = code.clone().eq(StagedVal::u32(kind.to_code()))?;
-                carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, *kind, false))))?;
+            for &(kind, composed) in others {
+                let hit = code
+                    .clone()
+                    .eq(StagedVal::u32(region_fault_code(kind, composed)))?;
+                carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, kind, composed))))?;
             }
         }
-        self.fail_kind(b, *last, false)
+        self.fail_kind(b, last_kind, last_composed)
     }
 
     // operands and expressions

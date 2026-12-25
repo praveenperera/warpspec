@@ -425,12 +425,20 @@ pub(crate) struct DeferredFault {
     pub expr: Option<ExprId>,
 }
 
+/// Intermediate state passed from `A` to `B` in `A \cdot B`, keeping unassigned variables
+/// and deferred lazy-set faults until `B` actually reads them
+#[derive(Clone, Debug)]
+pub(crate) struct MidState {
+    pub values: Rc<[Option<CoreVal>]>,
+    pub deferred: Rc<[Option<DeferredFault>]>,
+}
+
 /// The successor a path is building: the value it gave each variable it assigned
 #[derive(Clone, Debug)]
 pub(crate) struct St {
     pub mode: Mode,
     /// Intermediate current state inside the second action of `A \cdot B`
-    pub current: Option<Rc<[CoreVal]>>,
+    pub current: Option<MidState>,
     pub primed: Vec<Option<CoreVal>>,
     /// Fault deferred on an assigned lazy set until read or fingerprinted
     pub deferred: Vec<Option<DeferredFault>>,

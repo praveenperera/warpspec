@@ -1784,3 +1784,86 @@ fn rt_start(out: &mut ModuleBuilder, plan: &RuntimePlan) -> BuildResult<()> {
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::passes::{analyze, specialize};
+    use crate::pipeline::schema::infer_schema;
+    use crate::pipeline::types::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_interp::{Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, startup};
+
+    #[test]
+    fn outlined_region_inside_compose_preserves_composed_site() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tla = dir.path().join("OutlinedComposeFault.tla");
+        let cfg = dir.path().join("OutlinedComposeFault.cfg");
+        std::fs::write(
+            &tla,
+            r"---- MODULE OutlinedComposeFault ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 1}
+A == x' = x + 1
+B == {k \in 1..3 : (1 \div (k - x)) >= 0} # {} /\ x' = x
+Next == A \cdot B
+====
+",
+        )
+        .expect("write tla");
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: Recorded::default(),
+                limits: Limits::default(),
+                options: Options::default(),
+            },
+            |outcome| -> Result<(), Stop> {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready startup");
+                };
+                let snap = ready.snapshot().expect("snapshot");
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .expect("compiler_input");
+                let analyzed = analyze(&input, CompileOptions::default()).expect("analyze");
+                let laid_out = infer_schema(analyzed).expect("infer_schema");
+                let specialized = specialize(laid_out).expect("specialize");
+                let core = crate::pipeline::core_ir::verify_core(specialized).expect("verify_core");
+                let mut budget = core.budget;
+                let state = super::super::control::PollState::default();
+                let control = Polling::new(&super::super::control::Unbounded, &state);
+                let (CompiledArtifact::Verdict(m), _) =
+                    build_raw(&core, Repeats::Called, &mut budget, control)
+                        .expect("build_raw Called")
+                else {
+                    panic!("expected verdict module");
+                };
+                assert!(
+                    m.module().funcs.iter().any(|f| f.name.contains("part_")),
+                    "Repeats::Called should outline the comprehension into a shared region function"
+                );
+                let traced = warpspec_cranelift::TracedModel::compile(&m).expect("traced model");
+                let words = m.meta.words as usize;
+                let first_init = &m.meta.init[..words];
+                assert!(
+                    matches!(
+                        traced.first_failure(first_init, None),
+                        Some(warpspec_cranelift::FirstFailure::Overflow {
+                            site: warpspec_abi::COMPOSED_SITE,
+                            ..
+                        })
+                    ),
+                    "outlined fault inside A \\cdot B must preserve COMPOSED_SITE: {:?}",
+                    traced.first_failure(first_init, None)
+                );
+                Ok(())
+            },
+        )
+        .expect("startup");
+    }
+}

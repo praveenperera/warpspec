@@ -436,13 +436,35 @@ impl<'a> Spec<'a> {
         })
     }
 
+    /// Reads variable `v` from an intermediate `A \cdot B` state, raising any deferred lazy-set
+    /// fault or TLC's unassigned-variable error if `A` did not assign `v`
+    pub(super) fn read_mid(
+        &mut self,
+        mid: &super::MidState,
+        v: VarId,
+        expr: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let Some(fault) = &mid.deferred[v.index()] {
+            return self.fail(fault.cause, fault.label.clone(), fault.expr);
+        }
+        match &mid.values[v.index()] {
+            Some(val) => Ok(val.clone()),
+            None => self.fail(
+                FaultCause::EvalError,
+                format!(
+                    "In evaluation, the variable {} was not assigned by the action before \\cdot",
+                    self.input.program.var_name(v)
+                ),
+                expr,
+            ),
+        }
+    }
+
     fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
-            Mode::Next if st.current.is_some() => {
-                Ok(st.current.as_ref().expect("checked current")[v.index()].clone())
-            }
+            Mode::Next if let Some(mid) = &st.current => self.read_mid(mid, v, Some(e.id())),
             Mode::View if self.input.plan.symmetry.is_some() => {
                 let sort = self.var_sort(v);
                 Ok(self.bind(CoreExpr::ReadVar(v), sort))

@@ -47,7 +47,7 @@ struct Region {
     /// Whether it may end without a value
     stops: bool,
     /// The faults it stops with, absent where the lowering declined its body alone
-    faults: OnceCell<Option<Vec<FaultKind>>>,
+    faults: OnceCell<Option<Vec<(FaultKind, bool)>>>,
 }
 
 /// The states of an edge a statement reads
@@ -287,13 +287,13 @@ fn binds(s: &Stmt) -> Option<(TempId, Sort)> {
 
 /// The first site that stops the run as each one does
 fn same_faults(sites: &[FaultSite]) -> Vec<FaultSiteId> {
-    let mut firsts: Vec<(FaultKind, FaultSiteId)> = Vec::new();
+    let mut firsts: Vec<((FaultKind, bool), FaultSiteId)> = Vec::new();
     let first = |site: &FaultSite| {
-        let kind = site.fault();
-        match firsts.iter().find(|(k, _)| *k == kind) {
+        let key = (site.fault(), site.composed);
+        match firsts.iter().find(|(k, _)| *k == key) {
             Some((_, id)) => *id,
             None => {
-                firsts.push((kind, site.id));
+                firsts.push((key, site.id));
                 site.id
             }
         }

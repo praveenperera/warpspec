@@ -1851,3 +1851,147 @@ Inv == x # 2",
     )
     .compiles(violated("Inv"), (3, 3, 2));
 }
+
+/// Wide existential guards with branching bodies, eager reducible `\cap`/`\cup` before
+/// `CONSTRAINT`, action composition multi-branch/partial-state/outlined-site semantics, and
+/// `UNION {y \in A \cup B : P(y)}` reducibility match TLC
+#[test]
+fn branching_exists_eager_sets_compose_and_big_union_match_tlc() {
+    case(
+        "WideExistsOr",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == (\E i \in 1..20 : i > x \/ i > 3) /\ x' = 1",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 74, 2));
+    case(
+        "WideExistsNested",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == (\E i \in 1..20 : \E j \in 1..2 : i > x /\ j >= 1) /\ x' = 1",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 79, 2));
+    case(
+        "CapClashPruned",
+        r#"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x = 0 /\ x' = 1 /\ y' = {1} \cap {"a"}
+C == x # 1"#,
+        "CONSTRAINT C\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (1, 1, 1));
+    case(
+        "CupClashPruned",
+        r#"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x = 0 /\ x' = 1 /\ y' = {1} \cup {"a"}
+C == x # 1"#,
+        "CONSTRAINT C\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (1, 1, 1));
+    case(
+        "CdotMultiBFail",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+First == x' \in {0, 1}
+Second == x' = 1 \div x
+Next == First \cdot Second",
+        "",
+    )
+    .declines(End::NextError, (1, 3, 1), Decline::Feature);
+    case(
+        "CdotMultiAFailLater",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+First == x' = 1 \/ x' = 1 \div 0
+Second == x' = x + 1
+Next == First \cdot Second",
+        "",
+    )
+    .declines(End::NextError, (1, 1, 1), Decline::Feature);
+    case(
+        "CdotPartialMid",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+A == x' = 1
+B == x' = x + 1 /\ y' = 0
+Next == A \cdot B",
+        "",
+    )
+    .compiles(End::Pass, (2, 5, 2));
+    case(
+        "CdotPartialMidReadsUnassigned",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+A == x' = 1
+B == x' = x + y /\ y' = 0
+Next == A \cdot B",
+        "",
+    )
+    .compiles(End::NextError, (1, 2, 1));
+    case(
+        "BigUnionFilteredCupClash",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == UNION {y \in {{1}} \cup {{"a"}} : x > 5} = {}"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "BigUnionLazyCupFilterFalse",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == UNION {y \in (SUBSET {1}) \cup {{TRUE}} : x > 5} = {}",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1, 2, 1));
+    case(
+        "BigUnionLazyCupSameSizeFilterTrue",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == UNION {y \in (SUBSET {1}) \cup {{TRUE}} : y = {1}} = {1}",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    let outlined = case(
+        "OutlinedComposeFault",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 1}
+A == x' = x + 1
+B == {k \in 1..3 : (1 \div (k - x)) >= 0} # {} /\ x' = x
+Next == A \cdot B",
+        "",
+    )
+    .compiles(End::NextError, (2, 3, 1));
+    let traced = warpspec_cranelift::TracedModel::compile(outlined.lir()).expect("traced model");
+    let words = outlined.lir().meta.words as usize;
+    let first_init = &outlined.lir().meta.init[..words];
+    assert!(
+        matches!(
+            traced.first_failure(first_init, None),
+            Some(warpspec_cranelift::FirstFailure::Overflow {
+                site: warpspec_abi::COMPOSED_SITE,
+                ..
+            })
+        ),
+        "outlined fault inside A \\cdot B must preserve COMPOSED_SITE: {:?}",
+        traced.first_failure(first_init, None)
+    );
+}
