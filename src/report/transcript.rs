@@ -432,6 +432,22 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Emits the print that stands at `at` for a recorded event and marks it placed, so later
+    /// phase sweeps never duplicate it while repeated trace walks still emit it each time
+    fn emit_print(&mut self, at: PrintAt) -> Result<(), TranscriptError> {
+        let entry = self.log.get(at).ok_or(TranscriptError::MissingPrint)?;
+        let placed = self
+            .placed
+            .get_mut(at.index())
+            .ok_or(TranscriptError::MissingPrint)?;
+        *placed = true;
+        self.items.push(Item::Print {
+            phase: entry.phase,
+            values: &entry.values,
+        });
+        Ok(())
+    }
+
     /// Places the prints of the phases `among` that stand in `range`, in the order they ran
     fn print(&mut self, range: Range<usize>, among: &[PrintPhase]) -> Result<(), TranscriptError> {
         let log = self.log;
@@ -886,7 +902,7 @@ impl<'a> Builder<'a> {
                         (false, false) => Behavior::Prefix,
                     }));
                 }
-                OutputEvent::Print(at) => self.place(*at)?,
+                OutputEvent::Print(at) => self.emit_print(*at)?,
                 OutputEvent::Row => {
                     let row = rows.next().ok_or(TranscriptError::MissingRow)?;
                     let last = rows.peek().is_none();

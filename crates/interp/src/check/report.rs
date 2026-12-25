@@ -237,12 +237,20 @@ impl PrintAt {
 
 /// Everything a check printed, in the order it ran. Nothing moves an entry, so a trace's
 /// events name the prints made among its rows by their [`PrintAt`]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PrintLog {
     entries: Vec<PrintEntry>,
     /// Where Init finished and Search began, including any initial-phase recovery prints
     initial_end: Option<PrintAt>,
 }
+
+impl PartialEq for PrintLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.initial_end() == other.initial_end()
+    }
+}
+
+impl Eq for PrintLog {}
 
 impl PrintLog {
     pub fn len(&self) -> usize {
@@ -540,5 +548,53 @@ mod tests {
         assert_eq!(printing.log().initial_end().index(), 2);
         printing.truncate(1);
         assert_eq!(printing.log().initial_end().index(), 1);
+    }
+
+    #[test]
+    fn print_log_equality_compares_effective_initial_end() {
+        // an empty log that entered Search compares equal to PrintLog::default()
+        let empty = Printing::default();
+        empty.enter(PrintPhase::Initial);
+        empty.enter(PrintPhase::Search);
+        assert_eq!(empty.take(), PrintLog::default());
+
+        // a non-empty log whose explicit boundary matches the fallback compares equal to a
+        // log built without an explicit boundary
+        let with_search = Printing::default();
+        with_search.enter(PrintPhase::Initial);
+        with_search.record(vec!["i".into()]);
+        with_search.within(PrintPhase::Recovery, || {
+            with_search.record(vec!["ir".into()])
+        });
+        with_search.enter(PrintPhase::Search);
+        with_search.record(vec!["s".into()]);
+        let with_search = with_search.take();
+        let from_iter: PrintLog = with_search.entries().iter().cloned().collect();
+        assert_eq!(with_search, from_iter);
+
+        // logs with the same entries but different effective initial_end stay distinct
+        let init_recovery = Printing::default();
+        init_recovery.enter(PrintPhase::Initial);
+        init_recovery.record(vec!["i".into()]);
+        init_recovery.within(PrintPhase::Recovery, || {
+            init_recovery.record(vec!["r".into()])
+        });
+        init_recovery.enter(PrintPhase::Search);
+        let init_recovery = init_recovery.take();
+
+        let search_recovery = Printing::default();
+        search_recovery.enter(PrintPhase::Initial);
+        search_recovery.record(vec!["i".into()]);
+        search_recovery.enter(PrintPhase::Search);
+        search_recovery.within(PrintPhase::Recovery, || {
+            search_recovery.record(vec!["r".into()])
+        });
+        let search_recovery = search_recovery.take();
+
+        assert_eq!(init_recovery.entries(), search_recovery.entries());
+        assert_ne!(init_recovery, search_recovery);
+        let fallback_only: PrintLog = init_recovery.entries().iter().cloned().collect();
+        assert_eq!(init_recovery, fallback_only);
+        assert_ne!(search_recovery, fallback_only);
     }
 }

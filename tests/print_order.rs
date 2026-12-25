@@ -511,3 +511,56 @@ fn a_view_shows_only_the_states_tlc_could_rebuild() {
         case.assert_framed(&["-view", "-config", cfg, spec], "0");
     }
 }
+
+/// Under `-continue`, a raising invariant repeats the error trace four times, and each copy
+/// evaluates and prints its ALIAS as TLC does on stdout and in `-userFile`
+#[test]
+fn tlc_continue_repeats_alias_prints_on_raising_invariant() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spec = dir.path().join("Br.tla");
+    let cfg = dir.path().join("Br.cfg");
+    let user = dir.path().join("user.txt");
+    std::fs::write(
+        &spec,
+        "---- MODULE Br ----\nEXTENDS Naturals, TLC\nVARIABLE x, y\n\
+         P(v) == PrintT(<<\"@\", v>>)\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == x < 3 /\\ x' = x + 1 /\\ y' \\in 0..1\n\
+         Inv == x < 2 \\/ <<1>>[x] = 1\n\
+         Shown == [x |-> x, seen |-> P(x)]\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        &cfg,
+        "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Shown\n",
+    )
+    .expect("write cfg");
+    let [spec, cfg, user_arg] = [&spec, &cfg, &user].map(|p| p.to_str().expect("UTF-8 path"));
+    let expected = ["0", "1", "2", "0", "1", "2", "0", "1", "2", "0", "1", "2"];
+
+    let plain = run(&["tlc", "-continue", "-workers", "1", "-config", cfg, spec]);
+    let text = stdout(&plain);
+    assert_eq!(plain.status.code(), Some(75), "{text}");
+    assert_eq!(printed(&text), expected, "stdout: {text}");
+
+    let logged = run(&[
+        "tlc",
+        "-continue",
+        "-workers",
+        "1",
+        "-userFile",
+        user_arg,
+        "-config",
+        cfg,
+        spec,
+    ]);
+    let logged_stdout = stdout(&logged);
+    assert_eq!(logged.status.code(), Some(75), "{logged_stdout}");
+    assert_eq!(
+        printed(&logged_stdout),
+        Vec::<String>::new(),
+        "{logged_stdout}"
+    );
+    let user_text = std::fs::read_to_string(&user).expect("read -userFile");
+    assert_eq!(printed(&user_text), expected, "-userFile: {user_text}");
+}
