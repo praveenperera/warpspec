@@ -1848,14 +1848,23 @@ impl<'a> Spec<'a> {
     // construction
 
     /// Whether two elements of a set literal certainly fail TLC's `compareTo` on normalization:
-    /// distinct non-model classes, or two non-empty sets whose element classes are distinct
+    /// distinct non-model classes, or two non-empty sets of the same proven cardinality whose
+    /// element classes are distinct
     pub(super) fn set_elements_always_clash(&self, xs: &[Expr], vs: &[CoreVal]) -> bool {
-        let non_empty_set = |e: &Expr, v: &CoreVal| match v {
-            CoreVal::Static(c) => super::members(c).is_some_and(|m| !m.is_empty()),
+        let proven_set_size = |e: &Expr, v: &CoreVal| match v {
+            CoreVal::Static(c) => super::members(c).map(|m| m.len()),
             CoreVal::Dynamic(_, Sort::Set(_)) => {
-                matches!(&e.kind, ExprKind::SetEnum(inner) if !inner.is_empty())
+                // a singleton literal always has cardinality 1; larger dynamic literals may
+                // deduplicate at run time so their cardinality is not statically known
+                if let ExprKind::SetEnum(inner) = &e.kind
+                    && inner.len() == 1
+                {
+                    Some(1)
+                } else {
+                    None
+                }
             }
-            CoreVal::Dynamic(..) => false,
+            CoreVal::Dynamic(..) => None,
         };
         for i in 0..vs.len() {
             let si = sorts::of(&vs[i]);
@@ -1869,8 +1878,12 @@ impl<'a> Spec<'a> {
                     return true;
                 }
                 if let (Sort::Set(ea), Sort::Set(eb)) = (&si, &sj)
-                    && non_empty_set(&xs[i], &vs[i])
-                    && non_empty_set(&xs[j], &vs[j])
+                    && let (Some(na), Some(nb)) = (
+                        proven_set_size(&xs[i], &vs[i]),
+                        proven_set_size(&xs[j], &vs[j]),
+                    )
+                    && na == nb
+                    && na > 0
                     && let (Some(a), Some(b)) = (disjoint_value_class(ea), disjoint_value_class(eb))
                     && a != b
                 {

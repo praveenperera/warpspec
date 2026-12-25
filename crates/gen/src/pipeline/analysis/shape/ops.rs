@@ -172,6 +172,30 @@ impl Shapes<'_> {
                     len: len.map(|n| n.saturating_sub(1)),
                 })
             }
+            (B::SubSeq, [x, m, n]) => {
+                if xs.contains(&Shapes::BOTTOM) {
+                    return Shapes::BOTTOM;
+                }
+                if let (Some(lo), Some(hi)) = (self.span(*m), self.span(*n))
+                    && let (Some(lo_min), Some(lo_max), Some(hi_min), Some(hi_max)) =
+                        (lo.lo, lo.hi, hi.lo, hi.hi)
+                    && lo_min == lo_max
+                    && hi_min == hi_max
+                    && lo_min <= hi_min
+                {
+                    let opened = self.open(*x);
+                    let max_len = match self.get(opened) {
+                        Shape::Tuple(es) => i64::try_from(es.len()).ok(),
+                        Shape::Seq { len: Some(n), .. } => Some(i64::from(*n)),
+                        _ => None,
+                    };
+                    if max_len.is_some_and(|len| lo_min < 1 || hi_min > len) {
+                        return Shapes::BOTTOM;
+                    }
+                }
+                let (elem, len) = self.run(*x);
+                self.add(Shape::Seq { elem, len })
+            }
             (B::SubSeq, [x, ..]) => {
                 if xs.contains(&Shapes::BOTTOM) {
                     return Shapes::BOTTOM;

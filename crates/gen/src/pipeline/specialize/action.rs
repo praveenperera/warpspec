@@ -773,7 +773,7 @@ impl<'a> Spec<'a> {
         let mark = self.b.mark();
         let entries = self.entries;
         self.open();
-        let attempt = (|| -> R<Option<CoreVal>> {
+        let attempt = (|| -> R<Option<Action>> {
             let (plan, bound_vals) = self.plan(fold_domains);
             let zero = CoreVal::Static(self.tree.int(0));
             let one = CoreVal::Static(self.tree.int(1));
@@ -810,25 +810,30 @@ impl<'a> Spec<'a> {
             if !pure.get() {
                 return Ok(None);
             }
-            Ok(Some(copies))
+            let has_any = self.compare(CoreBinOp::Gt, copies.clone(), zero, id)?;
+            // only collapse when every path through the continuation generates at most one
+            // successor and performs no effects; multi-successor continuations must run per
+            // witness to preserve TLC's successor order and stopping counts
+            let rest = self.looped(|s| s.branch(|s| s.next_conj(k.clone(), st.clone())))?;
+            if !action_at_most_one(&rest) {
+                return Ok(None);
+            }
+            Ok(Some(Action::If {
+                cond: has_any,
+                then: Box::new(Action::Repeat {
+                    copies,
+                    body: Box::new(rest),
+                }),
+                els: Box::new(Action::Disabled),
+            }))
         })();
         match attempt {
-            Ok(Some(copies)) => {
+            Ok(Some(action)) => {
                 let stmts = self.close();
                 for stmt in stmts {
                     self.b.push(stmt);
                 }
-                let zero = CoreVal::Static(self.tree.int(0));
-                let has_any = self.compare(CoreBinOp::Gt, copies.clone(), zero, id)?;
-                let rest = self.branch(|s| s.next_conj(k.clone(), st.clone()))?;
-                Ok(Some(Action::If {
-                    cond: has_any,
-                    then: Box::new(Action::Repeat {
-                        copies,
-                        body: Box::new(rest),
-                    }),
-                    els: Box::new(Action::Disabled),
-                }))
+                Ok(Some(action))
             }
             Ok(None) => {
                 self.close();
@@ -1455,4 +1460,15 @@ fn block_may_raise(b: &super::Block) -> bool {
             super::End::Raise(_) => true,
             super::End::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
         }
+}
+
+/// Whether every execution path through `a` generates at most one successor
+fn action_at_most_one(a: &Action) -> bool {
+    match a {
+        Action::Disabled | Action::Raise(_) | Action::Generate(_) | Action::Found => true,
+        Action::Do(_, body) | Action::Repeat { body, .. } => action_at_most_one(body),
+        Action::If { then, els, .. } => action_at_most_one(then) && action_at_most_one(els),
+        Action::Choose(xs) => xs.len() <= 1 && xs.iter().all(action_at_most_one),
+        Action::ForEach { .. } => false,
+    }
 }

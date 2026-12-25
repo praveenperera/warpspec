@@ -107,37 +107,36 @@ impl<'a> Spec<'a> {
                 }
             }
         }
-        if let (B::Subset, [arg0]) = (b, args)
-            && self.is_infinite_set(arg0, env, 0)
+        if let (B::BigUnion, [arg0]) = (b, args)
+            && let Some(res) = self.try_big_union_filtered_union(arg0, env, st, id)?
         {
-            return self.fail(
-                FaultCause::EvalError,
-                "Attempted to enumerate SUBSET of an infinite set".into(),
-                id,
-            );
+            return Ok(res);
         }
-        if let (B::BigUnion, [arg0]) = (b, args) {
-            if let ExprKind::SetEnum(xs) = &arg0.kind
-                && xs.iter().any(|x| self.is_infinite_set(x, env, 0))
+        if let (B::SubSeq, [seq_arg, lo_arg, hi_arg]) = (b, args) {
+            let (seq_expr, seq_env) = unwrap_lazy(seq_arg, env);
+            if let ExprKind::Tuple(elems) = &seq_expr.kind
+                && elems
+                    .iter()
+                    .any(|x| self.is_compound_infinite_set(x, &seq_env, 0))
             {
-                return self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to compute UNION of an infinite set".into(),
-                    id,
-                );
+                for elem in elems {
+                    if !self.is_compound_infinite_set(elem, &seq_env, 0) {
+                        self.value(elem, &seq_env, st)?;
+                    }
+                }
+                let lo = self.value(lo_arg, env, st)?;
+                let hi = self.value(hi_arg, env, st)?;
+                if let (Some(m), Some(n)) = (static_int(&lo), static_int(&hi))
+                    && m <= n
+                    && (m < 1 || usize::try_from(n).is_ok_and(|hi_u| hi_u > elems.len()))
+                {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        "Attempted to enumerate an infinite set in SubSeq".into(),
+                        id,
+                    );
+                }
             }
-            if let Some(res) = self.try_big_union_filtered_union(arg0, env, st, id)? {
-                return Ok(res);
-            }
-        }
-        if let (B::Union | B::Intersect | B::SetMinus, [a, b_arg]) = (b, args)
-            && (self.is_infinite_set(a, env, 0) || self.is_infinite_set(b_arg, env, 0))
-        {
-            return self.fail(
-                FaultCause::EvalError,
-                "Attempted to enumerate an infinite set".into(),
-                id,
-            );
         }
         if let (B::Len, [arg0]) = (b, args) {
             if let ExprKind::SetEnum(xs) = &arg0.kind {
@@ -317,14 +316,67 @@ impl<'a> Spec<'a> {
             },
             B::Len => {
                 let v = arg(0);
-                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && *s != Sort::Dynamic) {
-                    return self.fail(
-                        FaultCause::ModuleError,
-                        "The argument of Len must be a sequence".into(),
-                        id,
-                    );
+                match &v {
+                    CoreVal::Static(_)
+                    | CoreVal::Dynamic(
+                        _,
+                        Sort::Seq(_) | Sort::Tuple(_) | Sort::Dynamic | Sort::Bottom,
+                    ) => self.length(&v, id),
+                    CoreVal::Dynamic(_, Sort::Bool | Sort::Int | Sort::Model | Sort::Set(_)) => {
+                        self.fail(
+                            FaultCause::ModuleError,
+                            "The argument of Len must be a sequence".into(),
+                            id,
+                        )
+                    }
+                    CoreVal::Dynamic(_, Sort::Record(fs)) => {
+                        if fs.is_empty() {
+                            Ok(CoreVal::Static(self.tree.int(0)))
+                        } else {
+                            self.fail(
+                                FaultCause::ModuleError,
+                                "The argument of Len must be a sequence".into(),
+                                id,
+                            )
+                        }
+                    }
+                    CoreVal::Dynamic(_, Sort::Function { .. }) => {
+                        let shape_id = self.shape(&v);
+                        if let crate::pipeline::analysis::Shape::Fun { keys, .. } =
+                            self.shapes.get(shape_id)
+                        {
+                            let is_seq_domain = keys.iter().enumerate().all(|(i, k)| {
+                                matches!(
+                                    k.node(),
+                                    Node::Int(n) if i32::try_from(i + 1).is_ok_and(|want| n == want)
+                                )
+                            });
+                            if is_seq_domain {
+                                return match i32::try_from(keys.len()) {
+                                    Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
+                                    Err(_) => unsupported("a length past 32 bits"),
+                                };
+                            }
+                            return self.fail(
+                                FaultCause::ModuleError,
+                                "The argument of Len must be a sequence".into(),
+                                id,
+                            );
+                        }
+                        if self.has_arena() {
+                            self.on_arena(ArenaOp::Len, [v], FaultCause::ModuleError, id)
+                        } else {
+                            unsupported("Len of a function whose domain is unknown at compile time")
+                        }
+                    }
+                    CoreVal::Dynamic(_, Sort::Str | Sort::Variants(_)) => {
+                        if self.has_arena() {
+                            self.on_arena(ArenaOp::Len, [v], FaultCause::ModuleError, id)
+                        } else {
+                            unsupported("Len of a string or variant value without an arena")
+                        }
+                    }
                 }
-                self.length(&v, id)
             }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
@@ -474,6 +526,70 @@ impl<'a> Spec<'a> {
                 Some((Bound::Lazy(x, xenv), _)) => self.is_infinite_set(x, &xenv, depth + 1),
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => false,
             };
+        }
+        false
+    }
+
+    /// Whether `e` builds a lazy compound infinite set (`SUBSET Nat`, `UNION {Nat}`,
+    /// `Nat \cup Nat`) whose construction succeeds in TLC but whose forced enumeration raises
+    /// `EvalError`
+    fn is_compound_infinite_set(&self, e: &'a Expr, env: &Env<'a>, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let ExprKind::Label(x) = &e.kind {
+            return self.is_compound_infinite_set(x, env, depth + 1);
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            let env = super::env::let_frame(g, env);
+            return self.is_compound_infinite_set(body, &env, depth + 1);
+        }
+        if let ExprKind::Call(op, args) = &e.kind
+            && args.is_empty()
+            && !self.input.program.ops[*op].rec_fn
+        {
+            return self.is_compound_infinite_set(
+                &self.input.program.ops[*op].body,
+                &None,
+                depth + 1,
+            );
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match super::env::lookup(env, *slot) {
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.is_compound_infinite_set(&def.body, &at, depth + 1)
+                }
+                Some((Bound::Lazy(x, xenv), _)) => {
+                    self.is_compound_infinite_set(x, &xenv, depth + 1)
+                }
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => false,
+            };
+        }
+        let is_inf = |x: &'a Expr, e_env: &Env<'a>| {
+            self.is_infinite_set(x, e_env, depth + 1)
+                || self.is_compound_infinite_set(x, e_env, depth + 1)
+        };
+        let is_pure_empty_set =
+            |x: &'a Expr| matches!(&x.kind, ExprKind::SetEnum(ys) if ys.is_empty());
+        if let ExprKind::Builtin(b, args) = &e.kind {
+            use BuiltinId as B;
+            if let (B::Subset, [a]) = (b, args.as_slice()) {
+                return is_inf(a, env);
+            }
+            if let (B::BigUnion, [arg0]) = (b, args.as_slice())
+                && let ExprKind::SetEnum(xs) = &arg0.kind
+            {
+                return xs.iter().any(|x| is_inf(x, env))
+                    && xs.iter().all(|x| {
+                        !self.facts.effects.at(x.id()).any()
+                            && (is_inf(x, env) || is_pure_empty_set(x))
+                    });
+            }
+            if let (B::Union, [a, b_arg]) = (b, args.as_slice()) {
+                return (is_inf(a, env) || is_inf(b_arg, env))
+                    && (is_inf(a, env) || is_pure_empty_set(a))
+                    && (is_inf(b_arg, env) || is_pure_empty_set(b_arg));
+            }
         }
         false
     }
@@ -764,6 +880,13 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
+        if self.is_compound_infinite_set(arg0, &env, 0) {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to enumerate an infinite set".into(),
+                id,
+            );
+        }
         if let ExprKind::SetEnum(xs) = &arg0.kind {
             let mut vs = Vec::with_capacity(xs.len());
             for x in xs {
@@ -826,34 +949,122 @@ impl<'a> Spec<'a> {
                 |s| s.bag_cardinality(b, &env, st, id),
             );
         }
+        if self.is_compound_infinite_set(bag, &env, 0) {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to enumerate an infinite set in BagCardinality".into(),
+                id,
+            );
+        }
         if let ExprKind::Tuple(elems) = &bag.kind {
-            let mut total = 0i32;
-            for elem in elems {
-                let v = self.value(elem, &env, st)?;
-                let Some(n) = static_int(&v) else {
-                    return self.fail(
-                        FaultCause::ModuleError,
-                        "BagCardinality expected positive integer counts".into(),
-                        id,
-                    );
-                };
-                if n <= 0 {
-                    return self.fail(
-                        FaultCause::ModuleError,
-                        "BagCardinality expected positive integer counts".into(),
-                        id,
-                    );
-                }
-                let Some(next) = total.checked_add(n) else {
-                    return self.fail(
-                        FaultCause::ModuleError,
-                        "BagCardinality overflowed 32-bit integer range".into(),
-                        id,
-                    );
-                };
-                total = next;
+            enum Elem {
+                Val(CoreVal),
+                LazyInfinite,
             }
-            return Ok(CoreVal::Static(self.tree.int(total)));
+            let mut evaluated = Vec::with_capacity(elems.len());
+            for elem in elems {
+                if self.is_compound_infinite_set(elem, &env, 0) {
+                    evaluated.push(Elem::LazyInfinite);
+                } else {
+                    evaluated.push(Elem::Val(self.value(elem, &env, st)?));
+                }
+            }
+            let mut total = CoreVal::Static(self.tree.int(0));
+            for elem in evaluated {
+                let Elem::Val(v) = elem else {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        "Attempted to enumerate an infinite set in BagCardinality".into(),
+                        id,
+                    );
+                };
+                match &v {
+                    CoreVal::Static(_) => {
+                        let Some(n) = static_int(&v) else {
+                            return self.fail(
+                                FaultCause::ModuleError,
+                                "BagCardinality expected positive integer counts".into(),
+                                id,
+                            );
+                        };
+                        if n <= 0 {
+                            return self.fail(
+                                FaultCause::ModuleError,
+                                "BagCardinality expected positive integer counts".into(),
+                                id,
+                            );
+                        }
+                        if let Some(cur) = static_int(&total) {
+                            let Some(next) = cur.checked_add(n) else {
+                                return self.fail(
+                                    FaultCause::ModuleError,
+                                    "BagCardinality overflowed 32-bit integer range".into(),
+                                    id,
+                                );
+                            };
+                            total = CoreVal::Static(self.tree.int(next));
+                        } else {
+                            let room = CoreVal::Static(self.tree.int(i32::MAX - n));
+                            let fits = self.compare(CoreBinOp::Le, total.clone(), room, id)?;
+                            self.check(
+                                fits,
+                                FaultCause::ModuleError,
+                                "BagCardinality overflowed 32-bit integer range".into(),
+                                id,
+                            )?;
+                            total = self.arith(CoreBinOp::Add, total, v, id)?;
+                        }
+                    }
+                    CoreVal::Dynamic(_, Sort::Int) => {
+                        let zero = CoreVal::Static(self.tree.int(0));
+                        let pos = self.compare(CoreBinOp::Gt, v.clone(), zero, id)?;
+                        self.check(
+                            pos,
+                            FaultCause::ModuleError,
+                            "BagCardinality expected positive integer counts".into(),
+                            id,
+                        )?;
+                        if static_int(&total) == Some(0) {
+                            total = v;
+                        } else {
+                            let max = CoreVal::Static(self.tree.int(i32::MAX));
+                            let room = self.arith(CoreBinOp::Sub, max, total.clone(), id)?;
+                            let fits = self.compare(CoreBinOp::Le, v.clone(), room, id)?;
+                            self.check(
+                                fits,
+                                FaultCause::ModuleError,
+                                "BagCardinality overflowed 32-bit integer range".into(),
+                                id,
+                            )?;
+                            total = self.arith(CoreBinOp::Add, total, v, id)?;
+                        }
+                    }
+                    CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
+                        return unsupported(
+                            "Bags!BagCardinality, a Java method without a proven operand plan",
+                        );
+                    }
+                    CoreVal::Dynamic(
+                        _,
+                        Sort::Bool
+                        | Sort::Str
+                        | Sort::Model
+                        | Sort::Set(_)
+                        | Sort::Seq(_)
+                        | Sort::Tuple(_)
+                        | Sort::Record(_)
+                        | Sort::Variants(_)
+                        | Sort::Function { .. },
+                    ) => {
+                        return self.fail(
+                            FaultCause::ModuleError,
+                            "BagCardinality expected positive integer counts".into(),
+                            id,
+                        );
+                    }
+                }
+            }
+            return Ok(total);
         }
         let v = self.value(bag, &env, st)?;
         let CoreVal::Static(c) = v else {
@@ -909,6 +1120,41 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let kv = self.value(key, env, st)?;
+        let (bag_expr, bag_env) = unwrap_lazy(bag, env);
+        if let ExprKind::Tuple(elems) = &bag_expr.kind
+            && elems
+                .iter()
+                .any(|x| self.is_compound_infinite_set(x, &bag_env, 0))
+            && let Some(k) = static_int(&kv)
+            && let Ok(idx) = usize::try_from(k.saturating_sub(1))
+            && k >= 1
+            && idx < elems.len()
+        {
+            let mut target_non_int = false;
+            for (i, elem) in elems.iter().enumerate() {
+                if self.is_compound_infinite_set(elem, &bag_env, 0) {
+                    if i == idx {
+                        target_non_int = true;
+                    }
+                } else {
+                    let v = self.value(elem, &bag_env, st)?;
+                    if i == idx
+                        && static_int(&v).is_none()
+                        && !matches!(sorts::of(&v), Sort::Int | Sort::Dynamic | Sort::Bottom)
+                    {
+                        target_non_int = true;
+                    }
+                }
+            }
+            if target_non_int {
+                return self.fail(
+                    FaultCause::EvalError,
+                    "CopiesIn expected an integer count".into(),
+                    id,
+                );
+            }
+            return unsupported("Bags!CopiesIn, a Java method without a proven operand plan");
+        }
         let bv = self.value(bag, env, st)?;
         if let (CoreVal::Static(kc), CoreVal::Static(bc)) = (&kv, &bv) {
             let entries: Vec<(CanonValue, CanonValue)> = match bc.node() {

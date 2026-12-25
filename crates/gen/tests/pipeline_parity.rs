@@ -1753,3 +1753,101 @@ Inv == x \subseteq x",
     )
     .compiles(invariant_error("Inv"), (2, 2, 2));
 }
+
+/// Runtime tuple bag counts, infinite-set expressions, string/function Len, unequal-size set
+/// comparisons, and multi-successor existential guards match TLC
+#[test]
+fn runtime_builtins_set_sizes_and_multi_successor_exists_match_tlc() {
+    case(
+        "BagCardinalityRuntimeTuple",
+        r"EXTENDS Integers, Bags
+VARIABLE x
+Init == x = 1
+Next == x' = IF x < 2 THEN x + 1 ELSE 1
+Inv == BagCardinality(<<x>>) = x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+    case(
+        "BagCardinalityNonPositiveRuntime",
+        r"EXTENDS Integers, Bags
+VARIABLE x
+Init == x = 1
+Next == x' = 0
+Inv == BagCardinality(<<x>>) = x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "InfiniteSetNonForcing",
+        r"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 1
+Next == x' = IF x = 1 THEN 2 ELSE 1
+Inv == ({x} \cap Nat) = {x}
+    /\ ({x} \ Nat) = {}
+    /\ <<UNION {{}, Nat}>> # <<>>
+    /\ x \in (Nat \cup {-1})
+    /\ {x} \in SUBSET Nat",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    case(
+        "LenStringAndSeqFunction",
+        r#"EXTENDS Naturals, Sequences, TLC
+VARIABLES s, x
+Init == s = "abc" /\ x = 1
+Next == s' = (IF s = "abc" THEN "de" ELSE "abc") /\ x' = 3 - x
+Inv == Len(s) \in {2, 3} /\ Len(1 :> x) = 1"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+    case(
+        "CardinalityUnequalDynamicSetSizes",
+        r#"EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 2
+Next == x' = IF x = 2 THEN 3 ELSE 2
+Inv == Cardinality({{x, 1}, {"a"}}) = 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .stops(
+        End::Pass,
+        Some((2, 3, 2)),
+        Some(TrapReason::OutsideUniverse),
+    );
+    case(
+        "CardinalityEqualDynamicSetSizesClash",
+        r#"EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 2
+Next == x' = 1
+Inv == Cardinality({{x, 1}, {"a"}}) = 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .stops(
+        invariant_error("Inv"),
+        Some((2, 2, 2)),
+        Some(TrapReason::OutsideUniverse),
+    );
+    case(
+        "CardinalitySingletonSetsClash",
+        r#"EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 2
+Next == x' = IF x = 2 THEN 3 ELSE 2
+Inv == Cardinality({{x}, {"a"}}) = 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "MultiSuccessorWideExists",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == (\E i \in 1..20 : i > x) /\ x' \in {1, 2}
+Inv == x # 2",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(violated("Inv"), (3, 3, 2));
+}

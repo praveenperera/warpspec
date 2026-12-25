@@ -338,3 +338,72 @@ TypeOK == clock \in [1..3 -> 0..255]
         .unwrap();
     assert_eq!(clock.bit_width.bits(), 11, "clock={:?}", clock.repr);
 }
+
+#[test]
+fn nested_empty_quantifier_and_operator_arg_do_not_over_narrow_bounds() {
+    // an inner quantifier over a possibly empty set `s` inside `\A i \in DOMAIN q` makes the
+    // body vacuous when `s = {}`, so `q` must keep its full 0..255 element bound rather than
+    // narrowing to 0..1
+    let nested = Fixture::load(
+        "NestedEmptyQuant",
+        r#"---- MODULE NestedEmptyQuant ----
+EXTENDS Naturals, Sequences
+VARIABLES q, s
+Init == q = <<0>> /\ s = {}
+Next == /\ q' = <<IF q[1] < 10 THEN q[1] + 1 ELSE 0>>
+        /\ s' = IF s = {} /\ q[1] = 0 THEN {1} ELSE {}
+Keep == \A i \in DOMAIN q : \A j \in s : q[i] <= 1
+TypeOK == q \in [1..1 -> 0..255]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let q = nested
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "q")
+        .unwrap();
+    assert!(
+        q.bit_width.bits() >= 4,
+        "q must not over-narrow to 0..1 when inner quantifier can be empty: {:?}",
+        q.repr
+    );
+
+    // an operator argument `Ok(turn)` sharing the shape `1..3` with an enclosing `\A p \in 1..3`
+    // must not alias the quantified binder and narrow all entries of `clock` to `<= 5`
+    let op_arg = Fixture::load(
+        "OpArgQuantAlias",
+        r#"---- MODULE OpArgQuantAlias ----
+EXTENDS Naturals
+VARIABLES clock, turn
+Ok(q) == clock[q] <= 5
+Init == clock = [p \in 1..3 |-> 0] /\ turn = 1
+Next == /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 20 THEN @ + 1 ELSE 0]
+        /\ turn' \in 1..3
+Keep == \A p \in 1..3 : Ok(turn)
+TypeOK == clock \in [1..3 -> 0..255]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let clock = op_arg
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "clock")
+        .unwrap();
+    assert!(
+        clock.bit_width.bits() > 11,
+        "clock must not narrow to 0..5 through operator argument turn: {:?}",
+        clock.repr
+    );
+}
