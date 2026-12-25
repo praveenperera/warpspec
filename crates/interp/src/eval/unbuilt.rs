@@ -74,8 +74,9 @@ impl<'p> Machine<'p> {
     /// update which TLC's action walk ignores on an unbuilt `FcnLambdaValue`)
     pub(super) fn target_needs_unbuilt(&self, f: &'p Expr, env: &Env<'p>) -> bool {
         match &f.kind {
-            // a state holds no unbuilt function
-            ExprKind::Var(_) | ExprKind::Primed(_) => false,
+            // a state variable being built (or omitted from VIEW) may still hold an unbuilt
+            // function
+            ExprKind::Var(_) | ExprKind::Primed(_) => true,
             ExprKind::Label(x) => self.target_needs_unbuilt(x, env),
             ExprKind::Local(s) => match lookup(env, *s) {
                 (Binding::Thunk(x, at) | Binding::Arg(x, at, _), _) => {
@@ -106,7 +107,7 @@ impl<'p> Machine<'p> {
     /// The definition `id`, whose value `computed` startup kept, as the expression being
     /// evaluated reads it
     pub(super) fn held_form(&self, id: OpId, computed: Value) -> R<Value> {
-        if !self.lazy.unbuilt.get() {
+        if !self.lazy.unbuilt.get() || !value_holds_unbuilt(&computed) {
             return Ok(computed);
         }
         let form = self.prog.cache(id).action_form.borrow().clone();
@@ -230,25 +231,133 @@ impl Scan<'_> {
     /// Whether a function within the value of `e` may have an entry that forks
     fn target(&mut self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Var(_) | ExprKind::Primed(_) | ExprKind::Lit(_) => false,
-            // what a parameter or a definition around the text stands for is not in it
-            ExprKind::Local(_) | ExprKind::CallLocal(..) | ExprKind::OpRef(_) => true,
+            // expressions whose result cannot be or hold a function
+            ExprKind::Lit(_)
+            | ExprKind::Const(_)
+            | ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Temporal(..) => false,
+            // a state variable being built (or omitted from VIEW), parameter, or local may
+            // hold an unbuilt function
+            ExprKind::Var(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::Local(_)
+            | ExprKind::CallLocal(..)
+            | ExprKind::OpRef(_) => true,
             // EXCEPT on an unbuilt FcnLambdaValue is ignored by TLC's action walk
             ExprKind::Except(..) => true,
-            // nor is what a register was set to or an evaluation around this one kept
-            ExprKind::Builtin(BuiltinId::TlcGet, _) => true,
-            ExprKind::Builtin(BuiltinId::Java(j), _)
-                if matches!(j.reach(), Reach::Registers | Reach::State) =>
-            {
-                true
+            ExprKind::Label(x) | ExprKind::Prime(x) | ExprKind::Field(x, _) => self.target(x),
+            ExprKind::Lambda(l) => self.target(&l.body),
+            ExprKind::Let(_, body) => self.target(body),
+            ExprKind::If(_, a, b) => self.target(a) || self.target(b),
+            ExprKind::Case(arms, other) => {
+                arms.iter().any(|(_, x)| self.target(x))
+                    || other.as_deref().is_some_and(|x| self.target(x))
             }
+            ExprKind::App(f, _) => self.target(f),
+            ExprKind::Choose(b, _) | ExprKind::SetFilter(b, _) => self.target(&b.set),
+            ExprKind::SetMap(body, _) => self.target(body),
             ExprKind::FuncCons(_, body) => self.action(body) || self.target(body),
-            ExprKind::Call(id, args) => {
-                let ops = self.ops;
-                (self.targets.insert(*id) && self.target(&ops[*id].body))
-                    || args.iter().any(|a| self.target(a))
+            ExprKind::FuncSet(_, codomain) => self.target(codomain),
+            ExprKind::Record(fields) | ExprKind::RecordSet(fields) => {
+                fields.iter().any(|(_, x)| self.target(x))
             }
-            _ => self.any_child(e, Self::target),
+            ExprKind::SetEnum(xs) | ExprKind::Tuple(xs) | ExprKind::Product(xs) => {
+                xs.iter().any(|x| self.target(x))
+            }
+            ExprKind::Builtin(b, args) => self.builtin_target(*b, args),
+            ExprKind::Call(id, _) => self.targets.insert(*id) && self.target(&self.ops[*id].body),
+        }
+    }
+
+    /// Whether the result of builtin `b` applied to `args` may be or contain an unbuilt
+    /// function
+    fn builtin_target(&mut self, b: BuiltinId, args: &[Expr]) -> bool {
+        match b {
+            // what a register was set to or an evaluation around this one kept is not in the
+            // text
+            BuiltinId::TlcGet => true,
+            BuiltinId::Java(j) if matches!(j.reach(), Reach::Registers | Reach::State) => true,
+            BuiltinId::Plus
+            | BuiltinId::Minus
+            | BuiltinId::Times
+            | BuiltinId::Div
+            | BuiltinId::Mod
+            | BuiltinId::Pow
+            | BuiltinId::Lt
+            | BuiltinId::Gt
+            | BuiltinId::Le
+            | BuiltinId::Ge
+            | BuiltinId::Range
+            | BuiltinId::Neg
+            | BuiltinId::Nat
+            | BuiltinId::IntSet
+            | BuiltinId::Real
+            | BuiltinId::Subseteq
+            | BuiltinId::Domain
+            | BuiltinId::Boolean
+            | BuiltinId::Strings
+            | BuiltinId::Len
+            | BuiltinId::IsFiniteSet
+            | BuiltinId::Cardinality
+            | BuiltinId::PrintT
+            | BuiltinId::Assert
+            | BuiltinId::JavaTime
+            | BuiltinId::TlcSet
+            | BuiltinId::Any
+            | BuiltinId::ToString
+            | BuiltinId::Quantify
+            | BuiltinId::SelectInSeq
+            | BuiltinId::SelectInSubSeq
+            | BuiltinId::SelectLastInSeq
+            | BuiltinId::SelectLastInSubSeq
+            | BuiltinId::DotDiGraph => false,
+            BuiltinId::Print | BuiltinId::ColonGt => args.get(1).is_some_and(|v| self.target(v)),
+            BuiltinId::SelectSeq | BuiltinId::SortSeq | BuiltinId::RemoveFirstMatch => {
+                args.first().is_some_and(|s| self.target(s))
+            }
+            BuiltinId::BagMethod(_)
+            | BuiltinId::Union
+            | BuiltinId::Intersect
+            | BuiltinId::SetMinus
+            | BuiltinId::Subset
+            | BuiltinId::BigUnion
+            | BuiltinId::Seq
+            | BuiltinId::Concat
+            | BuiltinId::Append
+            | BuiltinId::Head
+            | BuiltinId::Tail
+            | BuiltinId::SubSeq
+            | BuiltinId::AtAt
+            | BuiltinId::Permutations
+            | BuiltinId::RandomElement
+            | BuiltinId::TlcEval
+            | BuiltinId::FoldSet
+            | BuiltinId::FoldFunction
+            | BuiltinId::FoldSeq
+            | BuiltinId::FoldFunctionOnSet
+            | BuiltinId::FoldLeft
+            | BuiltinId::FoldRight
+            | BuiltinId::FoldLeftDomain
+            | BuiltinId::FoldRightDomain
+            | BuiltinId::FoldBag
+            | BuiltinId::Java(_) => args.iter().any(|a| self.target(a)),
         }
     }
 
@@ -281,12 +390,6 @@ impl Scan<'_> {
             ExprKind::In(..) | ExprKind::Builtin(BuiltinId::Subseteq, _) => reads_primed(e),
             _ => false,
         }
-    }
-
-    fn any_child(&mut self, e: &Expr, test: fn(&mut Self, &Expr) -> bool) -> bool {
-        let mut any = false;
-        e.each_child(&mut |c| any = any || test(self, c));
-        any
     }
 }
 

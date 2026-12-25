@@ -604,3 +604,77 @@ fn lazy_cap_and_diff_walk_prefixes_and_stop_early() {
         .ends(End::Eval, 1, 1);
     }
 }
+
+/// Applying a state variable holding an unbuilt function in Init or Next must refuse rather
+/// than return a wrong count or reachable state, while eagerly built constant functions with
+/// side effects and non-forking shared constant functions still pass and match TLC
+#[test]
+fn unbuilt_state_var_refuses_and_eager_or_scalar_constants_pass() {
+    // Applying a primed or unprimed state variable holding an unbuilt function must refuse
+    Model::new(
+        "primed_unbuilt_fork",
+        "Integers",
+        r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = [S \in SUBSET {1} |-> TRUE \/ TRUE] /\ x'[{}] /\ y' = 0",
+        "",
+    )
+    .refuses();
+    Model::new(
+        "primed_unbuilt_except",
+        "Integers",
+        r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = [[S \in SUBSET {1} |-> FALSE] EXCEPT ![{}] = TRUE] /\ x'[{}] /\ y' = 1",
+        "",
+    )
+    .refuses();
+    Model::new(
+        "init_unbuilt_fork",
+        "Integers",
+        r"VARIABLES x, y
+Init == x = [S \in SUBSET {1} |-> TRUE \/ TRUE] /\ x[{}] /\ y = 0
+Next == UNCHANGED <<x, y>>",
+        "",
+    )
+    .refuses();
+
+    // Neighboring supported case: a built function in a state variable passes without refusal
+    Model::new(
+        "state_var_built_fcn",
+        "Integers",
+        r"VARIABLES x, y
+Init == x = [i \in {1, 2} |-> i = 1] /\ x[1] /\ y = 0
+Next == x' = [i \in {1, 2} |-> i = 1] /\ x'[1] /\ y' = 0",
+        "",
+    )
+    .ends(End::Pass, 2, 1);
+
+    // Eagerly built constant function with PrintT is not re-evaluated under deferred effects
+    let report = Model::new(
+        "eager_const_printt",
+        "Integers, TLC",
+        r"VARIABLE x
+F == [i \in 1..3 |-> PrintT(i)]
+Init == x = 0
+Next == \E i \in 1..3 : F[i] /\ x' = i",
+        "",
+    )
+    .ends(End::Pass, 13, 4);
+    let printed: Vec<String> = report.prints.into_values().into_iter().flatten().collect();
+    assert_eq!(printed, ["1", "2", "3"]);
+
+    // Non-forking shared constant function whose body uses a bound parameter in a predicate
+    // passes and matches TLC instead of refusing as shared
+    Model::new(
+        "shared_non_forking_const",
+        "Integers",
+        r"VARIABLE x
+F == [S \in SUBSET {1} |-> S = {}]
+ASSUME F \in [SUBSET {1} -> BOOLEAN]
+Init == x = 0
+Next == F[{}] /\ x' = 0",
+        "",
+    )
+    .ends(End::Pass, 2, 1);
+}
