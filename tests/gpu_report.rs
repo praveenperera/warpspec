@@ -529,10 +529,10 @@ fn a_limit_hint_names_the_limit_that_admits_the_model() {
     assert_eq!(v["eligible"], true, "{v}");
 }
 
-/// No GPU search supports a cfg's VIEW, with or without a temporal property, and the check
-/// without the VIEW is eligible
+/// Plain safety checks under a cfg's VIEW are eligible for the GPU, while temporal PROPERTIES,
+/// `--simulate`, and `--compact` remain refused under VIEW
 #[test]
-fn a_view_keeps_a_check_off_the_gpu() {
+fn a_view_is_eligible_for_safety_and_refused_for_liveness_and_walks() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let spec = dir.path().join("Seen.tla");
     std::fs::write(
@@ -545,18 +545,100 @@ fn a_view_keeps_a_check_off_the_gpu() {
     let cfg = spec.with_extension("cfg");
     let (spec, cfg) = (spec.to_str().unwrap(), cfg.to_str().unwrap());
     let base = "INIT Init\nNEXT Next\nINVARIANT Low\n";
+
     std::fs::write(cfg, base).expect("write the cfg");
     let v = report_json(spec, &[cfg]);
     assert_eq!(v["eligible"], true, "{v}");
-    for property in ["", "PROPERTY Ends\n"] {
-        std::fs::write(cfg, format!("{base}VIEW OnlyX\n{property}")).expect("write the cfg");
-        let v = report_json(spec, &[cfg]);
-        assert_eq!(v["eligible"], false, "{v}");
+
+    // Plain safety BFS under VIEW is eligible on the GPU
+    std::fs::write(cfg, format!("{base}VIEW OnlyX\n")).expect("write the cfg");
+    let v = report_json(spec, &[cfg]);
+    assert_eq!(
+        (&v["eligible"], &v["blockers"]),
+        (&json!(true), &json!([])),
+        "{v}"
+    );
+
+    // Random walks under VIEW stay refused
+    let v = report_json(spec, &[cfg, "--simulate", "--seed", "1"]);
+    assert_eq!(v["eligible"], false, "{v}");
+    let blockers = v["blockers"].as_array().expect("blockers");
+    assert!(
+        blockers.iter().any(|b| b["kind"] == "unsupported_construct"
+            && b["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("--simulate under the cfg's VIEW"))),
+        "{v}"
+    );
+
+    // Compact mode under VIEW stays refused
+    let v = report_json(spec, &[cfg, "--compact", "64"]);
+    assert_eq!(v["eligible"], false, "{v}");
+    let blockers = v["blockers"].as_array().expect("blockers");
+    assert!(
+        blockers
+            .iter()
+            .any(|b| b["kind"] == "mode" && b["subject"]["name"] == "--compact"),
+        "{v}"
+    );
+
+    // GPU liveness under VIEW stays refused
+    std::fs::write(cfg, format!("{base}VIEW OnlyX\nPROPERTY Ends\n")).expect("write the cfg");
+    let v = report_json(spec, &[cfg]);
+    assert_eq!(v["eligible"], false, "{v}");
+    let blockers = v["blockers"].as_array().expect("blockers");
+    assert!(
+        blockers.iter().any(|b| b["kind"] == "liveness"
+            && b["reason"] == "the GPU liveness pass does not support PROPERTIES under VIEW"),
+        "{v}"
+    );
+}
+
+/// A spec whose cfg VIEW raises an error on an initial state is ineligible before touching the
+/// device, so `--gpu-report`, `--gpu`, and automatic mode agree without compiling kernels
+#[test]
+fn a_view_error_on_an_initial_state_is_ineligible() {
+    for cfg in [
+        "specs/regress/ViewEvalErrorInit.cfg",
+        "specs/regress/ViewEvalErrorInitInv.cfg",
+    ] {
+        let v = report_json("specs/regress/ViewEvalError.tla", &[cfg]);
+        assert_eq!(v["eligible"], false, "{cfg}: {v}");
         let blockers = v["blockers"].as_array().expect("blockers");
         assert!(
             blockers.iter().any(|b| b["kind"] == "unsupported_construct"
-                && b["reason"] == "GPU search does not support VIEW"),
-            "{v}"
+                && b["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("VIEW fails on an initial state"))),
+            "{cfg}: {v}"
         );
+        assert_eq!(v["device"], no_device(), "{cfg}: {v}");
     }
+
+    // forced --gpu refuses initial VIEW errors before probing hardware, even with WARPSPEC_NO_GPU=1
+    let out = warpspec(&[
+        "check",
+        "specs/regress/ViewEvalError.tla",
+        "specs/regress/ViewEvalErrorInit.cfg",
+        "--gpu",
+        "--json",
+    ])
+    .env("WARPSPEC_NO_GPU", "1")
+    .env("CUDA_VISIBLE_DEVICES", "")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_ne!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("gpu_ineligible blockers");
+    assert!(
+        blockers.iter().any(|b| b["kind"] == "unsupported_construct"
+            && b["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("VIEW fails on an initial state"))),
+        "{v}"
+    );
 }

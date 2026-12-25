@@ -137,6 +137,8 @@ pub(crate) struct Gpu {
     flags: u64,
     /// Blocks of a grid-stride launch that fill the device
     wide: u32,
+    /// Whether `ws_seed` and ordered expansion kernels were compiled for `SYMMETRY` or `VIEW`
+    ordered: bool,
 }
 
 /// Refuses a launch through a buffer smaller than the kernel reads or writes
@@ -204,16 +206,16 @@ impl Gpu {
                 .function(name)
                 .map_err(|e| SearchError::Load(e.to_string()))
         };
-        let symmetry = kernels.model().meta().symmetry;
+        let ordered = kernels.model().meta().needs_ordered_representatives();
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
-            expand_sym: if symmetry {
+            expand_sym: if ordered {
                 Some(f("ws_expand_sym")?)
             } else {
                 None
             },
-            sym_commit: if symmetry {
+            sym_commit: if ordered {
                 Some(f("ws_sym_commit")?)
             } else {
                 None
@@ -233,6 +235,7 @@ impl Gpu {
             w: kernels.model().meta().words,
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
+            ordered,
         })
     }
 
@@ -532,7 +535,7 @@ impl Gpu {
         stats: &Buffer,
     ) -> R<()> {
         let f = self.fns.expand_sym.as_ref().ok_or_else(|| {
-            SearchError::Load("ws_expand_sym kernel missing for SYMMETRY model".into())
+            SearchError::Load("ws_expand_sym kernel missing for SYMMETRY/VIEW model".into())
         })?;
         let w = self.w;
         fits(
@@ -598,7 +601,7 @@ impl Gpu {
             return Ok(());
         }
         let f = self.fns.sym_commit.as_ref().ok_or_else(|| {
-            SearchError::Load("ws_sym_commit kernel missing for SYMMETRY model".into())
+            SearchError::Load("ws_sym_commit kernel missing for SYMMETRY/VIEW model".into())
         })?;
         let w = self.w;
         fits(
@@ -684,8 +687,8 @@ pub fn next(
     )
 }
 
-/// Staging buffers allocated only when `meta.symmetry` is true for deterministic parent-order
-/// orbit tie-breaking in plain BFS.
+/// Staging buffers allocated only when `meta.needs_ordered_representatives()` is true for
+/// deterministic parent-order tie-breaking in plain BFS.
 struct SymBufs {
     cand: Buffer,
     cand_fp: Buffer,
@@ -734,7 +737,7 @@ impl BfsDevice for CudaBfs<'_> {
     }
 
     fn init_state(&self, slots: u64, frontier: u64, meta: &ModelMeta) -> R<PlainState> {
-        let sym = if meta.symmetry {
+        let sym = if meta.needs_ordered_representatives() {
             let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
             let mut sb = SymBufs {
                 cand: self.0.alloc(cap, self.0.w)?,
@@ -781,11 +784,16 @@ impl BfsDevice for CudaBfs<'_> {
         first_level: u64,
         count: u64,
         n_init: u64,
-        _symmetry: bool,
+        ordered: bool,
         grow_at: u64,
         front_at: u64,
     ) -> R<()> {
         for level in first_level..first_level + count {
+            if level == 0 && ordered && !self.0.ordered {
+                return Err(SearchError::Load(
+                    "ws_seed was not compiled for ordered seeding".into(),
+                ));
+            }
             let cur = &state.front[(level % 2) as usize];
             let next = &state.front[((level + 1) % 2) as usize];
             let (seed, n, ctl) = if level == 0 {
@@ -928,7 +936,7 @@ impl BfsDevice for CudaBfs<'_> {
         n: u64,
     ) -> R<SymExpandResult> {
         let sym = state.sym.as_mut().ok_or_else(|| {
-            SearchError::Stopped("SYMMETRY staging buffers were not allocated".into())
+            SearchError::Stopped("ordered staging buffers were not allocated".into())
         })?;
         sym.cand_len.zero().map_err(drv_err)?;
         sym.span_stats.zero().map_err(drv_err)?;
@@ -959,7 +967,7 @@ impl BfsDevice for CudaBfs<'_> {
 
     fn sym_read_candidates(&self, state: &PlainState, n_cand: u64) -> R<(Vec<u64>, Vec<u64>)> {
         let sym = state.sym.as_ref().ok_or_else(|| {
-            SearchError::Stopped("SYMMETRY staging buffers were not allocated".into())
+            SearchError::Stopped("ordered staging buffers were not allocated".into())
         })?;
         let n = usize::try_from(n_cand)
             .map_err(|_| SearchError::Stopped(format!("candidate count overflow: {n_cand}")))?;
@@ -976,7 +984,7 @@ impl BfsDevice for CudaBfs<'_> {
         winners: &[u32],
     ) -> R<SymCommitResult> {
         let sym = state.sym.as_mut().ok_or_else(|| {
-            SearchError::Stopped("SYMMETRY staging buffers were not allocated".into())
+            SearchError::Stopped("ordered staging buffers were not allocated".into())
         })?;
         let packed = pack_u32s(winners);
         if packed.len() > sym.winners.len() {

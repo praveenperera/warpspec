@@ -266,9 +266,9 @@ WS_FN ws_u64 ws_level_n(ws_u64 n, const ws_u64* ctl) {
 // path, invariants included, so a second one would double the seed's compile time for nothing
 #if WS_ORDERED_SEED
 /// Inserts the initial states in `cur` on one thread, in Init's order, and appends the new
-/// ones to `next`. Under SYMMETRY the state a search keeps for an orbit is the one it
-/// expands, and its successors, and so the generated count, can differ from another
-/// member's; TLC keeps the first Init lists, which parallel threads would race for
+/// ones to `next`. Under SYMMETRY or VIEW the state a search keeps for a fingerprint is the
+/// one it expands, and its successors, invariants and generated count can differ from another
+/// colliding state's; TLC keeps the first Init lists, which parallel threads would race for
 WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
                   ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
     DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, flags);
@@ -624,7 +624,7 @@ WS_FN bool ws_contains(const ws_u64* table, ws_u64 cap, ws_u64 fp) {
     return false;
 }
 
-/// Sink for deterministic SYMMETRY span expansion: skips states already in the read-only
+/// Sink for deterministic SYMMETRY/VIEW span expansion: skips states already in the read-only
 /// visited set (FpTable or CSet) and tags every remaining candidate with `(parent << 32) | ord`.
 struct SymSink {
     const ws_u64* visited;
@@ -680,7 +680,7 @@ struct SymSink {
     }
 };
 
-/// Expands `cur[base_in..base_in + n]` in parallel under SYMMETRY against the read-only
+/// Expands `cur[base_in..base_in + n]` in parallel under SYMMETRY or VIEW against the read-only
 /// visited set, emitting non-visited candidates with `(local_parent << 32) | ord` keys.
 WS_KERNEL ws_expand_sym(const ws_u64* cur, ws_u64 base_in, ws_u64 n, ws_u64* cand, ws_u64* cand_fp,
                         ws_u64* cand_key, ws_u64* cand_len, ws_u64 cand_cap, const ws_u64* visited,
@@ -717,9 +717,9 @@ WS_KERNEL ws_expand_sym(const ws_u64* cur, ws_u64 base_in, ws_u64 n, ws_u64* can
     ws_flush_inv(stats, sink.inv);
 }
 
-/// Commits winning SYMMETRY candidates `winners[0..n_win]` (already deduplicated and ordered
-/// in exact 1-worker BFS order): inserts into `table` when `cap != 0`, checks invariants
-/// unless `WS_FLAG_DEFER_INV`, and writes states directly to `next[base_out + tid]`.
+/// Commits winning SYMMETRY/VIEW candidates `winners[0..n_win]` (already deduplicated and
+/// ordered in exact 1-worker BFS order): inserts into `table` when `cap != 0`, checks
+/// invariants unless `WS_FLAG_DEFER_INV`, and writes states directly to `next[base_out + tid]`.
 WS_KERNEL ws_sym_commit(const ws_u64* cand, const ws_u64* cand_fp, const ws_u32* winners, ws_u64 n_win,
                         ws_u64* next, ws_u64 base_out, ws_u64 next_cap, ws_u64* table, ws_u64 cap,
                         ws_u64* stats, ws_u64 flags) {

@@ -826,7 +826,7 @@ fn deadlock_is_a_runtime_flag_and_levels_loop_grid_stride() {
                 ls.into_iter()
                     .map(|l| {
                         l.map(|(st, next)| {
-                            if m.meta.symmetry {
+                            if m.meta.needs_ordered_representatives() {
                                 return (st, vec![next.len() as u64]);
                             }
                             let mut states: Vec<&[u64]> = next.chunks(w).collect();
@@ -1417,6 +1417,11 @@ fn liveness_modules_emit_and_assemble() {
             let e =
                 crate::emit_live(&verdict(&m), target).expect_err("a SYMMETRY model is refused");
             assert!(e.reason.contains("SYMMETRY"), "{name}: {e}");
+            continue;
+        }
+        if m.meta.view {
+            let e = crate::emit_live(&verdict(&m), target).expect_err("a VIEW model is refused");
+            assert!(e.reason.contains("VIEW"), "{name}: {e}");
             continue;
         }
         let p = crate::live::module(&m, target).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2043,4 +2048,132 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         );
         assert!(rest.is_empty());
     }
+}
+
+/// A `view = true, symmetry = false` module emits ordered `ws_seed`, `ws_expand_sym`, and
+/// `ws_sym_commit`; running `ws_seed` with multiple threads keeps Init state 0 deterministically
+/// when all initial states collide on the same VIEW key.
+#[test]
+fn view_only_emits_ordered_seed_and_sym_kernels() {
+    use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("ViewDupInitB.tla");
+    let cfg = dir.path().join("ViewDupInitB.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE ViewDupInitB ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x, h\n\
+         Init == x = 0 /\\ h \\in 0..7\n\
+         Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h\n\
+         View == x\n\
+         Inv == h = 0\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    let lir = startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| match outcome {
+            StartupOutcome::Ready(ready) => {
+                let snap = ready.snapshot().expect("snapshot");
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
+                    .expect("compiler input");
+                let pkg = pipeline::compile(&input, CompileOptions::default()).expect("compile");
+                Ok(pkg.lir().expect("verdict module").clone())
+            }
+            StartupOutcome::Settled(r) => panic!("unexpected startup settlement: {r:?}"),
+        },
+    )
+    .expect("startup");
+    let gpu = warpspec_lir::GpuModule::try_from(lir).expect("gpu module");
+    assert!(gpu.meta.view && !gpu.meta.symmetry);
+    assert!(gpu.meta.needs_ordered_representatives());
+
+    let text = crate::emit(&gpu, Target::new(89).unwrap()).expect("PTX");
+    for k in ["ws_seed", "ws_expand_sym", "ws_sym_commit"] {
+        assert!(text.contains(&format!(".entry {k}(")), "missing {k}");
+    }
+
+    let p = crate::kernels::module(&gpu, Target::new(89).unwrap()).expect("ptx module");
+    assembles(&p, "view-only-ordered");
+
+    let w = gpu.meta.words;
+    let init = &gpu.meta.init;
+    let n_init = (init.len() as u64) / w;
+    assert_eq!(n_init, 8, "Init has 8 states colliding on VIEW = 0");
+
+    let mut mc = Machine::new(&p);
+    let (slots, cap) = (64u64, 32u64);
+    let cur = mc.mem.buffer(cap * w);
+    let next = mc.mem.buffer(cap * w);
+    let next_len = mc.mem.buffer(1);
+    let table = mc.mem.buffer(slots);
+    let stats = mc.mem.buffer(5);
+    mc.mem.write_words(cur, init);
+
+    // Launch ws_seed with 8 threads: ordered_seed runs only on thread 0, keeping state 0 (h=0)
+    // and skipping states 1..7 (which would fail Inv == h = 0).
+    sim(mc.launch(
+        "ws_seed",
+        &[cur, n_init, next, next_len, cap, table, slots, stats, 0, 0],
+        8,
+    ))
+    .expect("ws_seed runs");
+    assert_eq!(mc.mem.words(next_len, 1), vec![1]);
+    assert_eq!(mc.mem.words(next, w), init[..w as usize]);
+    let st = mc.mem.words(stats, 5);
+    assert_eq!(st[2], 1, "exactly 1 distinct VIEW root: {st:?}");
+    assert_eq!(st[3], 0, "state 0 passes Inv, states 1..7 skipped: {st:?}");
+
+    // Expand level 1 via ws_expand_sym and commit winner 0 via ws_sym_commit.
+    let cand = mc.mem.buffer(cap * w);
+    let cand_fp = mc.mem.buffer(cap);
+    let cand_key = mc.mem.buffer(cap);
+    let cand_len = mc.mem.buffer(1);
+    let exp_stats = mc.mem.buffer(5);
+    sim(mc.launch(
+        "ws_expand_sym",
+        &[
+            next, 0, 1, cand, cand_fp, cand_key, cand_len, cap, table, slots, exp_stats, 0,
+        ],
+        1,
+    ))
+    .expect("ws_expand_sym runs");
+    assert_eq!(mc.mem.words(cand_len, 1), vec![1]);
+    assert_eq!(mc.mem.words(cand_key, 1), vec![0]);
+
+    let win_buf = mc.mem.buffer(1);
+    mc.mem.write_words(win_buf, &[0]);
+    let commit_stats = mc.mem.buffer(5);
+    sim(mc.launch(
+        "ws_sym_commit",
+        &[
+            cand,
+            cand_fp,
+            win_buf,
+            1,
+            cur,
+            0,
+            cap,
+            table,
+            slots,
+            commit_stats,
+            0,
+        ],
+        1,
+    ))
+    .expect("ws_sym_commit runs");
+    let cst = mc.mem.words(commit_stats, 5);
+    assert_eq!(cst[2], 1, "winner inserted: {cst:?}");
+    assert_eq!(cst[3], 0, "winner passes Inv: {cst:?}");
 }

@@ -98,7 +98,7 @@ const CSET_PER_WORD: u64 = 2;
 /// Optimize the verified walks and slot functions together for every search kernel
 pub(crate) fn module<P: Purpose>(model: &GpuModule<P>, target: Target) -> R<Ptx> {
     let m = &opt::optimize(model);
-    let ordered_seed = m.meta.symmetry;
+    let ordered_seed = m.meta.needs_ordered_representatives();
     entry_points(m)?;
     let cx = ModuleCx::new(m)?;
     let w = m.meta.words;

@@ -1,16 +1,17 @@
-//! Deterministic 1-worker BFS orbit tie-breaking for GPU `SYMMETRY` searches.
+//! Deterministic 1-worker BFS tie-breaking for GPU `SYMMETRY` and `VIEW` searches.
 //!
-//! When multiple parent states in the same BFS level generate distinct members of the same
-//! symmetry orbit (sharing a canonicalized fingerprint `fp`), 1-worker TLC expands the member
-//! reached from the earliest parent in the frontier (and within one parent, the earliest
-//! successor in `Next`'s order). Parallel GPU warps/SIMD groups otherwise race on atomic
-//! visited-set insertion and frontier appends, causing non-deterministic generated counts
-//! (and potentially evaluating asymmetric invariants on the wrong orbit member).
+//! When multiple parent states in the same BFS level generate distinct states that share a
+//! fingerprint `fp` (either a `SYMMETRY` orbit or a `VIEW` projection), 1-worker TLC expands
+//! the state reached from the earliest parent in the frontier (and within one parent, the
+//! earliest successor in `Next`'s order). Parallel GPU warps/SIMD groups otherwise race on
+//! atomic visited-set insertion and frontier appends, causing non-deterministic generated
+//! counts and potentially evaluating invariants or successors on the wrong representative.
 //!
-//! Under `SYMMETRY`, GPU backends expand parents against the read-only visited set and tag
-//! each non-visited candidate with `key = (parent_idx << 32) | succ_ord`. [`select_winners`]
-//! keeps the minimum-`key` candidate per distinct `fp` and returns the winning candidate
-//! indices in ascending `key` order so the next frontier preserves exact 1-worker BFS order.
+//! Under `SYMMETRY` or `VIEW`, GPU backends expand parents against the read-only visited set
+//! and tag each non-visited candidate with `key = (parent_idx << 32) | succ_ord`.
+//! [`select_winners`] keeps the minimum-`key` candidate per distinct `fp` and returns the
+//! winning candidate indices in ascending `key` order so the next frontier preserves exact
+//! 1-worker BFS order.
 
 use warpspec_store::spill::par_sort;
 

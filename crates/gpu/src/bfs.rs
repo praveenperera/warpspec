@@ -346,7 +346,7 @@ pub trait BfsDevice {
     ) -> Result<Self::State, Self::Error>;
 
     /// Queues `count` levels starting at `first_level` (level 0 seeds `n_init` states, ordered
-    /// when `symmetry` is true) with pause thresholds `(grow_at, front_at)`.
+    /// when `ordered` is true) with pause thresholds `(grow_at, front_at)`.
     #[allow(clippy::too_many_arguments)]
     fn submit_batch(
         &self,
@@ -354,7 +354,7 @@ pub trait BfsDevice {
         first_level: u64,
         count: u64,
         n_init: u64,
-        symmetry: bool,
+        ordered: bool,
         grow_at: u64,
         front_at: u64,
     ) -> Result<Self::InFlight, Self::Error>;
@@ -416,8 +416,8 @@ pub trait BfsDevice {
     /// Evaluates fingerprints and invariant codes on `init` states (for `resolve_init_stop`).
     fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
 
-    /// Capacity of the `SYMMETRY` candidate staging buffers (`cand`, `cand_fp`, `cand_key`).
-    /// Only called when `meta.symmetry` is true.
+    /// Capacity of the ordered-representative candidate staging buffers (`cand`, `cand_fp`,
+    /// `cand_key`). Only called when `meta.needs_ordered_representatives()` is true.
     fn sym_cand_cap(&self, state: &Self::State) -> u64;
 
     /// Expands `n` parents from `front[cur][offset..offset+n]` against the read-only visited
@@ -461,8 +461,8 @@ pub fn run_plain<D: BfsDevice>(
         SearchError::Checks(refusal) => D::Error::from(refusal),
         other => D::stopped_error(other.to_string()),
     })?;
-    if meta.symmetry {
-        return run_plain_symmetry(dev, meta, cfg, t_setup);
+    if meta.needs_ordered_representatives() {
+        return run_plain_ordered(dev, meta, cfg, t_setup);
     }
     let n_init = meta.init_states() as u64;
     if n_init > cfg.max_frontier {
@@ -834,14 +834,14 @@ fn record_table_grow(out: &mut Vec<Value>, from: u64, to: u64, ms: f64, forced: 
     }
 }
 
-/// Deterministic 1-worker BFS level loop for plain GPU searches under `SYMMETRY`.
+/// Deterministic 1-worker BFS level loop for plain GPU searches under `SYMMETRY` or `VIEW`.
 ///
-/// Level 0 seeds Init in exact Init order via `submit_batch(0, 1, ..., symmetry = true)`.
+/// Level 0 seeds Init in exact Init order via `submit_batch(0, 1, ..., ordered = true)`.
 /// Every subsequent level expands parents in ordered spans against the read-only visited table,
-/// selects per-orbit winners by minimum `(parent_idx, succ_ord)` via
+/// selects per-fingerprint winners by minimum `(parent_idx, succ_ord)` via
 /// [`crate::symmetry::select_winners`], and commits winners in exact `(parent_idx, succ_ord)`
 /// order into the visited table and next frontier.
-fn run_plain_symmetry<D: BfsDevice>(
+fn run_plain_ordered<D: BfsDevice>(
     dev: &D,
     meta: &ModelMeta,
     cfg: &PlainConfig,

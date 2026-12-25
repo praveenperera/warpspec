@@ -48,15 +48,15 @@ pub enum Program {
 
 /// Wrap CUDA C++ model source with its word-count macros, prelude and the search kernels for
 /// raw NVRTC compilation checks outside verdict execution
-pub fn format_program_source(words: usize, symmetry: bool, cu: &str) -> String {
-    wrap(words, symmetry, cu, "", KERNELS)
+pub fn format_program_source(words: usize, ordered_seed: bool, cu: &str) -> String {
+    wrap(words, ordered_seed, cu, "", KERNELS)
 }
 
 /// `rule` holds what the kernels read after the model
-fn wrap(words: usize, symmetry: bool, cu: &str, rule: &str, kernels: &str) -> String {
+fn wrap(words: usize, ordered_seed: bool, cu: &str, rule: &str, kernels: &str) -> String {
     format!(
         "#define WS_W {words}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{cu}\n{rule}{kernels}",
-        u8::from(symmetry),
+        u8::from(ordered_seed),
     )
 }
 
@@ -219,8 +219,8 @@ impl Model {
     }
 
     /// The whole program NVRTC compiles: the word count and seed order, prelude, model and
-    /// kernels. Under SYMMETRY the seed kernel inserts Init's states in order (`ws_seed` on one
-    /// thread), as TLC keeps the first state Init lists for an orbit
+    /// kernels. Under SYMMETRY or VIEW the seed kernel inserts Init's states in order
+    /// (`ws_seed` on one thread), as TLC keeps the first state Init lists for a fingerprint
     pub fn source(&self) -> Result<String, Blocker> {
         self.program_source(Program::Search)
     }
@@ -238,7 +238,7 @@ impl Model {
         };
         Ok(wrap(
             meta.words,
-            meta.symmetry,
+            meta.needs_ordered_representatives(),
             self.try_cu()?,
             &rule,
             kernels,

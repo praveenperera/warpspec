@@ -106,6 +106,8 @@ pub enum DeviceStop {
     Metadata(Metadata),
     /// The supervisor's request does not describe the model the device runs
     Request(Mismatch),
+    /// The cfg's VIEW fails on an initial state, which the GPU cannot report
+    InitView,
     /// The device or its trace lacks or contradicts the evidence a claim needs
     Evidence(Evidence),
     /// A walk ended on evidence the GPU's kernels cannot give
@@ -223,6 +225,7 @@ impl DeviceStop {
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
             Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(cpu_blocker(Kind::Capacity, e)),
             Self::Metadata(Metadata::Checks(checks)) => Some(checks.blocker("GPU")),
+            Self::InitView => Some(cpu_blocker(Kind::UnsupportedConstruct, self)),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no
             // effects, so automatic mode can fall back to the CPU safely
             Self::Evidence(
@@ -297,6 +300,9 @@ impl fmt::Display for DeviceStop {
             Self::Lowering(b) => write!(f, "{b}"),
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
+            Self::InitView => {
+                f.write_str("the cfg's VIEW fails on an initial state, which the GPU cannot report")
+            }
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Walk(w) => write!(f, "{w}"),
             Self::Liveness(why) => f.write_str(why),
@@ -610,7 +616,8 @@ where
             // reject contradictory device counts before an unavailable Init stream can hide them
             let meta = request.meta();
             let kept = meta.init_states() as u64;
-            if seeded > kept || (!meta.symmetry && seeded != kept) {
+            let ordered_reps = meta.needs_ordered_representatives();
+            if seeded > kept || (!ordered_reps && seeded != kept) {
                 return Err(Disagreement::Seeded {
                     device: seeded,
                     ordered: kept,
@@ -661,14 +668,15 @@ where
             let Some(next_gen) = partial.gen_all.checked_sub(meta.init_generated) else {
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             };
-            // a symmetric seed stop can insert the failing state before updating partial.init
-            let init_cap = if meta.symmetry && partial.init == 0 && partial.depth == 0 {
+            // an ordered seed stop can insert the failing state before updating partial.init
+            let ordered_reps = meta.needs_ordered_representatives();
+            let init_cap = if ordered_reps && partial.init == 0 && partial.depth == 0 {
                 kept
             } else {
                 partial.init
             };
             if partial.init > kept
-                || (!meta.symmetry && partial.init != kept)
+                || (!ordered_reps && partial.init != kept)
                 || (partial.init == 0 && (next_gen != 0 || partial.depth != 0))
                 || (kept == 0 && (partial.distinct != 0 || next_gen != 0))
                 || partial.distinct > init_cap.saturating_add(next_gen)
@@ -812,7 +820,11 @@ where
         }
     }
     let roots = keys.len() as u64;
-    let ordered = if request.meta().symmetry { roots } else { kept };
+    let ordered = if request.meta().needs_ordered_representatives() {
+        roots
+    } else {
+        kept
+    };
     if ordered != seeded {
         return Err(Disagreement::Seeded {
             device: seeded,

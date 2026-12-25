@@ -113,8 +113,8 @@ fn targets(nvrtc: &Nvrtc) -> (String, String) {
     (format!("sm_{cap}"), format!("compute_{cap}"))
 }
 
-fn toy_source(symmetry: bool, cu: &str) -> String {
-    warpspec_cuda::format_program_source(2, symmetry, cu)
+fn toy_source(ordered_seed: bool, cu: &str) -> String {
+    warpspec_cuda::format_program_source(2, ordered_seed, cu)
 }
 
 fn assert_no_calls(ptx: &str) {
@@ -269,6 +269,10 @@ fn compiles_a_generated_model_with_a_view() {
     );
     let model = Model::from_runnable(&low.into_runnable()).unwrap();
     let src = model.source().unwrap();
+    assert!(
+        src.contains("#define WS_ORDERED_SEED 1"),
+        "VIEW model must enable WS_ORDERED_SEED"
+    );
 
     let Some(nvrtc) = nvrtc() else { return };
     let (real, virt) = targets(&nvrtc);
@@ -277,7 +281,11 @@ fn compiles_a_generated_model_with_a_view() {
         .unwrap_or_else(|e| panic!("NVRTC {:?} at {}: {e}", nvrtc.version, nvrtc.path))
         .ptx
         .expect("a virtual architecture yields PTX");
-    for k in KERNELS {
+    for k in KERNELS
+        .iter()
+        .copied()
+        .chain(["ws_expand_sym", "ws_sym_commit"])
+    {
         assert!(ptx.contains(&format!(".entry {k}(")), "no kernel {k}");
     }
     assert_no_calls(&ptx);
