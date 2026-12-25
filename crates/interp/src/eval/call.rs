@@ -549,23 +549,40 @@ impl<'p> Machine<'p> {
                 env,
                 state: _,
             } => (binds, sets, body, env),
-            Callable::Val(Value::LazyFun(id), _)
-                if self.lazy.funs.borrow()[id.0 as usize]
-                    .entry()
-                    .excepts
-                    .is_empty() =>
-            {
-                let crate::eval::function::LazyFunEntry {
-                    binds,
-                    sets,
-                    body,
-                    env,
-                    ..
-                } = self.lazy.funs.borrow()[id.0 as usize].entry().clone();
-                (binds, sets, body, env)
-            }
+            Callable::Val(Value::LazyFun(id), _) => match self.lazy_fun_slot(id) {
+                crate::eval::function::LazyFunSlot::Built(built) => {
+                    let Callable::Val(v, _) = self.apply_callable(
+                        Callable::Val(built, ValueSource::Unknown),
+                        args,
+                        env,
+                        cx,
+                        None,
+                    )?
+                    else {
+                        unreachable!("a built function returns a value")
+                    };
+                    return Ok(ActionApplication::Value(v));
+                }
+                crate::eval::function::LazyFunSlot::Pending(pending) => {
+                    let entry = pending.entry();
+                    if !entry.excepts.is_empty() {
+                        return Err(Fault::unsupported(
+                            "an action through an updated unbuilt function",
+                        ));
+                    }
+                    let crate::eval::function::LazyFunEntry {
+                        binds,
+                        sets,
+                        body,
+                        env,
+                        ..
+                    } = entry.clone();
+                    (binds, sets, body, env)
+                }
+            },
             Callable::Val(ref v, _)
-                if v.runtime_class() == RuntimeClass::FcnLambda && self.target_forks(f, env) =>
+                if v.runtime_class() == RuntimeClass::FcnLambda
+                    && self.target_needs_unbuilt(f, env) =>
             {
                 return Err(Fault::unsupported(
                     "an action through a stored unbuilt function",

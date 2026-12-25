@@ -19,6 +19,7 @@ use crate::java::Reach;
 use crate::load::PropPart;
 use crate::par::value_holds_opaque;
 use crate::value::{Lazy, Value};
+use warpspec_tlc_value::RuntimeClass;
 
 /// How an action's target reads a definition startup computed
 #[derive(Clone, Debug, Default)]
@@ -45,14 +46,15 @@ enum Step {
 
 impl<'p> Machine<'p> {
     /// Runs `target`, the evaluation of the function target `f` of an application in an
-    /// action, leaving each function TLC leaves unbuilt so if one of its entries may fork
+    /// action, leaving each function TLC leaves unbuilt so if its entry may fork or was
+    /// updated by `EXCEPT`
     pub(super) fn action_target<T>(
         &self,
         f: &'p Expr,
         env: &Env<'p>,
         target: impl FnOnce() -> R<T>,
     ) -> R<T> {
-        let was = self.lazy.unbuilt.replace(self.target_forks(f, env));
+        let was = self.lazy.unbuilt.replace(self.target_needs_unbuilt(f, env));
         let target = target();
         self.lazy.unbuilt.set(was);
         target
@@ -67,32 +69,36 @@ impl<'p> Machine<'p> {
         v
     }
 
-    /// Whether some entry of the function `f` gives may take several alternatives as an action
-    pub(super) fn target_forks(&self, f: &'p Expr, env: &Env<'p>) -> bool {
+    /// Whether the target `f` of an action application may yield an unbuilt function whose
+    /// action walk differs from value evaluation (an entry that may fork, or an `EXCEPT`
+    /// update which TLC's action walk ignores on an unbuilt `FcnLambdaValue`)
+    pub(super) fn target_needs_unbuilt(&self, f: &'p Expr, env: &Env<'p>) -> bool {
         match &f.kind {
             // a state holds no unbuilt function
             ExprKind::Var(_) | ExprKind::Primed(_) => false,
-            ExprKind::Label(x) => self.target_forks(x, env),
+            ExprKind::Label(x) => self.target_needs_unbuilt(x, env),
             ExprKind::Local(s) => match lookup(env, *s) {
-                (Binding::Thunk(x, at) | Binding::Arg(x, at, _), _) => self.target_forks(x, at),
-                (Binding::Let(d, ..), frame) if d.params.is_empty() => {
-                    self.target_forks(&d.body, &Some(frame.clone()))
+                (Binding::Thunk(x, at) | Binding::Arg(x, at, _), _) => {
+                    self.target_needs_unbuilt(x, at)
                 }
-                (Binding::Val(v), _) => value_holds_opaque(v),
+                (Binding::Let(d, ..), frame) if d.params.is_empty() => {
+                    self.target_needs_unbuilt(&d.body, &Some(frame.clone()))
+                }
+                (Binding::Val(v), _) => value_holds_unbuilt(v),
                 (Binding::Let(..) | Binding::Op(_), _) => true,
             },
             _ => {
-                if let Some(&forks) = self.lazy.forking.borrow().get(&f.id()) {
-                    return forks;
+                if let Some(&needs) = self.lazy.forking.borrow().get(&f.id()) {
+                    return needs;
                 }
                 let mut scan = Scan {
                     ops: &self.prog.hir.ops,
                     targets: HashSet::new(),
                     actions: HashSet::new(),
                 };
-                let forks = scan.target(f);
-                self.lazy.forking.borrow_mut().insert(f.id(), forks);
-                forks
+                let needs = scan.target(f);
+                self.lazy.forking.borrow_mut().insert(f.id(), needs);
+                needs
             }
         }
     }
@@ -125,9 +131,13 @@ impl<'p> Machine<'p> {
 
     fn action_form(&self, id: OpId) -> R<ActionForm> {
         let body = &self.prog.hir.ops[id].body;
-        // startup already performed the definition's effects, which a second pass may not
+        // startup evaluates constant definitions with `EvalControl.Clear` (never `KeepLazy`),
+        // and already performed their effects, which a second pass may not
         let _defer = self.defer_as(Deferral::FunctionEntries);
-        let v = self.fold(id, || self.eval(body, &None, &Ctx::CONSTANT))?;
+        let was_keep = self.lazy.keep.replace(false);
+        let v = self.fold(id, || self.eval(body, &None, &Ctx::CONSTANT));
+        self.lazy.keep.set(was_keep);
+        let v = v?;
         Ok(if !value_holds_opaque(&v) {
             ActionForm::Computed
         } else if self.shares(id, &v) {
@@ -223,6 +233,8 @@ impl Scan<'_> {
             ExprKind::Var(_) | ExprKind::Primed(_) | ExprKind::Lit(_) => false,
             // what a parameter or a definition around the text stands for is not in it
             ExprKind::Local(_) | ExprKind::CallLocal(..) | ExprKind::OpRef(_) => true,
+            // EXCEPT on an unbuilt FcnLambdaValue is ignored by TLC's action walk
+            ExprKind::Except(..) => true,
             // nor is what a register was set to or an evaluation around this one kept
             ExprKind::Builtin(BuiltinId::TlcGet, _) => true,
             ExprKind::Builtin(BuiltinId::Java(j), _)
@@ -275,6 +287,20 @@ impl Scan<'_> {
         let mut any = false;
         e.each_child(&mut |c| any = any || test(self, c));
         any
+    }
+}
+
+/// Whether `v` holds any unbuilt function (either a lazy closure handle or a function whose
+/// domain TLC keeps as a `FcnLambdaValue`)
+fn value_holds_unbuilt(v: &Value) -> bool {
+    if v.runtime_class() == RuntimeClass::FcnLambda || value_holds_opaque(v) {
+        return true;
+    }
+    match v {
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_unbuilt),
+        Value::Rec(fs, _) => fs.snapshot_iter().any(|(_, x)| value_holds_unbuilt(x)),
+        Value::Fun(kv, _) => kv.snapshot_iter().any(|(_, x)| value_holds_unbuilt(x)),
+        _ => false,
     }
 }
 

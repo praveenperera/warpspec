@@ -14,7 +14,7 @@ use crate::eval::Machine;
 use crate::eval::closures::Closures;
 use crate::eval::env::Frame;
 use crate::eval::filter::LazyFilterEntry;
-use crate::eval::function::LazyFunEntry;
+use crate::eval::function::LazyFunSlot;
 use crate::eval::registers::{Draws, Register, Shared, StartupDraws, TlcCacheKey};
 use crate::eval::startup::Folding;
 use crate::execution::FinalizerRole;
@@ -22,7 +22,7 @@ use crate::java::PendingWrite;
 use crate::level::Level;
 use crate::memory::{BudgetedVec, Gate};
 use crate::simulate::WalkContext;
-use crate::value::{Atom, Cutoff, LazySet, PendingFunction, Value};
+use crate::value::{Atom, Cutoff, LazySet, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StartupEnd {
@@ -198,7 +198,7 @@ pub(crate) struct StartupState {
 #[derive(Default)]
 pub(crate) struct LazyArena<'p> {
     /// Arena of lazy functions (`FcnLambdaValue`) referenced by [`crate::value::LazyFunId`]
-    pub(crate) funs: RefCell<Closures<PendingFunction<LazyFunEntry<'p>>>>,
+    pub(crate) funs: RefCell<Closures<LazyFunSlot<'p>>>,
     /// Arena of lazy set filters (`SetPredValue`) referenced by [`crate::value::LazyFilterId`]
     pub(crate) filters: RefCell<Closures<LazyFilterEntry<'p>>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations

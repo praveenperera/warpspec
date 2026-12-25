@@ -9,7 +9,7 @@ use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
 use crate::eval::filter::LazyFilterEntry;
-use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
+use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry, LazyFunSlot};
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Items, Lazy, LazySet, Value};
@@ -53,12 +53,18 @@ impl<'p> Machine<'p> {
                 .memory
                 .admit_value_growth(extra, || "lazy function closure".to_string())?;
         }
-        let id =
-            self.lazy
-                .funs
-                .borrow_mut()
-                .insert(pending, value::LazyFunId, &self.limits.memory)?;
+        let id = self.lazy.funs.borrow_mut().insert(
+            LazyFunSlot::Pending(pending),
+            value::LazyFunId,
+            &self.limits.memory,
+        )?;
         Ok(Value::LazyFun(id))
+    }
+
+    /// Clones a lazy function slot out of the arena before matching, releasing the `RefCell`
+    /// borrow before any nested evaluation, materialization, or allocation runs
+    pub(super) fn lazy_fun_slot(&self, id: value::LazyFunId) -> LazyFunSlot<'p> {
+        self.lazy.funs.borrow()[id.0 as usize].clone()
     }
 
     /// Stores a lazy filter closure in the arena and returns its opaque lazy set value
@@ -364,12 +370,16 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
-        let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].entry();
-        if entry.sets.len() == 1 {
-            Ok(entry.sets[0].clone())
-        } else {
-            Ok(Value::Lazy(LazySet::new(Lazy::Product(entry.sets.clone()))))
+        match self.lazy_fun_slot(id) {
+            LazyFunSlot::Built(v) => v.domain(self.budget()),
+            LazyFunSlot::Pending(pending) => {
+                let entry = pending.entry();
+                if entry.sets.len() == 1 {
+                    Ok(entry.sets[0].clone())
+                } else {
+                    Ok(Value::Lazy(LazySet::new(Lazy::Product(entry.sets.clone()))))
+                }
+            }
         }
     }
 
@@ -379,8 +389,11 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
-        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        pending.materialize(|entry| {
+        let pending = match self.lazy_fun_slot(id) {
+            LazyFunSlot::Built(v) => return Ok(v),
+            LazyFunSlot::Pending(pending) => pending,
+        };
+        let built = pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -412,6 +425,8 @@ impl<'p> value::LazyEval for Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })
+        })?;
+        self.lazy.funs.borrow_mut()[id.0 as usize] = LazyFunSlot::Built(built.clone());
+        Ok(built)
     }
 }

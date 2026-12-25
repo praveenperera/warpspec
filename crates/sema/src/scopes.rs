@@ -753,12 +753,25 @@ impl<'s> Unkept<'s> {
     }
 }
 
-/// Whether `module` declares a `CONSTANT` or `VARIABLE`
+/// Whether `module` or any module it transitively `EXTENDS` declares a `CONSTANT` or `VARIABLE`
+/// (matching SANY's `!ModuleNode.isParameterFree()`)
 fn parameterized(sources: &HashMap<String, Result<Module, String>>, module: &str) -> bool {
-    matches!(
-        sources.get(module),
-        Some(Ok(m)) if !m.constants.is_empty() || !m.variables.is_empty()
-    )
+    fn has_params<'a>(
+        sources: &'a HashMap<String, Result<Module, String>>,
+        module: &str,
+        seen: &mut HashSet<&'a str>,
+    ) -> bool {
+        let Some((key, Ok(m))) = sources.get_key_value(module) else {
+            return false;
+        };
+        if !seen.insert(key.as_str()) {
+            return false;
+        }
+        !m.constants.is_empty()
+            || !m.variables.is_empty()
+            || m.extends.iter().any(|e| has_params(sources, e, seen))
+    }
+    has_params(sources, module, &mut HashSet::new())
 }
 
 /// The definitions the root module `root` sees: its own (LOCAL ones too), and what each
@@ -970,5 +983,26 @@ mod tests {
         assert!(resolved.contains(&(Some("Root".into()), "Bar".into())));
         assert!(!resolved.contains(&(Some("Other".into()), "Bar".into())));
         assert!(!resolved.contains(&(None, "Bar".into())));
+    }
+
+    #[test]
+    fn unkept_marks_instantiated_module_with_inherited_parameters() {
+        let e = "---- MODULE E ----\nVARIABLE y\nZE == TRUE \\/ TRUE\n====\n";
+        let n = "---- MODULE N ----\nEXTENDS E\nZN == TRUE \\/ TRUE\nAN == ZN /\\ y' = y\n====\n";
+        let ext = "---- MODULE Ext ----\nVARIABLE x\nI == INSTANCE N WITH y <- x\n====\n";
+        let user = load_modules("Ext", ext, &[("E", e), ("N", n)]);
+        let unkept = Unkept::new(&user);
+        assert!(unkept.contains("N"));
+        assert!(!unkept.contains("E"));
+        assert!(unkept.reads_as_written("N", "ZN"));
+        assert!(!unkept.reads_as_written("N", "ZE"));
+
+        let e3 = "---- MODULE E3 ----\nZE == TRUE \\/ TRUE\n====\n";
+        let n3 = "---- MODULE N3 ----\nEXTENDS E3\nZN == TRUE \\/ TRUE\n====\n";
+        let ext3 = "---- MODULE Ext3 ----\nVARIABLE x\nI == INSTANCE N3\n====\n";
+        let user3 = load_modules("Ext3", ext3, &[("E3", e3), ("N3", n3)]);
+        let unkept3 = Unkept::new(&user3);
+        assert!(!unkept3.contains("N3"));
+        assert!(!unkept3.reads_as_written("N3", "ZN"));
     }
 }

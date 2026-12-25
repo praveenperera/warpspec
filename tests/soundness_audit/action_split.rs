@@ -652,3 +652,207 @@ Substituted == C /\ y' = y
         }
     }
 }
+
+/// Updated unbuilt functions in actions refuse cleanly instead of contradicting TLC's action
+/// walk; lazy functions built in place by `=` stop forking for later action applications; and
+/// instantiated modules that inherit parameters through `EXTENDS` read their own definitions
+/// as written while extended modules keep their startup-folded values (TLC 2026.11.28)
+#[test]
+fn unbuilt_function_except_build_in_place_and_inherited_instance_walks() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Updated unbuilt functions in actions: TLC ignores EXCEPT during action walks (exit 0,
+    //    1 state for FALSE->TRUE; exit 0, 3 generated / 2 distinct for TRUE->FALSE). WarpSpec
+    //    must refuse cleanly (exit 1, "stopped", no answer) rather than give a false verdict.
+    for (name, body, extra_cfg) in [
+        (
+            "ExceptF2T",
+            "P == {1, 2}\nF == [S \\in SUBSET P |-> FALSE]\nInit == x = 0\nNext == [F EXCEPT ![{1}] = TRUE][{1}] /\\ x' = x + 1\nInv == x < 3",
+            "INVARIANT Inv\n",
+        ),
+        (
+            "ExceptT2F",
+            "P == {1, 2}\nF == [S \\in SUBSET P |-> TRUE]\nInit == x = 0\nNext == [F EXCEPT ![{1}] = FALSE][{1}] /\\ x' = (x + 1) % 2",
+            "",
+        ),
+        (
+            "ConstExceptF2T",
+            "P == {1, 2}\nF == [S \\in SUBSET P |-> FALSE]\nG == [F EXCEPT ![{1}] = TRUE]\nInit == x = 0\nNext == G[{1}] /\\ x' = x + 1\nInv == x < 3",
+            "INVARIANT Inv\n",
+        ),
+        (
+            "InlineExceptF2T",
+            "Init == x = 0\nNext == [[i \\in {1, 2} |-> FALSE] EXCEPT ![1] = TRUE][1] /\\ x' = (x + 1) % 2",
+            "",
+        ),
+    ] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n{body}\n====\n"),
+            &format!("INIT Init\nNEXT Next\n{extra_cfg}CHECK_DEADLOCK FALSE\n"),
+        );
+        for backend in ENGINES {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let what = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(1), "{what}");
+            assert_eq!(v["result"], "stopped", "{what}");
+            for field in ["stats", "violation", "trace", "lasso_trace"] {
+                assert!(
+                    v[field].is_null(),
+                    "{field} leaked on stopped report: {what}"
+                );
+            }
+        }
+    }
+    // Neighboring supported case: a constant function over a reducible domain is built at
+    // startup, so `[F EXCEPT ![1] = TRUE][1]` matches TLC (3 generated, 2 distinct)
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "ConstReducibleExcept",
+        "---- MODULE ConstReducibleExcept ----\nEXTENDS Naturals\nVARIABLE x\n\
+         F == [i \\in {1, 2} |-> FALSE]\nInit == x = 0\n\
+         Next == [F EXCEPT ![1] = TRUE][1] /\\ x' = (x + 1) % 2\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ENGINES {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let what = format!("ConstReducibleExcept {backend}: {v}");
+        if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
+            continue;
+        }
+        assert_eq!(code, Some(0), "{what}");
+        assert_eq!(counts(&v), (2, 3, 2), "{what}");
+    }
+
+    // 2. Lazy function built in place by `r.f = r.f` stops forking on subsequent applications
+    for (name, action_body, next_expr, generated) in [
+        (
+            "BuiltMid",
+            r"r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0",
+            r"x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
+            3,
+        ),
+        (
+            "BuiltNoEq",
+            r"r.f[{}] /\ r.f[{}] /\ x' = 0",
+            r"x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
+            5,
+        ),
+    ] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n\
+                 A(r) == {action_body}\nInit == x = 0\nNext == {next_expr}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ENGINES {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let what = format!("{name} {backend}: {v}");
+            if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
+                continue;
+            }
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, generated, 1), "{what}");
+        }
+    }
+    // Comparison before application or startup-captured unbuilt function must never give a
+    // wrong answer (refuse cleanly with no leaked answer)
+    for (name, action_body, next_expr) in [
+        (
+            "BuiltBefore",
+            r"r.f = r.f /\ r.f[{}] /\ x' = 0",
+            r"x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
+        ),
+        (
+            "BuiltStartupSplit",
+            r"r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0",
+            r"A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
+        ),
+    ] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n\
+                 A(r) == {action_body}\nInit == x = 0\nNext == {next_expr}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ENGINES {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let what = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(1), "{what}");
+            assert_eq!(v["result"], "stopped", "{what}");
+            for field in ["stats", "violation", "trace", "lasso_trace"] {
+                assert!(
+                    v[field].is_null(),
+                    "{field} leaked on stopped report: {what}"
+                );
+            }
+        }
+    }
+
+    // 3. Instantiated module `N` inheriting `VARIABLE y` via `EXTENDS E`: `N`'s own definitions
+    //    (`ZN`, `PN`) are read as written, while `E`'s (`ZE`, `PE`) keep their startup values
+    std::fs::write(
+        dir.path().join("InhE.tla"),
+        "---- MODULE InhE ----\nVARIABLE y\nZE == TRUE \\/ TRUE\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("InhN.tla"),
+        "---- MODULE InhN ----\nEXTENDS InhE\nZN == TRUE \\/ TRUE\n\
+         AN == ZN /\\ y' = y\nAE == ZE /\\ y' = y\n====\n",
+    )
+    .unwrap();
+    for (name, next, generated) in [("ExtAN", "I!AN", 3), ("ExtAE", "I!AE", 2)] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n\
+                 I == INSTANCE InhN WITH y <- x\nInit == x = 0\nNext == {next}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ENGINES {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let what = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, generated, 1), "{what}");
+        }
+    }
+    std::fs::write(
+        dir.path().join("InhPE.tla"),
+        "---- MODULE InhPE ----\nVARIABLE y\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("InhPN.tla"),
+        "---- MODULE InhPN ----\nEXTENDS InhPE, TLC\nPN == PrintT(\"hi\")\n\
+         APN == PN /\\ y' = y\n====\n",
+    )
+    .unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "ExtAPN",
+        "---- MODULE ExtAPN ----\nEXTENDS Naturals\nVARIABLE x\n\
+         I == INSTANCE InhPN WITH y <- x\nInit == x = 0\nNext == I!APN\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ENGINES {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let what = format!("ExtAPN {backend}: {v}");
+        if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
+            continue;
+        }
+        assert_eq!(code, Some(0), "{what}");
+        assert_eq!(counts(&v), (1, 2, 1), "{what}");
+        let prints = v["prints"].as_array().expect("prints array");
+        assert_eq!(prints, &vec![serde_json::json!("\"hi\""); 2], "{what}");
+    }
+}
