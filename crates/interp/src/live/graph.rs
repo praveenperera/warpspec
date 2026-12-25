@@ -1160,9 +1160,10 @@ impl<'p> Recorder<'p> {
 
     /// A merged state must preserve all temporal predicates, including ENABLED
     pub fn check_alias(&mut self, m: &Machine<'p>, id: u32, s: &[Value]) -> R<()> {
-        if same_state(s, &self.states[id as usize]) {
+        if s == &self.states[id as usize][..] {
             return Ok(());
         }
+        let _deferred = m.defer_as(Deferral::Liveness);
         if !self.plan.tableau_atoms.is_empty() {
             let arrival = match Self::eval_state_atoms(m, &self.plan, &self.plan.tableau_atoms, s) {
                 Ok(bits) => bits,
@@ -1189,7 +1190,8 @@ impl<'p> Recorder<'p> {
 
     fn alias_agrees(&self, m: &Machine<'p>, id: u32, s: &[Value]) -> R<bool> {
         let rep = &self.states[id as usize];
-        if !same_state(s, rep) {
+        if s != &rep[..] {
+            let _deferred = m.defer_as(Deferral::Liveness);
             for &k in self
                 .plan
                 .source_atoms
