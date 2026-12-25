@@ -637,8 +637,17 @@ impl Policy {
         if !self.permits_fallback() {
             return reason.into_forced();
         }
-        if matches!(reason, Retry::Unsettled(_)) && plan.needs_compiled().is_some() {
-            return reason.into_forced();
+        if let Some(barred) = plan.needs_compiled() {
+            tier0.give_up();
+            return match reason {
+                Retry::Declined(why) => Ok(report::Completion::Declined(report::Declined {
+                    why,
+                    interpreter: Some(report::Unanswered::Barred(barred.into())),
+                })),
+                Retry::Unsupported(_) | Retry::Unsettled(_) | Retry::Limit(_) => {
+                    reason.into_forced()
+                }
+            };
         }
         let (why, uncompiled) = match reason {
             Retry::Declined(why) => (why, true),
@@ -646,12 +655,6 @@ impl Policy {
         };
         if let Some(settled) = tier0.fallback(&why, output) {
             return settled;
-        }
-        if uncompiled && let Some(reason) = plan.needs_compiled() {
-            return Ok(report::Completion::Declined(report::Declined {
-                why,
-                interpreter: Some(report::Unanswered::Barred(reason.into())),
-            }));
         }
         match interpret(ready, plan, Some(why.clone()), output) {
             Err(stop) if uncompiled => neither(why, stop),
@@ -736,6 +739,128 @@ fn deadline_from_gpu(
     }
 }
 
+#[cfg(test)]
+mod test_support {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static COMPILE_COUNTER: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current_counter() -> Option<Arc<AtomicUsize>> {
+        COMPILE_COUNTER.with(|c| c.borrow().clone())
+    }
+
+    pub(super) fn record(counter: &Option<Arc<AtomicUsize>>) {
+        if let Some(c) = counter {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn count_compiles<T>(f: impl FnOnce() -> T) -> (usize, T) {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let prev = COMPILE_COUNTER.with(|c| c.borrow_mut().replace(Arc::clone(&counter)));
+        let out = f();
+        COMPILE_COUNTER.with(|c| *c.borrow_mut() = prev);
+        (counter.load(Ordering::SeqCst), out)
+    }
+}
+
+/// Either a freshly compiled package or a validated warm-cached JIT model, sharing the same
+/// search, arena installation, claim binding, and finalization path
+enum ExecModel {
+    Compiled(CompiledPackage),
+    Cached(crate::cache::CachedModel),
+}
+
+impl ExecModel {
+    fn uses_intern(&self) -> bool {
+        match self {
+            Self::Compiled(p) => p.layout().uses_intern(),
+            Self::Cached(c) => c.layout.uses_intern(),
+        }
+    }
+
+    fn has_view(&self) -> bool {
+        match self {
+            Self::Compiled(p) => p.lir().is_some_and(|m| m.meta.view),
+            Self::Cached(c) => c.meta.view,
+        }
+    }
+
+    fn has_unsupported_init(&self) -> bool {
+        match self {
+            Self::Compiled(p) => p.lir().is_some_and(|m| {
+                m.meta.unkeyed_init.is_empty()
+                    && (m.meta.init.is_empty()
+                        || !m.meta.init_pruned.is_empty()
+                        || m.meta.init_stop.is_some())
+            }),
+            Self::Cached(c) => {
+                c.unkeyed_init.is_empty()
+                    && (c.meta.init.is_empty() || c.has_init_pruned || c.init_stop.is_some())
+            }
+        }
+    }
+
+    fn install_arena(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        match self {
+            Self::Compiled(p) => p.install_arena(bytes),
+            Self::Cached(c) => c.install_arena(bytes),
+        }
+    }
+}
+
+impl PackedModel for ExecModel {
+    fn startup(&self) -> &warpspec_gen::pipeline::types::StartupIdentity {
+        match self {
+            Self::Compiled(p) => p.startup(),
+            Self::Cached(c) => c.startup(),
+        }
+    }
+
+    fn projection(&self) -> CompileRequest {
+        match self {
+            Self::Compiled(p) => p.projection(),
+            Self::Cached(c) => c.projection(),
+        }
+    }
+
+    fn artifact_id(&self) -> warpspec_abi::wire::claim::ArtifactId {
+        match self {
+            Self::Compiled(p) => p.artifact_id(),
+            Self::Cached(c) => c.artifact_id(),
+        }
+    }
+
+    fn matches_slots(&self, claim: &ExitClaim) -> bool {
+        match self {
+            Self::Compiled(p) => p.matches_slots(claim),
+            Self::Cached(c) => c.matches_slots(claim),
+        }
+    }
+
+    fn words(&self) -> u64 {
+        match self {
+            Self::Compiled(p) => p.words(),
+            Self::Cached(c) => c.words(),
+        }
+    }
+
+    fn decode(
+        &self,
+        tree: &warpspec_value::canon::Tree,
+        state: &[u64],
+    ) -> Result<Vec<warpspec_value::canon::CanonValue>, String> {
+        match self {
+            Self::Compiled(p) => p.decode(tree, state),
+            Self::Cached(c) => c.decode(tree, state),
+        }
+    }
+}
+
 fn execute(
     ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
@@ -807,93 +932,122 @@ fn execute(
         }
         CacheKey::Uncomputed => None,
     };
-    // a validated warm JIT cache entry skips racing tier 0 and runs the cached image directly
-    if matches!(engine, Engine::Jit)
-        && tier0.is_running()
-        && cache_key
+    #[cfg(test)]
+    let compile_counter = test_support::current_counter();
+    let warm_lookup = if matches!(engine, Engine::Jit) {
+        cache_key
             .as_ref()
-            .is_some_and(crate::cache::InputKey::has_cached_image)
-    {
-        tier0.give_up();
-    }
-    let deadline = (policy.permits_fallback() && plan.needs_compiled().is_none())
-        .then_some(compile_deadline)
-        .flatten();
-    let mut generating = Instant::now();
-    let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
-    let mut compiled = pipeline::compile_under(&input, opts, &watch);
-    if let Some(settled) = watch.into_settled() {
-        return settled;
-    }
-    if matches!(compiled, Err(ControlledError::Halted(Halt::Deadline))) {
-        match tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
-            tier0::DeadlineOutcome::Settled(settled) => {
-                output.compile_deadline(report::CompileDeadline::Fallback);
-                return settled;
-            }
-            tier0::DeadlineOutcome::FallbackToInterp => {
-                output.compile_deadline(report::CompileDeadline::Fallback);
-                return interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output);
-            }
-            tier0::DeadlineOutcome::RetryCompiled => {
-                output.compile_deadline(report::CompileDeadline::Retry);
-                generating = Instant::now();
-                compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
-            }
-        }
-    }
-    let mut package = match compiled {
-        Ok(p) => p,
-        Err(ControlledError::Halted(Halt::Answered)) => {
-            return Err(Stop::Fault(
-                "compilation halted as answered without a tier-0 answer".into(),
-            ));
-        }
-        Err(ControlledError::Halted(Halt::Deadline)) => {
-            return Err(Stop::Fault(
-                "compilation halted on a deadline after deadline handling".into(),
-            ));
-        }
-        Err(ControlledError::Lower(error)) => match lower_decline(error)? {
-            // no state exists for a runner; let the original Init walk report its exact fault
-            DeclineReason::InitialEvaluation => {
-                if let Some(why) = plan.needs_compiled() {
-                    return initial_only(ready, why.into(), output);
-                }
-                tier0.give_up();
-                return interpret(ready, plan, None, output);
-            }
-            DeclineReason::Encoding { name, limit } => {
-                return Ok(report::Completion::Encoding { name, limit });
-            }
-            d @ DeclineReason::Budget { limit, .. } => {
-                let why = d.to_string();
-                return match limit {
-                    GenerationLimit::Automatic(_) => {
-                        policy.decline(ready, plan, Retry::Limit(why), tier0, output)
-                    }
-                    GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
-                };
-            }
-            DeclineReason::ResourceLimit { stop, .. } if !policy.permits_fallback() => {
-                return Err(Stop::Limit(stop.to_string()));
-            }
-            d @ (DeclineReason::UnsupportedEffect { .. }
-            | DeclineReason::UnsupportedFeature { .. })
-                if (!policy.permits_fallback() || plan.needs_compiled().is_some())
-                    && ready.checks_initial_registers() =>
-            {
-                return initial_only(ready, d.to_string(), output);
-            }
-            d => return fallback(ready, d.to_string(), tier0, output),
-        },
+            .map_or(crate::cache::WarmLookup::Miss, |key| {
+                key.warm_jit(&input, opts)
+            })
+    } else {
+        crate::cache::WarmLookup::Miss
     };
-    output.generated(&package, generating.elapsed());
-    let model = package
-        .lir()
-        .ok_or_else(|| Stop::Fault("probe in verdict search".into()))?;
-    let uses_intern = package.layout().uses_intern();
-    if model.meta.view
+    let (mut exec_model, warm_cached) = if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
+        tier0.give_up();
+        output.generated_cached(&warm.model.meta, warm.model.unkeyed_init.len());
+        (
+            ExecModel::Cached(warm.model),
+            Some((warm.artifact, warm.code)),
+        )
+    } else {
+        // a validated warm JIT cache entry skips racing tier 0 and runs the cached image directly,
+        // unless its compiled size exceeds the current run's temporary budget
+        if matches!(engine, Engine::Jit)
+            && !matches!(warm_lookup, crate::cache::WarmLookup::BudgetExceeded)
+            && tier0.is_running()
+            && cache_key
+                .as_ref()
+                .is_some_and(|key| key.has_cached_image(opts))
+        {
+            tier0.give_up();
+        }
+        let deadline = (policy.permits_fallback() && plan.needs_compiled().is_none())
+            .then_some(compile_deadline)
+            .flatten();
+        let mut generating = Instant::now();
+        let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
+        #[cfg(test)]
+        test_support::record(&compile_counter);
+        let mut compiled = pipeline::compile_under(&input, opts, &watch);
+        if let Some(settled) = watch.into_settled() {
+            return settled;
+        }
+        if matches!(compiled, Err(ControlledError::Halted(Halt::Deadline))) {
+            match tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
+                tier0::DeadlineOutcome::Settled(settled) => {
+                    output.compile_deadline(report::CompileDeadline::Fallback);
+                    return settled;
+                }
+                tier0::DeadlineOutcome::FallbackToInterp => {
+                    output.compile_deadline(report::CompileDeadline::Fallback);
+                    return interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output);
+                }
+                tier0::DeadlineOutcome::RetryCompiled => {
+                    output.compile_deadline(report::CompileDeadline::Retry);
+                    generating = Instant::now();
+                    #[cfg(test)]
+                    test_support::record(&compile_counter);
+                    compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
+                }
+            }
+        }
+        let package = match compiled {
+            Ok(p) => p,
+            Err(ControlledError::Halted(Halt::Answered)) => {
+                return Err(Stop::Fault(
+                    "compilation halted as answered without a tier-0 answer".into(),
+                ));
+            }
+            Err(ControlledError::Halted(Halt::Deadline)) => {
+                return Err(Stop::Fault(
+                    "compilation halted on a deadline after deadline handling".into(),
+                ));
+            }
+            Err(ControlledError::Lower(error)) => match lower_decline(error)? {
+                // no state exists for a runner; let the original Init walk report its exact fault
+                DeclineReason::InitialEvaluation => {
+                    if let Some(why) = plan.needs_compiled() {
+                        return initial_only(ready, why.into(), output);
+                    }
+                    tier0.give_up();
+                    return interpret(ready, plan, None, output);
+                }
+                DeclineReason::Encoding { name, limit } => {
+                    return Ok(report::Completion::Encoding { name, limit });
+                }
+                d @ DeclineReason::Budget { limit, .. } => {
+                    let why = d.to_string();
+                    return match limit {
+                        GenerationLimit::Automatic(_) => {
+                            policy.decline(ready, plan, Retry::Limit(why), tier0, output)
+                        }
+                        GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
+                    };
+                }
+                DeclineReason::ResourceLimit { stop, .. }
+                    if !policy.permits_fallback() || plan.needs_compiled().is_some() =>
+                {
+                    return Err(Stop::Limit(stop.to_string()));
+                }
+                d @ (DeclineReason::UnsupportedEffect { .. }
+                | DeclineReason::UnsupportedFeature { .. })
+                    if (!policy.permits_fallback() || plan.needs_compiled().is_some())
+                        && ready.checks_initial_registers() =>
+                {
+                    return initial_only(ready, d.to_string(), output);
+                }
+                d => return fallback(ready, d.to_string(), tier0, output),
+            },
+        };
+        output.generated(&package, generating.elapsed());
+        if package.lir().is_none() {
+            return Err(Stop::Fault("probe in verdict search".into()));
+        }
+        (ExecModel::Compiled(package), None)
+    };
+    let uses_intern = exec_model.uses_intern();
+    if exec_model.has_view()
         && ready
             .prove_unused::<warpspec_interp::SeenStates>()
             .is_none()
@@ -905,38 +1059,84 @@ fn execute(
             output,
         );
     }
-    if model.meta.unkeyed_init.is_empty()
-        && (model.meta.init.is_empty()
-            || !model.meta.init_pruned.is_empty()
-            || model.meta.init_stop.is_some())
-    {
+    if exec_model.has_unsupported_init() {
         return fallback(ready, "unsupported initial states".into(), tier0, output);
     }
     let bound = ready
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
-    let request = ready.packed_request(&bound, &package)?;
+    let request = ready.packed_request(&bound, &exec_model)?;
     let request = match plan.depth {
         Some(depth) => dfid::request(request, depth, ready.max_set_size())
             .map_err(|e| Stop::Unsupported(e.to_string()))?,
         None => request,
     };
-    let keyed = cache_key.and_then(|key| key.bind(&input, &package));
-    // a warm check searches at once; a cold one first gives tier 0 its head start
-    let warm = match engine {
-        Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
-        Engine::Rustc => None,
-    };
-    if warm.is_some() {
-        tier0.give_up();
-    } else if let Some(settled) = tier0.cold(output) {
-        return settled;
-    }
-    // a package or request the runner refuses never ran any of the model's code
-    let prepared = match prepare(engine, &package, &request, warm, keyed.as_ref(), output) {
-        Ok(prepared) => prepared,
-        Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
-        Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+    let (prepared, keyed) = match (&exec_model, warm_cached) {
+        (ExecModel::Cached(cached), Some((artifact, code))) => {
+            let lazy_snap = snap.clone();
+            let expected_digest = cached.module_digest.clone();
+            #[cfg(test)]
+            let lazy_counter = compile_counter.clone();
+            let lazy_module = move || {
+                #[cfg(test)]
+                test_support::record(&lazy_counter);
+                let input = lazy_snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .map_err(|e| e.to_string())?;
+                let package = pipeline::compile(&input, opts).map_err(|e| format!("{e:?}"))?;
+                let module = package
+                    .lir()
+                    .cloned()
+                    .ok_or_else(|| "lazy trace compilation produced a probe module".to_owned())?;
+                let digest = warpspec_lir::wire::module_digest(module.module())?;
+                if digest != expected_digest {
+                    return Err("lazy trace compilation produced a different module digest".into());
+                }
+                Ok(module)
+            };
+            let jit_inputs = crate::runner::jit::CachedInputs {
+                name: cached.name(),
+                startup_id: cached.startup().id,
+                artifact_id: cached.artifact_id(),
+                meta: &cached.meta,
+                layout: &cached.layout,
+                intern: cached.intern.as_ref(),
+                init_stop: cached.init_stop.as_ref(),
+                unkeyed_init: &cached.unkeyed_init,
+                checks_liveness: cached.checks_liveness,
+            };
+            let jit = match JitRun::from_cached(jit_inputs, artifact, &request, lazy_module)
+                .map_err(Run::from)
+            {
+                Ok(jit) => jit,
+                Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
+                Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+            };
+            (Prepared::Jit(Box::new(jit), Some(code)), None)
+        }
+        (ExecModel::Compiled(package), None) => {
+            let keyed = cache_key.and_then(|key| key.bind(&input, package));
+            // a warm check searches at once; a cold one first gives tier 0 its head start
+            let warm = match engine {
+                Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
+                Engine::Rustc => None,
+            };
+            if warm.is_some() {
+                tier0.give_up();
+            } else if let Some(settled) = tier0.cold(output) {
+                return settled;
+            }
+            // a package or request the runner refuses never ran any of the model's code
+            let prepared = match prepare(engine, package, &request, warm, keyed.as_ref(), output) {
+                Ok(prepared) => prepared,
+                Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
+                Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+            };
+            (prepared, keyed)
+        }
+        _ => return Err(Stop::Fault("inconsistent warm cache state".into())),
     };
     if let Some(settled) = tier0.before_search(output) {
         return settled;
@@ -950,6 +1150,8 @@ fn execute(
         Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
+    // drop the borrowed `Keyed` reference before mutating `exec_model` for arena installation
+    drop(keyed);
     output.checkpoint = exit.checkpoint().cloned();
     if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
         if !plan.storage.checkpoint.active() || output.checkpoint.is_none() {
@@ -957,9 +1159,10 @@ fn execute(
         }
         return Ok(report::Completion::Paused);
     }
+    let arena_bytes = exit.take_arena();
     if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
-        package
-            .install_arena(exit.take_arena().as_deref())
+        exec_model
+            .install_arena(arena_bytes.as_deref())
             .map_err(Stop::Fault)?;
         output.handles = uses_intern;
     }
@@ -975,7 +1178,7 @@ fn execute(
         let reason = claim_decline(engine, &stop.reason)?;
         return policy.decline(ready, plan, reason, tier0, output);
     }
-    if let Some((which, path)) = invariant_overflow(&claim, &package)? {
+    if let Some((which, path)) = invariant_overflow(&claim, &exec_model)? {
         if policy.permits_fallback() {
             let why = Retry::Limit("invariant encoding overflow".into());
             return policy.decline(ready, plan, why, tier0, output);
@@ -985,6 +1188,19 @@ fn execute(
                 "invariant encoding overflow during DFID".into(),
             ));
         }
+        let package = match exec_model {
+            ExecModel::Compiled(package) => package,
+            ExecModel::Cached(_) => {
+                #[cfg(test)]
+                test_support::record(&compile_counter);
+                let mut package = pipeline::compile(&input, opts)
+                    .map_err(|e| Stop::Fault(format!("compile model for overflow trace: {e:?}")))?;
+                package
+                    .install_arena(arena_bytes.as_deref())
+                    .map_err(Stop::Fault)?;
+                package
+            }
+        };
         return report::overflow(&package, which, path, stats_at(&claim)?);
     }
     let registers = match (registers, ready.prove_unused()) {
@@ -1016,7 +1232,7 @@ fn execute(
         (None, SeenStates::Recorded { states }) => CompiledSeenStates::Supplied(
             states
                 .iter()
-                .map(|s| package.decode(tree, s))
+                .map(|s| exec_model.decode(tree, s))
                 .collect::<Result<_, _>>()
                 .map_err(|e| Stop::Fault(format!("decode the seen states: {e}")))?,
         ),
@@ -1027,7 +1243,7 @@ fn execute(
             )));
         }
     };
-    let bound = ready.bind_packed_claim(&bound, &package, claim, registers, seen)?;
+    let bound = ready.bind_packed_claim(&bound, &exec_model, claim, registers, seen)?;
     let (run, verified) = ready.accept_claim(bound)?;
     output.index = index;
     output.liveness = liveness;
@@ -1163,7 +1379,7 @@ fn run(
 /// state it failed on, when that is how the claim's search ended
 fn invariant_overflow<'c>(
     claim: &'c ExitClaim,
-    package: &CompiledPackage,
+    package: &dyn PackedModel,
 ) -> Result<Option<(&'c Check, report::OverflowPath<'c>)>, Stop> {
     let broken = || Stop::Fault("a malformed encoding overflow claim".into());
     enum OverflowOutcome<'a> {

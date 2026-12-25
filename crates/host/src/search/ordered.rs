@@ -37,6 +37,16 @@ use crate::{Storage, Totals};
 /// Rows expanded one at a time between two progress counts
 const PROGRESS_ROWS: usize = 256;
 
+/// Estimated non-init successors per expanded row, using cumulative totals so checkpoint resumes
+/// divide cumulative successors by cumulative expanded rows and fresh row-0 starts default to 4
+fn estimated_fanout(generated: u64, init_emitted: u64, expanded: usize) -> usize {
+    if expanded > 0 {
+        (generated.saturating_sub(init_emitted) / expanded as u64 + 1) as usize
+    } else {
+        4
+    }
+}
+
 /// The counts of a breadth-first search as it goes
 struct Cursor {
     level: BfsFrontier,
@@ -219,7 +229,7 @@ impl<P: Spec> Search<'_, P> {
         loop {
             if can_fast_bitmap
                 && !fast_bitmap_tried
-                && expanded == start_expanded + 1
+                && (expanded > start_expanded || meta.intern.is_none())
                 && let Route::Parallel(quiet) = route
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
@@ -227,7 +237,8 @@ impl<P: Spec> Search<'_, P> {
                 fast_bitmap_tried = true;
                 let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
                 let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
-                let fanout = ((cursor.totals.generated - prefix.emitted) / expanded as u64 + 1) as usize;
+                let fanout = 4;
+                let widest = self.seen.tally.widest.max(cursor.level.width.get());
                 if let Some(done) = bitmap::run::<P>(
                     pool,
                     bits,
@@ -237,7 +248,7 @@ impl<P: Spec> Search<'_, P> {
                     cursor.change,
                     cursor.totals,
                     self.seen.tally.kept,
-                    self.seen.tally.widest,
+                    widest,
                     remaining,
                     seeded,
                     fanout,
@@ -248,7 +259,7 @@ impl<P: Spec> Search<'_, P> {
                     self.seen.tally.widest = done.widest;
                     return Ok(SearchExit::Bfs(BfsExit::Finished { totals: done.totals, roots: prefix.inserted }));
                 }
-                // suspect encountered: reset bitmap to the exact post-row-0 states and finish
+                // suspect encountered: reset bitmap to the exact initial/resumed states and finish
                 // through the ordered engine
                 *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
                 for state in self.seen.states.range(0..self.seen.states.len()) {
@@ -300,21 +311,24 @@ impl<P: Spec> Search<'_, P> {
             }
             boundary = false;
 
-            // the first row shows whether the model reports its builds in order, which a stop
-            // would need
+            // settle clean rows in parallel; only a suspect row (a check failure, fault, deadlock,
+            // overflow, or a span whose claims table filled) falls through to the ordered walk
+            // (`P::ordered_builds`), so clean passing spans skip trace/ordered compilation. Arena
+            // models keep row 0 ordered so an earlier violating disjunct stops before a later
+            // unanswerable arena branch can taint the arena
             let mut stepped = None;
-            if expanded > start_expanded
+            if (expanded > start_expanded || meta.intern.is_none())
                 && let Some(spans) = &mut spans
             {
                 let before = cursor.totals;
-                let fanout = (before.generated - prefix.emitted) / expanded as u64 + 1;
+                let fanout = estimated_fanout(before.generated, prefix.emitted, expanded);
                 let on = span::Progress {
                     states: &mut self.seen.states,
                     visited: self.table,
                     lineage: &mut self.lineage,
                     live: self.live.as_mut().map(|recorder| (recorder, prefix.inserted)),
                 };
-                let settled = spans.settle(pool, on, index..cursor.end(), fanout as usize, checks);
+                let settled = spans.settle(pool, on, index..cursor.end(), fanout, checks);
                 let settled = match settled {
                     Ok(settled) => settled,
                     Err(stop) => return full(stop),
@@ -1236,6 +1250,15 @@ mod tests {
         fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn estimated_fanout_uses_cumulative_expanded_rows_across_checkpoint_resume() {
+        assert_eq!(estimated_fanout(1, 1, 0), 4);
+        // after resuming a checkpoint with 10,000 prior expanded rows and 50,001 generated states,
+        // the fanout estimate divides by cumulative `expanded` rather than rows since resume
+        assert_eq!(estimated_fanout(50_001, 1, 10_000), 6);
+        assert_eq!(estimated_fanout(50_006, 1, 10_001), 6);
     }
 
     #[test]

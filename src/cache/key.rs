@@ -7,6 +7,11 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 
+/// Build-time fingerprint of the compiler and runtime code used to key cache files
+pub(crate) fn code_build() -> &'static str {
+    CODE_BUILD
+}
+
 pub(crate) struct Sources(Sha256);
 
 #[derive(Clone)]
@@ -103,21 +108,9 @@ impl Sources {
         flags: CompileOptions,
     ) -> Result<Key> {
         let mut hash = self.0.clone();
-        let startup = &input.startup;
-        field(
-            &mut hash,
-            format!(
-                "{:?}",
-                (
-                    &startup.cfg,
-                    &startup.memos,
-                    &startup.rec_doms,
-                    &*startup.registers,
-                    input.names,
-                    input.made_models
-                )
-            ),
-        );
+        warpspec_gen::pipeline::types::feed_compiler_input(input, &mut |bytes| {
+            hash.update(bytes);
+        });
         // compile-budget ceilings only decide whether lowering stops and never alter the
         // compiled model, so `warpspec gen` and `warpspec check` share the same `.wscode` key
         let key_flags = CompileOptions {
@@ -125,19 +118,7 @@ impl Sources {
             max_temps: None,
             ..flags
         };
-        field(
-            &mut hash,
-            format!(
-                "{:?}",
-                (
-                    input.config,
-                    &input.checks,
-                    input.request,
-                    &input.permutations,
-                    key_flags
-                )
-            ),
-        );
+        field(&mut hash, format!("{key_flags:?}"));
         field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());

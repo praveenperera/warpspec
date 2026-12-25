@@ -546,9 +546,7 @@ fn check_warm_cpu_image<'a>(
         return false;
     };
     let key = store.input_key(&input, opts);
-    let warm = key
-        .as_ref()
-        .is_some_and(crate::cache::InputKey::has_cached_image);
+    let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
 }

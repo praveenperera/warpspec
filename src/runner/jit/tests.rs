@@ -352,7 +352,9 @@ Next == x' = x + 1
         false,
     );
     assert!(!ovf.traced_before);
-    assert!(ovf.traced_after);
+    // the single overflowing row is the first ordered walk and is handled by `interpret_ordered`
+    // without compiling `TracedModel`
+    assert!(!ovf.traced_after);
     assert!(
         matches!(
             ovf.claim.outcome(),

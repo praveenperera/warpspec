@@ -1,5 +1,6 @@
 use super::{CudaCompiler, kernel_dir, key::Key};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -25,6 +26,22 @@ pub(crate) struct Entry {
     pub used: SystemTime,
     /// Only a native image can be inspected by the JIT or charged to its separate limit
     pub key: Option<Key>,
+    /// Key of warm JIT metadata paired with a `.wscode` image under `v1/meta`
+    pub meta_key: Option<Key>,
+}
+
+fn owned_jit_meta(dir: &CacheDir, name: &str) -> Option<Key> {
+    let key = name.strip_suffix(".wsmeta").and_then(Key::parse)?;
+    let mut head = Vec::new();
+    let valid = dir
+        .open_regular(name)
+        .and_then(|file| {
+            file.take(super::META_MAGIC.len() as u64)
+                .read_to_end(&mut head)
+        })
+        .is_ok()
+        && head == super::META_MAGIC;
+    valid.then_some(key)
 }
 
 fn owned_kernel(dir: &CacheDir, name: &str) -> bool {
@@ -148,6 +165,7 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                     size,
                     used,
                     key,
+                    meta_key: None,
                 });
             }
         }
@@ -182,8 +200,39 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                     size,
                     used,
                     key: None,
+                    meta_key: None,
                 });
             }
+        }
+    }
+    let meta_dir = CacheDir::under(root, "v1/meta");
+    if matches!(
+        probe_real_dir_under(root, meta_dir.rel())?,
+        ExistingDir::Real
+    ) {
+        for item in fs::read_dir(meta_dir.path())? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            let Some(meta_key) = item
+                .file_name()
+                .to_str()
+                .and_then(|name| owned_jit_meta(&meta_dir, name))
+            else {
+                continue;
+            };
+            let path = item.path();
+            let (size, used) = measure(&path)?;
+            entries.push(Entry {
+                path,
+                area: Area::Code,
+                old: false,
+                size,
+                used,
+                key: None,
+                meta_key: Some(meta_key),
+            });
         }
     }
     entries.sort_by(|a, b| (a.used, &a.path).cmp(&(b.used, &b.path)));
@@ -196,25 +245,88 @@ pub(crate) enum Limit {
     Clean,
 }
 
-pub(crate) fn trim(entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Result<(usize, u64)> {
+pub(crate) fn trim(mut entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Result<(usize, u64)> {
+    let live_code_used: HashMap<String, SystemTime> = entries
+        .iter()
+        .filter_map(|e| e.key.as_ref().map(|k| (k.to_string(), e.used)))
+        .collect();
+    // two-tier eviction order:
+    // - tier 0: orphaned `.wsmeta` files (no matching live `.wscode`), oldest first
+    // - tier 1: all live entries in LRU order, keying each live `.wsmeta` at
+    //   `min(meta.used, paired_code.used)` right before its own `.wscode` so tight budgets
+    //   between `S` and `S + M` drop optional `.wsmeta` before `.wscode` while stale older
+    //   models and runners are always evicted ahead of fresh `.wsmeta`
+    let sort_key = |e: &Entry| -> (u8, SystemTime, u8) {
+        match &e.meta_key {
+            Some(k) => match live_code_used.get(&k.to_string()) {
+                None => (0, e.used, 0),
+                Some(&code_used) => (1, e.used.min(code_used), 0),
+            },
+            None => (1, e.used, 1),
+        }
+    };
+    entries.sort_by(|a, b| {
+        sort_key(a)
+            .cmp(&sort_key(b))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let meta_by_key: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.meta_key.as_ref().map(|k| (k.to_string(), i)))
+        .collect();
+    let mut removed = vec![false; entries.len()];
     let mut left = entries.iter().fold(0u64, |n, e| n.saturating_add(e.size));
     let mut count = 0;
     let mut bytes = 0u64;
-    for entry in entries {
-        match limit {
-            Limit::Bytes(cap) if left <= cap => break,
-            Limit::Age(age) if entry.used.elapsed().unwrap_or_default() <= age => continue,
-            _ => {}
+    let evict = |idx: usize,
+                 entries: &[Entry],
+                 removed: &mut [bool],
+                 left: &mut u64,
+                 count: &mut usize,
+                 bytes: &mut u64|
+     -> io::Result<()> {
+        if removed[idx] {
+            return Ok(());
         }
+        let entry = &entries[idx];
         if !dry {
             match entry.area {
-                Area::Code => fs::remove_file(entry.path)?,
-                Area::Models | Area::Target | Area::Nvrtc => fs::remove_dir_all(entry.path)?,
+                Area::Code => fs::remove_file(&entry.path)?,
+                Area::Models | Area::Target | Area::Nvrtc => fs::remove_dir_all(&entry.path)?,
             }
         }
-        count += 1;
-        bytes = bytes.saturating_add(entry.size);
-        left = left.saturating_sub(entry.size);
+        removed[idx] = true;
+        *count += 1;
+        *bytes = bytes.saturating_add(entry.size);
+        *left = left.saturating_sub(entry.size);
+        Ok(())
+    };
+    for i in 0..entries.len() {
+        if removed[i] {
+            continue;
+        }
+        match limit {
+            Limit::Bytes(cap) if left <= cap => break,
+            Limit::Age(age) if entries[i].used.elapsed().unwrap_or_default() <= age => continue,
+            _ => {}
+        }
+        let paired_meta = entries[i]
+            .key
+            .as_ref()
+            .and_then(|k| meta_by_key.get(&k.to_string()).copied());
+        evict(i, &entries, &mut removed, &mut left, &mut count, &mut bytes)?;
+        // evict paired `.wsmeta` alongside its `.wscode` so tight limits leave no orphans
+        if let Some(meta_idx) = paired_meta {
+            evict(
+                meta_idx,
+                &entries,
+                &mut removed,
+                &mut left,
+                &mut count,
+                &mut bytes,
+            )?;
+        }
     }
     Ok((count, bytes))
 }

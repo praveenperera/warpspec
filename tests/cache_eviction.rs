@@ -550,3 +550,125 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
     );
     assert!(!target.exists());
 }
+
+/// A code-cache limit strictly between the `.wscode` image size `S` and `S + M` (`.wscode` plus
+/// `.wsmeta`) drops optional `.wsmeta` while preserving the `.wscode` image so the next check
+/// still gets a native image hit instead of wiping both files
+#[test]
+fn tight_code_cache_limit_drops_wsmeta_and_preserves_wscode() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe_cache = dir.path().join("probe");
+    let (code, probe) = check_cached(LOCK, &probe_cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{probe}");
+    let key = probe["cache"]["key"].as_str().expect("cache key");
+    let wscode_size = fs::metadata(probe_cache.join(format!("v1/code/{key}.wscode")))
+        .expect("wscode written")
+        .len();
+    let wsmeta_size = fs::metadata(probe_cache.join(format!("v1/meta/{key}.wsmeta")))
+        .expect("wsmeta written")
+        .len();
+    assert!(wscode_size > 0 && wsmeta_size > 1);
+    let tight_limit = wscode_size + wsmeta_size / 2;
+    assert!(tight_limit >= wscode_size && tight_limit < wscode_size + wsmeta_size);
+
+    let tight_cache = dir.path().join("tight");
+    let run_tight = || {
+        let out = harness::warpspec(&[
+            "check",
+            LOCK,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--json",
+            "--threads",
+            "1",
+        ])
+        .arg("--cache-dir")
+        .arg(&tight_cache)
+        .env("WARPSPEC_CODE_CACHE_MAX", tight_limit.to_string())
+        .output()
+        .unwrap();
+        (out.status.code(), harness::json(&out))
+    };
+
+    let (cold_code, cold) = run_tight();
+    assert_eq!(cold_code, Some(0), "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    assert!(
+        tight_cache.join(format!("v1/code/{key}.wscode")).is_file(),
+        "tight budget must preserve .wscode"
+    );
+    assert!(
+        !tight_cache.join(format!("v1/meta/{key}.wsmeta")).exists(),
+        "tight budget must drop optional .wsmeta to fit under limit"
+    );
+
+    let (warm_code, warm) = run_tight();
+    assert_eq!(warm_code, Some(0), "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert!(
+        tight_cache.join(format!("v1/code/{key}.wscode")).is_file(),
+        ".wscode must still survive after warm reuse under tight budget"
+    );
+    assert!(
+        !tight_cache.join(format!("v1/meta/{key}.wsmeta")).exists(),
+        "optional .wsmeta stays dropped under tight budget"
+    );
+}
+
+/// When the total cache budget is near its limit, stale older model entries are evicted before
+/// a freshly written `.wscode`/`.wsmeta` pair so both the fresh image and its metadata survive
+#[test]
+fn stale_models_evict_before_fresh_wscode_and_wsmeta_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // seed an older stamped model directory in v1/models/
+    let old_key = "f".repeat(64);
+    let old_model = root.join("v1/models").join(&old_key);
+    fs::create_dir_all(&old_model).unwrap();
+    let marker = format!("warpspec-model\n{old_key}\n");
+    fs::write(old_model.join(".warpspec-model"), &marker).unwrap();
+    let payload_path = old_model.join("runner");
+    fs::write(&payload_path, vec![0u8; 256 * 1024]).unwrap();
+    let stale_time = SystemTime::now() - Duration::from_secs(3600);
+    let times = fs::FileTimes::new().set_modified(stale_time);
+    for path in [old_model.join(".warpspec-model"), payload_path] {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+
+    // run a JIT check with a total budget larger than the fresh pair but smaller than
+    // old_model + fresh pair
+    let out = harness::warpspec(&[
+        "check",
+        LOCK,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+        "--threads",
+        "1",
+    ])
+    .arg("--cache-dir")
+    .arg(root)
+    .args(["--cache-max", "200K"])
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", harness::stdout(&out));
+    let report = harness::json(&out);
+    let key = report["cache"]["key"].as_str().expect("cache key");
+    assert!(!old_model.exists(), "stale old model must be evicted first");
+    assert!(
+        root.join(format!("v1/code/{key}.wscode")).is_file(),
+        "fresh .wscode must survive"
+    );
+    assert!(
+        root.join(format!("v1/meta/{key}.wsmeta")).is_file(),
+        "fresh .wsmeta must survive when evicting stale models brings total within budget"
+    );
+}

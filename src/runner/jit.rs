@@ -93,6 +93,24 @@ impl From<NativeError> for JitError {
     }
 }
 
+/// Validated cached model inputs passed to [`JitRun::from_cached`] without depending on
+/// `crate::cache`, so integration tests that mount `src/runner/jit.rs` directly stay standalone
+#[allow(
+    dead_code,
+    reason = "used by dispatch; standalone jit tests omit dispatch"
+)]
+pub(crate) struct CachedInputs<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) startup_id: warpspec_abi::wire::claim::StartupId,
+    pub(crate) artifact_id: warpspec_abi::wire::claim::ArtifactId,
+    pub(crate) meta: &'a ModelMeta,
+    pub(crate) layout: &'a Layout,
+    pub(crate) intern: Option<&'a warpspec_lir::ir::Intern>,
+    pub(crate) init_stop: Option<&'a InitStop>,
+    pub(crate) unkeyed_init: &'a [warpspec_abi::wire::claim::UnkeyedInit],
+    pub(crate) checks_liveness: bool,
+}
+
 /// A verified CPU package compiled for one claim request, ready for the host to search
 pub struct JitRun {
     tables: Tables,
@@ -150,6 +168,55 @@ impl JitRun {
             image(),
         )?);
         let tables = Tables::new(&model, &meta)?;
+        Ok(Self {
+            tables,
+            model,
+            request: request.clone(),
+            deadlock: checks.deadlock,
+            liveness: checks.liveness,
+        })
+    }
+
+    /// Admits a warm-cached JIT image and its validated metadata to `request` without running
+    /// `pipeline::compile` up front; `lazy_module` compiles the verified LIR module on demand
+    /// only if a trace walk, overflow diagnostic, or pruned decoder is actually invoked
+    #[allow(
+        dead_code,
+        reason = "called by dispatch; standalone jit tests omit dispatch"
+    )]
+    pub(crate) fn from_cached(
+        cached: CachedInputs<'_>,
+        artifact: warpspec_cranelift::wscode::Artifact,
+        request: &Request,
+        lazy_module: impl FnOnce() -> Result<VerifiedModule, String> + Send + 'static,
+    ) -> Result<Self, JitError> {
+        let checks = Checks {
+            name: cached.name,
+            words: cached.meta.words,
+            deadlock: cached.meta.check_deadlock,
+            liveness: cached.checks_liveness,
+        };
+        Admission::check(checks, request).map_err(JitError::Refused)?;
+        let encoding = warpspec_abi::wire::claim::Encoding::Packed {
+            artifact: cached.artifact_id,
+        };
+        if request.startup != cached.startup_id
+            || request.model.as_str() != cached.name
+            || request.encoding != encoding
+        {
+            return Err(JitError::Refused(Refusal::Request("startup or decoder")));
+        }
+        warpspec_lir::cpu::check_width(cached.meta.words).map_err(JitError::Lowering)?;
+        let model = Arc::new(JitModel::from_cached(
+            artifact,
+            cached.meta,
+            cached.layout.clone(),
+            cached.intern.cloned(),
+            cached.init_stop.cloned(),
+            cached.unkeyed_init.to_vec(),
+            lazy_module,
+        )?);
+        let tables = Tables::new(&model, cached.meta)?;
         Ok(Self {
             tables,
             model,
@@ -240,6 +307,37 @@ impl JitRun {
     }
 }
 
+type LazyModuleFn = Box<dyn FnOnce() -> Result<VerifiedModule, String> + Send>;
+
+/// Verified LIR module held eagerly for cold runs or compiled lazily on demand for warm
+/// cached runs when a trace walk, overflow diagnostic, or pruned decoder needs it
+enum ModuleSource {
+    Ready(VerifiedModule),
+    Lazy {
+        compile: Mutex<Option<LazyModuleFn>>,
+        cell: OnceLock<Result<VerifiedModule, String>>,
+    },
+}
+
+impl ModuleSource {
+    fn get(&self) -> Result<&VerifiedModule, &str> {
+        match self {
+            Self::Ready(m) => Ok(m),
+            Self::Lazy { compile, cell } => cell
+                .get_or_init(|| {
+                    let build = compile
+                        .lock()
+                        .expect("lazy module lock poisoned")
+                        .take()
+                        .expect("lazy module builder runs once");
+                    on_big_stack("lazy-trace-compile", build)
+                })
+                .as_ref()
+                .map_err(String::as_str),
+        }
+    }
+}
+
 /// What the callbacks reach through the table's context: the compiled code, all of it against
 /// one [`Hosts`], with what decodes the model's states
 struct JitModel {
@@ -249,7 +347,9 @@ struct JitModel {
     _compiled: warpspec_cranelift::CompiledModel,
     /// Verified module retained for lazy trace compilation, row-0 ordered interpretation,
     /// and lazy pruned-state decoder construction
-    module: VerifiedModule,
+    module: ModuleSource,
+    /// Whether the model calls the checker's runtime (`meta.runtime`)
+    has_runtime: bool,
     /// Compiled lazily on demand when trace walks, overflow diagnostics, or repeated ordered
     /// walks need native code
     traced: OnceLock<Result<TracedModel, warpspec_cranelift::Error>>,
@@ -361,7 +461,8 @@ impl JitModel {
             words: meta.words,
             entry: compiled.entry_points(),
             _compiled: compiled,
-            module: m.clone(),
+            module: ModuleSource::Ready(m.clone()),
+            has_runtime: m.meta.runtime,
             traced: OnceLock::new(),
             ordered_calls: AtomicUsize::new(0),
             live,
@@ -374,11 +475,73 @@ impl JitModel {
         })
     }
 
+    fn from_cached(
+        artifact: warpspec_cranelift::wscode::Artifact,
+        meta: &ModelMeta,
+        layout: Layout,
+        intern: Option<warpspec_lir::ir::Intern>,
+        init_stop: Option<InitStop>,
+        unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
+        lazy_module: impl FnOnce() -> Result<VerifiedModule, String> + Send + 'static,
+    ) -> Result<Self, JitError> {
+        let hosts = artifact.model.hosts(meta.runtime.is_some().then(runtime));
+        if (layout.uses_intern() && hosts.arena.is_none())
+            || (hosts.arena.is_some() != intern.is_some())
+            || (intern.is_some()
+                && artifact.model.meta().layout
+                    != Some(warpspec_lir::ir::LayoutId::for_model(
+                        &layout,
+                        intern.as_ref(),
+                    )))
+        {
+            return Err(JitError::Refused(Refusal::Request("arena layout")));
+        }
+        let compile = JitError::Compile;
+        let compiled = artifact.model.load_in(&hosts).map_err(compile)?;
+        let live = artifact
+            .live
+            .map(|l| l.load_in(&hosts))
+            .transpose()
+            .map_err(compile)?;
+        if live.is_some() != matches!(meta.liveness, Some(Liveness::Lowered(_))) {
+            return Err(JitError::Compile(warpspec_cranelift::Error {
+                item: "live".into(),
+                reason: "the liveness atoms and the model's liveness tables disagree".into(),
+            }));
+        }
+        Ok(Self {
+            words: meta.words,
+            entry: compiled.entry_points(),
+            _compiled: compiled,
+            module: ModuleSource::Lazy {
+                compile: Mutex::new(Some(Box::new(lazy_module))),
+                cell: OnceLock::new(),
+            },
+            has_runtime: meta.runtime.is_some(),
+            traced: OnceLock::new(),
+            ordered_calls: AtomicUsize::new(0),
+            live,
+            layout,
+            init: meta.init.clone(),
+            init_stop,
+            unkeyed_init,
+            hosts,
+            pruned: OnceLock::new(),
+        })
+    }
+
     fn traced(&self) -> Result<&TracedModel, &warpspec_cranelift::Error> {
         self.traced
             .get_or_init(|| {
+                let module = self
+                    .module
+                    .get()
+                    .map_err(|reason| warpspec_cranelift::Error {
+                        item: "traced".into(),
+                        reason: reason.to_owned(),
+                    })?;
                 on_big_stack("traced-compile", || {
-                    TracedModel::compile_with(&self.module, &self.hosts)
+                    TracedModel::compile_with(module, &self.hosts)
                 })
             })
             .as_ref()
@@ -396,7 +559,10 @@ impl JitModel {
 
     fn pruned(&self) -> Result<&Decoder, &String> {
         self.pruned
-            .get_or_init(|| on_big_stack("pruned-decoder", || Decoder::new(self.module.module())))
+            .get_or_init(|| {
+                let module = self.module.get().map_err(str::to_owned)?;
+                on_big_stack("pruned-decoder", || Decoder::new(module.module()))
+            })
             .as_ref()
     }
 
@@ -422,7 +588,7 @@ impl JitModel {
         const MAX_INTERP_BUILDS: usize = 1024;
         const INTERP_ORDERED_FUEL: u64 = 1_000_000;
 
-        if self.arena().is_some() || self.module.meta.runtime {
+        if self.arena().is_some() || self.has_runtime {
             return None;
         }
 
@@ -490,7 +656,7 @@ impl JitModel {
             }
         }
 
-        let module = self.module.module();
+        let module = self.module.get().ok()?.module();
         let (builds, total) = on_big_stack_sized("ordered-interp", |stack_bytes| {
             let interpreter = interp::Interp::new(module)
                 .ok()?

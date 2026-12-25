@@ -289,3 +289,491 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
         "{report}"
     );
 }
+
+#[test]
+fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
+    use clap::Parser;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let spec = root.join("Ring.tla");
+    let config = spec.with_extension("cfg");
+    let cache_dir = root.join("cache");
+    fs::write(
+        &spec,
+        "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 6\n====\n",
+    )
+    .unwrap();
+    fs::write(&config, "INIT Init\nNEXT Next\n").unwrap();
+
+    let run_once = |extra: &[&str]| {
+        let cli = crate::request::Cli::try_parse_from(
+            [
+                "warpspec",
+                "check",
+                spec.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap();
+        let crate::request::Cmd::Check(args) = cli.cmd else {
+            panic!("expected check");
+        };
+        let req = args.try_into_request().unwrap();
+        let plan = preflight(&req).ok().expect("valid preflight plan");
+        let store =
+            crate::cache::test_support::store_for_check(&req, crate::cache::SourceDigest::ReadNow)
+                .unwrap();
+        let effects = CheckEffects::new().unwrap();
+        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut output = report::Output::new(&req);
+        let (calls, result) = interp::startup(
+            &req.spec,
+            &req.cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: tier0::search_limits(),
+                options: req.options,
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected search");
+                };
+                let engines = Engines {
+                    cache: store.as_ref(),
+                    tier0: &mut race,
+                    compile_deadline: None,
+                    cpu_key: CacheKey::Uncomputed,
+                };
+                let (calls, done) = test_support::count_compiles(|| {
+                    execute(ready, Cpu::Jit, &plan, req.compile, engines, &mut output)
+                });
+                Ok((calls, done?))
+            },
+        )
+        .unwrap();
+        let report::Completion::Answer(answer) = result else {
+            panic!("expected answer");
+        };
+        (calls, answer)
+    };
+
+    // cold run compiles once and populates both .wscode and .wsmeta
+    let (cold_calls, cold_answer) = run_once(&[]);
+    assert_eq!(cold_calls, 1, "cold JIT run must invoke pipeline::compile");
+    assert_eq!(cold_answer.verdict(), &interp::Verdict::Passed);
+
+    // second warm run skips pipeline::compile completely
+    let (warm_calls, warm_answer) = run_once(&[]);
+    assert_eq!(
+        warm_calls, 0,
+        "warm JIT run must skip pipeline::compile when .wscode and .wsmeta are valid"
+    );
+    assert_eq!(warm_answer.verdict(), &interp::Verdict::Passed);
+
+    // corrupting the metadata falls back to recompiling and rewrites valid metadata
+    let meta_file = fs::read_dir(cache_dir.join("v1/meta"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&meta_file, b"corrupt metadata").unwrap();
+    let (recover_calls, recover_answer) = run_once(&[]);
+    assert_eq!(
+        recover_calls, 1,
+        "corrupt metadata must fall back to pipeline::compile"
+    );
+    assert_eq!(recover_answer.verdict(), &interp::Verdict::Passed);
+
+    // subsequent run hits the freshly rewritten metadata and skips compile again
+    let (after_recover_calls, _) = run_once(&[]);
+    assert_eq!(after_recover_calls, 0);
+
+    // --no-cache and --cache-max 0 still compile normally
+    let (no_cache_calls, _) = run_once(&["--no-cache"]);
+    assert_eq!(no_cache_calls, 1);
+    let (zero_budget_calls, _) = run_once(&["--cache-max", "0"]);
+    assert_eq!(zero_budget_calls, 1);
+}
+
+#[test]
+fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
+    use clap::Parser;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+
+    let run_spec = |name: &str, tla: &str, cfg: &str, cpu: Cpu, extra: &[&str]| {
+        let spec = dir.path().join(format!("{name}.tla"));
+        let config = dir.path().join(format!("{name}.cfg"));
+        fs::write(&spec, tla).unwrap();
+        fs::write(&config, cfg).unwrap();
+
+        let cli = crate::request::Cli::try_parse_from(
+            [
+                "warpspec",
+                "check",
+                spec.to_str().unwrap(),
+                config.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                match cpu {
+                    Cpu::Jit => "jit",
+                    Cpu::Auto => "auto",
+                    Cpu::Interp => "interp",
+                    Cpu::Rustc => "rustc",
+                },
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap();
+        let crate::request::Cmd::Check(args) = cli.cmd else {
+            panic!("expected check");
+        };
+        let req = args.try_into_request().unwrap();
+        let plan = preflight(&req).ok().expect("valid preflight plan");
+        let store =
+            crate::cache::test_support::store_for_check(&req, crate::cache::SourceDigest::ReadNow)
+                .unwrap();
+        let effects = CheckEffects::new().unwrap();
+        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut output = report::Output::new(&req);
+        let (calls, result) = interp::startup(
+            &req.spec,
+            &req.cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: tier0::search_limits(),
+                options: req.options,
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected search");
+                };
+                let engines = Engines {
+                    cache: store.as_ref(),
+                    tier0: &mut race,
+                    compile_deadline: None,
+                    cpu_key: CacheKey::Uncomputed,
+                };
+                let (calls, done) = test_support::count_compiles(|| {
+                    execute(ready, cpu, &plan, req.compile, engines, &mut output)
+                });
+                Ok((calls, done?))
+            },
+        )
+        .unwrap();
+        let report::Completion::Answer(answer) = result else {
+            panic!("expected answer");
+        };
+        (calls, answer)
+    };
+
+    // passing interned-arena model: row 0 stays ordered to preserve branch-order soundness when
+    // an earlier violating disjunct precedes a later unanswerable arena operation, so warm JIT
+    // loads the cached search image and compiles lazily for row 0
+    let arena_tla = "\
+---- MODULE ArenaPass ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"set\", v |-> {1, 2}])
+        \\/ (x.tag = \"set\" /\\ x' = [tag |-> \"num\", v |-> 0])
+Inv == x.tag \\in {\"num\", \"seq\", \"set\"}
+====
+";
+    let arena_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (cold_calls, cold_ans) = run_spec("ArenaPass", arena_tla, arena_cfg, Cpu::Jit, &[]);
+    assert_eq!(cold_calls, 1);
+    assert_eq!(cold_ans.verdict(), &interp::Verdict::Passed);
+    let (warm_calls, warm_ans) = run_spec("ArenaPass", arena_tla, arena_cfg, Cpu::Jit, &[]);
+    assert_eq!(
+        warm_calls, 1,
+        "arena model keeps row 0 ordered via lazy compile"
+    );
+    assert_eq!(warm_ans.verdict(), &interp::Verdict::Passed);
+
+    // row-0 arena violation before a later unanswerable arena disjunct must report the invariant
+    // violation rather than stopping as unsettled
+    let arena_viol_tla = "\
+---- MODULE ArenaRowZeroViol ----
+EXTENDS Naturals
+VARIABLES s, n
+Init == s = {{\"a\"}, {\"b\"}} /\\ n = 0
+Next == \\/ (n' = 5 /\\ s' = s)
+        \\/ ({1, 2} \\in s /\\ n' = 1 /\\ s' = s)
+        \\/ (s' = \"other\" /\\ n' = 0)
+Inv == n < 5
+====
+";
+    let arena_viol_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (cold_viol_calls, cold_viol_ans) = run_spec(
+        "ArenaRowZeroViol",
+        arena_viol_tla,
+        arena_viol_cfg,
+        Cpu::Jit,
+        &[],
+    );
+    assert_eq!(cold_viol_calls, 1);
+    assert_eq!(
+        cold_viol_ans.verdict(),
+        &interp::Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let (warm_viol_calls, warm_viol_ans) = run_spec(
+        "ArenaRowZeroViol",
+        arena_viol_tla,
+        arena_viol_cfg,
+        Cpu::Jit,
+        &[],
+    );
+    assert_eq!(warm_viol_calls, 1);
+    assert_eq!(warm_viol_ans.verdict(), cold_viol_ans.verdict());
+
+    // passing liveness model: warm hit must make 0 pipeline::compile calls (including row 0)
+    let live_tla = "\
+---- MODULE LivePass ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+ReachesTwo == <>(x = 2)
+====
+";
+    let live_cfg = "SPECIFICATION Spec\nPROPERTY ReachesTwo\n";
+    let (cold_calls, cold_ans) = run_spec("LivePass", live_tla, live_cfg, Cpu::Jit, &[]);
+    assert_eq!(cold_calls, 1);
+    assert_eq!(cold_ans.verdict(), &interp::Verdict::Passed);
+    let (warm_calls, warm_ans) = run_spec("LivePass", live_tla, live_cfg, Cpu::Jit, &[]);
+    assert_eq!(
+        warm_calls, 0,
+        "passing warm liveness model must not invoke lazy pipeline::compile on row 0"
+    );
+    assert_eq!(warm_ans.verdict(), &interp::Verdict::Passed);
+
+    // failing model: warm hit skips upfront compile and invokes lazy_module once for its trace
+    let fail_tla = "\
+---- MODULE FailWarm ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 4
+Inv == x < 3
+====
+";
+    let fail_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (cold_calls, cold_ans) = run_spec("FailWarm", fail_tla, fail_cfg, Cpu::Jit, &[]);
+    assert_eq!(cold_calls, 1);
+    assert!(matches!(
+        cold_ans.verdict(),
+        interp::Verdict::Violated { .. }
+    ));
+    let (warm_calls, warm_ans) = run_spec("FailWarm", fail_tla, fail_cfg, Cpu::Jit, &[]);
+    assert_eq!(
+        warm_calls, 1,
+        "violated warm model must invoke lazy_module once to reconstruct the trace"
+    );
+    assert_eq!(warm_ans.verdict(), cold_ans.verdict());
+}
+
+#[test]
+fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budget() {
+    use clap::Parser;
+    use warpspec_gen::pipeline::{CompileOptions, types::GenerationLimit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let spec = dir.path().join("Raised.tla");
+    let config = spec.with_extension("cfg");
+    fs::write(
+        &spec,
+        "---- MODULE Raised ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\nInv == x < 4\n====\n",
+    )
+    .unwrap();
+    fs::write(&config, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+    let run_with = |cpu: Cpu, compile_override: Option<CompileOptions>| {
+        let cli = crate::request::Cli::try_parse_from([
+            "warpspec",
+            "check",
+            spec.to_str().unwrap(),
+            config.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            match cpu {
+                Cpu::Jit => "jit",
+                Cpu::Auto => "auto",
+                Cpu::Interp => "interp",
+                Cpu::Rustc => "rustc",
+            },
+            "--max-temps",
+            "0",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::request::Cmd::Check(args) = cli.cmd else {
+            panic!("expected check");
+        };
+        let mut req = args.try_into_request().unwrap();
+        if let Some(opts) = compile_override {
+            req.compile = opts;
+        }
+        let plan = preflight(&req).ok().expect("valid preflight plan");
+        let store =
+            crate::cache::test_support::store_for_check(&req, crate::cache::SourceDigest::ReadNow)
+                .unwrap();
+        let effects = CheckEffects::new().unwrap();
+        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut output = report::Output::new(&req);
+        interp::startup(
+            &req.spec,
+            &req.cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: tier0::search_limits(),
+                options: req.options,
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected search");
+                };
+                let engines = Engines {
+                    cache: store.as_ref(),
+                    tier0: &mut race,
+                    compile_deadline: None,
+                    cpu_key: CacheKey::Uncomputed,
+                };
+                execute(ready, cpu, &plan, req.compile, engines, &mut output)
+            },
+        )
+        .unwrap()
+    };
+
+    // warm the cache with --max-temps 0 (unbounded)
+    let cold = run_with(Cpu::Jit, None);
+    let report::Completion::Answer(cold_ans) = cold else {
+        panic!("expected answer on unbounded JIT run");
+    };
+    assert!(matches!(
+        cold_ans.verdict(),
+        interp::Verdict::Violated { .. }
+    ));
+
+    // a subsequent auto run with a tighter Automatic cap must refuse the warm hit and fall
+    // back to the interpreter instead of hitting Stop::Fault during lazy_module
+    let tighter = CompileOptions {
+        max_temps: Some(GenerationLimit::Automatic(
+            std::num::NonZeroU64::new(1).unwrap(),
+        )),
+        ..CompileOptions::default()
+    };
+    let auto_res = run_with(Cpu::Auto, Some(tighter));
+    let report::Completion::Answer(auto_ans) = auto_res else {
+        panic!("expected interpreter fallback answer under tighter Automatic cap");
+    };
+    assert_eq!(auto_ans.verdict(), cold_ans.verdict());
+}
+
+#[test]
+fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required() {
+    use clap::Parser;
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("M.tla");
+    let config = spec.with_extension("cfg");
+    fs::write(
+        &spec,
+        "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .unwrap();
+    fs::write(&config, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+
+    let cli = crate::request::Cli::try_parse_from([
+        "warpspec",
+        "check",
+        spec.to_str().unwrap(),
+        "--cpu",
+        "--cpu-backend",
+        "auto",
+        "--compact",
+        "64",
+    ])
+    .unwrap();
+    let crate::request::Cmd::Check(args) = cli.cmd else {
+        panic!("expected check");
+    };
+    let req = args.try_into_request().unwrap();
+    let plan = preflight(&req).ok().expect("valid compact plan");
+    assert!(plan.needs_compiled().is_some());
+
+    let run_decline = |reason: Retry| {
+        let effects = CheckEffects::new().unwrap();
+        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut output = report::Output::new(&req);
+        interp::startup(
+            &spec,
+            &config,
+            RunConfig {
+                grant: effects.grant(),
+                limits: tier0::search_limits(),
+                options: Default::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected search");
+                };
+                Policy::PreferJit.decline(ready, &plan, reason, &mut race, &mut output)
+            },
+        )
+    };
+
+    // Retry::Declined preserves Declined with Barred interpreter reason
+    match run_decline(Retry::Declined("no lowering".into())) {
+        Ok(report::Completion::Declined(report::Declined {
+            why,
+            interpreter: Some(report::Unanswered::Barred(barred)),
+        })) => {
+            assert_eq!(why, "no lowering");
+            assert!(barred.contains("require a compiled CPU search"), "{barred}");
+        }
+        Ok(_) => panic!("expected Declined completion"),
+        Err(e) => panic!("unexpected stop: {e:?}"),
+    }
+
+    // Retry::Unsupported stops with Stop::Unsupported directly
+    match run_decline(Retry::Unsupported("runner refused".into())) {
+        Err(Stop::Unsupported(msg)) => assert_eq!(msg, "runner refused"),
+        Err(other) => panic!("expected Stop::Unsupported, got {other:?}"),
+        Ok(_) => panic!("expected Stop::Unsupported, got completion"),
+    }
+
+    // Retry::Unsettled stops with Stop::MaybeEval directly
+    match run_decline(Retry::Unsettled("value core unsettled".into())) {
+        Err(Stop::MaybeEval(msg)) => assert_eq!(msg, "value core unsettled"),
+        Err(other) => panic!("expected Stop::MaybeEval, got {other:?}"),
+        Ok(_) => panic!("expected Stop::MaybeEval, got completion"),
+    }
+
+    // Retry::Limit stops with Stop::Limit directly (never rewritten to Stop::Unsupported!)
+    match run_decline(Retry::Limit(
+        "a value left the JIT runner's encoding".into(),
+    )) {
+        Err(Stop::Limit(msg)) => assert_eq!(msg, "a value left the JIT runner's encoding"),
+        Err(other) => panic!("expected Stop::Limit, got {other:?}"),
+        Ok(_) => panic!("expected Stop::Limit, got completion"),
+    }
+}

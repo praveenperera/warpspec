@@ -3022,8 +3022,11 @@ mod tests {
                 [w[0]]
             }
 
-            fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
+            fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, k: &mut K) -> u32 {
                 // only the first state has successors, and the search walks those in order
+                if s[0] == 0 {
+                    k.overflow();
+                }
                 0
             }
 
