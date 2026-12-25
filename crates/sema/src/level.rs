@@ -195,8 +195,11 @@ pub struct Unfold<N, K> {
     /// TLC's walk binds the operator being walked to a constant (`Context.cons(op, ValOne)`)
     pub key: K,
     pub body: N,
-    /// Whether the body's level is the same wherever it is reached, so a walk may keep it:
-    /// a definition of the module's, not a parameter's argument or a closure over a scope
+    /// Whether the body's level is determined solely by [`Self::key`] (and argument levels
+    /// when [`Self::by_args`] holds), so a walk may keep it across re-entries: true for a
+    /// module definition (frame id `0`) and for a lazy parameter argument or `LET` definition
+    /// keyed per lexical frame `(body_ptr, frame_id)` in [`AstHost`], and false when the body
+    /// captures an unkeyed scope or higher-order operator parameters
     pub memo: bool,
     /// Under [`LevelSemantics::SanyLexical`], whether the body reads its parameters only
     /// through their arguments' levels: a call whose parameters all take values

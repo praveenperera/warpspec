@@ -658,8 +658,9 @@ fn damaged_evidence_never_settles() {
             else {
                 panic!("expected swapped check claim to stop with Stop::Fault");
             };
-            assert_eq!(
-                msg, "compiled evidence differs from the started interpreter",
+            assert!(
+                msg.starts_with("compiled evidence differs from the started interpreter: ")
+                    && msg.contains("failure mismatch"),
                 "unexpected rejection stop message: {msg:?}"
             );
             Ok(())

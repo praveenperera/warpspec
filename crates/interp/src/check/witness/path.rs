@@ -25,7 +25,7 @@ use crate::check::witness::claim::{ExpansionSource, Terminal, WireReplay};
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::Cursor;
 use crate::check::witness::words::replay_matches;
-use crate::check::witness::{mismatch, require};
+use crate::check::witness::{WitnessMismatch, check};
 
 /// The part of the discovery chain before the failing expansion
 pub(in crate::check) struct Stem {
@@ -44,14 +44,25 @@ impl WireReplay {
     pub(in crate::check) fn stem(&self) -> R<Stem> {
         match self.stopped_source()? {
             ExpansionSource::History(h) => {
-                let mut row = h.rows.len().checked_sub(1).ok_or_else(mismatch)?;
+                let mut row = h
+                    .rows
+                    .len()
+                    .checked_sub(1)
+                    .ok_or_else(|| WitnessMismatch::EmptyExpansionHistory.into_fault())?;
                 let mut states = Vec::new();
                 let mut edges = Vec::new();
                 let ordinal = loop {
                     // iterative deepening can expand a discovery in several rows
-                    let id = usize::try_from(h.rows.get(row).ok_or_else(mismatch)?.parent)
-                        .map_err(|_| mismatch())?;
-                    match self.claim.discovery(id).ok_or_else(mismatch)? {
+                    let parent = h
+                        .rows
+                        .get(row)
+                        .ok_or_else(|| WitnessMismatch::InvalidStemParent { row }.into_fault())?
+                        .parent;
+                    let id = usize::try_from(parent)
+                        .map_err(|_| WitnessMismatch::InvalidStemParent { row }.into_fault())?;
+                    match self.claim.discovery(id).ok_or_else(|| {
+                        WitnessMismatch::UnknownDiscovery { discovery: parent }.into_fault()
+                    })? {
                         claim::Discovery::Root(i) => {
                             states.push(self.decode(&h.roots[i].state)?);
                             break i;
@@ -84,7 +95,9 @@ impl WireReplay {
                     edges.push(step.occurrence.clone());
                 }
                 Ok(Stem {
-                    ordinal: usize::try_from(sp.root).map_err(|_| mismatch())?,
+                    ordinal: usize::try_from(sp.root).map_err(|_| {
+                        WitnessMismatch::InvalidStopPathRoot { root: sp.root }.into_fault()
+                    })?,
                     states,
                     edges,
                 })
@@ -102,28 +115,50 @@ impl WireReplay {
         full_states: bool,
     ) -> R<(Verdict, LassoStates)> {
         use warpspec_tableau::product::{Literal, Site};
-        let check = plan
-            .checks
-            .get(l.property.index as usize)
-            .ok_or_else(mismatch)?;
-        let t = &check.tableau;
-        require(
-            status == claim::TemporalStatus::Complete
-                && matches!(self.claim.unverified_totals(), ClosingTotals::Bfs(t) if t.finished())
-                && l.property.name.as_str() == check.property
-                && match source {
-                    ExpansionSource::History(h) => {
-                        let root = h.roots.get(l.initial as usize).ok_or_else(mismatch)?;
-                        if full_states {
-                            root.admission.kept()
-                        } else {
-                            root.admission == claim::Admission::New
-                        }
-                    }
-                    ExpansionSource::StopPath(sp) => l.initial < sp.before.level.initial,
-                },
+        let prop_idx = l.property.index as usize;
+        let check_entry = plan.checks.get(prop_idx).ok_or_else(|| {
+            WitnessMismatch::MissingCycleProperty {
+                index: prop_idx,
+                count: plan.checks.len(),
+            }
+            .into_fault()
+        })?;
+        let t = &check_entry.tableau;
+        check(status == claim::TemporalStatus::Complete, || {
+            WitnessMismatch::IncompleteCycleStatus
+        })?;
+        check(
+            matches!(self.claim.unverified_totals(), ClosingTotals::Bfs(t) if t.finished()),
+            || WitnessMismatch::UnfinishedCycleTotals,
         )?;
-        let close = usize::try_from(l.close_to).map_err(|_| mismatch())?;
+        check(l.property.name.as_str() == check_entry.property, || {
+            WitnessMismatch::CyclePropertyName {
+                expected: l.property.name.as_str().to_owned(),
+                actual: check_entry.property.clone(),
+            }
+        })?;
+        let root_ok = match source {
+            ExpansionSource::History(h) => {
+                let root = h.roots.get(l.initial as usize).ok_or_else(|| {
+                    WitnessMismatch::CycleInitialRoot { ordinal: l.initial }.into_fault()
+                })?;
+                if full_states {
+                    root.admission.kept()
+                } else {
+                    root.admission == claim::Admission::New
+                }
+            }
+            ExpansionSource::StopPath(sp) => l.initial < sp.before.level.initial,
+        };
+        check(root_ok, || WitnessMismatch::CycleInitialRoot {
+            ordinal: l.initial,
+        })?;
+        let close = usize::try_from(l.close_to).map_err(|_| {
+            WitnessMismatch::InvalidCycleClose {
+                close_to: l.close_to,
+            }
+            .into_fault()
+        })?;
         let mut ids = HashMap::new();
         let mut expected = Vec::new();
         let mut walk = Vec::new();
@@ -136,9 +171,19 @@ impl WireReplay {
             }));
         }
         if !full_states {
-            require(expected.len() as u64 <= self.expected.distinct)?;
+            check(expected.len() as u64 <= self.expected.distinct, || {
+                WitnessMismatch::CycleDistinctOverflow {
+                    nodes: expected.len(),
+                    distinct: self.expected.distinct,
+                }
+            })?;
         }
-        let root = s.witness_root(l.initial as usize, expected.first().ok_or_else(mismatch)?)?;
+        let root = s.witness_root(
+            l.initial as usize,
+            expected
+                .first()
+                .ok_or_else(|| WitnessMismatch::EmptyCycleNodes.into_fault())?,
+        )?;
         let mut states = vec![root.values];
         let mut labels = HashMap::new();
         let mut cycle = Vec::new();
@@ -153,7 +198,11 @@ impl WireReplay {
             let next = if i + 1 == walk.len() { close } else { i + 1 };
             let (a, b) = (walk[i], walk[next]);
             match &node.edge {
-                claim::Edge::Stutter {} => require(a == b)?,
+                claim::Edge::Stutter {} => {
+                    check(a == b, || WitnessMismatch::CycleStutterStateMismatch {
+                        step: i,
+                    })?;
+                }
                 claim::Edge::Real { occurrence } => {
                     let (label, target) = s.witness_edge(
                         &states[a as usize],
@@ -169,16 +218,35 @@ impl WireReplay {
                 }
             }
             let (from, to) = (&states[a as usize], &states[b as usize]);
-            let q = t.nodes.get(node.tableau as usize).ok_or_else(mismatch)?;
-            require((i != 0 || q.init) && q.succ.contains(&(l.nodes[next].tableau as usize)))?;
+            let q = t.nodes.get(node.tableau as usize).ok_or_else(|| {
+                WitnessMismatch::MissingCycleTableauNode {
+                    step: i,
+                    tableau: node.tableau,
+                }
+                .into_fault()
+            })?;
+            check(
+                (i != 0 || q.init) && q.succ.contains(&(l.nodes[next].tableau as usize)),
+                || WitnessMismatch::InvalidCycleTableauTransition {
+                    step: i,
+                    tableau: node.tableau,
+                    next_tableau: l.nodes[next].tableau,
+                },
+            )?;
             let state = Recorder::eval_state_atoms(s.m, plan, &atoms, from)?;
             let step = Recorder::eval_step_bits(s.m, plan, from, to)?;
             for &raw in &q.lits {
                 let lit = Literal::decode(raw);
-                require(lit.holds(|k| match lit.site(false, |_| false) {
-                    Site::State | Site::Reached => bit(&state, k as usize),
-                    Site::Step => bit(&step, k as usize),
-                }))?;
+                check(
+                    lit.holds(|k| match lit.site(false, |_| false) {
+                        Site::State | Site::Reached => bit(&state, k as usize),
+                        Site::Step => bit(&step, k as usize),
+                    }),
+                    || WitnessMismatch::CycleTableauLiteralFailed {
+                        step: i,
+                        tableau: node.tableau,
+                    },
+                )?;
             }
             if i >= close {
                 cycle.push((state, step));
@@ -187,22 +255,37 @@ impl WireReplay {
         for fair in &plan.fair {
             let taken = cycle.iter().any(|(_, e)| bit(e, fair.step));
             let mut enabled = cycle.iter().map(|(state, _)| bit(state, fair.enabled));
-            require(
+            check(
                 taken
                     || !(if fair.strong {
                         enabled.any(|v| v)
                     } else {
                         enabled.all(|v| v)
                     }),
+                || WitnessMismatch::CycleFairnessUnmet,
             )?;
         }
         match &l.acceptance {
-            claim::Acceptance::Unconditional {} => require(t.accept.is_empty())?,
+            claim::Acceptance::Unconditional {} => check(t.accept.is_empty(), || {
+                WitnessMismatch::CycleAcceptanceCount {
+                    expected: 0,
+                    actual: t.accept.len(),
+                }
+            })?,
             claim::Acceptance::Sets { witnesses } => {
-                require(witnesses.len() == t.accept.len())?;
+                check(witnesses.len() == t.accept.len(), || {
+                    WitnessMismatch::CycleAcceptanceCount {
+                        expected: witnesses.len(),
+                        actual: t.accept.len(),
+                    }
+                })?;
                 for (&i, set) in witnesses.iter().zip(&t.accept) {
-                    require(
+                    check(
                         i >= l.close_to && set.contains(&(l.nodes[i as usize].tableau as usize)),
+                        || WitnessMismatch::CycleAcceptanceWitness {
+                            witness: i,
+                            close_to: l.close_to,
+                        },
                     )?;
                 }
             }
@@ -220,7 +303,7 @@ impl WireReplay {
         if s.prog.plan.view.is_none() {
             plan.attribute(s.m, &states, &walk, stem)?;
         }
-        let property = check.property.clone();
+        let property = check_entry.property.clone();
         let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
             labels.get(&(a, b))
         })?;
@@ -233,7 +316,10 @@ impl WireReplay {
 fn unmatched(f: NextFault) -> Fault {
     match f.fault.is_refusal() {
         true => f.fault,
-        false => mismatch(),
+        false => WitnessMismatch::WitnessPathEvalError {
+            detail: f.fault.message().to_owned(),
+        }
+        .into_fault(),
     }
 }
 
@@ -251,15 +337,14 @@ impl Search<'_, '_, Claimed> {
         let mut pos = 0;
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
             if pos == ordinal {
-                require(replay_matches(
-                    Budget::outside_eval(self.prog.integers),
-                    t.iter(),
-                    want,
-                )?)?;
-                require(matches!(
-                    self.in_model(None, t.st(), 1, &Known::NONE)?,
-                    InModel::Kept
-                ))?;
+                check(
+                    replay_matches(Budget::outside_eval(self.prog.integers), t.iter(), want)?,
+                    || WitnessMismatch::WitnessRootStateMismatch { ordinal },
+                )?;
+                check(
+                    matches!(self.in_model(None, t.st(), 1, &Known::NONE)?, InModel::Kept),
+                    || WitnessMismatch::WitnessRootNotKept { ordinal },
+                )?;
                 found = Some(self.witness_state(t, 1)?);
                 return Ok(false);
             }
@@ -275,10 +360,19 @@ impl Search<'_, '_, Claimed> {
             None,
         )
         .map_err(unmatched)?;
-        let state = found.ok_or_else(mismatch)?;
+        let state = found.ok_or_else(|| {
+            WitnessMismatch::WitnessRootNotFound {
+                ordinal,
+                generated: pos,
+            }
+            .into_fault()
+        })?;
         if self.checks == Checks::All {
             let t = St::Full(&state.values);
-            require(self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none())?;
+            check(
+                self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none(),
+                || WitnessMismatch::WitnessRootFailedChecks { ordinal },
+            )?;
         }
         Ok(state)
     }
@@ -297,21 +391,33 @@ impl Search<'_, '_, Claimed> {
             if !cursor.matches(act.split(), occurrence)? {
                 return Ok(true);
             }
-            require(replay_matches(
-                Budget::outside_eval(self.prog.integers),
-                t.iter(),
-                want,
-            )?)?;
-            require(matches!(
-                self.in_model(Some(from), t.st(), level + 1, known)?,
-                InModel::Kept
-            ))?;
+            check(
+                replay_matches(Budget::outside_eval(self.prog.integers), t.iter(), want)?,
+                || WitnessMismatch::WitnessEdgeStateMismatch {
+                    action: occurrence.action,
+                    emission: occurrence.emission,
+                },
+            )?;
+            check(
+                matches!(
+                    self.in_model(Some(from), t.st(), level + 1, known)?,
+                    InModel::Kept
+                ),
+                || WitnessMismatch::WitnessEdgeNotKept {
+                    action: occurrence.action,
+                    emission: occurrence.emission,
+                },
+            )?;
             let state = self.witness_state(t, level + 1)?;
             if self.checks == Checks::All {
                 let kept = St::Full(&state.values);
-                require(
+                check(
                     self.invariants(kept, level + 1)?.is_none()
                         && self.action_properties(from, kept, level)?.is_none(),
+                    || WitnessMismatch::WitnessEdgeFailedChecks {
+                        action: occurrence.action,
+                        emission: occurrence.emission,
+                    },
                 )?;
             }
             found = Some((act.label(), state));
@@ -319,7 +425,13 @@ impl Search<'_, '_, Claimed> {
         };
         self.m.search.level.set(level);
         enumerate_named(self.m, from, &mut next, &mut Sink::new(&mut emit)).map_err(unmatched)?;
-        found.ok_or_else(mismatch)
+        found.ok_or_else(|| {
+            WitnessMismatch::WitnessEdgeNotFound {
+                action: occurrence.action,
+                emission: occurrence.emission,
+            }
+            .into_fault()
+        })
     }
 
     pub(in crate::check) fn witness_expansion(
@@ -330,7 +442,10 @@ impl Search<'_, '_, Claimed> {
         for (i, expected) in stem.states.into_iter().enumerate() {
             let (label, state) = if let Some(id) = parent {
                 let from = &self.nodes[id as usize].state;
-                let occurrence = stem.edges.get(i - 1).ok_or_else(mismatch)?;
+                let occurrence = stem
+                    .edges
+                    .get(i - 1)
+                    .ok_or_else(|| WitnessMismatch::MissingStemEdge { step: i - 1 }.into_fault())?;
                 let (label, state) = self.witness_edge(from, &expected, occurrence, i as u64)?;
                 (Some(label), state)
             } else {
@@ -338,14 +453,14 @@ impl Search<'_, '_, Claimed> {
             };
             parent = Some(self.witness_node(state, parent.zip(label))?);
         }
-        let id = parent.ok_or_else(mismatch)?;
+        let id = parent.ok_or_else(|| WitnessMismatch::EmptyStem.into_fault())?;
         let depth = self.nodes[id as usize].level;
         self.stats.generated = depth;
         *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         if let claim::Search::Dfid { bound, .. } = self.evidence.0.claim.request().search {
             return self
                 .dfid_parent(id, depth, depth + 1 < bound.get())?
-                .ok_or_else(mismatch);
+                .ok_or_else(|| WitnessMismatch::WitnessExpansionDidNotStop.into_fault());
         }
         self.expand_parent_seq(
             0,
@@ -355,7 +470,7 @@ impl Search<'_, '_, Claimed> {
             &mut vec![None; self.prog.hir.vars.len()],
             &mut BudgetedVec::new(),
         )?
-        .ok_or_else(mismatch)
+        .ok_or_else(|| WitnessMismatch::WitnessExpansionDidNotStop.into_fault())
     }
 }
 
@@ -378,14 +493,21 @@ impl Search<'_, '_, Claimed> {
 
     fn finite_path(&mut self) -> R<FinitePath> {
         let Terminal::SafetyTemporal { property, path, .. } = self.evidence.0.terminal()? else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::ExpectedSafetyTemporalTerminal.into_fault());
         };
         // the walk below keeps states in the search the claim is held by
         let (path, claimed) = (path.clone(), property.clone());
         // the live step reaches the sink through concrete successors, which a graph of views
         // does not keep
-        require(self.prog.plan.view.is_none())?;
-        let ordinal = usize::try_from(path.initial.ordinal).map_err(|_| mismatch())?;
+        check(self.prog.plan.view.is_none(), || {
+            WitnessMismatch::SafetyTemporalWithView
+        })?;
+        let ordinal = usize::try_from(path.initial.ordinal).map_err(|_| {
+            WitnessMismatch::InvalidSafetyTemporalInitial {
+                ordinal: path.initial.ordinal,
+            }
+            .into_fault()
+        })?;
         let root = self.witness_root(ordinal, &self.evidence.0.decode(&path.initial.state)?)?;
         let mut ids = HashMap::new();
         let mut nodes = Vec::with_capacity(path.steps.len() + 1);
@@ -410,15 +532,34 @@ impl Search<'_, '_, Claimed> {
             nodes.push(id);
             actions.push(label);
         }
-        let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
+        let plan = &self
+            .live
+            .as_ref()
+            .ok_or_else(|| WitnessMismatch::MissingLivenessPlan.into_fault())?
+            .plan;
         let index = claimed.index as usize;
-        let check = plan.checks.get(index).ok_or_else(mismatch)?;
-        require(claimed.name.as_str() == check.property)?;
+        let check_entry = plan.checks.get(index).ok_or_else(|| {
+            WitnessMismatch::MissingSafetyTemporalProperty {
+                index,
+                count: plan.checks.len(),
+            }
+            .into_fault()
+        })?;
+        check(claimed.name.as_str() == check_entry.property, || {
+            WitnessMismatch::SafetyTemporalPropertyName {
+                expected: claimed.name.as_str().to_owned(),
+                actual: check_entry.property.clone(),
+            }
+        })?;
         let states: Vec<&[Value]> = nodes
             .iter()
             .map(|&id| &*self.nodes[id as usize].state)
             .collect();
-        require(plan.ends_badly(self.m, index, &states))?;
+        check(plan.ends_badly(self.m, index, &states), || {
+            WitnessMismatch::SafetyTemporalDidNotFail {
+                property: check_entry.property.clone(),
+            }
+        })?;
         // TLC names the first safety part of the solution that met the violation
         let property = plan
             .schedule
@@ -426,7 +567,7 @@ impl Search<'_, '_, Claimed> {
             .iter()
             .find(|s| s.safety_checks.contains(&index))
             .and_then(|s| plan.checks.get(*s.safety_checks.first()?))
-            .ok_or_else(mismatch)?
+            .ok_or_else(|| WitnessMismatch::MissingSafetyTemporalSchedule { index }.into_fault())?
             .property
             .clone();
         self.stats = self.evidence.0.stats();
@@ -455,7 +596,9 @@ impl Search<'_, '_, Claimed> {
             level,
         )? {
             Admitted::New(id) => Ok(id),
-            Admitted::Seen(_) => Err(mismatch()),
+            Admitted::Seen(_) => {
+                Err(WitnessMismatch::WitnessNodeAlreadySeen { level }.into_fault())
+            }
         }
     }
 }

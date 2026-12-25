@@ -257,7 +257,7 @@ impl<'p> Machine<'p> {
             // TLC applies the update through the function it changes, `takeExcept`
             v = self
                 .except(&v, &keys, x, env, cx)
-                .inspect_err(|f| self.raised_on(&v, f))?;
+                .inspect_err(|f| self.raised_on_except(&v, &keys, f))?;
         }
         Ok(v)
     }
@@ -330,7 +330,8 @@ impl<'p> Machine<'p> {
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
-            self.eval(x, &env2, cx)?.normalized(self.budget())?
+            let val = self.eval(x, &env2, cx)?;
+            self.normalize_diagnostic(val, self.budget())?
         } else {
             self.except(&old, rest, x, env, cx)?
         };
@@ -390,7 +391,7 @@ impl<'p> Machine<'p> {
         };
         let budget = self.budget();
         let updated = if rest.is_empty() {
-            new.normalized(budget)?
+            self.normalize_diagnostic(new, budget)?
         } else {
             self.take_except_val(&old, rest, new)?
         };

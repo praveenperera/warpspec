@@ -283,6 +283,7 @@ impl<'p> Machine<'p> {
                         }
                         Fault::eval(reason)
                     })
+                    .inspect_err(|f| self.raised_on_with(&fv, &[&k], f))
                     .map(|v| Callable::Val(v, ValueSource::Unknown));
             }
             Callable::Lambda {

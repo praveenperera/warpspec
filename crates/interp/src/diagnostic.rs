@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId};
+use warpspec_tlc_value::RuntimeClass;
 
 use crate::{
     CheckError,
@@ -137,17 +138,48 @@ fn is_scalar(v: &Value) -> bool {
     )
 }
 
-/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records
-/// and sets it builds, but a function it builds never keeps one
+/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records,
+/// sets and lazy functions it builds, while scalars and built `FcnRcdValue`s never receive one
 fn holds_no_source(v: &Value) -> bool {
+    match v.runtime_class() {
+        RuntimeClass::Bool | RuntimeClass::Int | RuntimeClass::String | RuntimeClass::Model => true,
+        RuntimeClass::FcnRcd => match v {
+            Value::Fun(kv, _) => kv
+                .iter()
+                .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
+            Value::Seq(xs, _) => xs.iter().all(holds_no_source),
+            Value::Rec(fs, _) => fs.iter().all(|(_, x)| holds_no_source(x)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether comparing or normalizing `v` as a secondary operand of an operation on an unsourced
+/// receiver cannot raise through any source held inside `v`
+fn compares_without_source(v: &Value) -> bool {
+    if !formats_without_source(v) || v.runtime_class() == RuntimeClass::FcnLambda {
+        return false;
+    }
     match v {
-        Value::Fun(kv, _) => kv
-            .iter()
-            .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
-        Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => {
-            false
-        }
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(compares_without_source),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| compares_without_source(x)),
+        Value::Fun(kv, _) => {
+            (v.insertion_order().is_none() || kv.iter().all(|(k, _)| holds_no_source(k)))
+                && kv
+                    .iter()
+                    .all(|(k, x)| compares_without_source(k) && compares_without_source(x))
+        }
+        Value::Lazy(l) => match &**l {
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+            Lazy::Seq(s) => compares_without_source(s),
+            Lazy::Unreduced(xs, _, Origin::Enum) if xs.len() <= 1 => {
+                xs.iter().all(compares_without_source)
+            }
+            _ => false,
+        },
+        Value::LazyFun(_) => false,
     }
 }
 
@@ -468,9 +500,10 @@ impl Machine<'_> {
     }
 
     /// Holds `fault`, raised by an operation on `receiver`, unless a frame inside the
-    /// operation already holds it: as raised where it is when `receiver` is a scalar, which
-    /// TLC's call-stack tool never gives a source, and as of unknown source otherwise, since
-    /// the value TLC holds may carry the source of the expression that built it
+    /// operation already holds it: as raised where it is when neither `receiver` nor its
+    /// parts can hold a source in TLC's call-stack tool (scalars and built `FcnRcdValue`s)
+    /// and every secondary operand in `formatted` can be formatted and compared without
+    /// raising through a source, and as of unknown source otherwise
     pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
         self.raised_on_with(receiver, &[], fault);
     }
@@ -480,14 +513,46 @@ impl Machine<'_> {
             return;
         }
         if let Ok(fault) = CheckError::raised(fault.clone()) {
-            let unknown = !matches!(
-                receiver,
-                Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
-            ) || !formatted.iter().all(|v| formats_without_source(v));
+            let unknown =
+                !holds_no_source(receiver) || !formatted.iter().all(|v| compares_without_source(v));
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, None, unknown)));
         }
+    }
+
+    /// Holds `fault`, raised by `EXCEPT` on `receiver` along `keys`: TLC's
+    /// `FcnRcdValue.takeExcept` compares `key.equals(domain[i])` with each key as receiver,
+    /// so an error stays unsourced only when neither `receiver` nor any key can hold a source
+    pub(crate) fn raised_on_except(&self, receiver: &Value, keys: &[Value], fault: &Fault) {
+        if self.calls.pass.get().is_none() || self.calls.failure.borrow().is_some() {
+            return;
+        }
+        if let Ok(fault) = CheckError::raised(fault.clone()) {
+            let unknown = !holds_no_source(receiver) || !keys.iter().all(holds_no_source);
+            self.calls
+                .failure
+                .replace(Some(self.capture(fault, None, unknown)));
+        }
+    }
+
+    /// Normalizes `v`, attributing any normalization error to `v`'s source provenance
+    pub(crate) fn normalize_diagnostic(
+        &self,
+        v: Value,
+        budget: crate::value::Budget<'_>,
+    ) -> R<Value> {
+        let unsourced = !self.in_diagnostic() || holds_no_source(&v);
+        v.normalized(budget).inspect_err(|f| {
+            if self.calls.pass.get().is_some()
+                && self.calls.failure.borrow().is_none()
+                && let Ok(fault) = CheckError::raised(f.clone())
+            {
+                self.calls
+                    .failure
+                    .replace(Some(self.capture(fault, None, !unsourced)));
+            }
+        })
     }
 
     fn capture(&self, fault: CheckError, source: Option<ExprId>, unknown_source: bool) -> Frozen {

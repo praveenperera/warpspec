@@ -24,7 +24,7 @@ use crate::check::verdict::Raised;
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::{ContinueCursor, Cursor};
 use crate::check::witness::words::{StateWords, replay_matches};
-use crate::check::witness::{RowStanding, mismatch, require};
+use crate::check::witness::{RowStanding, WitnessMismatch, check};
 
 pub(crate) struct Lookups {
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
@@ -47,19 +47,31 @@ impl Lookups {
             return Ok(());
         }
         let _deferred = m.defer_as(Deferral::Verification);
-        states
-            .iter()
-            .try_for_each(|state| require(first_invariant(m, props, St::Full(state))?.is_none()))
+        states.iter().try_for_each(|state| {
+            if let Some((index, _)) = first_invariant(m, props, St::Full(state))? {
+                return Err(WitnessMismatch::PassStateViolatesInvariant {
+                    invariant: props.invariants[index].name.clone(),
+                }
+                .into_fault());
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn verify(self, s: &Search<'_, '_, Claimed>) -> R<()> {
         if let Some(regs) = &self.registers {
-            require(*regs == *s.m.registers.values.borrow())?;
+            check(*regs == *s.m.registers.values.borrow(), || {
+                WitnessMismatch::RegistersMismatch
+            })?;
         }
         if let SeenInput::Supplied(seen) = self.seen {
-            require(
+            check(
                 seen.len() as u64 == s.stats.distinct
                     && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
+                || WitnessMismatch::SeenStatesMismatch {
+                    claimed: seen.len(),
+                    actual: s.stats.distinct,
+                },
             )?;
             *s.m.seen_states.borrow_mut() = seen;
         }
@@ -77,7 +89,10 @@ pub(in crate::check) enum ExpansionSource<'a> {
 impl<'a> ExpansionSource<'a> {
     pub(in crate::check) fn last_row(self) -> R<&'a claim::Expansion> {
         match self {
-            Self::History(h) => h.rows.last().ok_or_else(mismatch),
+            Self::History(h) => h
+                .rows
+                .last()
+                .ok_or_else(|| WitnessMismatch::EmptyExpansionHistory.into_fault()),
             Self::StopPath(sp) => Ok(&sp.last),
         }
     }
@@ -184,7 +199,7 @@ impl<'a> Terminal<'a> {
                     }),
                 }
             }
-            _ => Err(mismatch()),
+            _ => Err(WitnessMismatch::UnsupportedSearchExit.into_fault()),
         }
     }
 }
@@ -348,7 +363,9 @@ impl WireReplay {
                 seconds: 0.,
             },
             ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,
-            ClosingTotals::Unavailable => return Err(mismatch()),
+            ClosingTotals::Unavailable => {
+                return Err(WitnessMismatch::ClosingTotalsUnavailable.into_fault());
+            }
         };
         let mut w = Self {
             integers,
@@ -400,12 +417,29 @@ impl WireReplay {
             } => None,
         };
         if let SeenInput::Supplied(seen) = &lookups.seen {
-            require(seen.len() as u64 == w.expected.distinct)?;
+            check(seen.len() as u64 == w.expected.distinct, || {
+                WitnessMismatch::SuppliedSeenCount {
+                    seen: seen.len(),
+                    expected: w.expected.distinct,
+                }
+            })?;
             if let Some(h) = history {
-                require(!h.complete() || w.claim.discoveries().count() == seen.len())?;
+                if h.complete() {
+                    let discoveries = w.claim.discoveries().count();
+                    check(discoveries == seen.len(), || {
+                        WitnessMismatch::DiscoveryCountMismatch {
+                            discoveries,
+                            seen: seen.len(),
+                        }
+                    })?;
+                }
                 for (_, discovery) in w.claim.discoveries() {
-                    let candidate = discovery.candidate(h).ok_or_else(mismatch)?;
-                    require(seen.contains(&w.decode(&candidate.state)?))?;
+                    let candidate = discovery
+                        .candidate(h)
+                        .ok_or_else(|| WitnessMismatch::MissingDiscoveryCandidate.into_fault())?;
+                    check(seen.contains(&w.decode(&candidate.state)?), || {
+                        WitnessMismatch::DiscoveryMissingFromSeen
+                    })?;
                 }
             }
         }
@@ -413,12 +447,16 @@ impl WireReplay {
             && w.continued.is_none()
         {
             if let ClosingTotals::Bfs(t) = w.claim.unverified_totals() {
-                require(t.finished())?;
+                check(t.finished(), || WitnessMismatch::UnfinishedPassTotals)?;
             }
             let recorded = history.is_some();
             return Ok(BoundEvidence::Passed {
                 stats: w.stats(),
-                initial: w.expected.init.ok_or_else(mismatch)?.generated,
+                initial: w
+                    .expected
+                    .init
+                    .ok_or_else(|| WitnessMismatch::MissingInitialTotals.into_fault())?
+                    .generated,
                 lookups,
                 graph: recorded.then(|| Box::new(w)),
             });
@@ -429,7 +467,10 @@ impl WireReplay {
 
     /// Checks what the claim looked up against the search `s` that confirmed the rest of it
     pub(super) fn confirm_lookups(&self, s: &Search<'_, '_, Claimed>) -> R<()> {
-        let lookups = self.pending.take().ok_or_else(mismatch)?;
+        let lookups = self
+            .pending
+            .take()
+            .ok_or_else(|| WitnessMismatch::LookupsAlreadyConfirmed.into_fault())?;
         lookups.verify(s)
     }
 
@@ -530,7 +571,7 @@ impl WireReplay {
                 ..
             }
             | Terminal::SafetyTemporal { .. }
-            | Terminal::Cycle { .. } => Err(mismatch()),
+            | Terminal::Cycle { .. } => Err(WitnessMismatch::HistoryUnavailable.into_fault()),
         }
     }
 
@@ -544,7 +585,7 @@ impl WireReplay {
             Terminal::Pass(_)
             | Terminal::Init(_)
             | Terminal::SafetyTemporal { .. }
-            | Terminal::Cycle { .. } => Err(mismatch()),
+            | Terminal::Cycle { .. } => Err(WitnessMismatch::NotStoppedExpansion.into_fault()),
         }
     }
 
@@ -558,14 +599,21 @@ impl WireReplay {
         match self.claim.outcome() {
             Continue(ContinueExit::Finished { violations, .. }) => Ok(violations),
             Continue(ContinueExit::Interrupted { earlier, .. }) => Ok(earlier),
-            _ => Err(mismatch()),
+            _ => Err(WitnessMismatch::ContinueEventsUnavailable.into_fault()),
         }
     }
 
     pub(in crate::check) fn violation(&mut self, index: usize, name: &str) -> R<()> {
         use claim::{Event, InitialCheck, Predicate, SuccessorCheck};
-        let c = self.continued.as_ref().ok_or_else(mismatch)?;
-        let at = self.emitted.checked_sub(1).ok_or_else(mismatch)? as u64;
+        let c = self
+            .continued
+            .as_ref()
+            .ok_or_else(|| WitnessMismatch::UnexpectedContinuedViolation.into_fault())?;
+        let at = self
+            .emitted
+            .checked_sub(1)
+            .ok_or_else(|| WitnessMismatch::ViolationBeforeEmission.into_fault())?
+            as u64;
         let which = match self.events()?.get(c.events) {
             Some(Event::Initial {
                 ordinal,
@@ -586,10 +634,28 @@ impl WireReplay {
                         ..
                     },
             }) if row.checked_add(1) == Some(c.rows as u64) && *emission == at => which,
-            _ => return Err(mismatch()),
+            _ => {
+                return Err(WitnessMismatch::ContinuedViolationPosition {
+                    row: c.rows,
+                    emission: at,
+                    event: c.events,
+                }
+                .into_fault());
+            }
         };
-        require(which.index as usize == index && which.name.as_str() == name)?;
-        self.continued.as_mut().ok_or_else(mismatch)?.events += 1;
+        check(
+            which.index as usize == index && which.name.as_str() == name,
+            || WitnessMismatch::ContinuedViolationCheck {
+                expected_index: which.index as usize,
+                expected_name: which.name.as_str().to_owned(),
+                actual_index: index,
+                actual_name: name.to_owned(),
+            },
+        )?;
+        self.continued
+            .as_mut()
+            .ok_or_else(|| WitnessMismatch::UnexpectedContinuedViolation.into_fault())?
+            .events += 1;
         Ok(())
     }
 
@@ -598,7 +664,17 @@ impl WireReplay {
         Ok(if rows == 0 {
             h.roots.len()
         } else {
-            h.rows.get(rows - 1).ok_or_else(mismatch)?.emissions.len()
+            h.rows
+                .get(rows - 1)
+                .ok_or_else(|| {
+                    WitnessMismatch::MissingHistoryRow {
+                        row: rows - 1,
+                        total_rows: h.rows.len(),
+                    }
+                    .into_fault()
+                })?
+                .emissions
+                .len()
         })
     }
 
@@ -606,15 +682,27 @@ impl WireReplay {
         let Some(c) = &self.continued else {
             return Ok(());
         };
-        require(
-            self.emitted == self.row_len(c.rows)?
-                && self
-                    .history()?
-                    .rows
-                    .get(c.rows)
-                    .is_some_and(|r| r.parent == u64::from(parent)),
-        )?;
-        self.continued.as_mut().ok_or_else(mismatch)?.rows += 1;
+        let row = c.rows;
+        let expected_len = self.row_len(row)?;
+        check(self.emitted == expected_len, || {
+            WitnessMismatch::RowEmissionCount {
+                row,
+                expected: expected_len,
+                actual: self.emitted,
+            }
+        })?;
+        let expected_parent = self.history()?.rows.get(row).map(|r| r.parent);
+        check(expected_parent == Some(u64::from(parent)), || {
+            WitnessMismatch::RowParent {
+                row,
+                expected: expected_parent,
+                actual: u64::from(parent),
+            }
+        })?;
+        self.continued
+            .as_mut()
+            .ok_or_else(|| WitnessMismatch::UnexpectedContinuedViolation.into_fault())?
+            .rows += 1;
         self.emitted = 0;
         self.cursor = Cursor::default();
         Ok(())
@@ -624,16 +712,28 @@ impl WireReplay {
         let source = self.stopped_source()?;
         let row = source.last_row()?;
         let Some(emission) = row.emissions.get(self.emitted) else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::MissingRowEmission {
+                emission: self.emitted,
+                row_len: row.emissions.len(),
+            }
+            .into_fault());
         };
         let (discovery, prior) = match &emission.candidate.admission {
             &claim::Admission::Seen { discovery } => {
                 let ExpansionSource::History(history) = source else {
-                    return Err(mismatch());
+                    return Err(
+                        WitnessMismatch::SeenDiscoveryWithoutHistory { discovery }.into_fault()
+                    );
                 };
-                let id = usize::try_from(discovery).map_err(|_| mismatch())?;
-                let carried = self.claim.discovery(id).ok_or_else(mismatch)?;
-                let candidate = carried.candidate(history).ok_or_else(mismatch)?;
+                let id = usize::try_from(discovery)
+                    .map_err(|_| WitnessMismatch::InvalidDiscoveryId { discovery }.into_fault())?;
+                let carried = self
+                    .claim
+                    .discovery(id)
+                    .ok_or_else(|| WitnessMismatch::UnknownDiscovery { discovery }.into_fault())?;
+                let candidate = carried
+                    .candidate(history)
+                    .ok_or_else(|| WitnessMismatch::MissingDiscoveryCandidate.into_fault())?;
                 (discovery, &candidate.state)
             }
             claim::Admission::Visited => (0, &emission.candidate.state),
@@ -650,7 +750,8 @@ impl WireReplay {
     pub(in crate::check) fn standing(&self, at: u64, t: &List<Value>) -> R<RowStanding> {
         use claim::{ExpansionFault, Standing, SuccessorCheck};
         let row = self.last_row()?;
-        let at = usize::try_from(at).map_err(|_| mismatch())?;
+        let at = usize::try_from(at)
+            .map_err(|_| WitnessMismatch::StandingIndexOverflow { at }.into_fault())?;
         let same = |state: &[u64]| {
             if self.same_words(t.iter(), state)? {
                 return Ok(());
@@ -687,7 +788,7 @@ impl WireReplay {
             Standing::Visited {} => Ok(RowStanding::CheckedRepeat),
             Standing::New {} => Ok(RowStanding::New),
             // the replay found that the constraints keep it
-            Standing::Pruned {} => Err(mismatch()),
+            Standing::Pruned {} => Err(WitnessMismatch::PrunedStandingKept { at }.into_fault()),
         }
     }
 
@@ -702,12 +803,19 @@ impl WireReplay {
                 if self.continued.as_ref().is_some_and(|c| c.rows == 0)
                     && !matches!(self.terminal()?, Terminal::Init(_)) =>
             {
-                self.history()?
-                    .roots
-                    .get(self.emitted)
-                    .ok_or_else(mismatch)?
+                self.history()?.roots.get(self.emitted).ok_or_else(|| {
+                    WitnessMismatch::MissingInitialCandidate {
+                        ordinal: self.emitted,
+                    }
+                    .into_fault()
+                })?
             }
-            (Terminal::Init(i), None) => i.checked.get(self.emitted).ok_or_else(mismatch)?,
+            (Terminal::Init(i), None) => i.checked.get(self.emitted).ok_or_else(|| {
+                WitnessMismatch::MissingInitialCandidate {
+                    ordinal: self.emitted,
+                }
+                .into_fault()
+            })?,
             (
                 Terminal::Expansion { .. }
                 | Terminal::TemporalNext { .. }
@@ -717,33 +825,68 @@ impl WireReplay {
                 let row = match &self.continued {
                     Some(c) => {
                         let rows = &self.history()?.rows;
-                        c.rows.checked_sub(1).and_then(|i| rows.get(i))
+                        let row_idx = c.rows.checked_sub(1).ok_or_else(|| {
+                            WitnessMismatch::MissingExpansionRow { row: 0 }.into_fault()
+                        })?;
+                        rows.get(row_idx).ok_or_else(|| {
+                            WitnessMismatch::MissingExpansionRow { row: row_idx }.into_fault()
+                        })?
                     }
-                    None => Some(self.last_row()?),
-                }
-                .ok_or_else(mismatch)?;
-                let item = row.emissions.get(self.emitted).ok_or_else(mismatch)?;
+                    None => self.last_row()?,
+                };
+                let item = row.emissions.get(self.emitted).ok_or_else(|| {
+                    WitnessMismatch::MissingRowEmission {
+                        emission: self.emitted,
+                        row_len: row.emissions.len(),
+                    }
+                    .into_fault()
+                })?;
                 let mut cursor = Cursor(self.cursor.0);
-                require(cursor.matches(slot, &item.occurrence)?)?;
-                require(
-                    self.same_words(state.values(), &item.candidate.state)?
-                        && match &item.candidate.admission {
-                            claim::Admission::Seen { discovery } => {
-                                admission.repeats() == Some(*discovery)
-                            }
-                            claim::Admission::Visited => admission.is_repeat(),
-                            other => *other == admission,
-                        },
+                if let Err(actual_emission) = cursor.match_or_emission(slot, &item.occurrence)? {
+                    return Err(WitnessMismatch::OccurrenceMismatch {
+                        expected_action: item.occurrence.action,
+                        expected_emission: item.occurrence.emission,
+                        actual_action: slot,
+                        actual_emission,
+                    }
+                    .into_fault());
+                }
+                check(
+                    self.same_words(state.values(), &item.candidate.state)?,
+                    || WitnessMismatch::CandidateStateMismatch {
+                        emission: self.emitted,
+                    },
                 )?;
+                let admission_ok = match &item.candidate.admission {
+                    claim::Admission::Seen { discovery } => admission.repeats() == Some(*discovery),
+                    claim::Admission::Visited => admission.is_repeat(),
+                    other => *other == admission,
+                };
+                check(admission_ok, || {
+                    WitnessMismatch::CandidateAdmissionMismatch {
+                        emission: self.emitted,
+                        expected: item.candidate.admission.clone(),
+                        actual: admission,
+                    }
+                })?;
                 self.cursor = cursor;
                 self.emitted += 1;
                 return Ok(());
             }
-            _ => return Err(mismatch()),
+            _ => return Err(WitnessMismatch::UnexpectedCandidateStage { split }.into_fault()),
         };
-        require(
-            expected.admission == admission && self.same_words(state.values(), &expected.state)?,
-        )?;
+        check(expected.admission == admission, || {
+            WitnessMismatch::CandidateAdmissionMismatch {
+                emission: self.emitted,
+                expected: expected.admission.clone(),
+                actual: admission,
+            }
+        })?;
+        check(self.same_words(state.values(), &expected.state)?, || {
+            WitnessMismatch::CandidateStateMismatch {
+                emission: self.emitted,
+            }
+        })?;
         self.emitted += 1;
         Ok(())
     }
@@ -758,21 +901,32 @@ impl WireReplay {
             Terminal::Init(i) => {
                 let claim::InitFault::Check(claim::InitialCheck::View { fault }) = &i.failure
                 else {
-                    return Err(mismatch());
+                    return Err(
+                        WitnessMismatch::UnexpectedViewFailure { stage: "initial" }.into_fault()
+                    );
                 };
                 (*fault, 0)
             }
             Terminal::Expansion { failure, .. } => {
                 let claim::ExpansionFault::Check(claim::SuccessorCheck::View { fault }) = failure
                 else {
-                    return Err(mismatch());
+                    return Err(
+                        WitnessMismatch::UnexpectedViewFailure { stage: "successor" }.into_fault(),
+                    );
                 };
                 (*fault, warpspec_abi::GENERATED_SITE)
             }
-            _ => return Err(mismatch()),
+            _ => return Err(WitnessMismatch::UnexpectedViewFailure { stage: "other" }.into_fault()),
         };
-        require(
-            fault.site == site && Raised::of(error).and_then(Raised::claimed) == Some(fault.raised),
+        let actual_raised = Raised::of(error).and_then(Raised::claimed);
+        check(
+            fault.site == site && actual_raised == Some(fault.raised),
+            || WitnessMismatch::ViewFaultMismatch {
+                expected_site: site,
+                actual_site: fault.site,
+                expected_raised: fault.raised,
+                actual_raised,
+            },
         )?;
         self.candidate(state, split, claim::Admission::BeforeInsertion)?;
         self.view_failure = Some(fault.raised);
@@ -781,18 +935,25 @@ impl WireReplay {
 
     pub(in crate::check) fn generation(&mut self, split: Option<u64>) -> R<()> {
         let Terminal::Expansion { failure, .. } = self.terminal()? else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::UnexpectedGenerationFailure.into_fault());
         };
         let occurrence = match failure {
             claim::ExpansionFault::Next { occurrence, .. }
             | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
             | claim::ExpansionFault::Constraint { occurrence, .. } => occurrence.clone(),
-            _ => return Err(mismatch()),
+            _ => return Err(WitnessMismatch::UnexpectedGenerationFailure.into_fault()),
         };
-        require(
-            self.cursor
-                .matches(split.ok_or_else(mismatch)?, &occurrence)?,
-        )
+        let split = split.ok_or_else(|| WitnessMismatch::MissingGenerationSplit.into_fault())?;
+        if let Err(actual_emission) = self.cursor.match_or_emission(split, &occurrence)? {
+            return Err(WitnessMismatch::GenerationOccurrenceMismatch {
+                expected_action: occurrence.action,
+                expected_emission: occurrence.emission,
+                actual_action: split,
+                actual_emission,
+            }
+            .into_fault());
+        }
+        Ok(())
     }
 
     pub(super) fn same_words<'a>(

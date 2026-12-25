@@ -1,0 +1,169 @@
+//! Init evaluation error provenance: TLC never calls `setSource` on built `FcnRcdValue`s, so
+//! errors raised on scalars or built `FcnRcdValue`s whose keys and values hold no source stay
+//! nested (stopping on the failing initial state), while sourced values and `FcnLambdaValue`s
+//! remain untracked where Init has more states after the failure
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use warpspec_interp::{
+    InitTotals, IntegerPolicy, InvariantErrorAt, Limits, Options, Report, Stop, Verdict, check,
+};
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/interp/ sits under the repository root")
+        .to_path_buf()
+}
+
+fn check_regress(spec: &str, cfg: &str) -> Result<Report, Stop> {
+    let dir = repo().join("specs/regress");
+    let opts = Options {
+        integers: IntegerPolicy::Tlc32,
+        ..Options::default()
+    };
+    check(
+        &dir.join(format!("{spec}.tla")),
+        &dir.join(format!("{cfg}.cfg")),
+        &opts,
+        Limits::default(),
+    )
+}
+
+fn check_inline(name: &str, tla: &str, cfg: &str) -> Result<Report, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-interp-init-source-{name}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let spec_path = dir.join(format!("{name}.tla"));
+    let cfg_path = dir.join(format!("{name}.cfg"));
+    std::fs::write(&spec_path, tla).expect("write spec");
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let opts = Options {
+        integers: IntegerPolicy::Tlc32,
+        ..Options::default()
+    };
+    let result = check(&spec_path, &cfg_path, &opts, Limits::default());
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[test]
+fn built_fcn_rcd_init_errors_match_tlc_nested_totals() {
+    // Each model below was verified against tla2tools.jar: TLC throws a nested runtime
+    // exception (not FingerprintException) and stops on the failing initial state
+    for (spec, cfg, inv, generated, distinct) in [
+        ("MapApplyInv", "MapApplyInv", "Inv", 1, 1),
+        ("MapQuant", "MapQuantErr", "Err", 1, 1),
+        ("MapClash", "MapClashCmpKeys", "CmpKeys", 3, 3),
+        ("MapClash", "MapClashExceptKey", "ExceptKey", 3, 3),
+        ("MapClash", "MapClashCmpValues", "CmpValues", 3, 3),
+        ("MapTupleModel", "MapTupleModelTuple", "Tuple", 1, 1),
+        ("MapTypedSure", "MapTypedSure", "Inv", 1, 1),
+        ("MapTupleSource", "MapTupleSourceInterval", "Interval", 1, 1),
+    ] {
+        let report = check_regress(spec, cfg)
+            .unwrap_or_else(|e| panic!("{spec}/{cfg} should evaluate cleanly, got {e:?}"));
+        match &report.verdict {
+            Verdict::InvariantError {
+                invariant,
+                at: InvariantErrorAt::Initial(InitTotals::SoFar),
+                ..
+            } => assert_eq!(invariant, inv, "{spec}/{cfg}"),
+            other => panic!("{spec}/{cfg}: expected initial InvariantError(SoFar), got {other:?}"),
+        }
+        assert_eq!(
+            (report.stats.generated, report.stats.distinct),
+            (generated, distinct),
+            "{spec}/{cfg}"
+        );
+    }
+}
+
+#[test]
+fn built_interval_and_string_domain_functions_stay_unsourced() {
+    let cases = [
+        (
+            "IntervalDomainFcnApp",
+            "---- MODULE IntervalDomainFcnApp ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in 1..2 |-> 0] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f[3] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "StringDomainFcnApp",
+            "---- MODULE StringDomainFcnApp ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in {\"a\"} |-> 1] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f[\"b\"] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+    ];
+    for (name, tla, cfg) in cases {
+        let report = check_inline(name, tla, cfg)
+            .unwrap_or_else(|e| panic!("{name} should evaluate cleanly, got {e:?}"));
+        assert!(
+            matches!(
+                &report.verdict,
+                Verdict::InvariantError {
+                    invariant,
+                    at: InvariantErrorAt::Initial(InitTotals::SoFar),
+                    ..
+                } if invariant == "Inv"
+            ),
+            "{name}: {:?}",
+            report.verdict
+        );
+        assert_eq!(
+            (report.stats.generated, report.stats.distinct),
+            (1, 1),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
+    // Each of the first four cases throws FingerprintException in TLC (counting past the failing
+    // state to 2 generated) because a tuple or set inside the function or operand carries a
+    // source; the last case stays conservatively refused for unbuilt FcnLambdaValue domains
+    let cases = [
+        (
+            "FunExceptBadRhs",
+            "---- MODULE FunExceptBadRhs ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in {0} |-> 1] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == [f EXCEPT ![0] = {1, \"a\"}] = f\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "FunExceptTupleKey",
+            "---- MODULE FunExceptTupleKey ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in {<<0>>} |-> 1] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == [f EXCEPT ![1] = 2] = f\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "FunTupleValEq",
+            "---- MODULE FunTupleValEq ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in {0} |-> <<0>>] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f = [i \\in {0} |-> 1]\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "FunEqUnsortedSet",
+            "---- MODULE FunEqUnsortedSet ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [i \\in {0} |-> 1] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f = {1, \"a\"}\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "UnbuiltFcnLambdaEq",
+            "---- MODULE UnbuiltFcnLambdaEq ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [s \\in SUBSET {1} |-> 0] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f = 1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+    ];
+    for (name, tla, cfg) in cases {
+        let res = check_inline(name, tla, cfg);
+        assert!(
+            matches!(
+                res,
+                Err(Stop::Unsupported(ref msg)) if msg.contains("whose source the interpreter does not track")
+            ),
+            "{name}: expected UnknownSource refusal, got {res:?}"
+        );
+    }
+}

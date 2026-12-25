@@ -28,7 +28,7 @@ use crate::check::verdict::{
     CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
     InvariantErrorAt, PropertyKind, Raised, Verdict,
 };
-use crate::check::witness::{Evidence, mismatch};
+use crate::check::witness::{Evidence, WitnessMismatch};
 
 pub(in crate::check) enum InitReplay {
     Evaluation(TlcError),
@@ -364,7 +364,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let states = all.states();
             pass.generated = states.len() as u64;
             for (values, _) in states {
-                let t = Succ::complete(&values).ok_or_else(mismatch)?;
+                let t = Succ::complete(&values)
+                    .ok_or_else(|| WitnessMismatch::IncompleteBatchInitState.into_fault())?;
                 if !self.second_pass_state(pass, cause, t, level)? {
                     break;
                 }
