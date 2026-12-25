@@ -1935,3 +1935,217 @@ Next == LET sm == Small(x) IN
     )
     .compiles(End::Pass, (8, 20, 2));
 }
+
+/// LET and lazy operator arguments must not reuse cached evaluations across Demand, Raising,
+/// Mode, or primed-assignment boundaries
+#[test]
+fn local_name_cache_respects_demand_raising_mode_and_primed_boundaries() {
+    // Demand::Value (yielding a variant Bool|Int) must not be reused as Demand::Truth
+    case(
+        "LetDemandValueThenTruth",
+        r#"EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x \in {0, 1}
+Next == x' = 1 - x
+Inv ==
+    LET p == IF x = 0 THEN TRUE ELSE 1
+    IN Len(<<p>>) = 1 /\ (x = 0 => p)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 4, 1));
+
+    // LET evaluated across Mode::Next and Mode::Primed in the same scope must not alias
+    // `cur` with `cur'` (reusing the Mode::Next value would set y' = 2 and violate Inv)
+    case(
+        "LetNextAndPrimedModeDistinct",
+        r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next ==
+    LET cur == x
+    IN /\ x' = 1 - x
+       /\ y' = IF cur = 0 /\ cur' = 1 THEN 1 ELSE 2
+Inv == (x = 1 => y = 1) /\ (x = 0 => y \in {0, 2})"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+
+    // LET evaluated across Raising::Own and Raising::Entry and Mode::Next / Mode::Primed
+    case(
+        "LetAcrossRaisingAndMode",
+        r#"EXTENDS Integers
+VARIABLES x, y
+Init == x = 1 /\ y = 0
+Next ==
+    LET cur == x
+    IN /\ x' = 0
+       /\ y' = IF cur = 1 /\ cur' = 0 THEN 1 ELSE 2
+Inv ==
+    LET q == 1 \div x
+        f == [i \in {1} |-> q]
+    IN q = 1 /\ f = [i \in {1} |-> 1]"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+
+    // Unprimed LET reused across 16 primed assignments alongside a sibling primed LET in the
+    // same LET group must compile cleanly and keep exact parity with TLC
+    case(
+        "UnprimedLetSixteenAssignsParity",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES s, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, chk
+Init ==
+    /\ s \in SUBSET (1..3)
+    /\ v0 = 0 /\ v1 = 0 /\ v2 = 0 /\ v3 = 0
+    /\ v4 = 0 /\ v5 = 0 /\ v6 = 0 /\ v7 = 0
+    /\ v8 = 0 /\ v9 = 0 /\ v10 = 0 /\ v11 = 0
+    /\ v12 = 0 /\ v13 = 0 /\ v14 = 0 /\ v15 = 0
+    /\ chk = 0
+Next ==
+    LET m == Cardinality({k \in s : k % 2 = 1})
+           + Cardinality({k \in s : k >= 2})
+           + Cardinality(s)
+        ok == m <= 10
+        after_v0 == v0' + 1
+    IN /\ ok
+       /\ s' = s
+       /\ v0' = IF ok THEN m ELSE 0
+       /\ v1' = m /\ v2' = m /\ v3' = m
+       /\ v4' = m /\ v5' = m /\ v6' = m /\ v7' = m
+       /\ v8' = m /\ v9' = m /\ v10' = m /\ v11' = m
+       /\ v12' = m /\ v13' = m /\ v14' = m /\ v15' = m
+       /\ chk' = after_v0
+Inv == v0 = v15 /\ (v0 = 0 \/ chk = v0 + 1)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (16, 24, 2));
+
+    // Raising::Entry before Raising::Own on the same LET in one scope
+    case(
+        "LetEntryBeforeOwnRaising",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = 1 - x
+Inv ==
+    LET q == 4 \div (x + 1)
+        f == [i \in {1} |-> q]
+    IN f = [i \in {1} |-> q] /\ q > 0"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+
+    // Lazy operator argument reused across primed variable assignments
+    case(
+        "LazyArgAcrossPrimedAssignments",
+        r#"EXTENDS Naturals
+VARIABLES x, y, z
+Step(e) ==
+    /\ x' = IF x = 0 THEN 1 ELSE 0
+    /\ (x = 0 => e = 1)
+    /\ y' = x' + 1
+    /\ z' = e + y'
+Init == x = 0 /\ y = 0 /\ z = 0
+Next == Step(IF x' = 1 THEN 1 ELSE y')"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+
+    // Nested quantifier with shadowed binder over DOMAIN f[p] and interleaved operator calls
+    case(
+        "ShadowedDomainOfParity",
+        r#"EXTENDS Naturals
+VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == \E p \in 1..2, i \in 1..2 :
+            f' = [f EXCEPT ![p][i] = IF @ < 2 THEN @ + 1 ELSE 0]
+Check(k, v) == k = 1 => v <= 1
+Keep == \A p \in 1..2 : \A i \in DOMAIN f[p] : \A q \in {1} : Check(q, f[q][i])
+TypeOK == f \in [1..2 -> [1..2 -> 0..2]]"#,
+        "CONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (36, 145, 7));
+
+    // LET RECURSIVE that reads a primed variable must track that primed read dynamically
+    case(
+        "LetRecursivePrimedParity",
+        r#"EXTENDS Naturals
+VARIABLES x, y, z
+Red(k) ==
+    LET RECURSIVE it(_)
+        it(n) == IF n = 0 THEN x' ELSE it(n - 1) + 1
+    IN it(k)
+Init == x = 0 /\ y = 0 /\ z = 0
+Next ==
+    LET r == Red(5)
+    IN \/ (x' = 1 /\ y' = r /\ z' = r + 1)
+       \/ (x' = 2 /\ y' = r /\ z' = r + 2)
+Inv == (x = 1 => y = 6 /\ z = 7) /\ (x = 2 => y = 7 /\ z = 9)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 7, 2));
+
+    // Nested operator calls passing primed arguments through a LET must track primed reads
+    case(
+        "NestedOpPrimedLetParity",
+        r#"EXTENDS Naturals
+VARIABLES x, y
+Inner(a) == LET d == a + 1 IN d + d
+Outer(e) == Inner(e)
+Init == x = 0 /\ y = 0
+Next == x' = (x + 1) % 4 /\ y' = Outer(Outer(x'))
+Inv == y = 0 \/ y = 4 * x + 6"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (5, 6, 5));
+
+    // Nested LET hitting a cached primed LET and dynamic IF catching an unassigned primed read
+    // inside a LET must propagate both primed slots and `changing` sensitivity
+    case(
+        "NestedLetDynamicIfPrimedParity",
+        r#"EXTENDS Naturals
+VARIABLES flag, y, z
+Init == flag = TRUE /\ y = 0 /\ z = 0
+Next ==
+    LET inner == y' + 1
+        outer == IF flag THEN 10 ELSE inner
+        wrap == outer + 1
+    IN /\ flag' = ~flag
+       /\ \/ (flag /\ wrap = 11 /\ y' = 5 /\ z' = wrap)
+          \/ (~flag /\ y' = 5 /\ z' = wrap)
+Inv == (flag = FALSE => z = 11) /\ (flag = TRUE => z \in {0, 7})"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+
+    // Dynamic IF catching an unassigned primed read inside a LET before and inside
+    // ENABLED <<...>>_v must distinguish `changing = false` vs `changing = true`
+    case(
+        "LetEnabledChangingSensitivity",
+        r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Inv == ENABLED (
+    LET inner == y + 1
+        outer == IF x = 0 THEN 10 ELSE inner
+    IN <<x' = 1 - x /\ outer' = 10>>_outer
+)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+
+    // ENABLED inside a LET must isolate its witness primed reads from the enclosing LET
+    case(
+        "EnabledInsideLetParity",
+        r#"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Inv ==
+    LET en == ENABLED (x < 2 /\ x' = x + 1)
+    IN en = (x < 2) /\ (en \/ x = 2)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+}

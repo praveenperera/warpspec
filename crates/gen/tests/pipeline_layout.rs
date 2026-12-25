@@ -534,3 +534,365 @@ Next == \E v \in {0, 1} : r' = IF v = 0 THEN r ELSE [a |-> r.a + 2147483647]"#,
         assert!(!first.is_empty(), "{name}: expected decoded initial state");
     }
 }
+
+#[test]
+fn nested_and_comma_quantifiers_with_operator_calls_preserve_binder_identity() {
+    // an inner quantifier over a different variable `q` must not alias `DOMAIN f[p]` from an
+    // outer quantifier even when both binders have identical slot shapes (1..2)
+    let shadowed_domain = Fixture::load(
+        "ShadowedDomainOf",
+        r#"---- MODULE ShadowedDomainOf ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == \E p \in 1..2, i \in 1..2 :
+            f' = [f EXCEPT ![p][i] = IF @ < 9 THEN @ + 1 ELSE 0]
+Inv == \A p \in 1..2 : \A i \in DOMAIN f[p] : \A q \in {1} : f[q][i] <= 5
+TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Inv\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_shadow = shadowed_domain
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    // 2x2 Seq of 0..9 needs 4 bits per entry (22 bits total); wrongly narrowing f[2] would shrink
+    // the shared element width below 4 bits
+    assert!(
+        f_shadow.bit_width.bits() >= 20,
+        "f[2] must keep 0..9, not narrow through shadowed q in DOMAIN f[p]: {:?}",
+        f_shadow.repr
+    );
+
+    // comma-separated quantifiers interleaved with operator calls of identical slot shape must
+    // keep distinct binder frames so an operator parameter cannot alias a quantified variable
+    let interleaved = Fixture::load(
+        "CommaQuantOpCall",
+        r#"---- MODULE CommaQuantOpCall ----
+EXTENDS Naturals
+VARIABLE clock
+Init == clock = [p \in 1..3 |-> 0]
+Next == \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+CheckOne(k) == clock[k] <= 5
+Keep == \A a \in 1..3, b \in 1..3 : (a = 1 => CheckOne(a)) /\ (b = 1 => CheckOne(b))
+TypeOK == clock \in [1..3 -> 0..9]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let clock_var = interleaved
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "clock")
+        .unwrap();
+    // clock[2] and clock[3] still reach 9 (4 bits each), plus clock[1] <= 5 (3 bits) => >= 11
+    assert!(
+        clock_var.bit_width.bits() >= 11,
+        "clock[2..3] must keep 0..9 across comma quantifiers and operator calls: {:?}",
+        clock_var.repr
+    );
+
+    // positive scope-aware same_place: when inner quantifier uses the SAME outer binder `p`
+    // in `DOMAIN f[p]` and `f[p][i] <= 5`, every entry narrows to 3-bit ints (0..6 after +1
+    // before CONSTRAINT), strictly narrower than the shadowed case above (4-bit ints, 0..9)
+    let scoped_narrow = Fixture::load(
+        "ScopedDomainOfNarrow",
+        r#"---- MODULE ScopedDomainOfNarrow ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == \E p \in 1..2, i \in 1..2 :
+            f' = [f EXCEPT ![p][i] = IF @ < 9 THEN @ + 1 ELSE 0]
+Inv == \A p \in 1..2 : \A i \in DOMAIN f[p] : f[p][i] <= 5
+TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Inv\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_narrow = scoped_narrow
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    assert!(
+        f_narrow.bit_width.bits() < f_shadow.bit_width.bits(),
+        "f must narrow strictly more when inner DOMAIN f[p] refers to the same outer p ({} bits) than when shadowed by q ({} bits): narrow={:?}, shadow={:?}",
+        f_narrow.bit_width.bits(),
+        f_shadow.bit_width.bits(),
+        f_narrow.repr,
+        f_shadow.repr
+    );
+}
+
+#[test]
+fn unprimed_let_reused_across_sixteen_primed_assignments_compiles_compactly() {
+    // an expensive unprimed LET referenced across 16 primed assignments (and alongside a
+    // sibling primed LET) must stay cached across every assignment instead of recompiling
+    let two_assigns = Fixture::load(
+        "UnprimedLetTwoAssigns",
+        r#"---- MODULE UnprimedLetTwoAssigns ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s1, s2, s3, v0, v1, chk
+Init ==
+    /\ s1 \in SUBSET (1..3)
+    /\ s2 \in SUBSET (1..3)
+    /\ s3 \in SUBSET (1..3)
+    /\ v0 = 0 /\ v1 = 0 /\ chk = 0
+Next ==
+    LET m == Cardinality({k \in s1 : k % 2 = 1})
+           + Cardinality({k \in s2 : k >= 2})
+           + Cardinality({k \in s3 : k \in s1 \/ k \in s2})
+           + Cardinality(s1 \cup s2)
+           + Cardinality(s2 \cap s3)
+        ok == m <= 12
+        next_chk == v0' + 1
+    IN /\ ok
+       /\ s1' = s1 /\ s2' = s2 /\ s3' = s3
+       /\ v0' = IF ok THEN m ELSE 0
+       /\ v1' = m
+       /\ chk' = next_chk
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let sixteen_assigns = Fixture::load(
+        "UnprimedLetSixteenAssigns",
+        r#"---- MODULE UnprimedLetSixteenAssigns ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s1, s2, s3, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, chk
+Init ==
+    /\ s1 \in SUBSET (1..3)
+    /\ s2 \in SUBSET (1..3)
+    /\ s3 \in SUBSET (1..3)
+    /\ v0 = 0 /\ v1 = 0 /\ v2 = 0 /\ v3 = 0
+    /\ v4 = 0 /\ v5 = 0 /\ v6 = 0 /\ v7 = 0
+    /\ v8 = 0 /\ v9 = 0 /\ v10 = 0 /\ v11 = 0
+    /\ v12 = 0 /\ v13 = 0 /\ v14 = 0 /\ v15 = 0
+    /\ chk = 0
+Next ==
+    LET m == Cardinality({k \in s1 : k % 2 = 1})
+           + Cardinality({k \in s2 : k >= 2})
+           + Cardinality({k \in s3 : k \in s1 \/ k \in s2})
+           + Cardinality(s1 \cup s2)
+           + Cardinality(s2 \cap s3)
+        ok == m <= 12
+        next_chk == v0' + 1
+    IN /\ ok
+       /\ s1' = s1 /\ s2' = s2 /\ s3' = s3
+       /\ v0' = IF ok THEN m ELSE 0
+       /\ v1' = m /\ v2' = m /\ v3' = m
+       /\ v4' = m /\ v5' = m /\ v6' = m /\ v7' = m
+       /\ v8' = m /\ v9' = m /\ v10' = m /\ v11' = m
+       /\ v12' = m /\ v13' = m /\ v14' = m /\ v15' = m
+       /\ chk' = next_chk
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let lir2 = format!("{:?}", two_assigns.lir().unwrap()).len();
+    let lir16 = format!("{:?}", sixteen_assigns.lir().unwrap()).len();
+    assert!(
+        lir16 < lir2 * 3,
+        "16-assignment unprimed LET should reuse cached m instead of recompiling: lir16={lir16}, lir2={lir2}"
+    );
+}
+
+#[test]
+fn six_operator_chain_and_member_shape_let_stay_compact() {
+    // a 6-level operator DAG with small LETs calling Cardinality across 16 assignments must
+    // stay cached across primed assignments without recomputing the chain
+    let make_chain = |name: &str, vars: &str, init_vars: &str, assign_vars: &str| {
+        format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s1, s2, {vars}
+L0(a, b) == LET c == Cardinality({{k \in a : k % 2 = 1}}) + Cardinality(b) IN c + c
+L1(a, b) == LET x == L0(a, b)
+                y == L0(b, a)
+            IN x + y + x
+L2(a, b) == LET x == L1(a, b)
+                y == L1(b, a)
+            IN x + y + x
+L3(a, b) == LET x == L2(a, b)
+                y == L2(b, a)
+            IN x + y + x
+L4(a, b) == LET x == L3(a, b)
+                y == L3(b, a)
+            IN x + y + x
+L5(a, b) == LET x == L4(a, b)
+                y == L4(b, a)
+            IN x + y + x
+Init == s1 \in SUBSET (1..3) /\ s2 \in SUBSET (1..3) /\ {init_vars}
+Next ==
+    LET m == L5(s1, s2)
+    IN /\ s1' = s1 /\ s2' = s2
+       /\ {assign_vars}
+====
+"#
+        )
+    };
+    let chain2 = Fixture::load(
+        "OpChainTwo",
+        &make_chain(
+            "OpChainTwo",
+            "v0, v1",
+            r"v0 = 0 /\ v1 = 0",
+            r"v0' = m /\ v1' = m",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let chain16 = Fixture::load(
+        "OpChainSixteen",
+        &make_chain(
+            "OpChainSixteen",
+            "v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15",
+            "v0 = 0 /\\ v1 = 0 /\\ v2 = 0 /\\ v3 = 0 /\\ v4 = 0 /\\ v5 = 0 /\\ v6 = 0 /\\ v7 = 0 /\\ v8 = 0 /\\ v9 = 0 /\\ v10 = 0 /\\ v11 = 0 /\\ v12 = 0 /\\ v13 = 0 /\\ v14 = 0 /\\ v15 = 0",
+            "v0' = m /\\ v1' = m /\\ v2' = m /\\ v3' = m /\\ v4' = m /\\ v5' = m /\\ v6' = m /\\ v7' = m /\\ v8' = m /\\ v9' = m /\\ v10' = m /\\ v11' = m /\\ v12' = m /\\ v13' = m /\\ v14' = m /\\ v15' = m",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let chain2_len = format!("{:?}", chain2.lir().unwrap()).len();
+    let chain16_len = format!("{:?}", chain16.lir().unwrap()).len();
+    assert!(
+        chain16_len < chain2_len * 3,
+        "6-operator chain LET must stay cached across 16 assignments: chain16={chain16_len}, chain2={chain2_len}"
+    );
+
+    // a LET inside a record-set membership test (`member_shape`) must receive a tracked
+    // FrameId so sibling fields reuse the evaluated set instead of recomputing it
+    let shared_let = Fixture::load(
+        "MemberShapeSharedLet",
+        r#"---- MODULE MemberShapeSharedLet ----
+EXTENDS Naturals
+VARIABLES s, r
+Init == s \in SUBSET (1..4) /\ r = [a |-> <<1, 2>>, b |-> <<1, 2>>, c |-> <<1, 2>>, d |-> <<1, 2>>]
+Next == s' = s /\ r' = r
+Inv == r \in LET D == {<<k, k + 1>> : k \in s}
+             IN [a : D \cup {<<1, 2>>}, b : D \cup {<<2, 3>>}, c : D \cup {<<3, 4>>}, d : D \cup {<<4, 5>>}]
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let inlined = Fixture::load(
+        "MemberShapeInlined",
+        r#"---- MODULE MemberShapeInlined ----
+EXTENDS Naturals
+VARIABLES s, r
+Init == s \in SUBSET (1..4) /\ r = [a |-> <<1, 2>>, b |-> <<1, 2>>, c |-> <<1, 2>>, d |-> <<1, 2>>]
+Next == s' = s /\ r' = r
+Inv == r \in [
+    a : {<<k, k + 1>> : k \in s} \cup {<<1, 2>>},
+    b : {<<k, k + 1>> : k \in s} \cup {<<2, 3>>},
+    c : {<<k, k + 1>> : k \in s} \cup {<<3, 4>>},
+    d : {<<k, k + 1>> : k \in s} \cup {<<4, 5>>}
+]
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let shared_len = format!("{:?}", shared_let.lir().unwrap()).len();
+    let inlined_len = format!("{:?}", inlined.lir().unwrap()).len();
+    assert!(
+        shared_len < inlined_len,
+        "member_shape LET frame must cache D across record-set fields: shared={shared_len}, inlined={inlined_len}"
+    );
+}
+
+#[test]
+fn let_recursive_unprimed_reused_across_twenty_assignments_stays_compact() {
+    // a deeply nested LET RECURSIVE calling Cardinality on unprimed state must stay cached
+    // across 20 primed assignments instead of hitting any static recursion cutoff
+    let make_rec = |name: &str, vars: &str, init_vars: &str, assign_vars: &str| {
+        format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s, {vars}
+Red(k) ==
+    LET RECURSIVE it(_)
+        it(n) == IF n = 0 THEN 0
+                 ELSE it(n - 1) + Cardinality({{i \in s : i <= n}})
+    IN it(k)
+Init == s \in SUBSET (1..4) /\ {init_vars}
+Next ==
+    LET m == Red(8)
+    IN /\ s' = s
+       /\ {assign_vars}
+====
+"#
+        )
+    };
+    let rec2 = Fixture::load(
+        "LetRecTwo",
+        &make_rec(
+            "LetRecTwo",
+            "v0, v1",
+            r"v0 = 0 /\ v1 = 0",
+            r"v0' = m /\ v1' = m",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let rec20_vars = (0..20)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rec20_init = (0..20)
+        .map(|i| format!("v{i} = 0"))
+        .collect::<Vec<_>>()
+        .join(" /\\ ");
+    let rec20_assign = (0..20)
+        .map(|i| format!("v{i}' = m"))
+        .collect::<Vec<_>>()
+        .join(" /\\ ");
+    let rec20 = Fixture::load(
+        "LetRecTwenty",
+        &make_rec("LetRecTwenty", &rec20_vars, &rec20_init, &rec20_assign),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let rec2_len = format!("{:?}", rec2.lir().unwrap()).len();
+    let rec20_len = format!("{:?}", rec20.lir().unwrap()).len();
+    assert!(
+        rec20_len < rec2_len * 3,
+        "LET RECURSIVE unprimed LET must stay cached across 20 assignments: rec20={rec20_len}, rec2={rec2_len}"
+    );
+}

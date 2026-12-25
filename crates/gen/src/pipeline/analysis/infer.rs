@@ -45,15 +45,55 @@ const EXACT_DEPTH: u32 = 24;
 const MAX_DEPTH: u32 = 64;
 
 /// The place of a frame of local names in [`Infer::frames`]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EnvId(u32);
+
+/// The lexical site that opened a frame of local names, so distinct binders can never alias
+/// in [`Infer::env_ids`] even when their parent environment and slot keys match
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BinderSite {
+    Root,
+    Capture(usize, usize),
+    Quant(ExprId, u32),
+    Let(ExprId),
+    Call(OpId),
+    LetCall(ExprId),
+    Lambda(ExprId),
+    FuncCons(ExprId, u32),
+    SetFilter(ExprId),
+    SetMap(ExprId, u32),
+    Choose(ExprId),
+    ExceptAt(ExprId, u32),
+}
+
+/// An expression paired with the lexical environment its free local slots refer to
+#[derive(Clone, Copy)]
+struct Scoped<'a> {
+    expr: &'a Expr,
+    env: EnvId,
+}
+
+impl PartialEq for Scoped<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr.id() == other.expr.id() && self.env == other.env
+    }
+}
+
+impl Eq for Scoped<'_> {}
+
+impl std::hash::Hash for Scoped<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.expr.id().hash(state);
+        self.env.hash(state);
+    }
+}
 
 /// What a local name stands for
 #[derive(Clone)]
 enum Slot<'a> {
     Shape(ShapeId),
     /// An argument that reads a next state, read again at each use
-    Lazy(&'a Expr, EnvId),
+    Lazy(Scoped<'a>),
     Let(&'a LetDef),
     Op(Callee<'a>),
 }
@@ -75,6 +115,7 @@ enum SlotKey {
 }
 
 struct Frame<'a> {
+    site: BinderSite,
     slots: Rc<[Slot<'a>]>,
     next: EnvId,
 }
@@ -94,7 +135,7 @@ struct Cx {
 enum UnivDomain<'a> {
     Set(Vec<CanonValue>),
     IntRange(i64, i64),
-    DomainOf(&'a Expr),
+    DomainOf(Scoped<'a>),
 }
 
 #[derive(Clone)]
@@ -112,7 +153,7 @@ pub(super) struct Infer<'a, 'c> {
     /// The stop the control asked for, after which every result is thrown away
     halted: Option<Halt>,
     frames: Vec<Frame<'a>>,
-    env_ids: HashMap<(EnvId, Option<ExprId>, Vec<SlotKey>), EnvId>,
+    env_ids: HashMap<(EnvId, BinderSite, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
     acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
@@ -141,6 +182,7 @@ pub(super) fn infer<'a>(
         control,
         halted: None,
         frames: vec![Frame {
+            site: BinderSite::Root,
             slots: Rc::new([]),
             next: ROOT,
         }],
@@ -221,8 +263,11 @@ impl<'a> Infer<'a, '_> {
         };
         let first = self.act(search.init, start).unwrap_or(none);
         let first_kept = self.kept(first, none);
-        let actions: Vec<(&'a Expr, EnvId)> = (search.actions.iter())
-            .map(|a| (a.root.expr, self.captured(&a.frames)))
+        let actions: Vec<Scoped<'a>> = (search.actions.iter().enumerate())
+            .map(|(action_idx, a)| Scoped {
+                expr: a.root.expr,
+                env: self.captured(action_idx, &a.frames),
+            })
             .collect();
         let (mut all, mut kept) = (first, first_kept);
         let mut exact = first;
@@ -253,16 +298,16 @@ impl<'a> Infer<'a, '_> {
         (all, exact)
     }
 
-    fn round(&mut self, actions: &[(&'a Expr, EnvId)], now: ShapeId, none: ShapeId) -> ShapeId {
+    fn round(&mut self, actions: &[Scoped<'a>], now: ShapeId, none: ShapeId) -> ShapeId {
         let mut made = none;
-        for (e, env) in actions {
+        for action in actions {
             let cx = Cx {
-                env: *env,
+                env: action.env,
                 now,
                 next: none,
                 init: false,
             };
-            if let Some(next) = self.act(e, cx) {
+            if let Some(next) = self.act(action.expr, cx) {
                 made = self.join_states(made, next);
             }
         }
@@ -375,49 +420,52 @@ impl<'a> Infer<'a, '_> {
 
     // names
 
-    fn push(&mut self, next: EnvId, slots: Vec<Slot<'a>>) -> EnvId {
-        self.push_tagged(next, None, slots)
-    }
-
-    fn push_tagged(&mut self, next: EnvId, tag: Option<ExprId>, slots: Vec<Slot<'a>>) -> EnvId {
+    fn push(&mut self, next: EnvId, site: BinderSite, slots: Vec<Slot<'a>>) -> EnvId {
         let keys: Vec<SlotKey> = slots
             .iter()
             .map(|s| match s {
                 Slot::Shape(id) => SlotKey::Shape(*id),
-                Slot::Lazy(e, env) => SlotKey::Expr(e.id(), *env),
+                Slot::Lazy(scoped) => SlotKey::Expr(scoped.expr.id(), scoped.env),
                 Slot::Let(d) => SlotKey::Let(d.body.id()),
                 Slot::Op(Callee::Global(op)) => SlotKey::Global(*op),
                 Slot::Op(Callee::Lambda(l, env)) => SlotKey::Expr(l.body.id(), *env),
                 Slot::Op(Callee::Let(d, env)) => SlotKey::Expr(d.body.id(), *env),
             })
             .collect();
-        if let Some(id) = self.env_ids.get(&(next, tag, keys.clone())) {
+        if let Some(id) = self.env_ids.get(&(next, site, keys.clone())) {
             return *id;
         }
         let id = EnvId(u32::try_from(self.frames.len()).unwrap_or(ROOT.0));
         self.frames.push(Frame {
+            site,
             slots: slots.into(),
             next,
         });
-        self.env_ids.insert((next, tag, keys), id);
+        self.env_ids.insert((next, site, keys), id);
         id
     }
 
-    fn let_frame(&mut self, g: &'a LetGroup, env: EnvId) -> EnvId {
-        self.push(env, g.defs.iter().map(Slot::Let).collect())
+    fn let_frame(&mut self, g: &'a LetGroup, env: EnvId, site: BinderSite) -> EnvId {
+        self.push(env, site, g.defs.iter().map(Slot::Let).collect())
     }
 
-    fn captured(&mut self, frames: &[Capture<'a>]) -> EnvId {
-        frames.iter().fold(ROOT, |env, frame| match frame {
-            Capture::Values(vs) => {
-                let slots = vs
-                    .iter()
-                    .map(|v| Slot::Shape(self.s.value((*v).clone())))
-                    .collect();
-                self.push(env, slots)
-            }
-            Capture::Definitions(g) => self.let_frame(g, env),
-        })
+    fn captured(&mut self, action_idx: usize, frames: &[Capture<'a>]) -> EnvId {
+        frames
+            .iter()
+            .enumerate()
+            .fold(ROOT, |env, (frame_idx, frame)| {
+                let site = BinderSite::Capture(action_idx, frame_idx);
+                match frame {
+                    Capture::Values(vs) => {
+                        let slots = vs
+                            .iter()
+                            .map(|v| Slot::Shape(self.s.value((*v).clone())))
+                            .collect();
+                        self.push(env, site, slots)
+                    }
+                    Capture::Definitions(g) => self.let_frame(g, env, site),
+                }
+            })
     }
 
     fn lookup(&self, env: EnvId, slot: LocalSlot) -> Option<(Slot<'a>, EnvId)> {
@@ -434,17 +482,17 @@ impl<'a> Infer<'a, '_> {
         let Some(frame) = self.frames.get(env.0 as usize) else {
             return env;
         };
-        let (mut slots, next) = (frame.slots.to_vec(), frame.next);
+        let (site, mut slots, next) = (frame.site, frame.slots.to_vec(), frame.next);
         match slot.depth.checked_sub(1) {
             Some(depth) => {
                 let next = self.replaced(next, LocalSlot { depth, ..slot }, shape);
-                self.push(next, slots)
+                self.push(next, site, slots)
             }
             None => {
                 if let Some(at) = slots.get_mut(slot.idx as usize) {
                     *at = Slot::Shape(shape);
                 }
-                self.push(next, slots)
+                self.push(next, site, slots)
             }
         }
     }
@@ -456,7 +504,7 @@ impl<'a> Infer<'a, '_> {
             ExprKind::Local(slot) => match self.lookup(env, *slot)? {
                 (Slot::Op(c), _) => Some(c),
                 (Slot::Let(d), at) => Some(Callee::Let(d, at)),
-                (Slot::Shape(_) | Slot::Lazy(..), _) => None,
+                (Slot::Shape(_) | Slot::Lazy(_), _) => None,
             },
             _ => None,
         }
@@ -464,13 +512,23 @@ impl<'a> Infer<'a, '_> {
 
     /// The body of `c` and the frames it reads its arguments in
     fn enter(&mut self, c: Callee<'a>, args: &'a [Expr], cx: Cx) -> Option<(&'a Expr, Cx)> {
-        let (body, arities, outer): (&'a Expr, Vec<u32>, EnvId) = match c {
+        let (body, arities, outer, site): (&'a Expr, Vec<u32>, EnvId, BinderSite) = match c {
             Callee::Global(id) => {
                 let op = &self.input.program.ops[id];
-                (&op.body, op.params.clone(), ROOT)
+                (&op.body, op.params.clone(), ROOT, BinderSite::Call(id))
             }
-            Callee::Lambda(l, env) => (&l.body, vec![0; l.params as usize], env),
-            Callee::Let(d, env) => (&d.body, d.params.clone(), env),
+            Callee::Lambda(l, env) => (
+                &l.body,
+                vec![0; l.params as usize],
+                env,
+                BinderSite::Lambda(l.body.id()),
+            ),
+            Callee::Let(d, env) => (
+                &d.body,
+                d.params.clone(),
+                env,
+                BinderSite::LetCall(d.body.id()),
+            ),
         };
         if arities.len() != args.len() {
             return None;
@@ -482,7 +540,10 @@ impl<'a> Infer<'a, '_> {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
             } else if named(self, a) || reads_next(a, cx.init) {
-                Slot::Lazy(a, cx.env)
+                Slot::Lazy(Scoped {
+                    expr: a,
+                    env: cx.env,
+                })
             } else {
                 let mut shape = self.eval(a, cx);
                 if self.depth > EXACT_DEPTH {
@@ -493,21 +554,19 @@ impl<'a> Infer<'a, '_> {
         }
         let env = match slots.is_empty() {
             true => outer,
-            false => self.push(outer, slots),
+            false => self.push(outer, site, slots),
         };
         Some((body, Cx { env, ..cx }))
     }
 
-    fn enter_shapes(&mut self, c: Callee<'a>, args: Vec<ShapeId>) -> (&'a Expr, EnvId) {
-        let (body, outer): (&'a Expr, EnvId) = match c {
-            Callee::Global(id) => (&self.input.program.ops[id].body, ROOT),
-            Callee::Lambda(l, env) => (&l.body, env),
-            Callee::Let(d, env) => (&d.body, env),
+    fn enter_shapes(&mut self, c: Callee<'a>, args: Vec<ShapeId>) -> Scoped<'a> {
+        let (expr, outer, site): (&'a Expr, EnvId, BinderSite) = match c {
+            Callee::Global(id) => (&self.input.program.ops[id].body, ROOT, BinderSite::Call(id)),
+            Callee::Lambda(l, env) => (&l.body, env, BinderSite::Lambda(l.body.id())),
+            Callee::Let(d, env) => (&d.body, env, BinderSite::LetCall(d.body.id())),
         };
-        (
-            body,
-            self.push(outer, args.into_iter().map(Slot::Shape).collect()),
-        )
+        let env = self.push(outer, site, args.into_iter().map(Slot::Shape).collect());
+        Scoped { expr, env }
     }
 
     // values
@@ -590,7 +649,13 @@ impl<'a> Infer<'a, '_> {
                 };
                 match self.lookup(cx.env, *slot) {
                     Some((Slot::Shape(s), _)) => s,
-                    Some((Slot::Lazy(x, env), _)) => self.eval(x, Cx { env, ..cx }),
+                    Some((Slot::Lazy(scoped), _)) => self.eval(
+                        scoped.expr,
+                        Cx {
+                            env: scoped.env,
+                            ..cx
+                        },
+                    ),
                     Some((Slot::Let(d), at)) => self.call(Callee::Let(d, at), args, cx),
                     Some((Slot::Op(c), _)) => self.call(c, args, cx),
                     None => Shapes::DYNAMIC,
@@ -681,31 +746,33 @@ impl<'a> Infer<'a, '_> {
                 }
             }
             ExprKind::Let(g, body) => {
-                let env = self.let_frame(g, cx.env);
+                let env = self.let_frame(g, cx.env, BinderSite::Let(e.id()));
                 self.eval(body, Cx { env, ..cx })
             }
-            ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, cx),
-            ExprKind::Choose(b, body) => self.choose(b, body, cx),
+            ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, cx, e.id()),
+            ExprKind::Choose(b, body) => self.choose(b, body, cx, e.id()),
             ExprKind::SetEnum(xs) => {
                 let xs: Vec<ShapeId> = xs.iter().map(|x| self.eval(x, cx)).collect();
                 self.enumeration(xs)
             }
-            ExprKind::SetFilter(b, p) => self.filter(b, p, cx),
-            ExprKind::SetMap(body, binds) => match self.contexts(binds, cx) {
-                Some(envs) => {
-                    let xs = envs
-                        .into_iter()
-                        .map(|env| self.eval(body, Cx { env, ..cx }))
-                        .collect();
-                    self.enumeration(xs)
+            ExprKind::SetFilter(b, p) => self.filter(b, p, cx, e.id()),
+            ExprKind::SetMap(body, binds) => {
+                match self.contexts(binds, cx, |i| BinderSite::SetMap(e.id(), i)) {
+                    Some(envs) => {
+                        let xs = envs
+                            .into_iter()
+                            .map(|env| self.eval(body, Cx { env, ..cx }))
+                            .collect();
+                        self.enumeration(xs)
+                    }
+                    None => {
+                        let env = self.bind(binds, cx, |i| BinderSite::SetMap(e.id(), i));
+                        let elem = self.eval(body, Cx { env, ..cx });
+                        self.s.set(elem, None)
+                    }
                 }
-                None => {
-                    let env = self.bind(binds, cx);
-                    let elem = self.eval(body, Cx { env, ..cx });
-                    self.s.set(elem, None)
-                }
-            },
-            ExprKind::FuncCons(binds, body) => self.function(binds, body, cx),
+            }
+            ExprKind::FuncCons(binds, body) => self.function(binds, body, cx, e.id()),
             ExprKind::FuncSet(d, r) => {
                 let (d, r) = (self.eval(d, cx), self.eval(r, cx));
                 let r = self.s.elem(r);
@@ -734,8 +801,9 @@ impl<'a> Infer<'a, '_> {
             }
             ExprKind::Except(f, ups) => {
                 let mut f = self.eval(f, cx);
-                for (path, x) in ups {
-                    f = self.except(f, path, x, cx);
+                for (idx, (path, x)) in ups.iter().enumerate() {
+                    let site = BinderSite::ExceptAt(e.id(), u32::try_from(idx).unwrap_or(u32::MAX));
+                    f = self.except(f, path, x, cx, site);
                 }
                 f
             }
@@ -858,10 +926,15 @@ impl<'a> Infer<'a, '_> {
     }
 
     /// The frames of each context of `binds`, where every domain is known and small
-    fn contexts(&mut self, binds: &'a [Bind], cx: Cx) -> Option<Vec<EnvId>> {
+    fn contexts(
+        &mut self,
+        binds: &'a [Bind],
+        cx: Cx,
+        site: impl Fn(u32) -> BinderSite,
+    ) -> Option<Vec<EnvId>> {
         let mut envs = vec![cx.env];
         let mut prev = None;
-        for b in binds {
+        for (idx, b) in binds.iter().enumerate() {
             let set = match prev {
                 Some(set) if b.shares_set => set,
                 _ => self.eval(&b.set, cx),
@@ -874,11 +947,12 @@ impl<'a> Infer<'a, '_> {
             if envs.len().saturating_mul(xs.len()) > EACH_MEMBER {
                 return None;
             }
+            let bind_site = site(u32::try_from(idx).unwrap_or(u32::MAX));
             let mut inner = Vec::with_capacity(envs.len() * xs.len());
             for env in envs {
                 for x in &xs {
                     let x = self.s.value(x.clone());
-                    inner.push(self.bind_one(b, x, env));
+                    inner.push(self.bind_one(b, x, env, bind_site));
                 }
             }
             envs = inner;
@@ -886,28 +960,25 @@ impl<'a> Infer<'a, '_> {
         Some(envs)
     }
 
-    fn bind(&mut self, binds: &'a [Bind], cx: Cx) -> EnvId {
+    fn bind(&mut self, binds: &'a [Bind], cx: Cx, site: impl Fn(u32) -> BinderSite) -> EnvId {
         let mut env = cx.env;
         let mut prev = None;
-        for b in binds {
+        for (idx, b) in binds.iter().enumerate() {
             let set = match prev {
                 Some(set) if b.shares_set => set,
                 _ => self.eval(&b.set, cx),
             };
             prev = Some(set);
             let x = self.s.elem(set);
-            env = self.bind_one(b, x, env);
+            let bind_site = site(u32::try_from(idx).unwrap_or(u32::MAX));
+            env = self.bind_one(b, x, env, bind_site);
         }
         env
     }
 
-    fn bind_one(&mut self, b: &Bind, x: ShapeId, env: EnvId) -> EnvId {
-        self.bind_one_tagged(b, x, env, None)
-    }
-
-    fn bind_one_tagged(&mut self, b: &Bind, x: ShapeId, env: EnvId, tag: Option<ExprId>) -> EnvId {
+    fn bind_one(&mut self, b: &Bind, x: ShapeId, env: EnvId, site: BinderSite) -> EnvId {
         if !b.tuple {
-            return self.push_tagged(env, tag, vec![Slot::Shape(x)]);
+            return self.push(env, site, vec![Slot::Shape(x)]);
         }
         let slots = (1..=b.n)
             .map(|i| {
@@ -915,11 +986,18 @@ impl<'a> Infer<'a, '_> {
                 Slot::Shape(self.s.apply(x, key))
             })
             .collect();
-        self.push_tagged(env, tag, slots)
+        self.push(env, site, slots)
     }
 
-    fn quant(&mut self, forall: bool, binds: &'a [Bind], body: &'a Expr, cx: Cx) -> ShapeId {
-        let Some(envs) = self.contexts(binds, cx) else {
+    fn quant(
+        &mut self,
+        forall: bool,
+        binds: &'a [Bind],
+        body: &'a Expr,
+        cx: Cx,
+        expr_id: ExprId,
+    ) -> ShapeId {
+        let Some(envs) = self.contexts(binds, cx, |i| BinderSite::Quant(expr_id, i)) else {
             return self.s.booleans();
         };
         let mut known = true;
@@ -935,8 +1013,15 @@ impl<'a> Infer<'a, '_> {
     }
 
     /// The shape the one name `b` binds has where `p` holds, none where it never does
-    fn admitted(&mut self, b: &Bind, x: ShapeId, p: &'a Expr, cx: Cx) -> Option<(ShapeId, bool)> {
-        let env = self.bind_one(b, x, cx.env);
+    fn admitted(
+        &mut self,
+        b: &Bind,
+        x: ShapeId,
+        p: &'a Expr,
+        cx: Cx,
+        site: BinderSite,
+    ) -> Option<(ShapeId, bool)> {
+        let env = self.bind_one(b, x, cx.env, site);
         let v = self.eval(p, Cx { env, ..cx });
         let sure = self.s.truth(v);
         if sure == Some(false) {
@@ -953,7 +1038,8 @@ impl<'a> Infer<'a, '_> {
         Some((x, sure == Some(true)))
     }
 
-    fn choose(&mut self, b: &'a Bind, body: &'a Expr, cx: Cx) -> ShapeId {
+    fn choose(&mut self, b: &'a Bind, body: &'a Expr, cx: Cx, expr_id: ExprId) -> ShapeId {
+        let site = BinderSite::Choose(expr_id);
         let set = self.eval(&b.set, cx);
         if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node)
             && xs.len() <= EACH_MEMBER
@@ -962,7 +1048,7 @@ impl<'a> Infer<'a, '_> {
             let mut out = Shapes::BOTTOM;
             for x in xs {
                 let x = self.s.value(x);
-                if let Some((x, sure)) = self.admitted(b, x, body, cx) {
+                if let Some((x, sure)) = self.admitted(b, x, body, cx, site) {
                     out = self.s.join(out, x);
                     if sure {
                         break;
@@ -972,11 +1058,12 @@ impl<'a> Infer<'a, '_> {
             return out;
         }
         let elem = self.s.elem(set);
-        self.admitted(b, elem, body, cx)
+        self.admitted(b, elem, body, cx, site)
             .map_or(Shapes::BOTTOM, |(x, _)| x)
     }
 
-    fn filter(&mut self, b: &'a Bind, p: &'a Expr, cx: Cx) -> ShapeId {
+    fn filter(&mut self, b: &'a Bind, p: &'a Expr, cx: Cx, expr_id: ExprId) -> ShapeId {
+        let site = BinderSite::SetFilter(expr_id);
         let set = self.eval(&b.set, cx);
         if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node)
             && xs.len() <= EACH_MEMBER
@@ -985,7 +1072,7 @@ impl<'a> Infer<'a, '_> {
             let (mut held, mut all_sure) = (Vec::new(), true);
             for x in xs {
                 let v = self.s.value(x);
-                if let Some((x, sure)) = self.admitted(b, v, p, cx) {
+                if let Some((x, sure)) = self.admitted(b, v, p, cx, site) {
                     held.push(x);
                     all_sure &= sure;
                 }
@@ -1004,13 +1091,14 @@ impl<'a> Infer<'a, '_> {
         };
         let elem = self.s.elem(set);
         let elem = self
-            .admitted(b, elem, p, cx)
+            .admitted(b, elem, p, cx, site)
             .map_or(Shapes::BOTTOM, |(x, _)| x);
         self.s.set(elem, card)
     }
 
-    fn function(&mut self, binds: &'a [Bind], body: &'a Expr, cx: Cx) -> ShapeId {
-        if let Some(envs) = self.contexts(binds, cx) {
+    fn function(&mut self, binds: &'a [Bind], body: &'a Expr, cx: Cx, expr_id: ExprId) -> ShapeId {
+        let site = |i| BinderSite::FuncCons(expr_id, i);
+        if let Some(envs) = self.contexts(binds, cx, site) {
             let keys = self.keys(binds, cx);
             let vals: Vec<ShapeId> = envs
                 .into_iter()
@@ -1021,7 +1109,7 @@ impl<'a> Infer<'a, '_> {
                 _ => Shapes::DYNAMIC,
             };
         }
-        let env = self.bind(binds, cx);
+        let env = self.bind(binds, cx, site);
         let val = self.eval(body, Cx { env, ..cx });
         if let [b] = binds
             && let ExprKind::Builtin(BuiltinId::Range, ends) = &b.set.kind
@@ -1089,10 +1177,10 @@ impl<'a> Infer<'a, '_> {
     /// `f[args]`, a constructor's body read for the key alone, as TLC reads it
     fn app(&mut self, f: &'a Expr, args: &'a [Expr], cx: Cx) -> ShapeId {
         let key = self.key(args, cx);
-        if let Some((bind, body, env)) = self.constructor(f, cx.env, 32)
-            && let Some(env) = self.bind_key(bind, key, env, args.len())
+        if let Some((cons_id, bind, body)) = self.constructor(f, cx.env, 32)
+            && let Some(env) = self.bind_key(bind, key, body.env, args.len(), cons_id)
         {
-            return self.body(body, Cx { env, ..cx });
+            return self.body(body.expr, Cx { env, ..cx });
         }
         let f = self.eval(f, cx);
         self.s.apply(f, key)
@@ -1104,18 +1192,21 @@ impl<'a> Infer<'a, '_> {
         key: ShapeId,
         env: EnvId,
         args: usize,
+        cons_id: ExprId,
     ) -> Option<EnvId> {
         if let [b] = binds {
-            return Some(self.bind_one(b, key, env));
+            return Some(self.bind_one(b, key, env, BinderSite::FuncCons(cons_id, 0)));
         }
         if binds.len() != args {
             return None;
         }
         let mut env = env;
-        for (i, b) in (1i64..).zip(binds) {
-            let at = self.s.int(Span::new(i, i));
+        for (idx, b) in binds.iter().enumerate() {
+            let pos = i64::try_from(idx + 1).ok()?;
+            let at = self.s.int(Span::new(pos, pos));
             let x = self.s.apply(key, at);
-            env = self.bind_one(b, x, env);
+            let site = BinderSite::FuncCons(cons_id, u32::try_from(idx).unwrap_or(u32::MAX));
+            env = self.bind_one(b, x, env, site);
         }
         Some(env)
     }
@@ -1126,18 +1217,18 @@ impl<'a> Infer<'a, '_> {
         f: &'a Expr,
         env: EnvId,
         depth: u32,
-    ) -> Option<(&'a [Bind], &'a Expr, EnvId)> {
+    ) -> Option<(ExprId, &'a [Bind], Scoped<'a>)> {
         let depth = depth.checked_sub(1)?;
         match &f.kind {
-            ExprKind::FuncCons(binds, body) => Some((binds, body, env)),
+            ExprKind::FuncCons(binds, body) => Some((f.id(), binds, Scoped { expr: body, env })),
             ExprKind::Label(x) => self.constructor(x, env, depth),
             ExprKind::Let(g, body) => {
-                let env = self.let_frame(g, env);
+                let env = self.let_frame(g, env, BinderSite::Let(f.id()));
                 self.constructor(body, env, depth)
             }
             ExprKind::Local(slot) => match self.lookup(env, *slot)? {
                 (Slot::Let(d), at) if d.params.is_empty() => self.constructor(&d.body, at, depth),
-                (Slot::Lazy(x, env), _) => self.constructor(x, env, depth),
+                (Slot::Lazy(scoped), _) => self.constructor(scoped.expr, scoped.env, depth),
                 (Slot::Let(_) | Slot::Shape(_) | Slot::Op(_), _) => None,
             },
             ExprKind::Call(op, args) if args.is_empty() && !kept(self.input, *op) => {
@@ -1147,9 +1238,16 @@ impl<'a> Infer<'a, '_> {
         }
     }
 
-    fn except(&mut self, f: ShapeId, path: &'a [PathEl], x: &'a Expr, cx: Cx) -> ShapeId {
+    fn except(
+        &mut self,
+        f: ShapeId,
+        path: &'a [PathEl],
+        x: &'a Expr,
+        cx: Cx,
+        site: BinderSite,
+    ) -> ShapeId {
         let Some((el, rest)) = path.split_first() else {
-            let env = self.push(cx.env, vec![Slot::Shape(f)]);
+            let env = self.push(cx.env, site, vec![Slot::Shape(f)]);
             return self.eval(x, Cx { env, ..cx });
         };
         let key = match el {
@@ -1157,7 +1255,7 @@ impl<'a> Infer<'a, '_> {
             PathEl::Idx(ix) => self.key(ix, cx),
         };
         let old = self.s.apply(f, key);
-        let new = self.except(old, rest, x, cx);
+        let new = self.except(old, rest, x, cx, site);
         self.s.updated(f, key, new)
     }
 
@@ -1195,8 +1293,14 @@ impl<'a> Infer<'a, '_> {
         let mut acc = *base;
         for round in 0..STEP_ROUNDS {
             let args = method.arguments(acc, item);
-            let (body, env) = self.enter_shapes(op, args);
-            let got = self.body(body, Cx { env, ..cx });
+            let body = self.enter_shapes(op, args);
+            let got = self.body(
+                body.expr,
+                Cx {
+                    env: body.env,
+                    ..cx
+                },
+            );
             let steps = match round < EXACT_ROUNDS {
                 true => self.steps.clone(),
                 false => Vec::new(),
@@ -1232,15 +1336,21 @@ impl<'a> Infer<'a, '_> {
             }
             (ExprKind::Quant(forall, binds, body), _) if *forall == holds => {
                 let mut env = cx.env;
-                let mut prev: Option<(ShapeId, &'a Expr)> = None;
+                let mut prev: Option<(ShapeId, Scoped<'a>)> = None;
                 let mut non_empty = true;
                 let saved = self.univ.len();
-                for b in binds {
+                for (idx, b) in binds.iter().enumerate() {
                     // SANY resolves every quantifier domain in the outer scope before any
                     // binder of the same quantifier is pushed
                     let (set, set_expr) = match prev {
                         Some(p) if b.shares_set => p,
-                        _ => (self.eval(&b.set, cx), &b.set),
+                        _ => (
+                            self.eval(&b.set, cx),
+                            Scoped {
+                                expr: &b.set,
+                                env: cx.env,
+                            },
+                        ),
                     };
                     prev = Some((set, set_expr));
                     let bind_non_empty = self.is_non_empty(set, set_expr, cx);
@@ -1249,9 +1359,8 @@ impl<'a> Infer<'a, '_> {
                         .then(|| self.univ_domain(set, set_expr, cx))
                         .flatten();
                     let x = self.s.elem(set);
-                    // tag quantifier frames with the quantifier expression id so an operator
-                    // call frame with matching slot shapes never aliases a quantified binder
-                    env = self.bind_one_tagged(b, x, env, Some(e.id()));
+                    let site = BinderSite::Quant(e.id(), u32::try_from(idx).unwrap_or(u32::MAX));
+                    env = self.bind_one(b, x, env, site);
                     self.univ.push(UnivBind {
                         env,
                         idx: 0,
@@ -1272,7 +1381,7 @@ impl<'a> Infer<'a, '_> {
                 }
             }
             (ExprKind::Let(g, body), _) => {
-                let env = self.let_frame(g, cx.env);
+                let env = self.let_frame(g, cx.env, BinderSite::Let(e.id()));
                 let got = self.assume(body, holds, Cx { env, ..cx }, depth + 1)?;
                 // the group's own frame is dropped, what the test said of outer names kept
                 let env = self
@@ -1286,7 +1395,14 @@ impl<'a> Infer<'a, '_> {
                     Some((Slot::Let(d), at)) if d.params.is_empty() && !d.recursive => {
                         within(self, &d.body, Cx { env: at, ..cx })
                     }
-                    Some((Slot::Lazy(x, env), _)) => within(self, x, Cx { env, ..cx }),
+                    Some((Slot::Lazy(scoped), _)) => within(
+                        self,
+                        scoped.expr,
+                        Cx {
+                            env: scoped.env,
+                            ..cx
+                        },
+                    ),
                     _ => Some(cx),
                 }
             }
@@ -1403,8 +1519,16 @@ impl<'a> Infer<'a, '_> {
                         env: self.replaced(cx.env, *slot, new),
                         ..cx
                     },
-                    Some((Slot::Lazy(x, env), _)) => {
-                        let got = self.hold(x, new, Cx { env, ..cx }, depth)?;
+                    Some((Slot::Lazy(scoped), _)) => {
+                        let got = self.hold(
+                            scoped.expr,
+                            new,
+                            Cx {
+                                env: scoped.env,
+                                ..cx
+                            },
+                            depth,
+                        )?;
                         Cx { env: cx.env, ..got }
                     }
                     _ => cx,
@@ -1495,15 +1619,19 @@ impl<'a> Infer<'a, '_> {
         })
     }
 
-    fn is_non_empty(&mut self, set: ShapeId, set_expr: &'a Expr, cx: Cx) -> bool {
+    fn is_non_empty(&mut self, set: ShapeId, set_expr: Scoped<'a>, cx: Cx) -> bool {
         if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node) {
             return !xs.is_empty();
         }
-        if let ExprKind::Builtin(BuiltinId::Range, args) = &strip_label(set_expr).kind
+        if let ExprKind::Builtin(BuiltinId::Range, args) = &strip_label(set_expr.expr).kind
             && let [lo, hi] = args.as_slice()
         {
-            let lo_s = self.eval(lo, cx);
-            let hi_s = self.eval(hi, cx);
+            let set_cx = Cx {
+                env: set_expr.env,
+                ..cx
+            };
+            let lo_s = self.eval(lo, set_cx);
+            let hi_s = self.eval(hi, set_cx);
             if let (Some(l), Some(h)) = (
                 self.s.span(lo_s).and_then(|s| s.hi),
                 self.s.span(hi_s).and_then(|s| s.lo),
@@ -1514,13 +1642,21 @@ impl<'a> Infer<'a, '_> {
         false
     }
 
-    fn univ_domain(&mut self, set: ShapeId, set_expr: &'a Expr, cx: Cx) -> Option<UnivDomain<'a>> {
+    fn univ_domain(
+        &mut self,
+        set: ShapeId,
+        set_expr: Scoped<'a>,
+        cx: Cx,
+    ) -> Option<UnivDomain<'a>> {
         if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node) {
             return Some(UnivDomain::Set(xs.to_vec()));
         }
-        match &strip_label(set_expr).kind {
+        match &strip_label(set_expr.expr).kind {
             ExprKind::Builtin(BuiltinId::Domain, args) if args.len() == 1 => {
-                Some(UnivDomain::DomainOf(&args[0]))
+                Some(UnivDomain::DomainOf(Scoped {
+                    expr: &args[0],
+                    env: set_expr.env,
+                }))
             }
             ExprKind::Builtin(BuiltinId::Range, args) if args.len() == 2 => {
                 let [lo, hi] = args.as_slice() else {
@@ -1530,10 +1666,17 @@ impl<'a> Infer<'a, '_> {
                     && let ExprKind::Builtin(BuiltinId::Len, len_args) = &strip_label(hi).kind
                     && len_args.len() == 1
                 {
-                    return Some(UnivDomain::DomainOf(&len_args[0]));
+                    return Some(UnivDomain::DomainOf(Scoped {
+                        expr: &len_args[0],
+                        env: set_expr.env,
+                    }));
                 }
-                let lo_s = self.eval(lo, cx);
-                let hi_s = self.eval(hi, cx);
+                let set_cx = Cx {
+                    env: set_expr.env,
+                    ..cx
+                };
+                let lo_s = self.eval(lo, set_cx);
+                let hi_s = self.eval(hi, set_cx);
                 let l = self.s.span(lo_s)?;
                 let h = self.s.span(hi_s)?;
                 match (l.lo, l.hi, h.lo, h.hi) {
@@ -1576,30 +1719,52 @@ impl<'a> Infer<'a, '_> {
             return true;
         }
         match bound {
-            Slot::Lazy(x, xenv) => {
-                self.expr_mentions_local(x, xenv, 0, target_env, target_idx, next)
-            }
+            Slot::Lazy(scoped) => self.expr_mentions_local(scoped, 0, target_env, target_idx, next),
             Slot::Let(def) => {
                 let def_extra = u32::from(!def.params.is_empty());
-                self.expr_mentions_local(&def.body, at, def_extra, target_env, target_idx, next)
+                self.expr_mentions_local(
+                    Scoped {
+                        expr: &def.body,
+                        env: at,
+                    },
+                    def_extra,
+                    target_env,
+                    target_idx,
+                    next,
+                )
             }
-            Slot::Op(Callee::Lambda(l, lenv)) => {
-                self.expr_mentions_local(&l.body, lenv, 1, target_env, target_idx, next)
-            }
+            Slot::Op(Callee::Lambda(l, lenv)) => self.expr_mentions_local(
+                Scoped {
+                    expr: &l.body,
+                    env: lenv,
+                },
+                1,
+                target_env,
+                target_idx,
+                next,
+            ),
             Slot::Op(Callee::Let(def, denv)) => {
                 let def_extra = u32::from(!def.params.is_empty());
-                self.expr_mentions_local(&def.body, denv, def_extra, target_env, target_idx, next)
+                self.expr_mentions_local(
+                    Scoped {
+                        expr: &def.body,
+                        env: denv,
+                    },
+                    def_extra,
+                    target_env,
+                    target_idx,
+                    next,
+                )
             }
             Slot::Shape(_) | Slot::Op(Callee::Global(_)) => false,
         }
     }
 
-    /// Whether `e` (evaluated in `env` plus `extra` inner binder frames) references the
-    /// local slot `(target_env, target_idx)`
+    /// Whether `scoped` (evaluated in `scoped.env` plus `extra` inner binder frames) references
+    /// the local slot `(target_env, target_idx)`
     fn expr_mentions_local(
         &self,
-        e: &'a Expr,
-        env: EnvId,
+        scoped: Scoped<'a>,
         extra: u32,
         target_env: EnvId,
         target_idx: u32,
@@ -1610,6 +1775,8 @@ impl<'a> Infer<'a, '_> {
             return true;
         }
         let next = fuel - 1;
+        let Scoped { expr: e, env } = scoped;
+        let child = |expr| Scoped { expr, env };
         match &e.kind {
             ExprKind::Local(slot) => {
                 self.slot_mentions_local(*slot, env, extra, target_env, target_idx, next)
@@ -1617,23 +1784,28 @@ impl<'a> Infer<'a, '_> {
             ExprKind::CallLocal(slot, args) => {
                 self.slot_mentions_local(*slot, env, extra, target_env, target_idx, next)
                     || args.iter().any(|a| {
-                        self.expr_mentions_local(a, env, extra, target_env, target_idx, next)
+                        self.expr_mentions_local(child(a), extra, target_env, target_idx, next)
                     })
             }
             ExprKind::Let(g, body) => {
                 g.defs.iter().any(|d| {
                     let def_extra = extra + 1 + u32::from(!d.params.is_empty());
-                    self.expr_mentions_local(&d.body, env, def_extra, target_env, target_idx, next)
-                }) || self.expr_mentions_local(body, env, extra + 1, target_env, target_idx, next)
+                    self.expr_mentions_local(
+                        child(&d.body),
+                        def_extra,
+                        target_env,
+                        target_idx,
+                        next,
+                    )
+                }) || self.expr_mentions_local(child(body), extra + 1, target_env, target_idx, next)
             }
             ExprKind::Quant(_, binds, body)
             | ExprKind::FuncCons(binds, body)
             | ExprKind::SetMap(body, binds) => {
                 binds.iter().any(|b| {
-                    self.expr_mentions_local(&b.set, env, extra, target_env, target_idx, next)
+                    self.expr_mentions_local(child(&b.set), extra, target_env, target_idx, next)
                 }) || self.expr_mentions_local(
-                    body,
-                    env,
+                    child(body),
                     extra + binds.len() as u32,
                     target_env,
                     target_idx,
@@ -1641,25 +1813,34 @@ impl<'a> Infer<'a, '_> {
                 )
             }
             ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-                self.expr_mentions_local(&b.set, env, extra, target_env, target_idx, next)
-                    || self.expr_mentions_local(body, env, extra + 1, target_env, target_idx, next)
+                self.expr_mentions_local(child(&b.set), extra, target_env, target_idx, next)
+                    || self.expr_mentions_local(
+                        child(body),
+                        extra + 1,
+                        target_env,
+                        target_idx,
+                        next,
+                    )
             }
             ExprKind::Lambda(l) => {
-                self.expr_mentions_local(&l.body, env, extra + 1, target_env, target_idx, next)
+                self.expr_mentions_local(child(&l.body), extra + 1, target_env, target_idx, next)
             }
             ExprKind::Except(base, ups) => {
-                self.expr_mentions_local(base, env, extra, target_env, target_idx, next)
+                self.expr_mentions_local(child(base), extra, target_env, target_idx, next)
                     || ups.iter().any(|(path, val)| {
                         path.iter().any(|step| match step {
                             warpspec_sema::hir::PathEl::Idx(args) => args.iter().any(|a| {
                                 self.expr_mentions_local(
-                                    a, env, extra, target_env, target_idx, next,
+                                    child(a),
+                                    extra,
+                                    target_env,
+                                    target_idx,
+                                    next,
                                 )
                             }),
                             warpspec_sema::hir::PathEl::Field(_) => false,
                         }) || self.expr_mentions_local(
-                            val,
-                            env,
+                            child(val),
                             extra + 1,
                             target_env,
                             target_idx,
@@ -1671,14 +1852,116 @@ impl<'a> Infer<'a, '_> {
                 let mut found = false;
                 e.each_child(&mut |c| {
                     found = found
-                        || self.expr_mentions_local(c, env, extra, target_env, target_idx, next);
+                        || self.expr_mentions_local(child(c), extra, target_env, target_idx, next);
                 });
                 found
             }
         }
     }
 
-    fn arg_domain_of(&self, args: &'a [Expr], f: &'a Expr, cx: Cx) -> Option<usize> {
+    fn peel_place(&self, mut s: Scoped<'a>, fuel: u32) -> Scoped<'a> {
+        let mut left = fuel;
+        loop {
+            s.expr = strip_label(s.expr);
+            let Some(next) = left.checked_sub(1) else {
+                return s;
+            };
+            left = next;
+            let ExprKind::Local(slot) = s.expr.kind else {
+                return s;
+            };
+            match self.lookup(s.env, slot) {
+                Some((Slot::Lazy(inner), _)) => s = inner,
+                Some((Slot::Let(d), at)) if d.params.is_empty() && !d.recursive => {
+                    s = Scoped {
+                        expr: &d.body,
+                        env: at,
+                    };
+                }
+                _ => return s,
+            }
+        }
+    }
+
+    /// Whether `a` and `b` name the same state variable, local binding, or projection of one
+    /// when each is resolved in its own lexical scope
+    fn same_place(&self, a: Scoped<'a>, b: Scoped<'a>, fuel: u32) -> bool {
+        let Some(next) = fuel.checked_sub(1) else {
+            return false;
+        };
+        let a = self.peel_place(a, 16);
+        let b = self.peel_place(b, 16);
+        match (&a.expr.kind, &b.expr.kind) {
+            (ExprKind::Var(x), ExprKind::Var(y)) | (ExprKind::Primed(x), ExprKind::Primed(y)) => {
+                x == y
+            }
+            (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
+            (ExprKind::Lit(x), ExprKind::Lit(y)) => x == y,
+            (ExprKind::Prime(x), ExprKind::Prime(y)) => self.same_place(
+                Scoped {
+                    expr: x,
+                    env: a.env,
+                },
+                Scoped {
+                    expr: y,
+                    env: b.env,
+                },
+                next,
+            ),
+            (ExprKind::Local(x), ExprKind::Local(y)) => {
+                match (self.lookup(a.env, *x), self.lookup(b.env, *y)) {
+                    (Some((Slot::Shape(_), at_x)), Some((Slot::Shape(_), at_y))) => {
+                        at_x == at_y && x.idx == y.idx
+                    }
+                    _ => false,
+                }
+            }
+            (ExprKind::Field(r1, n1), ExprKind::Field(r2, n2)) => {
+                n1 == n2
+                    && self.same_place(
+                        Scoped {
+                            expr: r1,
+                            env: a.env,
+                        },
+                        Scoped {
+                            expr: r2,
+                            env: b.env,
+                        },
+                        next,
+                    )
+            }
+            (ExprKind::App(f1, a1), ExprKind::App(f2, a2)) => {
+                a1.len() == a2.len()
+                    && self.same_place(
+                        Scoped {
+                            expr: f1,
+                            env: a.env,
+                        },
+                        Scoped {
+                            expr: f2,
+                            env: b.env,
+                        },
+                        next,
+                    )
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| {
+                        self.same_place(
+                            Scoped {
+                                expr: x,
+                                env: a.env,
+                            },
+                            Scoped {
+                                expr: y,
+                                env: b.env,
+                            },
+                            next,
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn arg_domain_of(&self, args: &'a [Expr], f: Scoped<'a>, cx: Cx) -> Option<usize> {
         let [arg] = args else {
             return None;
         };
@@ -1686,21 +1969,28 @@ impl<'a> Infer<'a, '_> {
             return None;
         };
         let (_, at) = self.lookup(cx.env, slot)?;
-        if self.expr_mentions_local(f, cx.env, 0, at, slot.idx, 32) {
+        if self.expr_mentions_local(f, 0, at, slot.idx, 32) {
             return None;
         }
         self.univ.iter().position(|u| {
             u.env == at
                 && u.idx == slot.idx
-                && matches!(u.domain, Some(UnivDomain::DomainOf(g)) if same_place(f, g))
+                && matches!(u.domain, Some(UnivDomain::DomainOf(g)) if self.same_place(f, g, 16))
         })
     }
 
-    fn single_arg_covers(&mut self, arg: &'a Expr, val: &CanonValue, f: &'a Expr, cx: Cx) -> bool {
+    fn single_arg_covers(
+        &mut self,
+        arg: &'a Expr,
+        val: &CanonValue,
+        f: Scoped<'a>,
+        cx: Cx,
+        allow_domain_of: bool,
+    ) -> bool {
         let arg = strip_label(arg);
         if let ExprKind::Local(slot) = arg.kind
             && let Some((_, at)) = self.lookup(cx.env, slot)
-            && !self.expr_mentions_local(f, cx.env, 0, at, slot.idx, 32)
+            && !self.expr_mentions_local(f, 0, at, slot.idx, 32)
             && let Some(u) = self.univ.iter().find(|u| u.env == at && u.idx == slot.idx)
             && let Some(domain) = &u.domain
         {
@@ -1709,16 +1999,16 @@ impl<'a> Infer<'a, '_> {
                 UnivDomain::IntRange(lo, hi) => {
                     matches!(val.node(), Node::Int(i) if i64::from(i) >= *lo && i64::from(i) <= *hi)
                 }
-                UnivDomain::DomainOf(g) => same_place(f, g),
+                UnivDomain::DomainOf(g) => allow_domain_of && self.same_place(f, *g, 16),
             };
         }
         let v = self.eval(arg, cx);
         self.s.known(v).is_some_and(|v| v == val)
     }
 
-    fn args_cover(&mut self, args: &'a [Expr], key: &CanonValue, f: &'a Expr, cx: Cx) -> bool {
+    fn args_cover(&mut self, args: &'a [Expr], key: &CanonValue, f: Scoped<'a>, cx: Cx) -> bool {
         match args {
-            [arg] => self.single_arg_covers(arg, key, f, cx),
+            [arg] => self.single_arg_covers(arg, key, f, cx, true),
             _ => {
                 let Node::Seq(ks) = key.node() else {
                     return false;
@@ -1741,7 +2031,7 @@ impl<'a> Infer<'a, '_> {
                 }
                 args.iter()
                     .zip(ks.iter())
-                    .all(|(a, k)| self.single_arg_covers(a, k, f, cx))
+                    .all(|(a, k)| self.single_arg_covers(a, k, f, cx, false))
             }
         }
     }
@@ -1756,7 +2046,11 @@ impl<'a> Infer<'a, '_> {
     ) -> Option<Cx> {
         let held = self.eval(f, cx);
         let held = self.s.open(held);
-        let domain_bind = self.arg_domain_of(args, f, cx);
+        let f_scoped = Scoped {
+            expr: f,
+            env: cx.env,
+        };
+        let domain_bind = self.arg_domain_of(args, f_scoped, cx);
         let domain_of = domain_bind.is_some();
         let propagate = |this: &mut Self, next_f: ShapeId| {
             let prev = domain_bind.map(|idx| {
@@ -1773,7 +2067,7 @@ impl<'a> Infer<'a, '_> {
         match self.s.get(held).clone() {
             Shape::Fun { keys, range } => {
                 if keys.is_empty()
-                    || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f, cx)))
+                    || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f_scoped, cx)))
                 {
                     return Some(cx);
                 }
@@ -1792,7 +2086,7 @@ impl<'a> Infer<'a, '_> {
             }
             Shape::Map { keys, range } => {
                 if keys.is_empty()
-                    || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f, cx)))
+                    || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f_scoped, cx)))
                 {
                     return Some(cx);
                 }
@@ -1818,7 +2112,7 @@ impl<'a> Infer<'a, '_> {
                         continue;
                     };
                     let key = self.s.tree.int(pos);
-                    if domain_of || self.args_cover(args, &key, f, cx) {
+                    if domain_of || self.args_cover(args, &key, f_scoped, cx) {
                         let met = self.s.meet(*slot, new);
                         if met == Shapes::BOTTOM {
                             return None;
@@ -1841,7 +2135,7 @@ impl<'a> Infer<'a, '_> {
                         (1..=n).all(|i| {
                             i32::try_from(i).ok().is_some_and(|k| {
                                 let key = self.s.tree.int(k);
-                                self.args_cover(args, &key, f, cx)
+                                self.args_cover(args, &key, f_scoped, cx)
                             })
                         })
                     });
@@ -1877,7 +2171,7 @@ impl<'a> Infer<'a, '_> {
                                 .names()
                                 .get(n)
                                 .and_then(|name| self.s.tree.str(name).ok())
-                                .is_some_and(|key| self.args_cover(args, &key, f, cx));
+                                .is_some_and(|key| self.args_cover(args, &key, f_scoped, cx));
                         if covered {
                             let met = self.s.meet(*s, new);
                             if met == Shapes::BOTTOM {
@@ -1938,7 +2232,7 @@ impl<'a> Infer<'a, '_> {
             }
             ExprKind::Label(x) => self.step(x, cx),
             ExprKind::Let(g, body) => {
-                let env = self.let_frame(g, cx.env);
+                let env = self.let_frame(g, cx.env, BinderSite::Let(e.id()));
                 self.act(body, Cx { env, ..cx }).map(next)
             }
             ExprKind::If(c, a, b) => {
@@ -1977,29 +2271,32 @@ impl<'a> Infer<'a, '_> {
                 self.either(made).map(next)
             }
             ExprKind::Quant(false, binds, body) => {
-                let env = self.bind(binds, cx);
+                let env = self.bind(binds, cx, |i| BinderSite::Quant(e.id(), i));
                 self.act(body, Cx { env, ..cx }).map(next)
             }
-            ExprKind::Quant(true, binds, body) => match self.contexts(binds, cx) {
-                Some(envs) => {
-                    let mut at = cx.next;
-                    for env in envs {
-                        at = self.act(
-                            body,
-                            Cx {
-                                env,
-                                next: at,
-                                ..cx
-                            },
-                        )?;
+            ExprKind::Quant(true, binds, body) => {
+                let site = |i| BinderSite::Quant(e.id(), i);
+                match self.contexts(binds, cx, site) {
+                    Some(envs) => {
+                        let mut at = cx.next;
+                        for env in envs {
+                            at = self.act(
+                                body,
+                                Cx {
+                                    env,
+                                    next: at,
+                                    ..cx
+                                },
+                            )?;
+                        }
+                        Some(next(at))
                     }
-                    Some(next(at))
+                    None => {
+                        let env = self.bind(binds, cx, site);
+                        self.act(body, Cx { env, ..cx }).map(next)
+                    }
                 }
-                None => {
-                    let env = self.bind(binds, cx);
-                    self.act(body, Cx { env, ..cx }).map(next)
-                }
-            },
+            }
             ExprKind::Call(op, args) if !kept(self.input, *op) => {
                 let (body, inner) = self.enter(Callee::Global(*op), args, cx)?;
                 self.called(body, inner).map(next)
@@ -2010,7 +2307,15 @@ impl<'a> Infer<'a, '_> {
                     _ => &[],
                 };
                 match self.lookup(cx.env, *slot) {
-                    Some((Slot::Lazy(x, env), _)) => self.act(x, Cx { env, ..cx }).map(next),
+                    Some((Slot::Lazy(scoped), _)) => self
+                        .act(
+                            scoped.expr,
+                            Cx {
+                                env: scoped.env,
+                                ..cx
+                            },
+                        )
+                        .map(next),
                     Some((Slot::Let(d), at)) => {
                         let (body, inner) = self.enter(Callee::Let(d, at), args, cx)?;
                         self.called(body, inner).map(next)
@@ -2050,9 +2355,14 @@ impl<'a> Infer<'a, '_> {
             },
             ExprKind::App(f, args) if !cx.init => {
                 let key = self.key(args, cx);
-                let made = self.constructor(f, cx.env, 32).and_then(|(b, body, env)| {
-                    Some((body, self.bind_key(b, key, env, args.len())?))
-                });
+                let made = self
+                    .constructor(f, cx.env, 32)
+                    .and_then(|(cons_id, b, body)| {
+                        Some((
+                            body.expr,
+                            self.bind_key(b, key, body.env, args.len(), cons_id)?,
+                        ))
+                    });
                 match made {
                     Some((body, env)) => self.called(body, Cx { env, ..cx }).map(next),
                     None => self.guard(e, cx),
@@ -2116,11 +2426,18 @@ impl<'a> Infer<'a, '_> {
             ExprKind::Label(x) => self.target(x, cx, depth + 1),
             ExprKind::Fresh(f) => self.target(&f.sub, cx, depth + 1),
             ExprKind::Let(g, body) => {
-                let env = self.let_frame(g, cx.env);
+                let env = self.let_frame(g, cx.env, BinderSite::Let(lhs.id()));
                 self.target(body, Cx { env, ..cx }, depth + 1)
             }
             ExprKind::Local(slot) => match self.lookup(cx.env, *slot)? {
-                (Slot::Lazy(x, env), _) => self.target(x, Cx { env, ..cx }, depth + 1),
+                (Slot::Lazy(scoped), _) => self.target(
+                    scoped.expr,
+                    Cx {
+                        env: scoped.env,
+                        ..cx
+                    },
+                    depth + 1,
+                ),
                 (Slot::Let(d), at) if d.params.is_empty() => {
                     self.target(&d.body, Cx { env: at, ..cx }, depth + 1)
                 }
@@ -2143,7 +2460,7 @@ impl<'a> Infer<'a, '_> {
                 self.unchanged(x, Cx { next, ..cx }, depth + 1)
             });
         }
-        let env = match &x.kind {
+        let scoped = match &x.kind {
             ExprKind::Label(y) => return self.unchanged(y, cx, depth + 1),
             ExprKind::Fresh(f) => return self.unchanged(&f.sub, cx, depth + 1),
             ExprKind::Var(v) => {
@@ -2153,18 +2470,29 @@ impl<'a> Infer<'a, '_> {
                     false => cx.next,
                 };
             }
-            ExprKind::Call(op, args) if args.is_empty() => {
-                Some((&self.input.program.ops[*op].body, ROOT))
-            }
+            ExprKind::Call(op, args) if args.is_empty() => Some(Scoped {
+                expr: &self.input.program.ops[*op].body,
+                env: ROOT,
+            }),
             ExprKind::Local(slot) => match self.lookup(cx.env, *slot) {
-                Some((Slot::Lazy(y, env), _)) => Some((y, env)),
-                Some((Slot::Let(d), at)) if d.params.is_empty() => Some((&d.body, at)),
+                Some((Slot::Lazy(inner), _)) => Some(inner),
+                Some((Slot::Let(d), at)) if d.params.is_empty() => Some(Scoped {
+                    expr: &d.body,
+                    env: at,
+                }),
                 _ => None,
             },
             _ => None,
         };
-        match env {
-            Some((y, env)) => self.unchanged(y, Cx { env, ..cx }, depth + 1),
+        match scoped {
+            Some(inner) => self.unchanged(
+                inner.expr,
+                Cx {
+                    env: inner.env,
+                    ..cx
+                },
+                depth + 1,
+            ),
             None => cx.next,
         }
     }
@@ -2194,16 +2522,214 @@ fn strip_label(mut e: &Expr) -> &Expr {
     e
 }
 
-/// Whether `a` and `b` name the same state variable or projection of one
-fn same_place(a: &Expr, b: &Expr) -> bool {
-    match (&strip_label(a).kind, &strip_label(b).kind) {
-        (ExprKind::Var(x), ExprKind::Var(y)) | (ExprKind::Primed(x), ExprKind::Primed(y)) => x == y,
-        (ExprKind::Field(r1, n1), ExprKind::Field(r2, n2)) => n1 == n2 && same_place(r1, r2),
-        (ExprKind::App(f1, a1), ExprKind::App(f2, a2)) => {
-            a1.len() == a2.len()
-                && same_place(f1, f2)
-                && a1.iter().zip(a2.iter()).all(|(x, y)| same_place(x, y))
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
+    use warpspec_sema::hir::{ExprKind, LocalSlot};
+
+    use super::*;
+    use crate::pipeline::control::{PollState, Polling, Unbounded};
+    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
+
+    fn load_input(name: &str, body: &str, cfg: &str) -> Arc<StartupSnapshot> {
+        let dir = tempfile::tempdir().unwrap();
+        let tla_path = dir.path().join(format!("{name}.tla"));
+        let cfg_path = dir.path().join(format!("{name}.cfg"));
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Naturals\n{body}\n====\n");
+        fs::write(&tla_path, tla).unwrap();
+        fs::write(&cfg_path, cfg).unwrap();
+        startup(
+            &tla_path,
+            &cfg_path,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| {
+                Ok(match outcome {
+                    StartupOutcome::Ready(ready) => Arc::clone(ready.snapshot().unwrap()),
+                    StartupOutcome::Settled(report) => {
+                        panic!("expected Ready startup, got settled: {:?}", report.verdict)
+                    }
+                })
+            },
+        )
+        .unwrap()
+    }
+
+    fn new_infer<'a, 'c>(input: &'a CompilerInput<'a>, control: Polling<'c>) -> Infer<'a, 'c> {
+        Infer {
+            input,
+            s: Shapes::new(&input.startup.tree),
+            control,
+            halted: None,
+            frames: vec![Frame {
+                site: BinderSite::Root,
+                slots: Rc::new([]),
+                next: ROOT,
+            }],
+            env_ids: HashMap::new(),
+            memo: HashMap::new(),
+            acted: HashMap::new(),
+            log: Vec::new(),
+            active: HashMap::new(),
+            univ: Vec::new(),
+            depth: 0,
+            steps: steps(input),
         }
-        _ => false,
+    }
+
+    #[test]
+    fn distinct_binder_sites_never_alias_and_same_site_memoizes() {
+        let snap = load_input(
+            "BinderSites",
+            r#"VARIABLE f
+Helper(k) == k = 1
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == UNCHANGED f
+Inv == \A p \in 1..2, q \in 1..2 : Helper(p) \/ f[p][q] = 0"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        let req = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let input = snap.compiler_input(req).unwrap();
+        let state = PollState::default();
+        let mut run = new_infer(&input, Polling::new(&Unbounded, &state));
+
+        let q_expr = input
+            .program
+            .ops
+            .iter()
+            .find(|(_, op)| op.name == "Inv")
+            .unwrap()
+            .1
+            .body
+            .id();
+        let op_id = input
+            .program
+            .ops
+            .iter()
+            .find(|(_, op)| op.name == "Helper")
+            .unwrap()
+            .0;
+        let shape = run.s.int(Span::new(1, 2));
+        let slot = vec![Slot::Shape(shape)];
+
+        let q0 = run.push(ROOT, BinderSite::Quant(q_expr, 0), slot.clone());
+        let q1 = run.push(ROOT, BinderSite::Quant(q_expr, 1), slot.clone());
+        let call = run.push(ROOT, BinderSite::Call(op_id), slot.clone());
+        let func = run.push(ROOT, BinderSite::FuncCons(q_expr, 0), slot.clone());
+        let q0_again = run.push(ROOT, BinderSite::Quant(q_expr, 0), slot);
+
+        assert_eq!(q0, q0_again);
+        assert_ne!(q0, q1);
+        assert_ne!(q0, call);
+        assert_ne!(q0, func);
+        assert_ne!(q1, call);
+
+        // narrowing a slot preserves its original BinderSite
+        let narrowed = run.s.int(Span::new(1, 1));
+        let q0_narrow = run.replaced(q0, LocalSlot { depth: 0, idx: 0 }, narrowed);
+        let call_narrow = run.replaced(call, LocalSlot { depth: 0, idx: 0 }, narrowed);
+        assert_ne!(q0_narrow, call_narrow);
+        assert_eq!(
+            run.frames[q0_narrow.0 as usize].site,
+            BinderSite::Quant(q_expr, 0)
+        );
+        assert_eq!(
+            run.frames[call_narrow.0 as usize].site,
+            BinderSite::Call(op_id)
+        );
+    }
+
+    #[test]
+    fn same_place_tracks_scopes_across_nested_and_shadowed_quantifiers() {
+        let snap = load_input(
+            "ScopedPlace",
+            r#"VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == UNCHANGED f
+Inv == \A p \in 1..2 : \A i \in DOMAIN f[p] : \A q \in 1..2 : f[p][i] <= 5 /\ f[q][i] <= 5"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        let req = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let input = snap.compiler_input(req).unwrap();
+        let state = PollState::default();
+        let mut run = new_infer(&input, Polling::new(&Unbounded, &state));
+
+        let inv = &input
+            .program
+            .ops
+            .iter()
+            .find(|(_, op)| op.name == "Inv")
+            .unwrap()
+            .1
+            .body;
+        let ExprKind::Quant(true, _, mid) = &inv.kind else {
+            panic!("expected outer quantifier");
+        };
+        let ExprKind::Quant(true, mid_binds, inner) = &mid.kind else {
+            panic!("expected middle quantifier");
+        };
+        let ExprKind::Builtin(BuiltinId::Domain, dom_args) = &mid_binds[0].set.kind else {
+            panic!("expected DOMAIN f[p]");
+        };
+        let outer_fp = &dom_args[0];
+        let ExprKind::Quant(true, _, body) = &inner.kind else {
+            panic!("expected inner quantifier");
+        };
+        let ExprKind::And(conjuncts) = &body.kind else {
+            panic!("expected conjunction");
+        };
+        let ExprKind::Builtin(BuiltinId::Le, le_p) = &conjuncts[0].kind else {
+            panic!("expected Le");
+        };
+        let ExprKind::App(inner_fp, _) = &le_p[0].kind else {
+            panic!("expected f[p][i]");
+        };
+        let ExprKind::Builtin(BuiltinId::Le, le_q) = &conjuncts[1].kind else {
+            panic!("expected Le");
+        };
+        let ExprKind::App(inner_fq, _) = &le_q[0].kind else {
+            panic!("expected f[q][i]");
+        };
+
+        let dom_shape = run.s.int(Span::new(1, 2));
+        let env_p = run.push(
+            ROOT,
+            BinderSite::Quant(inv.id(), 0),
+            vec![Slot::Shape(dom_shape)],
+        );
+        let env_i = run.push(
+            env_p,
+            BinderSite::Quant(mid.id(), 0),
+            vec![Slot::Shape(dom_shape)],
+        );
+        let env_q = run.push(
+            env_i,
+            BinderSite::Quant(inner.id(), 0),
+            vec![Slot::Shape(dom_shape)],
+        );
+
+        let dom_place = Scoped {
+            expr: outer_fp,
+            env: env_p,
+        };
+        let same_p = Scoped {
+            expr: inner_fp,
+            env: env_q,
+        };
+        let shadowed_q = Scoped {
+            expr: inner_fq,
+            env: env_q,
+        };
+
+        assert!(
+            run.same_place(dom_place, same_p, 16),
+            "outer f[p] must match f[p] referenced at a deeper LocalSlot depth"
+        );
+        assert!(
+            !run.same_place(dom_place, shadowed_q, 16),
+            "outer f[p] must not alias inner f[q] even with identical slot shapes"
+        );
     }
 }

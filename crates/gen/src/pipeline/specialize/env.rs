@@ -3,22 +3,59 @@
 //! definitions share one frame, and each bound of a quantifier, CHOOSE, filter, map or function
 //! constructor, an `@` of an EXCEPT and a LAMBDA's parameters open one more
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
+use warpspec_abi::FaultStage;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
+use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
-use super::Mode;
+use super::value::Demand;
+use super::{Mode, Raising, St};
+
+/// Unique deterministic identifier of a lexical frame within one [`super::Spec`] run
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameId(u64);
+
+/// Monotonic per-specialization allocator of [`FrameId`] values
+#[derive(Default)]
+pub(super) struct FrameAlloc(u64);
+
+impl FrameAlloc {
+    pub(super) fn next(&mut self) -> FrameId {
+        let id = FrameId(self.0);
+        self.0 = self.0.checked_add(1).expect("frame id counter overflow");
+        id
+    }
+}
 
 /// The frames of local names, innermost first
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
 
+/// An expression paired with the lexical environment its free local slots refer to
+#[derive(Clone)]
+pub struct Scoped<'a> {
+    pub expr: &'a Expr,
+    pub env: Env<'a>,
+}
+
 /// One frame of local names
 pub struct Frame<'a> {
+    /// Deterministic identity allocated by [`super::Spec`], or unset for synthetic frames built
+    /// purely for read-only analysis until promoted by [`track_env`]
+    id: OnceCell<FrameId>,
     pub slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
     pub from: Source<'a>,
     pub next: Env<'a>,
+}
+
+impl Frame<'_> {
+    /// The frame's deterministic specialization identifier, or none if untracked
+    pub(super) fn id(&self) -> Option<FrameId> {
+        self.id.get().copied()
+    }
 }
 
 /// Where the values of a frame come from
@@ -27,10 +64,10 @@ pub enum Source<'a> {
     Unknown,
     /// Startup, which normalized them
     Startup,
-    /// Each is a member of the set `.0` written in `.1`, or a part of one
-    MemberOf(&'a Expr, Env<'a>),
-    /// Each is a part of the value of `.0` written in `.1`
-    PartOf(&'a Expr, Env<'a>),
+    /// Each is a member of the scoped set expression, or a part of one
+    MemberOf(Scoped<'a>),
+    /// Each is a part of the value of the scoped expression
+    PartOf(Scoped<'a>),
 }
 
 /// What a local name stands for
@@ -41,7 +78,7 @@ pub enum Bound<'a> {
     /// An argument TLC evaluates where the body uses it, never where it is passed: it is
     /// specialized at each use, in the state the use reads, which matches TLC's call-by-need
     /// for an argument with no effects (the only kind the specializer passes this way)
-    Lazy(&'a Expr, Env<'a>),
+    Lazy(Scoped<'a>),
     /// An operator argument
     Op(Callable<'a>),
     /// A definition of the LET group whose frame holds it
@@ -58,23 +95,77 @@ pub enum Callable<'a> {
     Let(&'a LetDef, Env<'a>),
 }
 
-/// `env` with one more frame of `slots`
-pub fn push<'a>(env: &Env<'a>, slots: Vec<Bound<'a>>) -> Env<'a> {
-    push_from(env, slots, Source::Unknown)
+/// `env` with one more tracked frame of `slots`
+pub(super) fn push<'a>(ids: &mut FrameAlloc, env: &Env<'a>, slots: Vec<Bound<'a>>) -> Env<'a> {
+    push_from(ids, env, slots, Source::Unknown)
 }
 
 /// [`push`] of values that come `from` a place the walk knows
-pub fn push_from<'a>(env: &Env<'a>, slots: Vec<Bound<'a>>, from: Source<'a>) -> Env<'a> {
+pub(super) fn push_from<'a>(
+    ids: &mut FrameAlloc,
+    env: &Env<'a>,
+    slots: Vec<Bound<'a>>,
+    from: Source<'a>,
+) -> Env<'a> {
     Some(Rc::new(Frame {
+        id: OnceCell::from(ids.next()),
         slots,
         from,
         next: env.clone(),
     }))
 }
 
-/// `env` with the frame of LET group `g`
-pub fn let_frame<'a>(g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
-    push(env, g.defs.iter().map(Bound::Let).collect())
+/// `env` with the tracked frame of LET group `g`
+pub(super) fn let_frame<'a>(ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+    push(ids, env, g.defs.iter().map(Bound::Let).collect())
+}
+
+/// `env` with an untracked frame for read-only shape analysis (`ShapeFrames`), never cached
+/// unless promoted via [`track_env`]
+pub(super) fn push_untracked<'a>(env: &Env<'a>, slots: Vec<Bound<'a>>) -> Env<'a> {
+    push_untracked_from(env, slots, Source::Unknown)
+}
+
+/// [`push_untracked`] of values that come `from` a place the analysis knows
+pub(super) fn push_untracked_from<'a>(
+    env: &Env<'a>,
+    slots: Vec<Bound<'a>>,
+    from: Source<'a>,
+) -> Env<'a> {
+    Some(Rc::new(Frame {
+        id: OnceCell::new(),
+        slots,
+        from,
+        next: env.clone(),
+    }))
+}
+
+/// `env` with an untracked LET frame for read-only shape analysis (`ShapeFrames`)
+pub(super) fn let_frame_untracked<'a>(g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+    push_untracked(env, g.defs.iter().map(Bound::Let).collect())
+}
+
+/// Assigns deterministic [`FrameId`]s to any untracked frames reachable from `env` so
+/// expressions compiled inside a `member_shape` reuse cached local evaluations across sibling
+/// fields and branches that share the same frame
+pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
+    let mut at = env.as_ref();
+    while let Some(frame) = at {
+        if frame.id.get().is_some() {
+            break;
+        }
+        let _ = frame.id.set(ids.next());
+        for slot in &frame.slots {
+            match slot {
+                Bound::Lazy(scoped) => track_env(ids, &scoped.env),
+                Bound::Op(Callable::Lambda(_, lenv)) | Bound::Op(Callable::Let(_, lenv)) => {
+                    track_env(ids, lenv);
+                }
+                Bound::Val(_) | Bound::Let(_) | Bound::Op(Callable::Global(_)) => {}
+            }
+        }
+        at = frame.next.as_ref();
+    }
 }
 
 /// What `slot` names in `env`, with the environment whose innermost frame holds it, or none
@@ -89,10 +180,590 @@ pub fn lookup<'a>(env: &Env<'a>, slot: LocalSlot) -> Option<(Bound<'a>, Env<'a>)
     Some((b, at))
 }
 
-/// A value a name was given where the walk stands, which every later use on the same path has
-pub(super) struct Named<'a> {
-    pub frame: Rc<Frame<'a>>,
+/// Primed-variable state that a cached local's evaluation actually observed
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PrimedDeps {
+    /// Evaluation read no primed variables and could not observe `Spec::changing`
+    None,
+    /// Evaluation consulted the listed primed slots (sorted, deduplicated); `changing` is
+    /// `Some(flag)` iff an unassigned slot was consulted so `Spec::changing` governed the
+    /// fault cause
+    Slots {
+        slots: Vec<(usize, Option<CoreVal>)>,
+        changing: Option<bool>,
+    },
+}
+
+impl PrimedDeps {
+    pub(super) fn matches(&self, st: &St, changing: bool) -> bool {
+        match self {
+            Self::None => true,
+            Self::Slots {
+                slots,
+                changing: need,
+            } => {
+                need.is_none_or(|c| c == changing)
+                    && slots.iter().all(|(idx, val)| {
+                        st.primed.get(*idx).and_then(Option::as_ref) == val.as_ref()
+                    })
+            }
+        }
+    }
+}
+
+/// Primed-slot reads recorded dynamically while evaluating a cached local
+#[derive(Default)]
+pub(super) struct PrimedReads {
+    slots: Vec<usize>,
+    changing: bool,
+}
+
+impl PrimedReads {
+    pub(super) fn record_slot(&mut self, idx: usize) {
+        self.slots.push(idx);
+    }
+
+    pub(super) fn record_changing(&mut self) {
+        self.changing = true;
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        self.slots.extend_from_slice(&other.slots);
+        self.changing |= other.changing;
+    }
+
+    pub(super) fn extend_from_deps(&mut self, deps: &PrimedDeps) {
+        match deps {
+            PrimedDeps::None => {}
+            PrimedDeps::Slots { slots, changing } => {
+                self.slots.extend(slots.iter().map(|(idx, _)| *idx));
+                if changing.is_some() {
+                    self.changing = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn into_deps(mut self, st: &St, changing: bool) -> PrimedDeps {
+        if self.slots.is_empty() {
+            debug_assert!(!self.changing);
+            return PrimedDeps::None;
+        }
+        self.slots.sort_unstable();
+        self.slots.dedup();
+        let slots = self
+            .slots
+            .into_iter()
+            .map(|idx| (idx, st.primed.get(idx).cloned().flatten()))
+            .collect();
+        PrimedDeps::Slots {
+            slots,
+            changing: self.changing.then_some(changing),
+        }
+    }
+}
+
+/// Complete evaluation context that governs a cached local's value and error behavior
+#[derive(Clone, Debug)]
+pub(super) struct NamedKey {
+    pub frame: FrameId,
     pub idx: u32,
     pub mode: Mode,
+    pub demand: Demand,
+    pub raising: Raising,
+    pub stage: FaultStage,
+    pub phase: EffectPhase,
+    pub primed: PrimedDeps,
+}
+
+/// Context at a local lookup site, matched against a cached [`Named`] entry
+pub(super) struct LookupCtx<'a> {
+    pub frame: FrameId,
+    pub idx: u32,
+    pub mode: Mode,
+    pub demand: Demand,
+    pub raising: Raising,
+    pub stage: FaultStage,
+    pub phase: EffectPhase,
+    pub changing: bool,
+    pub st: &'a St,
+}
+
+/// A value a name was given where the walk stands, which every later use on the same path
+/// under a compatible [`LookupCtx`] has
+pub(super) struct Named {
+    pub key: NamedKey,
     pub value: CoreVal,
+}
+
+impl Named {
+    /// Whether this dominating cached evaluation satisfies a later lookup under `ctx`
+    pub(super) fn matches(&self, ctx: &LookupCtx<'_>) -> bool {
+        let NamedKey {
+            frame,
+            idx,
+            mode,
+            demand,
+            raising,
+            stage,
+            phase,
+            primed,
+        } = &self.key;
+        let LookupCtx {
+            frame: want_frame,
+            idx: want_idx,
+            mode: want_mode,
+            demand: want_demand,
+            raising: want_raising,
+            stage: want_stage,
+            phase: want_phase,
+            changing,
+            st,
+        } = *ctx;
+        *frame == want_frame
+            && *idx == want_idx
+            && *mode == want_mode
+            && *stage == want_stage
+            && *phase == want_phase
+            && raising.satisfies(want_raising)
+            && demand.satisfies(&self.value, want_demand)
+            && primed.matches(st, changing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_abi::FaultStage;
+    use warpspec_value::canon::{NameTable, Tree};
+
+    use super::{
+        FrameAlloc, FrameId, LookupCtx, Named, NamedKey, PrimedDeps, PrimedReads, push,
+        push_untracked, track_env,
+    };
+    use crate::pipeline::core_ir::{EffectPhase, TempId};
+    use crate::pipeline::specialize::value::Demand;
+    use crate::pipeline::specialize::{Mode, Raising, St};
+    use crate::pipeline::types::{CoreVal, Sort};
+
+    #[test]
+    fn frame_alloc_gives_unique_deterministic_ids_and_untracked_has_none() {
+        let mut a = FrameAlloc::default();
+        let mut b = FrameAlloc::default();
+        let f0 = push(&mut a, &None, Vec::new()).unwrap();
+        let f1 = push(&mut a, &Some(f0.clone()), Vec::new()).unwrap();
+        let g0 = push(&mut b, &None, Vec::new()).unwrap();
+        let g1 = push(&mut b, &Some(g0.clone()), Vec::new()).unwrap();
+        assert_eq!(f0.id(), g0.id());
+        assert_eq!(f1.id(), g1.id());
+        assert_ne!(f0.id(), f1.id());
+        assert!(f0.id().is_some());
+        let untracked = push_untracked(&None, Vec::new()).unwrap();
+        assert_eq!(untracked.id(), None);
+        let shared = Some(untracked.clone());
+        track_env(&mut a, &shared);
+        let tracked_id = untracked.id();
+        assert!(tracked_id.is_some());
+        // promoting the same shared frame again preserves its FrameId
+        track_env(&mut a, &shared);
+        assert_eq!(untracked.id(), tracked_id);
+    }
+
+    #[test]
+    fn named_matches_distinguishes_every_context_field() {
+        let mut ids = FrameAlloc::default();
+        let f0 = ids.next();
+        let f1 = ids.next();
+        let tree = Tree::new(NameTable::new([]));
+        let one = CoreVal::Static(tree.int(1));
+        let two = CoreVal::Static(tree.int(2));
+        let dyn_val = CoreVal::Dynamic(TempId(0), Sort::Dynamic);
+
+        let st_assigned_and_missing = St {
+            mode: Mode::Next,
+            primed: vec![Some(one.clone()), None],
+        };
+        let st_primed_mode = St {
+            mode: Mode::Primed,
+            primed: vec![Some(one.clone()), None],
+        };
+        let st_slot0_changed = St {
+            mode: Mode::Next,
+            primed: vec![Some(two.clone()), None],
+        };
+        let st_slot1_assigned = St {
+            mode: Mode::Next,
+            primed: vec![Some(one.clone()), Some(two)],
+        };
+
+        let entry = Named {
+            key: NamedKey {
+                frame: f0,
+                idx: 0,
+                mode: Mode::Next,
+                demand: Demand::Value,
+                raising: Raising::Entry,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                primed: PrimedDeps::Slots {
+                    slots: vec![(0, Some(one)), (1, None)],
+                    changing: Some(false),
+                },
+            },
+            value: dyn_val,
+        };
+        let base_ctx = LookupCtx {
+            frame: f0,
+            idx: 0,
+            mode: Mode::Next,
+            demand: Demand::Value,
+            raising: Raising::Entry,
+            stage: FaultStage::Next,
+            phase: EffectPhase::Successor,
+            changing: false,
+            st: &st_assigned_and_missing,
+        };
+        assert!(entry.matches(&base_ctx));
+
+        // each field mutated individually must reject the match
+        assert!(!entry.matches(&LookupCtx {
+            frame: f1,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx { idx: 1, ..base_ctx }));
+        assert!(!entry.matches(&LookupCtx {
+            mode: Mode::Primed,
+            st: &st_primed_mode,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            demand: Demand::Truth("a conjunct"),
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            demand: Demand::Invariant,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            demand: Demand::Assignment,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            raising: Raising::Own,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            stage: FaultStage::Constraint,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            phase: EffectPhase::State,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            st: &st_slot0_changed,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            st: &st_slot1_assigned,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            changing: true,
+            ..base_ctx
+        }));
+    }
+
+    #[test]
+    fn primed_reads_records_dedups_and_propagates_changing() {
+        let tree = Tree::new(NameTable::new([]));
+        let one = CoreVal::Static(tree.int(1));
+        let st = St {
+            mode: Mode::Next,
+            primed: vec![Some(one.clone()), None],
+        };
+
+        // empty reads become PrimedDeps::None
+        assert_eq!(
+            PrimedReads::default().into_deps(&st, true),
+            PrimedDeps::None
+        );
+
+        // assigned-only reads sort/dedup slots and leave changing as None
+        let mut assigned_only = PrimedReads::default();
+        assigned_only.record_slot(0);
+        assigned_only.record_slot(0);
+        let deps_assigned = assigned_only.into_deps(&st, true);
+        assert_eq!(
+            deps_assigned,
+            PrimedDeps::Slots {
+                slots: vec![(0, Some(one.clone()))],
+                changing: None,
+            }
+        );
+
+        // unassigned read captures changing and propagates across extend / extend_from_deps
+        let mut inner = PrimedReads::default();
+        inner.record_slot(1);
+        inner.record_changing();
+        let deps_inner = inner.into_deps(&st, false);
+        assert_eq!(
+            deps_inner,
+            PrimedDeps::Slots {
+                slots: vec![(1, None)],
+                changing: Some(false),
+            }
+        );
+
+        let mut outer = PrimedReads::default();
+        outer.extend_from_deps(&deps_assigned);
+        outer.extend_from_deps(&deps_inner);
+        let deps_outer = outer.into_deps(&st, false);
+        assert_eq!(
+            deps_outer,
+            PrimedDeps::Slots {
+                slots: vec![(0, Some(one)), (1, None)],
+                changing: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn named_matches_reuses_dominating_entries_and_blocks_incompatible_contexts() {
+        let mut ids = FrameAlloc::default();
+        let f0 = ids.next();
+        let tree = Tree::new(NameTable::new([]));
+        let one = CoreVal::Static(tree.int(1));
+        let two = CoreVal::Static(tree.int(2));
+        let truth_val = CoreVal::Static(tree.bool(true));
+        let dynamic_val = CoreVal::Dynamic(TempId(0), Sort::Dynamic);
+
+        let st_initial = St {
+            mode: Mode::Next,
+            primed: vec![None, None],
+        };
+        let st_v0_set = St {
+            mode: Mode::Next,
+            primed: vec![Some(one.clone()), None],
+        };
+        let st_both_set = St {
+            mode: Mode::Next,
+            primed: vec![Some(one.clone()), Some(two.clone())],
+        };
+
+        fn make_ctx<'a>(
+            frame: FrameId,
+            st: &'a St,
+            demand: Demand,
+            raising: Raising,
+            changing: bool,
+        ) -> LookupCtx<'a> {
+            LookupCtx {
+                frame,
+                idx: 0,
+                mode: st.mode,
+                demand,
+                raising,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                changing,
+                st,
+            }
+        }
+
+        // unprimed boolean entry dominates across primed assignments, changing, Truth labels,
+        // Demand::Value, and inner Entry/Unordered raising
+        let unprimed_bool = Named {
+            key: NamedKey {
+                frame: f0,
+                idx: 0,
+                mode: Mode::Next,
+                demand: Demand::Truth("a conjunct"),
+                raising: Raising::Own,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                primed: PrimedDeps::None,
+            },
+            value: truth_val.clone(),
+        };
+        assert!(unprimed_bool.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Truth("an IF condition"),
+            Raising::Entry,
+            true
+        )));
+        assert!(unprimed_bool.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Value,
+            Raising::Unordered,
+            true
+        )));
+        assert!(unprimed_bool.matches(&make_ctx(
+            f0,
+            &st_v0_set,
+            Demand::Invariant,
+            Raising::Own,
+            false
+        )));
+        assert!(!unprimed_bool.matches(&make_ctx(
+            f0,
+            &st_initial,
+            Demand::Assignment,
+            Raising::Own,
+            false
+        )));
+
+        // Entry entry never leaks outward to Own or Unordered
+        let entry_cached = Named {
+            key: NamedKey {
+                frame: f0,
+                idx: 0,
+                mode: Mode::Next,
+                demand: Demand::Value,
+                raising: Raising::Entry,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                primed: PrimedDeps::None,
+            },
+            value: one.clone(),
+        };
+        assert!(entry_cached.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Value,
+            Raising::Entry,
+            false
+        )));
+        assert!(!entry_cached.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+        assert!(!entry_cached.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Value,
+            Raising::Unordered,
+            false
+        )));
+
+        // non-boolean Demand::Value entry is NOT reused for Demand::Truth or Demand::Invariant
+        let non_bool = Named {
+            key: NamedKey {
+                frame: f0,
+                idx: 0,
+                mode: Mode::Next,
+                demand: Demand::Value,
+                raising: Raising::Own,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                primed: PrimedDeps::None,
+            },
+            value: dynamic_val,
+        };
+        assert!(non_bool.matches(&make_ctx(
+            f0,
+            &st_initial,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+        assert!(!non_bool.matches(&make_ctx(
+            f0,
+            &st_initial,
+            Demand::Truth("an implication"),
+            Raising::Own,
+            false
+        )));
+        assert!(!non_bool.matches(&make_ctx(
+            f0,
+            &st_initial,
+            Demand::Invariant,
+            Raising::Own,
+            false
+        )));
+
+        // primed entry keyed on assigned slot 0 stays valid when slot 1 or changing changes,
+        // and invalidates when slot 0 differs
+        let primed_slot0 = Named {
+            key: NamedKey {
+                frame: f0,
+                idx: 0,
+                mode: Mode::Next,
+                demand: Demand::Value,
+                raising: Raising::Own,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                primed: PrimedDeps::Slots {
+                    slots: vec![(0, Some(one))],
+                    changing: None,
+                },
+            },
+            value: two.clone(),
+        };
+        assert!(primed_slot0.matches(&make_ctx(
+            f0,
+            &st_v0_set,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+        assert!(primed_slot0.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+        assert!(primed_slot0.matches(&make_ctx(f0, &st_v0_set, Demand::Value, Raising::Own, true)));
+        assert!(!primed_slot0.matches(&make_ctx(
+            f0,
+            &st_initial,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+
+        // primed entry that observed an unassigned slot also invalidates when changing flips
+        let primed_unassigned = Named {
+            key: NamedKey {
+                frame: f0,
+                idx: 0,
+                mode: Mode::Next,
+                demand: Demand::Value,
+                raising: Raising::Own,
+                stage: FaultStage::Next,
+                phase: EffectPhase::Successor,
+                primed: PrimedDeps::Slots {
+                    slots: vec![(1, None)],
+                    changing: Some(false),
+                },
+            },
+            value: two,
+        };
+        assert!(primed_unassigned.matches(&make_ctx(
+            f0,
+            &st_v0_set,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+        assert!(!primed_unassigned.matches(&make_ctx(
+            f0,
+            &st_v0_set,
+            Demand::Value,
+            Raising::Own,
+            true
+        )));
+        assert!(!primed_unassigned.matches(&make_ctx(
+            f0,
+            &st_both_set,
+            Demand::Value,
+            Raising::Own,
+            false
+        )));
+    }
 }

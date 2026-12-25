@@ -25,7 +25,7 @@ use warpspec_sema::evaluation::{AfterAssigned, Walk};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, VarId};
 use warpspec_value::canon::CanonValue;
 
-use super::env::{Bound, Callable, Env, let_frame, lookup};
+use super::env::{Bound, Callable, Env, lookup};
 use super::sets::Stream;
 use super::value::static_domains;
 use super::{
@@ -117,7 +117,9 @@ impl<'a> Spec<'a> {
         let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
         let searching = std::mem::replace(&mut self.searching, true);
         let changing = std::mem::replace(&mut self.changing, false);
+        let primed_reads = std::mem::take(&mut self.primed_reads);
         let search = self.region(|s| s.act(act, env, k, st));
+        self.primed_reads = primed_reads;
         self.after_assigned = after;
         self.searching = searching;
         self.changing = changing;
@@ -223,7 +225,9 @@ impl<'a> Spec<'a> {
                         self.act_call(&Callable::Let(def, at), args, env, k, st)
                     }
                     Some((Bound::Op(c), _)) => self.act_call(&c, args, env, k, st),
-                    Some((Bound::Lazy(x, xenv), _)) if args.is_empty() => self.act(x, &xenv, k, st),
+                    Some((Bound::Lazy(scoped), _)) if args.is_empty() => {
+                        self.act(scoped.expr, &scoped.env, k, st)
+                    }
                     Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
                     Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
                         unsupported("an unresolved local action call")
@@ -254,7 +258,7 @@ impl<'a> Spec<'a> {
             }
             ExprKind::Label(x) => self.act(x, env, k, st),
             ExprKind::Let(g, body) => {
-                let env = let_frame(g, env);
+                let env = self.let_env(g, env);
                 self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {
@@ -298,7 +302,7 @@ impl<'a> Spec<'a> {
                 unsupported("operator without a call proof")
             }
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
+                Some((Bound::Lazy(scoped), _)) => self.act(scoped.expr, &scoped.env, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.no_let_effects(def)?;
                     self.unfold(|s| s.act(&def.body, &at, k, st))

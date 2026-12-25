@@ -448,6 +448,23 @@ impl Raising {
             Self::Fingerprint => Self::Fingerprint,
         }
     }
+
+    /// Whether a value already evaluated on a dominating path under `self` satisfies a later
+    /// use under `needed`: exact raising modes match, and an outer evaluation that already
+    /// raised real faults (`Own` or `Fingerprint`) satisfies inner weakened contexts (`Entry`
+    /// or `Unordered`) without leaking weakened traps outward
+    pub(super) fn satisfies(self, needed: Self) -> bool {
+        match (self, needed) {
+            (Self::Own, Self::Own | Self::Entry | Self::Unordered)
+            | (Self::Fingerprint, Self::Fingerprint | Self::Entry | Self::Unordered)
+            | (Self::Entry, Self::Entry)
+            | (Self::Unordered, Self::Unordered) => true,
+            (Self::Own, Self::Fingerprint)
+            | (Self::Fingerprint, Self::Own)
+            | (Self::Entry, Self::Own | Self::Fingerprint | Self::Unordered)
+            | (Self::Unordered, Self::Own | Self::Fingerprint | Self::Entry) => false,
+        }
+    }
 }
 
 impl St {
@@ -497,8 +514,12 @@ pub(crate) struct Spec<'a> {
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
     kept_domains: HashMap<ExprId, CanonValue>,
+    /// Deterministic allocator of lexical frame identifiers for this specialization run
+    frames: env::FrameAlloc,
+    /// Stack of active dynamic primed-read recorders for nested cached local evaluations
+    primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
-    names: Vec<Vec<env::Named<'a>>>,
+    names: Vec<Vec<env::Named>>,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
     /// How many members the sets built on the current path may have listed in all, which
@@ -589,6 +610,8 @@ impl<'a> Spec<'a> {
             vars: Vec::new(),
             held: HashMap::new(),
             fixed: HashMap::new(),
+            frames: env::FrameAlloc::default(),
+            primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
             kept_domains: kept_domains(input),
@@ -688,6 +711,24 @@ impl<'a> Spec<'a> {
         r
     }
 
+    /// Evaluates `f` while recording every primed-slot read it performs, unconditionally
+    /// merging the recorded reads into any enclosing recorder even if `f` halts
+    fn track_primed_reads<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> (R<T>, env::PrimedReads) {
+        self.primed_reads.push(env::PrimedReads::default());
+        let res = f(self);
+        let reads = self
+            .primed_reads
+            .pop()
+            .expect("balanced primed_reads frame");
+        if let Some(parent) = self.primed_reads.last_mut() {
+            parent.extend(&reads);
+        }
+        (res, reads)
+    }
+
     /// Runs `f` and takes back everything it wrote
     fn trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let mark = self.b.mark();
@@ -715,6 +756,45 @@ impl<'a> Spec<'a> {
     /// The sort the layout gives variable `v`
     fn var_sort(&self, v: VarId) -> Sort {
         self.layout.schema.vars[v.index()].sort.clone()
+    }
+
+    /// Pushes a tracked lexical frame onto `env`
+    pub(super) fn push_env(&mut self, env: &Env<'a>, slots: Vec<env::Bound<'a>>) -> Env<'a> {
+        env::push(&mut self.frames, env, slots)
+    }
+
+    /// Pushes a tracked lexical frame with provenance `from` onto `env`
+    pub(super) fn push_env_from(
+        &mut self,
+        env: &Env<'a>,
+        slots: Vec<env::Bound<'a>>,
+        from: env::Source<'a>,
+    ) -> Env<'a> {
+        env::push_from(&mut self.frames, env, slots, from)
+    }
+
+    /// Pushes the tracked lexical frame for LET group `g` onto `env`
+    pub(super) fn let_env(
+        &mut self,
+        g: &'a warpspec_sema::hir::LetGroup,
+        env: &Env<'a>,
+    ) -> Env<'a> {
+        env::let_frame(&mut self.frames, g, env)
+    }
+
+    /// The frames startup froze, whose values need no evaluation
+    fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+        frames.iter().fold(None, |env, frame| match frame {
+            Capture::Values(values) => self.push_env_from(
+                &env,
+                values
+                    .iter()
+                    .map(|&v| env::Bound::Val(CoreVal::Static(v.clone())))
+                    .collect(),
+                env::Source::Startup,
+            ),
+            Capture::Definitions(group) => self.let_env(group, &env),
+        })
     }
 
     fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
@@ -751,7 +831,7 @@ impl<'a> Spec<'a> {
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
-            let env = environment(&action.frames);
+            let env = self.environment(&action.frames);
             slots.push(Slot {
                 tlc_action_id,
                 split: a.split,
@@ -774,7 +854,7 @@ impl<'a> Spec<'a> {
         let mut out = Vec::with_capacity(search.invariants.len());
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
-            let env = environment(&check.frames);
+            let env = self.environment(&check.frames);
             let body = self.atom(Mode::State, |s, st| s.invariant_truth(c.expr, &env, st))?;
             out.push(Invariant {
                 index,
@@ -853,7 +933,7 @@ impl<'a> Spec<'a> {
         mode: Mode,
     ) -> Result<AtomEval, ControlledError> {
         let e = check.root.expr;
-        let env = environment(&check.frames);
+        let env = self.environment(&check.frames);
         Ok(AtomEval {
             source: AtomSource::Property(e.id()),
             body: self.atom(mode, |s, st| s.truth(e, &env, st, "a property"))?,
@@ -868,7 +948,7 @@ impl<'a> Spec<'a> {
         atom: &Scoped<'a, TemporalAtom<'a>>,
         mode: Mode,
     ) -> Result<AtomEval, ControlledError> {
-        let env = environment(&atom.frames);
+        let env = self.environment(&atom.frames);
         let (source, body) = match atom.root.test {
             TemporalTest::Pred(p) => (
                 TemporalTest::Pred(p.id()),
@@ -1107,21 +1187,6 @@ fn refused(h: Halt) -> ControlledError {
         // a root closes every path that fails into its regions
         Halt::Fails(_) => DeclineReason::InitialEvaluation.into(),
     }
-}
-
-/// The frames startup froze, whose values need no evaluation
-fn environment<'a>(frames: &[Capture<'a>]) -> Env<'a> {
-    frames.iter().fold(None, |env, frame| match frame {
-        Capture::Values(values) => env::push_from(
-            &env,
-            values
-                .iter()
-                .map(|&v| env::Bound::Val(CoreVal::Static(v.clone())))
-                .collect(),
-            env::Source::Startup,
-        ),
-        Capture::Definitions(group) => env::let_frame(group, &env),
-    })
 }
 
 /// The Boolean `v` certainly is, if known

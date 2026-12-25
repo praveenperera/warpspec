@@ -13,8 +13,6 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::rc::Rc;
-
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, OperatorSource};
 use warpspec_sema::hir::{
@@ -23,7 +21,7 @@ use warpspec_sema::hir::{
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
-use super::env::{Bound, Callable, Env, Named, Source, let_frame, lookup, push, push_from};
+use super::env::{Bound, Callable, Env, LookupCtx, Named, NamedKey, Scoped, Source, lookup};
 use super::sets::member_frames;
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
@@ -51,7 +49,7 @@ const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of fo
                            but no element of S satisfied P";
 
 /// What a walk wants of the value it computes
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Demand {
     /// The value as it is
     Value,
@@ -62,6 +60,23 @@ pub(super) enum Demand {
     /// A Boolean invariant, where a non-boolean result declines or traps because the packed
     /// invariant error bit cannot claim `NotBoolean` during replay
     Invariant,
+}
+
+impl Demand {
+    /// Whether a value already evaluated on a dominating path under `self` (yielding `val`)
+    /// satisfies a later use with demand `needed`
+    pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
+        match (self, needed) {
+            // assignment streams inspect set syntax rather than reusing a cached value
+            (Self::Assignment, _) | (_, Self::Assignment) => false,
+            // a dominating evaluation already produced the value and raised any errors
+            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            // once proven boolean on every reachable path, caller diagnostic text cannot fire
+            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
+                self == needed || sorts::of(val) == Sort::Bool
+            }
+        }
+    }
 }
 
 /// How an arm of a conditional ended: the statements it wrote and the value it yields, or the
@@ -153,7 +168,7 @@ impl<'a> Spec<'a> {
             // forms whose arms or body take the demand
             ExprKind::Label(x) => return self.value_by(x, env, st, d),
             ExprKind::Let(g, body) => {
-                let env = let_frame(g, env);
+                let env = self.let_env(g, env);
                 return self.value_by(body, &env, st, d);
             }
             ExprKind::If(c, a, b) => {
@@ -364,35 +379,64 @@ impl<'a> Spec<'a> {
         let Some((b, at)) = lookup(env, slot) else {
             return unsupported("a local name past its frames");
         };
-        let name = match (d, at.clone()) {
-            // the members an assignment walks depend on how the set is written
+        if let Bound::Val(v) = b {
+            return self.demand(v, d, None);
+        }
+        let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
+            // the members an assignment walks depend on how the set is written, and
+            // untracked analysis frames have no specialization FrameId
             (Demand::Assignment, _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => {
-                Some((frame, slot.idx))
-            }
+            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
         };
-        if let Some((frame, idx)) = &name {
-            let named = (self.names.iter().rev().flatten())
-                .find(|n| n.idx == *idx && n.mode == st.mode && Rc::ptr_eq(&n.frame, frame));
-            if let Some(v) = named.map(|n| n.value.clone()) {
-                return self.demand(v, d, None);
+        if let Some(frame) = cache_frame {
+            let ctx = LookupCtx {
+                frame,
+                idx: slot.idx,
+                mode: st.mode,
+                demand: d,
+                raising: self.raising,
+                stage: self.stage,
+                phase: self.phase,
+                changing: self.changing,
+                st,
+            };
+            if let Some(hit) = self.names.iter().rev().flatten().find(|n| n.matches(&ctx)) {
+                if let Some(reads) = self.primed_reads.last_mut() {
+                    reads.extend_from_deps(&hit.key.primed);
+                }
+                return Ok(hit.value.clone());
             }
         }
-        let v = match b {
-            Bound::Val(v) => return self.demand(v, d, None),
-            Bound::Lazy(x, xenv) => self.value_by(x, &xenv, st, d)?,
+        let eval = |s: &mut Self| match b {
+            Bound::Val(_) => unreachable!("handled above"),
+            Bound::Lazy(scoped) => s.value_by(scoped.expr, &scoped.env, st, d),
             Bound::Let(def) if def.params.is_empty() => {
-                self.no_let_effects(def)?;
-                self.unfold(|s| s.value_by(&def.body, &at, st, d))?
+                s.no_let_effects(def)?;
+                s.unfold(|s| s.value_by(&def.body, &at, st, d))
             }
-            Bound::Let(_) | Bound::Op(_) => return unsupported("an operator used as a value"),
+            Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
         };
-        // the name stands for one value on the rest of this path, whose errors are raised by now
-        if let (Some((frame, idx)), Some(scope)) = (name, self.names.last_mut()) {
+        // the name stands for one value on the rest of this path wherever its context and any
+        // primed variables it actually read still match
+        let Some(frame) = cache_frame.filter(|_| !self.names.is_empty()) else {
+            return eval(self);
+        };
+        let (res, reads) = self.track_primed_reads(eval);
+        let v = res?;
+        let primed = reads.into_deps(st, self.changing);
+        let key = NamedKey {
+            frame,
+            idx: slot.idx,
+            mode: st.mode,
+            demand: d,
+            raising: self.raising,
+            stage: self.stage,
+            phase: self.phase,
+            primed,
+        };
+        if let Some(scope) = self.names.last_mut() {
             scope.push(Named {
-                frame,
-                idx,
-                mode: st.mode,
+                key,
                 value: v.clone(),
             });
         }
@@ -490,6 +534,12 @@ impl<'a> Spec<'a> {
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+        if let Some(reads) = self.primed_reads.last_mut() {
+            reads.record_slot(v.index());
+            if matches!(st.primed.get(v.index()), Some(None) | None) {
+                reads.record_changing();
+            }
+        }
         let program = &self.input.program;
         let name = match v.index().checked_sub(self.vars()) {
             None => program.var_name(v),
@@ -544,9 +594,8 @@ impl<'a> Spec<'a> {
                     return unsupported("a LAMBDA applied to the wrong number of arguments");
                 }
                 let arity = vec![0; l.params as usize];
-                return self
-                    .arg_slots(&arity, args, env)
-                    .map(|slots| (&l.body, push(lenv, slots)));
+                let slots = self.arg_slots(&arity, args, env)?;
+                return Ok((&l.body, self.push_env(lenv, slots)));
             }
             Callable::Let(def, fenv) => (&def.params, &def.body, fenv.clone()),
         };
@@ -554,7 +603,7 @@ impl<'a> Spec<'a> {
             return unsupported("an operator applied to the wrong number of arguments");
         }
         let slots = self.arg_slots(params, args, env)?;
-        Ok((body, push(&outer, slots)))
+        Ok((body, self.push_env(&outer, slots)))
     }
 
     /// How each argument of `args` binds a parameter of arity `params`: an operator for an
@@ -575,7 +624,10 @@ impl<'a> Spec<'a> {
                     },
                 )));
             }
-            out.push(Bound::Lazy(a, env.clone()));
+            out.push(Bound::Lazy(Scoped {
+                expr: a,
+                env: env.clone(),
+            }));
         }
         Ok(out)
     }
@@ -679,7 +731,9 @@ impl<'a> Spec<'a> {
         }
         if let ExprKind::Local(slot) = &x.kind {
             match lookup(env, *slot) {
-                Some((Bound::Lazy(y, yenv), _)) => return self.tuple_parts(y, &yenv, out),
+                Some((Bound::Lazy(scoped), _)) => {
+                    return self.tuple_parts(scoped.expr, &scoped.env, out);
+                }
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.no_let_effects(def)?;
                     return self.unfold(|s| s.tuple_parts(&def.body, &at, out));
@@ -1477,7 +1531,7 @@ impl<'a> Spec<'a> {
         let len = self.length(&value, id)?;
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let x = s.apply(value.clone(), i, id)?;
-            let inner = push(&outer, vec![Bound::Val(x.clone())]);
+            let inner = s.push_env(&outer, vec![Bound::Val(x.clone())]);
             let keep = s.unfold(|s| s.truth(body, &inner, st, "a sequence predicate"))?;
             s.cond(
                 keep,
@@ -1620,7 +1674,14 @@ impl<'a> Spec<'a> {
         let k = key.as_ref().unwrap_or(k);
         let update = |s: &mut Self, at| {
             let new = if rest.is_empty() {
-                let xenv = push_from(env, vec![Bound::Val(at)], Source::PartOf(e, env.clone()));
+                let xenv = s.push_env_from(
+                    env,
+                    vec![Bound::Val(at)],
+                    Source::PartOf(Scoped {
+                        expr: e,
+                        env: env.clone(),
+                    }),
+                );
                 s.value(x, &xenv, st)?
             } else {
                 s.except_at(at, rest, x, env, st, e)?
@@ -2133,7 +2194,8 @@ impl<'a> Spec<'a> {
                 }
                 let mut xs = Vec::new();
                 for j in 1..=n {
-                    let inner = push(env, vec![Bound::Val(CoreVal::Static(self.tree.int(j)))]);
+                    let inner =
+                        self.push_env(env, vec![Bound::Val(CoreVal::Static(self.tree.int(j)))]);
                     xs.push(self.built_entry(body, &inner, st)?);
                 }
                 return self.make_seq(xs, id);
@@ -2142,7 +2204,7 @@ impl<'a> Spec<'a> {
                     u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
                 });
                 return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
-                    let inner = push(env, vec![Bound::Val(i)]);
+                    let inner = s.push_env(env, vec![Bound::Val(i)]);
                     let x = s.built_entry(body, &inner, st)?;
                     s.extend(true, acc, x, id)
                 });
