@@ -1796,3 +1796,193 @@ fn trace_permissions_are_checked_in_the_postcondition() {
         }
     }
 }
+
+#[test]
+fn compile_deadline_falls_back_to_running_probe_and_forced_jit_ignores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    // 20,001 states keep the tier-0 probe running past 1 ms while the 250-way disjunction keeps
+    // compilation running past 1 ms so the compile ceiling fires deterministically
+    fs::write(
+        dir.path().join("SlowCompile.tla"),
+        r#"---- MODULE SlowCompile ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("SlowCompile.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let auto = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "SlowCompile.tla", "--json", "--cache-dir"])
+            .arg(&cache)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_TIER0_MAX_MS"),
+        0,
+    );
+    assert_eq!(auto["result"], "ok", "{auto}");
+    assert_eq!(auto["cpu_backend"], "interp", "{auto}");
+    assert_eq!(auto["stats"]["distinct"], 20_001, "{auto}");
+    assert_eq!(auto["stats"]["generated"], 20_001, "{auto}");
+    assert_eq!(auto["stats"]["depth"], 20_001, "{auto}");
+    assert!(auto["error"].is_null(), "{auto}");
+    assert!(
+        auto["tier0"]["outcome"] == "fallback" || auto["tier0"]["outcome"] == "checked",
+        "{auto}"
+    );
+    if auto["tier0"]["outcome"] == "fallback" {
+        assert!(
+            auto["notes"].as_array().unwrap().iter().any(|n| n
+                .as_str()
+                .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
+            "{auto}"
+        );
+    }
+
+    // hitting the ceiling must never cache a decline: disabling the ceiling compiles cleanly
+    let compiled = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "SlowCompile.tla", "--cpu", "--json", "--cache-dir"])
+            .arg(&cache)
+            .env("WARPSPEC_TIER0", "off")
+            .env("WARPSPEC_COMPILE_MAX_MS", "off")
+            .env_remove("WARPSPEC_CPU_BACKEND"),
+        0,
+    );
+    assert_eq!(compiled["cpu_backend"], "jit", "{compiled}");
+    assert_eq!(compiled["stats"]["distinct"], 20_001, "{compiled}");
+
+    // forced --cpu-backend jit ignores WARPSPEC_COMPILE_MAX_MS=1
+    let forced_jit = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "SlowCompile.tla",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--no-cache",
+                "--json",
+            ])
+            .env("WARPSPEC_COMPILE_MAX_MS", "1"),
+        0,
+    );
+    assert_eq!(forced_jit["cpu_backend"], "jit", "{forced_jit}");
+    assert_eq!(forced_jit["stats"]["distinct"], 20_001, "{forced_jit}");
+    assert!(forced_jit["error"].is_null(), "{forced_jit}");
+}
+
+#[test]
+fn automatic_mode_probes_gpu_before_compiling_while_forced_gpu_reports_spec_blockers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("GpuBlocked.tla"),
+        r#"---- MODULE GpuBlocked ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ PrintT(x) /\ x' = x + 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("GpuBlocked.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // automatic mode checks probe_device first so WARPSPEC_NO_GPU skips GPU compilation
+    let auto = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "GpuBlocked.tla", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_CUDA_BACKEND"),
+        0,
+    );
+    assert_eq!(auto["backend"], "cpu", "{auto}");
+    assert_eq!(auto["gpu_ineligible"]["outcome"], "cpu_fallback", "{auto}");
+    assert_eq!(
+        auto["gpu_ineligible"]["blockers"][0]["kind"], "device",
+        "{auto}"
+    );
+    assert_eq!(
+        auto["gpu_ineligible"]["blockers"][0]["subject"]["name"], "WARPSPEC_NO_GPU",
+        "{auto}"
+    );
+
+    // forced --gpu still compiles first so spec-level refusal reasons stay informative
+    let forced = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "GpuBlocked.tla", "--gpu", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_CUDA_BACKEND"),
+        1,
+    );
+    assert_eq!(forced["result"], "stopped", "{forced}");
+    assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
+    assert_eq!(
+        forced["gpu_ineligible"]["blockers"][0]["kind"], "cpu_only_builtin",
+        "{forced}"
+    );
+}
+
+#[test]
+fn default_mode_tier0_race_does_not_leak_effects_on_printing_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("PrintStart.tla"),
+        r#"---- MODULE PrintStart ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME PrintT("hello")
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("PrintStart.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "PrintStart.tla", "--no-cache", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_TIER0_MAX_MS"),
+        0,
+    );
+    assert_eq!(r["result"], "ok", "{r}");
+    assert_eq!(r["cpu_backend"], "jit", "{r}");
+    assert!(r["speculative"].is_null(), "{r}");
+    assert_eq!(r["prints"], json!(["\"hello\""]), "{r}");
+    assert_eq!(r["stats"]["distinct"], 4, "{r}");
+}
