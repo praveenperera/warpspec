@@ -50,6 +50,32 @@ impl<'a> IntoIterator for &'a StartupRegisters {
     }
 }
 
+/// Startup fold status of a parameterless operator, indexed by [`crate::hir::OpId`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupMemo {
+    /// Startup has not folded this definition (non-constant or lazy constant)
+    Pending,
+    /// Startup folded this definition to a concrete value, or declined to admit it
+    Folded(Result<CanonValue, AdmissionError>),
+    /// Startup tried to fold this definition, dropped the error, and kept it as written
+    Unfolded,
+}
+
+impl StartupMemo {
+    /// The admitted canonical value if startup folded this definition cleanly
+    pub fn value(&self) -> Option<&CanonValue> {
+        match self {
+            Self::Folded(Ok(v)) => Some(v),
+            Self::Pending | Self::Folded(Err(_)) | Self::Unfolded => None,
+        }
+    }
+
+    /// Whether startup folded this definition, whether or not the value was admitted
+    pub fn is_folded(&self) -> bool {
+        matches!(self, Self::Folded(_))
+    }
+}
+
 /// Startup's constant values, operator memos, recursive domains and registers projected once
 /// into a single [`Tree`] ranked in TLC's intern order
 pub struct CanonStartup {
@@ -57,8 +83,8 @@ pub struct CanonStartup {
     pub tree: Tree,
     /// Configured constant values, indexed by [`crate::hir::ConstId`]
     pub cfg: Vec<Result<CanonValue, AdmissionError>>,
-    /// Memoized constant-level operator values, indexed by [`crate::hir::OpId`]
-    pub memos: Vec<Option<Result<CanonValue, AdmissionError>>>,
+    /// Startup fold status of each operator, indexed by [`crate::hir::OpId`]
+    pub memos: Vec<StartupMemo>,
     /// Memoized recursive function domains, indexed by [`crate::hir::OpId`]
     pub rec_doms: Vec<Option<Vec<Result<CanonValue, AdmissionError>>>>,
     /// Registers left set by startup, in deterministic key order

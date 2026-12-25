@@ -1814,3 +1814,62 @@ Substituted == C /\ y' = y";
     )
     .declines(End::Pass, (1, 2, 1), Decline::Feature);
 }
+
+/// A constant definition whose startup fold failed (or is still pending and not provably
+/// fault-free) never forces value evaluation in action position: TLC walks it as an action
+/// (stopping before a later division by zero), while value position (`W = TRUE`) evaluates it
+/// as a value and a pure constant (`TRUE \/ TRUE`) collapses to one transition
+#[test]
+fn pending_or_unfolded_constant_def_walks_as_an_action() {
+    // When W is still Pending at snapshot time and not provably fault-free, compilation
+    // declines cleanly so auto mode falls back to the interpreter (which drops the fold error
+    // and walks W as an action in 1, 3, 2 order -> passes with 3 distinct, 3 generated).
+    case(
+        "ActionFoldFail",
+        r"EXTENDS Naturals
+VARIABLE x
+W == \A i \in {1,2,3} : IF i = 2 THEN (1 \div 0) = 1 ELSE i # 3
+Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ W /\ x' = x + 10",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .declines(End::Pass, (3, 3, 3), Decline::Feature);
+    // When startup already tried to fold W (via `CONSTANT C <- W`) and dropped its error,
+    // StartupMemo::Unfolded lets compilation walk W as an action directly (1, 3, 2 order).
+    case(
+        "ActionFoldUnfolded",
+        r"EXTENDS Naturals
+CONSTANT C
+VARIABLE x
+W == \A i \in {1,2,3} : IF i = 2 THEN (1 \div 0) = 1 ELSE i # 3
+Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ W /\ x' = x + 10",
+        "CONSTANT C <- W\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 3, 3));
+    // Value position `(W = TRUE)` evaluates W in 1, 2, 3 order and hits 1 \div 0
+    case(
+        "ValueFoldFail",
+        r"EXTENDS Naturals
+VARIABLE x
+W == \A i \in {1,2,3} : IF i = 2 THEN (1 \div 0) = 1 ELSE i # 3
+Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ (W = TRUE) /\ x' = x + 10",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (2, 2, 2));
+    // A pure constant definition in Next collapses to one transition (2 generated, 2 distinct)
+    case(
+        "PureConstAction",
+        r"EXTENDS Naturals
+VARIABLE x
+P == TRUE \/ TRUE
+Init == x = 0
+Next == x = 0 /\ P /\ x' = 1",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 2, 2));
+}

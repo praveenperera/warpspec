@@ -1,7 +1,7 @@
 //! Compare startup action boundaries, labels and counts with single-worker TLC
 
 use crate::harness::{AUTO_COLD, counts};
-use crate::support::{check, modes, tlc, write_spec};
+use crate::support::{check, left_to_interpreter, modes, stopped_counts, tlc, write_spec};
 use std::path::Path;
 use std::process::Command;
 
@@ -511,6 +511,144 @@ Next == x < 2 /\ {next}
                     assert!(v["trace"].is_null() && v["error"].is_null());
                 }
             }
+        }
+    }
+}
+
+/// A constant definition whose startup fold fails (or is still pending), an unbuilt function
+/// whose body forks in an action, and an instantiated module whose definitions TLC reads as
+/// written must all match TLC 2026.11.28 across default and forced CPU backends
+#[test]
+fn constant_def_fold_unbuilt_function_and_instance_action_walks() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Constant definition whose startup fold hits 1 \div 0: in action position TLC walks
+    //    `\A i \in {1,2,3}` in 1, 3, 2 order and stops at false i = 3 -> exit 0, (3, 3, 3).
+    //    In value position `(W = TRUE)` TLC evaluates 1, 2, 3 -> exit 255, (2, 2, 2).
+    //    A pure constant `P == TRUE \/ TRUE` collapses to one transition -> exit 0, (2, 2, 2).
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "ActionFoldFail",
+        r"---- MODULE ActionFoldFail ----
+EXTENDS Naturals
+VARIABLE x
+W == \A i \in {1,2,3} : IF i = 2 THEN (1 \div 0) = 1 ELSE i # 3
+Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ W /\ x' = x + 10
+====",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ENGINES {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let what = format!("ActionFoldFail {backend}: {v}");
+        if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
+            continue;
+        }
+        assert_eq!(code, Some(0), "{what}");
+        assert_eq!(counts(&v), (3, 3, 3), "{what}");
+    }
+
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "ValueFoldFail",
+        r"---- MODULE ValueFoldFail ----
+EXTENDS Naturals
+VARIABLE x
+W == \A i \in {1,2,3} : IF i = 2 THEN (1 \div 0) = 1 ELSE i # 3
+Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ (W = TRUE) /\ x' = x + 10
+====",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ENGINES {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let what = format!("ValueFoldFail {backend}: {v}");
+        assert_eq!(code, Some(255), "{what}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
+        assert_eq!(stopped_counts(&v), (2, 2, 2), "{what}");
+    }
+
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "PureConstAction",
+        r"---- MODULE PureConstAction ----
+EXTENDS Naturals
+VARIABLE x
+P == TRUE \/ TRUE
+Init == x = 0
+Next == x = 0 /\ P /\ x' = 1
+====",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ENGINES {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let what = format!("PureConstAction {backend}: {v}");
+        assert_eq!(code, Some(0), "{what}");
+        assert_eq!(counts(&v), (2, 2, 2), "{what}");
+    }
+
+    // 2. Unbuilt function over a non-reducible domain that forks in an action: TLC walks
+    //    `TRUE \/ TRUE` -> 3 generated, 1 distinct, depth 1 (exit 0)
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "UnbuiltFork",
+        r"---- MODULE UnbuiltFork ----
+EXTENDS Naturals
+VARIABLE x
+F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
+Init == x = 0
+Next == F[{}] /\ x' = 0
+====",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ENGINES {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let what = format!("UnbuiltFork {backend}: {v}");
+        if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
+            continue;
+        }
+        assert_eq!(code, Some(0), "{what}");
+        assert_eq!(counts(&v), (1, 3, 1), "{what}");
+    }
+
+    // 3. Instantiated module definitions read as written vs root copy kept at startup
+    std::fs::write(
+        dir.path().join("Reads.tla"),
+        r"---- MODULE Reads ----
+CONSTANT C
+VARIABLE y
+Z == TRUE \/ TRUE
+F == [i \in {1} |-> Z]
+Own == Z /\ y' = y
+Entry == F[1] /\ y' = y
+Substituted == C /\ y' = y
+====",
+    )
+    .unwrap();
+    for (name, next, generated) in [
+        ("ReadsOwn", "I!Own", 3),
+        ("ReadsEntry", "I!Entry", 3),
+        ("ReadsSubstituted", "I!Substituted", 3),
+        ("ReadsCopy", r"I!Z /\ x' = x", 2),
+        ("ReadsCopyEntry", r"I!F[1] /\ x' = x", 2),
+    ] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n\
+                 Init == x = 0\nI == INSTANCE Reads WITH C <- TRUE \\/ TRUE, y <- x\n\
+                 Next == {next}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ENGINES {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let what = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, generated, 1), "{what}");
         }
     }
 }

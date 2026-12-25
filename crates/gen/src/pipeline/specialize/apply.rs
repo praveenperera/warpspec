@@ -12,6 +12,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
+use warpspec_sema::startup::StartupMemo;
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::sets::SetVal;
@@ -106,7 +107,12 @@ impl<'a> Spec<'a> {
         if let ExprKind::Call(op, args) = &f.kind
             && args.is_empty()
             && (self.input.program.as_written.holds(f.id())
-                || (!matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+                || (!self
+                    .input
+                    .startup
+                    .memos
+                    .get(op.index())
+                    .is_some_and(StartupMemo::is_folded)
                     && !built_at_startup(self.input, &self.facts.effects, *op)))
             && !self.facts.effects.op(*op).any()
         {

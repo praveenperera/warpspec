@@ -184,7 +184,7 @@ impl<'a> Spec<'a> {
             }
         };
         let entry = walk.entry(&st.primed, Option::is_some);
-        match application(self.input, e, entry)? {
+        match application(self.input, &self.facts.effects, e, entry)? {
             Application::Walk => {}
             Application::Predicate | Application::Kept(_) => {
                 return self.guard_value(e, env, k, st);

@@ -64,5 +64,6 @@ pub use shadow::{
     same_module_text, shadowed_tlc_trace, user_module_override,
 };
 pub use startup::{
-    CanonStartup, CheckerOptions, CompilerInput, IntegerPolicy, StartupOutput, StartupRegister,
+    CanonStartup, CheckerOptions, CompilerInput, IntegerPolicy, StartupMemo, StartupOutput,
+    StartupRegister,
 };

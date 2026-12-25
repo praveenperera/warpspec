@@ -23,6 +23,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
+use warpspec_sema::startup::StartupMemo;
 use warpspec_value::canon::{
     CanonValue, Lockstep, Name, Node, OpError, RankedFields, Reader, WalkEnd, ops,
 };
@@ -469,7 +470,7 @@ impl<'a> Spec<'a> {
         if let ExprKind::Call(_, args) = &e.kind
             && !args.is_empty()
             && let Application::Operator(OperatorCall::Global(op, args)) =
-                application(self.input, e, Entry::Value)?
+                application(self.input, &self.facts.effects, e, Entry::Value)?
         {
             return self.called(&Callable::Global(op), args, env, st, |s, body, env| {
                 s.stream(body, env, st)
@@ -895,7 +896,10 @@ impl<'a> Spec<'a> {
             ExprKind::Call(op, args) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
                 let kept = !self.input.program.as_written.holds(e.id())
-                    && matches!(self.input.startup.memos.get(op.index()), Some(Some(Ok(_))));
+                    && matches!(
+                        self.input.startup.memos.get(op.index()),
+                        Some(StartupMemo::Folded(Ok(_)))
+                    );
                 if !kept
                     && def.params.is_empty()
                     && !def.rec_fn

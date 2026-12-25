@@ -20,6 +20,7 @@ use warpspec_sema::evaluation::{Entry, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
 };
+use warpspec_sema::startup::StartupMemo;
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
@@ -159,36 +160,39 @@ impl<'a> Spec<'a> {
             ExprKind::Call(..)
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
-            | ExprKind::Builtin(..) => match application(self.input, e, Entry::Value)? {
-                Application::Kept(v) => CoreVal::Static(v.clone()),
-                Application::Function(f, args) => match self.constructor(f, env) {
-                    Some(c) => {
-                        let entry = self.entry(c, args, env, st, id)?;
+            | ExprKind::Builtin(..) => {
+                match application(self.input, &self.facts.effects, e, Entry::Value)? {
+                    Application::Kept(v) => CoreVal::Static(v.clone()),
+                    Application::Function(f, args) => match self.constructor(f, env) {
+                        Some(c) => {
+                            let entry = self.entry(c, args, env, st, id)?;
+                            return self
+                                .entered(&entry, st, |s, body, env| s.value_by(body, env, st, d));
+                        }
+                        None => self.applied(f, args, env, st, id)?,
+                    },
+                    Application::KeptDomain {
+                        op,
+                        owner,
+                        key,
+                        body,
+                    } => {
+                        let entry = self.kept_entry((op, owner), key, body, env, st, id)?;
                         return self
                             .entered(&entry, st, |s, body, env| s.value_by(body, env, st, d));
                     }
-                    None => self.applied(f, args, env, st, id)?,
-                },
-                Application::KeptDomain {
-                    op,
-                    owner,
-                    key,
-                    body,
-                } => {
-                    let entry = self.kept_entry((op, owner), key, body, env, st, id)?;
-                    return self.entered(&entry, st, |s, body, env| s.value_by(body, env, st, d));
+                    Application::Operator(OperatorCall::Global(op, args)) => {
+                        return self.call(&Callable::Global(op), args, env, st, d);
+                    }
+                    Application::Operator(OperatorCall::Local(slot, args)) => {
+                        return self.call_local(slot, args, env, st, d);
+                    }
+                    Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?,
+                    Application::Walk | Application::Predicate | Application::Value => {
+                        return unsupported("a call with no value entry");
+                    }
                 }
-                Application::Operator(OperatorCall::Global(op, args)) => {
-                    return self.call(&Callable::Global(op), args, env, st, d);
-                }
-                Application::Operator(OperatorCall::Local(slot, args)) => {
-                    return self.call_local(slot, args, env, st, d);
-                }
-                Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?,
-                Application::Walk | Application::Predicate | Application::Value => {
-                    return unsupported("a call with no value entry");
-                }
-            },
+            }
             // values
             ExprKind::Lit(Literal::Bool(b)) => self.bool(*b),
             ExprKind::Lit(Literal::Int(i)) => match i32::try_from(*i) {
@@ -659,7 +663,12 @@ impl<'a> Spec<'a> {
             && let def = &self.input.program.ops[*op]
             && !def.rec_fn
             && (self.input.program.as_written.holds(x.id())
-                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
+                || !self
+                    .input
+                    .startup
+                    .memos
+                    .get(op.index())
+                    .is_some_and(StartupMemo::is_folded))
         {
             return self.unfold(|s| s.tuple_parts(&def.body, &None, out));
         }

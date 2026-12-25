@@ -13,7 +13,7 @@ use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Lambda, LetDef, LetGroup, Literal, LocalSlot, OpId,
     PathEl, VarId,
 };
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, StartupMemo};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
@@ -560,7 +560,8 @@ impl<'a> Infer<'a, '_> {
             ExprKind::Prime(x) => self.eval(x, Cx { now: cx.next, ..cx }),
             ExprKind::Call(op, args) => {
                 if kept(self.input, *op)
-                    && let Some(Some(Ok(v))) = self.input.startup.memos.get(op.index())
+                    && let Some(StartupMemo::Folded(Ok(v))) =
+                        self.input.startup.memos.get(op.index())
                 {
                     return self.s.value(v.clone());
                 }

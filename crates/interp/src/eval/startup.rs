@@ -68,12 +68,11 @@ impl<'p> Machine<'p> {
         Ok(self.kept(id)? && !self.prog.hir.as_written.holds(e.id()))
     }
 
-    /// Whether a use of `id` may read a value TLC computed at startup rather than the body.
-    /// It settles a definition that reads the state ([`Self::settle`]) first, as its body
-    /// means something else at each use
+    /// Whether a use of `id` reads a value TLC computed at startup rather than the body.
+    /// Settles a pending constant definition first so a startup fold that fails drops its error
+    /// and leaves the definition as written, matching TLC's `SpecProcessor`
     pub(crate) fn kept(&self, id: OpId) -> R<bool> {
-        self.settle(id)?;
-        Ok(self.may_keep(id))
+        Ok(self.folded(id)?.is_some())
     }
 
     /// [`Self::kept`] by what is known so far, which holds once the use has been evaluated

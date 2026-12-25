@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use warpspec_sema::hir::{Expr, ExprKind, OpId};
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, StartupMemo};
 
 /// What the search evaluates
 pub(crate) struct CallGraph<'p> {
@@ -18,7 +18,10 @@ pub(crate) struct CallGraph<'p> {
 pub(crate) fn kept(input: &CompilerInput<'_>, id: OpId) -> bool {
     input.program.ops[id].params.is_empty()
         && !input.program.as_written.reads(id)
-        && matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_))))
+        && matches!(
+            input.startup.memos.get(id.index()),
+            Some(StartupMemo::Folded(Ok(_)))
+        )
 }
 
 /// Every operator `e` calls or passes, at any depth of its own text

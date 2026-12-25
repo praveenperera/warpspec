@@ -197,7 +197,7 @@ impl<'a> Paths<'_, 'a> {
             Mode::Init => Entry::Init,
             _ => Entry::PartialNext,
         };
-        match application(self.spec.input, e, entry) {
+        match application(self.spec.input, &self.spec.facts.effects, e, entry) {
             Ok(Application::Predicate | Application::Kept(_) | Application::Builtin(..)) => {
                 return true;
             }

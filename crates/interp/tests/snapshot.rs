@@ -305,8 +305,8 @@ fn a_compiler_reads_the_value_startup_drew() {
                     .iter()
                     .position(|op| op.name == "C")
                     .expect("C");
-                let kept = input.startup.memos[at].as_ref().expect("a kept value");
-                assert_eq!(kept.as_ref().expect("canonical").to_string(), "3");
+                let kept = input.startup.memos[at].value().expect("a kept value");
+                assert_eq!(kept.to_string(), "3");
             }
             let (searched, exit) = ready.search()?;
             searched.finish(exit)

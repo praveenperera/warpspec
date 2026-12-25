@@ -31,8 +31,8 @@ use std::fmt;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
-use warpspec_sema::startup::{CompilerInput, TemporalPlan};
-use warpspec_value::canon::CanonValue;
+use warpspec_sema::startup::{CompilerInput, StartupMemo, TemporalPlan};
+use warpspec_value::canon::{CanonValue, Node};
 
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
@@ -219,7 +219,11 @@ fn shape_at<'a, F: ShapeFrames<'a>>(
         ExprKind::Call(op, args) if args.is_empty() => {
             let def = &input.program.ops[*op];
             let kept = !input.program.as_written.holds(e.id())
-                && matches!(input.startup.memos.get(op.index()), Some(Some(_)));
+                && input
+                    .startup
+                    .memos
+                    .get(op.index())
+                    .is_some_and(StartupMemo::is_folded);
             if def.rec_fn || !def.params.is_empty() || (kept && input.startup.had_effects) {
                 return whole(frames);
             }
@@ -338,8 +342,10 @@ fn unplanned(java: JavaOverride) -> String {
 /// Startup admits canonical values for eager definitions; pure constants evaluated lazily on first
 /// use are built eagerly whenever their body is a fault-free function over finite reducible sets
 pub(crate) fn built_at_startup(input: &CompilerInput<'_>, effects: &EffectFacts, id: OpId) -> bool {
-    if matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_)))) {
-        return true;
+    match input.startup.memos.get(id.index()) {
+        Some(StartupMemo::Folded(Ok(_))) => return true,
+        Some(StartupMemo::Folded(Err(_)) | StartupMemo::Unfolded) => return false,
+        Some(StartupMemo::Pending) | None => {}
     }
     let op = &input.program.ops[id];
     if !op.params.is_empty()
@@ -451,8 +457,10 @@ fn is_fault_free_const(
             .iter()
             .all(|(_, x)| is_fault_free_const(input, effects, x, next)),
         ExprKind::Call(id, args) if args.is_empty() => {
-            if matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_)))) {
-                return true;
+            match input.startup.memos.get(id.index()) {
+                Some(StartupMemo::Folded(Ok(_))) => return true,
+                Some(StartupMemo::Folded(Err(_)) | StartupMemo::Unfolded) => return false,
+                Some(StartupMemo::Pending) | None => {}
             }
             let op = &input.program.ops[*id];
             op.params.is_empty()
@@ -492,6 +500,11 @@ fn is_fault_free_bool(
                 && is_fault_free_bool(input, effects, b, next)
         }
         ExprKind::Call(id, args) if args.is_empty() => {
+            match input.startup.memos.get(id.index()) {
+                Some(StartupMemo::Folded(Ok(v))) => return matches!(v.node(), Node::Bool(_)),
+                Some(StartupMemo::Folded(_) | StartupMemo::Unfolded) => return false,
+                Some(StartupMemo::Pending) | None => {}
+            }
             let op = &input.program.ops[*id];
             op.params.is_empty()
                 && !op.startup_reads_state
@@ -506,6 +519,7 @@ fn is_fault_free_bool(
 /// How `e` is entered at `entry`, from its syntax and what startup kept
 pub(crate) fn application<'p>(
     input: &'p CompilerInput<'p>,
+    effects: &EffectFacts,
     e: &'p Expr,
     entry: Entry,
 ) -> Result<Application<'p>, DeclineReason> {
@@ -523,15 +537,29 @@ pub(crate) fn application<'p>(
             }
             if args.is_empty() && (entry.evaluates_value() || !as_written.holds(e.id())) {
                 match input.startup.memos.get(id.index()) {
-                    Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
-                    Some(Some(Err(_))) => return gap("a definition startup did not admit"),
-                    Some(None) | None => {}
-                }
-                if !entry.evaluates_value() && op.startup.keeps_value() {
-                    if op.startup_reads_state {
-                        return gap("a startup-evaluated definition that reads the state");
+                    Some(StartupMemo::Folded(Ok(v))) => return Ok(Application::Kept(v)),
+                    Some(StartupMemo::Folded(Err(_))) => {
+                        return gap("a definition startup did not admit");
                     }
-                    return Ok(Application::Predicate);
+                    // Startup tried to fold this definition, dropped the error, and kept it
+                    // as written; fall through to walk the body as an operator in actions
+                    Some(StartupMemo::Unfolded) => {}
+                    Some(StartupMemo::Pending) | None => {
+                        if !entry.evaluates_value() && op.startup.keeps_value() {
+                            if op.startup_reads_state {
+                                return gap("a startup-evaluated definition that reads the state");
+                            }
+                            if !op.rec_fn
+                                && !effects.op(*id).any()
+                                && is_fault_free_bool(input, effects, &op.body, 32)
+                            {
+                                return Ok(Application::Predicate);
+                            }
+                            return gap(
+                                "a constant definition whose startup fold is still pending",
+                            );
+                        }
+                    }
                 }
             }
             if let Some(owner) = ops.saved_domain_owner(*id) {
@@ -996,7 +1024,7 @@ fn admission(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decline
         if !graph.reachable[id.index()] {
             continue;
         }
-        if let Some(Some(Err(err))) = startup.memos.get(id.index()) {
+        if let Some(StartupMemo::Folded(Err(err))) = startup.memos.get(id.index()) {
             return Err(DeclineReason::StartupAdmission {
                 slot: format!("definition {}", op.name),
                 err: err.clone(),

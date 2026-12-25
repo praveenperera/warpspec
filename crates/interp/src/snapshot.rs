@@ -57,7 +57,7 @@ use warpspec_abi::effect_gate::EffectCount;
 use warpspec_sema::jvm::EnumerableRandom;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
-    ProbePlatform, StartupOutput, StartupRegister,
+    ProbePlatform, StartupMemo, StartupOutput, StartupRegister,
 };
 use warpspec_sema::startup::{
     CompilerView, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
@@ -457,7 +457,15 @@ impl FrozenSemanticStore {
         };
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
         let cfg = self.cfg.iter().map(admit).collect();
-        let memos = self.memos.iter().map(|r| r.value().map(admit)).collect();
+        let memos = self
+            .memos
+            .iter()
+            .map(|r| match r {
+                Fold::Pending => StartupMemo::Pending,
+                Fold::Folded(range) => StartupMemo::Folded(admit(range)),
+                Fold::Unfolded => StartupMemo::Unfolded,
+            })
+            .collect();
         let rec_doms = self
             .rec_doms
             .iter()
