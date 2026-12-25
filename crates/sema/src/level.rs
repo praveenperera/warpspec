@@ -715,9 +715,13 @@ impl<'a, R: Clone> Clone for LexScope<'a, R> {
 
 struct LexFrame<'a, R> {
     id: u64,
-    name: &'a str,
-    b: LexBinding<'a, R>,
+    kind: LexFrameKind<'a, R>,
     up: Option<Rc<LexFrame<'a, R>>>,
+}
+
+enum LexFrameKind<'a, R> {
+    Single { name: &'a str, b: LexBinding<'a, R> },
+    Let { defs: &'a [Arc<Def>], limit: usize },
 }
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
@@ -729,15 +733,18 @@ fn next_frame_id() -> u64 {
 enum LexBinding<'a, R> {
     /// A parameter of a body [`LevelSemantics::TlcBound`] reads, a constant there
     Constant,
-    /// A parameter bound to its argument, or a LET definition without parameters, read in
-    /// its scope
+    /// A parameter bound to its argument, read in its scope
     Lazy(&'a Ast, LexScope<'a, R>),
-    /// A LET definition with parameters, and its scope
-    Op(&'a Def, LexScope<'a, R>),
 }
 
 fn key(a: &Ast) -> usize {
     a as *const Ast as usize
+}
+
+fn let_def_visible(defs: &[Arc<Def>], limit: usize, i: usize) -> bool {
+    i < limit
+        || defs[i].in_recursive
+        || (i == limit && defs[i].name.ends_with(warpspec_syntax::lower::FUNCTION_APP))
 }
 
 impl<'a, R: Clone> LexScope<'a, R> {
@@ -751,8 +758,7 @@ impl<'a, R: Clone> LexScope<'a, R> {
             outer: self.outer.clone(),
             local: Some(Rc::new(LexFrame {
                 id: next_frame_id(),
-                name,
-                b,
+                kind: LexFrameKind::Single { name, b },
                 up: self.local.clone(),
             })),
         }
@@ -784,16 +790,41 @@ impl<'a, R: Clone> LexScope<'a, R> {
         })
     }
 
-    /// This scope with the LET definitions `defs` bound, each read in the scope before it
+    /// This scope with the LET definitions `defs` bound in a single lexical frame
     pub fn bind_let(&self, defs: &'a [Arc<Def>]) -> Self {
-        defs.iter().fold(self.clone(), |s, d| {
-            let b = if d.params.is_empty() {
-                LexBinding::Lazy(&d.body, s.clone())
-            } else {
-                LexBinding::Op(d, s.clone())
+        if defs.is_empty() {
+            return self.clone();
+        }
+        LexScope {
+            outer: self.outer.clone(),
+            local: Some(Rc::new(LexFrame {
+                id: next_frame_id(),
+                kind: LexFrameKind::Let {
+                    defs,
+                    limit: defs.len(),
+                },
+                up: self.local.clone(),
+            })),
+        }
+    }
+
+    /// Narrow the innermost `LET` frame to the scope visible inside definition `d`, keeping the
+    /// same frame id so recursive references share one unfold key
+    pub fn for_let_def(&self, d: &Def) -> Self {
+        if let Some(frame) = &self.local
+            && let LexFrameKind::Let { defs, .. } = frame.kind
+            && let Some(i) = defs.iter().position(|x| std::ptr::eq(x.as_ref(), d))
+        {
+            return LexScope {
+                outer: self.outer.clone(),
+                local: Some(Rc::new(LexFrame {
+                    id: frame.id,
+                    kind: LexFrameKind::Let { defs, limit: i },
+                    up: frame.up.clone(),
+                })),
             };
-            s.bind(&d.name, b)
-        })
+        }
+        self.clone()
     }
 
     /// What `n` applied to `args` stands for among the names the walk bound, if it bound it
@@ -805,31 +836,66 @@ impl<'a, R: Clone> LexScope<'a, R> {
     ) -> Option<Resolved<'a, Self>> {
         let mut f = &self.local;
         while let Some(x) = f {
-            if x.name == n {
-                return Some(match &x.b {
-                    LexBinding::Constant => Resolved::Constant,
-                    LexBinding::Lazy(b, e) if args.is_empty() => Resolved::Unfold {
-                        key: (key(b), x.id),
-                        body: b,
-                        env: e.clone(),
-                        memo: true,
-                        by_args: false,
-                    },
-                    LexBinding::Lazy(b, e) => Resolved::Applied {
-                        body: b,
-                        env: e.clone(),
-                    },
-                    // key the LET operator by its binding frame id so memoization stays scoped
-                    // to the captured environment `e`
-                    LexBinding::Op(d, e) => Resolved::call(
-                        &d.body,
-                        e.call(&d.params, args, self, sem),
-                        Some(&d.op_arity),
-                        args.len(),
-                        sem,
-                        Some(x.id),
-                    ),
-                });
+            match &x.kind {
+                LexFrameKind::Single { name, b } if *name == n => {
+                    return Some(match b {
+                        LexBinding::Constant => Resolved::Constant,
+                        LexBinding::Lazy(b, e) if args.is_empty() => Resolved::Unfold {
+                            key: (key(b), x.id),
+                            body: b,
+                            env: e.clone(),
+                            memo: true,
+                            by_args: false,
+                        },
+                        LexBinding::Lazy(b, e) => Resolved::Applied {
+                            body: b,
+                            env: e.clone(),
+                        },
+                    });
+                }
+                LexFrameKind::Single { .. } => {}
+                LexFrameKind::Let { defs, limit } => {
+                    if let Some((i, d)) = defs
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|&(i, d)| let_def_visible(defs, *limit, i) && d.name == n)
+                    {
+                        let def_env = LexScope {
+                            outer: self.outer.clone(),
+                            local: Some(Rc::new(LexFrame {
+                                id: x.id,
+                                kind: LexFrameKind::Let { defs, limit: i },
+                                up: x.up.clone(),
+                            })),
+                        };
+                        return Some(if d.params.is_empty() {
+                            if args.is_empty() {
+                                Resolved::Unfold {
+                                    key: (key(&d.body), x.id),
+                                    body: &d.body,
+                                    env: def_env,
+                                    memo: true,
+                                    by_args: false,
+                                }
+                            } else {
+                                Resolved::Applied {
+                                    body: &d.body,
+                                    env: def_env,
+                                }
+                            }
+                        } else {
+                            Resolved::call(
+                                &d.body,
+                                def_env.call(&d.params, args, self, sem),
+                                Some(&d.op_arity),
+                                args.len(),
+                                sem,
+                                Some(x.id),
+                            )
+                        });
+                    }
+                }
             }
             f = &x.up;
         }
@@ -1560,6 +1626,137 @@ mod tests {
         assert_eq!(
             w.level(&AstNode::new(both_sum, LexScope::new(()))),
             Level::State
+        );
+    }
+
+    #[test]
+    fn let_frame_visibility_handles_recursion_function_app_and_shadowing() {
+        let rec_def = |name: &str, params: &[&str], body: Ast| {
+            Arc::new(Def {
+                name: name.into(),
+                params: params.iter().map(|s| (*s).into()).collect(),
+                op_arity: vec![0; params.len()],
+                body,
+                in_recursive: true,
+                origin: None,
+                instance: Default::default(),
+            })
+        };
+
+        // recursive LET RECURSIVE s(_) with root VARIABLE s: s(2) is Constant, s(v) is State
+        let s_def = rec_def(
+            "s",
+            &["n"],
+            Ast::If(
+                Box::new(Ast::Bin("=", Box::new(id("n")), Box::new(Ast::Num(0)))),
+                Box::new(Ast::Num(0)),
+                Box::new(app(
+                    "s",
+                    vec![Ast::Bin("-", Box::new(id("n")), Box::new(Ast::Num(1)))],
+                )),
+            ),
+        );
+        let m_rec = Module {
+            vars: ["v", "s"].into_iter().collect(),
+            defs: HashMap::new(),
+        };
+        assert_eq!(
+            both(
+                &m_rec,
+                Ast::Let(vec![s_def.clone()], Box::new(app("s", vec![Ast::Num(2)])))
+            ),
+            (Level::Constant, Level::Constant)
+        );
+        assert_eq!(
+            both(
+                &m_rec,
+                Ast::Let(vec![s_def], Box::new(app("s", vec![id("v")])))
+            ),
+            (Level::State, Level::State)
+        );
+
+        // mutually recursive LET RECURSIVE f(_), g(_) with root VARIABLE f, g -> Constant
+        let f_def = rec_def("f", &["n"], app("g", vec![id("n")]));
+        let g_def = rec_def("g", &["n"], app("f", vec![id("n")]));
+        let m_mutual = Module {
+            vars: ["f", "g"].into_iter().collect(),
+            defs: HashMap::new(),
+        };
+        assert_eq!(
+            both(
+                &m_mutual,
+                Ast::Let(vec![f_def, g_def], Box::new(app("f", vec![Ast::Num(0)])))
+            ),
+            (Level::Constant, Level::Constant)
+        );
+
+        // recursive LET function (iter!app + iter) with root iter!app referencing VARIABLE v
+        let iter_app = format!("iter{}", warpspec_syntax::lower::FUNCTION_APP);
+        let let_iter_app = def(
+            &iter_app,
+            &["n"],
+            Ast::If(
+                Box::new(Ast::Bin("=", Box::new(id("n")), Box::new(Ast::Num(0)))),
+                Box::new(Ast::Num(0)),
+                Box::new(app(
+                    &iter_app,
+                    vec![Ast::Bin("-", Box::new(id("n")), Box::new(Ast::Num(1)))],
+                )),
+            ),
+        );
+        let let_iter = def("iter", &[], app(&iter_app, vec![Ast::Num(2)]));
+        let root_iter_app = def(
+            &iter_app,
+            &["n"],
+            Ast::Bin("+", Box::new(id("v")), Box::new(id("n"))),
+        );
+        let m_fn = Module {
+            vars: ["v"].into_iter().collect(),
+            defs: [(iter_app, root_iter_app)].into_iter().collect(),
+        };
+        assert_eq!(
+            both(
+                &m_fn,
+                Ast::Let(vec![let_iter_app, let_iter], Box::new(id("iter")))
+            ),
+            (Level::Constant, Level::Constant)
+        );
+
+        // non-recursive LET x == x + 1 IN x with root VARIABLE x does not self-bind under
+        // SanyLexical -> State (TlcBound binds all LET names as constants when walking defs)
+        let m_x = module();
+        assert_eq!(
+            both(
+                &m_x,
+                Ast::Let(
+                    vec![def(
+                        "x",
+                        &[],
+                        Ast::Bin("+", Box::new(id("x")), Box::new(Ast::Num(1)))
+                    )],
+                    Box::new(id("x")),
+                )
+            ),
+            (Level::State, Level::Constant)
+        );
+
+        // non-recursive LET A == B, B == x IN A with outer constant B and VARIABLE x -> Constant
+        // under SanyLexical (TlcBound counts every LET definition, so B == x makes it State)
+        let m_ab = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: [(String::from("B"), def("B", &[], Ast::Num(0)))]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            both(
+                &m_ab,
+                Ast::Let(
+                    vec![def("A", &[], id("B")), def("B", &[], id("x"))],
+                    Box::new(id("A")),
+                )
+            ),
+            (Level::Constant, Level::State)
         );
     }
 

@@ -5203,3 +5203,121 @@ Inv == v # 1
         assert_eq!(r.stats.distinct, 2, "{next}");
     }
 }
+
+/// Recursive LET operators (`LET RECURSIVE s(_)`) and recursive LET functions (`LET iter[n \in ...]`)
+/// resolve self-calls inside their own lexical frame rather than falling through to a root state
+/// variable or root function of the same name (TLC 2026.11.28 `-workers 1`: DFID 3 exits 12 with
+/// Inv violated and 2 states generated/distinct; BFS trace reports action `A1`, not `Step`)
+#[test]
+fn recursive_let_defs_and_functions_stay_scoped_during_action_splitting() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("warpspec_rec_let_split_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+    let lib = "\
+---- MODULE Lib ----
+EXTENDS Naturals
+Iter(k) ==
+    LET RECURSIVE s(_)
+        s(n) == IF n = 0 THEN 0 ELSE s(n - 1)
+    IN s(k)
+====
+";
+    let lib_f = "\
+---- MODULE LibF ----
+EXTENDS Naturals
+IterF(k) ==
+    LET iter[n \\in 0..3] == IF n = 0 THEN 0 ELSE iter[n - 1]
+    IN iter[k]
+====
+";
+    let main = "\
+---- MODULE RecLetSplit ----
+EXTENDS Naturals, Sequences, Lib, LibF
+VARIABLE v, s
+Init == v = 0 /\\ s = 0
+iter[n \\in 0..3] == v + n
+A1 == v' = 1 /\\ s' = 0
+A2 == v' = <<1>>[v + 2] /\\ s' = 0
+Step(p) == A1 \\/ A2
+NextRec == Step(Iter(2))
+NextRecFn == Step(IterF(2))
+Inv == v # 1
+====
+";
+    std::fs::write(dir.0.join("Lib.tla"), lib).expect("write Lib.tla");
+    std::fs::write(dir.0.join("LibF.tla"), lib_f).expect("write LibF.tla");
+    let spec_path = dir.0.join("RecLetSplit.tla");
+    std::fs::write(&spec_path, main).expect("write RecLetSplit.tla");
+
+    for (cfg_name, next) in [("rec.cfg", "NextRec"), ("recfn.cfg", "NextRecFn")] {
+        let cfg_path = dir.0.join(cfg_name);
+        std::fs::write(
+            &cfg_path,
+            format!("INIT Init\nNEXT {next}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .expect("write cfg");
+
+        // DFID 3 splits Step into A1 and A2, violating Inv on A1 before A2 runs
+        let dfid_opts = Options {
+            dfid: std::num::NonZeroU32::new(3),
+            ..Options::default()
+        };
+        let r = warpspec_interp::startup(
+            &spec_path,
+            &cfg_path,
+            warpspec_interp::RunConfig::recorded(dfid_opts, Limits::default()),
+            |out| {
+                let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search to start for {next}");
+                };
+                let (searched, exit) = ready.search()?;
+                searched.finish(exit)
+            },
+        )
+        .expect("dfid check runs")
+        .report;
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next} dfid"
+        );
+        assert_eq!(r.stats.generated, 2, "{next} dfid");
+        assert_eq!(r.stats.distinct, 2, "{next} dfid");
+
+        // Default BFS search reports split action name A1 (not Step) on the violating step
+        let bfs = check(
+            &spec_path,
+            &cfg_path,
+            &Options::default(),
+            Limits::default(),
+        )
+        .expect("bfs check runs");
+        assert_eq!(
+            bfs.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{next} bfs"
+        );
+        let trace = bfs.trace.as_ref().expect("bfs trace");
+        let states = trace.json["trace"].as_array().expect("trace states");
+        assert_eq!(
+            states[1]["action"].as_str(),
+            Some("A1"),
+            "{next} bfs action: {}",
+            trace.json
+        );
+    }
+}

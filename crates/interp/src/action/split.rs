@@ -152,11 +152,6 @@ impl<'p> SplitEnv<'p> {
     }
 }
 
-fn bind_let_lex<'p>(lex: &LexScope<'p, ()>, ds: &'p [Arc<Def>]) -> LexScope<'p, ()> {
-    let rounds = 1 + ds.iter().filter(|d| d.in_recursive).count();
-    (0..rounds).fold(lex.clone(), |s, _| s.bind_let(ds))
-}
-
 /// SANY's pre-cfg lexical level context over the written AST (ignoring cfg `=`/`<-` bindings)
 #[derive(Clone, Copy)]
 struct SanyLevels<'p>(&'p Source);
@@ -189,7 +184,7 @@ impl<'p> AstLevelContext<'p> for SanyLevels<'p> {
     }
 
     fn bind_let(&self, env: &Self::Env, defs: &'p [Arc<Def>]) -> Self::Env {
-        bind_let_lex(env, defs)
+        env.bind_let(defs)
     }
 
     fn bind_constants(&self, env: &Self::Env, names: &[&'p str]) -> Self::Env {
@@ -265,7 +260,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     eval: Some(frame.clone()),
                     lex: found
                         .as_ref()
-                        .map_or_else(|| LexScope::new(()), |n| n.lex.clone()),
+                        .map_or_else(|| LexScope::new(()), |n| n.lex.for_let_def(d)),
                     lets: found,
                 };
                 Lookup::Def(Callee {
@@ -377,7 +372,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
     }
     fn bind_let(&self, env: &SplitEnv<'p>, ds: &'p [Arc<Def>]) -> SplitEnv<'p> {
         let eval = let_frame(self.sites.groups[&ds.as_ptr()], &env.eval, LetFrom::Action);
-        let lex = bind_let_lex(&env.lex, ds);
+        let lex = env.lex.bind_let(ds);
         let lets = eval.as_ref().map(|frame| {
             Rc::new(LetScope {
                 frame: Rc::as_ptr(frame) as usize,
