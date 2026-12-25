@@ -725,19 +725,7 @@ fn probes_never_pair_member_sort_with_container_value() {
             format!("---- MODULE M ----\nEXTENDS Naturals, TLC\n{defs}\nInv == {inv}\n====\n");
         for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
             let at = format!("{run:?} {inv}");
-            match run {
-                Run::Interp | Run::AutoCold | Run::AutoWarm => {
-                    assert_answer(&at, code, &v, &inv_err);
-                }
-                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
-                    let report = assert_report(&at, code, v, &Tlc::Refused);
-                    let msg = report["error"]["message"].as_str().unwrap_or_default();
-                    assert!(
-                        msg.contains("always raises an evaluation error"),
-                        "{at}: {report}"
-                    );
-                }
-            }
+            assert_answer(&at, code, &v, &inv_err);
         }
     }
 

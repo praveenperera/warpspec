@@ -59,6 +59,9 @@ pub(super) enum Demand {
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
+    /// A Boolean invariant, where a non-boolean result declines or traps because the packed
+    /// invariant error bit cannot claim `NotBoolean` during replay
+    Invariant,
 }
 
 /// How an arm of a conditional ended: the statements it wrote and the value it yields, or the
@@ -107,6 +110,15 @@ impl<'a> Spec<'a> {
         // no set a test builds outlives it
         let entries = self.entries;
         let v = self.value_by(e, env, st, Demand::Truth(what));
+        self.entries = entries;
+        v
+    }
+
+    /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
+    /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
+    pub(super) fn invariant_truth(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        let entries = self.entries;
+        let v = self.value_by(e, env, st, Demand::Invariant);
         self.entries = entries;
         v
     }
@@ -325,6 +337,7 @@ impl<'a> Spec<'a> {
         match d {
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
+            Demand::Invariant => self.invariant_boolean(v, id),
         }
     }
 
@@ -354,7 +367,9 @@ impl<'a> Spec<'a> {
         let name = match (d, at.clone()) {
             // the members an assignment walks depend on how the set is written
             (Demand::Assignment, _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_), Some(frame)) => Some((frame, slot.idx)),
+            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => {
+                Some((frame, slot.idx))
+            }
         };
         if let Some((frame, idx)) = &name {
             let named = (self.names.iter().rev().flatten())
@@ -729,6 +744,34 @@ impl<'a> Spec<'a> {
 
     // Booleans and conditionals
 
+    /// `v` as a Boolean invariant: declines known non-booleans and converts dynamic values with
+    /// an encoding trap so replay never sees an unclaimed `NotBoolean`
+    fn invariant_boolean(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match &v {
+            CoreVal::Static(_) if static_bool(&v).is_some() => Ok(v),
+            CoreVal::Dynamic(_, Sort::Bool) => Ok(v),
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                Ok(self.convert(v, &Sort::Bool, id))
+            }
+            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
+                unsupported("an invariant whose shape varies across states")
+            }
+            CoreVal::Static(_)
+            | CoreVal::Dynamic(
+                _,
+                Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. },
+            ) => unsupported("an invariant that evaluates to a non-boolean value"),
+        }
+    }
+
     /// `v` as a Boolean, TLC's error for a value of another kind
     pub(super) fn boolean(&mut self, v: CoreVal, what: &str, id: Option<ExprId>) -> R<CoreVal> {
         let non_boolean = |s: &mut Self, shown: String| {
@@ -1002,6 +1045,17 @@ impl<'a> Spec<'a> {
             Compared::Sometimes => {}
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
+                if let (Some(ca), Some(cb)) = (disjoint_value_class(&sa), disjoint_value_class(&sb))
+                    && ca != cb
+                {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        format!(
+                            "Attempted to check equality of incompatible values ({sa:?} and {sb:?})"
+                        ),
+                        id,
+                    );
+                }
                 if !comparable(&sa, &sb, self.types) {
                     if self.has_arena() {
                         return self.on_arena(ArenaOp::Eq, [a, b], FaultCause::EvalError, id);
@@ -1017,6 +1071,60 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(self.bind(CoreExpr::Binary(CoreBinOp::Eq, a, b), Sort::Bool))
+    }
+
+    /// TLC's element-wise equality between a fixed-length tuple `a` and a tuple or sequence `b`,
+    /// checking length first and short-circuiting on the first unequal element
+    fn tuple_eq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let len_a = match (&a, sorts::of(&a)) {
+            (_, Sort::Tuple(xs)) => xs.len(),
+            (CoreVal::Static(c), _) => match c.node() {
+                Node::Seq(xs) => xs.len(),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => return self.eq(a, b, id),
+            },
+            _ => return self.eq(a, b, id),
+        };
+        if let Sort::Tuple(ys) = sorts::of(&b)
+            && ys.len() != len_a
+        {
+            return Ok(self.bool(false));
+        }
+        let same_len = match sorts::of(&b) {
+            Sort::Tuple(_) => self.bool(true),
+            Sort::Seq(_) => {
+                let lb = self.length(&b, id)?;
+                let la = self.int(len_a)?;
+                self.eq(lb, la, id)?
+            }
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Set(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => return self.eq(a, b, id),
+        };
+        self.short(true, same_len, |s| {
+            let mut acc = s.bool(true);
+            for i in 1..=len_a {
+                acc = s.short(true, acc, |s| {
+                    let idx = s.int(i)?;
+                    let ea = s.apply(a.clone(), idx.clone(), id)?;
+                    let eb = s.apply(b.clone(), idx, id)?;
+                    s.eq(ea, eb, id)
+                })?;
+            }
+            Ok(acc)
+        })
     }
 
     /// `x \in set` for an evaluated set
@@ -1554,6 +1662,26 @@ impl<'a> Spec<'a> {
         let fs = sorts::of(f);
         let same_kind = match &fs {
             Sort::Function { dom, .. } if !self.has_arena() || self.keyed_alike(k, dom) => true,
+            Sort::Function { dom, .. }
+                if (matches!(sorts::of(k), Sort::Tuple(_))
+                    || matches!(k, CoreVal::Static(c) if matches!(c.node(), Node::Seq(_))))
+                    && matches!(**dom, Sort::Seq(_) | Sort::Tuple(_)) =>
+            {
+                // compare tuple key against each domain element by length then elements in TLC order
+                let dom_set = self.domain(f.clone(), id)?;
+                let (bound, elem) = self.bound(Domain::Set(dom_set));
+                let body = self.looped(|s| s.block(|s| s.tuple_eq(k.clone(), elem, id)))?;
+                let acc = self.b.fresh_temp(Sort::Bool);
+                self.b.push(Stmt::quantifier(
+                    acc,
+                    false,
+                    IterPlan {
+                        bounds: vec![bound],
+                    },
+                    body,
+                ));
+                return Ok(CoreVal::Dynamic(acc, Sort::Bool));
+            }
             Sort::Function { .. } | Sort::Dynamic if self.has_arena() => {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
@@ -1643,7 +1771,12 @@ impl<'a> Spec<'a> {
                     sort,
                 )
             }
-            (Some(sort), _) if !sorts::has_dynamic(&sort) => (f, v, sort),
+            (Some(sort), _)
+                if !sorts::has_dynamic(&sort)
+                    && !matches!(&fs, Sort::Function { dom, .. } if !self.keyed_alike(&k, dom)) =>
+            {
+                (f, v, sort)
+            }
             (Some(_), _) | (None, Sort::Dynamic | Sort::Variants(_)) if self.has_arena() => {
                 return self.on_arena(ArenaOp::Except, [f, k, v], FaultCause::EvalError, id);
             }
@@ -2445,6 +2578,23 @@ fn replaced(old: &Sort, new: &Sort) -> Sort {
     match sorts::join(old, new) {
         joined if sorts::has_dynamic(&joined) => new.clone(),
         joined => joined,
+    }
+}
+
+/// Disjoint TLC value classes whose equality always raises `EvalError` regardless of receiver
+/// order (excluding `Model`, `Dynamic`, and `Bottom`)
+fn disjoint_value_class(s: &Sort) -> Option<u8> {
+    match s {
+        Sort::Bool => Some(0),
+        Sort::Int => Some(1),
+        Sort::Str => Some(2),
+        Sort::Set(_) => Some(3),
+        Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => Some(4),
+        Sort::Bottom | Sort::Model | Sort::Dynamic => None,
     }
 }
 

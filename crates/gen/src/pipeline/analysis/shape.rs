@@ -44,6 +44,13 @@ pub(crate) enum Maps {
     Interned,
 }
 
+/// Whether joining integer spans drops a finite side when the other side is open
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinMode {
+    Standard,
+    KeepFinite,
+}
+
 /// The place of a shape in its arena
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct ShapeId(u32);
@@ -78,6 +85,21 @@ impl Span {
         Span {
             lo: self.lo.zip(o.lo).map(|(a, b)| a.min(b)),
             hi: self.hi.zip(o.hi).map(|(a, b)| a.max(b)),
+        }
+    }
+
+    /// Joins both spans while preserving finite endpoints when one side is open, so pre-widen
+    /// observed bounds are not erased by an open round
+    fn cover(self, o: Span) -> Span {
+        Span {
+            lo: match (self.lo, o.lo) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            hi: match (self.hi, o.hi) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
         }
     }
 
@@ -366,6 +388,15 @@ impl<'t> Shapes<'t> {
     /// The least shape known here that holds every value of `a` and `b`; `a` itself where it
     /// already does
     pub fn join(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+        self.join_with(a, b, JoinMode::Standard)
+    }
+
+    /// Like [`Self::join`], but preserves finite integer endpoints when the other side is open
+    pub fn cover(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+        self.join_with(a, b, JoinMode::KeepFinite)
+    }
+
+    fn join_with(&mut self, a: ShapeId, b: ShapeId, mode: JoinMode) -> ShapeId {
         if a == b || b == Self::BOTTOM {
             return a;
         }
@@ -375,16 +406,20 @@ impl<'t> Shapes<'t> {
         if a == Self::DYNAMIC || b == Self::DYNAMIC {
             return Self::DYNAMIC;
         }
-        if let Some(j) = self.joined.get(&(a, b)) {
+        if mode == JoinMode::Standard
+            && let Some(j) = self.joined.get(&(a, b))
+        {
             return *j;
         }
         let (x, y) = (self.open(a), self.open(b));
-        let out = self.join_open(x, y);
-        self.joined.insert((a, b), out);
+        let out = self.join_open(x, y, mode);
+        if mode == JoinMode::Standard {
+            self.joined.insert((a, b), out);
+        }
         out
     }
 
-    fn join_open(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+    fn join_open(&mut self, a: ShapeId, b: ShapeId, mode: JoinMode) -> ShapeId {
         if a == b {
             return a;
         }
@@ -398,39 +433,42 @@ impl<'t> Shapes<'t> {
                     Shape::Dynamic
                 }
             }
-            (Shape::Int(x), Shape::Int(y)) => Shape::Int(x.join(y)),
+            (Shape::Int(x), Shape::Int(y)) => Shape::Int(match mode {
+                JoinMode::Standard => x.join(y),
+                JoinMode::KeepFinite => x.cover(y),
+            }),
             (Shape::Set { elem: x, card: n }, Shape::Set { elem: y, card: m }) => Shape::Set {
-                elem: self.join(x, y),
+                elem: self.join_with(x, y, mode),
                 card: n.zip(m).map(|(n, m)| n.max(m)),
             },
             (Shape::Tuple(xs), Shape::Tuple(ys)) if xs.len() == ys.len() => Shape::Tuple(
                 (xs.iter().zip(ys.iter()))
-                    .map(|(x, y)| self.join(*x, *y))
+                    .map(|(x, y)| self.join_with(*x, *y, mode))
                     .collect(),
             ),
             (Shape::Tuple(_) | Shape::Seq { .. }, Shape::Tuple(_) | Shape::Seq { .. }) => {
                 let ((x, n), (y, m)) = (self.run(a), self.run(b));
                 Shape::Seq {
-                    elem: self.join(x, y),
+                    elem: self.join_with(x, y, mode),
                     len: n.zip(m).map(|(n, m)| n.max(m)),
                 }
             }
             (Shape::Records(xs), Shape::Records(ys)) => {
                 let mut rows = xs.to_vec();
                 for row in ys.iter() {
-                    self.join_row(&mut rows, row);
+                    self.join_row(&mut rows, row, mode);
                 }
                 Shape::Records(rows.into())
             }
             (Shape::Fun { keys, range: x }, Shape::Fun { keys: k, range: y }) if keys == k => {
                 Shape::Fun {
                     keys,
-                    range: self.join(x, y),
+                    range: self.join_with(x, y, mode),
                 }
             }
             _ => match (self.graph(a), self.graph(b)) {
                 (Some(f), Some(g)) => {
-                    let range = self.join(f.range, g.range);
+                    let range = self.join_with(f.range, g.range, mode);
                     return self.map(joined(f.keys, &g.keys), range);
                 }
                 _ => match (self.list(a, 64), self.list(b, 64)) {
@@ -506,7 +544,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// Adds `row` to `rows`, joined with the row of its names no string field tells it from
-    fn join_row(&mut self, rows: &mut Vec<Row>, row: &Row) {
+    fn join_row(&mut self, rows: &mut Vec<Row>, row: &Row, mode: JoinMode) {
         let tagged = rows.len() < MAX_ROWS;
         let at = (0..rows.len())
             .find(|&i| rows[i].same_names(row) && !(tagged && self.told_apart(&rows[i], row)));
@@ -515,7 +553,7 @@ impl<'t> Shapes<'t> {
             Some(i) => {
                 let old = rows[i].clone();
                 rows[i] = Row((old.0.iter().zip(row.0.iter()))
-                    .map(|((n, x), (_, y))| (n.clone(), self.join(*x, *y)))
+                    .map(|((n, x), (_, y))| (n.clone(), self.join_with(*x, *y, mode)))
                     .collect());
             }
         }
@@ -569,7 +607,163 @@ impl<'t> Shapes<'t> {
                     _ => a,
                 }
             }
-            (_, Shape::Value(_)) => b,
+            (_, Shape::Value(_)) => {
+                let open_b = self.open(b);
+                if self.meet(a, open_b) == Self::BOTTOM {
+                    Self::BOTTOM
+                } else {
+                    b
+                }
+            }
+            (Shape::Value(_), _) => {
+                let open_a = self.open(a);
+                if self.meet(open_a, b) == Self::BOTTOM {
+                    Self::BOTTOM
+                } else {
+                    a
+                }
+            }
+            (
+                Shape::Fun {
+                    keys: ka,
+                    range: ra,
+                },
+                Shape::Fun {
+                    keys: kb,
+                    range: rb,
+                },
+            ) => {
+                if ka != kb && (ka.len() != kb.len() || !ka.iter().all(|k| kb.contains(k))) {
+                    return Self::BOTTOM;
+                }
+                let range = self.meet(ra, rb);
+                if range == Self::BOTTOM && !ka.is_empty() {
+                    return Self::BOTTOM;
+                }
+                self.add(Shape::Fun { keys: ka, range })
+            }
+            (
+                Shape::Map {
+                    keys: ka,
+                    range: ra,
+                },
+                Shape::Map {
+                    keys: kb,
+                    range: rb,
+                },
+            ) => {
+                let keys: Vec<_> = ka.iter().filter(|k| kb.contains(k)).cloned().collect();
+                let range = self.meet(ra, rb);
+                if range == Self::BOTTOM || keys.is_empty() {
+                    self.empty_seq()
+                } else {
+                    self.map(keys, range)
+                }
+            }
+            (
+                Shape::Fun {
+                    keys: ka,
+                    range: ra,
+                },
+                Shape::Map {
+                    keys: kb,
+                    range: rb,
+                },
+            )
+            | (
+                Shape::Map {
+                    keys: kb,
+                    range: rb,
+                },
+                Shape::Fun {
+                    keys: ka,
+                    range: ra,
+                },
+            ) => {
+                if !ka.iter().all(|k| kb.contains(k)) {
+                    return Self::BOTTOM;
+                }
+                let range = self.meet(ra, rb);
+                if range == Self::BOTTOM && !ka.is_empty() {
+                    return Self::BOTTOM;
+                }
+                self.add(Shape::Fun { keys: ka, range })
+            }
+            (Shape::Seq { elem: ea, len: la }, Shape::Seq { elem: eb, len: lb }) => {
+                let elem = self.meet(ea, eb);
+                let len = match (la, lb) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                };
+                let len = if elem == Self::BOTTOM { Some(0) } else { len };
+                self.add(Shape::Seq { elem, len })
+            }
+            (Shape::Tuple(xs), Shape::Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return Self::BOTTOM;
+                }
+                let mut met = Vec::with_capacity(xs.len());
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    let m = self.meet(*x, *y);
+                    if m == Self::BOTTOM {
+                        return Self::BOTTOM;
+                    }
+                    met.push(m);
+                }
+                self.add(Shape::Tuple(met.into()))
+            }
+            (Shape::Tuple(xs), Shape::Seq { elem, len })
+            | (Shape::Seq { elem, len }, Shape::Tuple(xs)) => {
+                if len.is_some_and(|n| xs.len() > n as usize) {
+                    return Self::BOTTOM;
+                }
+                let mut met = Vec::with_capacity(xs.len());
+                for x in xs.iter() {
+                    let m = self.meet(*x, elem);
+                    if m == Self::BOTTOM {
+                        return Self::BOTTOM;
+                    }
+                    met.push(m);
+                }
+                self.add(Shape::Tuple(met.into()))
+            }
+            (Shape::Set { elem: ea, card: ca }, Shape::Set { elem: eb, card: cb }) => {
+                let elem = self.meet(ea, eb);
+                let card = match (ca, cb) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                };
+                let card = if elem == Self::BOTTOM { Some(0) } else { card };
+                self.add(Shape::Set { elem, card })
+            }
+            (Shape::Records(ra), Shape::Records(rb)) => {
+                let mut kept = Vec::new();
+                for x in ra.iter() {
+                    for y in rb.iter() {
+                        if !x.same_names(y) {
+                            continue;
+                        }
+                        let mut fields = Vec::with_capacity(x.0.len());
+                        let mut ok = true;
+                        for ((n, sx), (_, sy)) in x.0.iter().zip(y.0.iter()) {
+                            let m = self.meet(*sx, *sy);
+                            if m == Self::BOTTOM {
+                                ok = false;
+                                break;
+                            }
+                            fields.push((n.clone(), m));
+                        }
+                        if ok {
+                            self.join_row(&mut kept, &Row(fields.into()), JoinMode::Standard);
+                        }
+                    }
+                }
+                if kept.is_empty() {
+                    Self::BOTTOM
+                } else {
+                    self.add(Shape::Records(kept.into()))
+                }
+            }
             _ => a,
         }
     }
@@ -1041,11 +1235,11 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Records(rows) => {
+                if !rows.iter().all(|row| row.same_names(&rows[0])) {
+                    return dynamic;
+                }
                 let mut fields: BTreeMap<String, ShapeId> = BTreeMap::new();
                 for row in rows.iter() {
-                    if !row.same_names(&rows[0]) {
-                        return dynamic;
-                    }
                     for (n, s) in row.0.iter() {
                         let old = fields.get(&**n).copied().unwrap_or(Self::BOTTOM);
                         let joined = self.join(old, *s);

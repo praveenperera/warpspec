@@ -155,6 +155,16 @@ impl Stored<'_> {
                 let q = self.shape(q)?;
                 Some(self.shapes.span(q)?.lo? > 0)
             }
+            CoreExpr::Unary(CoreUnOp::Head | CoreUnOp::Tail, s) => {
+                let s = self.shape(s)?;
+                let len = self.shapes.builtin(BuiltinId::Len, &[s]);
+                Some(self.shapes.span(len)?.lo? > 0)
+            }
+            CoreExpr::First(s) => {
+                let s = self.shape(s)?;
+                let card = self.shapes.builtin(BuiltinId::Cardinality, &[s]);
+                Some(self.shapes.span(card)?.lo? > 0)
+            }
             _ => None,
         }
     }

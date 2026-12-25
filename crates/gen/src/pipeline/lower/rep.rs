@@ -440,25 +440,33 @@ impl Universes {
         }
         let scalars = [Kind::Bool, Kind::Int, Kind::Str, Kind::Model].map(Keys::Scalar);
         for keys in (scalars.into_iter()).chain((0..self.compounds.len()).map(Keys::Compound)) {
-            let values = self.keys(keys);
-            if values.is_empty() {
+            let Some(name) = self.handles(keys) else {
                 continue;
-            }
+            };
+            let values = self.keys(keys);
             let ty = Ty::Array(Box::new(Ty::Int(Int::U32)), values.len() as u64);
             let handles = (values.iter())
                 .map(|v| Ok(ConstVal::Int(self.handle(v)?.into())))
                 .collect::<BuildResult<_>>()?;
-            out.add_const(self.handles(keys), ty, ConstVal::Array(handles))?;
+            out.add_const(name, ty, ConstVal::Array(handles))?;
         }
         Ok(())
     }
 
-    /// The table of the handles of the keys `keys`, which has no entry where they are none
-    pub(super) fn handles(&self, keys: Keys) -> String {
-        match keys {
+    /// Whether this lowering has an arena and emits handle tables
+    pub(super) fn has_arena(&self) -> bool {
+        self.seed.is_some()
+    }
+
+    /// The table of the handles of the keys `keys`, or `None` where no arena or keys exist
+    pub(super) fn handles(&self, keys: Keys) -> Option<String> {
+        if self.seed.is_none() || self.keys(keys).is_empty() {
+            return None;
+        }
+        Some(match keys {
             Keys::Scalar(k) => format!("whole_{k:?}").to_lowercase(),
             Keys::Compound(i) => format!("whole_{i}"),
-        }
+        })
     }
 
     /// The id the arena knows the record field `name` by
@@ -1508,4 +1516,47 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
 
 fn unsupported(why: String) -> DeclineReason {
     DeclineReason::UnsupportedFeature { why }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_value::canon::{NameTable, Tree};
+
+    fn empty_universes(seeded: bool) -> Universes {
+        let tree = Tree::new(NameTable::new([]));
+        Universes {
+            compared: Compared::default(),
+            seed: seeded.then(|| std::cell::RefCell::new(super::super::arena::Seed::new(&[]))),
+            bools: vec![tree.bool(false), tree.bool(true)],
+            ints: Vec::new(),
+            int_keys: Vec::new(),
+            strs: Vec::new(),
+            models: Vec::new(),
+            compounds: vec![Compounds {
+                sort: Sort::Tuple(vec![Sort::Int]),
+                keys: Vec::new(),
+            }],
+            listed: Vec::new(),
+            rooms: SetRooms(Vec::new()),
+            seq_cap: 0,
+        }
+    }
+
+    #[test]
+    fn handles_returns_none_without_arena_or_for_empty_key_tables() {
+        let no_arena = empty_universes(false);
+        assert!(!no_arena.has_arena());
+        assert_eq!(no_arena.handles(Keys::Scalar(Kind::Bool)), None);
+        assert_eq!(no_arena.handles(Keys::Compound(0)), None);
+
+        let seeded = empty_universes(true);
+        assert!(seeded.has_arena());
+        assert_eq!(
+            seeded.handles(Keys::Scalar(Kind::Bool)).as_deref(),
+            Some("whole_bool")
+        );
+        assert_eq!(seeded.handles(Keys::Scalar(Kind::Str)), None);
+        assert_eq!(seeded.handles(Keys::Compound(0)), None);
+    }
 }

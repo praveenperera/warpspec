@@ -71,8 +71,8 @@ pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::{
-    Action, CoreProgram, CoreVal, Effect, End, InitAction, Slot, Stmt, VerifiedCore,
-    each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
+    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
+    invariant_needs_runtime, needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
@@ -113,20 +113,6 @@ pub(super) fn lower_under(
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
     let request = core.layout().input().request;
-    // the packed invariant result carries no exception class. A deferred constant
-    // error must be raised on the first checked state, not reported at compile time
-    if request.purpose() == ModelPurpose::VerdictReady
-        && let Some(inv) = core.program().invariants.iter().find(|inv| {
-            matches!(inv.body.end, End::Raise(site)
-                if !core.program().sites[site.0 as usize].fault().is_encoding_limit())
-        })
-    {
-        return Err(unsupported(format!(
-            "invariant {} always raises an evaluation error the compiled search cannot classify",
-            inv.name
-        ))
-        .into());
-    }
     let (optimized, decoder, weight) = match optimized(core, Repeats::InPlace, control) {
         Ok(made @ (_, _, weight)) if !weight.light() => {
             match optimized(core, Repeats::Called, control) {
@@ -1457,6 +1443,63 @@ fn successors_fn(
     pruned: Option<EdgeChecks>,
     runtime: bool,
 ) -> LR<()> {
+    const CHUNK: usize = 8;
+    let chunked = l.codecs.pass() == Pass::Value && slots.len() > CHUNK;
+    if chunked {
+        let ret_ty = Ty::Tuple(vec![U32, Ty::Bool]);
+        for (g, chunk) in slots.chunks(CHUNK).enumerate() {
+            let cname = format!("successors_chunk_{g}");
+            carry(|held| {
+                out.func(&cname, ret_ty.clone(), true, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Value)?;
+                    let count_in = f.param("count_in", U32, Pass::Value)?;
+                    let mut b = f.body();
+                    let count = b.let_typed("count", TypedVal::<u32>::from_val(count_in.get())?)?;
+                    for slot in chunk {
+                        let s = s.clone();
+                        let count = count.clone();
+                        b.block(|b| {
+                            let t = b.let_val("t", s.get())?;
+                            let sink = SinkWalk {
+                                count,
+                                pruned,
+                                chunked: true,
+                            };
+                            let mut cx = Ctx::search(l, s, t, sink);
+                            held.hold(cx.slot(b, &slot.prefix, slot.body))
+                        })?;
+                    }
+                    b.ret(StagedVal::tuple(vec![
+                        count.get().into_val(),
+                        StagedVal::bool(false),
+                    ]))
+                })
+            })?;
+        }
+        return Ok(out.func("successors", U32, true, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            if runtime {
+                // the runtime does each numbered effect once per state expanded from here
+                b.host_stmt(HostFn::ExpandBegin, vec![])?;
+            }
+            let count = b.let_val("count", StagedVal::u32(0))?;
+            let chunks = slots.len().div_ceil(CHUNK);
+            for g in 0..chunks {
+                let cname = format!("successors_chunk_{g}");
+                let res = b.let_val(
+                    "chunk",
+                    b.call(
+                        &cname,
+                        vec![StagedArg::local_ref(&s), StagedArg::value(count.get())],
+                    )?,
+                )?;
+                b.assign_local(&count, res.get().field(0)?)?;
+                b.if_then(res.get().field(1)?, |b| b.ret(count.get()))?;
+            }
+            b.ret(count.get())
+        })?);
+    }
     carry(|held| {
         out.func("successors", U32, true, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -1471,7 +1514,11 @@ fn successors_fn(
                 let count = count.clone();
                 b.block(|b| {
                     let t = b.let_val("t", s.get())?;
-                    let sink = SinkWalk { count, pruned };
+                    let sink = SinkWalk {
+                        count,
+                        pruned,
+                        chunked: false,
+                    };
                     let mut cx = Ctx::search(l, s, t, sink);
                     held.hold(cx.slot(b, &slot.prefix, slot.body))
                 })?;

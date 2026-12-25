@@ -88,7 +88,27 @@ impl Shapes<'_> {
                         [row] => (row.0.iter())
                             .map(|(n, _)| self.tree.str(self.tree.names().get(n)?).ok())
                             .collect(),
-                        _ => None,
+                        _ => {
+                            let mut names = Vec::new();
+                            for (n, _) in rows.iter().flat_map(|r| r.0.iter()) {
+                                let Some(id) = self.tree.names().get(n) else {
+                                    return self.set(Shapes::DYNAMIC, None);
+                                };
+                                let Ok(k) = self.tree.str(id) else {
+                                    return self.set(Shapes::DYNAMIC, None);
+                                };
+                                if !names.contains(&k) {
+                                    names.push(k);
+                                }
+                            }
+                            let card = rows
+                                .iter()
+                                .map(|r| r.0.len())
+                                .max()
+                                .and_then(|n| u32::try_from(n).ok());
+                            let elem = self.join_values(&names);
+                            return self.set(elem, card);
+                        }
                     },
                     _ => None,
                 };
@@ -136,19 +156,57 @@ impl Shapes<'_> {
                 };
                 self.int(Span { lo: Some(0), hi })
             }
-            (B::Head, [x]) => self.run(*x).0,
+            (B::Head, [x]) => {
+                if *x == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
+                self.run(*x).0
+            }
             (B::Tail, [x]) => {
+                if *x == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq {
                     elem,
                     len: len.map(|n| n.saturating_sub(1)),
                 })
             }
+            (B::SubSeq, [x, m, n]) => {
+                if xs.contains(&Shapes::BOTTOM) {
+                    return Shapes::BOTTOM;
+                }
+                if let (Some(lo), Some(hi)) = (self.span(*m), self.span(*n))
+                    && let (Some(lo_min), Some(lo_max), Some(hi_min), Some(hi_max)) =
+                        (lo.lo, lo.hi, hi.lo, hi.hi)
+                    && lo_min == lo_max
+                    && hi_min == hi_max
+                    && lo_min <= hi_min
+                {
+                    let opened = self.open(*x);
+                    let max_len = match self.get(opened) {
+                        Shape::Tuple(es) => i64::try_from(es.len()).ok(),
+                        Shape::Seq { len: Some(n), .. } => Some(i64::from(*n)),
+                        _ => None,
+                    };
+                    if max_len.is_some_and(|len| lo_min < 1 || hi_min > len) {
+                        return Shapes::BOTTOM;
+                    }
+                }
+                let (elem, len) = self.run(*x);
+                self.add(Shape::Seq { elem, len })
+            }
             (B::SubSeq, [x, ..]) => {
+                if xs.contains(&Shapes::BOTTOM) {
+                    return Shapes::BOTTOM;
+                }
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq { elem, len })
             }
             (B::Append, [x, y]) => {
+                if *x == Shapes::BOTTOM || *y == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
                 let (elem, len) = self.run(*x);
                 let elem = self.join(elem, *y);
                 self.add(Shape::Seq {
@@ -157,6 +215,9 @@ impl Shapes<'_> {
                 })
             }
             (B::Concat, [x, y]) => {
+                if *x == Shapes::BOTTOM || *y == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
                 let ((a, n), (b, m)) = (self.run(*x), self.run(*y));
                 let elem = self.join(a, b);
                 self.add(Shape::Seq {
