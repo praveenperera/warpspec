@@ -503,7 +503,7 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
     SingleOwner {
         job: "print-order",
         scope: Scope::Crate("."),
-        owners: &["src/report.rs"],
+        owners: &["src/report/transcript.rs"],
         patterns: &[Pattern::Method {
             receiver: "prints",
             methods: &[
@@ -517,8 +517,8 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
                 "truncate",
             ],
         }],
-        why: "the report places every print by TLC's output events; the CLI never splices \
-              print lists to reorder them",
+        why: "the transcript places every print by its phase and TLC's output events; the CLI never \
+              splices print lists to reorder them",
     },
     SingleOwner {
         job: "host-access",
@@ -2817,8 +2817,9 @@ mod tests {
                 fn successors(m: &M) { m.traced.walk(1) }
                 "#,
             );
+            f.write("src/report.rs", "pub mod transcript;\n");
             f.write(
-                "src/report.rs",
+                "src/report/transcript.rs",
                 r#"
                 pub struct Report { pub prints: Vec<String> }
                 impl Report {
@@ -2828,7 +2829,7 @@ mod tests {
             );
             f.write(
                 "src/interp.rs",
-                "pub fn count(r: &crate::report::Report) -> usize { r.prints.len() }\n",
+                "pub fn count(r: &crate::report::transcript::Report) -> usize { r.prints.len() }\n",
             );
             f.write("crates/abi/src/lib.rs", "pub mod trace_recovery;");
             f.write(

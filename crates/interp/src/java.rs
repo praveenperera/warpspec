@@ -677,10 +677,15 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
-        let mut output = self.output.prints.borrow_mut();
+        // the host gives back the lines it lets print
+        let mut allowed = Vec::with_capacity(1);
         self.authority
-            .print(self.stage.get() == Stage::Startup, &mut output, line)
-            .map_err(Fault::unsupported)
+            .print(self.stage.get() == Stage::Startup, &mut allowed, line)
+            .map_err(Fault::unsupported)?;
+        for values in allowed {
+            self.output.prints.record(values);
+        }
+        Ok(())
     }
 
     /// The run's host, which `op` needs to `what`; refused where this machine may not change it

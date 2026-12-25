@@ -583,7 +583,7 @@ impl Render for Tlc<'_> {
                     ConfigFault::MissingNext => 2232,
                     ConfigFault::Other | ConfigFault::File(_) => BAD_CONFIG,
                 };
-                self.configuration(id, stop.message, prints, warned)
+                self.configuration(id, stop.message, &prints, warned)
             }
             StopCause::Other
             | StopCause::NoEngine
@@ -591,12 +591,12 @@ impl Render for Tlc<'_> {
             | StopCause::Encoding { .. }
                 if stop.tag.kind() == StopKind::Config =>
             {
-                self.configuration(BAD_CONFIG, stop.message, prints, &[])
+                self.configuration(BAD_CONFIG, stop.message, &prints, &[])
             }
             StopCause::Other
             | StopCause::NoEngine
             | StopCause::InvariantLevel(_)
-            | StopCause::Encoding { .. } => self.stopped(stop.tag, stop.message, prints),
+            | StopCause::Encoding { .. } => self.stopped(stop.tag, stop.message, &prints),
         }
     }
 
@@ -813,7 +813,7 @@ impl Tlc<'_> {
         &self,
         id: u16,
         message: &str,
-        prints: &[Vec<String>],
+        prints: &[&Vec<String>],
         warned: &[String],
     ) -> ExitCode {
         if !self.0.live().started() {
@@ -850,7 +850,7 @@ impl Tlc<'_> {
         }
     }
 
-    fn stopped(&self, tag: StopTag, message: &str, prints: &[Vec<String>]) -> ExitCode {
+    fn stopped(&self, tag: StopTag, message: &str, prints: &[&Vec<String>]) -> ExitCode {
         let kind = tag.kind();
         let live = self.0.live().started();
         if !live {

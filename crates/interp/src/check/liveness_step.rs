@@ -7,6 +7,7 @@ use warpspec_abi::finalization::{self, CheckEnd};
 use warpspec_sema::hir::Expr;
 
 use crate::action::{Label, Sink, Succ};
+use crate::check::PrintPhase;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Machine, St};
@@ -199,7 +200,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let counts = self.stop_counts();
         match finalizing {
             Some(f) => {
-                let prints = m.output.prints.borrow().len();
+                let prints = m.output.prints.next();
                 let finalized =
                     f.finalizers
                         .print_liveness(m, lasso, (&states, trace), counts, recovery)?;
@@ -267,14 +268,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
-                let before = m.output.prints.borrow().len();
-                let expanded = self.liveness_step(from)?;
-                // TLC prints them after the trace and its finalizers, before the call-stack
-                // replay
-                m.output
-                    .liveness_prints
-                    .replace(m.output.prints.borrow_mut().split_off(before));
-                expanded
+                let step = || self.liveness_step(from);
+                m.output.prints.within(PrintPhase::Liveness, step)?
             }
         };
         Ok(match expanded {

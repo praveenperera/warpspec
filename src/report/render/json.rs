@@ -2,7 +2,7 @@
 use super::{Finished, NUMBER_TOO_BIG, Render, lines};
 use crate::report::answer::{Answer, AnswerKind, Publication, resolution};
 use crate::report::totals::{self, Search};
-use crate::report::transcript::{Phase, StopTranscript};
+use crate::report::transcript::StopTranscript;
 use crate::report::{Output, TraceDisplay, continued, draft, simulate};
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::trace_recovery::{RecoveryFailureKind, RecoveryPhase, TraceRecoveryOutcome};
 use warpspec_interp::{
     AliasedTrace, DisplayKind, InitReported, NumeralSite, PostconditionHeld, Postconditions,
-    PropertyKind, Trace, Verdict,
+    PrintPhase, PropertyKind, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -76,7 +76,7 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
             .cloned()
             .map(Value::String),
     );
-    if let Some(post) = checks(a.post(), transcript.prints_in(Phase::Checks)) {
+    if let Some(post) = checks(a.post(), transcript.prints_in(PrintPhase::Checks)) {
         out["postcondition"] = post;
     }
     if let Some(alias) = a.alias() {

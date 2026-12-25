@@ -163,6 +163,11 @@ fn constraint_that_prints_is_asked_where_tlc_asks_it() {
     for _ in 0..4 {
         want.extend([a(0), c(0, 0), c(0, 1), a(1), c(1, 0), c(1, 1), a(2), a(3)]);
     }
-    let got: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    let got: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|p| p.join("  "))
+        .collect();
     assert_eq!(got, want);
 }

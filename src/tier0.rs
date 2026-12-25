@@ -561,7 +561,7 @@ mod tests {
             },
             Stop::Fault("fault".into()),
             Stop::MissingNext,
-            Stop::TableFull(warpspec_interp::Printed::default()),
+            Stop::TableFull(warpspec_interp::PrintLog::default()),
             Stop::Spec("spec".into()),
             Stop::Config("cfg".into()),
         ] {

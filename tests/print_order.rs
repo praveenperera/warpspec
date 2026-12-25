@@ -21,6 +21,7 @@ ASSUME P("assume")
 Init == P("init") /\ x = 0
 InitRaise == P("init") /\ x = <<1>>[4]
 Step == x < 2 /\ P(<<"next", x>>) /\ x' = x + 1
+StepRaise == P(<<"next", x>>) /\ x' = IF x = 1 THEN 1 \div 0 ELSE x + 1
 Inv == P(<<"inv", x>>)
 InvTwo == P(<<"inv", x>>) /\ x < 2
 InvOne == P(<<"inv", x>>) /\ x # 1
@@ -29,6 +30,7 @@ Shown == [x |-> x, seen |-> P(<<"alias", x>>)]
 Done == P("post") /\ TLCGet("diameter") > 0
 Fails == P("post") /\ TLCGet("diameter") < 0
 Live == <>[](x = 0)
+LiveShown == <>[](P(<<"live", x>>))
 LiveRaise == <>(<<1>>[x + 5] = 1)
 ====
 "#;
@@ -36,6 +38,7 @@ LiveRaise == <>(<<1>>[x + 5] = 1)
 /// One check, with the flags `check` and `warpspec tlc` name it by
 struct Case {
     init: &'static str,
+    next: &'static str,
     cfg: &'static str,
     check: &'static [&'static str],
     tlc: &'static [&'static str],
@@ -45,6 +48,7 @@ struct Case {
 
 const PLAIN: Case = Case {
     init: "Init",
+    next: "Step",
     cfg: "",
     check: &[],
     tlc: &[],
@@ -97,8 +101,8 @@ fn files(dir: &Path, case: &Case) -> Files {
         user: at("user.txt"),
     };
     let cfg = format!(
-        "CONSTANT C <- Named\nCHECK_DEADLOCK FALSE\nINIT {}\nNEXT Step\n{}\n",
-        case.init, case.cfg
+        "CONSTANT C <- Named\nCHECK_DEADLOCK FALSE\nINIT {}\nNEXT {}\n{}\n",
+        case.init, case.next, case.cfg
     );
     std::fs::write(&files.spec, SPEC).expect("write the spec");
     std::fs::write(&files.cfg, cfg).expect("write the cfg");
@@ -252,6 +256,54 @@ fn a_continued_failure_prints_its_recovery_where_it_was_met() {
         &[
             "constant", "assume", "init", "inv 0", "next 0", "inv 1", "alias 0", "next 0",
             "alias 1", "next 1", "inv 2", "post",
+        ],
+    );
+}
+
+/// TLC evaluates a step that raised again, to say where, after everything else it prints
+#[test]
+fn an_error_in_a_step_prints_its_second_evaluation_last() {
+    let raising = Case {
+        next: "StepRaise",
+        cfg: "PROPERTY LiveShown\nALIAS Shown",
+        exits: (255, 255),
+        ..PLAIN
+    };
+    assert_order(
+        &raising,
+        &[
+            "constant", "assume", "init", "next 0", "live 0", "next 1", //
+            "init", "alias 0", "next 0", "alias 1", "live 1", "next 1",
+        ],
+    );
+    let invariant = Case {
+        cfg: "INVARIANT InvRaise\nALIAS Shown",
+        exits: (76, 76),
+        ..PLAIN
+    };
+    assert_order(
+        &invariant,
+        &[
+            "constant", "assume", "init", "inv 0", "next 0", "inv 1", //
+            "alias 0", "next 0", "alias 1", "next 0",
+        ],
+    );
+}
+
+/// `check` reports a kind of failure once and TLC's tool each time, and both print the same
+#[test]
+fn a_continued_error_prints_its_second_evaluation_before_it_is_repeated() {
+    let case = Case {
+        next: "StepRaise",
+        cfg: "INVARIANT InvOne\nPOSTCONDITION Done",
+        exits: (255, 255),
+        ..CONTINUED
+    };
+    assert_order(
+        &case,
+        &[
+            "constant", "assume", "init", "inv 0", "next 0", "inv 1", //
+            "next 0", "next 1", "init", "next 0", "next 1", "init", "next 0",
         ],
     );
 }

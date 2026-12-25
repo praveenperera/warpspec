@@ -4,11 +4,12 @@
 //! takes a [`StopTranscript`], so whatever a check had found when it stopped cannot reach it
 use super::render::lines;
 use super::stop::{StopCause, StopExtras};
-use super::transcript::{StopTranscript, check_prints};
+use super::transcript::StopTranscript;
 use super::{Answerer, Halt, Output, Started, TraceDisplay, answer::AnswerKind, totals};
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
 use warpspec_gen::pipeline::types::EncodingLimit;
+use warpspec_interp::PrintPhase;
 
 /// A report that will hold an answer
 pub(super) fn answered<'a>(
@@ -82,8 +83,10 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         // the prints of a full table are the envelope's
         StopExtras::None | StopExtras::FullTable { .. } => {}
         StopExtras::Checks(checks) => {
+            let prints = checks.prints.entries().iter();
+            let prints = prints.filter(|entry| entry.phase == PrintPhase::Checks);
             if let Some(post) =
-                super::render::json::checks(checks.post, check_prints(checks.events))
+                super::render::json::checks(checks.post, prints.map(|entry| &entry.values))
             {
                 out["postcondition"] = post;
             }

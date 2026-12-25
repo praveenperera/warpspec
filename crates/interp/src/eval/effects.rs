@@ -131,4 +131,24 @@ mod tests {
             assert_eq!(cell.get(), outer);
         }
     }
+
+    #[test]
+    fn nested_scopes_unwind_in_order_on_early_error() {
+        fn inner_fails(cell: &Cell<Effects>) -> R<()> {
+            let _inner = EffectScope::enter(cell, Effects::Run);
+            assert_eq!(cell.get(), Effects::Run);
+            Err(Fault::eval("inner failure"))
+        }
+
+        fn outer_fails(cell: &Cell<Effects>) -> R<()> {
+            let _outer = EffectScope::enter(cell, Effects::Deferred(Deferral::FilterPredicate));
+            assert_eq!(cell.get(), Effects::Deferred(Deferral::FilterPredicate));
+            inner_fails(cell)?;
+            unreachable!("inner error propagated")
+        }
+
+        let cell = Cell::new(Effects::Deferred(Deferral::Liveness));
+        assert!(outer_fails(&cell).is_err());
+        assert_eq!(cell.get(), Effects::Deferred(Deferral::Liveness));
+    }
 }

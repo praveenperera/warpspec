@@ -44,7 +44,7 @@ pub(super) fn check(
         StartupOutcome::Settled(done) => {
             if let Backend::Gpu { cuda } = r.backend {
                 let found = output.settled_message(&done);
-                prints = done.prints;
+                prints = done.prints.into_values();
                 Err(eligibility::mode(
                     cuda,
                     &format!("startup settled the check before the GPU walks: {found}"),
@@ -56,7 +56,7 @@ pub(super) fn check(
         }
         StartupOutcome::Ready(ready) => {
             output.reached(report::Stage::Search);
-            prints = ready.startup_prints();
+            prints = ready.startup_prints().into_values();
             // the TLC transcript has no message for a walk's live counts
             if output.tlc.is_none() {
                 output.report_progress(&ready);

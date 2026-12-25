@@ -127,7 +127,7 @@ fn equal_bodies_have_separate_startup_effects() {
         "EXTENDS TLC\nLOCAL Foo == PrintT(\"from_foo\")",
         "Foo = 2",
     );
-    assert_eq!(r.prints, [vec!["\"from_foo\""]]);
+    assert_eq!(r.prints.values(), [vec!["\"from_foo\""]]);
 }
 
 #[test]
@@ -535,7 +535,7 @@ fn an_initial_predicate_over_no_variables_is_evaluated() {
     let (r, counts) = answer("Spec == PrintT(\"s\") /\\ [][TRUE]_<<>>", spec);
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(counts, (2, 1, 1));
-    assert_eq!(r.prints, [["\"s\""]]);
+    assert_eq!(r.prints.values(), [["\"s\""]]);
     let (r, counts) = answer("Spec == PrintT(\"s\") /\\ 1 \\div 0 = 1", spec);
     assert!(
         matches!(r.verdict, Verdict::InitError { .. }),
@@ -543,7 +543,7 @@ fn an_initial_predicate_over_no_variables_is_evaluated() {
         r.verdict
     );
     assert_eq!(counts, (0, 0, 0));
-    assert_eq!(r.prints, [["\"s\""]; 2]);
+    assert_eq!(r.prints.values(), [["\"s\""]; 2]);
 }
 
 /// A definition that reads the LOCAL one of an instantiated module computes it once at startup,
@@ -564,7 +564,7 @@ fn an_instantiated_local_definition_prints_once() {
         ),
     ] {
         let r = passed(body, z, "K = 0");
-        assert_eq!(r.prints.concat(), prints, "{body}");
+        assert_eq!(r.prints.into_values().concat(), prints, "{body}");
     }
 }
 
@@ -595,7 +595,7 @@ fn checks_over_no_variables_need_an_initial_predicate() {
             (0, 0, 0),
             "{fields}"
         );
-        assert_eq!(r.prints, [["\"post\""]], "{fields}");
+        assert_eq!(r.prints.values(), [["\"post\""]], "{fields}");
     }
     // the stop itself, apart from what startup printed before it
     let stopped = |conjunct: &str, fields: &str| match run(conjunct, fields).unwrap_err() {

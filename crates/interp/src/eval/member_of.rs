@@ -103,13 +103,13 @@ impl<'p> Machine<'p> {
         // sorts, would run again at the next use
         let before = keeps.is_some().then(|| {
             (
-                self.output.prints.borrow().len(),
+                self.output.prints.len(),
                 self.registers.values.borrow().clone(),
             )
         });
         let ran = |m: &Self| {
             before.as_ref().is_some_and(|(p, r)| {
-                m.output.prints.borrow().len() != *p || *m.registers.values.borrow() != *r
+                m.output.prints.len() != *p || *m.registers.values.borrow() != *r
             })
         };
         let members = xs

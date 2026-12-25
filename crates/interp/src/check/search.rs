@@ -16,13 +16,14 @@ use crate::startup::Started;
 use crate::value::Cancel;
 
 use crate::check::Found;
+use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::{Stats, Trace};
-use crate::check::stop::{Printed, Stop, stop};
+use crate::check::stop::{Stop, stop};
 use crate::check::store::{Node, Pool, Seen};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{NextCause, PropertyKind, Verdict};
@@ -98,7 +99,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     started: Started<'a>,
     limits: Limits,
     start: Instant,
-    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
     let finalizing = request.finalizing;
@@ -173,7 +174,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     started: Started<'a>,
     limits: Limits,
     start: Instant,
-    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     run: Run<E, impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Explored>>,
 ) -> Result<(Found, Option<Ending>), Stop> {
     let Run {
@@ -249,7 +250,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         // verification cannot publish a search effect
         m.set_effects(Effects::Deferred(Deferral::Verification));
     }
-    let mut publish = progress(&m.output.prints.borrow(), under_symmetry.as_ref());
+    let mut publish = progress(&m.output.prints.log(), under_symmetry.as_ref());
     let r = explore(&mut s, &mut publish);
     // a full table stops the search as the compiled checker's does, which keeps what it
     // printed before then
@@ -257,11 +258,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         if !E::LIVE {
             return Err(stop(mismatch()));
         }
-        let startup = m.startup_prints();
-        return Err(Stop::TableFull(Printed {
-            prints: m.output.prints.take(),
-            startup,
-        }));
+        return Err(Stop::TableFull(m.output.prints.take()));
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {

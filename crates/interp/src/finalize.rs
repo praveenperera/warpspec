@@ -29,7 +29,7 @@ use warpspec_value::TlcException;
 use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
 
 use crate::action::Label;
-use crate::check::{CheckError, Ending, InitStep, Stats, Stop, Verdict, stop};
+use crate::check::{CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Stop, Verdict, stop};
 use crate::diag::{ContinueFailure, ContinueKind, TraceDump};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
@@ -217,8 +217,7 @@ pub struct Finalized {
     pub alias: Option<AliasedTrace>,
     pub witness: WitnessOutcome,
     pub postconditions: Postconditions,
-    /// What they printed, among the trace's states and the checks, in TLC's order; the run's
-    /// own prints hold none of it
+    /// What they printed, among the trace's states and the checks, in TLC's order
     pub transcript: Transcript,
     /// The counterexample files among the check's held writes, in the order TLC writes them
     pub trace_dumps: Vec<TraceDump>,
@@ -253,14 +252,9 @@ impl Finalized {
     }
 
     /// Splits what TLC did at one failure of a search that continues past its failures, whose
-    /// trace it began to print after `before` prints: that trace, and what it checked there
-    /// where the failure stopped the search. The search's own prints take back those the
-    /// report does not list with the trace
-    pub(crate) fn continued(
-        self,
-        m: &Machine<'_>,
-        before: usize,
-    ) -> (crate::ContinueDisplay, Option<Self>) {
+    /// recovery printed from `before` on: that trace, and what it checked there where the
+    /// failure stopped the search. TLC's stream lists what those checks printed with the trace
+    pub(crate) fn continued(self, before: PrintAt) -> (crate::ContinueDisplay, Option<Self>) {
         let Finalized {
             alias,
             witness: _,
@@ -268,37 +262,11 @@ impl Finalized {
             transcript: Transcript { mut events, .. },
             trace_dumps,
         } = self;
-        let streamed = continues_as_tlc(m.prog);
         let checking = |e: &OutputEvent<_>| matches!(e, OutputEvent::Checking);
         let checks = events.split_off(events.iter().position(checking).unwrap_or(events.len()));
-        // TLC evaluates an initial state's ALIAS before the error that shows the state
-        let ahead = match streamed {
-            true => (events.iter())
-                .take_while(|e| matches!(e, OutputEvent::Print(_)))
-                .count(),
-            false => events.len(),
-        };
-        let mut rest = events.split_off(ahead);
-        let mut taken = Vec::new();
-        for event in events {
-            if let OutputEvent::Print(values) = event {
-                taken.push(values);
-            } else {
-                rest.push(event);
-            }
-        }
-        // what a replay printed after the trace stays after it
-        let shown = before + if streamed { taken.len() } else { 0 };
-        m.output.prints.borrow_mut().splice(before..before, taken);
-        if streamed {
-            // TLC's stream lists these with the trace it stopped at
-            let printed = |e: &&OutputEvent<_>| matches!(e, OutputEvent::Print(_));
-            rest.extend(checks.iter().filter(printed).cloned());
-        }
-        let mut first = Transcript {
-            events: rest,
-            alias,
-        };
+        let printed = |e: &&OutputEvent<_>| matches!(e, OutputEvent::Print(_));
+        events.extend(checks.iter().filter(printed).cloned());
+        let mut first = Transcript { events, alias };
         let repeated = first.split_repeat();
         let stopped = match &postconditions {
             Postconditions::None | Postconditions::NotRun => !trace_dumps.is_empty(),
@@ -315,7 +283,7 @@ impl Finalized {
             ..Self::nothing(postconditions)
         });
         let display = crate::ContinueDisplay {
-            before: shown,
+            before,
             first,
             repeated,
         };
@@ -323,16 +291,11 @@ impl Finalized {
     }
 }
 
-/// Whether the search continues past its failures and reports them as TLC's stream does
-fn continues_as_tlc(prog: &Program) -> bool {
-    prog.continue_search == Some(ContinueExitPolicy::TlcLastRaise)
-}
-
-/// What TLC wrote as it finalized, in its order: each print as its values, which TLC writes
-/// on one line
+/// What TLC wrote as it finalized, in its order: each print by its place in the check's
+/// [`PrintLog`](crate::PrintLog)
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
-    events: Vec<OutputEvent<Vec<String>>>,
+    events: Vec<OutputEvent<PrintAt>>,
     /// The rows of a continued failure's trace under the cfg's ALIAS
     alias: Option<AliasedTrace>,
 }
@@ -358,8 +321,21 @@ impl Transcript {
     }
 
     /// The events, in TLC's order
-    pub fn events(&self) -> &[OutputEvent<Vec<String>>] {
+    pub fn events(&self) -> &[OutputEvent<PrintAt>] {
         &self.events
+    }
+
+    /// Where each print among them stands in the check's log
+    pub fn prints(&self) -> impl Iterator<Item = PrintAt> {
+        self.events.iter().filter_map(|event| match event {
+            OutputEvent::Print(at) => Some(*at),
+            OutputEvent::Header
+            | OutputEvent::Behavior
+            | OutputEvent::Row
+            | OutputEvent::Interrupted
+            | OutputEvent::Checking
+            | OutputEvent::Checked => None,
+        })
     }
 
     /// The rows the cfg's ALIAS gave the trace of a continued failure
@@ -368,29 +344,33 @@ impl Transcript {
     }
 }
 
-/// The transcript as the finalizers write it: the machine's prints from where finalizing
-/// began are copied in as each event comes, so the search's own accounting of its prints
-/// still holds until the transcript is taken
+/// The transcript as the finalizers write it, which names the prints made since the event
+/// before each event
 #[derive(Default)]
 struct Recorder {
-    /// Where the machine's prints stood when finalizing began, and how many of them the
-    /// transcript holds
-    from: Option<(usize, usize)>,
-    events: Vec<OutputEvent<Vec<String>>>,
+    /// None until finalizing begins
+    began: Option<Began>,
+    events: Vec<OutputEvent<PrintAt>>,
+}
+
+struct Began {
+    /// The phase finalizing began in, where the check goes on once it is done
+    outer: PrintPhase,
+    /// Where the prints the events do not name yet begin
+    unnamed: PrintAt,
 }
 
 impl Recorder {
-    /// Copies the prints made since the last event
+    /// Names the prints made since the last event, and begins finalizing where it had not yet
     fn sync(&mut self, m: &Machine<'_>) {
-        let prints = m.output.prints.borrow();
-        let (start, synced) = *self.from.get_or_insert((prints.len(), prints.len()));
-        let synced = synced.min(prints.len());
-        self.events.extend(
-            prints[synced..]
-                .iter()
-                .map(|p| OutputEvent::Print(p.clone())),
-        );
-        self.from = Some((start, prints.len()));
+        let prints = &m.output.prints;
+        let began = self.began.get_or_insert_with(|| Began {
+            outer: prints.enter(PrintPhase::Recovery),
+            unnamed: prints.next(),
+        });
+        let made = prints.since(began.unnamed);
+        self.events.extend(made.map(OutputEvent::Print));
+        began.unnamed = prints.next();
     }
 }
 
@@ -477,22 +457,25 @@ impl Finalizers {
     }
 
     /// Records `event` after whatever was printed before it
-    fn emit(&self, m: &Machine<'_>, event: OutputEvent<Vec<String>>) {
+    fn emit(&self, m: &Machine<'_>, event: OutputEvent<PrintAt>) {
         let mut output = self.output.borrow_mut();
         output.sync(m);
+        if matches!(event, OutputEvent::Checking) {
+            m.output.prints.enter(PrintPhase::Checks);
+        }
         output.events.push(event);
     }
 
-    /// The transcript once finalizing is done, whose prints leave the machine's: those are
-    /// what the search printed
+    /// The transcript once finalizing is done, after which the check goes on where it was
     pub(crate) fn transcript(&self, m: &Machine<'_>) -> Transcript {
         let mut output = self.output.borrow_mut();
-        let Some((start, _)) = output.from else {
+        if output.began.is_none() {
             return Transcript::default();
-        };
+        }
         output.sync(m);
-        m.output.prints.borrow_mut().truncate(start);
-        output.from = None;
+        if let Some(began) = output.began.take() {
+            m.output.prints.enter(began.outer);
+        }
         Transcript {
             events: std::mem::take(&mut output.events),
             alias: None,
@@ -1534,7 +1517,7 @@ impl<'f, 'p> Printer<'f, 'p> {
                     if !self.behavior_emitted.replace(true) {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
-                    let before = (m.output.prints.borrow().len(), m.registers.writes.get());
+                    let before = (m.output.prints.len(), m.registers.writes.get());
                     let row = self.finalizers.row(
                         m,
                         pending.request(),
@@ -1544,7 +1527,7 @@ impl<'f, 'p> Printer<'f, 'p> {
                     )?;
                     let (prints, writes) = self.made.get();
                     self.made.set((
-                        prints + m.output.prints.borrow().len() - before.0,
+                        prints + m.output.prints.len() - before.0,
                         writes + (m.registers.writes.get() - before.1),
                     ));
                     display = pending.shown(row);
@@ -1652,6 +1635,11 @@ pub(crate) fn finish_search(
         admit_continued(m.prog, failures, &finalized.postconditions)?;
     }
     Ok(finalized)
+}
+
+/// Whether the search continues past its failures and reports them as TLC's stream does
+fn continues_as_tlc(prog: &Program) -> bool {
+    prog.continue_search == Some(ContinueExitPolicy::TlcLastRaise)
 }
 
 /// Refuses what the reports of a continued search cannot show as TLC does
@@ -1799,22 +1787,8 @@ fn finish(
                 let (postconditions, _) = finalizers
                     .postconditions(m, post, Counterexample::Empty, DumpedTrace::Empty)
                     .map_err(stop)?;
-                let transcript = finalizers.transcript(m);
-                if matches!(verdict, Verdict::Continued(_)) && continues_as_tlc(m.prog) {
-                    // TLC's stream lists a continued search's last prints with the search's
-                    let printed = transcript.events().iter().filter_map(|e| match e {
-                        OutputEvent::Print(values) => Some(values.clone()),
-                        OutputEvent::Header
-                        | OutputEvent::Behavior
-                        | OutputEvent::Row
-                        | OutputEvent::Interrupted
-                        | OutputEvent::Checking
-                        | OutputEvent::Checked => None,
-                    });
-                    m.output.prints.borrow_mut().extend(printed);
-                }
                 Ok(Finalized {
-                    transcript,
+                    transcript: finalizers.transcript(m),
                     ..Finalized::nothing(postconditions)
                 })
             }

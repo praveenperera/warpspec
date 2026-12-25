@@ -9,6 +9,7 @@ use warpspec_abi::wire::claim;
 
 use crate::ShownState;
 use crate::action::{Sink, Succ, enumerate_init, generation_result};
+use crate::check::PrintPhase;
 use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Machine, St};
@@ -205,7 +206,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.hir.vars.len()];
-        let before = m.output.prints.borrow().len();
+        let before = m.output.prints.len();
         let mut tableau_prints = Vec::new();
         let mut replay_check = None;
         m.search.level.set(0);
@@ -460,10 +461,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             distinct: self.stats.distinct,
         });
         if self.checks == Checks::All {
-            self.m
-                .output
-                .init_end
-                .set(Some(self.m.output.prints.borrow().len()));
+            self.m.output.prints.enter(PrintPhase::Search);
             *self.m.registers.after_init.borrow_mut() =
                 Some(self.m.registers.values.borrow().clone());
         }
@@ -601,9 +599,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
                     self.m.search.level.set(1);
-                    let start = self.m.output.prints.borrow().len();
+                    let start = self.m.output.prints.len();
                     let result = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    let end = self.m.output.prints.borrow().len();
+                    let end = self.m.output.prints.len();
                     if end > start {
                         tableau_prints.push(start..end);
                     }

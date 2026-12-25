@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use warpspec_host::progress::Snapshot;
-use warpspec_interp::{AfterAssigned, CheckMessages, InitCount, print_text};
+use warpspec_interp::{AfterAssigned, CheckMessages, InitCount, PrintLog, print_text};
 
 pub(super) fn bad_command(tool: bool, error: &super::ArgError) -> ExitCode {
     Stream::new(tool).bad_command(error)
@@ -287,9 +287,11 @@ impl Printer {
 
     /// Writes what the spec printed to the `-userFile`, which stays as it was where that is
     /// nothing
-    pub(crate) fn write_user(&self, prints: &[Vec<String>]) -> io::Result<()> {
+    pub(crate) fn write_user(&self, prints: &[&Vec<String>]) -> io::Result<()> {
         match &self.user {
-            UserLog::Open(files) if !prints.is_empty() => files.take()?.write(prints, || Ok(())),
+            UserLog::Open(files) if !prints.is_empty() => {
+                files.take()?.write(prints.iter().copied(), || Ok(()))
+            }
             UserLog::Open(_) | UserLog::Console | UserLog::Named(_) => Ok(()),
         }
     }
@@ -307,7 +309,7 @@ impl Printer {
 /// what startup printed (`startup`) and found
 pub(crate) fn live(
     printer: &Arc<Printer>,
-    startup: Vec<Vec<String>>,
+    startup: PrintLog,
     messages: CheckMessages,
 ) -> (Box<dyn Render>, Cadence) {
     let cadence = Cadence::from_env(Cadence {
@@ -327,7 +329,7 @@ pub(crate) fn live(
 /// message a report
 struct Progress {
     printer: Arc<Printer>,
-    startup: Vec<Vec<String>>,
+    startup: PrintLog,
     messages: CheckMessages,
 }
 
@@ -336,14 +338,17 @@ impl Progress {
     /// `-userFile` took none of them, which the answer reports
     fn open(&self, live: &mut LiveTranscript, engine: &str) -> bool {
         let p = &self.printer;
-        if p.write_user(&self.startup).is_err() {
+        let Ok(opening) = OrderedTranscript::before_search(&self.startup, &self.messages) else {
+            return false;
+        };
+        let printed: Vec<_> = opening.prints().collect();
+        if p.write_user(&printed).is_err() {
             return false;
         }
         let stale: Vec<_> = crate::pcal::check_stale_files(&self.messages.modules)
             .into_iter()
             .map(|(_, _, message)| message)
             .collect();
-        let opening = OrderedTranscript::before_search(&self.startup, &self.messages);
         Tlc(p).head(&opening, &stale, engine);
         live.show(&opening);
         true

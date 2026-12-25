@@ -78,9 +78,9 @@ pub use capability::{
 pub use check::{
     Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
     InitTotals, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause,
-    NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintGroups, Printed, Progress,
-    PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
-    Verdict,
+    NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintAt, PrintEntry, PrintLog,
+    PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace,
+    UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -257,7 +257,7 @@ pub fn check_with_progress<C: RunGrant + Send, F: FnMut(Progress)>(
     spec: &Path,
     cfg: &Path,
     config: RunConfig<C>,
-    start: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F + Send,
+    start: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F + Send,
 ) -> Result<Report, Stop> {
     let RunConfig {
         grant,

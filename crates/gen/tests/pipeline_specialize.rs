@@ -1294,7 +1294,10 @@ Next == {next}
             ModelPurpose::VerdictReady,
         );
         assert_eq!(passed(&ran), (1, generated));
-        assert_eq!(reference(&ran).report.prints, vec![vec![last.to_string()]]);
+        assert_eq!(
+            reference(&ran).report.prints.values(),
+            vec![vec![last.to_string()]]
+        );
         assert_eq!(ran.core, Err(Declined::Effect));
     }
 }
@@ -1868,7 +1871,7 @@ fn prints_and_registers_in_init_and_next_do_as_tlc() {
         }
     );
     // each state expanded prints once, in the order TLC expanded them
-    assert_eq!(prints, reference(&ran).report.prints);
+    assert_eq!(prints, reference(&ran).report.prints.values());
     assert_eq!(
         prints.first().map(Vec::as_slice),
         Some(&["0".to_owned()][..])
@@ -2179,7 +2182,13 @@ fn a_global_operator_with_effects_passed_through_a_formal_declines() {
         reference(&ran).report.verdict,
         Verdict::NextError { .. }
     ));
-    assert_eq!(reference(&ran).report.prints, vec![vec!["0".to_owned()]]);
+    assert_eq!(
+        reference(&ran)
+            .report
+            .prints
+            .in_phase(warpspec_interp::PrintPhase::Search),
+        vec![vec!["0".to_owned()]]
+    );
     assert_eq!(ran.core.as_ref().err(), Some(&Declined::Effect));
 }
 
@@ -2767,7 +2776,12 @@ fn effects_and_model_values_run_as_tlc() {
             c.name
         );
         assert_eq!(prints, c.prints, "{}", c.name);
-        assert_eq!(reference(&ran).report.prints, c.prints, "{}", c.name);
+        assert_eq!(
+            reference(&ran).report.prints.values(),
+            c.prints,
+            "{}",
+            c.name
+        );
     }
     // an untyped model value is in neither Nat nor Int, which TLC answers and the analysis
     // does not follow into an infinite set
@@ -3444,7 +3458,10 @@ Next == LET a == PrintT("let_arg") IN Op(a)
         |_| vec![(Sort::Int, int(0, 2))],
         ModelPurpose::VerdictReady,
     );
-    assert_eq!(reference(&captured).report.prints, [vec!["\"let_arg\""]]);
+    assert_eq!(
+        reference(&captured).report.prints.values(),
+        [vec!["\"let_arg\""]]
+    );
     assert_eq!(
         both_printing(&captured),
         (

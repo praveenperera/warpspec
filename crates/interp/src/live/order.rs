@@ -34,7 +34,7 @@ struct Mark {
 impl Mark {
     fn of(m: &Machine<'_>) -> Self {
         Mark {
-            prints: m.output.prints.borrow().len(),
+            prints: m.output.prints.len(),
             files: m.output.pending_writes.borrow().len(),
             regs: m.registers.shared_log.borrow().as_ref().map_or(0, Vec::len),
             rng: m.rng_state(),
@@ -74,9 +74,9 @@ impl Footprint {
         let counter = |r: &Register| matches!(r, Register::Index(k) if counters.contains(k));
         let now = Mark::of(m);
         self.prints.extend(
-            m.output.prints.borrow()[from.prints..now.prints]
+            m.output.prints.log().entries()[from.prints..now.prints]
                 .iter()
-                .cloned(),
+                .map(|e| e.values.clone()),
         );
         if let Some(log) = m.registers.shared_log.borrow().as_ref() {
             for access in &log[from.regs..now.regs] {

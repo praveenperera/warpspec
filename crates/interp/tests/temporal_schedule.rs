@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use warpspec_interp::{
-    CompileRequest, InitTotals, Limits, Options, ProbePlatform, PropertyKind, Report, RunConfig,
-    StartupOutcome, Stop, TableauError, Verdict, check, startup,
+    CompileRequest, InitTotals, Limits, Options, PrintLog, PrintPhase, ProbePlatform, PropertyKind,
+    Report, RunConfig, StartupOutcome, Stop, TableauError, Verdict, check, startup,
 };
 use warpspec_sema::startup::{ActionCheck, CheckKind, TemporalTest};
 use warpspec_value::{ArithmeticFault, EvalErrorKind, TlcError};
@@ -119,6 +119,19 @@ fn xs(rows: &Value) -> Vec<Value> {
         .iter()
         .map(|r| r["vars"]["x"].clone())
         .collect()
+}
+
+/// What `at` printed, one list of values a print
+fn phase(prints: &PrintLog, at: PrintPhase) -> Vec<Vec<String>> {
+    prints.in_phase(at).iter().map(|p| p.to_vec()).collect()
+}
+
+/// What the search printed, its initial states included
+fn searched(prints: &PrintLog) -> Vec<Vec<String>> {
+    let [mut initial, search] =
+        [PrintPhase::Initial, PrintPhase::Search].map(|at| phase(prints, at));
+    initial.extend(search);
+    initial
 }
 
 fn run(formula: &str, exit: i32, counts: (u64, u64), trace: &[i64]) -> Verdict {
@@ -775,7 +788,7 @@ fn view_and_safety_particles_short_circuit_on_initial_and_reached_states() {
     .unwrap();
     assert_eq!(printed.verdict, Verdict::Passed);
     assert_eq!((printed.stats.generated, printed.stats.distinct), (3, 2));
-    assert_eq!(printed.prints, [vec!["0"], vec!["1"]]);
+    assert_eq!(printed.prints.values(), [vec!["0"], vec!["1"]]);
     graph_error(
         r"[][](x >= 0) /\ ((x = 0) \/ <>(Bad = 1))",
         "state predicate 2",
@@ -876,7 +889,7 @@ fn init_replay_runs_each_temporal_effect_once_per_distinct_state() {
         assert!(matches!(r.verdict, Verdict::InitTemporalError { .. }));
         assert_eq!((r.stats.generated, r.stats.distinct), (count, count));
         assert_eq!(
-            r.prints,
+            r.prints.values(),
             (0..count).map(|x| vec![x.to_string()]).collect::<Vec<_>>()
         );
         assert_eq!(r.regs.get(&1), Some(&(count - 1).to_string()));
@@ -996,7 +1009,7 @@ fn successor_order_trials_leave_no_effects_on_the_run() {
         }
     ));
     assert_eq!((single.stats.generated, single.stats.distinct), (2, 1));
-    assert_eq!(single.prints, [vec!["0"]]);
+    assert_eq!(single.prints.values(), [vec!["0"]]);
     assert_eq!(single.regs[&1], "1");
     assert_eq!(xs(&single.trace.unwrap().json["trace"]), [json!(0)]);
     let prop = r"<>[][PrintT(x) /\ TLCSet(1,TLCGet(1)+1) /\ x' >= x]_x";
@@ -1006,7 +1019,7 @@ fn successor_order_trials_leave_no_effects_on_the_run() {
         (r.stats.generated, r.stats.distinct, r.stats.queue),
         (3, 2, 0)
     );
-    assert_eq!(r.prints, [vec!["0"], vec!["0"], vec!["1"]]);
+    assert_eq!(r.prints.values(), [vec!["0"], vec!["0"], vec!["1"]]);
     assert_eq!(r.regs[&1], "3");
 }
 
@@ -1093,7 +1106,7 @@ fn a_raising_solution_after_a_safety_hit_decides_next_replay() {
         (2, 2, 1)
     );
     assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
-    assert_eq!(r.prints, [vec![r#""NEXT_ERR""#]]);
+    assert_eq!(r.prints.values(), [vec![r#""NEXT_ERR""#]]);
     // the safety hit first: TLC runs the raising solution too and reports its error and the
     // violation beside the Next error
     let both = Model::configured(r"(~<>(x = 0)) /\ ([]<>(1 \div x = 0))", "x = 0", next, BFS);
@@ -1115,7 +1128,11 @@ fn the_liveness_step_runs_after_every_stop() {
         assert_eq!((r.stats.generated, r.stats.distinct), counts, "{prop}");
         let want: Vec<Value> = trace.iter().map(|v| json!(v)).collect();
         assert_eq!(xs(&r.trace.unwrap().json["trace"]), want, "{prop}");
-        (r.verdict, r.prints, r.liveness_prints)
+        (
+            r.verdict,
+            searched(&r.prints),
+            phase(&r.prints, PrintPhase::Liveness),
+        )
     };
     let none: Vec<Vec<String>> = Vec::new();
     // the state atom on the stopped state, after the trace: TLC prints 0 once
@@ -1228,10 +1245,9 @@ fn the_liveness_step_runs_after_every_stop() {
 }
 
 /// The liveness step after an error in Next prints after the trace: TLC prints "STEP",
-/// <<"LIVE", 0>>, "STEP", "ERR" as it searches, then, after the trace and its recovery's
-/// prints, <<"LIVE", 1>>. TLC prints "STEP" and "ERR" again only while it expands x = 1 to
-/// rebuild the call stack, which is diagnostic, so the check prints each once. Its recovery
-/// prints are the CLI's, which finalizes them
+/// <<"LIVE", 0>>, "STEP", "ERR" as it searches, "STEP" twice as it recovers the trace, then, after
+/// the trace, <<"LIVE", 1>>. Last it prints "STEP" and "ERR" again as it expands x = 1 to rebuild
+/// the call stack
 #[test]
 fn the_liveness_step_prints_after_the_trace() {
     let r = Model::configured(
@@ -1250,10 +1266,21 @@ fn the_liveness_step_prints_after_the_trace() {
     assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0), json!(1)]);
     let lines = |ps: &[&str]| ps.iter().map(|p| vec![p.to_string()]).collect::<Vec<_>>();
     assert_eq!(
-        r.prints,
+        searched(&r.prints),
         lines(&[r#""STEP""#, r#"<<"LIVE", 0>>"#, r#""STEP""#, r#""ERR""#])
     );
-    assert_eq!(r.liveness_prints, lines(&[r#"<<"LIVE", 1>>"#]));
+    assert_eq!(
+        phase(&r.prints, PrintPhase::Recovery),
+        lines(&[r#""STEP""#, r#""STEP""#])
+    );
+    assert_eq!(
+        phase(&r.prints, PrintPhase::Replay),
+        lines(&[r#""STEP""#, r#""ERR""#])
+    );
+    assert_eq!(
+        phase(&r.prints, PrintPhase::Liveness),
+        lines(&[r#"<<"LIVE", 1>>"#])
+    );
 }
 
 /// TLC's liveness step runs every solution before it reports a safety-temporal violation:
@@ -1318,10 +1345,14 @@ fn a_liveness_error_prints_next_once() {
     );
     let lines = |ps: &[&str]| ps.iter().map(|p| vec![p.to_string()]).collect::<Vec<_>>();
     assert_eq!(
-        r.prints,
+        searched(&r.prints),
         lines(&[r#"<<"N", 0>>"#, r#"<<"N", 1>>"#, r#"<<"N", 2>>"#])
     );
-    assert!(r.liveness_prints.is_empty());
+    assert_eq!(
+        phase(&r.prints, PrintPhase::Recovery),
+        lines(&[r#"<<"N", 0>>"#, r#"<<"N", 1>>"#])
+    );
+    assert!(phase(&r.prints, PrintPhase::Liveness).is_empty());
     let prop = r"[]<>(1 \div (x - 2) = 0 \/ TRUE)";
     let reading = r#"(x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 2 /\ TLCSet(1, TLCGet(1) + 1) /\ Assert(TLCGet(1) < 2, "boom"))"#;
     let model = Model::configured(prop, r"x = 0 /\ TLCSet(1, 0)", reading, BFS);
@@ -1452,7 +1483,7 @@ fn nested_revisits_keep_their_depth_first_print_order() {
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.generated, r.stats.distinct), (4, 3));
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [(0, 1), (1, 2), (0, 4), (1, 5)].map(|(x, l)| vec![format!(r#"<<"n", {x}, {l}>>"#)])
     );
     model.replace("x=2 \\/ PrintT", "x#2 \\/ PrintT");

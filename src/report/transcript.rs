@@ -7,42 +7,24 @@
 use super::answer::{Answer, Diff, Resolved, covers_trace};
 use super::stop::{StopExtras, StopNotice};
 use std::fmt::{self, Display, Formatter};
+use std::ops::Range;
 use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
 use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
     CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount, InitDiagnostic, InitReported,
-    InitStep, InvariantErrorAt, Lasso, PostconditionHeld, PostconditionOutcome, PropertyKind,
-    Replay, Report, Simulation, SpecLoc, Stats, TableauError, Trace, Verdict,
+    InitStep, InvariantErrorAt, Lasso, PostconditionHeld, PostconditionOutcome, PrintAt, PrintLog,
+    PrintPhase, PropertyKind, Replay, Report, Simulation, SpecLoc, Stats, TableauError, Trace,
+    Verdict,
 };
 use warpspec_value::TlcError;
-
-/// The part of a check that printed a value
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
-    /// Computing the constants and reading the cfg
-    Constants,
-    /// Checking the ASSUMEs
-    Assumptions,
-    /// Generating and checking the initial states
-    Initial,
-    /// Exploring the states after them
-    Search,
-    /// Recovering a failure's trace, its ALIAS included, or evaluating Init again to place an
-    /// error
-    Recovery,
-    /// Checking the `_POSSIBLE` predicates and the POSTCONDITIONs
-    Checks,
-    /// The liveness step on the state the search stopped at
-    Liveness,
-}
 
 /// One thing a finished check shows
 #[derive(Debug)]
 pub(crate) enum Item<'a> {
     Print {
-        phase: Phase,
+        phase: PrintPhase,
         values: &'a Vec<String>,
     },
     Message(Message<'a>),
@@ -219,7 +201,7 @@ pub(crate) enum Stack<'a> {
 /// Evidence that disagrees with itself, which no renderer can show as an answer
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TranscriptError {
-    InvalidPrintRange,
+    MissingPrint,
     InvalidRow,
     MissingRow,
     InvalidHeader,
@@ -245,8 +227,8 @@ impl<'a> OrderedTranscript<'a> {
     pub(crate) fn of(resolved: &'a Resolved<'_>) -> Result<Self, TranscriptError> {
         let report = match resolved.answer {
             Answer::Settled(r) => {
-                let mut out = Builder::new(None);
-                out.opening(&r.prints, &r.messages);
+                let mut out = Builder::new(&r.prints, None);
+                out.opening(&r.messages)?;
                 match &resolved.stats {
                     Some(stats) => {
                         out.message(Message::ComputingInit);
@@ -260,17 +242,20 @@ impl<'a> OrderedTranscript<'a> {
             }
             Answer::Finished(r) => &r.report,
         };
-        let mut out = Builder::new(resolved.answer.simulation());
+        let mut out = Builder::new(&report.prints, resolved.answer.simulation());
         out.finished(resolved, report)?;
         Ok(out.finish())
     }
 
     /// What a check shows before its search, which the transcript of its answer starts with
-    pub(crate) fn before_search(prints: &'a [Vec<String>], messages: &'a CheckMessages) -> Self {
-        let mut out = Builder::new(None);
-        out.opening(prints, messages);
+    pub(crate) fn before_search(
+        prints: &'a PrintLog,
+        messages: &'a CheckMessages,
+    ) -> Result<Self, TranscriptError> {
+        let mut out = Builder::new(prints, None);
+        out.opening(messages)?;
         out.message(Message::ComputingInit);
-        out.finish()
+        Ok(out.finish())
     }
 
     pub(crate) fn items(&self) -> &[Item<'a>] {
@@ -283,7 +268,7 @@ impl<'a> OrderedTranscript<'a> {
     }
 
     /// What the spec printed during `phase`, in order
-    pub(crate) fn prints_in(&self, phase: Phase) -> impl Iterator<Item = &'a Vec<String>> {
+    pub(crate) fn prints_in(&self, phase: PrintPhase) -> impl Iterator<Item = &'a Vec<String>> {
         self.items.iter().filter_map(move |item| match item {
             Item::Print { phase: at, values } if *at == phase => Some(*values),
             _ => None,
@@ -298,43 +283,6 @@ fn printed<'t, 'a: 't>(
         Item::Print { values, .. } => Some(*values),
         _ => None,
     })
-}
-
-/// The finalizers' prints with the phase of each: those after they began their checks are the
-/// checks'
-fn finalizer_prints(
-    events: &[OutputEvent<Vec<String>>],
-) -> impl Iterator<Item = (Phase, &Vec<String>)> {
-    let mut phase = Phase::Recovery;
-    events.iter().filter_map(move |event| {
-        phase = phase_after(phase, event);
-        match event {
-            OutputEvent::Print(values) => Some((phase, values)),
-            _ => None,
-        }
-    })
-}
-
-/// The phase of the finalizers once `event` came in `phase`
-fn phase_after(phase: Phase, event: &OutputEvent<Vec<String>>) -> Phase {
-    match event {
-        OutputEvent::Checking => Phase::Checks,
-        OutputEvent::Print(_)
-        | OutputEvent::Header
-        | OutputEvent::Behavior
-        | OutputEvent::Row
-        | OutputEvent::Interrupted
-        | OutputEvent::Checked => phase,
-    }
-}
-
-/// What the checks after the search printed, for a report of the one that stopped the check
-pub(super) fn check_prints(
-    events: &[OutputEvent<Vec<String>>],
-) -> impl Iterator<Item = &Vec<String>> {
-    finalizer_prints(events)
-        .filter(|(phase, _)| *phase == Phase::Checks)
-        .map(|(_, values)| values)
 }
 
 /// How much of a transcript a check showed while its search ran
@@ -381,9 +329,9 @@ impl LiveTranscript {
     }
 
     /// The prints of a stop still to show, whose first are the ones startup made
-    pub(crate) fn rest_of_stop<'a>(self, stop: &StopTranscript<'a>) -> &'a [Vec<String>] {
+    pub(crate) fn rest_of_stop<'a>(self, stop: &StopTranscript<'a>) -> Vec<&'a Vec<String>> {
         let shown = self.shown.map_or(0, |(_, prints)| prints);
-        stop.prints().get(shown..).unwrap_or_default()
+        stop.prints().skip(shown).collect()
     }
 }
 
@@ -410,17 +358,25 @@ impl<'a> StopTranscript<'a> {
     }
 
     /// What the spec printed up to the stop
-    pub(crate) fn prints(&self) -> &'a [Vec<String>] {
-        match &self.allowed {
+    pub(crate) fn prints(&self) -> impl Iterator<Item = &'a Vec<String>> + use<'a> {
+        let (startup, search) = match &self.allowed {
             // startup's come first among these
-            StopExtras::FullTable { printed } => printed,
-            StopExtras::None | StopExtras::Checks(_) | StopExtras::Overflow { .. } => self.startup,
-        }
+            StopExtras::FullTable { printed } => (&[][..], printed.entries()),
+            StopExtras::None | StopExtras::Checks(_) | StopExtras::Overflow { .. } => {
+                (self.startup, &[][..])
+            }
+        };
+        startup
+            .iter()
+            .chain(search.iter().map(|entry| &entry.values))
     }
 }
 
 struct Builder<'a> {
     items: Vec<Item<'a>>,
+    log: &'a PrintLog,
+    /// Whether each print of the log has its place among the items
+    placed: Vec<bool>,
     simulation: Option<&'a Simulation>,
     /// Where the checks after the search begin
     checks_at: Option<usize>,
@@ -434,15 +390,17 @@ struct Recorded<'a> {
     init: Option<&'a InitDiagnostic>,
     warn_stuttering: bool,
     checks: &'a [PostconditionOutcome],
-    events: &'a [OutputEvent<Vec<String>>],
+    events: &'a [OutputEvent<PrintAt>],
     /// Whether the events must hold the failure's header
     headed: bool,
 }
 
 impl<'a> Builder<'a> {
-    fn new(simulation: Option<&'a Simulation>) -> Self {
+    fn new(log: &'a PrintLog, simulation: Option<&'a Simulation>) -> Self {
         Self {
             items: Vec::new(),
+            log,
+            placed: vec![false; log.len()],
             simulation,
             checks_at: None,
         }
@@ -460,21 +418,38 @@ impl<'a> Builder<'a> {
         self.message(Message::Failed(failure));
     }
 
-    fn print(&mut self, phase: Phase, values: &'a [Vec<String>]) {
-        let values = values.iter();
-        self.items
-            .extend(values.map(|values| Item::Print { phase, values }));
+    /// Places the print that stands at `at`, once: TLC's stream lists what the checks after
+    /// the search printed with the trace the search stopped at
+    fn place(&mut self, at: PrintAt) -> Result<(), TranscriptError> {
+        let entry = self.log.get(at).ok_or(TranscriptError::MissingPrint)?;
+        let placed = self.placed.get_mut(at.index());
+        if !std::mem::replace(placed.ok_or(TranscriptError::MissingPrint)?, true) {
+            self.items.push(Item::Print {
+                phase: entry.phase,
+                values: &entry.values,
+            });
+        }
+        Ok(())
+    }
+
+    /// Places the prints of the phases `among` that stand in `range`, in the order they ran
+    fn print(&mut self, range: Range<usize>, among: &[PrintPhase]) -> Result<(), TranscriptError> {
+        let log = self.log;
+        let shown = log.within(range);
+        let mut shown = shown.filter(|(_, entry)| among.contains(&entry.phase));
+        shown.try_for_each(|(at, _)| self.place(at))
+    }
+
+    /// Places every print of `phase`
+    fn phase(&mut self, phase: PrintPhase) -> Result<(), TranscriptError> {
+        self.print(0..self.log.len(), &[phase])
     }
 
     /// TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
-    fn opening(&mut self, startup: &'a [Vec<String>], messages: &'a CheckMessages) {
-        let at = messages
-            .before_assumptions
-            .map_or(startup.len(), |n| n.min(startup.len()));
-        let (constants, assumptions) = startup.split_at(at);
-        self.print(Phase::Constants, constants);
+    fn opening(&mut self, messages: &'a CheckMessages) -> Result<(), TranscriptError> {
+        self.phase(PrintPhase::Constants)?;
         self.message(Message::Startup(messages));
-        self.print(Phase::Assumptions, assumptions);
+        self.phase(PrintPhase::Assumptions)
     }
 
     fn finished(
@@ -487,10 +462,7 @@ impl<'a> Builder<'a> {
         let messages = &report.messages;
         let init = report.init_diagnostic.as_ref();
         let states = States::shown(resolved).ok_or(TranscriptError::InvalidRow)?;
-        let groups = report
-            .print_groups()
-            .ok_or(TranscriptError::InvalidPrintRange)?;
-        self.opening(groups.startup, messages);
+        self.opening(messages)?;
         if self.simulation.is_none() {
             self.message(Message::ComputingInit);
         }
@@ -511,18 +483,20 @@ impl<'a> Builder<'a> {
             && recorded.checks.is_empty()
             && resolved.continued == Some(ContinueExitPolicy::RankedPrimary);
         match (verdict, resolved.continued) {
-            // TLC reports each failure where it met it, with the search's prints around it. The
-            // checks' prints are among those already
+            // TLC reports each failure where it met it, with the search's prints around it
             (Verdict::Continued(items), Some(ContinueExitPolicy::TlcLastRaise)) => {
                 self.streamed(a, report, items)?;
             }
-            // `check` reports each kind of failure once, when the search is done
+            // `check` reports each kind of failure once, when the search is done, after what
+            // recovering every failure printed where the search met it
             (Verdict::Continued(items), Some(ContinueExitPolicy::RankedPrimary) | None) => {
-                self.print(Phase::Initial, groups.initial);
+                let initial = self.log.initial_end().index();
+                self.print(0..initial, &[PrintPhase::Initial, PrintPhase::Recovery])?;
                 if let Some(init) = report.stats.init {
                     self.items.push(Item::InitDone(init));
                 }
-                self.print(Phase::Search, groups.search);
+                let search = [PrintPhase::Search, PrintPhase::Recovery, PrintPhase::Replay];
+                self.print(initial..self.log.len(), &search)?;
                 self.message(Message::Found(items));
                 self.recorded(recorded, states)?;
             }
@@ -545,7 +519,7 @@ impl<'a> Builder<'a> {
                 | Verdict::SpecError { .. },
                 _,
             ) => {
-                self.print(Phase::Initial, groups.initial);
+                self.phase(PrintPhase::Initial)?;
                 if let Some(sim) = self.simulation
                     && !matches!(verdict, Verdict::InitError { .. })
                 {
@@ -556,7 +530,7 @@ impl<'a> Builder<'a> {
                 if let Some(init) = report.stats.init {
                     self.items.push(Item::InitDone(init));
                 }
-                self.print(Phase::Search, groups.search);
+                self.phase(PrintPhase::Search)?;
                 if self.simulation.is_none()
                     && messages.temporal.is_some()
                     && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
@@ -574,7 +548,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        self.print(Phase::Liveness, &report.liveness_prints);
+        self.phase(PrintPhase::Liveness)?;
         if let Some(why) = resolved.resolution_error() {
             self.message(Message::Unresolved(why));
         }
@@ -588,7 +562,12 @@ impl<'a> Builder<'a> {
         if resolved.code == 0 {
             self.message(Message::Completed);
         }
+        self.phase(PrintPhase::Replay)?;
         self.placed(verdict, init, messages.evaluation.as_deref());
+        debug_assert!(
+            self.placed.iter().all(|placed| *placed),
+            "a print with no place"
+        );
         if let Some(stats) = &resolved.stats {
             // TLC prints no coverage of a search that ended with no totals
             if let Some(coverage) = a.coverage() {
@@ -630,25 +609,17 @@ impl<'a> Builder<'a> {
         report: &'a Report,
         failures: &'a [ContinueFailure],
     ) -> Result<(), TranscriptError> {
-        let groups = report
-            .print_groups()
-            .ok_or(TranscriptError::InvalidPrintRange)?;
         let (initial, later) = failures.split_at(failures.partition_point(|f| f.initial()));
-        let mut cursor = groups.startup.len();
-        let init_end = cursor + groups.initial.len();
-        let end = report.prints.len();
+        let init_end = self.log.initial_end().index();
+        let mut cursor = 0;
         for (phase, failures, end, count) in [
-            (Phase::Initial, initial, init_end, report.stats.init),
-            (Phase::Search, later, end, None),
+            (PrintPhase::Initial, initial, init_end, report.stats.init),
+            (PrintPhase::Search, later, self.log.len(), None),
         ] {
-            let mut print_to = |out: &mut Self, at| {
-                let range = report.prints.get(cursor..at);
-                out.print(phase, range.ok_or(TranscriptError::InvalidPrintRange)?);
-                cursor = at;
-                Ok(())
-            };
             for f in failures {
-                print_to(self, f.display.as_ref().map_or(end, |d| d.before))?;
+                let before = f.display.as_ref().map_or(end, |d| d.before.index());
+                self.print(cursor..before.max(cursor), &[phase])?;
+                cursor = before.max(cursor);
                 self.continued(
                     answer,
                     f,
@@ -656,9 +627,15 @@ impl<'a> Builder<'a> {
                     report.messages.evaluation.as_deref(),
                 )?;
             }
-            print_to(self, end)?;
+            self.print(cursor..end.max(cursor), &[phase])?;
             if let Some(count) = count {
                 self.items.push(Item::InitDone(count));
+            }
+        }
+        // the checks after a search that went past every failure
+        for event in answer.events() {
+            if let OutputEvent::Print(at) = event {
+                self.place(*at)?;
             }
         }
         Ok(())
@@ -673,6 +650,12 @@ impl<'a> Builder<'a> {
     ) -> Result<(), TranscriptError> {
         let rows =
             States::with_trace(answer, f.trace.as_ref()).ok_or(TranscriptError::InvalidRow)?;
+        if f.initial()
+            && let Some(display) = &f.display
+        {
+            // TLC evaluates an initial state's ALIAS before the error that shows the state
+            display.first.prints().try_for_each(|at| self.place(at))?;
+        }
         match &f.kind {
             K::Invariant(name) if f.depth == 1 => {
                 return self.initial(InitCheck::Invariant(name), rows.0.first());
@@ -736,6 +719,8 @@ impl<'a> Builder<'a> {
         if let Some(diagnostic) = replay
             && matches!(f.kind, K::NextError { .. } | K::InvariantError { .. })
         {
+            // TLC evaluates the step again, printing as it goes, before it reports the error again
+            self.phase(PrintPhase::Replay)?;
             let error = &diagnostic.fault;
             if let K::InvariantError { name, .. } = &f.kind {
                 self.failed(Failure::InvariantRaised { name, error });
@@ -761,7 +746,7 @@ impl<'a> Builder<'a> {
         answer: &'a Answer,
         f: &'a ContinueFailure,
         init: Option<&'a InitDiagnostic>,
-        events: &'a [OutputEvent<Vec<String>>],
+        events: &'a [OutputEvent<PrintAt>],
         rows: States<'a>,
     ) -> Result<(), TranscriptError> {
         self.recorded(
@@ -818,9 +803,7 @@ impl<'a> Builder<'a> {
         let mut rows = states.0.into_iter().peekable();
         let mut pending = None;
         let mut header = false;
-        let mut phase = Phase::Recovery;
         for event in events {
-            phase = phase_after(phase, event);
             match event {
                 OutputEvent::Header => {
                     if header {
@@ -845,7 +828,7 @@ impl<'a> Builder<'a> {
                         (false, false) => Behavior::Prefix,
                     }));
                 }
-                OutputEvent::Print(values) => self.items.push(Item::Print { phase, values }),
+                OutputEvent::Print(at) => self.place(*at)?,
                 OutputEvent::Row => {
                     let row = rows.next().ok_or(TranscriptError::MissingRow)?;
                     let last = rows.peek().is_none();
@@ -1062,7 +1045,10 @@ impl<'a> Builder<'a> {
         init: Option<&'a InitDiagnostic>,
         replay: Option<&'a EvaluationDiagnostic>,
     ) {
-        self.print(Phase::Recovery, init_replay(verdict, init));
+        let phase = PrintPhase::Replay;
+        let replayed = init_replay(verdict, init).iter();
+        self.items
+            .extend(replayed.map(|values| Item::Print { phase, values }));
         let of_init = || match init {
             Some(InitDiagnostic::Evaluation { diagnostic, .. }) => Stack::Caught(diagnostic),
             Some(InitDiagnostic::Predicate { stack, .. }) => Stack::Frames(stack),
@@ -1327,14 +1313,15 @@ mod tests {
     use crate::report::Output;
     use crate::report::render::json::rebuild_error;
     use warpspec_abi::finalization::CheckKind;
-    use warpspec_interp::FinalReport;
+    use warpspec_interp::{FinalReport, PrintEntry};
 
     fn prepare<'a>(
+        log: &'a PrintLog,
         verdict: &'a Verdict,
-        events: &'a [OutputEvent<Vec<String>>],
+        events: &'a [OutputEvent<PrintAt>],
         checks: &'a [PostconditionOutcome],
     ) -> Result<OrderedTranscript<'a>, TranscriptError> {
-        let mut out = Builder::new(None);
+        let mut out = Builder::new(log, None);
         out.recorded(
             Recorded {
                 verdict,
@@ -1360,54 +1347,85 @@ mod tests {
         }
     }
 
+    /// A log of one print of each value, in the phase beside it
+    fn log(prints: &[(PrintPhase, &str)]) -> PrintLog {
+        let entry = |&(phase, value): &(PrintPhase, &str)| PrintEntry {
+            phase,
+            values: vec![value.to_owned()],
+        };
+        prints.iter().map(entry).collect()
+    }
+
+    fn places(log: &PrintLog) -> Vec<PrintAt> {
+        log.within(0..log.len()).map(|(at, _)| at).collect()
+    }
+
     #[test]
-    fn a_print_belongs_to_the_checks_once_they_begin() {
-        let print = |s: &str| OutputEvent::Print(vec![s.to_owned()]);
+    fn a_print_stands_among_the_events_that_name_it() {
+        let log = log(&[
+            (PrintPhase::Recovery, "recovered"),
+            (PrintPhase::Checks, "checked"),
+        ]);
+        let [recovered, checked] = places(&log)[..] else {
+            panic!("two prints")
+        };
         let events = [
             OutputEvent::Header,
-            print("recovered"),
+            OutputEvent::Print(recovered),
             OutputEvent::Checking,
-            print("checked"),
+            OutputEvent::Print(checked),
             OutputEvent::Checked,
         ];
         let checks = [check(PostconditionHeld::True)];
         let verdict = Verdict::NoNextAction;
-        let transcript = prepare(&verdict, &events, &checks).unwrap();
+        let transcript = prepare(&log, &verdict, &events, &checks).unwrap();
         let in_phase = |phase| transcript.prints_in(phase).flatten().collect::<Vec<_>>();
-        assert_eq!(in_phase(Phase::Recovery), ["recovered"]);
-        assert_eq!(in_phase(Phase::Checks), ["checked"]);
-        assert_eq!(
-            check_prints(&events).flatten().collect::<Vec<_>>(),
-            ["checked"]
-        );
+        assert_eq!(in_phase(PrintPhase::Recovery), ["recovered"]);
+        assert_eq!(in_phase(PrintPhase::Checks), ["checked"]);
         assert_eq!(
             transcript.prints().flatten().collect::<Vec<_>>(),
             ["recovered", "checked"]
+        );
+        // a place past the log is evidence that disagrees with itself
+        let short = PrintLog::default();
+        assert_eq!(
+            prepare(&short, &verdict, &events, &checks).err(),
+            Some(TranscriptError::MissingPrint)
         );
     }
 
     #[test]
     fn a_live_opening_is_left_out_of_the_answer_and_of_a_stop() {
-        let line = |s: &str| vec![s.to_owned()];
-        let startup = [line("constant"), line("assume")];
-        let later = line("init");
-        let messages = CheckMessages {
-            before_assumptions: Some(1),
-            ..Default::default()
-        };
-        let opening = OrderedTranscript::before_search(&startup, &messages);
-        assert_eq!(
-            opening.prints_in(Phase::Constants).collect::<Vec<_>>(),
-            [&startup[0]]
-        );
-        assert_eq!(
-            opening.prints_in(Phase::Assumptions).collect::<Vec<_>>(),
-            [&startup[1]]
+        let startup = log(&[
+            (PrintPhase::Constants, "constant"),
+            (PrintPhase::Assumptions, "assume"),
+        ]);
+        let later = vec!["init".to_owned()];
+        let messages = CheckMessages::default();
+        let opening = OrderedTranscript::before_search(&startup, &messages).unwrap();
+        assert!(
+            matches!(
+                opening.items(),
+                [
+                    Item::Print {
+                        phase: PrintPhase::Constants,
+                        ..
+                    },
+                    Item::Message(Message::Startup(_)),
+                    Item::Print {
+                        phase: PrintPhase::Assumptions,
+                        ..
+                    },
+                    Item::Message(Message::ComputingInit),
+                ]
+            ),
+            "{:?}",
+            opening.items()
         );
         let mut live = LiveTranscript::default();
-        let mut answer = OrderedTranscript::before_search(&startup, &messages);
+        let mut answer = OrderedTranscript::before_search(&startup, &messages).unwrap();
         answer.items.push(Item::Print {
-            phase: Phase::Initial,
+            phase: PrintPhase::Initial,
             values: &later,
         });
         answer.items.push(Item::InitDone(InitCount::default()));
@@ -1514,6 +1532,7 @@ mod tests {
     fn missing_display_row() {
         assert_eq!(
             prepare(
+                &PrintLog::default(),
                 &Verdict::Deadlock,
                 &[OutputEvent::Header, OutputEvent::Behavior, OutputEvent::Row],
                 &[]
@@ -1527,6 +1546,7 @@ mod tests {
     fn excess_checked_event() {
         assert_eq!(
             prepare(
+                &PrintLog::default(),
                 &Verdict::Passed,
                 &[OutputEvent::Checking, OutputEvent::Checked],
                 &[]
@@ -1539,7 +1559,13 @@ mod tests {
     #[test]
     fn header_on_pass() {
         assert_eq!(
-            prepare(&Verdict::Passed, &[OutputEvent::Header], &[]).err(),
+            prepare(
+                &PrintLog::default(),
+                &Verdict::Passed,
+                &[OutputEvent::Header],
+                &[]
+            )
+            .err(),
             Some(TranscriptError::InvalidHeader)
         );
     }
@@ -1548,6 +1574,7 @@ mod tests {
     fn refused_outcome() {
         assert_eq!(
             prepare(
+                &PrintLog::default(),
                 &Verdict::Passed,
                 &[OutputEvent::Checking, OutputEvent::Checked],
                 &[check(PostconditionHeld::Refused("unsupported".into()))]
@@ -1566,8 +1593,86 @@ mod tests {
             json: serde_json::json!({"back_to":{"state":1}}),
         };
         assert_eq!(
-            Builder::new(None).close_loop(&lasso, false),
+            Builder::new(&PrintLog::default(), None).close_loop(&lasso, false),
             Err(TranscriptError::MissingLoopTarget)
         );
+    }
+
+    #[test]
+    fn continue_policies_order_the_same_print_log_identically_without_splicing() {
+        let dir = tempfile::tempdir().unwrap();
+        let [spec, cfg] = ["Cont.tla", "Cont.cfg"].map(|name| dir.path().join(name));
+        let module = r#"---- MODULE Cont ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+P(s) == PrintT(s)
+Named == IF P("const") THEN 1 ELSE 2
+ASSUME P("assume")
+Init == P("init") /\ x = 0
+Step == x < 2 /\ P(<<"next", x>>) /\ x' = x + 1
+StepRaise == P(<<"next", x>>) /\ x' = IF x = 1 THEN 1 \div 0 ELSE x + 1
+InvOne == P(<<"inv", x>>) /\ x # 1
+Shown == [x |-> x, seen |-> P(<<"alias", x>>)]
+Done == P("post") /\ TLCGet("diameter") > 0
+====
+"#;
+        std::fs::write(&spec, module).unwrap();
+
+        let run = |cfg_text: &str, policy: ContinueExitPolicy| -> (PrintLog, Vec<Vec<String>>) {
+            std::fs::write(&cfg, cfg_text).unwrap();
+            let opts = warpspec_interp::Options {
+                continue_search: true,
+                continue_policy: policy,
+                ..Default::default()
+            };
+            let report = warpspec_interp::startup(
+                &spec,
+                &cfg,
+                warpspec_interp::RunConfig::recorded(opts, Default::default()),
+                |outcome| match outcome {
+                    warpspec_interp::StartupOutcome::Ready(ready) => {
+                        let (searched, exit) = ready.search()?;
+                        searched.finish(exit)
+                    }
+                    warpspec_interp::StartupOutcome::Settled(_) => panic!("settled at startup"),
+                },
+            )
+            .unwrap();
+            let log = report.report.prints.clone();
+            let mut answer = Answer::Finished(Box::new(report));
+            answer.prepare(false).unwrap();
+            let output = Output {
+                continued: Some(policy),
+                ..Output::default()
+            };
+            let resolved = answer.resolve(&output).unwrap();
+            let transcript = OrderedTranscript::of(&resolved).unwrap();
+            (log, transcript.prints().cloned().collect())
+        };
+
+        // continued violation with ALIAS and POSTCONDITION: every phase stays in order across
+        // both policies without splicing
+        let alias_cfg = "CONSTANT C <- Named\nCHECK_DEADLOCK FALSE\nINIT Init\nNEXT Step\n\
+                         INVARIANT InvOne\nALIAS Shown\nPOSTCONDITION Done\n";
+        let (log, check_prints) = run(alias_cfg, ContinueExitPolicy::RankedPrimary);
+        let (_, tlc_prints) = run(alias_cfg, ContinueExitPolicy::TlcLastRaise);
+        assert_eq!(check_prints, tlc_prints);
+        assert_eq!(log.in_phase(PrintPhase::Constants), vec![vec!["\"const\""]]);
+        assert_eq!(
+            log.in_phase(PrintPhase::Assumptions),
+            vec![vec!["\"assume\""]]
+        );
+        assert_eq!(log.in_phase(PrintPhase::Checks), vec![vec!["\"post\""]]);
+        assert!(!log.in_phase(PrintPhase::Recovery).is_empty());
+
+        // continued step error: replay prints follow the recovered trace identically in both
+        // policies without splicing
+        let raise_cfg = "CONSTANT C <- Named\nCHECK_DEADLOCK FALSE\nINIT Init\nNEXT StepRaise\n\
+                         INVARIANT InvOne\nPOSTCONDITION Done\n";
+        let (log, check_prints) = run(raise_cfg, ContinueExitPolicy::RankedPrimary);
+        let (_, tlc_prints) = run(raise_cfg, ContinueExitPolicy::TlcLastRaise);
+        assert_eq!(check_prints, tlc_prints);
+        assert!(!log.in_phase(PrintPhase::Replay).is_empty());
     }
 }

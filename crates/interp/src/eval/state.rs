@@ -8,6 +8,7 @@ use warpspec_sema::hir::{ExprId, OpId, VarId};
 use warpspec_sema::jvm::EnumerableRandom;
 
 use crate::check::{CheckMessages, InitDiagnostic};
+use crate::check::{PrintPhase, Printing};
 use crate::error::R;
 use crate::eval::Machine;
 use crate::eval::closures::Closures;
@@ -25,7 +26,6 @@ use crate::value::{Atom, Cutoff, LazySet, PendingFunction, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StartupEnd {
-    pub(super) prints: usize,
     pub(super) interned: usize,
 }
 
@@ -88,10 +88,8 @@ pub(crate) struct EvalLimits {
 /// What the check printed, recorded and wrote, which its report takes
 #[derive(Default)]
 pub(crate) struct Output {
-    /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
-    pub(crate) prints: RefCell<Vec<Vec<String>>>,
-    pub(crate) init_end: Cell<Option<usize>>,
-    pub(crate) liveness_prints: RefCell<Vec<Vec<String>>>,
+    /// What Print and PrintT printed, as [`crate::Report::prints`] holds it
+    pub(crate) prints: Printing,
     pub(crate) messages: RefCell<CheckMessages>,
     pub(crate) init_diagnostic: RefCell<Option<InitDiagnostic>>,
     /// Whether the check wrote a file or started a process, which an evaluation after it
@@ -225,8 +223,7 @@ pub(crate) struct TlcCache {
 }
 
 impl<'p> Machine<'p> {
-    /// Moves evaluation to `stage`. The first move out of startup marks how many prints
-    /// startup made, which TLC prints whatever the check that follows gives
+    /// Moves evaluation to `stage`. What prints after the first move out of startup is Init's
     pub(crate) fn enter_stage(&self, stage: Stage) {
         let cell = &self.stage;
         if cell.now.get() == Stage::Startup
@@ -234,21 +231,11 @@ impl<'p> Machine<'p> {
             && cell.startup_end.get().is_none()
         {
             cell.startup_end.set(Some(StartupEnd {
-                prints: self.output.prints.borrow().len(),
                 interned: self.prog.interner.ranked(),
             }));
+            self.output.prints.enter(PrintPhase::Initial);
         }
         cell.now.set(stage);
-    }
-
-    /// How many of the prints made so far startup made: all of them while evaluation has
-    /// not left it
-    pub(crate) fn startup_prints(&self) -> usize {
-        let made = self.output.prints.borrow().len();
-        self.stage
-            .startup_end
-            .get()
-            .map_or(made, |end| end.prints.min(made))
     }
 
     /// Runs `f` in `context`, then puts back the context it replaced

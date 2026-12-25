@@ -28,6 +28,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 use warpspec_value::error::TlcException;
 
 use crate::action::LabelArgs;
+use crate::check::PrintPhase;
 use crate::check::{CheckError, Permutations, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
@@ -489,7 +490,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
     m.search.diameter.set(Some(1));
     m.search.queue.set(crate::eval::Queue::Running);
     m.search.distinct.set(Some(0));
-    m.output.messages.borrow_mut().before_assumptions = Some(m.output.prints.borrow().len());
+    m.output.prints.enter(PrintPhase::Assumptions);
     if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
             verdict: Verdict::Assumption { message, error },

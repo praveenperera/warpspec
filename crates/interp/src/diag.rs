@@ -16,6 +16,7 @@ use warpspec_abi::wire::claim;
 
 use crate::action::Act;
 use crate::capability::Authority;
+use crate::check::PrintAt;
 use crate::check::{CheckError, InitTotals, Stats, Trace};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -713,9 +714,10 @@ pub enum ContinueKind {
 /// The search boundary and the trace walks printed at one continued failure
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContinueDisplay {
-    /// Number of prints before recovery began
-    pub before: usize,
-    /// The first trace, including the prints between its rows
+    /// Where the recovery's prints begin
+    pub before: PrintAt,
+    /// The first trace, including the prints between its rows. The trace the search stopped
+    /// at ends with what the checks after it printed
     pub first: Transcript,
     /// The trace TLC recovered under a second error header
     pub repeated: Option<Transcript>,

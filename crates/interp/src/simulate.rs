@@ -24,6 +24,7 @@ use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
     Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
+use crate::check::{PrintLog, PrintPhase};
 use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
@@ -76,9 +77,7 @@ pub struct SimReport {
     pub verdict: Verdict,
     pub stats: SimStats,
     pub trace: Option<Trace>,
-    pub prints: Vec<Vec<String>>,
-    /// How many of `prints`, from the first, startup made before Init
-    pub startup_prints: usize,
+    pub prints: PrintLog,
     pub notes: Vec<String>,
     pub changed_world: bool,
     /// Choices an independent run may make differently
@@ -179,7 +178,7 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
     };
     m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
     m.search.diameter.set(Some(0));
-    m.output.messages.borrow_mut().before_assumptions = Some(m.output.prints.borrow().len());
+    m.output.prints.enter(PrintPhase::Assumptions);
     if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
             verdict: Verdict::Assumption { message, error },
@@ -224,7 +223,6 @@ pub(crate) fn run<'p>(
         verdict: found.verdict,
         stats: found.stats,
         trace: found.trace,
-        startup_prints: m.startup_prints(),
         prints: m.output.prints.take(),
         notes: found.notes,
         changed_world: m.output.changed_world.get(),
@@ -637,7 +635,7 @@ fn walk<'a>(
             m.search.level.set(cur_depth);
             buf.iter_mut().for_each(|x| *x = None);
 
-            let prints_before = m.output.prints.borrow().len();
+            let prints_before = m.output.prints.len();
             let changed_before = m.output.changed_world.get();
             let regs_before = if sim.refuse_draws && multi_action {
                 Some(m.registers.values.borrow().clone())
@@ -890,7 +888,7 @@ fn walk<'a>(
             }
 
             if let Some(before_regs) = regs_before
-                && (m.output.prints.borrow().len() != prints_before
+                && (m.output.prints.len() != prints_before
                     || m.output.changed_world.get() != changed_before
                     || *m.registers.values.borrow() != before_regs)
             {
@@ -1050,7 +1048,7 @@ fn walk<'a>(
 
 fn start_behaviors(m: &Machine<'_>) {
     m.search.diameter.set(None);
-    m.output.init_end.set(Some(m.output.prints.borrow().len()));
+    m.output.prints.enter(PrintPhase::Search);
 }
 
 /// LiveCheck.checkTrace merges repeated states of this walk, not states from other walks

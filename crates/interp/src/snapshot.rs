@@ -295,7 +295,7 @@ impl FrozenSemanticStore {
             }
             registers.push((k, encode(&mut buf, v)?));
         }
-        let had_effects = !m.output.prints.borrow().is_empty()
+        let had_effects = m.output.prints.len() != 0
             || !m.output.pending_writes.borrow().is_empty()
             || !regs.is_empty()
             || m.output.changed_world.get()

@@ -110,6 +110,7 @@ use crate::check::{
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
     run_started, settle_result, stop,
 };
+use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
@@ -213,8 +214,8 @@ pub struct StartupReport {
     /// Messages recorded before startup settled the check
     pub messages: crate::CheckMessages,
     pub verdict: Verdict,
-    /// What startup printed before it settled, a line of strings for each Print or PrintT
-    pub prints: Vec<Vec<String>>,
+    /// What startup printed before it settled
+    pub prints: PrintLog,
     /// Why each PROPERTY is checked as it is, as far as startup got
     pub notes: Vec<String>,
     /// The temporal PROPERTIES under a SYMMETRY, where startup listed them
@@ -224,8 +225,7 @@ pub struct StartupReport {
 impl StartupReport {
     /// The same report without the lines the spec printed, for a caller that shows none of them
     pub fn without_prints(mut self) -> Self {
-        self.prints.clear();
-        self.messages.before_assumptions = self.messages.before_assumptions.map(|_| 0);
+        self.prints = PrintLog::default();
         self
     }
 }
@@ -483,7 +483,7 @@ fn begin<'run, C: RunGrant, T>(
     // what TLC computes once at startup is done; the snapshot is what it left
     m.enter_stage(Stage::Search);
     let output = Arc::new(StartupOutput {
-        prints: m.output.prints.borrow().clone(),
+        prints: m.output.prints.log().startup().cloned().collect(),
         notes,
     });
     let snapshot = StartupSnapshot::freeze(&m, &started, Arc::clone(&output)).map(Arc::new);
@@ -664,8 +664,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     }
 
     /// Lines printed on this machine before search, even when a snapshot cannot be exported
-    pub fn startup_prints(&self) -> Vec<Vec<String>> {
-        self.startup_output().prints.clone()
+    pub fn startup_prints(&self) -> PrintLog {
+        self.m.output.prints.log().clone()
     }
 
     /// The facts startup found for TLC's messages before its search
@@ -874,10 +874,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     None => Ok((None, None)),
                 }
                 .map_err(|f| after_startup(&self.m, stop(f)))?;
-                self.m
-                    .output
-                    .init_end
-                    .set(Some(self.m.output.prints.borrow().len()));
+                self.m.output.prints.enter(PrintPhase::Search);
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
@@ -1340,7 +1337,7 @@ mod tests {
         };
         m.enter_stage(Stage::Search);
         let output = Arc::new(StartupOutput {
-            prints: m.output.prints.borrow().clone(),
+            prints: m.output.prints.log().startup().cloned().collect(),
             notes,
         });
         // sample the Java stream's copy, never the stream on the machine

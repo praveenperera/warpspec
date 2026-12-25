@@ -35,15 +35,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         level: u64,
     ) -> R<Option<(Label, List<Value>)>> {
         let m = self.m;
-        let (prints, regs) = (
-            m.output.prints.borrow().len(),
-            m.registers.values.borrow().clone(),
-        );
+        let (prints, regs) = (m.output.prints.len(), m.registers.values.borrow().clone());
         let r = {
             let _deferred = m.defer_as(Deferral::Liveness);
             m.with_levels(level, None, || self.first_of_view_in(from, to, level))
         };
-        m.output.prints.borrow_mut().truncate(prints);
+        m.output.prints.truncate(prints);
         *m.registers.values.borrow_mut() = regs;
         r
     }
@@ -56,7 +53,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     fn first_initial_of_view(&self, to: u32) -> R<List<Value>> {
         let m = self.m;
         let (prints, regs, level) = (
-            m.output.prints.borrow().len(),
+            m.output.prints.len(),
             m.registers.values.borrow().clone(),
             m.search.level.get(),
         );
@@ -65,7 +62,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             self.first_initial_of_view_in(to)
         };
         m.search.level.set(level);
-        m.output.prints.borrow_mut().truncate(prints);
+        m.output.prints.truncate(prints);
         *m.registers.values.borrow_mut() = regs;
         r
     }
@@ -211,7 +208,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     fn successors_by_view(&self, from: &List<Value>) -> Option<ViewSuccs> {
         let m = self.m;
         let (prints, regs, level, rng) = (
-            m.output.prints.borrow().len(),
+            m.output.prints.len(),
             m.registers.values.borrow().clone(),
             m.search.level.get(),
             m.rng_state(),
@@ -222,7 +219,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         m.search.level.set(level);
         m.set_rng_state(rng);
-        m.output.prints.borrow_mut().truncate(prints);
+        m.output.prints.truncate(prints);
         *m.registers.values.borrow_mut() = regs;
         r
     }
