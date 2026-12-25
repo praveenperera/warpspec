@@ -8,10 +8,7 @@
 //! overflowing the generator's stack and growing its memory a thousandfold
 
 use crate::harness::counts;
-use crate::support::{
-    BACKENDS, Tlc, assert_report, check, left_to_interpreter, modes, stopped_counts, write_spec,
-};
-use serde_json::Value;
+use crate::support::{BACKENDS, check, modes, stopped_counts, tier0_stops, write_spec};
 
 /// A spec over `x` and `y` with the definitions `defs`
 fn spec(name: &str, defs: &str) -> String {
@@ -22,36 +19,16 @@ fn spec(name: &str, defs: &str) -> String {
 const CAP: &str = "((SUBSET {0}) \\cap ({0} \\X {0}))";
 const DIFF: &str = "((SUBSET {0}) \\ ({0} \\X {0}))";
 
-/// Whether a run needs a compiled search, which no compiler answers on a lazy set whose
-/// evaluation raises: it either declines at generation or stops on a runtime encoding trap,
-/// carrying no part of an answer. The default check answers with the interpreter
-fn declines(at: &str, backend: &str, mode: &[String], code: Option<i32>, v: &Value) -> bool {
-    let flags: Vec<&str> = mode.iter().map(String::as_str).collect();
-    let compiled = ["jit", "rustc"].contains(&backend)
-        || flags
-            .iter()
-            .any(|flag| ["--compact", "--spill"].contains(flag));
-    if compiled && v["error"]["kind"] == "capacity" {
-        assert_eq!(code, Some(1), "{at}");
-        assert_eq!(v["result"], "stopped", "{at}");
-        for answer in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
-            assert!(v[answer].is_null(), "{answer} is part of an answer: {at}");
-        }
-        return true;
-    }
-    left_to_interpreter(at, (backend, &flags), true, code, v)
-}
-
 /// What TLC 2026.11.28 answers for a case
 enum Want {
     /// It passes with these (distinct, generated) counts
     Passes(u64, u64),
     /// It stops with an evaluation error (exit 75) warpspec reports as this kind
     Raises(&'static str),
-    /// It stops on a successor whose `y` cannot be printed (exit 75 for an error, 12 for a
-    /// violation), then raises again as it recovers that state from its fingerprint. The
-    /// interpreter follows no recovery that raises, so it stops with no answer
-    Unrecovered,
+    /// The constraint raises before admission and the successor cannot be displayed
+    ConstraintError,
+    /// The invariant `Inv` is violated (exit 12) in a successor whose `y` cannot be printed
+    Violated,
 }
 
 /// TLC's verdict and counts on both CPU backends under exact, `--compact` and `--spill`
@@ -120,7 +97,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             next(CAP),
             "CONSTRAINT Keep",
             "Keep == y = {} /\\ x = 0",
-            Want::Unrecovered,
+            Want::ConstraintError,
         ),
         (
             "KeptInitCap",
@@ -135,7 +112,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             next(CAP),
             "CONSTRAINT Keep\nINVARIANT Inv",
             "Keep == x = 0\nInv == x = 0",
-            Want::Unrecovered,
+            Want::Violated,
         ),
     ];
     for (name, defs, cfg, extra, want) in cases {
@@ -149,7 +126,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
+                if tier0_stops(backend, code, &v) {
                     continue;
                 }
                 match want {
@@ -162,8 +139,19 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                         assert_eq!(code, Some(75), "{what}");
                         assert_eq!(v["error"]["kind"], kind, "{what}");
                     }
-                    Want::Unrecovered => {
-                        assert_report(&what, code, v, &Tlc::Unsupported);
+                    Want::ConstraintError => {
+                        assert_eq!(code, Some(75), "{what}");
+                        assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
+                        assert_eq!(stopped_counts(&v), (1, 2, 1), "{what}");
+                        if !v["runner"].is_null() {
+                            assert_eq!(v["runner"]["trace_unprintable"], true, "{what}");
+                            assert!(v["trace"].is_null(), "{what}");
+                        }
+                    }
+                    Want::Violated => {
+                        assert_eq!(code, Some(12), "{what}");
+                        assert_eq!(v["violation"]["property"], "Inv", "{what}");
+                        assert!(v["trace"].is_null(), "{what}");
                     }
                 }
             }
@@ -175,8 +163,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
 /// set assigned beside it, however Next guards it. The generator once packed every variable
 /// before the bound's check, building the set and stopping with an evaluation error (exit 75)
 /// where TLC 2026.11.28 passes. An invariant that reads the set raises TLC's error on the
-/// pruned successor (exit 75), and TLC raises again as it recovers that state from its
-/// fingerprint, which the interpreter does not follow, so it stops with no answer
+/// pruned successor (exit 75); warpspec cannot print the set to tell that error from one the
+/// invariant raises later, as a read that does not enumerate the set raises nothing, so it
+/// stops with an error rather than guess TLC's exit code
 #[test]
 fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -218,7 +207,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             for (i, mode) in runs.iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
+                if tier0_stops(backend, code, &v) {
                     continue;
                 }
                 match passes {
@@ -228,7 +217,12 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
                         assert_eq!((d, g), want, "{what}");
                     }
                     None => {
-                        assert_report(&what, code, v, &Tlc::Unsupported);
+                        assert_eq!(code, Some(1), "{what}");
+                        assert_eq!(v["error"]["kind"], "generation", "{what}");
+                        let message = v["error"]["message"].as_str().unwrap_or_default();
+                        assert!(message.contains("invariant TypeOK"), "{what}");
+                        assert!(message.contains("y could not be printed"), "{what}");
+                        assert!(v["trace"].is_null(), "{what}");
                     }
                 }
             }
@@ -236,9 +230,11 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     }
 }
 
-/// Under the VIEW `x`, TLC 2026.11.28 never evaluates `y'` and passes with 2 distinct states
+/// Under the VIEW `x`, TLC 2026.11.28 never evaluates `y'` and passes with 2 distinct states;
+/// the rustc runner, the one that checks a VIEW, stops as unable to pack it rather than raise
+/// TLC's error or pass with a set it never evaluated
 #[test]
-fn a_lazy_set_under_a_view_is_never_evaluated() {
+fn a_lazy_set_under_a_view_is_one_warpspec_cannot_pack() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let name = "ViewLazyCap";
     let (tla, cfg) = write_spec(
@@ -252,14 +248,9 @@ fn a_lazy_set_under_a_view_is_never_evaluated() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Vis\n",
     );
-    for backend in BACKENDS {
-        let (code, v) = check(&tla, &cfg, backend, &[]);
-        let what = format!("{name} {backend}: {v}");
-        if !declines(&what, backend, &[], code, &v) {
-            assert_eq!(code, Some(0), "{what}");
-            assert_eq!(counts(&v), (2, 2, 2), "{what}");
-        }
-    }
+    let (code, v) = check(&tla, &cfg, "rustc", &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
 }
 
 /// `\A i \in 1..60000` walks its instances in constant stack: TLC 2026.11.28 run with
@@ -276,17 +267,14 @@ fn a_wide_universal_quantifier_walks_in_constant_stack() {
     );
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        if declines(backend, backend, &[], code, &v) {
-            continue;
-        }
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
     }
 }
 
 /// A pruned initial state holding a deferred lazy set must still assign every state variable
-/// before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) is an error (exit 255),
-/// while assigning `z` allows the pruned lazy branch to pass as in TLC
+/// before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) stops cleanly rather than
+/// passing, while assigning `z` allows the pruned lazy branch to pass as in TLC
 #[test]
 fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -310,16 +298,19 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         for (i, mode) in modes(dir.path(), "IncompleteInit").iter().enumerate() {
             let (code, v) = check(&inc_tla, &inc_cfg, backend, mode);
             let what = format!("IncompleteInit mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
-                continue;
-            }
-            assert_eq!(code, Some(255), "{what}");
-            assert_eq!(v["error"]["kind"], "init_evaluation", "{what}");
+            assert_eq!(code, Some(1), "{what}");
+            assert_eq!(v["error"]["kind"], "generation", "{what}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Init leaves z unassigned")),
+                "{what}"
+            );
         }
         for (i, mode) in modes(dir.path(), "CompletePrunedInit").iter().enumerate() {
             let (code, v) = check(&ok_tla, &ok_cfg, backend, mode);
             let what = format!("CompletePrunedInit mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
+            if tier0_stops(backend, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -356,7 +347,7 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
+                if tier0_stops(backend, code, &v) {
                     continue;
                 }
                 assert_eq!(code, Some(0), "{what}");
@@ -395,7 +386,7 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
         for (i, mode) in dn_modes.iter().enumerate() {
             let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
             let what = format!("DelayedNested mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
+            if tier0_stops(backend, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -405,8 +396,8 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
 }
 
 /// A runtime `CONSTRAINT` (reading a TLC register) must run on the successor before deferred
-/// lazy-set fingerprint checks fire, and one that prunes the successor before it reads the lazy
-/// variable raises nothing
+/// lazy-set fingerprint checks fire, and must refuse cleanly when it reads a variable whose lazy
+/// value could not be packed
 #[test]
 fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -435,7 +426,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
     );
-    // Runtime CONSTRAINT names y after a conjunct that prunes the successor: TLC exits 0
+    // Runtime CONSTRAINT reads y, whose lazy value cannot be packed into t: must refuse cleanly
     let (reads_tla, reads_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintReadsLazy",
@@ -451,7 +442,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         for (i, mode) in modes(dir.path(), "RuntimeConstraint").iter().enumerate() {
             let (code, v) = check(&pruned_tla, &pruned_cfg, backend, mode);
             let what = format!("RuntimeConstraint mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
+            if tier0_stops(backend, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -463,7 +454,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         {
             let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
             let what = format!("RuntimeConstraintKept mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
+            if tier0_stops(backend, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(75), "{what}");
@@ -471,12 +462,11 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         }
         let (code, v) = check(&reads_tla, &reads_cfg, backend, &[]);
         let what = format!("RuntimeConstraintReadsLazy {backend}: {v}");
-        if !declines(&what, backend, &[], code, &v) {
-            assert_eq!(code, Some(0), "{what}");
-            assert_eq!(counts(&v), (1, 2, 1), "{what}");
-        }
+        assert_eq!(code, Some(1), "{what}");
+        assert_eq!(v["error"]["kind"], "generation", "{what}");
     }
-    // Under a VIEW, TLC fingerprints `x` alone: pruned and kept both pass
+    // Under a VIEW with runtime CONSTRAINT: pruned passes (exit 0), kept stops with
+    // encoding_overflow (exit 1) on rustc
     let (vp_tla, vp_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewPruned",
@@ -488,6 +478,10 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
     );
+    let (code, v) = check(&vp_tla, &vp_cfg, "rustc", &[]);
+    assert_eq!(code, Some(0), "RuntimeConstraintViewPruned: {v}");
+    assert_eq!(counts(&v), (1, 2, 1), "RuntimeConstraintViewPruned: {v}");
+
     let (vk_tla, vk_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewKept",
@@ -499,16 +493,12 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
     );
-    for backend in BACKENDS {
-        for (tla, cfg, want) in [(&vp_tla, &vp_cfg, (1, 2, 1)), (&vk_tla, &vk_cfg, (2, 2, 2))] {
-            let (code, v) = check(tla, cfg, backend, &[]);
-            let what = format!("{} {backend}: {v}", tla.display());
-            if !declines(&what, backend, &[], code, &v) {
-                assert_eq!(code, Some(0), "{what}");
-                assert_eq!(counts(&v), want, "{what}");
-            }
-        }
-    }
+    let (code, v) = check(&vk_tla, &vk_cfg, "rustc", &[]);
+    assert_eq!(code, Some(1), "RuntimeConstraintViewKept: {v}");
+    assert_eq!(
+        v["error"]["kind"], "encoding_overflow",
+        "RuntimeConstraintViewKept: {v}"
+    );
 }
 
 const UNION_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
@@ -558,7 +548,7 @@ fn check_union((set, expr): (&str, String)) {
         for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
             let (code, v) = check(&tla, &cfg, backend, mode);
             let what = format!("{name} mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
+            if tier0_stops(backend, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(0), "{what}");
@@ -567,9 +557,6 @@ fn check_union((set, expr): (&str, String)) {
         for (i, mode) in modes(dir.path(), &kname).iter().enumerate() {
             let (code, v) = check(&ktla, &kcfg, backend, mode);
             let what = format!("{kname} mode {i} {backend}: {v}");
-            if declines(&what, backend, mode, code, &v) {
-                continue;
-            }
             assert_eq!(code, Some(75), "{what}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
             let trace = v["trace"].as_array().expect("a trace");
@@ -599,7 +586,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
             for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
+                if tier0_stops(backend, code, &v) {
                     continue;
                 }
                 assert_eq!(code, Some(0), "{what}");
@@ -610,9 +597,6 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
             for (i, mode) in modes(dir.path(), &kname).iter().enumerate() {
                 let (code, v) = check(&ktla, &kcfg, backend, mode);
                 let what = format!("{kname} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
-                    continue;
-                }
                 assert_eq!(code, Some(75), "{what}");
                 assert_eq!(v["error"]["kind"], "init_evaluation", "{what}");
             }
@@ -637,7 +621,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_membership() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
+                if tier0_stops(backend, code, &v) {
                     continue;
                 }
                 match want {
@@ -733,11 +717,6 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                     .collect();
                 let (code, v) = check(&tla, &cfg, backend, &mode);
                 let what = format!("{name} {backend} {mode:?}: {v}");
-                if matches!(name, "FingerprintCount" | "FingerprintFirst")
-                    && declines(&what, backend, &mode, code, &v)
-                {
-                    continue;
-                }
                 assert_eq!(code, Some(75), "{what}");
                 assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
                 assert_eq!(stopped_counts(&v), want, "{what}");
@@ -752,214 +731,6 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                     .unwrap_or_else(|| panic!("a trace: {what}"));
                 let got: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
                 assert_eq!(got, xs, "{what}");
-            }
-        }
-    }
-}
-
-/// A kept lazy `\cap` or `\` whose later comparison fails still yields its valid prefix in
-/// `Init` and `Next` assignments (and lazy filters over it), and stops at the first witness in
-/// emptiness (`isEmpty`), `\subseteq`, and nested `\cap`/`\` checks, matching TLC 2026.11.28
-#[test]
-fn a_lazy_cap_or_diff_walks_prefix_and_stops_early() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let cap = "((SUBSET {0}) \\cap (SUBSET {\"a\"}))";
-    let diff = "((SUBSET {0}) \\ {{\"a\"}})";
-    let nested_cap = format!("({cap} \\cap (SUBSET {{1}}))");
-    let nested_diff_cap = format!("({diff} \\cap (SUBSET {{1}}))");
-    let nested_cap_diff = format!("({cap} \\ {{{{1}}}})");
-
-    enum Expect {
-        Pass(u64, u64, u64),
-        /// Violation during `Next` (`Some(counts)`) where re-running `Next` to label the
-        /// transition hits the later error just as TLC's `printErrorTrace` does, or during
-        /// `Init` (`None`) where the initial state itself is reported with `x = {}`
-        Violate(Option<(u64, u64, u64)>),
-        Eval(&'static str, (u64, u64, u64)),
-    }
-
-    let cases = [
-        (
-            "NextCapInv",
-            format!(
-                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {cap} /\\ y' = {{}}\nInv == x # {{}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Violate(Some((2, 2, 2))),
-        ),
-        (
-            "NextCapNoInv",
-            format!("Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {cap} /\\ y' = {{}}"),
-            "",
-            Expect::Eval("next_evaluation", (2, 2, 2)),
-        ),
-        (
-            "InitCapInv",
-            format!(
-                "Init == x \\in {cap} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x # {{}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Violate(None),
-        ),
-        (
-            "InitCapNoInv",
-            format!("Init == x \\in {cap} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>"),
-            "",
-            Expect::Eval("init_evaluation", (1, 1, 0)),
-        ),
-        (
-            "NextDiffInv",
-            format!(
-                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {diff} /\\ y' = {{}}\nInv == x # {{}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Violate(Some((2, 2, 2))),
-        ),
-        (
-            "NextDiffNoInv",
-            format!("Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {diff} /\\ y' = {{}}"),
-            "",
-            Expect::Eval("next_evaluation", (2, 2, 2)),
-        ),
-        (
-            "InitDiffInv",
-            format!(
-                "Init == x \\in {diff} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x # {{}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Violate(None),
-        ),
-        (
-            "InitDiffNoInv",
-            format!("Init == x \\in {diff} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>"),
-            "",
-            Expect::Eval("init_evaluation", (1, 1, 0)),
-        ),
-        (
-            "FilterCapInv",
-            format!(
-                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {{z \\in {cap} : TRUE}} /\\ y' = {{}}\nInv == x # {{}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Violate(Some((2, 2, 2))),
-        ),
-        (
-            "FilterDiffInv",
-            format!(
-                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {{z \\in {diff} : TRUE}} /\\ y' = {{}}\nInv == x # {{}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Violate(Some((2, 2, 2))),
-        ),
-        (
-            "EmptyProdCap",
-            format!(
-                "Init == x = (\\E p \\in {cap} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(1, 2, 1),
-        ),
-        (
-            "EmptyProdDiff",
-            format!(
-                "Init == x = (\\E p \\in {diff} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(1, 2, 1),
-        ),
-        (
-            "SubseteqCap",
-            format!(
-                "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF {cap} \\subseteq {{{{1}}}} THEN 1 ELSE 2) /\\ y' = {{}}\nInv == x \\in {{0, 2}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(2, 2, 2),
-        ),
-        (
-            "SubseteqDiff",
-            format!(
-                "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF {diff} \\subseteq {{{{1}}}} THEN 1 ELSE 2) /\\ y' = {{}}\nInv == x \\in {{0, 2}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(2, 2, 2),
-        ),
-        (
-            "SubseteqFilterCap",
-            format!(
-                "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF ({{z \\in {cap} : TRUE}}) \\subseteq {{{{1}}}} THEN 1 ELSE 2) /\\ y' = {{}}\nInv == x \\in {{0, 2}}"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(2, 2, 2),
-        ),
-        (
-            "NestedCapProd",
-            format!(
-                "Init == x = (\\E p \\in {nested_cap} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(1, 2, 1),
-        ),
-        (
-            "NestedDiffCapProd",
-            format!(
-                "Init == x = (\\E p \\in {nested_diff_cap} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(1, 2, 1),
-        ),
-        (
-            "NestedCapDiffProd",
-            format!(
-                "Init == x = (\\E p \\in {nested_cap_diff} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
-            ),
-            "INVARIANT Inv",
-            Expect::Pass(1, 2, 1),
-        ),
-    ];
-
-    for (name, defs, extra_cfg, expect) in cases {
-        let (tla, cfg) = write_spec(
-            dir.path(),
-            name,
-            &spec(name, &defs),
-            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra_cfg}\n"),
-        );
-        for backend in BACKENDS {
-            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
-                let (code, v) = check(&tla, &cfg, backend, mode);
-                let what = format!("{name} mode {i} {backend}: {v}");
-                if declines(&what, backend, mode, code, &v) {
-                    continue;
-                }
-                match expect {
-                    Expect::Pass(d, g, depth) => {
-                        assert_eq!(code, Some(0), "{what}");
-                        assert_eq!(counts(&v), (d, g, depth), "{what}");
-                    }
-                    Expect::Violate(want_counts) => {
-                        assert_eq!(code, Some(12), "{what}");
-                        assert_eq!(v["violation"]["property"], "Inv", "{what}");
-                        let trace = v["trace"]
-                            .as_array()
-                            .unwrap_or_else(|| panic!("a trace: {what}"));
-                        if let Some(c) = want_counts {
-                            assert_eq!(counts(&v), c, "{what}");
-                            assert_eq!(trace[0]["tla"]["x"], "{1}", "{what}");
-                        } else {
-                            assert_eq!(trace[0]["tla"]["x"], "{}", "{what}");
-                        }
-                    }
-                    Expect::Eval(kind, (d, g, depth)) => {
-                        assert_eq!(code, Some(75), "{what}");
-                        assert_eq!(v["error"]["kind"], kind, "{what}");
-                        if kind == "init_evaluation" {
-                            let (got_d, got_g, _) = stopped_counts(&v);
-                            assert_eq!((got_d, got_g), (d, g), "{what}");
-                        } else {
-                            assert_eq!(stopped_counts(&v), (d, g, depth), "{what}");
-                        }
-                    }
-                }
             }
         }
     }

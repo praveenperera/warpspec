@@ -1562,7 +1562,7 @@ impl Value {
             };
             return Err(Fault::eval(format!(
                 "Attempted to compare {detail}\n{}.",
-                crate::formats::ppr(&key.to_message_string(b)?)
+                crate::formats::ppr(&key.to_tla_string(b)?)
             )));
         }
         Ok(())
@@ -1664,22 +1664,12 @@ impl Value {
         Ok(s)
     }
 
-    /// The value as TLC's `Value.toString()` writes it in a message, which writes a union,
-    /// intersection or difference by its operands where listing it fails
-    pub fn to_message_string(&self, budget: Budget<'_>) -> R<String> {
-        let mut s = String::new();
-        self.write_as(&mut s, Writing::Message(budget))?;
-        Ok(s)
-    }
-
     fn write_as(&self, out: &mut String, mode: Writing<'_>) -> R<()> {
         // `ToString` writes a string as large as the value, so in strict writing the text
         // keeps room for the next leaf or delimiter, admitted as it grows; a message is
         // written unadmitted, as it must not fail
         let room = |out: &mut String, n: usize| match mode {
-            Writing::Strict(budget) | Writing::Message(budget) => {
-                budget.reserve_str(out, WRITE_SLACK.saturating_add(n))
-            }
+            Writing::Strict(budget) => budget.reserve_str(out, WRITE_SLACK.saturating_add(n)),
             Writing::Diagnostic => Ok(()),
         };
         // an escaped character takes at most two bytes per byte
@@ -1753,7 +1743,7 @@ impl Value {
                     );
                 out.push(if record { '[' } else { '(' });
                 for (i, (k, v)) in self
-                    .print_entries(kv, !matches!(mode, Writing::Diagnostic))?
+                    .print_entries(kv, matches!(mode, Writing::Strict(_)))?
                     .enumerate()
                 {
                     if i > 0 {
@@ -1774,17 +1764,15 @@ impl Value {
                 out.push(if record { ']' } else { ')' });
             }
             Value::LazyFun(id) => match mode {
-                Writing::Strict(budget) | Writing::Message(budget) => {
-                    match budget.lazy_eval()?.fun_materialize(*id) {
-                        Ok(v) => v.write_as(out, mode)?,
-                        Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
-                        Err(_) => {
-                            return Err(Fault::unsupported(
-                                "ToString of an infinite lazy function, which TLC writes in its AST form",
-                            ));
-                        }
+                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
+                    Ok(v) => v.write_as(out, Writing::Strict(budget))?,
+                    Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
+                    Err(_) => {
+                        return Err(Fault::unsupported(
+                            "ToString of an infinite lazy function, which TLC writes in its AST form",
+                        ));
                     }
-                }
+                },
                 Writing::Diagnostic => out.push_str("<function>"),
             },
             Value::Lazy(l) => match &**l {
@@ -1809,9 +1797,7 @@ impl Value {
                     out.push(')');
                 }
                 _ => match mode {
-                    Writing::Strict(budget) | Writing::Message(budget) => {
-                        write_strict_lazy(out, l, budget, mode)?
-                    }
+                    Writing::Strict(budget) => write_strict_lazy(out, l, budget)?,
                     // an unlisted set prints as written, since listing it fails and its
                     // failure prints the set
                     Writing::Diagnostic if let Some(expr) = l.subset_expression() => {
@@ -2692,7 +2678,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 (Lazy::Seq(s), Lazy::Seq(t)) => cmp(s, t, budget),
                 _ => Err(Fault::module(format!(
                     "Attempted to compare {a} with the value\n{}",
-                    crate::formats::ppr(&b.to_message_string(budget)?)
+                    crate::formats::ppr(&b.to_tla_string(budget)?)
                 ))),
             }
         }
@@ -2745,7 +2731,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             let kind = a.describe();
             Err(Fault::eval(format!(
                 "Attempted to compare {kind} {a} with non-{kind}:\n{}",
-                crate::formats::ppr(&b.to_message_string(budget)?)
+                crate::formats::ppr(&b.to_tla_string(budget)?)
             )))
         }
         _ => Err(clash("compare", a, b)),
@@ -2977,7 +2963,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
             (Lazy::Any, Lazy::Any) => Err(Fault::module(format!(
                 "Attempted to compare {a} with the value\n{}",
-                crate::formats::ppr(&b.to_message_string(budget)?)
+                crate::formats::ppr(&b.to_tla_string(budget)?)
             ))),
             _ => Err(unlisted_eq(a, b)),
         },
@@ -2989,8 +2975,8 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         {
             Err(Fault::eval(format!(
                 "Attempted to check equality of the set {} with the value:\n{}",
-                crate::formats::ppr(&a.to_message_string(budget)?),
-                crate::formats::ppr(&b.to_message_string(budget)?)
+                crate::formats::ppr(&a.to_tla_string(budget)?),
+                crate::formats::ppr(&b.to_tla_string(budget)?)
             )))
         }
         (Value::Lazy(x), Value::Set(_))
@@ -3001,8 +2987,8 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         {
             Err(Fault::eval(format!(
                 "Attempted to compare overridden value {} with non-overridden value:\n{}",
-                crate::formats::ppr(&a.to_message_string(budget)?),
-                crate::formats::ppr(&b.to_message_string(budget)?)
+                crate::formats::ppr(&a.to_tla_string(budget)?),
+                crate::formats::ppr(&b.to_tla_string(budget)?)
             )))
         }
         _ if cannot_list => Err(unlisted_eq(a, b)),
@@ -3180,8 +3166,7 @@ pub fn is_unlisted(l: &Lazy) -> bool {
                 }
         }
         Lazy::Union(s) => union_is_unlisted(s),
-        Lazy::Diff(a, b) => !a.is_set() || !b.is_set() || !tlc_enumerable(a) || unlisted(a),
-        Lazy::Filter(_) => true,
+        Lazy::Diff(..) | Lazy::Filter(_) => true,
         Lazy::Unreduced(..) | Lazy::Held(..) | Lazy::FailedFilter(..) => false,
     }
 }
@@ -3204,7 +3189,7 @@ fn union_is_unlisted(s: &Value) -> bool {
                 Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
                     xs.iter().any(|m| !m.is_set() || unlisted(m))
                 }
-                Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Union(_) | Lazy::FailedFilter(..) => false,
+                Lazy::Cap(..) | Lazy::Union(_) | Lazy::FailedFilter(..) => false,
                 _ => true,
             }
         }
@@ -3400,10 +3385,6 @@ fn nonempty(v: &Value) -> bool {
 enum Writing<'a> {
     /// As `ToString`, listing under the evaluation's budget
     Strict(Budget<'a>),
-    /// As the message of an error a Java method raises, which lists under the evaluation's
-    /// budget too and writes a union, intersection or difference that fails to list by its
-    /// operands
-    Message(Budget<'a>),
     Diagnostic,
 }
 
@@ -3422,17 +3403,12 @@ pub const TLC_LISTED_SUBSET_BASE: u64 = 7;
 /// The lazy set `l`, other than an interval, `Nat`, `Int`, `STRING` or `Seq(S)`, as TLC's
 /// `ToString` writes it, with TLC's sizes deciding whether it is listed and TLC's syntax for
 /// the expression it writes otherwise
-fn write_strict_lazy(
-    out: &mut String,
-    set: &LazySet,
-    budget: Budget<'_>,
-    mode: Writing<'_>,
-) -> R<()> {
+fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<()> {
     let l = set.as_ref();
-    let listed = |out: &mut String| materialize(l, budget)?.write_as(out, mode);
+    let listed = |out: &mut String| materialize(l, budget)?.write_as(out, Writing::Strict(budget));
     // as in `Value::write_as`, the text keeps room for the delimiter after each part
     let written = |v: &Value, out: &mut String| {
-        v.write_as(out, mode)?;
+        v.write_as(out, Writing::Strict(budget))?;
         budget.reserve_str(out, WRITE_SLACK)
     };
     match l {
@@ -3457,28 +3433,6 @@ fn write_strict_lazy(
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
         // TLC lists a union, intersection or difference to write it, which fails when a side
         // it must list is infinite
-        Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b)
-            if matches!(mode, Writing::Message(_)) =>
-        {
-            let start = out.len();
-            match listed(out) {
-                Err(f) if f.is_tlc_error() => {
-                    out.truncate(start);
-                    let op = match l {
-                        Lazy::Cup(..) => ") \\cup (",
-                        Lazy::Cap(..) => ") \\cap (",
-                        _ => ") \\ (",
-                    };
-                    out.push('(');
-                    written(a, out)?;
-                    out.push_str(op);
-                    written(b, out)?;
-                    out.push(')');
-                    Ok(())
-                }
-                listed => listed,
-            }
-        }
         Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) => {
             if !finite(l, budget)? {
                 return Err(Fault::eval(format!(
@@ -3489,7 +3443,7 @@ fn write_strict_lazy(
             listed(out)
         }
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
-            Ok(v) => v.write_as(out, mode),
+            Ok(v) => v.write_as(out, Writing::Strict(budget)),
             Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => Err(f),
             Err(_) => Err(Fault::unsupported(
                 "ToString of an infinite lazy filter, which TLC writes in its AST form",
@@ -3680,15 +3634,9 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Err(Fault::eval(format!(
             "Attempted to compute the number of elements in the overridden value {v}."
         ))),
-        Lazy::Diff(..) => {
-            if is_unlisted(l) {
-                Err(Fault::eval(format!(
-                    "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
-            } else {
-                Ok(materialize(l, budget)?.members(budget)?.len() as u64)
-            }
-        }
+        Lazy::Diff(..) => Err(Fault::eval(format!(
+            "Attempted to compute the number of elements in {v}, which TLC cannot list"
+        ))),
         Lazy::Union(_) => {
             if definitely_non_enumerable(v, budget)? {
                 Err(Fault::eval(format!(
@@ -3860,19 +3808,19 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
                     "Attempted to enumerate {v}, which is not enumerable"
                 )));
             }
-            let (walked, other) = match tlc_enumerable(a) || !tlc_enumerable(b) {
-                true => (a, b),
-                false => (b, a),
-            };
-            none_kept(v, l, walked, other, true, budget)
+            Err(Fault::maybe_eval(format!(
+                "checking whether {v} is empty, which TLC answers by listing it"
+            )))
         }
-        Lazy::Diff(a, b) => {
+        Lazy::Diff(a, _) => {
             if !walkable(a) {
                 return Err(Fault::eval(format!(
                     "Attempted to enumerate {v}, which is not enumerable"
                 )));
             }
-            none_kept(v, l, a, b, false, budget)
+            Err(Fault::maybe_eval(format!(
+                "checking whether {v} is empty, which TLC answers by listing it"
+            )))
         }
         Lazy::Union(sets) => {
             if !walkable(sets) {
@@ -3903,46 +3851,6 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(!nonempty)
         }
     }
-}
-
-/// Whether no member of `walked` is in `other` as `within` says, which is whether the
-/// intersection or difference `v` is empty: TLC's enumerator tests one member at a time, so a
-/// test that fails past the first member it gives is one an emptiness check never makes
-fn none_kept(
-    v: &Value,
-    l: &Lazy,
-    walked: &Value,
-    other: &Value,
-    within: bool,
-    budget: Budget<'_>,
-) -> R<bool> {
-    if is_unlisted(l)
-        || failed_filter_error(walked).is_some()
-        || failed_filter_error(other).is_some()
-    {
-        return Err(Fault::maybe_eval(format!(
-            "checking whether {v} is empty, which TLC answers by listing it"
-        )));
-    }
-    let found = union_walk(walked, "checking whether a set is empty", budget, &|x| {
-        Ok(member(x, other, budget).map_err(Fault::demote_module)? == within)
-    })?;
-    Ok(!found)
-}
-
-/// The error TLC raises walking the product, record or function set `l`, whose parts are
-/// `parts` in the order it opens them, or none where no part raises one. It takes a first
-/// member of every part before it steps any, then steps the last part fastest
-fn part_error(l: &Lazy, parts: &[&Value], budget: Budget<'_>) -> R<()> {
-    let whole = Value::Lazy(LazySet::new(l.clone()));
-    if !tlc_is_empty(&whole, budget)? {
-        for part in parts.iter().rev() {
-            if let Value::Lazy(p) = part {
-                materialize(p, budget)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 impl Lazy {
@@ -4406,8 +4314,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
             | Fault::Arithmetic(..)
             | Fault::EmptySequence(_)
             | Fault::Overflow(_)
-            | Fault::Assert(_)
-            | Fault::MaybeEval(_),
+            | Fault::Assert(_),
         ) => return Ok(()),
         Err(u) => return Err(u),
     };
@@ -4813,9 +4720,8 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
             }
         }
         Lazy::Unreduced(xs, Walk::Sorted, _) | Lazy::Held(xs, _) => Some(xs.len() as u64),
-        // TLC sorts a set enumeration to size it
-        Lazy::Unreduced(_, Walk::Elements, origin) => Some(
-            materialize_inner(l, budget, matches!(origin, Origin::Enum))?
+        Lazy::Unreduced(_, Walk::Elements, _) => Some(
+            materialize_inner(l, budget, false)?
                 .members_for_enum(budget)?
                 .len() as u64,
         ),
@@ -5093,58 +4999,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 }
             }
         }
-        return Value::set_unsized(out, budget, check_bound);
-    }
-    if let Lazy::Diff(a, b) = l {
-        if !a.is_set() {
-            let _ = a.members_for_enum(budget)?;
-        }
-        if is_unlisted(l) {
-            let mut s = String::new();
-            l.write_unlisted(&mut s);
-            if !tlc_enumerable(a) || definitely_non_enumerable(a, budget).unwrap_or(false) {
-                return Err(Fault::Sourced(format!(
-                    "Attempted to enumerate the non-enumerable set {s}"
-                )));
-            }
-            if !b.is_set() {
-                let ma = union_outer_members(a, budget)?;
-                let mut out = Vec::new();
-                for x in ma.iter() {
-                    budget.tick()?;
-                    if !member(x, b, budget).map_err(Fault::demote_module)? {
-                        budget.push(&mut out, x.clone())?;
-                        if check_bound {
-                            budget.check_set_size(out.len() as u64)?;
-                        }
-                    }
-                }
-                return Value::set_unsized(out, budget, check_bound);
-            }
-            return Err(Fault::unsupported(format!(
-                "listing the non-enumerable or very large set {s}"
-            )));
-        }
-        if failed_filter_error(a).is_some() {
-            let mut s = String::new();
-            l.write_unlisted(&mut s);
-            return Err(Fault::maybe_eval(format!(
-                "listing {s}, whose left side is a lazy filtered set whose predicate fails"
-            )));
-        }
-        // SetDiffValue.toSetEnum walks `a.elements()`, repeats included
-        let ma = union_outer_members(a, budget)?;
-        let mut out = Vec::new();
-        for x in ma.iter() {
-            budget.tick()?;
-            if !member(x, b, budget).map_err(Fault::demote_module)? {
-                budget.push(&mut out, x.clone())?;
-                if check_bound {
-                    budget.check_set_size(out.len() as u64)?;
-                }
-            }
-        }
-        return Value::set_unsized(out, budget, check_bound);
+        return Value::set_unsized(out, budget, false);
     }
     if let Lazy::Unreduced(xs, walk, origin) = l {
         // TLC's toSetEnum lists each member its walk meets into a ValueVec, which
@@ -5155,7 +5010,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
         return match walk {
             Walk::Sorted => Ok(Value::Set(xs.clone())),
-            Walk::Elements => Value::set_unsized(budget.vec_of(xs)?, budget, check_bound),
+            Walk::Elements => Value::set_unsized(budget.vec_of(xs)?, budget, false),
         };
     }
     if let Lazy::Cup(a, b, _) = l {
@@ -5193,7 +5048,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             budget.tick()?;
             xs.push(x.clone());
         }
-        return Value::set_unsized(xs, budget, check_bound);
+        return Value::set_unsized(xs, budget, false);
     }
     if let Lazy::Union(s) = l {
         if !walkable(s) {
@@ -5264,21 +5119,17 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                     "TLC encountered the non-enumerable set {s}"
                 )));
             }
+            if let Lazy::Diff(a, _) = l
+                && failed_filter_error(a).is_some()
+            {
+                return Err(Fault::maybe_eval(format!(
+                    "listing {s}, whose left side is a lazy filtered set whose predicate fails"
+                )));
+            }
             if is_unlisted(l) {
                 return Err(Fault::Sourced(format!(
                     "Attempted to enumerate the non-enumerable set {s}"
                 )));
-            }
-            match l {
-                Lazy::Product(ss) => part_error(l, &ss.iter().collect::<Vec<_>>(), budget)?,
-                Lazy::RecSet(fs) => {
-                    let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
-                    ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
-                    let parts: Vec<&Value> = ordered.into_iter().map(|(_, s)| s).collect();
-                    part_error(l, &parts, budget)?;
-                }
-                Lazy::FunSet(d, r) => part_error(l, &[r, d], budget)?,
-                _ => {}
             }
             return Err(Fault::unsupported(format!(
                 "listing the non-enumerable or very large set {s}"
@@ -5336,7 +5187,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 }
                 // the last key changes fastest
                 if !step_odometer(&mut idx, |_| rng.len()) {
-                    return Value::set_unsized(out, budget, check_bound);
+                    return Value::set_unsized(out, budget, false);
                 }
             }
         }
@@ -5374,7 +5225,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 rec.sort_by(|a, b| a.0.cmp(&b.0));
                 budget.push(&mut out, Value::Rec(budget.items(rec)?, RecordForm::Record))?;
                 if !step_odometer(&mut idx, |j| sets[j].len()) {
-                    return Value::set_unsized(out, budget, check_bound);
+                    return Value::set_unsized(out, budget, false);
                 }
             }
         }
@@ -5407,7 +5258,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 );
                 budget.push(&mut out, tuple)?;
                 if !step_odometer(&mut idx, |j| sets[j].len()) {
-                    return Value::set_unsized(out, budget, check_bound);
+                    return Value::set_unsized(out, budget, false);
                 }
             }
         }
@@ -5483,8 +5334,8 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         if untyped_model(x) {
             Ok(false)
         } else {
-            let value = crate::formats::ppr(&x.to_message_string(budget)?);
-            let set = s.to_message_string(budget)?;
+            let value = crate::formats::ppr(&x.to_tla_string(budget)?);
+            let set = s.to_tla_string(budget)?;
             Err(Fault::module(format!(
                 "Attempted to check if the value:\n{value}\nis an element of {set}."
             )))
@@ -5745,26 +5596,18 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
             }
             Ok(())
         }
-        // `SetOfFcnsValue.elements()` returns `EMPTY_ENUMERATION` if `isEmpty()` holds before
-        // constructing `Enumerator`, which lists and normalizes `domain`, then if nonempty
+        // `SetOfFcnsValue$Enumerator.<init>` lists and normalizes `domain`, then if nonempty
         // initializes `range.elements()` and pulls its first element
         Lazy::FunSet(dom, range) => {
-            if tlc_is_empty(v, budget)? {
-                return Ok(());
-            }
             let ds = dom.members_for_enum(budget)?;
             if !ds.is_empty() {
                 first_element_of(range, budget)?;
             }
             Ok(())
         }
-        // `SetOfRcdsValue.elements()` returns `EMPTY_ENUMERATION` if `isEmpty()` holds before
-        // constructing `Enumerator`, which initializes each field's enumerator and pulls its
+        // `SetOfRcdsValue$Enumerator.<init>` initializes each field's enumerator and pulls its
         // first element in `UniqueString` intern order, stopping at an empty field
         Lazy::RecSet(fs) => {
-            if tlc_is_empty(v, budget)? {
-                return Ok(());
-            }
             let (mut empty, mut fault) = (false, None);
             for (_, s) in fs {
                 match first_element_of(s, budget) {
@@ -5784,13 +5627,9 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
                 ))),
             }
         }
-        // `SetOfTuplesValue.elements()` returns `EMPTY_ENUMERATION` if `isEmpty()` holds before
-        // constructing `Enumerator`, which initializes each factor left to right and pulls its
-        // first element, stopping at an empty factor
+        // `SetOfTuplesValue$Enumerator.<init>` initializes each factor left to right and pulls
+        // its first element, stopping at an empty factor
         Lazy::Product(ss) => {
-            if tlc_is_empty(v, budget)? {
-                return Ok(());
-            }
             for s in ss {
                 if first_element_of(s, budget)?.is_none() {
                     break;
@@ -5889,9 +5728,6 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 Ok(found.into_inner())
             }
             Lazy::FunSet(dom, range) => {
-                if tlc_is_empty(v, budget)? {
-                    return Ok(None);
-                }
                 let ds = dom.members_for_enum(budget)?;
                 if ds.is_empty() {
                     return Ok(Some(fun_sorted(Vec::new(), Dom::of(dom), budget)?));
@@ -5903,9 +5739,6 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 Value::fun(kv, Dom::Listed, budget).map(Some)
             }
             Lazy::RecSet(fs) => {
-                if tlc_is_empty(v, budget)? {
-                    return Ok(None);
-                }
                 let mut pairs = Vec::with_capacity(fs.len());
                 let (mut empty, mut fault) = (false, None);
                 for (k, s) in fs {
@@ -5930,9 +5763,6 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 }
             }
             Lazy::Product(ss) => {
-                if tlc_is_empty(v, budget)? {
-                    return Ok(None);
-                }
                 let mut elems = Vec::with_capacity(ss.len());
                 for s in ss {
                     let Some(val) = first_element_of(s, budget)? else {
@@ -5954,7 +5784,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 };
                 let found = std::cell::RefCell::new(None);
                 union_walk(walk, "enumeration", budget, &|x| {
-                    if member(x, other, budget).map_err(Fault::demote_module)? {
+                    if member(x, other, budget)? {
                         *found.borrow_mut() = Some(x.clone());
                         return Ok(true);
                     }
@@ -5965,7 +5795,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
             Lazy::Diff(a, b) => {
                 let found = std::cell::RefCell::new(None);
                 union_walk(a, "enumeration", budget, &|x| {
-                    if !member(x, b, budget).map_err(Fault::demote_module)? {
+                    if !member(x, b, budget)? {
                         *found.borrow_mut() = Some(x.clone());
                         return Ok(true);
                     }
@@ -6017,53 +5847,6 @@ fn union_walk(
                     union_walk(m, what, budget, hit)
                 });
             }
-            // `SetCapValue$Enumerator` walks the first enumerable side one element at a time,
-            // testing each against the other side and stopping at the first `hit`
-            Lazy::Cap(a, b) => {
-                if !walkable(a) && !walkable(b) {
-                    return Err(Fault::eval(format!(
-                        "Attempted to enumerate the non-enumerable set {sets}"
-                    )));
-                }
-                if is_unlisted(l) {
-                    return Err(Fault::maybe_eval(format!(
-                        "{what} over {sets}, which TLC answers by walking it"
-                    )));
-                }
-                let (walked, other) = if tlc_enumerable(a) || !tlc_enumerable(b) {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                return union_walk(walked, what, budget, &|m| {
-                    if member(m, other, budget).map_err(Fault::demote_module)? {
-                        hit(m)
-                    } else {
-                        Ok(false)
-                    }
-                });
-            }
-            // `SetDiffValue$Enumerator` walks `a` one element at a time, testing `!b.member(m)`
-            // and stopping at the first `hit`
-            Lazy::Diff(a, b) => {
-                if !walkable(a) {
-                    return Err(Fault::eval(format!(
-                        "Attempted to enumerate the non-enumerable set {sets}"
-                    )));
-                }
-                if is_unlisted(l) {
-                    return Err(Fault::maybe_eval(format!(
-                        "{what} over {sets}, which TLC answers by walking it"
-                    )));
-                }
-                return union_walk(a, what, budget, &|m| {
-                    if !member(m, b, budget).map_err(Fault::demote_module)? {
-                        hit(m)
-                    } else {
-                        Ok(false)
-                    }
-                });
-            }
             // TLC holds the union it was given inside a value and walks that object, which
             // the interpreter listed only to keep it
             Lazy::Held(_, held @ Value::Lazy(h))
@@ -6097,29 +5880,7 @@ fn union_walk(
     }
     let sorted = walks_sorted(sets);
     let (mut held, mut fault) = (false, None);
-    let ms = match sets {
-        // `SetOfTuplesValue`, `SetOfRcdsValue`, and `SetOfFcnsValue` return `EMPTY_ENUMERATION`
-        // if `isEmpty()` holds before constructing an enumerator, and otherwise walk elements
-        // lazily rather than listing every factor first; check emptiness and enumerator
-        // construction, then refuse if full listing hits a later factor error that an
-        // early-stopping walk may never reach
-        Value::Lazy(l) if matches!(&**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..)) => {
-            if tlc_is_empty(sets, budget)? {
-                return Ok(false);
-            }
-            check_enumerator_init(sets, budget)?;
-            match union_outer_members(sets, budget) {
-                Ok(ms) => ms,
-                Err(f) if TlcError::of(&f).is_some() => {
-                    return Err(Fault::maybe_eval(format!(
-                        "{what} over {sets}, which TLC answers by walking it"
-                    )));
-                }
-                Err(f) => return Err(f),
-            }
-        }
-        _ => union_outer_members(sets, budget)?,
-    };
+    let ms = union_outer_members(sets, budget)?;
     for m in ms.iter() {
         budget.tick()?;
         match hit(m) {
@@ -6521,15 +6282,6 @@ fn walks_sorted(v: &Value) -> bool {
             // written out of order, and still normalized before it is walked
             | Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => true,
             Lazy::Cup(..) | Lazy::Union(_) => l.union_listing().is_some_and(Listed::known),
-            Lazy::Cap(a, b) if !is_unlisted(l) => {
-                let walked = if tlc_enumerable(a) || !tlc_enumerable(b) {
-                    a
-                } else {
-                    b
-                };
-                walks_sorted(walked)
-            }
-            Lazy::Diff(a, _) if !is_unlisted(l) => walks_sorted(a),
             Lazy::Held(_, held) => walks_sorted(held),
             _ => false,
         },
@@ -7398,279 +7150,5 @@ mod tests {
         assert_ne!(full_i64.hash64(), almost_full.hash64());
         assert_ne!(full_i64, empty);
         assert_ne!(full_i64, s13);
-    }
-
-    #[test]
-    fn lazy_cap_and_diff_subseteq_and_empty_stop_at_first_witness() {
-        let interner = Interner::default();
-        let zero = Value::set(vec![Value::Int(0)], B, false).unwrap();
-        let one = Value::set(vec![Value::Int(1)], B, false).unwrap();
-        let str_a = Value::set(vec![Value::Str(interner.atom("a"))], B, false).unwrap();
-        let sub_zero = Value::Lazy(LazySet::new(Lazy::Subset(zero)));
-        let sub_one = Value::Lazy(LazySet::new(Lazy::Subset(one.clone())));
-        let sub_a = Value::Lazy(LazySet::new(Lazy::Subset(str_a.clone())));
-        let set_of_str_a = Value::set(vec![str_a], B, false).unwrap();
-        let set_of_one = Value::set(vec![one], B, false).unwrap();
-
-        let cap = Value::Lazy(LazySet::new(Lazy::Cap(sub_zero.clone(), sub_a)));
-        let diff = Value::Lazy(LazySet::new(Lazy::Diff(sub_zero, set_of_str_a)));
-        let nested_cap = Value::Lazy(LazySet::new(Lazy::Cap(cap.clone(), sub_one.clone())));
-        let nested_diff_cap = Value::Lazy(LazySet::new(Lazy::Cap(diff.clone(), sub_one)));
-        let nested_cap_diff =
-            Value::Lazy(LazySet::new(Lazy::Diff(cap.clone(), set_of_one.clone())));
-
-        assert!(!subseteq(&cap, &set_of_one, B).unwrap());
-        assert!(!subseteq(&diff, &set_of_one, B).unwrap());
-        assert!(!tlc_is_empty(&cap, B).unwrap());
-        assert!(!tlc_is_empty(&diff, B).unwrap());
-        assert!(!tlc_is_empty(&nested_cap, B).unwrap());
-        assert!(!tlc_is_empty(&nested_diff_cap, B).unwrap());
-        assert!(!tlc_is_empty(&nested_cap_diff, B).unwrap());
-    }
-
-    #[test]
-    fn product_rec_fun_subseteq_and_empty_refuse_later_factor_errors() {
-        let interner = Interner::default();
-        let zero = Value::set(vec![Value::Int(0)], B, false).unwrap();
-        let one = Value::set(vec![Value::Int(1)], B, false).unwrap();
-        let zero_one = Value::set(vec![Value::Int(0), Value::Int(1)], B, false).unwrap();
-        let str_a = Value::set(vec![Value::Str(interner.atom("a"))], B, false).unwrap();
-        let sub_zero = Value::Lazy(LazySet::new(Lazy::Subset(zero.clone())));
-        let sub_a = Value::Lazy(LazySet::new(Lazy::Subset(str_a.clone())));
-        let set_of_str_a = Value::set(vec![str_a], B, false).unwrap();
-        let nat = Value::Lazy(LazySet::new(Lazy::Nat));
-        let empty = Value::empty_set();
-
-        let cap = Value::Lazy(LazySet::new(Lazy::Cap(sub_zero.clone(), sub_a)));
-        let diff = Value::Lazy(LazySet::new(Lazy::Diff(sub_zero, set_of_str_a)));
-        let prod_cap = Value::Lazy(LazySet::new(Lazy::Product(vec![
-            cap.clone(),
-            zero_one.clone(),
-        ])));
-        let prod_diff = Value::Lazy(LazySet::new(Lazy::Product(vec![diff, zero_one.clone()])));
-        let field_a = interner.atom("a");
-        let field_b = interner.atom("b");
-        let rec_cap = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
-            (field_a.clone(), cap.clone()),
-            (field_b.clone(), zero_one),
-        ])));
-        let fun_cap = Value::Lazy(LazySet::new(Lazy::FunSet(zero.clone(), cap.clone())));
-
-        let tup_miss = Value::set(
-            vec![Value::tuple(
-                B.items(vec![one.clone(), Value::Int(0)]).unwrap(),
-            )],
-            B,
-            false,
-        )
-        .unwrap();
-        let tup_hit = Value::set(
-            vec![Value::tuple(
-                B.items(vec![empty.clone(), Value::Int(0)]).unwrap(),
-            )],
-            B,
-            false,
-        )
-        .unwrap();
-        let rec_miss = Value::set(
-            vec![
-                Value::rec(
-                    vec![
-                        (field_a.clone(), one.clone()),
-                        (field_b.clone(), Value::Int(0)),
-                    ],
-                    B,
-                )
-                .unwrap(),
-            ],
-            B,
-            false,
-        )
-        .unwrap();
-        let rec_hit = Value::set(
-            vec![
-                Value::rec(
-                    vec![
-                        (field_a.clone(), empty.clone()),
-                        (field_b.clone(), Value::Int(0)),
-                    ],
-                    B,
-                )
-                .unwrap(),
-            ],
-            B,
-            false,
-        )
-        .unwrap();
-        let fun_miss = Value::set(
-            vec![Value::fun(vec![(Value::Int(0), one)], Dom::Listed, B).unwrap()],
-            B,
-            false,
-        )
-        .unwrap();
-
-        // early-stopping walks refuse rather than reporting a full-listing TLC error
-        assert!(matches!(
-            subseteq(&prod_cap, &tup_miss, B),
-            Err(Fault::MaybeEval(_))
-        ));
-        assert!(matches!(
-            subseteq(&prod_diff, &tup_miss, B),
-            Err(Fault::MaybeEval(_))
-        ));
-        assert!(matches!(
-            subseteq(&rec_cap, &rec_miss, B),
-            Err(Fault::MaybeEval(_))
-        ));
-        assert!(matches!(
-            subseteq(&fun_cap, &fun_miss, B),
-            Err(Fault::MaybeEval(_))
-        ));
-
-        // emptiness checks on \cap / \ wrapping lazy products and record sets refuse safely
-        let cap_over_prod = Value::Lazy(LazySet::new(Lazy::Cap(prod_cap.clone(), tup_hit)));
-        let diff_over_prod = Value::Lazy(LazySet::new(Lazy::Diff(prod_cap, tup_miss)));
-        let cap_over_rec = Value::Lazy(LazySet::new(Lazy::Cap(rec_cap, rec_hit)));
-        assert!(matches!(
-            tlc_is_empty(&cap_over_prod, B),
-            Err(Fault::MaybeEval(_))
-        ));
-        assert!(matches!(
-            tlc_is_empty(&diff_over_prod, B),
-            Err(Fault::MaybeEval(_))
-        ));
-        assert!(matches!(
-            tlc_is_empty(&cap_over_rec, B),
-            Err(Fault::MaybeEval(_))
-        ));
-
-        // enumerator-init non-enumerable factors still raise TLC evaluation errors
-        let prod_non_enum =
-            Value::Lazy(LazySet::new(Lazy::Product(vec![nat.clone(), cap.clone()])));
-        let rec_non_enum = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
-            (field_a, nat.clone()),
-            (field_b, cap.clone()),
-        ])));
-        let fun_non_enum = Value::Lazy(LazySet::new(Lazy::FunSet(zero, nat)));
-        assert!(TlcError::of(&subseteq(&prod_non_enum, &empty, B).unwrap_err()).is_some());
-        assert!(TlcError::of(&subseteq(&rec_non_enum, &empty, B).unwrap_err()).is_some());
-        assert!(TlcError::of(&subseteq(&fun_non_enum, &empty, B).unwrap_err()).is_some());
-
-        // empty leading factor short-circuits before reaching a later failing factor
-        let empty_prod = Value::Lazy(LazySet::new(Lazy::Product(vec![empty.clone(), cap])));
-        assert!(subseteq(&empty_prod, &empty, B).unwrap());
-    }
-
-    #[test]
-    fn empty_product_rec_fun_with_non_enumerable_factor_short_circuits() {
-        let interner = Interner::default();
-        let field_a = interner.atom("a");
-        let field_b = interner.atom("b");
-        let nat = Value::Lazy(LazySet::new(Lazy::Nat));
-        let empty = Value::empty_set();
-        let sub_empty = Value::Lazy(LazySet::new(Lazy::Subset(empty.clone())));
-
-        let prod_nat_empty = Value::Lazy(LazySet::new(Lazy::Product(vec![
-            nat.clone(),
-            empty.clone(),
-        ])));
-        let fun_nat_empty = Value::Lazy(LazySet::new(Lazy::FunSet(nat.clone(), empty.clone())));
-        let rec_nat_empty = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
-            (field_a.clone(), nat),
-            (field_b.clone(), empty.clone()),
-        ])));
-
-        // `elements()` checks `isEmpty()` first and returns `EMPTY_ENUMERATION`
-        assert!(subseteq(&prod_nat_empty, &empty, B).unwrap());
-        assert!(subseteq(&fun_nat_empty, &empty, B).unwrap());
-        assert!(subseteq(&rec_nat_empty, &empty, B).unwrap());
-        assert!(member(&fun_nat_empty, &sub_empty, B).unwrap());
-
-        let pair_11 = Value::set(
-            vec![Value::tuple(
-                B.items(vec![Value::Int(1), Value::Int(1)]).unwrap(),
-            )],
-            B,
-            false,
-        )
-        .unwrap();
-        let cap_empty = Value::Lazy(LazySet::new(Lazy::Cap(prod_nat_empty.clone(), pair_11)));
-        let union_empty = Value::Lazy(LazySet::new(Lazy::Union(
-            Value::set(vec![prod_nat_empty], B, false).unwrap(),
-        )));
-        assert!(tlc_is_empty(&cap_empty, B).unwrap());
-        assert!(tlc_is_empty(&union_empty, B).unwrap());
-
-        // non-set factors still fail in `isEmpty()` when visited before the empty factor
-        let prod_non_set = Value::Lazy(LazySet::new(Lazy::Product(vec![
-            Value::Int(1),
-            empty.clone(),
-        ])));
-        let fun_non_set = Value::Lazy(LazySet::new(Lazy::FunSet(Value::Int(1), empty.clone())));
-        let rec_non_set_first = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
-            (field_a.clone(), Value::Int(1)),
-            (field_b.clone(), empty.clone()),
-        ])));
-        let rec_empty_first = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
-            (field_a, empty.clone()),
-            (field_b, Value::Int(1)),
-        ])));
-        assert!(TlcError::of(&subseteq(&prod_non_set, &empty, B).unwrap_err()).is_some());
-        assert!(TlcError::of(&subseteq(&fun_non_set, &empty, B).unwrap_err()).is_some());
-        assert!(TlcError::of(&subseteq(&rec_non_set_first, &empty, B).unwrap_err()).is_some());
-        assert!(subseteq(&rec_empty_first, &empty, B).unwrap());
-    }
-
-    #[test]
-    fn part_error_walks_record_set_fields_in_sorted_atom_order() {
-        let zero = Value::set(vec![Value::Int(0)], B, false).unwrap();
-        let sub_zero = Value::Lazy(LazySet::new(Lazy::Subset(zero)));
-
-        // when `a` is interned before `b`, sorted order is `[a, b]` so `b` advances first
-        // even when written `[b : ..., a : ...]`
-        let intern_ab = Interner::default();
-        let a1 = intern_ab.atom("a");
-        let b1 = intern_ab.atom("b");
-        let cap_a1 = Value::Lazy(LazySet::new(Lazy::Cap(
-            sub_zero.clone(),
-            Value::Lazy(LazySet::new(Lazy::Subset(
-                Value::set(vec![Value::Str(a1.clone())], B, false).unwrap(),
-            ))),
-        )));
-        let cap_b1 = Value::Lazy(LazySet::new(Lazy::Cap(
-            sub_zero.clone(),
-            Value::Lazy(LazySet::new(Lazy::Subset(
-                Value::set(vec![Value::Str(b1.clone())], B, false).unwrap(),
-            ))),
-        )));
-        let rec_ab = Lazy::RecSet(vec![(b1, cap_b1), (a1, cap_a1)]);
-        let err_ab = materialize(&rec_ab, B).unwrap_err();
-        assert!(
-            err_ab.message().contains("\"b\""),
-            "expected field b (last sorted) to fail first: {err_ab:?}"
-        );
-
-        // when `b` is interned before `a`, sorted order is `[b, a]` so `a` advances first
-        let intern_ba = Interner::default();
-        let b2 = intern_ba.atom("b");
-        let a2 = intern_ba.atom("a");
-        let cap_a2 = Value::Lazy(LazySet::new(Lazy::Cap(
-            sub_zero.clone(),
-            Value::Lazy(LazySet::new(Lazy::Subset(
-                Value::set(vec![Value::Str(a2.clone())], B, false).unwrap(),
-            ))),
-        )));
-        let cap_b2 = Value::Lazy(LazySet::new(Lazy::Cap(
-            sub_zero,
-            Value::Lazy(LazySet::new(Lazy::Subset(
-                Value::set(vec![Value::Str(b2.clone())], B, false).unwrap(),
-            ))),
-        )));
-        let rec_ba = Lazy::RecSet(vec![(b2, cap_b2), (a2, cap_a2)]);
-        let err_ba = materialize(&rec_ba, B).unwrap_err();
-        assert!(
-            err_ba.message().contains("\"a\""),
-            "expected field a (last sorted) to fail first: {err_ba:?}"
-        );
     }
 }

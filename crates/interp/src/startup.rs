@@ -303,8 +303,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
 /// `ASSUME`, where the spec can read it (`AbstractChecker.createConfig`): the order TLC made its
 /// strings in is the order it sorts them in
 fn configure(prog: &crate::load::Program) {
-    let named = |name: &str| prog.hir.names.texts().any(|text| text == name);
-    if !prog.simulate_mode && named("config") && named("mode") {
+    if !prog.simulate_mode {
         prog.interner.atom("bfs");
     }
 }

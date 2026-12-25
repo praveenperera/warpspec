@@ -26,7 +26,6 @@ use warpspec_tlc_value::{
 };
 
 use crate::action::Label;
-use crate::builtins::in_method;
 use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -301,7 +300,7 @@ impl<'p> Machine<'p> {
             ))
         };
         if let Some(result) = stdlib::community_method(op.id(), &vals, budget) {
-            return result.map_err(in_method);
+            return result;
         }
         let bit = |n: &i64| {
             i32::try_from(*n)
@@ -460,7 +459,7 @@ impl<'p> Machine<'p> {
                     self.registers.values.borrow().get(&r).cloned()
                 })
                 .unwrap_or_else(|| d.clone())),
-            (JavaNative::SetToSeq, [s]) => stdlib::set_to_seq(s, budget).map_err(in_method),
+            (JavaNative::SetToSeq, [s]) => stdlib::set_to_seq(s, budget),
             (
                 JavaNative::ReplaceFirstSubSeq | JavaNative::ReplaceAllSubSeqs,
                 [Value::Str(r), Value::Str(s), Value::Str(t)],
@@ -477,20 +476,12 @@ impl<'p> Machine<'p> {
             (JavaNative::ReplaceFirstSubSeq | JavaNative::ReplaceAllSubSeqs, _) => {
                 self.eval(fallback.expect("callback body"), env, cx)
             }
-            (JavaNative::LongestCommonPrefix, [s]) => {
-                stdlib::longest_common_prefix(s, i, budget).map_err(in_method)
-            }
-            (JavaNative::IsABag, [v]) => bags::is_a_bag(v, budget)
-                .map(Value::Bool)
-                .map_err(in_method),
-            (JavaNative::BagIn, [x, bag]) => bags::bag_in(x, bag, budget)
-                .map(Value::Bool)
-                .map_err(in_method),
-            (JavaNative::CopiesIn, [x, bag]) => bags::copies_in(x, bag, budget).map_err(in_method),
-            (JavaNative::BagCardinality, [bag]) => {
-                bags::bag_cardinality(bag, budget).map_err(in_method)
-            }
-            (JavaNative::BagCup, [a, b]) => bags::bag_cup(a, b, budget).map_err(in_method),
+            (JavaNative::LongestCommonPrefix, [s]) => stdlib::longest_common_prefix(s, i, budget),
+            (JavaNative::IsABag, [v]) => bags::is_a_bag(v, budget).map(Value::Bool),
+            (JavaNative::BagIn, [x, bag]) => bags::bag_in(x, bag, budget).map(Value::Bool),
+            (JavaNative::CopiesIn, [x, bag]) => bags::copies_in(x, bag, budget),
+            (JavaNative::BagCardinality, [bag]) => bags::bag_cardinality(bag, budget),
+            (JavaNative::BagCup, [a, b]) => bags::bag_cup(a, b, budget),
             (JavaNative::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
