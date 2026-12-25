@@ -4,7 +4,8 @@
 //! [`JitRun::new`] admits a package and a claim request before compiling anything: only a
 //! verdict package compiled for the CPU, whose states the host's drivers take and the request
 //! admits. It then compiles the package's verified module with `warpspec-cranelift`: the search's
-//! entry points ([`CompiledModel`]), the trace walks ([`TracedModel`]) and, when the PROPERTIES
+//! entry points ([`CompiledModel`]), the trace walks ([`TracedModel`], compiled lazily when
+//! needed) and, when the PROPERTIES
 //! need the pass, the liveness atoms ([`LiveModel`]), all against one [`Hosts`], so the
 //! checker's runtime and the model's interned-value arena are the same to each. The table this
 //! module builds only forwards the host's calls to that code; the host searches, and
@@ -18,7 +19,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::Request;
@@ -221,7 +223,15 @@ struct JitModel {
     entry: EntryPoints,
     /// Keeps `entry` valid
     _compiled: warpspec_cranelift::CompiledModel,
-    traced: TracedModel,
+    /// Verified module retained for lazy trace compilation, row-0 ordered interpretation,
+    /// and lazy pruned-state decoder construction
+    module: VerifiedModule,
+    /// Compiled lazily on demand when trace walks, overflow diagnostics, or repeated ordered
+    /// walks need native code
+    traced: OnceLock<Result<TracedModel, warpspec_cranelift::Error>>,
+    /// Number of `traced_ordered` calls seen so far; the first call interprets the ordered walk
+    /// directly when pure and bounded, avoiding Cranelift trace compilation on passing runs
+    ordered_calls: AtomicUsize,
     live: Option<LiveModel>,
     layout: Layout,
     init: Vec<u64>,
@@ -229,8 +239,45 @@ struct JitModel {
     init_stop: Option<InitStop>,
     unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     hosts: Hosts,
-    /// The decoders of the states CONSTRAINT or ACTION_CONSTRAINT prunes, or why there are none
-    pruned: Result<Decoder, String>,
+    /// The decoders of the states CONSTRAINT or ACTION_CONSTRAINT prunes, built lazily
+    pruned: OnceLock<Result<Decoder, String>>,
+}
+
+/// Runs `work` on a scoped thread with a large stack so recursive IR walks and Cranelift
+/// compilation never overflow a search worker's default 2 MiB stack, falling back to smaller
+/// stacks or inline execution if virtual address space limits prevent spawning
+fn on_big_stack<T: Send>(name: &str, work: impl FnOnce() -> T + Send) -> T {
+    const STACKS: [usize; 3] = [256 << 20, 64 << 20, 16 << 20];
+    let work = Mutex::new(Some(work));
+    for bytes in STACKS {
+        let spawned = std::thread::scope(|scope| {
+            let work = &work;
+            std::thread::Builder::new()
+                .name(name.into())
+                .stack_size(bytes)
+                .spawn_scoped(scope, move || {
+                    let f = work
+                        .lock()
+                        .expect("on_big_stack lock poisoned")
+                        .take()
+                        .expect("work runs once");
+                    f()
+                })
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                })
+        });
+        if let Ok(result) = spawned {
+            return result;
+        }
+    }
+    let f = work
+        .into_inner()
+        .expect("on_big_stack lock poisoned")
+        .expect("work was never spawned");
+    f()
 }
 
 impl JitModel {
@@ -261,7 +308,6 @@ impl JitModel {
                 LiveImage::compile(m).map_err(compile)?,
             ),
         };
-        let traced = TracedModel::compile_with(m, &hosts).map_err(compile)?;
         let live = live
             .map(|l| l.load_in(&hosts))
             .transpose()
@@ -276,19 +322,176 @@ impl JitModel {
             words: meta.words,
             entry: compiled.entry_points(),
             _compiled: compiled,
-            traced,
+            module: m.clone(),
+            traced: OnceLock::new(),
+            ordered_calls: AtomicUsize::new(0),
             live,
             layout,
             init: meta.init.clone(),
             init_stop: m.meta.init_stop.clone(),
             unkeyed_init: m.meta.unkeyed_init.clone(),
             hosts,
-            pruned: Decoder::new(m.module()),
+            pruned: OnceLock::new(),
         })
+    }
+
+    fn traced(&self) -> Result<&TracedModel, &warpspec_cranelift::Error> {
+        self.traced
+            .get_or_init(|| {
+                on_big_stack("traced-compile", || {
+                    TracedModel::compile_with(&self.module, &self.hosts)
+                })
+            })
+            .as_ref()
+    }
+
+    fn pruned(&self) -> Result<&Decoder, &String> {
+        self.pruned
+            .get_or_init(|| on_big_stack("pruned-decoder", || Decoder::new(self.module.module())))
+            .as_ref()
     }
 
     fn arena(&self) -> Option<&warpspec_cranelift::Arena> {
         self.hosts.arena.as_deref()
+    }
+
+    /// Runs `TraceWalk::Ordered` once through the LIR interpreter for a pure, bounded,
+    /// non-arena row so a passing parallel BFS check never compiles `TracedModel`. Skips models
+    /// with an interned-value arena or runtime effects (buffering builds past TLC's stopping
+    /// point could permanently taint `arena.unanswered()` or run extra runtime effects), buffers
+    /// builds before calling `emit`, and falls back to compiled `TracedModel` on any limit or
+    /// failure
+    ///
+    /// # Safety
+    /// `emit` and `user` must follow the model ABI's `traced_ordered` contract
+    unsafe fn interpret_ordered(
+        &self,
+        st: &[u64],
+        emit: EmitBuild,
+        user: *mut c_void,
+    ) -> Option<u32> {
+        const MAX_INTERP_BUILDS: usize = 1024;
+        const INTERP_ORDERED_FUEL: u64 = 1_000_000;
+
+        if self.arena().is_some() || self.module.meta.runtime {
+            return None;
+        }
+
+        struct BufferedBuild {
+            slot: u32,
+            copies: u32,
+            outcome: warpspec_lir::traced::Outcome,
+            cursor: Vec<u64>,
+            state: Vec<u64>,
+        }
+
+        struct OrderedSink {
+            builds: Vec<BufferedBuild>,
+            overflowed: bool,
+            malformed: bool,
+        }
+
+        impl interp::Sink for OrderedSink {
+            fn generated(&mut self) {
+                self.malformed = true;
+            }
+            fn overflow(&mut self) {
+                self.malformed = true;
+            }
+            fn emit(&mut self, _: interp::Value) {
+                self.malformed = true;
+            }
+            fn pruned(&mut self, _: u32) {
+                self.malformed = true;
+            }
+            fn arena(
+                &mut self,
+                f: ArenaFn,
+                _: &[interp::Value],
+            ) -> Result<interp::Value, interp::Error> {
+                Err(interp::Error::Malformed(format!(
+                    "gm::{}: buffered ordered walk declines interned-value arena calls",
+                    f.name()
+                )))
+            }
+            fn trace(&mut self, ev: WalkEvent<'_>) -> Result<bool, interp::Error> {
+                let WalkEvent::Build {
+                    slot,
+                    copies,
+                    outcome,
+                    cursor,
+                    state,
+                } = ev
+                else {
+                    self.malformed = true;
+                    return Ok(true);
+                };
+                if self.builds.len() >= MAX_INTERP_BUILDS {
+                    self.overflowed = true;
+                    return Ok(true);
+                }
+                self.builds.push(BufferedBuild {
+                    slot,
+                    copies,
+                    outcome,
+                    cursor: cursor.to_vec(),
+                    state: state.to_vec(),
+                });
+                Ok(false)
+            }
+        }
+
+        let module = self.module.module();
+        let (builds, total) = on_big_stack("ordered-interp", || {
+            let interpreter = interp::Interp::new(module)
+                .ok()?
+                .with_fuel(INTERP_ORDERED_FUEL);
+            let mut args = [interp::Value::Array(
+                st.iter()
+                    .map(|&w| interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
+                    .collect(),
+            )];
+            let mut sink = OrderedSink {
+                builds: Vec::new(),
+                overflowed: false,
+                malformed: false,
+            };
+            let ret = interpreter
+                .call(TraceWalk::Ordered.name(), &mut args, Some(&mut sink))
+                .ok()?;
+            if sink.overflowed || sink.malformed {
+                return None;
+            }
+            let interp::Value::Int(warpspec_lir::ir::Int::U32, total) = ret else {
+                return None;
+            };
+            let total = u32::try_from(total).ok()?;
+            Some((sink.builds, total))
+        })?;
+        let mut counted = 0u32;
+        for build in &builds {
+            counted = counted.saturating_add(build.copies);
+            let (outcome, code, site) = build.outcome.operands();
+            // SAFETY: the ABI's emit contract: cursor and state outlive the call
+            let stop = unsafe {
+                emit(
+                    user,
+                    build.slot,
+                    build.copies,
+                    outcome,
+                    code,
+                    site,
+                    build.cursor.as_ptr(),
+                    build.cursor.len(),
+                    build.state.as_ptr(),
+                )
+            };
+            if stop != 0 {
+                return Some(counted);
+            }
+        }
+        debug_assert_eq!(counted, total);
+        Some(total)
     }
 }
 
@@ -893,7 +1096,10 @@ unsafe extern "C" fn traced_successors(
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    m.traced.traced_successors(st, &mut |slot, t| {
+    let Ok(traced) = m.traced() else {
+        return 1;
+    };
+    traced.traced_successors(st, &mut |slot, t| {
         // SAFETY: the ABI's emit contract
         unsafe { emit(user, slot, t.as_ptr()) }
     });
@@ -911,7 +1117,21 @@ unsafe extern "C" fn traced_ordered(
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    m.traced.walk(TraceWalk::Ordered, st, &mut |ev| {
+    if m.traced.get().is_none()
+        && m.ordered_calls.fetch_add(1, Ordering::Relaxed) == 0
+        && let Some(count) = unsafe { m.interpret_ordered(st, emit, user) }
+    {
+        return count;
+    }
+    let Ok(traced) = m.traced() else {
+        // mark the walk malformed rather than returning 0 (which the host reads as a deadlock)
+        // or unwinding across FFI
+        // SAFETY: the ABI's emit contract; `s` points at a live state and invalid slot, zero
+        // copies and invalid outcome cause the host to report `OrderedWalk::Malformed`
+        unsafe { emit(user, u32::MAX, 0, u32::MAX, 0, 0, std::ptr::null(), 0, s) };
+        return u32::MAX;
+    };
+    traced.walk(TraceWalk::Ordered, st, &mut |ev| {
         let WalkEvent::Build {
             slot,
             copies,
@@ -965,22 +1185,32 @@ unsafe extern "C" fn overflow_slot(ctx: *mut c_void, s: *const u64) -> u32 {
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    first_overflow(&m.traced, st).map_or(0, |(k, ..)| k + 1)
+    let Ok(traced) = m.traced() else {
+        // out-of-range slot makes the host fault instead of degrading to an unnamed overflow
+        return u32::MAX;
+    };
+    first_overflow(traced, st).map_or(0, |(k, ..)| k + 1)
 }
 
 unsafe extern "C" fn overflow_fault(ctx: *mut c_void, s: *const u64) -> u32 {
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    first_overflow(&m.traced, st).map_or(0, |(_, fault, _)| fault.to_code())
+    let Ok(traced) = m.traced() else {
+        return 0;
+    };
+    first_overflow(traced, st).map_or(0, |(_, fault, _)| fault.to_code())
 }
 
 unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
+    let Ok(traced) = m.traced() else {
+        return 0;
+    };
     // the model's NO_SITE names none, as 0 does here
-    first_overflow(&m.traced, st)
+    first_overflow(traced, st)
         .and_then(|(_, _, site)| site.checked_add(1))
         .unwrap_or(0)
 }
@@ -989,10 +1219,14 @@ unsafe extern "C" fn overflow_next(ctx: *mut c_void, s: *const u64, slot_out: *m
     let m = model(ctx);
     // SAFETY: the ABI passes one state and a writable slot_out
     let st = unsafe { state(m, s) };
-    match m
-        .traced
-        .first_failure_skipping(st, Some(PRUNED_TRUNCATED), FAULT_PRUNING)
-    {
+    let Ok(traced) = m.traced() else {
+        // nonzero code with out-of-range slot makes the host fault instead of assuming Next had
+        // no failure
+        // SAFETY: the ABI's overflow_next contract
+        unsafe { *slot_out = u32::MAX };
+        return 1;
+    };
+    match traced.first_failure_skipping(st, Some(PRUNED_TRUNCATED), FAULT_PRUNING) {
         Some(FirstFailure::Overflow {
             slot, fault, site, ..
         }) => {
@@ -1018,7 +1252,10 @@ unsafe extern "C" fn traced_pruned(
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    m.traced.traced_pruned(st, &mut |slot, code, it| {
+    let Ok(traced) = m.traced() else {
+        return 1;
+    };
+    traced.traced_pruned(st, &mut |slot, code, it| {
         // SAFETY: the ABI's emit contract
         unsafe { emit(user, slot, code, it.as_ptr(), it.len()) }
     });
@@ -1059,7 +1296,7 @@ unsafe fn decode_successor(
     v: &ValueVisitor,
     user: *mut c_void,
 ) -> u32 {
-    let Ok(decoder) = &m.pruned else {
+    let Ok(decoder) = m.pruned() else {
         return 1;
     };
     let arena = m.arena().map(JitArena);
@@ -1110,11 +1347,14 @@ unsafe extern "C" fn decode_overflow_var(
     let m = model(ctx);
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
+    let Ok(traced) = m.traced() else {
+        return 1;
+    };
     // the build `overflow_slot` names, which `overflow_fault` flags FAULT_PRUNING when its
     // check ran on the successor Next built
     let Some(FirstFailure::Overflow {
         slot, fault, it, ..
-    }) = m.traced.first_failure(st, Some(PRUNED_TRUNCATED))
+    }) = traced.first_failure(st, Some(PRUNED_TRUNCATED))
     else {
         return 1;
     };
@@ -1132,7 +1372,7 @@ unsafe extern "C" fn decode_init_pruned_var(
     v: *const ValueVisitor,
     user: *mut c_void,
 ) -> u32 {
-    let Ok(decoder) = &model(ctx).pruned else {
+    let Ok(decoder) = model(ctx).pruned() else {
         return 1;
     };
     // a variable the generator could not print visits nothing, as its Rust decoder does

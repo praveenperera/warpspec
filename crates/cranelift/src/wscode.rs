@@ -21,6 +21,7 @@
 //! purpose u8 (1 verdict, 2 probe)  body length u64  checksum u64
 //! body: meta JSON (u32 length, bytes, Init's states left out)  Init's states (u32 count, u64s)
 //!       arena seed JSON (u32 length, bytes; `null` without an arena)
+//!       module digest (u32 length, UTF-8 hex bytes)
 //!       has invariant_failed u8  model image  has liveness u8  [3 × u32 widths, live image]
 //! ```
 //!
@@ -41,7 +42,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 11 stores a single optional initial stop in the metadata
 /// 12 records the image's purpose, verdict or probe, in the header
 /// 13 requires an explicit dropped-check declaration
-pub const FORMAT: u32 = 13;
+/// 14 records the verified module's IR digest in the image body
+pub const FORMAT: u32 = 14;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write
@@ -84,11 +86,15 @@ impl Artifact {
         Ok(target)
     }
 
-    /// Whether all host-visible state agrees with the freshly verified program
+    /// Whether all host-visible state and IR contents agree with the freshly verified program
     pub fn matches_module(&self, module: &warpspec_lir::VerifiedModule) -> bool {
         let parts = self.model.parts();
-        (parts.meta == module.meta
-            || normalized(parts.meta.clone()) == normalized(module.meta.clone()))
+        let Ok(digest) = warpspec_lir::wire::module_digest(module.module()) else {
+            return false;
+        };
+        parts.module_digest == digest
+            && (parts.meta == module.meta
+                || normalized(parts.meta.clone()) == normalized(module.meta.clone()))
             && parts.intern == module.intern
             && self.live.is_some() == matches!(module.live, warpspec_lir::ir::Liveness::Lowered(_))
     }
@@ -159,6 +165,18 @@ pub struct ProbeArtifact {
 }
 
 impl ProbeArtifact {
+    /// Whether all host-visible state and IR contents agree with the freshly verified probe
+    pub fn matches_module(&self, module: &warpspec_lir::ProbeModule) -> bool {
+        let parts = self.probe.parts();
+        let Ok(digest) = warpspec_lir::wire::module_digest(module.module()) else {
+            return false;
+        };
+        parts.module_digest == digest
+            && (parts.meta == module.meta
+                || normalized(parts.meta.clone()) == normalized(module.meta.clone()))
+            && parts.intern == module.intern
+    }
+
     /// The file's bytes, stamped with this host's CPU target, `key` and the probe purpose
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
         frame(ImagePurpose::Probe, key, &body(self.probe.parts()))
@@ -204,6 +222,7 @@ fn body(parts: &ImageParts) -> Vec<u8> {
         &mut body,
         &serde_json::to_vec(&parts.intern).expect("Intern serializes"),
     );
+    put_bytes(&mut body, parts.module_digest.as_bytes());
     body.push(u8::from(parts.one_by_one));
     parts.image.encode(&mut body);
     body
@@ -223,12 +242,23 @@ fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
         .collect();
     let intern: Option<Intern> = serde_json::from_slice(r.bytes()?)
         .map_err(|e| format!("the .wscode file's arena seed: {e}"))?;
+    let module_digest = std::str::from_utf8(r.bytes()?)
+        .map_err(|_| "invalid module digest in the .wscode file")?
+        .to_owned();
+    if module_digest.len() != 64
+        || !module_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("invalid module digest in the .wscode file".into());
+    }
     let one_by_one = flag(r)?;
     Ok(ImageParts {
         image: Image::decode(r)?,
         meta,
         one_by_one,
         intern,
+        module_digest,
     })
 }
 
@@ -409,6 +439,97 @@ mod tests {
                 Err("a verdict image without a check TLC makes".into())
             );
             assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &dropped), b"key").is_ok());
+        }
+    }
+
+    #[test]
+    fn matches_module_rejects_different_function_bodies_with_same_meta() {
+        use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
+        use warpspec_lir::ir::{Int, Liveness, Pass, Ty};
+
+        let build = |delta: u64| {
+            let mut m = ModuleBuilder::new();
+            m.set_init(1, vec![0], 1);
+            let word = Ty::Int(Int::U64);
+            let count = Ty::Int(Int::U32);
+            let state = Ty::Array(Box::new(word.clone()), 1);
+            m.func("successors", count.clone(), true, |f| {
+                let s = f.param("s", state.clone(), Pass::Ref)?;
+                let mut b = f.body();
+                let x = s.get().index(V::u64(0))?;
+                let next = x.wrapping_add(V::u64(delta))?.rem_trunc(V::u64(10))?;
+                b.sink_generated()?;
+                b.sink_emit(V::array(word.clone(), vec![next])?)?;
+                b.ret(V::u32(1))
+            })
+            .unwrap();
+            m.func("invariants_hold", count, false, |f| {
+                let _s = f.param("s", state.clone(), Pass::Ref)?;
+                let mut b = f.body();
+                b.ret(V::u32(0))
+            })
+            .unwrap();
+            m.func("fingerprint", word, false, |f| {
+                let s = f.param("s", state, Pass::Ref)?;
+                let mut b = f.body();
+                b.ret(s.get().index(V::u64(0))?.wrapping_add(V::u64(1))?)
+            })
+            .unwrap();
+            warpspec_lir::verify(m.finish().unwrap()).unwrap()
+        };
+
+        let m1 = build(2);
+        let m2 = build(5);
+        assert_eq!(m1.meta, m2.meta);
+        assert_eq!(m1.intern, m2.intern);
+        assert_eq!(
+            matches!(m1.live, Liveness::Lowered(_)),
+            matches!(m2.live, Liveness::Lowered(_))
+        );
+
+        let artifact = Artifact {
+            model: ModelImage::compile(&m1, false).expect("compile m1"),
+            live: None,
+        };
+        let bytes = artifact.encode(b"key").expect("encode");
+        // SAFETY: bytes were encoded from an image this test just compiled
+        let decoded = unsafe { Artifact::decode(&bytes, b"key") }.expect("decode");
+        assert!(decoded.matches_module(&m1));
+        assert!(!decoded.matches_module(&m2));
+
+        let p1 = warpspec_lir::verify_probe(m1.into_module()).unwrap();
+        let p2 = warpspec_lir::verify_probe(m2.into_module()).unwrap();
+        let probe = ProbeArtifact {
+            probe: crate::ProbeImage::compile(&p1).expect("compile p1"),
+        };
+        let probe_bytes = probe.encode(b"key").expect("encode probe");
+        // SAFETY: bytes were encoded from a probe image this test just compiled
+        let decoded_probe =
+            unsafe { ProbeArtifact::decode(&probe_bytes, b"key") }.expect("decode probe");
+        assert!(decoded_probe.matches_module(&p1));
+        assert!(!decoded_probe.matches_module(&p2));
+    }
+
+    #[test]
+    fn rejects_invalid_module_digest_even_with_valid_checksum() {
+        let intact = ModelImage::compile(&width(1), false)
+            .expect("compile")
+            .parts()
+            .clone();
+        for bad in ["", "not-a-digest", &"g".repeat(64), &"0".repeat(63)] {
+            let mut parts = intact.clone();
+            parts.module_digest = bad.into();
+            // SAFETY: forged file holds this build's image with an invalid digest; never loaded
+            unsafe {
+                assert_eq!(
+                    Artifact::decode(&forged(ImagePurpose::Verdict, &parts), b"key"),
+                    Err("invalid module digest in the .wscode file".into())
+                );
+                assert_eq!(
+                    ProbeArtifact::decode(&forged(ImagePurpose::Probe, &parts), b"key"),
+                    Err("invalid module digest in the .wscode file".into())
+                );
+            }
         }
     }
 }

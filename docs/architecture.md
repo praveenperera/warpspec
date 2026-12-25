@@ -361,11 +361,14 @@ The JIT's compile is 10 to 60 ms of the cold time, against rustc's 0.8 to 3.1 s.
 
 ```text
 magic "WSCODE\0\n"  format u32  import hash u64  target (u32 length, bytes)  key (u32 length, bytes)
-body length u64  checksum u64
+purpose u8 (1 verdict, 2 probe)  body length u64  checksum u64
 body: meta JSON  Init's states (u32 count, u64s)  arena seed JSON (null without an arena)
+      module digest (u32 length, UTF-8 hex bytes)
       has invariant_failed u8  model image
       has liveness u8  [state, step and total widths, live image]
 ```
+
+Format 14 stores the verified module's IR digest (`warpspec_lir::wire::module_digest`) in the body and checks it in `Artifact::matches_module` and `ProbeArtifact::matches_module` so an image whose function bodies differ from the freshly verified module is refused even when its metadata matches.
 
 Format 11 stores one optional initial stop in the metadata. It identifies a VIEW, Init or CONSTRAINT error. The reader rejects older images and conflicting stop fields.
 

@@ -99,7 +99,8 @@ fn register_image(module: &VerifiedModule, expected: i64) -> Artifact {
         model: ModelImage::compile(&checked, true).unwrap(),
         live: None,
     };
-    assert!(image.matches_module(module));
+    assert!(image.matches_module(&checked));
+    assert!(!image.matches_module(module));
     image
 }
 
