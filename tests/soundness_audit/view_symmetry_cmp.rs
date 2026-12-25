@@ -272,30 +272,23 @@ fn symmetry_checks_only_reached_queue_images() {
     let dir = tempfile::tempdir().unwrap();
     let grow = include_str!("../../specs/regress/SymQueueGrow.tla");
     let cfg = include_str!("../../specs/regress/SymQueueGrow.cfg");
-    for (name, tla, cfg, counts, compiled_ok) in [
+    for (name, tla, cfg, counts) in [
         (
             "SymQueue",
             include_str!("../../specs/regress/SymQueue.tla"),
             include_str!("../../specs/regress/SymQueue.cfg"),
             (101, 101, 101),
-            true,
         ),
-        ("SymQueueGrow", grow, cfg, (4, 8, 3), true),
+        ("SymQueueGrow", grow, cfg, (4, 8, 3)),
         (
             "SymMapBag",
             include_str!("../../specs/regress/SymMapBag.tla"),
             include_str!("../../specs/regress/SymMapBag.cfg"),
             (9, 38, 6),
-            false,
         ),
     ] {
         let want = Tlc::Passed(counts);
-        let compiled = if compiled_ok {
-            &want
-        } else {
-            &Tlc::Unsupported
-        };
-        check_matrix(dir.path(), name, tla, cfg, &want, compiled, compiled);
+        check_matrix(dir.path(), name, tla, cfg, &want, &want, &want);
     }
     // TLC checks First on the first concrete successor, not the least image
     let reverse = grow

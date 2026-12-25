@@ -4982,3 +4982,115 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
         assert_eq!(unsupported(run(name, z, defs, "0")), shown, "{name}");
     }
 }
+
+/// Action splitting levels a 30-deep doubling LET chain passed as an action argument in
+/// linear time, and keeps distinct levels for a parameterized operator's LET definition
+#[test]
+fn action_splitting_memoizes_let_chains_without_colliding_across_calls() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("warpspec_split_let_chain_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
+    let make_chain = |base: &str| {
+        let mut s = format!("    D0 == {base}\n");
+        for i in 1..=30 {
+            s.push_str(&format!("    D{i} == D{p} \\/ D{p}\n", p = i - 1));
+        }
+        s
+    };
+    let const_chain = make_chain("TRUE");
+    let state_chain = make_chain("x = 0");
+    let tla = format!(
+        "---- MODULE SplitLetChain ----\n\
+         EXTENDS Naturals, Sequences\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         A1 == x' = 1\n\
+         A2 == x' = <<1>>[x + 2]\n\
+         Step(p) == A1 \\/ A2\n\
+         F(p) == LET D == p IN D + D\n\
+         NextConst == LET\n\
+         {const_chain}\
+         IN Step(D30)\n\
+         NextState == LET\n\
+         {state_chain}\
+         IN Step(D30)\n\
+         NextMixed == Step(F(0) + F(x))\n\
+         Inv == x # 1\n\
+         ====\n"
+    );
+    let spec_path = dir.0.join("SplitLetChain.tla");
+    std::fs::write(&spec_path, tla).expect("write spec");
+    let run_dfid = |cfg_name: &str, next: &str| -> Report {
+        let cfg_path = dir.0.join(cfg_name);
+        std::fs::write(
+            &cfg_path,
+            format!("INIT Init\nNEXT {next}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .expect("write cfg");
+        let opts = Options {
+            dfid: std::num::NonZeroU32::new(3),
+            ..Options::default()
+        };
+        warpspec_interp::startup(
+            &spec_path,
+            &cfg_path,
+            warpspec_interp::RunConfig::recorded(opts, Limits::default()),
+            |out| {
+                let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search to start for {next}");
+                };
+                let (searched, exit) = ready.search()?;
+                searched.finish(exit)
+            },
+        )
+        .expect("dfid check runs")
+        .report
+    };
+
+    // constant 30-deep doubling LET chain splits Step(D30) into A1 and A2, hitting Inv on A1
+    let start = Instant::now();
+    let r = run_dfid("const.cfg", "NextConst");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "constant chain action splitting took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+
+    // state-level 30-deep doubling LET chain keeps Step(D30) one action, hitting A2's error
+    let start = Instant::now();
+    let r = run_dfid("state.cfg", "NextState");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "state chain action splitting took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "expected NextError, got {:?}",
+        r.verdict
+    );
+
+    // F(0) + F(x) has state level (F(0) constant must not poison F(x)), so Step stays one
+    // action and A2's error runs before A1's invariant check
+    let r = run_dfid("mixed.cfg", "NextMixed");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "expected NextError, got {:?}",
+        r.verdict
+    );
+}

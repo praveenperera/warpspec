@@ -119,7 +119,7 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
             }
             // a LET operator's body closes over its scope, so its level is not kept
             Some(SpecBound::Let(d, s)) => Resolved::Unfold {
-                key: &d.body as *const Ast as usize,
+                key: (&d.body as *const Ast as usize, 0),
                 body: &d.body,
                 env: LexScope::new(s.clone()).call(&d.params, args, env, sem),
                 memo: false,

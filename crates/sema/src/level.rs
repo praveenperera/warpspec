@@ -23,6 +23,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use warpspec_syntax::lower::{Ast, Def, Name};
 
@@ -466,8 +467,9 @@ pub enum Resolved<'a, E> {
     /// parameters to the arguments; under [`LevelSemantics::TlcBound`] it leaves them
     /// unbound, so they read as constants
     Unfold {
-        /// The definition's identity: the address of its body
-        key: usize,
+        /// The definition's identity: the address of its body paired with its binding frame id
+        /// (`0` for global or non-frame definitions)
+        key: (usize, u64),
         body: &'a Ast,
         env: E,
         /// See [`Unfold::memo`]
@@ -585,9 +587,9 @@ pub fn ast_level<'a, C: AstLevelContext<'a>>(
 
 impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
     type Node = AstNode<'a, C::Env>;
-    type Key = usize;
+    type Key = (usize, u64);
 
-    fn form(&self, n: &Self::Node, sem: LevelSemantics) -> Form<Self::Node, usize> {
+    fn form(&self, n: &Self::Node, sem: LevelSemantics) -> Form<Self::Node, (usize, u64)> {
         let kid = |a: &'a Ast| AstNode {
             ast: a,
             env: n.env.clone(),
@@ -655,7 +657,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                             .map(|(_, a)| kid(a))
                             .collect(),
                         unfold: Some(Unfold {
-                            key: key(body),
+                            key: (key(body), 0),
                             body: AstNode::new(body, env),
                             memo,
                             by_args: false,
@@ -750,9 +752,16 @@ impl<'a, R: Clone> Clone for LexScope<'a, R> {
 }
 
 struct LexFrame<'a, R> {
+    id: u64,
     name: &'a str,
     b: LexBinding<'a, R>,
     up: Option<Rc<LexFrame<'a, R>>>,
+}
+
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 enum LexBinding<'a, R> {
@@ -779,6 +788,7 @@ impl<'a, R: Clone> LexScope<'a, R> {
         LexScope {
             outer: self.outer.clone(),
             local: Some(Rc::new(LexFrame {
+                id: next_frame_id(),
                 name,
                 b,
                 up: self.local.clone(),
@@ -836,7 +846,17 @@ impl<'a, R: Clone> LexScope<'a, R> {
             if x.name == n {
                 return Some(match &x.b {
                     LexBinding::Constant => Resolved::Constant,
-                    LexBinding::Lazy(b, e) => Resolved::bound(b, e.clone(), args),
+                    LexBinding::Lazy(b, e) if args.is_empty() => Resolved::Unfold {
+                        key: (key(b), x.id),
+                        body: b,
+                        env: e.clone(),
+                        memo: true,
+                        by_args: false,
+                    },
+                    LexBinding::Lazy(b, e) => Resolved::Applied {
+                        body: b,
+                        env: e.clone(),
+                    },
                     // a LET operator's body closes over its scope, so its level is not kept
                     LexBinding::Op(d, e) => Resolved::call(
                         &d.body,
@@ -878,7 +898,7 @@ impl<'a, E> Resolved<'a, E> {
         // a lambda has no declared arities, so read its parameters in their scope
         let by_args = arities.is_some_and(|a| reads_by_args(sem, a.iter().copied(), argc));
         Self::Unfold {
-            key: key(body),
+            key: (key(body), 0),
             body,
             env,
             memo: closed && (arities.is_some_and(<[_]>::is_empty) || by_args),
@@ -892,7 +912,7 @@ impl<'a, E> Resolved<'a, E> {
     pub fn bound(body: &'a Ast, env: E, args: &[Ast]) -> Self {
         if args.is_empty() {
             Resolved::Unfold {
-                key: key(body),
+                key: (key(body), 0),
                 body,
                 env,
                 memo: false,
@@ -1401,6 +1421,64 @@ mod tests {
         assert_eq!(
             both(&m, app(&top, vec![id("N")])),
             (Level::Constant, Level::Constant)
+        );
+    }
+
+    #[test]
+    fn chained_zero_arg_let_defs_are_memoized_per_frame() {
+        // D0 == base, D1 == D0 + D0, ..., D30 == D29 + D29: without per-frame memoization
+        // SanyLexical visits 2^31 nodes
+        let chain = |base: Ast| {
+            let mut defs = Vec::with_capacity(31);
+            defs.push(def("D0", &[], base));
+            for i in 1..=30 {
+                let prev = format!("D{}", i - 1);
+                defs.push(def(
+                    &format!("D{i}"),
+                    &[],
+                    Ast::Bin("+", Box::new(id(&prev)), Box::new(id(&prev))),
+                ));
+            }
+            Ast::Let(defs, Box::new(id("D30")))
+        };
+        let m = module();
+        assert_eq!(
+            both(&m, chain(Ast::Num(0))),
+            (Level::Constant, Level::Constant)
+        );
+        assert_eq!(both(&m, chain(id("x"))), (Level::State, Level::State));
+    }
+
+    #[test]
+    fn parameterized_operator_let_defs_keep_distinct_levels_per_call() {
+        // F(p) == LET D == p IN D + D: F(0) and F(x) bind distinct LexFrame ids for D and p
+        // and must never collide in LevelWalk::done
+        let f_body = Ast::Let(
+            vec![def("D", &[], id("p"))],
+            Box::new(Ast::Bin("+", Box::new(id("D")), Box::new(id("D")))),
+        );
+        let m = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: [(String::from("F"), def("F", &["p"], f_body))]
+                .into_iter()
+                .collect(),
+        };
+        let mut w = LevelWalk::new(AstHost::new(ModuleLevels(&m)), SanyLexical);
+        let f0: &'static Ast = leak(app("F", vec![Ast::Num(0)]));
+        let fx: &'static Ast = leak(app("F", vec![id("x")]));
+        let both_sum: &'static Ast = leak(Ast::Bin(
+            "+",
+            Box::new(app("F", vec![Ast::Num(0)])),
+            Box::new(app("F", vec![id("x")])),
+        ));
+        assert_eq!(
+            w.level(&AstNode::new(f0, LexScope::new(()))),
+            Level::Constant
+        );
+        assert_eq!(w.level(&AstNode::new(fx, LexScope::new(()))), Level::State);
+        assert_eq!(
+            w.level(&AstNode::new(both_sum, LexScope::new(()))),
+            Level::State
         );
     }
 
