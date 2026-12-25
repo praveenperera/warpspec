@@ -24,6 +24,7 @@ use super::pool::Pool;
 use super::route::{Quiet, Route};
 use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
+use super::unreduced;
 use super::visited::{Numbering, Visited};
 use super::{Discoveries, Tally};
 use crate::checkpoint::Loaded;
@@ -166,6 +167,8 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) storage: &'a Storage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
+    /// Run a second concrete-state temporal pass after the reduced safety search passes
+    pub(super) full_states: bool,
     pub(super) history: History,
     pub(super) lineage: Lineage,
     pub(super) prefix: InitPrefix,
@@ -433,6 +436,44 @@ impl<P: Spec> Search<'_, P> {
                     lasso,
                     status: TemporalStatus::Complete,
                 })));
+            }
+        }
+        if self.full_states && totals.distinct > 0 {
+            let outcome = match unreduced::check::<P>(self.storage) {
+                Ok(outcome) => outcome,
+                Err(e) => return refused(e),
+            };
+            match outcome {
+                unreduced::Outcome::Full(stop) => return full(stop),
+                unreduced::Outcome::Passed { stats } => {
+                    self.seen.liveness = Some(stats);
+                }
+                unreduced::Outcome::Lasso { lasso, stats } => {
+                    self.seen.liveness = Some(stats);
+                    if self.rows.listed {
+                        return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+                            history: self.history,
+                            lasso,
+                            status: TemporalStatus::Complete,
+                        })));
+                    }
+                    let before = last_before.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
+                    let lpath = self.lineage.path(last_row)?;
+                    let stem = lineage::replay::<P>(&lpath, self.table, None)?;
+                    let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                    let stop = StopPath {
+                        root: stem.root,
+                        root_state: stem.root_state,
+                        steps: stem.steps,
+                        last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
+                        before,
+                    };
+                    return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
+                        stop,
+                        lasso,
+                        status: TemporalStatus::Complete,
+                    })));
+                }
             }
         }
         Ok(if let Some(iterations) = dfid {

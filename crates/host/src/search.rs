@@ -17,6 +17,7 @@ pub(crate) mod pool;
 mod route;
 pub(crate) mod row;
 mod span;
+mod unreduced;
 mod visited;
 
 use std::num::NonZeroUsize;
@@ -172,8 +173,9 @@ pub(crate) fn run_sized<P: Spec>(
 ) -> Result<SearchExit> {
     seen.encoding = None;
     let route = Route::of::<P>(request, storage);
+    let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
-        if request.liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if direct_liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
@@ -216,10 +218,18 @@ fn begin<P: Spec>(
     {
         return Ok(refusal(why, Progress::BeforeInit));
     }
-    let mut live = match request.liveness.then(|| storage.live_spill().and_then(|s| Recorder::<P>::new(&s))) {
-        None => None,
-        Some(Ok(recorder)) => Some(recorder),
-        Some(Err(e)) => return refused(e),
+    let (mut live, full_states) = if request.liveness {
+        use warpspec_abi::check_order::TemporalGraph;
+        match TemporalGraph::select(meta.symmetry, meta.view) {
+            Err(why) => return refused(crate::HostStop::unsupported(why).into()),
+            Ok(TemporalGraph::Direct) => match storage.live_spill().and_then(|s| Recorder::<P>::new(&s)) {
+                Ok(recorder) => (Some(recorder), false),
+                Err(e) => return refused(e),
+            },
+            Ok(TemporalGraph::FullStates) => (None, true),
+        }
+    } else {
+        (None, false)
     };
     let batch = mode.init_batch() == InitBatch::Whole;
     if batch && meta.init_error.is_some() {
@@ -237,7 +247,7 @@ fn begin<P: Spec>(
         mode,
         deadlock: request.deadlock,
         properties: checked,
-        liveness: request.liveness,
+        liveness: live.is_some(),
         max_set_size,
         listed: route.is_some_and(Route::lists_rows),
         events: Vec::new(),
@@ -282,7 +292,7 @@ fn begin<P: Spec>(
     };
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
-        let search = ordered::Search { seen, table, request, storage, rows, live, history, lineage, prefix };
+        let search = ordered::Search { seen, table, request, storage, rows, live, full_states, history, lineage, prefix };
         search.run(&mut pool, route, resume, sizes)
     })
 }

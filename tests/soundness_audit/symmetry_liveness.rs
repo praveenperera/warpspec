@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, counts, json, repo, run};
+use crate::harness::{counts, json, repo, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// How a check ends: exit 0 with its counts, or exit 13 for the named PROPERTY with its counts
@@ -96,7 +96,7 @@ const CASES: [(&str, &str, End); 12] = [
     ("SymTableau", "SymTableau", End::Violated("Prop", (2, 5, 2))),
 ];
 
-/// Automatic selection must give the interpreter's full-state witness
+/// Every CPU backend gives the full-state temporal verdict and witness with reduced safety counts
 #[test]
 fn tier0_checks_every_state_as_the_compiled_pipeline_does() {
     for (spec, cfg, want) in CASES {
@@ -109,15 +109,9 @@ fn tier0_checks_every_state_as_the_compiled_pipeline_does() {
         );
         for backend in BACKENDS {
             let (r, v) = check(spec, cfg, backend);
-            if backend == AUTO_COLD {
-                assert_eq!(r.end, Some(want.parts()), "{cfg}: {v}");
-                assert_eq!(r.lasso, reference.lasso, "{cfg}: {v}");
-                assert_eq!(r.back_to, reference.back_to, "{cfg}: {v}");
-            } else {
-                assert_eq!(v["exit_code"], 1, "{cfg}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{cfg}: {v}");
-                assert!(v["stats"].is_null() && v["lasso_trace"].is_null(), "{v}");
-            }
+            assert_eq!(r.end, Some(want.parts()), "{cfg} ({backend}): {v}");
+            assert_eq!(r.lasso, reference.lasso, "{cfg} ({backend}): {v}");
+            assert_eq!(r.back_to, reference.back_to, "{cfg} ({backend}): {v}");
         }
     }
 }
@@ -197,6 +191,26 @@ fn an_error_on_a_state_only_the_search_over_every_state_keeps_stops_the_check() 
                     "{at}: {v}"
                 );
             }
+        }
+    }
+}
+
+/// Asymmetric initial, state and action safety checks run only on the reduced search, never on
+/// non-representative concrete states visited during the full-state temporal pass
+#[test]
+fn asymmetric_safety_checks_do_not_run_on_the_unreduced_graph() {
+    for (spec, want) in [
+        ("SymMixed", End::Violated("Live", (1, 3, 1))),
+        ("SymInitError", End::Violated("Live", (1, 3, 1))),
+        ("SymActError", End::Violated("Live", (2, 4, 2))),
+    ] {
+        let (reference, v) = check(spec, spec, "interp");
+        assert_eq!(reference.end, Some(want.parts()), "{spec}: {v}");
+        for backend in BACKENDS {
+            let (r, v) = check(spec, spec, backend);
+            assert_eq!(r.end, Some(want.parts()), "{spec} ({backend}): {v}");
+            assert_eq!(r.lasso, reference.lasso, "{spec} ({backend}): {v}");
+            assert_eq!(r.back_to, reference.back_to, "{spec} ({backend}): {v}");
         }
     }
 }

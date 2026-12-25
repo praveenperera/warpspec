@@ -61,6 +61,9 @@ enum Keying {
     Dense(DenseKey),
     Narrow,
     Wide,
+    /// Concrete raw-word hash (no SYMMETRY canonicalization), for full-state liveness
+    ConcreteNarrow,
+    ConcreteWide,
 }
 
 /// Keys in a table at most three quarters full, each beside its discovery where it is numbered
@@ -275,6 +278,48 @@ impl Visited {
         Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
     }
 
+    /// A visited set keyed on raw concrete state words (without SYMMETRY canonicalization),
+    /// for full-state temporal checks under SYMMETRY
+    pub(crate) fn new_concrete<P: Spec>(policy: &Storage, numbering: Numbering) -> Result<Self> {
+        let spill = policy.index_spill();
+        let numbers = || match numbering {
+            Numbering::Numbered => Hashed::new(START, numbering).map(Some),
+            Numbering::KeysAlone => Ok(None),
+        };
+        let slots = policy.slots.map_or(START, |n| n.get().max(4));
+        let runs = |cfg: &Config| DiscoveryRuns::new(cfg).map(|runs| Store::Runs(Box::new(runs)));
+        let fits = |slot: u64| spill.as_ref().filter(|cfg| slots.saturating_mul(slot) >= cfg.ram);
+        let narrow = || match fits(16) {
+            Some(cfg) => runs(cfg),
+            None => Hashed::new(slots, numbering).map(Store::Narrow),
+        };
+        let (keying, store) = match policy.table {
+            Policy::Automatic | Policy::Exact => (Keying::ConcreteNarrow, narrow()?),
+            Policy::Wide => {
+                let store = match fits(24) {
+                    Some(cfg) => runs(cfg)?,
+                    None => Store::Wide(Hashed::new(slots, numbering)?),
+                };
+                (Keying::ConcreteWide, store)
+            }
+            Policy::Compact(n) => {
+                let store = match &spill {
+                    Some(cfg) if crate::cset::Geo::new(n.get()).bytes() >= cfg.ram => runs(cfg)?,
+                    _ => Store::Compact { set: CSet::from_buckets(n)?, numbers: numbers()? },
+                };
+                (Keying::ConcreteNarrow, store)
+            }
+        };
+        let limit = policy.slots.map(|n| n.get());
+        let limits = Limits { frontier: policy.frontier.map(|n| n.get()), ..Limits::default() };
+        let limits = match (policy.table, &spill) {
+            (Policy::Automatic | Policy::Exact | Policy::Wide, _) => Limits { total: limit, ..limits },
+            (Policy::Compact(_), None) => Limits { level: limit, ..limits },
+            (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
+        };
+        Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
+    }
+
     pub(crate) fn summary(&self) -> VisitedIndex {
         match &self.store {
             Store::Bitmap { .. } => VisitedIndex::Bitmap,
@@ -298,7 +343,7 @@ impl Visited {
 
     /// Whether keys are 128 bits wide
     pub(crate) fn wide(&self) -> bool {
-        self.keying == Keying::Wide
+        matches!(self.keying, Keying::Wide | Keying::ConcreteWide)
     }
 
     /// The key that tells `state` apart from the others
@@ -309,6 +354,10 @@ impl Visited {
             Keying::Dense(_) => Fp128 { lo: DenseKey::fingerprint(state.as_ref()[0]), hi: state.as_ref()[0] },
             Keying::Narrow => Fp128 { lo: P::fp(state).lo(), hi: 0 },
             Keying::Wide => Wide::<P>::fp(state),
+            Keying::ConcreteNarrow => {
+                Fp128 { lo: crate::check_order::state_key::<u64>(&state.as_ref()[..P::words()]), hi: 0 }
+            }
+            Keying::ConcreteWide => crate::check_order::state_key::<Fp128>(&state.as_ref()[..P::words()]),
         }
     }
 
@@ -602,8 +651,8 @@ impl Visited {
                             ensure!(dense.holds(w), "corrupt checkpoint dense key");
                             Fp128 { lo: chunk[0], hi: w }
                         }
-                        Keying::Narrow => Fp128 { lo: chunk[0], hi: 0 },
-                        Keying::Wide => unreachable!("wide handled above"),
+                        Keying::Narrow | Keying::ConcreteNarrow => Fp128 { lo: chunk[0], hi: 0 },
+                        Keying::Wide | Keying::ConcreteWide => unreachable!("wide handled above"),
                     }
                 };
                 if !self.files() {

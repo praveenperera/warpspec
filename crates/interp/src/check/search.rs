@@ -237,7 +237,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         past_slots: false,
         since_measured: 0,
         live,
-        unrecorded: unreduced.is_some().then_some(Unrecorded::Symmetry),
+        unrecorded: unreduced.map(|p| Unrecorded::Symmetry(Box::new(p))),
         exec: exec.clone(),
         checks: Checks::All,
         graph,
@@ -312,7 +312,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             .insert(action.name.clone(), Some(action.loc.location()));
     }
     if m.search.queue.get() == crate::eval::Queue::Finished
-        && (s.live.is_some() || unreduced.is_some())
+        && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry(_))))
     {
         return Err(Stop::Unsupported(
             "liveness on a graph stopped by TLCSet before the next dequeue".into(),
@@ -352,6 +352,10 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     }
     E::finish(&s, &verdict).map_err(stop)?;
+    let unreduced = match s.unrecorded.take() {
+        Some(Unrecorded::Symmetry(plan)) => Some(*plan),
+        _ => None,
+    };
     let mut stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)

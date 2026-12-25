@@ -55,14 +55,6 @@ fn a_string_cannot_set_the_symmetry_liveness_mode() {
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let (code, hostile) = check("SL", &symmetric("SL", key, live), SYMMETRIC_CFG, b, &[]);
             let (twin_code, twin) = check("SL", &symmetric("SL", "b", live), SYMMETRIC_CFG, b, &[]);
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!((code, twin_code), (Some(1), Some(1)));
-                for report in [&hostile, &twin] {
-                    assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-                    assert!(report["symmetry_liveness"].is_null() && report["stats"].is_null());
-                }
-                continue;
-            }
             // a behavior that stays at p2 violates Live, which the unreduced search finds
             assert_eq!(hostile["lasso_trace"]["cycle"][0]["vars"]["x"], "p2");
             assert_eq!(code, Some(13), "{b} {key}: {hostile}");

@@ -1273,10 +1273,10 @@ P == (p = b) /\\ []<>(p = b)
     let spill_dir = tempfile::tempdir().expect("spill dir");
     let spill = arg(spill_dir.path());
     for b in BACKENDS.into_iter().chain(["interp"]) {
-        // the forced compilers and spill storage cannot run this temporal check
+        // the interpreter does not support --spill; compiled backends support both
         for extra in [&[][..], &["--spill", spill]] {
             let (code, v) = check(dir.path(), "LivenessTrace", tla, cfg, b, extra);
-            if !extra.is_empty() || matches!(b, "jit" | "rustc") {
+            if !extra.is_empty() && b == "interp" {
                 assert_eq!(code, Some(1), "{b} {extra:?}: {v}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{v}");
                 assert!(v["stats"].is_null() && v["trace"].is_null());

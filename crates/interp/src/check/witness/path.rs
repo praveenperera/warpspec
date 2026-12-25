@@ -16,7 +16,7 @@ use crate::live::{self, Plan, Recorder};
 use crate::memory::BudgetedVec;
 use crate::value::{Budget, Value};
 
-use crate::check::judge::InModel;
+use crate::check::judge::{Checks, InModel};
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Admitted, node_id};
@@ -99,6 +99,7 @@ impl WireReplay {
         source: ExpansionSource<'_>,
         l: &claim::Lasso,
         status: claim::TemporalStatus,
+        full_states: bool,
     ) -> R<(Verdict, LassoStates)> {
         use warpspec_tableau::product::{Literal, Site};
         let check = plan
@@ -112,7 +113,12 @@ impl WireReplay {
                 && l.property.name.as_str() == check.property
                 && match source {
                     ExpansionSource::History(h) => {
-                        h.roots[l.initial as usize].admission == claim::Admission::New
+                        let root = h.roots.get(l.initial as usize).ok_or_else(mismatch)?;
+                        if full_states {
+                            root.admission.kept()
+                        } else {
+                            root.admission == claim::Admission::New
+                        }
                     }
                     ExpansionSource::StopPath(sp) => l.initial < sp.before.level.initial,
                 },
@@ -129,7 +135,9 @@ impl WireReplay {
                 id
             }));
         }
-        require(expected.len() as u64 <= self.expected.distinct)?;
+        if !full_states {
+            require(expected.len() as u64 <= self.expected.distinct)?;
+        }
         let root = s.witness_root(l.initial as usize, expected.first().ok_or_else(mismatch)?)?;
         let mut states = vec![root.values];
         let mut labels = HashMap::new();
@@ -268,8 +276,10 @@ impl Search<'_, '_, Claimed> {
         )
         .map_err(unmatched)?;
         let state = found.ok_or_else(mismatch)?;
-        let t = St::Full(&state.values);
-        require(self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none())?;
+        if self.checks == Checks::All {
+            let t = St::Full(&state.values);
+            require(self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none())?;
+        }
         Ok(state)
     }
 
@@ -297,11 +307,13 @@ impl Search<'_, '_, Claimed> {
                 InModel::Kept
             ))?;
             let state = self.witness_state(t, level + 1)?;
-            let kept = St::Full(&state.values);
-            require(
-                self.invariants(kept, level + 1)?.is_none()
-                    && self.action_properties(from, kept, level)?.is_none(),
-            )?;
+            if self.checks == Checks::All {
+                let kept = St::Full(&state.values);
+                require(
+                    self.invariants(kept, level + 1)?.is_none()
+                        && self.action_properties(from, kept, level)?.is_none(),
+                )?;
+            }
             found = Some((act.label(), state));
             Ok(false)
         };

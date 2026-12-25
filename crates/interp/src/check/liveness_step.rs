@@ -38,7 +38,7 @@ use crate::check::witness::{Evidence, Live};
 pub(super) enum Unrecorded<'p> {
     /// A second search over every state checks the temporal PROPERTIES (a SYMMETRY without
     /// VIEW)
-    Symmetry,
+    Symmetry(Box<Plan<'p>>),
     /// The compiled search a witness replays made it, over the graph only it recorded
     Claimed(Box<Plan<'p>>),
 }
@@ -258,7 +258,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let expanded = match &self.unrecorded {
             // the second search over every state evaluates no liveness step on this one, so
             // whether TLC's step there raises, prints or writes is unknown after any stop
-            Some(Unrecorded::Symmetry) => {
+            Some(Unrecorded::Symmetry(_)) => {
                 return Err(Fault::unsupported(
                     "the liveness step after a stop under SYMMETRY needs the reduced graph",
                 ));

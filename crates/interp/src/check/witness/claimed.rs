@@ -14,7 +14,7 @@ use crate::value::Value;
 
 use crate::check::failure::Failure;
 use crate::check::initial::InitAtomError;
-use crate::check::judge::Breach;
+use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
 use crate::check::search::{Explored, Search};
@@ -77,8 +77,28 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
         if w.continued.is_some() {
             require(w.events()?.is_empty())?;
         }
-        let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
-        let (verdict, states) = w.cycle(self, plan, source, lasso, status)?;
+        let full_states =
+            self.live.is_none() && matches!(self.unrecorded, Some(Unrecorded::Symmetry(_)));
+        if full_states {
+            // an unreduced SYMMETRY lasso walks concrete states that were not orbit
+            // representatives, so safety checks do not run on them during replay
+            self.checks = Checks::Temporal;
+        }
+        let (verdict, states) = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => {
+                let plan = &g.plan;
+                self.evidence
+                    .0
+                    .cycle(self, plan, source, lasso, status, false)?
+            }
+            (None, Some(Unrecorded::Symmetry(plan))) => {
+                let plan = plan.as_ref();
+                self.evidence
+                    .0
+                    .cycle(self, plan, source, lasso, status, true)?
+            }
+            _ => return Err(mismatch()),
+        };
         self.install_counts();
         self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
