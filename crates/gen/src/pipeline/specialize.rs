@@ -34,14 +34,17 @@ mod action;
 mod apply;
 mod builtin;
 mod env;
+mod guard;
 mod kinds;
 mod sets;
 pub(crate) mod sorts;
 mod steps;
 mod stored;
 mod value;
+mod varying;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
@@ -52,7 +55,7 @@ use warpspec_sema::startup::{
 };
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
-    AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
+    AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree,
 };
 
 use super::analysis::{
@@ -64,6 +67,7 @@ use super::core_ir::{
     Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
     TempId, needs_runtime,
 };
+use super::lower::LowerError;
 use super::schema::Layout;
 use super::types::{
     CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort, TrapReason,
@@ -71,22 +75,72 @@ use super::types::{
 
 pub use env::Env;
 pub(crate) use stored::{Registers, Stored};
+use varying::ModelTypes;
 
 /// How deep the specializer unfolds operator calls before it declines: recursion whose depth
 /// static arguments do not bound is no loop this pass can lower
 const MAX_UNFOLD: u32 = 256;
 
-/// How many members a set known at compile time may have for the specializer to unroll a
-/// quantifier, filter or map over it
+/// How many members a set known at compile time may have for the specializer to list
 const MAX_UNROLL: usize = 4096;
+
+/// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
+/// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
+/// a program too large otherwise
+const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
+
+/// Compiles a program with the most unrolling that keeps it in bounds. `compile` answers the
+/// most contexts it unrolled a quantifier to beside what it made, and `fits` whether that is
+/// small enough; of those that are not, the least by `under` is given
+pub(crate) fn unrolled<T>(
+    mut compile: impl FnMut(usize) -> Result<(T, usize), ControlledError>,
+    fits: impl Fn(&T) -> bool,
+    under: impl Fn(&T, &T) -> bool,
+) -> Result<T, ControlledError> {
+    let mut least: Option<T> = None;
+    let mut large = None;
+    let mut used = usize::MAX;
+    for unroll in UNROLLS {
+        // a program with nothing more to loop over is as large as it was
+        if used <= unroll {
+            continue;
+        }
+        match compile(unroll) {
+            Ok((made, contexts)) => {
+                if fits(&made) {
+                    return Ok(made);
+                }
+                used = contexts;
+                if least.as_ref().is_none_or(|least| under(&made, least)) {
+                    least = Some(made);
+                }
+            }
+            Err(ControlledError::Lower(LowerError::Declined(
+                why @ DeclineReason::Expansion(_),
+            ))) => {
+                large.get_or_insert(why);
+            }
+            // a program that needs a set's members apart is as large as it was
+            Err(ControlledError::Lower(LowerError::Declined(_)))
+                if least.is_some() || large.is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match (least, large) {
+        (Some(made), _) => Ok(made),
+        (None, Some(why)) => Err(why.into()),
+        (None, None) => Err(LowerError::Internal("no limit on unrolling was tried".into()).into()),
+    }
+}
 
 /// A check specialized for its layout: the region program and the layout it was written for,
 /// which only [`specialize`] pairs and [`verify_core`](super::core_ir::verify_core) checks
 pub struct Specialized<'i, 's> {
     budget: NodeBudget,
-    layout: Layout<'i, 's>,
+    layout: Rc<Layout<'i, 's>>,
     program: CoreProgram,
     stored: Stored<'i>,
+    unrolled: usize,
 }
 
 impl<'i, 's> Specialized<'i, 's> {
@@ -100,8 +154,13 @@ impl<'i, 's> Specialized<'i, 's> {
         &self.program
     }
 
+    /// The most contexts a quantifier over sets known at compile time was unrolled to
+    pub(crate) fn unrolled(&self) -> usize {
+        self.unrolled
+    }
+
     /// The layout and the program, with what its stored forms prove, for the verifier
-    pub(crate) fn into_parts(self) -> (Layout<'i, 's>, CoreProgram, NodeBudget, Stored<'i>) {
+    pub(crate) fn into_parts(self) -> (Rc<Layout<'i, 's>>, CoreProgram, NodeBudget, Stored<'i>) {
         (self.layout, self.program, self.budget, self.stored)
     }
 }
@@ -110,8 +169,29 @@ impl<'i, 's> Specialized<'i, 's> {
 ///
 /// The layout gives the sort of each state variable, which a read of it carries. The program
 /// still has to pass [`verify_core`](super::core_ir::verify_core) before lowering
-pub(crate) fn specialize<'i, 's>(
+pub fn specialize<'i, 's>(
     layout: Layout<'i, 's>,
+) -> Result<Specialized<'i, 's>, super::lower::LowerError> {
+    let state = super::control::PollState::default();
+    let control = Polling::new(&super::control::Unbounded, &state);
+    let layout = Rc::new(layout);
+    unrolled(
+        |unroll| {
+            let made = specialize_under(layout.clone(), unroll, control)?;
+            let contexts = made.unrolled();
+            Ok((made, contexts))
+        },
+        |_| true,
+        |_, _| false,
+    )
+    .map_err(ControlledError::unbounded)
+}
+
+/// Specializes `layout` with quantifiers unrolled up to `unroll` contexts, checked against
+/// `control`
+pub(crate) fn specialize_under<'i, 's>(
+    layout: Rc<Layout<'i, 's>>,
+    unroll: usize,
     control: Polling<'_>,
 ) -> Result<Specialized<'i, 's>, ControlledError> {
     let input = layout.input();
@@ -128,7 +208,7 @@ pub(crate) fn specialize<'i, 's>(
         .into());
     }
     let search = &layout.program().search;
-    let mut s = Spec::new(layout.program(), plan, control);
+    let mut s = Spec::new(layout.program(), plan, unroll, control);
     let init = s.init(search.init)?;
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
@@ -143,6 +223,7 @@ pub(crate) fn specialize<'i, 's>(
     let live = s.live(search)?;
     let init_reads = s.init_reads;
     let budget = s.budget;
+    let unrolled = s.unrolled;
     let (builder, stored) = s.into_stored(&input.startup.tree);
     let program = builder.finish(CoreParts {
         vars,
@@ -162,10 +243,11 @@ pub(crate) fn specialize<'i, 's>(
         .into());
     }
     Ok(Specialized {
+        budget,
         layout,
         program,
-        budget,
         stored,
+        unrolled,
     })
 }
 
@@ -347,6 +429,9 @@ enum Raising {
     /// In an entry of a function TLC may leave unbuilt or build later, where the point says
     /// nothing of when, or whether, TLC reports it: the run stops without an answer
     Entry,
+    /// In a walk of a set TLC may list in another order, where which member fails first, or
+    /// whether TLC reaches one that does, is not known: the run stops without an answer
+    Unordered,
     /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
     /// source to wrap with, so an error in an entry keeps its class
     Fingerprint,
@@ -357,6 +442,7 @@ impl Raising {
     fn entry(self) -> Self {
         match self {
             Self::Own | Self::Entry => Self::Entry,
+            Self::Unordered => Self::Unordered,
             Self::Fingerprint => Self::Fingerprint,
         }
     }
@@ -385,6 +471,10 @@ impl St {
 /// the current walk
 pub(crate) struct Spec<'a> {
     budget: NodeBudget,
+    /// The most contexts a quantifier over sets known at compile time is unrolled to
+    unroll: usize,
+    /// The most one was unrolled to
+    unrolled: usize,
     control: Polling<'a>,
     input: &'a CompilerInput<'a>,
     facts: &'a ProgramFacts<'a, 'a>,
@@ -421,6 +511,8 @@ pub(crate) struct Spec<'a> {
     after_assigned: AfterAssigned,
     /// Whether the walk searches for a witness of an ENABLED
     searching: bool,
+    /// The guards whose branches the walk has to go on from one by one
+    branching: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
     /// names a variable A left unassigned with an error of its own
     changing: bool,
@@ -431,9 +523,9 @@ pub(crate) struct Spec<'a> {
     loops: u32,
     /// Operator calls unfolded around the current point
     depth: u32,
-    /// Whether startup holds a name a typed model value (`A_1`) could have, which compares
-    /// with model values of another type only to fail
-    typed_models: bool,
+    types: ModelTypes,
+    /// Every model value a run may name, none where some constant has no canonical form
+    models: Option<CanonValue>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
@@ -464,10 +556,22 @@ fn kept_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
 }
 
 impl<'a> Spec<'a> {
-    fn new(facts: &'a ProgramFacts<'a, 'a>, layout: &'a LayoutPlan, control: Polling<'a>) -> Self {
+    fn new(
+        facts: &'a ProgramFacts<'a, 'a>,
+        layout: &'a LayoutPlan,
+        unroll: usize,
+        control: Polling<'a>,
+    ) -> Self {
         let input = facts.input();
+        let models = varying::model_values(
+            &input.startup.tree,
+            input.startup.cfg.iter().map(|v| v.as_ref().ok()),
+            input.made_models,
+        );
         let mut s = Spec {
             budget: NodeBudget::default(),
+            unroll,
+            unrolled: 0,
             control,
             input,
             facts,
@@ -490,15 +594,13 @@ impl<'a> Spec<'a> {
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
             searching: false,
+            branching: HashSet::new(),
             changing: false,
             loops: 0,
             depth: 0,
             unlisted: false,
-            typed_models: input
-                .names
-                .iter()
-                .chain(input.made_models)
-                .any(|n| model_type(n).is_some()),
+            types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
+            models,
             regs: None,
             int_registers: BTreeSet::new(),
             init_reads: false,
@@ -902,11 +1004,14 @@ impl<'a> Spec<'a> {
 
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
-        if self.raising == Raising::Entry {
-            return self.trap(TrapReason::Unsupported, label, expr);
+        match self.raising {
+            Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
+            Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
+            Raising::Own | Raising::Fingerprint => {
+                let fault = FaultKind::new(cause, self.stage);
+                self.b.site(SiteCause::Fault(fault), label, expr)
+            }
         }
-        let fault = FaultKind::new(cause, self.stage);
-        self.b.site(SiteCause::Fault(fault), label, expr)
     }
 
     /// Writes a check that `ok` holds where the current point is reached; a check that
@@ -1089,13 +1194,22 @@ pub(crate) fn model_member(x: &CoreVal, typed_models: bool) -> Option<bool> {
 impl Spec<'_> {
     /// TLC's error `cause` raised here, as the halt that ends the path
     fn raise(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> Halt {
-        if self.raising == Raising::Entry {
-            return Halt::from(DeclineReason::UnsupportedFeature {
+        match self.raising {
+            Raising::Entry => Halt::from(DeclineReason::UnsupportedFeature {
                 why: format!("a function entry that fails, which TLC may never build: {label}"),
-            });
+            }),
+            Raising::Unordered => Halt::from(DeclineReason::IdentitySensitive {
+                op: None,
+                expr,
+                why: format!(
+                    "a test that fails on a member of a set whose order the syntax does not \
+                     tell: {label}"
+                ),
+            }),
+            Raising::Own | Raising::Fingerprint => {
+                Halt::Fails(Fails::Raise(self.site(cause, label, expr)))
+            }
         }
-        let site = self.site(cause, label, expr);
-        Halt::Fails(Fails::Raise(site))
     }
 }
 

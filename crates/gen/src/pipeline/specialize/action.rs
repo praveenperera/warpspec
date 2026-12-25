@@ -22,7 +22,7 @@ use std::rc::Rc;
 use crate::pipeline::analysis::{Application, OperatorCall, Target, application, target};
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{AfterAssigned, Walk};
-use warpspec_sema::hir::{Bind, Expr, ExprKind, VarId};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, VarId};
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
@@ -33,9 +33,10 @@ use super::{
     too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreExpr, CoreVal, Domain, EffectPhase, Generated, IterPlan, Judge,
-    Stmt, each_action_stmt,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
+    Generated, IterPlan, Judge, MANY, Seek, Sort, Stmt, each_action_stmt,
 };
+use crate::pipeline::types::TrapReason;
 
 /// Members of an initial assignment from which one region for all of them is tried first
 const LOOPED: usize = 256;
@@ -53,18 +54,48 @@ fn choose(mut alts: Vec<Action>) -> Action {
 }
 
 /// The conjuncts a path still has to evaluate, innermost first
-enum Cont<'a> {
+pub(super) enum Cont<'a> {
     /// The successor is generated
     Done,
     /// The path is a witness of the ENABLED it searches
     Found,
+    /// The end of the body of a universal action, which found this many variables assigned
+    Passed(usize),
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The part of `<<A>>_v` after A: v has another value in the successor, as far as the path
     /// has assigned it, than in the current state
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
+    /// The parts of an `UNCHANGED` from this one on, stated by the expression
+    Unchanged(Rc<[Same<'a>]>, usize, &'a Expr, Rc<Cont<'a>>),
+}
+
+/// A part of `UNCHANGED x`
+#[derive(Clone)]
+pub(super) enum Same<'a> {
+    Var(VarId),
+    /// A variable an ENABLED primes apart, by its slot in the witness, whose value in the
+    /// current state is its substitution's
+    Apart(VarId, &'a Expr, Env<'a>),
+    /// An expression TLC compares with its primed value
+    Whole(&'a Expr, Env<'a>),
+}
+
+/// Whether at most one path through `a` ends in a witness
+pub(super) fn one_path(a: &Action) -> bool {
+    match a {
+        Action::Disabled | Action::Raise(_) | Action::Found | Action::Generate(_) => true,
+        Action::Do(_, rest) => one_path(rest),
+        Action::If { then, els, .. } => one_path(then) && one_path(els),
+        Action::Choose(_) | Action::ForEach { .. } => false,
+    }
 }
 
 impl<'a> Spec<'a> {
+    /// The action `e` walked from `st` in a region of its own, going on with `k`
+    pub(super) fn scoped(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
+        self.region(|s| s.act(e, env, k, st))
+    }
+
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
         self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
@@ -81,7 +112,7 @@ impl<'a> Spec<'a> {
         };
         let st = St {
             mode: Mode::Next,
-            primed: vec![None; self.vars()],
+            primed: vec![None; self.vars() + self.input.program.fresh.len()],
         };
         let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
         let searching = std::mem::replace(&mut self.searching, true);
@@ -114,6 +145,12 @@ impl<'a> Spec<'a> {
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Found => Ok(Action::Found),
+            Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
+                true => Ok(Action::Found),
+                false => {
+                    unsupported("a universal action that assigns, over a set known at run time")
+                }
+            },
             Cont::Changed(v, env, rest) => {
                 let changing = std::mem::replace(&mut self.changing, self.searching);
                 let same = self.unchanged_value(v, env, &st);
@@ -122,6 +159,9 @@ impl<'a> Spec<'a> {
                 self.guarded(changed, rest.clone(), st)
             }
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
+            Cont::Unchanged(parts, at, e, rest) => {
+                self.unchanged(parts.clone(), *at, e, rest.clone(), st)
+            }
         }
     }
 
@@ -192,6 +232,9 @@ impl<'a> Spec<'a> {
             Application::Value | Application::Builtin(..) => {
                 return unsupported("a value without an action entry");
             }
+        }
+        if let Some(holds) = self.guard_test(e, env, &k, &st)? {
+            return self.guarded(holds, k, st);
         }
         match &e.kind {
             ExprKind::And(xs) => {
@@ -289,14 +332,14 @@ impl<'a> Spec<'a> {
             }
             ExprKind::App(..) => unsupported("application without a function proof"),
             ExprKind::Unchanged(x) => {
-                let vars = self.unchanged_vars(x, env)?;
-                self.unchanged(vars, k, st, e)
+                let parts = self.unchanged_parts(x, env, &st)?;
+                self.unchanged(parts, 0, e, k, st)
             }
             ExprKind::SquareAct(a, v) => {
                 // `[A]_v` is `A \/ UNCHANGED v`
-                let vars = self.unchanged_vars(v, env)?;
+                let parts = self.unchanged_parts(v, env, &st)?;
                 let first = self.region(|s| s.act(a, env, k.clone(), st.clone()))?;
-                let second = self.region(|s| s.unchanged(vars, k, st, e))?;
+                let second = self.region(|s| s.unchanged(parts, 0, e, k, st))?;
                 Ok(Action::Choose(vec![first, second]))
             }
             ExprKind::AngleAct(a, v) => {
@@ -349,7 +392,7 @@ impl<'a> Spec<'a> {
             | Mode::Edge
             | Mode::Post => return Ok(None),
         };
-        match target(self.input, lhs, init, env) {
+        match target(self.input, lhs, init, st.primed.len(), env) {
             Target::Variable(v) => Ok(Some(v)),
             Target::Argument | Target::Nothing => Ok(None),
             Target::Deep => unsupported("an assignment through a long chain of names"),
@@ -537,7 +580,12 @@ impl<'a> Spec<'a> {
             let sets = self.bind_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
-        match static_domains(&domains) {
+        let statics = if st.mode == Mode::Next {
+            self.unrolled(&domains)
+        } else {
+            static_domains(&domains)
+        };
+        match statics {
             Some(statics) => {
                 let contexts = self.contexts(&statics)?;
                 let mut alts = Vec::with_capacity(contexts.len());
@@ -577,9 +625,16 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let sets = self.bind_sets(binds, env, &st, id)?;
-        let Some(statics) = super::value::all_static(&sets) else {
-            return unsupported("a universal action over a set known only at run time");
+        let domains = if st.mode == Mode::Next {
+            self.bind_domains(binds, env, &st, id)?
+        } else {
+            // Init runs over listed members alone
+            (self.bind_sets(binds, env, &st, id)?.into_iter())
+                .map(Domain::Set)
+                .collect()
+        };
+        let Some(statics) = static_domains(&domains) else {
+            return self.forall_loop((binds, domains), body, env, k, st, id);
         };
         let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
@@ -597,101 +652,145 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
-    /// The variables `UNCHANGED x` names, through tuples and the definitions that name them
-    fn unchanged_vars(&mut self, x: &'a Expr, env: &Env<'a>) -> R<Vec<VarId>> {
-        match &x.kind {
-            ExprKind::Var(v) => Ok(vec![*v]),
-            ExprKind::Tuple(xs) => {
-                let mut out = Vec::new();
-                for y in xs {
-                    out.extend(self.unchanged_vars(y, env)?);
-                }
-                Ok(out)
-            }
-            ExprKind::Label(y) => self.unchanged_vars(y, env),
-            ExprKind::Call(op, args) if args.is_empty() => {
-                let body = &self.input.program.ops[*op].body;
-                self.unfold(|s| s.unchanged_vars(body, &None))
-            }
-            ExprKind::Local(slot) | ExprKind::CallLocal(slot, _) => match lookup(env, *slot) {
-                Some((Bound::Lazy(y, yenv), _)) => self.unchanged_vars(y, &yenv),
-                Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.unfold(|s| s.unchanged_vars(&def.body, &at))
-                }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
-                    unsupported("UNCHANGED of an expression that is no tuple of variables")
-                }
-            },
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Call(..)
-            | ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Case(..)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::Record(_)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Product(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => {
-                unsupported("UNCHANGED of an expression that is no tuple of variables")
-            }
+    /// `\A` over sets known only at run time, for a body that assigns no variable. Each way it
+    /// has of holding for every member is a path of its own, and as all of them give one
+    /// successor, the rest runs as often as there are ways. TLC walks the members in another
+    /// order, so an error in one is not known to be reached
+    fn forall_loop(
+        &mut self,
+        (binds, domains): (&'a [Bind], Vec<Domain>),
+        body: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St,
+        id: Option<ExprId>,
+    ) -> A {
+        if st.mode != Mode::Next {
+            return unsupported("a universal action over a set known only at run time in Init");
         }
+        let assigned = |st: &St| st.primed.iter().flatten().count();
+        let done = Rc::new(Cont::Passed(assigned(&st)));
+        let passes = |s: &mut Self, members: Vec<CoreVal>| {
+            let benv = s.bind_members(binds, members, env, id)?;
+            s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
+        };
+        // one path for each member at most is a test, which stops at the first that fails
+        let single = self.trial(|s| {
+            let (_, members) = s.plan(domains.clone());
+            s.looped(|s| passes(s, members)).map(|a| one_path(&a))
+        })?;
+        let ways = self.order_free(false, id, |s| {
+            let (plan, members) = s.plan(domains);
+            if single {
+                let acc = s.b.fresh_temp(Sort::Bool);
+                let body = s.looped(|s| {
+                    s.block(|s| {
+                        let search = passes(s, members)?;
+                        Ok(s.witness(Seek::Any, search))
+                    })
+                })?;
+                s.b.push(Stmt::quantifier(acc, true, plan, body));
+                return Ok(CoreVal::Dynamic(acc, Sort::Bool));
+            }
+            let one = CoreVal::Static(s.tree.int(1));
+            s.fold_loop(one, FoldSource::Members(plan), id, |s, acc| {
+                let zero = CoreVal::Static(s.tree.int(0));
+                let none = s.eq(acc.clone(), zero.clone(), id)?;
+                s.cond(
+                    none,
+                    |_| Ok(zero),
+                    |s| {
+                        let search = passes(s, members.clone())?;
+                        let ways = s.witness(Seek::Count, search);
+                        let few = CoreVal::Static(s.tree.int(MANY - 1));
+                        for n in [&ways, &acc] {
+                            let fits = s.compare(CoreBinOp::Le, n.clone(), few.clone(), id)?;
+                            let what = "the ways a universal action holds";
+                            s.trap_unless(fits, TrapReason::Capacity, what, id)?;
+                        }
+                        s.arith(CoreBinOp::Mul, acc, ways, id)
+                    },
+                )
+            })
+        })?;
+        if single {
+            return self.guarded(ways, k, st);
+        }
+        let lo = CoreVal::Static(self.tree.int(1));
+        let (bound, _) = self.bound(Domain::Interval { lo, hi: ways });
+        let body = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
+        Ok(Action::ForEach {
+            plan: IterPlan {
+                bounds: vec![bound],
+            },
+            body: Box::new(body),
+        })
     }
 
-    /// `UNCHANGED <<v, ...>>`: each `v' = v` in order
-    fn unchanged(&mut self, vars: Vec<VarId>, k: Rc<Cont<'a>>, mut st: St, e: &'a Expr) -> A {
+    /// The parts of `UNCHANGED x` in order, through tuples and the definitions that name them:
+    /// each variable, and each other expression, which TLC compares with its primed value
+    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Rc<[Same<'a>]>> {
+        let mut parts = Vec::new();
+        self.tuple_parts(x, env, &mut parts)?;
+        let mut out = Vec::with_capacity(parts.len());
+        for (x, env) in parts {
+            if let ExprKind::Var(v) = &x.kind {
+                out.push(Same::Var(*v));
+            } else if let ExprKind::Fresh(f) = &x.kind {
+                if (f.slot as usize) < st.primed.len() {
+                    out.push(Same::Apart(VarId::from_index(f.slot as usize), &f.sub, env));
+                } else {
+                    out.extend(self.unchanged_parts(&f.sub, &env, st)?.iter().cloned());
+                }
+            } else {
+                out.push(Same::Whole(x, env));
+            }
+        }
+        Ok(out.into())
+    }
+
+    /// The parts of an `UNCHANGED` from `at` on: a variable the path has not assigned gets its
+    /// value, and any other part has to equal its own for TLC to look at the next
+    fn unchanged(
+        &mut self,
+        parts: Rc<[Same<'a>]>,
+        at: usize,
+        e: &'a Expr,
+        k: Rc<Cont<'a>>,
+        mut st: St,
+    ) -> A {
         if st.mode != Mode::Next {
             return unsupported("UNCHANGED outside Next");
         }
-        let mut ok = self.bool(true);
-        for v in vars {
-            let sort = self.var_sort(v);
-            let cur = match self.fixed.get(&v) {
-                Some(x) => CoreVal::Static(x.clone()),
-                None => self.bind(CoreExpr::ReadVar(v), sort),
+        for (i, part) in parts.iter().enumerate().skip(at) {
+            let (slot, now) = match part {
+                Same::Var(v) => {
+                    let sort = self.var_sort(*v);
+                    let now = match self.fixed.get(v) {
+                        Some(x) => CoreVal::Static(x.clone()),
+                        None => self.bind(CoreExpr::ReadVar(*v), sort),
+                    };
+                    (*v, now)
+                }
+                Same::Apart(v, sub, env) => (*v, self.value(sub, env, &st)?),
+                Same::Whole(x, env) => {
+                    let same = self.unchanged_value(x, env, &st)?;
+                    let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
+                    return self.guarded(same, k, st);
+                }
             };
-            match st.primed[v.index()].clone() {
-                None => st.primed[v.index()] = Some(cur),
+            match st.primed[slot.index()].clone() {
+                None => st.primed[slot.index()] = Some(now),
                 // a variable assigned earlier on the path compares its value with the
                 // current one
                 Some(x) => {
-                    let eq = self.eq(x, cur, Some(e.id()))?;
-                    ok = self.connect(true, ok, eq);
+                    let same = self.eq(x, now, Some(e.id()))?;
+                    let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
+                    return self.guarded(same, k, st);
                 }
             }
         }
-        self.guarded(ok, k, st)
+        self.next_conj(k, st)
     }
 
     /// The end of a path: an incomplete successor, or a complete one judged by CONSTRAINT and
@@ -730,6 +829,18 @@ impl<'a> Spec<'a> {
             };
         }
         let state: Vec<CoreVal> = st.primed.into_iter().flatten().collect();
+        self.open();
+        // a register holds the value as the variable's stored form does
+        let state: Vec<CoreVal> = (state.into_iter().enumerate())
+            .map(|(i, v)| {
+                let sort = self.var_sort(VarId::from_index(i));
+                match self.has_arena() {
+                    true => self.convert(v, &sort, None),
+                    false => v,
+                }
+            })
+            .collect();
+        let stmts = self.close();
         let checks = &self.input.checks;
         let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = checks
             .constraints
@@ -758,10 +869,11 @@ impl<'a> Spec<'a> {
         let before = std::mem::replace(&mut self.phase, phase);
         let judge = self.judge(&cs, &state);
         self.phase = before;
-        Ok(Action::Generate(Generated::Complete {
-            state,
-            judge: judge?,
-        }))
+        let judge = judge?;
+        Ok(prefix(
+            stmts,
+            Action::Generate(Generated::Complete { state, judge }),
+        ))
     }
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no

@@ -162,43 +162,30 @@ fn powersets_and_overlapping_assignment_streams_count_each_occurrence() {
 Next == s' \in SUBSET s
 Inv == \A p \in SUBSET s : p \subseteq s",
             "INVARIANT Inv",
-            None,
+            10,
         ),
         (
             r"Init == s = {1,1000000}
 Next == s' \subseteq s",
             "",
-            None,
+            10,
         ),
         (
             r"Init == s = {1,1000000}
 Next == s' \in (SUBSET s) \cup {{1}}",
             "",
-            None,
+            14,
         ),
         (
             r"Init == s = {}
 Next == s' \in (SUBSET {1,1000000}) \cup {{1}}",
             "",
-            Some(21),
+            21,
         ),
     ] {
-        let compiled =
-            fixture(body, config).compile(CompileRequest::verdict(CPU), Default::default());
-        let Some(generated) = generated else {
-            // no stored form lists the subsets of a set of integers this far apart
-            assert!(
-                matches!(
-                    compiled,
-                    Err(pipeline::CompileError::Compile(LowerError::Declined(
-                        DeclineReason::ResourceLimit { .. }
-                    )))
-                ),
-                "{body}"
-            );
-            continue;
-        };
-        let p = compiled.unwrap();
+        let p = fixture(body, config)
+            .compile(CompileRequest::verdict(CPU), Default::default())
+            .unwrap();
         let m = p.lir().unwrap();
         let jit = CompiledModel::compile(m).unwrap();
         let mut queue = vec![m.meta.init.clone()];

@@ -9,7 +9,7 @@ impl PipelineFacts<'_, '_> {
     pub fn misguess(mut self, seed: u64) -> Self {
         let hints = &mut self.hints;
         let mut draw = Draw(seed);
-        for v in &mut hints.vars {
+        for v in hints.vars.iter_mut().chain(&mut hints.view) {
             *v = draw.wrong(&mut hints.shapes, *v);
         }
         self
@@ -78,6 +78,13 @@ impl Draw {
             Shape::Fun { keys, range } => {
                 let kept = keys.len() - usize::from(keys.len() > 1 && self.below(8) == 7);
                 Shape::Fun {
+                    keys: keys.iter().take(kept).cloned().collect(),
+                    range: self.wrong(shapes, range),
+                }
+            }
+            Shape::Map { keys, range } => {
+                let kept = 1 + self.below(keys.len() as u64) as usize;
+                Shape::Map {
                     keys: keys.iter().take(kept).cloned().collect(),
                     range: self.wrong(shapes, range),
                 }

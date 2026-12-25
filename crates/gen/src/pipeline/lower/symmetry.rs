@@ -21,30 +21,35 @@ use warpspec_lir::build::{
 use warpspec_lir::ir::{ArenaFn, Int, Pass};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
+use super::compare::eq;
+use super::mask::{self, Bits, UniverseId, each};
 use super::rep::{Keys, Kind, Rep, Universes, index};
-use super::state::eq;
-use super::stop::{LR, bug, carry};
+use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::words_ty;
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{LayoutPlan, VarRepr};
+use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The function that gives a state's least image
 pub(super) const CANON: &str = "canon";
 
-/// The table of the position each member sends each model value to
+/// The table of the position each member sends each model value to, and what the name of a
+/// listed universe's own starts with
 const IMAGES: &str = "SYMMETRY_IMAGES";
 
-/// Checks that the layout holds every image under `group` of each state it holds, which a
-/// layout sized from covers closed over the group does. An image outside its layout would be
-/// stored as another value
+/// Declines a layout that holds a value and not each of its images under `group`, since an
+/// image outside its layout would be stored as another value. The hints are closed over the
+/// group, which nothing after them may take for granted
 pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<()> {
     for v in &layout.schema.vars {
         if !closed(&v.repr, group, tree)? {
-            return bug(format!(
-                "the layout of {} holds a value and not its image under the SYMMETRY",
-                v.name
-            ));
+            return Err(Stop::Decline(DeclineReason::LayoutLimit {
+                var: Some(v.var),
+                why: format!(
+                    "the layout of {} holds a value and not its image under the SYMMETRY",
+                    v.name
+                ),
+            }));
         }
     }
     Ok(())
@@ -104,6 +109,21 @@ fn holds_model(rep: &Rep, u: &Universes) -> bool {
     }
 }
 
+/// Adds each listed universe a form of `rep` draws the members of a set from whose values some
+/// member may move
+fn universes(rep: &Rep, u: &Universes, out: &mut Vec<UniverseId>) {
+    if !holds_model(rep, u) {
+        return;
+    }
+    match rep {
+        Rep::Mask(id) if !out.contains(id) => out.push(*id),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => universes(e, u, out),
+        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().for_each(|x| universes(x, u, out)),
+        Rep::Record(fs) => fs.iter().for_each(|(_, x)| universes(x, u, out)),
+        Rep::Mask(_) | Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => {}
+    }
+}
+
 /// Emits [`CANON`], which every function that keys a state calls. Where no variable can hold a
 /// model value it gives each state itself
 pub(super) fn canon(
@@ -118,12 +138,24 @@ pub(super) fn canon(
     let images = if moving.is_empty() {
         None
     } else {
+        let mut listed = Vec::new();
+        for &i in &moving {
+            universes(&l.var_reps[i], l.u, &mut listed);
+        }
+        let mut masks = Vec::with_capacity(listed.len());
+        for id in listed {
+            let values = l.u.universe(id).values();
+            let name = format!("{IMAGES}_{}", masks.len());
+            let table = out.add_u32_table(&name, &group.table(values, l.tree)?)?;
+            masks.push((id, table));
+        }
         let models = l.u.values(Kind::Model);
-        let table = group.table(models)?;
+        let table = group.table(models, l.tree)?;
         Some(Images {
             l,
             table: out.add_u32_table(IMAGES, &table)?,
             models: models.len() as u64,
+            masks,
         })
     };
     let members = group.len() as u64;
@@ -178,6 +210,8 @@ struct Images<'a> {
     table: ConstRef,
     /// The model values each member's row of the table has
     models: u64,
+    /// The table of each listed universe whose values some member may move
+    masks: Vec<(UniverseId, ConstRef)>,
 }
 
 impl Images<'_> {
@@ -308,9 +342,24 @@ impl Images<'_> {
                 }
                 Ok(to.get())
             }
-            Rep::Mask(_) => self
-                .l
-                .no("a set held over a listed universe under SYMMETRY"),
+            Rep::Mask(id) => {
+                let Some((_, table)) = self.masks.iter().find(|(held, _)| held == id) else {
+                    return bug("a listed universe without a table of images");
+                };
+                let from = b.share("members", x.clone())?;
+                let Some(bits) = Bits::of(rep, &from, u)? else {
+                    return bug("a set of bits without words");
+                };
+                let row = k.clone().wrapping_mul(u64v(u.universe(*id).len() as u64))?;
+                let row = b.share("row", row)?;
+                let to = b.let_val("moved", rep.zero(u)?)?;
+                each(b, &bits, None, &from, &mut |b, at| {
+                    let j = table.val().index(row.clone().wrapping_add(at)?)?;
+                    let j = b.share("to", j.cast(Int::U64)?)?;
+                    mask::add(b, rep, &to, &j)
+                })?;
+                Ok(to.get())
+            }
             Rep::Bool | Rep::Int => Ok(x.clone()),
         }
     }

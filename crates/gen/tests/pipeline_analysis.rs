@@ -339,7 +339,12 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
          Next == m' = IF m.t = \"a\" THEN [t |-> \"b\", v |-> 1] ELSE [t |-> \"a\"]",
         PLAIN,
     );
-    assert_eq!(hetero.compile_only().err(), Some(Decline::Interned));
+    assert_eq!(
+        decline_for(&hetero, GPU).as_ref().map(Decline::from),
+        Some(Decline::Interned)
+    );
+    let plan = plan_with(hetero);
+    assert!(matches!(var(&plan, "m").repr, VarRepr::Interned));
 }
 
 #[test]

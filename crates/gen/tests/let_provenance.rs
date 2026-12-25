@@ -160,20 +160,21 @@ Inv == [i \in 0..65 |-> IF i = 65 THEN {unread} ELSE i][v] = v"
 
 #[test]
 fn nested_projections_reach_their_value() {
-    Case::new(
-        "CombineTupleImage",
-        r"EXTENDS Integers, TLC
+    parity::on_checker_stack(|| {
+        Case::new(
+            "CombineTupleImage",
+            r"EXTENDS Integers, TLC
 VARIABLE y
 Init == y = 0
 Next == LET a == ([i \in {1} |-> <<0>>] @@ (2 :> <<0>>))[1] IN
         IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]
 TypeOK == y \in {0, 1}",
-        TYPED,
-    )
-    .compiles(End::Pass, (2, 3, 2));
-    Case::new(
-        "ConstructedInTarget",
-        r#"EXTENDS Integers, Sequences, TLC
+            TYPED,
+        )
+        .compiles(End::Pass, (2, 3, 2));
+        Case::new(
+            "ConstructedInTarget",
+            r#"EXTENDS Integers, Sequences, TLC
 VARIABLE x
 Wrap(a) == <<0, a>>
 Op(f) == f[1]
@@ -186,35 +187,36 @@ Next == x' = IF x = 0
                   + Op(<<x>>) + Op([i \in {1, 2} |-> i])
              ELSE x
 TypeOK == x \in {0, 3}"#,
-        TYPED,
-    )
-    .compiles(End::Pass, (2, 3, 2));
-    // 32 layers, which a classification by paths would take 2^32 steps over
-    let deep = (0..32).fold("t".to_string(), |e, _| format!("<<({e})[1]>>"));
-    Case::new(
-        "DeepProjLinear",
-        &format!(
-            r"VARIABLE y
+            TYPED,
+        )
+        .compiles(End::Pass, (2, 3, 2));
+        // 32 layers, which a classification by paths would take 2^32 steps over
+        let deep = (0..32).fold("t".to_string(), |e, _| format!("<<({e})[1]>>"));
+        Case::new(
+            "DeepProjLinear",
+            &format!(
+                r"VARIABLE y
 Init == y = 0
 Next == LET t == <<0>> IN LET a == {deep} IN
         IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]
 TypeOK == y \in {{0, 1}}"
-        ),
-        TYPED,
-    )
-    .compiles(End::Pass, (2, 3, 2));
-    // 24 levels of definitions that each call the last twice, past any walk of the calls
-    let mut defs = String::from("D0(x) == <<x>>\n");
-    for k in 1..=24 {
-        let p = k - 1;
-        defs.push_str(&format!("D{k}(x) == IF TRUE THEN D{p}(x) ELSE D{p}(x)\n"));
-    }
-    Case::new(
-        "ParamDiamondBounded",
-        &format!("VARIABLE y\n{defs}Init == y = 0\nNext == LET a == D24(0) IN y' = a[1]\nTypeOK == y \\in {{0}}"),
-        TYPED,
-    )
-    .compiles(End::Pass, (1, 2, 1));
+            ),
+            TYPED,
+        )
+        .compiles(End::Pass, (2, 3, 2));
+        // 24 levels of definitions that each call the last twice, past any walk of the calls
+        let mut defs = String::from("D0(x) == <<x>>\n");
+        for k in 1..=24 {
+            let p = k - 1;
+            defs.push_str(&format!("D{k}(x) == IF TRUE THEN D{p}(x) ELSE D{p}(x)\n"));
+        }
+        Case::new(
+            "ParamDiamondBounded",
+            &format!("VARIABLE y\n{defs}Init == y = 0\nNext == LET a == D24(0) IN y' = a[1]\nTypeOK == y \\in {{0}}"),
+            TYPED,
+        )
+        .compiles(End::Pass, (1, 2, 1));
+    });
 }
 
 /// A binding holding a print or a register read: TLC runs it once, however often it is read

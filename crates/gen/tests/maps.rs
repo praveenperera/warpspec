@@ -10,6 +10,7 @@
 mod parity;
 
 use parity::{Case, Decline, End, invariant_error, rustc_agrees, violated};
+use warpspec_gen::pipeline::TrapReason;
 use warpspec_gen::pipeline::types::VarRepr;
 
 const CHECKED: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
@@ -35,7 +36,7 @@ Next == net' = net
 Inv == DOMAIN net[0] = {} /\ DOMAIN net[1] = {}",
         CHECKED,
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+    .compiles(End::Pass, (1, 2, 1));
 }
 
 #[test]
@@ -115,16 +116,12 @@ fn comparisons_of_unlike_keys() {
         (2, 2, 1),
         Decline::Identity,
     );
-    Case::regress("MapTupleModel", "MapTupleModelConst").refused(Decline::Identity);
-    Case::regress("MapTupleSource", "MapTupleSourceSet").declines(
-        End::Pass,
-        (2, 4, 1),
-        Decline::Identity,
-    );
-    Case::regress("MapSortInterval", "MapSortIntervalModel").declines(
+    Case::regress("MapTupleModel", "MapTupleModelConst").stops(End::Refused, None, None);
+    Case::regress("MapTupleSource", "MapTupleSourceSet").stops(End::Pass, Some((2, 4, 1)), None);
+    Case::regress("MapSortInterval", "MapSortIntervalModel").stops(
         End::NextError,
-        (2, 3, 1),
-        Decline::Identity,
+        Some((2, 3, 1)),
+        Some(TrapReason::SetCharge),
     );
 }
 
@@ -170,43 +167,37 @@ const ONE_HOT: &str = r"/\ DOMAIN (k :> 4) = {k} /\ (k :> 4)[k] = 4
 
 #[test]
 fn a_singleton_function_holds_its_key() {
-    fixed("OneHotFixed", ONE_HOT).declines(End::Pass, (600, 1200, 1), Decline::Feature);
-    merged("OneHot", ONE_HOT).declines(End::Pass, (13200, 40200, 6), Decline::Feature);
+    fixed("OneHotFixed", ONE_HOT).compiles(End::Pass, (600, 1200, 1));
+    merged("OneHot", ONE_HOT).compiles(End::Pass, (13200, 40200, 6));
 }
 
 #[test]
 fn merges_compare_the_keys_tlc_compares() {
-    fixed("MergeIntsFixed", r"((n :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
-        End::Pass,
-        (600, 1200, 1),
-        Decline::Feature,
-    );
-    merged("MergeInts", r"((n :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
-        End::Pass,
-        (13200, 40200, 6),
-        Decline::Feature,
-    );
+    fixed("MergeIntsFixed", r"((n :> 1) @@ (7 :> 2))[7] \in {1, 2}")
+        .compiles(End::Pass, (600, 1200, 1));
+    merged("MergeInts", r"((n :> 1) @@ (7 :> 2))[7] \in {1, 2}")
+        .compiles(End::Pass, (13200, 40200, 6));
     // TLC compares 7 with the Boolean key before the lookup
-    fixed("MergeMixedFixed", r"((b :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
+    fixed("MergeMixedFixed", r"((b :> 1) @@ (7 :> 2))[7] \in {1, 2}").stops(
         invariant_error("Inv"),
-        (1, 1, 1),
-        Decline::Identity,
+        Some((1, 1, 1)),
+        Some(TrapReason::OutsideUniverse),
     );
-    merged("MergeMixed", r"((b :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
+    merged("MergeMixed", r"((b :> 1) @@ (7 :> 2))[7] \in {1, 2}").stops(
         invariant_error("Inv"),
-        (1, 1, 1),
-        Decline::Identity,
+        Some((1, 1, 1)),
+        Some(TrapReason::OutsideUniverse),
     );
     fixed(
         "EmptyMergeFixed",
         r"Len(<<>> @@ s) = Len(s) /\ Len(s @@ <<>>) = Len(s)",
     )
-    .declines(End::Pass, (600, 1200, 1), Decline::Feature);
+    .compiles(End::Pass, (600, 1200, 1));
     merged(
         "EmptyMerge",
         r"DOMAIN (<<>> @@ m) = DOMAIN m /\ DOMAIN (m @@ <<>>) = DOMAIN m",
     )
-    .declines(End::Pass, (13200, 40200, 6), Decline::Feature);
+    .compiles(End::Pass, (13200, 40200, 6));
 }
 
 /// A check over records and functions of fixed keys, which the layout packs
@@ -373,7 +364,7 @@ Next == \/ /\ c > -2
                                 /\ UNCHANGED <<c, b>>",
         "INIT Init\nNEXT Next\n",
     )
-    .declines(End::Pass, (4, 8, 3), Decline::Feature);
+    .compiles(End::Pass, (4, 8, 3));
 }
 
 /// A record whose fields vary, against values TLC does not compare it with
@@ -394,27 +385,11 @@ Inv == {inv}"#
             "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
         )
     };
-    varying("VaryingPass", r"m \notin [other : P]").declines(
-        End::Pass,
-        (2, 3, 2),
-        Decline::Feature,
-    );
-    varying("VaryingInt", "m /= 0").declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
-    varying("VaryingNat", r"m \notin Nat").declines(
-        invariant_error("Inv"),
-        (1, 1, 1),
-        Decline::Feature,
-    );
-    varying("VaryingFuncSet", r"m \in [d -> Nat] \/ m.who \in P").declines(
-        End::Pass,
-        (2, 3, 2),
-        Decline::Feature,
-    );
-    varying("VaryingBool", "m # (d = {})").declines(
-        invariant_error("Inv"),
-        (1, 1, 1),
-        Decline::Feature,
-    );
+    varying("VaryingPass", r"m \notin [other : P]").compiles(End::Pass, (2, 3, 2));
+    varying("VaryingInt", "m /= 0").compiles(invariant_error("Inv"), (1, 1, 1));
+    varying("VaryingNat", r"m \notin Nat").compiles(invariant_error("Inv"), (1, 1, 1));
+    varying("VaryingFuncSet", r"m \in [d -> Nat] \/ m.who \in P").compiles(End::Pass, (2, 3, 2));
+    varying("VaryingBool", "m # (d = {})").compiles(invariant_error("Inv"), (1, 1, 1));
     Case::new(
         "UnionOfRecords",
         r#"EXTENDS Naturals
@@ -425,7 +400,7 @@ Next == m' = IF m.t = "a" THEN [t |-> "b", q |-> 2] ELSE [t |-> "a"]
 TypeOK == m \in Msg"#,
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
 }
 
 /// A function set over a state domain, whose members Next ranges over
@@ -443,7 +418,7 @@ Next == \E f \in {g \in [{v \in a : TRUE} -> b] : \A v \in a : g[v] \in b} :
 TypeOK == a \subseteq Nodes /\ b \subseteq Nodes",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
     )
-    .compiles(End::Pass, (16, 52, 1));
+    .declines(End::Pass, (16, 52, 1), Decline::Feature);
 }
 
 /// Varying-domain maps compile under SYMMETRY behind interned handles, while a fixed-domain

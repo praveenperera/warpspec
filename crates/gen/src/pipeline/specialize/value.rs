@@ -21,19 +21,20 @@ use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
 };
 use warpspec_value::canon::ops::{self, FunctionParts};
-use warpspec_value::canon::{CanonValue, Node, OpError};
+use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
-use super::env::{Bound, Callable, Env, Named, let_frame, lookup, push};
+use super::env::{Bound, Callable, Env, Named, Source, let_frame, lookup, push, push_from};
 use super::sets::member_frames;
 use super::stored::Compared;
+use super::varying::{ModelTypes, varies};
 use super::{
     Doubt, Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members, sorts,
     static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::analysis::{Application, OperatorCall, ShapeId, application};
 use crate::pipeline::core_ir::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase, End,
-    SetSource, Sort, Stmt,
+    Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
+    End, FoldSource, IterPlan, Seek, SetSource, Sort, Stmt,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
@@ -224,8 +225,13 @@ impl<'a> Spec<'a> {
                 self.short(false, na, |s| s.truth(b, env, st, "an implication"))?
             }
             ExprKind::Equiv(a, b) => {
-                let a = self.truth(a, env, st, "an equivalence")?;
-                let b = self.truth(b, env, st, "an equivalence")?;
+                // TLC evaluates both operands before checking either is a Boolean
+                let entries = self.entries;
+                let va = self.value(a, env, st)?;
+                let vb = self.value(b, env, st)?;
+                self.entries = entries;
+                let a = self.boolean(va, "an equivalence", Some(a.id()))?;
+                let b = self.boolean(vb, "an equivalence", Some(b.id()))?;
                 self.eq(a, b, id)?
             }
             ExprKind::Eq(a, b) => self.equal([a, b], env, st, id)?,
@@ -294,8 +300,14 @@ impl<'a> Spec<'a> {
                     return unsupported("an ENABLED outside a predicate over a stored state");
                 }
             },
-            ExprKind::Fresh(_)
-            | ExprKind::Lambda(_)
+            // an ENABLED's witness holds the variables it primes apart after the state's own
+            ExprKind::Fresh(f) => match VarId::from_index(f.slot as usize) {
+                slot if st.mode == Mode::Primed && slot.index() < st.primed.len() => {
+                    self.assigned(slot, st, e)?
+                }
+                _ => self.value(&f.sub, env, st)?,
+            },
+            ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
             | ExprKind::Compose(..)
             | ExprKind::Temporal(..) => {
@@ -456,18 +468,23 @@ impl<'a> Spec<'a> {
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+        let program = &self.input.program;
+        let name = match v.index().checked_sub(self.vars()) {
+            None => program.var_name(v),
+            Some(apart) => &program.fresh[apart],
+        };
         match st.primed.get(v.index()) {
             Some(Some(x)) => Ok(x.clone()),
             Some(None) | None if self.changing => self.fail(
                 FaultCause::EvalError,
-                warpspec_sema::messages::subscript_unassigned(self.input.program.var_name(v)),
+                warpspec_sema::messages::subscript_unassigned(name),
                 Some(e.id()),
             ),
             Some(None) | None => self.fail(
                 FaultCause::UndefinedIdent,
                 format!(
                     "In evaluation, the identifier {} is either undefined or not an operator",
-                    self.input.program.var_name(v)
+                    name
                 ),
                 Some(e.id()),
             ),
@@ -621,7 +638,7 @@ impl<'a> Spec<'a> {
     /// The parts TLC compares of the tuple `x` stands for, in evaluation order: the members of
     /// each nested tuple, through the names that stand for one, and any other expression whole.
     /// It evaluates none of them
-    fn tuple_parts(
+    pub(super) fn tuple_parts(
         &mut self,
         x: &'a Expr,
         env: &Env<'a>,
@@ -675,21 +692,33 @@ impl<'a> Spec<'a> {
         sub: Option<&'a Expr>,
         env: &Env<'a>,
     ) -> R<CoreVal> {
-        match self.witnesses(act, sub, env)? {
-            Action::Found => Ok(self.bool(true)),
-            Action::Disabled => Ok(self.bool(false)),
-            search @ (Action::Raise(_)
+        let search = self.witnesses(act, sub, env)?;
+        Ok(self.witness(Seek::Any, search))
+    }
+
+    /// What `seek` asks of the witnesses of `search`
+    pub(super) fn witness(&mut self, seek: Seek, search: Action) -> CoreVal {
+        let known = match search {
+            Action::Found => Some(true),
+            Action::Disabled => Some(false),
+            Action::Raise(_)
             | Action::Do(..)
             | Action::Choose(_)
             | Action::If { .. }
             | Action::ForEach { .. }
-            | Action::Generate(_)) => {
-                let dst = self.b.fresh_temp(Sort::Bool);
-                self.b.push(Stmt::Enabled {
+            | Action::Generate(_) => None,
+        };
+        match (known, seek) {
+            (Some(found), Seek::Any) => self.bool(found),
+            (Some(found), Seek::Count) => CoreVal::Static(self.tree.int(i32::from(found))),
+            (None, _) => {
+                let dst = self.b.fresh_temp(seek.sort());
+                self.b.push(Stmt::Witness {
                     dst,
+                    seek,
                     search: Box::new(search),
                 });
-                Ok(CoreVal::Dynamic(dst, Sort::Bool))
+                CoreVal::Dynamic(dst, seek.sort())
             }
         }
     }
@@ -714,6 +743,10 @@ impl<'a> Spec<'a> {
                 }
             },
             CoreVal::Dynamic(_, Sort::Bool) => Ok(v),
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                let label = format!("A non-boolean expression was used as {what}");
+                Ok(self.of_kind(v, Sort::Bool, (FaultCause::EvalError, label), id))
+            }
             CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
                 unsupported(format!("{what} whose shape varies across states"))
             }
@@ -823,7 +856,7 @@ impl<'a> Spec<'a> {
                     return Ok(v);
                 }
                 let sort = sorts::join(&x.sort(), &y.sort());
-                if sorts::has_dynamic(&sort) {
+                if sorts::has_dynamic(&sort) && !self.has_arena() {
                     return unsupported("a conditional whose arms have values of different shapes");
                 }
                 let shapes: Vec<ShapeId> = [&x, &y]
@@ -834,13 +867,21 @@ impl<'a> Spec<'a> {
                     })
                     .collect();
                 let shape = self.shapes.join_all(shapes);
+                let mut joined = |arm: Arm| match arm {
+                    Arm::Yields(stmts, v) => {
+                        let (stmts, v) = self.arm_as(stmts, v, &sort);
+                        Arm::Yields(stmts, v).block()
+                    }
+                    failing @ Arm::Fails(_) => failing.block(),
+                };
+                let (then, els) = (joined(x), joined(y));
                 let join = self.temp(sort.clone(), shape);
                 self.b.push(Stmt::If {
                     cond: c,
                     join,
                     sort: sort.clone(),
-                    then: x.block(),
-                    els: y.block(),
+                    then,
+                    els,
                 });
                 Ok(CoreVal::Dynamic(join, sort))
             }
@@ -886,9 +927,11 @@ impl<'a> Spec<'a> {
             return Ok(x);
         }
         let sort = sorts::join(&sorts::of(&x), &sorts::of(&y));
-        if sorts::has_dynamic(&sort) {
+        if sorts::has_dynamic(&sort) && !self.has_arena() {
             return unsupported("a conditional whose arms have values of different shapes");
         }
+        // a choice joins both to a wider sort, whose conversions no value fails
+        let (x, y) = (self.convert(x, &sort, None), self.convert(y, &sort, None));
         Ok(self.bind(
             CoreExpr::Select {
                 cond: c,
@@ -955,7 +998,10 @@ impl<'a> Spec<'a> {
             Compared::Sometimes => {}
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
-                if !comparable(&sa, &sb, self.typed_models) {
+                if !comparable(&sa, &sb, self.types) {
+                    if self.has_arena() {
+                        return self.on_arena(ArenaOp::Eq, [a, b], FaultCause::EvalError, id);
+                    }
                     return mixed(
                         id,
                         format!(
@@ -985,10 +1031,16 @@ impl<'a> Spec<'a> {
             return Ok(self.bool(held));
         }
         let ss = sorts::of(&set);
+        if self.has_arena()
+            && (ss == Sort::Dynamic
+                || matches!(&ss, Sort::Set(e) if !comparable(&sorts::of(&x), e, self.types)))
+        {
+            return self.on_arena(ArenaOp::In, [x, set], FaultCause::EvalError, id);
+        }
         if !matches!(ss, Sort::Set(_)) {
             return unsupported("membership in a value whose sort is no set");
         }
-        if !comparable(&sorts::of(&x), &sorts::elem(&ss), self.typed_models) {
+        if !comparable(&sorts::of(&x), &sorts::elem(&ss), self.types) {
             return mixed(
                 id,
                 "membership of a value of another sort than the set's members".into(),
@@ -1008,9 +1060,16 @@ impl<'a> Spec<'a> {
             return Ok(self.bool(true));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
+        let sets = [&sa, &sb].map(|s| matches!(s, Sort::Set(_) | Sort::Dynamic));
+        if sets == [true, true]
+            && self.has_arena()
+            && !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
+        {
+            return self.on_arena(ArenaOp::SubsetEq, [a, b], FaultCause::EvalError, id);
+        }
         if !matches!(sa, Sort::Set(_))
             || !matches!(sb, Sort::Set(_))
-            || !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.typed_models)
+            || !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
         {
             return mixed(
                 id,
@@ -1073,6 +1132,10 @@ impl<'a> Spec<'a> {
                 Ok(v)
             }
             CoreVal::Dynamic(_, Sort::Int) => Ok(v),
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                let label = "A value that is no integer was used as an integer".to_owned();
+                Ok(self.of_kind(v, Sort::Int, (cause, label), id))
+            }
             CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
                 unsupported("an arithmetic operand whose shape varies across states")
             }
@@ -1141,6 +1204,9 @@ impl<'a> Spec<'a> {
             Sort::Variants(_) => Sort::Str,
             Sort::Seq(_) => Sort::Int,
             Sort::Function { dom, .. } => (**dom).clone(),
+            Sort::Dynamic if self.has_arena() => {
+                return self.on_arena(ArenaOp::Domain, [f], FaultCause::EvalError, id);
+            }
             Sort::Bottom
             | Sort::Bool
             | Sort::Int
@@ -1162,13 +1228,27 @@ impl<'a> Spec<'a> {
             return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
+        if fs == Sort::Dynamic {
+            return self.whole_apply(f, k, id);
+        }
         if !fs.is_function() {
             return unsupported("an application of a value whose sort is no function");
         }
+        let k = match varies(&k) {
+            false => k,
+            true => match self.key_as(&fs, k.clone(), id) {
+                Some(k) => k,
+                None => return self.whole_apply(f, k, id),
+            },
+        };
         // a field every form of the record has needs no test
         let shape = self.shape(&f);
         if !matches!(&k, CoreVal::Static(name) if self.shapes.every_row_has(shape, name)) {
             let dom = self.domain(f.clone(), id)?;
+            let member = sorts::elem(&sorts::of(&dom));
+            if self.has_arena() && !comparable(&sorts::of(&k), &member, self.types) {
+                return self.whole_apply(f, k, id);
+            }
             self.check_domain(k.clone(), dom, id)?;
         }
         let sort = match (&fs, &k) {
@@ -1177,7 +1257,7 @@ impl<'a> Spec<'a> {
                     return unsupported("a variant indexed by a non-string");
                 };
                 let sort = sorts::join_all(rows.iter().filter_map(|fs| fs.get(&name).cloned()));
-                if matches!(sort, Sort::Bottom | Sort::Dynamic) {
+                if sort == Sort::Bottom {
                     return unsupported("a variant field of unknown sort");
                 }
                 sort
@@ -1192,6 +1272,9 @@ impl<'a> Spec<'a> {
                 .unwrap_or_else(|| sorts::apply(&fs)),
             (_, _) => sorts::apply(&fs),
         };
+        if sorts::has_dynamic(&sort) && !self.has_arena() {
+            return unsupported("an application whose value has different shapes");
+        }
         Ok(self.bind(CoreExpr::Binary(CoreBinOp::Apply, f, k), sort))
     }
 
@@ -1205,7 +1288,8 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let fv = self.value(f, env, st)?;
-        if !sorts::of(&fv).is_function() {
+        let fs = sorts::of(&fv);
+        if !fs.is_function() && fs != Sort::Dynamic {
             return unsupported("an application of a value whose sort is no function");
         }
         let k = self.key(args, env, st, id)?;
@@ -1256,13 +1340,14 @@ impl<'a> Spec<'a> {
         if literal {
             return unsupported("SelectSeq with a literal instead of an operator");
         }
-        if !matches!(sorts::of(&value), Sort::Seq(_) | Sort::Tuple(_)) {
+        if !matches!(
+            sorts::of(&value),
+            Sort::Seq(_) | Sort::Tuple(_) | Sort::Dynamic
+        ) {
             return unsupported("SelectSeq of a value whose sort is no sequence");
         }
         let shape = self.shape(&value);
-        let Some(cap) = self.shapes.run(shape).1 else {
-            return unsupported("SelectSeq of a sequence no stored form bounds");
-        };
+        let cap = self.shapes.run(shape).1;
         let len = self.length(&value, id)?;
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let x = s.apply(value.clone(), i, id)?;
@@ -1278,8 +1363,14 @@ impl<'a> Spec<'a> {
 
     /// `Len(s)` for a value whose sort is a sequence
     pub(super) fn length(&mut self, s: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let CoreVal::Static(c) = s else {
-            return Ok(self.bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int));
+        let c = match s {
+            CoreVal::Static(c) => c,
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
+                return self.on_arena(ArenaOp::Len, [s.clone()], FaultCause::ModuleError, id);
+            }
+            CoreVal::Dynamic(..) => {
+                return Ok(self.bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int));
+            }
         };
         let n = self.op(ops::len(self.tree, c), FaultCause::ModuleError, id)?;
         match i32::try_from(n) {
@@ -1288,15 +1379,27 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Runs `step` at each position up to `len` in order, stopping the run where more than
-    /// `cap` are live
+    /// Runs `step` at each position up to `len` in order, unrolled and stopping the run where
+    /// more than `cap` are live, or as a loop where no stored form gives a `cap`
     pub(super) fn sequence_walk(
         &mut self,
         len: CoreVal,
-        cap: u32,
+        cap: Option<u32>,
         id: Option<ExprId>,
-        mut step: impl FnMut(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
+        step: impl Fn(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
+        let Some(cap) = cap else {
+            let seed = self.make_seq(vec![], id)?;
+            let lo = self.int(1)?;
+            let (bound, i) = self.bound(Domain::Interval { lo, hi: len });
+            let bounds = vec![bound];
+            return self.fold_loop(
+                seed,
+                FoldSource::Members(IterPlan { bounds }),
+                id,
+                |s, acc| step(s, i.clone(), acc),
+            );
+        };
         if cap as usize > super::MAX_UNROLL {
             return unsupported("a sequence walk too large to unroll");
         }
@@ -1331,7 +1434,9 @@ impl<'a> Spec<'a> {
         let mut vs = Vec::with_capacity(args.len());
         for a in args {
             let v = self.value(a, env, st)?;
-            if self.may_be_unlisted(a, env, &v) {
+            // an application compares it with keys of its own sort, or on the arena
+            let sort = sorts::of(&v);
+            if !self.settles(&sort, &sort) && self.may_be_unlisted(a, env, &v) {
                 return mixed(id, "a function key TLC may compare by its parts".into());
             }
             vs.push(v);
@@ -1362,7 +1467,7 @@ impl<'a> Spec<'a> {
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
             }
-            fv = self.except_at(fv, &keys, x, env, st, id)?;
+            fv = self.except_at(fv, &keys, x, env, st, e)?;
         }
         Ok(fv)
     }
@@ -1376,17 +1481,23 @@ impl<'a> Spec<'a> {
         x: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        id: Option<ExprId>,
+        e: &'a Expr,
     ) -> R<CoreVal> {
+        let id = Some(e.id());
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
+        let key = match varies(k) {
+            true => self.key_as(&sorts::of(&f), k.clone(), id),
+            false => None,
+        };
+        let k = key.as_ref().unwrap_or(k);
         let update = |s: &mut Self, at| {
             let new = if rest.is_empty() {
-                let xenv = push(env, vec![Bound::Val(at)]);
+                let xenv = push_from(env, vec![Bound::Val(at)], Source::PartOf(e, env.clone()));
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(at, rest, x, env, st, id)?
+                s.except_at(at, rest, x, env, st, e)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };
@@ -1422,7 +1533,13 @@ impl<'a> Spec<'a> {
     fn has_key(&mut self, f: &CoreVal, k: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         // a tuple or record fails on a key of another kind where a function with the same
         // graph compares it, and the sort does not say which form TLC holds
-        let same_kind = match sorts::of(f) {
+        let fs = sorts::of(f);
+        let same_kind = match &fs {
+            Sort::Function { dom, .. } if !self.has_arena() || self.keyed_alike(k, dom) => true,
+            Sort::Function { .. } | Sort::Dynamic if self.has_arena() => {
+                let dom = self.domain(f.clone(), id)?;
+                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
+            }
             Sort::Function { .. } => true,
             Sort::Seq(_) | Sort::Tuple(_) => sorts::of(k) == Sort::Int,
             Sort::Record(_) | Sort::Variants(_) => sorts::of(k) == Sort::Str,
@@ -1445,15 +1562,76 @@ impl<'a> Spec<'a> {
         self.contains(k.clone(), dom, id)
     }
 
+    /// Whether TLC finds the key `k` among those of sort `dom` by value alone
+    fn keyed_alike(&self, k: &CoreVal, dom: &Sort) -> bool {
+        comparable(&sorts::of(k), dom, self.types)
+    }
+
     /// `[f EXCEPT ![k] = v]` for a key in the domain, every part evaluated
     fn except_one(&mut self, f: CoreVal, k: CoreVal, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(key), CoreVal::Static(nv)) = (&f, &k, &v) {
             let r = ops::except::<_, OpError>(self.tree, g, key, nv);
             return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
         }
-        let sort = except_sort(&sorts::of(&f), &k, &sorts::of(&v));
-        let Some(sort) = sort.filter(|s| !sorts::has_dynamic(s)) else {
-            return unsupported("an EXCEPT whose new value changes the function's shape");
+        let fs = sorts::of(&f);
+        let sort = except_sort(&fs, &k, &sorts::of(&v));
+        let known = matches!(k, CoreVal::Static(_));
+        let (f, v, sort) = match (sort, &fs) {
+            // the entry replaced may take another form while the others keep theirs
+            (Some(sort), Sort::Record(fields))
+                if known && sorts::has_dynamic(&sorts::join(&fs, &sort)) =>
+            {
+                let CoreVal::Static(key) = &k else {
+                    return unsupported("an EXCEPT of an unknown field");
+                };
+                let mut parts = Vec::with_capacity(fields.len());
+                for name in fields.keys() {
+                    let at = self.op(ranked(self.tree, name), FaultCause::EvalError, id)?;
+                    let part = match at == *key {
+                        true => v.clone(),
+                        false => self.apply(f.clone(), CoreVal::Static(at), id)?,
+                    };
+                    parts.push((name.clone(), part));
+                }
+                return Ok(self.bind(CoreExpr::MakeRecord(parts), sort));
+            }
+            (Some(sort), Sort::Tuple(xs))
+                if known && sorts::has_dynamic(&sorts::join(&fs, &sort)) =>
+            {
+                let mut parts = Vec::with_capacity(xs.len());
+                for i in 1..=xs.len() {
+                    let at = self.int(i)?;
+                    parts.push(match at == k {
+                        true => v.clone(),
+                        false => self.apply(f.clone(), at, id)?,
+                    });
+                }
+                return Ok(self.bind(CoreExpr::MakeSeq(parts), sort));
+            }
+            (Some(sort @ (Sort::Seq(_) | Sort::Function { .. })), _)
+                if if let Sort::Function { dom, .. } = &fs {
+                    self.keyed_alike(&k, dom)
+                } else {
+                    true
+                } =>
+            {
+                if sorts::has_dynamic(&sort) && !self.has_arena() {
+                    return unsupported("an EXCEPT whose new value changes the function's shape");
+                }
+                let entry = sorts::apply(&sort);
+                (
+                    self.convert(f, &sort, id),
+                    self.convert(v, &entry, id),
+                    sort,
+                )
+            }
+            (Some(sort), _) if !sorts::has_dynamic(&sort) => (f, v, sort),
+            (Some(_), _) | (None, Sort::Dynamic | Sort::Variants(_)) if self.has_arena() => {
+                return self.on_arena(ArenaOp::Except, [f, k, v], FaultCause::EvalError, id);
+            }
+            (Some(_) | None, _) => {
+                return unsupported("an EXCEPT whose new value changes the function's shape");
+            }
         };
         Ok(self.bind(
             CoreExpr::Except {
@@ -1475,6 +1653,10 @@ impl<'a> Spec<'a> {
                 .op(self.tree.set(cs), FaultCause::EvalError, id)
                 .map(CoreVal::Static);
         }
+        if self.needs_arena(&vs.iter().collect::<Vec<_>>()) {
+            let vs = vs.into_iter().map(|v| self.whole(v, id)).collect();
+            return self.produce(SetSource::Listed(vs), Sort::Dynamic, id);
+        }
         let sort = self.member_sort(&vs, id)?;
         self.produce(SetSource::Listed(vs), Sort::Set(Box::new(sort)), id)
     }
@@ -1482,7 +1664,7 @@ impl<'a> Spec<'a> {
     /// A runtime enumeration must admit the same comparisons even if only tested for membership
     pub(super) fn member_sort(&self, vs: &[CoreVal], id: Option<ExprId>) -> R<Sort> {
         let sort = sorts::join_all(vs.iter().map(sorts::of));
-        if sorts::has_dynamic(&sort) || !comparable(&sort, &sort, self.typed_models) {
+        if sorts::has_dynamic(&sort) || !comparable(&sort, &sort, self.types) {
             return mixed(id, "a set of members TLC may compare by receiver".into());
         }
         Ok(sort)
@@ -1548,8 +1730,13 @@ impl<'a> Spec<'a> {
             }
             FunctionParts::Graph(graph) => {
                 let dom = sorts::join_all(graph.iter().map(|(key, _)| sorts::of_value(key)));
+                let range = sorts::join_all(graph.iter().map(|(_, v)| sorts::of(v)));
                 let mut f = self.make_seq(Vec::new(), id)?;
                 for (key, v) in graph {
+                    let v = match self.has_arena() {
+                        true => self.convert(v, &range, id),
+                        false => v,
+                    };
                     f = self.insert(f, key, v, &dom)?;
                 }
                 Ok(f)
@@ -1570,13 +1757,17 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let domains = self.bind_domains(binds, env, st, id)?;
-        let statics = domains.iter().map(static_domain);
+        let statics = self.unrolled(&domains);
+        let known = domains.iter().filter_map(static_domain);
         // every domain is evaluated by now, and an empty one leaves no member to test, whatever
         // the others hold
-        if (statics.clone().flatten()).any(|s| matches!(s.node(), Node::Set(xs) if xs.is_empty())) {
+        if known
+            .into_iter()
+            .any(|s| matches!(s.node(), Node::Set(xs) if xs.is_empty()))
+        {
             return Ok(self.bool(forall));
         }
-        let Some(statics) = statics.collect::<Option<Vec<_>>>() else {
+        let Some(statics) = statics else {
             return self.quant_loop(forall, (binds, domains), body, env, st, id);
         };
         let mut acc = self.bool(forall);
@@ -1591,6 +1782,33 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(acc)
+    }
+
+    /// The sets of `domains` where the members of every one are known at compile time and the
+    /// quantifier over them is unrolled rather than a loop
+    pub(super) fn unrolled(&mut self, domains: &[Domain]) -> Option<Vec<CanonValue>> {
+        let sets = static_domains(domains)?;
+        let contexts = (sets.iter())
+            .map(|s| {
+                if let Node::Set(xs) = s.node() {
+                    xs.len()
+                } else {
+                    0
+                }
+            })
+            .fold(1, usize::saturating_mul);
+        // a loop holds each member in one form
+        let varied = |s: &CanonValue| {
+            matches!(
+                sorts::elem(&sorts::of_value(s)),
+                Sort::Bottom | Sort::Dynamic
+            )
+        };
+        if contexts > self.unroll && !sets.iter().any(varied) {
+            return None;
+        }
+        self.unrolled = self.unrolled.max(contexts);
+        Some(sets)
     }
 
     /// A quantifier over sets known only at run time: a [`Stmt::Fold`] whose body runs per
@@ -1648,6 +1866,15 @@ impl<'a> Spec<'a> {
                 };
             }
             let elem = sorts::elem(&sorts::of(&chosen));
+            if elem == Sort::Dynamic {
+                let site = self.site(FaultCause::EvalError, CHOOSE_NONE.into(), id);
+                let first = CoreExpr::Arena {
+                    op: ArenaOp::First,
+                    args: vec![chosen],
+                    site,
+                };
+                return Ok(self.bind(first, elem));
+            }
             let card = self.bind(CoreExpr::Unary(CoreUnOp::Card, chosen.clone()), Sort::Int);
             let zero = CoreVal::Static(self.tree.int(0));
             let found = self.bind(CoreExpr::Binary(CoreBinOp::Gt, card, zero), Sort::Bool);
@@ -1706,7 +1933,7 @@ impl<'a> Spec<'a> {
         let sets = self.bind_sets(binds, env, st, id)?;
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
-        let listed = self.listed_contexts(binds, &sets, env);
+        let listed = self.listed_contexts(binds, &sets, env, id)?;
         self.lists(listed, id)?;
         let Some(statics) = all_static(&sets) else {
             return self.collect_set(Collect::Map, (binds, sets), body, env, st, id);
@@ -1763,7 +1990,7 @@ impl<'a> Spec<'a> {
                 let most = self.range_of(&upper).hi.map_or(SEQ_ROOM, |hi| {
                     u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
                 });
-                return self.sequence_walk(upper, most, id, |s, i, acc| {
+                return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
                     let inner = push(env, vec![Bound::Val(i)]);
                     let x = s.built_entry(body, &inner, st)?;
                     s.extend(true, acc, x, id)
@@ -1773,9 +2000,7 @@ impl<'a> Spec<'a> {
         let sets = self.bind_sets(binds, env, st, id)?;
         let Some(statics) = all_static(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
-                return unsupported(
-                    "a function constructor of several bounds over a domain known only at run time",
-                );
+                return self.merged_cons(binds, sets, body, env, st, e.id());
             };
             return self.varying_cons(binds, domain.clone(), body, env, st, e.id());
         };
@@ -1817,15 +2042,14 @@ impl<'a> Spec<'a> {
         let id = Some(at);
         let shape = self.shape(&domain);
         let elem = self.shapes.elem(shape);
-        let Some(keys) = self.shapes.list(elem, super::MAX_UNROLL) else {
-            return unsupported("a function over a set no stored form lists");
-        };
-        let mut sort = sorts::elem(&sorts::of(&domain));
-        for key in &keys {
-            sort = sorts::join(&sort, &sorts::of_value(key));
-        }
-        if sorts::has_dynamic(&sort) || !comparable(&sort, &sort, self.typed_models) {
-            return mixed(id, "a function on keys TLC may compare by receiver".into());
+        let member = sorts::elem(&sorts::of(&domain));
+        let keys = self
+            .shapes
+            .list(elem, super::MAX_UNROLL)
+            .unwrap_or_default();
+        let sort = (keys.iter().map(sorts::of_value)).fold(member, |s, k| sorts::join(&s, &k));
+        if keys.is_empty() || !comparable(&sort, &sort, self.types) {
+            return self.merged_cons(binds, vec![domain], body, env, st, at);
         }
         self.charge(keys.len())?;
         let keys = self.op(self.tree.set(keys), FaultCause::EvalError, id)?;
@@ -1850,19 +2074,51 @@ impl<'a> Spec<'a> {
         Ok(acc)
     }
 
+    /// `[x \in S, ... |-> e]` over sets no stored form lists, built whole by one entry for
+    /// each context the loop meets. The entries' order does not show: an error in one stops
+    /// the run
+    fn merged_cons(
+        &mut self,
+        binds: &'a [Bind],
+        sets: Vec<CoreVal>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        at: ExprId,
+    ) -> R<CoreVal> {
+        let id = Some(at);
+        if !self.has_arena() {
+            return unsupported("a function over a set no stored form lists");
+        }
+        let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
+        let seed = self.make_seq(Vec::new(), id)?;
+        self.fold_loop(seed, FoldSource::Members(plan), id, |s, acc| {
+            let inner = s.bind_members(binds, members.clone(), env, id)?;
+            let v = s.built_entry(body, &inner, st)?;
+            let key = match members.as_slice() {
+                [k] => k.clone(),
+                ks => s.make_seq(ks.to_vec(), id)?,
+            };
+            s.merged(acc, key, v, id)
+        })
+    }
+
     /// `f` with `v` at `key`, whose keys all have the sort `dom`
     fn insert(&mut self, f: CoreVal, key: CanonValue, v: CoreVal, dom: &Sort) -> R<CoreVal> {
-        let entry = Sort::Function {
-            dom: Box::new(dom.clone()),
-            range: Box::new(sorts::of(&v)),
-        };
+        let entry = sorts::function(dom.clone(), sorts::of(&v));
         if self.input.request.target().is_gpu() {
             return unsupported("a GPU target: a function built a key at a time");
         }
         let sort = sorts::join(&sorts::of(&f), &entry);
-        if sorts::has_dynamic(&sort) {
+        let (f, v) = if !sorts::has_dynamic(&sort) {
+            (f, v)
+        } else if !self.has_arena() {
             return unsupported("a function whose values have different shapes");
-        }
+        } else if let Sort::Function { range, .. } = &sort {
+            (self.convert(f, &sort, None), self.convert(v, range, None))
+        } else {
+            return self.merged(f, CoreVal::Static(key), v, None);
+        };
         Ok(self.bind(
             CoreExpr::Insert {
                 base: f,
@@ -1935,6 +2191,14 @@ impl<'a> Spec<'a> {
                 unsupported("a set of functions over a set known only at run time")
             }
         }
+    }
+}
+
+/// The record field `name` as the key it is
+fn ranked(tree: &Tree, name: &str) -> Result<CanonValue, OpError> {
+    match tree.names().get(name) {
+        Some(name) => Ok(tree.str(name)?),
+        None => Err(Decline::NameOrder(format!("the field {name:?} has no rank")).into()),
     }
 }
 
@@ -2014,10 +2278,10 @@ fn replaced(old: &Sort, new: &Sort) -> Sort {
 
 /// Whether TLC compares values of sorts `a` and `b` by value alone, with no error a receiver
 /// could raise: only where both have one shape, and model values are compared only with model
-/// values and only when none can be typed (`A_1`), as typed ones of two types fail to compare
-pub(super) fn comparable(a: &Sort, b: &Sort, typed_models: bool) -> bool {
+/// values and only when no two can have types of their own (`A_1` and `B_1`), which fail to compare
+pub(super) fn comparable(a: &Sort, b: &Sort, types: ModelTypes) -> bool {
     let j = sorts::join(a, b);
-    !sorts::has_dynamic(&j) && !(typed_models && contains_model(&j))
+    !sorts::has_dynamic(&j) && !(types.clash() && contains_model(&j))
 }
 
 /// Whether a sort holds model values anywhere

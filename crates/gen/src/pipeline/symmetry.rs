@@ -178,6 +178,36 @@ impl Group {
         }
     }
 
+    /// `values` with every image of each, in the order they are met, none past `limit` of them
+    pub fn close(
+        &self,
+        values: Vec<CanonValue>,
+        limit: usize,
+        tree: &Tree,
+    ) -> Result<Option<Vec<CanonValue>>, DeclineReason> {
+        let mut seen: HashSet<CanonValue> = values.iter().cloned().collect();
+        let mut out = values;
+        let mut next = 0;
+        while next < out.len() {
+            if out.len() > limit {
+                return Ok(None);
+            }
+            for &k in &self.generators {
+                let image = self.image(k, &out[next], tree)?;
+                if seen.insert(image.clone()) {
+                    out.push(image);
+                }
+            }
+            next += 1;
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether some member gives a value of `values` another value
+    pub fn moves(&self, values: &[CanonValue]) -> bool {
+        values.iter().any(|v| self.touches(v))
+    }
+
     /// Whether `values` holds every image of each of its values
     pub fn preserves(&self, values: &[CanonValue], tree: &Tree) -> Result<bool, DeclineReason> {
         let held: HashSet<&CanonValue> = values.iter().collect();
@@ -191,12 +221,12 @@ impl Group {
         Ok(true)
     }
 
-    /// The position in `universe` each of its model values goes to, member by member
-    pub fn table(&self, universe: &[CanonValue]) -> Result<Vec<u32>, DeclineReason> {
+    /// The position in `universe` each of its values goes to, member by member
+    pub fn table(&self, universe: &[CanonValue], tree: &Tree) -> Result<Vec<u32>, DeclineReason> {
         let n = self.members.len().saturating_mul(universe.len());
         if n > MAX_TABLE {
             return Err(unsupported(format!(
-                "a SYMMETRY of {} permutations of {} model values, too large a table to compile",
+                "a SYMMETRY of {} permutations of {} values, too large a table to compile",
                 self.members.len() + 1,
                 universe.len()
             )));
@@ -206,9 +236,9 @@ impl Group {
         let mut out = Vec::with_capacity(n);
         for k in 0..self.members.len() {
             for v in universe {
-                let Some(&j) = at.get(&self.atom(k, v)) else {
+                let Some(&j) = at.get(&self.image(k, v, tree)?) else {
                     return Err(unsupported(format!(
-                        "a SYMMETRY that maps {v} outside the model values the state holds"
+                        "a SYMMETRY that maps {v} outside the values the state holds"
                     )));
                 };
                 out.push(j as u32);

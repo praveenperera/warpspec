@@ -29,6 +29,8 @@ pub enum Source<'a> {
     Startup,
     /// Each is a member of the set `.0` written in `.1`, or a part of one
     MemberOf(&'a Expr, Env<'a>),
+    /// Each is a part of the value of `.0` written in `.1`
+    PartOf(&'a Expr, Env<'a>),
 }
 
 /// What a local name stands for

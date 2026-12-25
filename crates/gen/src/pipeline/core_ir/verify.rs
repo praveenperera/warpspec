@@ -14,6 +14,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_abi::{CHECK_EFFECT, FaultStage};
@@ -304,7 +305,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
 /// specialized for: the only form [`lower`](crate::pipeline::lower::lower) accepts
 pub struct VerifiedCore<'i, 's> {
     pub(crate) budget: warpspec_lir::budget::NodeBudget,
-    layout: Layout<'i, 's>,
+    layout: Rc<Layout<'i, 's>>,
     program: VerifiedProgram,
     registers: Registers,
 }
@@ -732,7 +733,7 @@ impl Verifier<'_> {
                             }
                             FoldPlan::Value { sort, seed, source } => {
                                 let found = v.operand(seed)?;
-                                if sorts::join(&found, sort) != *sort {
+                                if !fits(seed, sort) {
                                     return Err(CoreVerifyError::YieldSort {
                                         want: sort.clone(),
                                         found,
@@ -762,9 +763,9 @@ impl Verifier<'_> {
                     })?;
                     self.define(*acc, sort)?;
                 }
-                Stmt::Enabled { dst, search } => {
+                Stmt::Witness { dst, seek, search } => {
                     self.scoped(|v| v.action(search, Region::Witness))?;
-                    self.define(*dst, &Sort::Bool)?;
+                    self.define(*dst, &seek.sort())?;
                 }
             }
         }
@@ -813,7 +814,8 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
-            | CoreExpr::InternOp { .. } => false,
+            | CoreExpr::Convert { .. }
+            | CoreExpr::Arena { .. } => false,
         }
     }
 
@@ -909,30 +911,50 @@ impl Verifier<'_> {
         };
         let valid = match e {
             CoreExpr::Set(set) => {
-                let Sort::Set(member) = sort else {
-                    return Err(bad());
+                let whole = Sort::Dynamic;
+                let member = match sort {
+                    Sort::Set(member) if !sorts::has_dynamic(member) => &**member,
+                    // only its members, each whole, make a set of varying shape
+                    Sort::Dynamic
+                        if matches!(
+                            set.source,
+                            SetSource::Listed(_) | SetSource::Comprehension { .. }
+                        ) =>
+                    {
+                        &whole
+                    }
+                    Sort::Bottom
+                    | Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Model
+                    | Sort::Set(_)
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. }
+                    | Sort::Dynamic => return Err(bad()),
                 };
-                if sorts::has_dynamic(member) || set.capacity > i32::MAX as u32 {
+                if set.capacity > i32::MAX as u32 {
                     return Err(bad());
                 }
                 match &set.source {
                     SetSource::Listed(xs) => {
-                        xs.iter()
-                            .all(|v| sorts::join(member, &sorts::of(v)) == **member)
-                            && xs.len() <= set.capacity as usize
+                        xs.iter().all(|v| fits(v, member)) && xs.len() <= set.capacity as usize
                     }
-                    SetSource::Combine(_, a, b) => sorts::join(&elem(a)?, &elem(b)?) == **member,
+                    SetSource::Combine(_, a, b) => sorts::join(&elem(a)?, &elem(b)?) == *member,
                     SetSource::Power(x) => {
-                        sorts::of(x) == **member
-                            && matches!(**member, Sort::Set(_))
+                        sorts::of(x) == *member
+                            && matches!(member, Sort::Set(_))
                             && set.capacity > 0
                     }
                     SetSource::Flatten(x) => elem(x)? == *sort,
                     SetSource::Comprehension { kind, plan, body } => {
                         let want = match kind {
-                            Collect::Map => member.as_ref(),
+                            Collect::Map => member,
                             Collect::Filter => {
-                                if !matches!(plan.bounds.as_slice(), [b] if b.sort == **member) {
+                                if !matches!(plan.bounds.as_slice(), [b] if b.sort == *member) {
                                     return Err(bad());
                                 }
                                 &Sort::Bool
@@ -965,11 +987,10 @@ impl Verifier<'_> {
                     dom: Box::new(sorts::of_value(key)),
                     range: Box::new(sorts::of(value)),
                 };
-                if !matches!(sort, Sort::Function { .. })
-                    || sorts::has_dynamic(sort)
-                    || sorts::join(&sorts::of(base), sort) != *sort
-                    || sorts::join(&entry, sort) != *sort
-                {
+                let Sort::Function { range, .. } = sort else {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                };
+                if sorts::join(&entry, sort) != *sort || !fits(base, sort) || !fits(value, range) {
                     return Err(CoreVerifyError::InvalidMap(dst));
                 }
                 true
@@ -982,8 +1003,18 @@ impl Verifier<'_> {
             | CoreExpr::Select { .. }
             | CoreExpr::MakeSeq(_)
             | CoreExpr::MakeRecord(_)
-            | CoreExpr::Except { .. }
-            | CoreExpr::InternOp { .. } => true,
+            | CoreExpr::Except { .. } => true,
+            CoreExpr::Convert { value, site } => {
+                self.site(*site, r)?;
+                sorts::has_dynamic(sort) || sorts::has_dynamic(&sorts::of(value))
+            }
+            CoreExpr::Arena { op, args, site } => {
+                self.site(*site, r)?;
+                let (want, result) = op.sorts();
+                *sort == result
+                    && want.len() == args.len()
+                    && want.iter().zip(args).all(|(want, v)| fits(v, want))
+            }
         };
         valid.then_some(()).ok_or_else(bad)
     }
@@ -1006,7 +1037,8 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
-            | CoreExpr::InternOp { .. } => {}
+            | CoreExpr::Convert { .. }
+            | CoreExpr::Arena { .. } => {}
         }
         let mut res = Ok(());
         each_operand(e, &mut |v| {
@@ -1023,7 +1055,7 @@ impl Verifier<'_> {
         match &b.end {
             End::Yield(v) => {
                 let found = self.operand(v)?;
-                if sorts::join(&found, want) != *want {
+                if !fits(v, want) {
                     return Err(CoreVerifyError::YieldSort {
                         want: want.clone(),
                         found,
@@ -1066,6 +1098,7 @@ impl Verifier<'_> {
             };
             match self.operand(set)? {
                 Sort::Set(e) if *e == b.sort || *e == Sort::Bottom => {}
+                Sort::Dynamic if b.sort == Sort::Dynamic => {}
                 other @ Sort::Bottom
                 | other @ Sort::Bool
                 | other @ Sort::Int
@@ -1167,6 +1200,16 @@ impl Verifier<'_> {
     }
 }
 
+/// Whether a register of sort `want` holds `v` as it is: a value of varying shape is put in one
+/// only by a conversion, which a run stops at where it fails
+fn fits(v: &CoreVal, want: &Sort) -> bool {
+    let found = sorts::of(v);
+    let known = matches!(v, CoreVal::Static(_));
+    found == *want
+        || (sorts::join(&found, want) == *want
+            && (known || !sorts::has_dynamic(want) && !sorts::has_dynamic(&found)))
+}
+
 /// The sort the yields of `b` join to
 fn yielded_sort(b: &Block) -> Sort {
     match &b.end {
@@ -1209,7 +1252,8 @@ fn partial(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
-        | CoreExpr::InternOp { .. } => false,
+        | CoreExpr::Convert { .. }
+        | CoreExpr::Arena { .. } => false,
     }
 }
 
@@ -1265,6 +1309,7 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
-        | CoreExpr::InternOp { .. } => false,
+        | CoreExpr::Convert { .. }
+        | CoreExpr::Arena { .. } => false,
     }
 }

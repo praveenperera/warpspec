@@ -20,8 +20,10 @@ pub(crate) enum RecursionPlan {
     Shrinking { param: usize, by: Shrink },
     /// As [`Self::Shrinking`], and every call is the last thing its caller does
     Loop(LoopShape),
-    /// No argument is seen to shrink, so only arguments known at compile time unfold
-    General,
+    /// No argument is seen to shrink. A definition evaluated twice on the same arguments
+    /// never ends, so the values they may have bound its levels. Bit `i` of `kept` says that
+    /// every call passes the argument `i` on as it is
+    General { kept: u64 },
 }
 
 /// How an argument shrinks
@@ -49,9 +51,11 @@ impl RecursionPlan {
             Self::Shrinking { param, by } | Self::Loop(LoopShape { param, by }) => {
                 Some((param, by))
             }
-            Self::General => None,
+            Self::General { .. } => None,
         }
     }
+
+    const UNKNOWN: Self = Self::General { kept: 0 };
 }
 
 /// The plan of every recursive definition the program has
@@ -148,16 +152,16 @@ enum Itself {
 
 fn local(idx: usize, d: &LetDef) -> RecursionPlan {
     let Ok(idx) = u32::try_from(idx) else {
-        return RecursionPlan::General;
+        return RecursionPlan::UNKNOWN;
     };
     let function = d.params.is_empty();
     let itself = Itself::Let { idx, function };
     match &d.body.kind {
         ExprKind::FuncCons(binds, body) if function => match binds.as_slice() {
             [b] if !b.tuple => classify(itself, body, 1),
-            _ => RecursionPlan::General,
+            _ => RecursionPlan::UNKNOWN,
         },
-        _ if function => RecursionPlan::General,
+        _ if function => RecursionPlan::UNKNOWN,
         _ => classify(itself, &d.body, d.params.len()),
     }
 }
@@ -170,6 +174,8 @@ struct Calls<'p> {
     frames: Vec<Option<&'p LetGroup>>,
     /// How each argument shrinks in every call so far, none before the first
     shrinks: Option<Vec<Option<Shrink>>>,
+    /// The arguments every call so far passes on as they are, a bit for each
+    kept: u64,
     /// Every call so far is in tail position
     tail: bool,
 }
@@ -180,6 +186,7 @@ fn classify(itself: Itself, body: &Expr, params: usize) -> RecursionPlan {
         params,
         frames: Vec::new(),
         shrinks: None,
+        kept: u64::MAX,
         tail: true,
     };
     calls.visit(body, true);
@@ -187,7 +194,7 @@ fn classify(itself: Itself, body: &Expr, params: usize) -> RecursionPlan {
     match measure.filter_map(|(i, s)| Some((i, (*s)?))).next() {
         Some((param, by)) if calls.tail => RecursionPlan::Loop(LoopShape { param, by }),
         Some((param, by)) => RecursionPlan::Shrinking { param, by },
-        None => RecursionPlan::General,
+        None => RecursionPlan::General { kept: calls.kept },
     }
 }
 
@@ -218,6 +225,13 @@ impl<'p> Calls<'p> {
             let here: Vec<Option<Shrink>> = (0..self.params)
                 .map(|i| args.get(i).and_then(|a| self.shrink(a, i)))
                 .collect();
+            for i in 0..u64::BITS {
+                let same = (args.get(i as usize))
+                    .is_some_and(|a| self.is_param(a, i as usize, self.frames.len()));
+                if !same {
+                    self.kept &= !(1 << i);
+                }
+            }
             self.shrinks = Some(match self.shrinks.take() {
                 None => here,
                 Some(before) => (before.into_iter().zip(here))

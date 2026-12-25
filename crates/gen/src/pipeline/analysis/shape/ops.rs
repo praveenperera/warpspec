@@ -1,7 +1,7 @@
 //! What the pure operators give on shapes: every value the operator has on operands of these
 //! shapes, where it has one, is in the shape it gives
 
-use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, text};
+use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, joined, text};
 use warpspec_sema::hir::BuiltinId;
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
@@ -62,6 +62,11 @@ impl Shapes<'_> {
                 let f = self.open(*f);
                 let keys = match self.get(f).clone() {
                     Shape::Fun { keys, .. } => Some(keys.to_vec()),
+                    Shape::Map { keys, .. } => {
+                        let card = u32::try_from(keys.len()).ok();
+                        let elem = self.join_values(&keys);
+                        return self.set(elem, card);
+                    }
                     Shape::Tuple(xs) => (1i32..)
                         .take(xs.len())
                         .map(|i| Some(self.tree.int(i)))
@@ -126,7 +131,14 @@ impl Shapes<'_> {
                 self.int(Span { lo: Some(0), hi })
             }
             (B::Head, [x]) => self.run(*x).0,
-            (B::Tail | B::SubSeq, [x, ..]) => {
+            (B::Tail, [x]) => {
+                let (elem, len) = self.run(*x);
+                self.add(Shape::Seq {
+                    elem,
+                    len: len.map(|n| n.saturating_sub(1)),
+                })
+            }
+            (B::SubSeq, [x, ..]) => {
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq { elem, len })
             }
@@ -146,7 +158,37 @@ impl Shapes<'_> {
                     len: n.zip(m).and_then(|(n, m)| n.checked_add(m)),
                 })
             }
-            (B::Print, [_, v]) | (B::TlcEval, [v]) => *v,
+            (B::ColonGt, [k, v]) => {
+                let Some(keys) = self.list(*k, MAX_SET_BITS) else {
+                    return Shapes::DYNAMIC;
+                };
+                match keys.len() {
+                    1 => self.function(keys, vec![*v]),
+                    _ => self.map(keys, *v),
+                }
+            }
+            // the left function gives the value at a key both have
+            (B::AtAt, [f, g]) => {
+                let (Some(l), Some(r)) = (self.graph(*f), self.graph(*g)) else {
+                    return Shapes::DYNAMIC;
+                };
+                let keys = joined(l.keys.clone(), &r.keys);
+                if !(l.exact && r.exact) {
+                    let range = self.join(l.range, r.range);
+                    return self.map(keys, range);
+                }
+                let Some(keys) = self.sorted(keys) else {
+                    return Shapes::DYNAMIC;
+                };
+                let vals = keys.iter().map(|k| {
+                    let key = self.value(k.clone());
+                    self.apply(if l.keys.contains(k) { *f } else { *g }, key)
+                });
+                let vals = vals.collect();
+                self.function(keys, vals)
+            }
+            // the definition's own body gives a bag operation's result
+            (B::Print, [_, v]) | (B::TlcEval, [v]) | (B::BagMethod(_), [.., v]) => *v,
             (B::TlcGet, _) => self.int(Span::OPEN),
             (
                 B::Lt
@@ -176,6 +218,10 @@ impl Shapes<'_> {
         let f = self.open(f);
         let shape = match self.get(f).clone() {
             Shape::Fun { keys, range } => Shape::Fun {
+                keys,
+                range: self.join(range, new),
+            },
+            Shape::Map { keys, range } => Shape::Map {
                 keys,
                 range: self.join(range, new),
             },

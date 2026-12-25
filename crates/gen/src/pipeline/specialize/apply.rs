@@ -16,8 +16,8 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::sets::SetVal;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
-use crate::pipeline::analysis::{RecursionPlan, kept_domain};
-use crate::pipeline::core_ir::{CoreExpr, CoreUnOp, CoreVal, Sort};
+use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
+use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
 /// The constructor a function expression stands for
@@ -232,6 +232,14 @@ impl<'a> Spec<'a> {
                     self.check(ok, FaultCause::EvalError, wrong.into(), id)?;
                     Some(n)
                 }
+                CoreVal::Dynamic(_, Sort::Dynamic) => {
+                    let len =
+                        self.on_arena(ArenaOp::Len, [key.clone()], FaultCause::EvalError, id)?;
+                    let want = self.int(n)?;
+                    let ok = self.eq(len, want, id)?;
+                    self.check(ok, FaultCause::EvalError, wrong.into(), id)?;
+                    Some(n)
+                }
                 CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
             };
             if len != Some(n) {
@@ -329,18 +337,31 @@ impl<'a> Spec<'a> {
             };
         }
         let slots = env.as_ref().map(|f| f.slots.clone()).unwrap_or_default();
-        let Some((param, _)) = plan.measure() else {
-            // arguments known at compile time may still end it
-            if outer.is_some() {
+        let param = match plan {
+            RecursionPlan::Shrinking { param, .. }
+            | RecursionPlan::Loop(LoopShape { param, .. }) => param,
+            RecursionPlan::General { kept } => {
+                // arguments known at compile time may still end it
                 let mut known = false;
-                for slot in slots {
-                    known |= matches!(self.argument(slot, plan, st)?, Argument::Known);
+                let mut levels = Some(1u64);
+                for (i, slot) in slots.into_iter().enumerate() {
+                    match self.argument(slot, plan, st)? {
+                        Argument::Known => known = true,
+                        Argument::Stops => {}
+                        // the same at every level
+                        _ if i < 64 && kept >> i & 1 == 1 => {}
+                        Argument::Bounded(n) => {
+                            levels = levels.and_then(|m| m.checked_mul(n.into()));
+                        }
+                        Argument::Open => levels = None,
+                    }
                 }
-                if !known {
-                    return deep("a call whose arguments are all known only at run time");
-                }
+                return match levels {
+                    Some(n @ 2..) if n < u64::from(MAX_UNFOLD) => Ok(u32::try_from(n).ok()),
+                    _ if outer.is_none() || known => Ok(None),
+                    _ => deep("a call whose arguments are all known only at run time"),
+                };
             }
-            return Ok(None);
         };
         let Some(slot) = slots.into_iter().nth(param) else {
             return Ok(None);
@@ -358,7 +379,10 @@ impl<'a> Spec<'a> {
     fn argument(&mut self, slot: Bound<'a>, plan: RecursionPlan, st: &St) -> R<Argument> {
         let of = |s: &mut Self, v: &CoreVal| match v {
             CoreVal::Static(_) => Argument::Known,
-            CoreVal::Dynamic(..) => match s.levels(plan, v) {
+            CoreVal::Dynamic(..) => match match plan {
+                RecursionPlan::General { .. } => s.values(v).and_then(|n| u32::try_from(n).ok()),
+                RecursionPlan::Shrinking { .. } | RecursionPlan::Loop(_) => s.levels(plan, v),
+            } {
                 Some(n) => Argument::Bounded(n),
                 None => Argument::Open,
             },

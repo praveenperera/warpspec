@@ -559,7 +559,10 @@ fn compile(
 ) -> Result<Compiled, Decline> {
     let input = compiler_input(name, snapshot);
     let declined = |e: LowerError| match e {
-        LowerError::Declined(d) => Decline::from(&d),
+        LowerError::Declined(d) => {
+            eprintln!("{name}: {d}");
+            Decline::from(&d)
+        }
         LowerError::Internal(why) => panic!("{name}: a compiler defect: {why}"),
     };
     let package = pipeline::compile(&input, options).map_err(declined)?;
@@ -586,6 +589,13 @@ fn compile(
         snapshot: Arc::clone(snapshot),
         options,
     })
+}
+
+/// What a model's search found
+enum Searched {
+    Answered(bfs::Counts),
+    /// The arena left an operation unanswered, so the host withholds the verdict
+    Withheld(bfs::Counts),
 }
 
 /// A model the pipeline compiled, before and after optimization
@@ -645,7 +655,8 @@ impl Compiled {
     /// The engines agree, and Cranelift's search gives the reference's counts and verdict
     #[track_caller]
     fn agree(&self, reference: &Reference) {
-        self.engines_agree();
+        let reached = reference.counts.map_or(0, |(n, ..)| n as usize);
+        self.engines_agree_over(reached.max(STATE_LIMIT));
         self.answers(reference);
     }
 
@@ -739,20 +750,39 @@ impl Compiled {
 
     /// What the model's own search on Cranelift finds
     pub fn found(&self) -> bfs::Counts {
+        match self.searched() {
+            Searched::Answered(found) => found,
+            Searched::Withheld(found) => bfs::Counts {
+                stop: Some(FirstStop::Encoding),
+                ..found
+            },
+        }
+    }
+
+    fn searched(&self) -> Searched {
         let m = self.lir();
-        let (found, _) = with_runtime(m, |hosts| {
-            bfs::search(&CompiledModel::compile_in(m, hosts).expect("Cranelift compiles"))
-        });
-        found
+        with_runtime(m, |hosts| {
+            let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
+            let found = bfs::search(&jit);
+            let arena = hosts.arena.as_ref();
+            match arena.is_some_and(|a| a.unanswered().is_some()) {
+                true => Searched::Withheld(found),
+                false => Searched::Answered(found),
+            }
+        })
+        .0
     }
 
     /// Whether the model's own search stops where `reference` goes on, with no answer
     fn stopped(&self, reference: &Reference) -> bool {
-        let m = self.lir();
-        match self.found().stop {
+        let found = match self.searched() {
+            Searched::Answered(found) => found,
+            Searched::Withheld(_) => return true,
+        };
+        match found.stop {
             Some(FirstStop::Encoding) => reference.end != End::NextError,
             Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
-                code & m.meta.inv_overflow != 0
+                code & self.lir().meta.inv_overflow != 0
             }
             None | Some(FirstStop::Deadlock) => false,
         }

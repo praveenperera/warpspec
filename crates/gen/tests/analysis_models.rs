@@ -143,9 +143,12 @@ fn a_run_that_reaches_a_trap_stops_without_an_answer() {
         .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::SetCharge));
     let tuples = "EXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y \\in {<<1>>, <<1, 2>>}\n\
                   Next == x' = 1 - x /\\ UNCHANGED y\nInv == x = 0 \\/ y \\notin {{1}}";
-    Case::new("ReachMixed", tuples, cfg).stops(
+    Case::new("ReachMixed", tuples, cfg).compiles(invariant_error("Inv"), (3, 3, 2));
+    let mixed_sub = "EXTENDS Integers\nVARIABLE x\nInit == x = 0\n\
+                     Next == x' = 1 - x\nInv == x = 0 \\/ (x \\subseteq {1})";
+    Case::new("ReachMixedSubset", mixed_sub, cfg).stops(
         invariant_error("Inv"),
-        Some((3, 3, 2)),
+        Some((2, 2, 2)),
         Some(TrapReason::MixedKinds),
     );
     let interval = "EXTENDS Integers, FiniteSets\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\n\

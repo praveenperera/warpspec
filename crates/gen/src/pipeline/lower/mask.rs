@@ -269,11 +269,27 @@ impl Rep {
             }
             Rep::Fun(k, r) => {
                 let first = part(Leaf::Bits)?;
-                run(r, u.keys(*k).len(), first, part)
+                let n = u.keys(*k).len();
+                if n == 0 {
+                    Ok(StagedVal::tuple(vec![
+                        first,
+                        StagedVal::fill(r.zero(u)?, 1),
+                    ]))
+                } else {
+                    run(r, n, first, part)
+                }
             }
             Rep::Members(e, cap) | Rep::Seq(e, cap) => {
                 let first = part(Leaf::Bits)?;
-                run(e, *cap as usize, first, part)
+                let n = *cap as usize;
+                if n == 0 {
+                    Ok(StagedVal::tuple(vec![
+                        first,
+                        StagedVal::fill(e.zero(u)?, 1),
+                    ]))
+                } else {
+                    run(e, n, first, part)
+                }
             }
         }
     }
@@ -706,7 +722,7 @@ impl Universe {
         let at = b.let_val("at", u64v(0))?;
         b.for_range_val("i", u64v(0), u64v(self.len() as u64), |b, i| {
             let member = self.member(b, &i, u)?;
-            let same = super::state::eq(b, &self.rep, &member, &x, u)?;
+            let same = super::compare::eq(b, &self.rep, &member, &x, u)?;
             b.if_then(same, |b| {
                 b.assign_local(&found, StagedVal::bool(true))?;
                 b.assign_local(&at, i)?;

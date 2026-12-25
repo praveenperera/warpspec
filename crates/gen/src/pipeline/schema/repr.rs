@@ -15,6 +15,7 @@ use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, Tree};
 
 use crate::pipeline::analysis::MAX_SET_BITS;
+use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
     Bounds, CompileOptions, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
 };
@@ -51,6 +52,38 @@ impl VarRepr {
             | Self::Seq { elem, .. } => elem.uses_intern(),
             Self::Bool | Self::Int { .. } | Self::Enum { .. } | Self::BitSet { .. } => false,
         }
+    }
+}
+
+impl VarRepr {
+    /// Whether some member of `group` may change a value stored so
+    pub(super) fn moved(&self, group: &Group) -> bool {
+        match self {
+            Self::Bool | Self::Int { .. } => false,
+            Self::Interned => true,
+            Self::Enum { values: vs, .. } | Self::BitSet { universe: vs, .. } => group.moves(vs),
+            Self::Function { keys: vs, range }
+            | Self::Map {
+                universe: vs,
+                range,
+            } => group.moves(vs) || range.moved(group),
+            Self::SparseSet { elem, .. } | Self::Seq { elem, .. } => elem.moved(group),
+            Self::Tuple(xs) => xs.iter().any(|x| x.moved(group)),
+            Self::Record(fs) => fs.iter().any(|(_, x)| x.moved(group)),
+        }
+    }
+}
+
+/// Whether some value within `bounds` is a function whose domain changes. A VIEW holds none: its
+/// key hashes a value's structure, and such a function is a sequence, a record or neither by the
+/// domain it has at the time
+pub(super) fn holds_map(bounds: &Bounds) -> bool {
+    match bounds {
+        Bounds::Map { .. } => true,
+        Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => holds_map(elem),
+        Bounds::Tuple(parts) => parts.iter().any(holds_map),
+        Bounds::Record(fields) => fields.values().any(holds_map),
+        Bounds::None | Bounds::IntRange { .. } | Bounds::FiniteDomain(_) | Bounds::Dynamic => false,
     }
 }
 

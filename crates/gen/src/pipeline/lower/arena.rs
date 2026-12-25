@@ -60,6 +60,11 @@ impl Seed {
         self.push(op)
     }
 
+    /// The id the arena knows the record field `name` by
+    pub(super) fn field(&mut self, name: &str) -> Rt<u32> {
+        self.push(SeedOp::Field(name.into()))
+    }
+
     pub(super) fn descriptor(&self) -> Intern {
         let (seed, seed_strs) = encode_seed(&self.ops);
         Intern {

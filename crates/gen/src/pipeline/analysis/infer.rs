@@ -21,6 +21,7 @@ use super::search::{Capture, SearchPlan};
 use super::shape::{MAX_SET_BITS, Shape, ShapeId, Shapes, Span};
 use super::{FoldMethod, LayoutHints};
 use crate::pipeline::control::{Halt, Polling};
+use crate::pipeline::symmetry::Group;
 
 /// Rounds over Next before a growing range is moved out to a constant the model names
 const EXACT_ROUNDS: usize = 4;
@@ -112,6 +113,7 @@ const ROOT: EnvId = EnvId(0);
 pub(super) fn infer<'a>(
     input: &'a CompilerInput<'a>,
     search: &SearchPlan<'a>,
+    symmetry: Option<&Group>,
     control: Polling<'_>,
 ) -> Result<LayoutHints<'a>, Halt> {
     let mut run = Infer {
@@ -131,12 +133,27 @@ pub(super) fn infer<'a>(
         depth: 0,
         steps: steps(input),
     };
-    let vars = run.search(search);
+    let states = run.search(search);
+    let mut vars = run.parts(states);
+    if let Some(group) = symmetry {
+        vars = vars.into_iter().map(|v| run.s.closed(v, group)).collect();
+    }
+    let states = run.state(vars.clone());
+    let view = input.plan.view.as_ref().map(|view| {
+        let read = Cx {
+            env: ROOT,
+            now: states,
+            next: states,
+            init: false,
+        };
+        run.eval(view, read)
+    });
     match run.halted {
         Some(halt) => Err(halt),
         None => Ok(LayoutHints {
             shapes: run.s,
             vars,
+            view,
         }),
     }
 }
@@ -166,7 +183,8 @@ fn steps(input: &CompilerInput<'_>) -> Vec<i64> {
 }
 
 impl<'a> Infer<'a, '_> {
-    fn search(&mut self, search: &SearchPlan<'a>) -> Vec<ShapeId> {
+    /// Every state the search generates
+    fn search(&mut self, search: &SearchPlan<'a>) -> ShapeId {
         let vars = self.input.program.vars.len();
         let none = self.state(vec![Shapes::BOTTOM; vars]);
         let start = Cx {
@@ -202,7 +220,7 @@ impl<'a> Infer<'a, '_> {
             }
             kept = narrowed;
         }
-        self.parts(all)
+        all
     }
 
     fn round(&mut self, actions: &[(&'a Expr, EnvId)], now: ShapeId, none: ShapeId) -> ShapeId {
@@ -641,10 +659,11 @@ impl<'a> Infer<'a, '_> {
                 let (d, r) = (self.eval(d, cx), self.eval(r, cx));
                 let r = self.s.elem(r);
                 let f = match self.members(d) {
-                    Some(keys) => {
+                    Some(keys) if self.s.known(d).is_some() => {
                         let vals = vec![r; keys.len()];
                         self.s.function(keys, vals)
                     }
+                    Some(keys) => self.s.map(keys, r),
                     None => Shapes::DYNAMIC,
                 };
                 self.s.set(f, None)
@@ -771,6 +790,9 @@ impl<'a> Infer<'a, '_> {
         let mut known = true;
         for x in xs {
             let v = self.eval(x, cx);
+            if !self.s.may_be_bool(v) {
+                return Shapes::BOTTOM;
+            }
             match self.s.truth(v) {
                 Some(b) if b != and => return self.s.bool(b),
                 Some(_) => {}
@@ -958,11 +980,16 @@ impl<'a> Infer<'a, '_> {
                 len: len.map(|n| u32::try_from(n.max(0)).unwrap_or(u32::MAX)),
             });
         }
+        let fixed = binds.iter().all(|b| {
+            let set = self.eval(&b.set, cx);
+            self.s.known(set).is_some()
+        });
         match self.keys(binds, cx) {
-            Some(keys) => {
+            Some(keys) if fixed => {
                 let vals = vec![val; keys.len()];
                 self.s.function(keys, vals)
             }
+            Some(keys) => self.s.map(keys, val),
             None => Shapes::DYNAMIC,
         }
     }
@@ -1107,7 +1134,7 @@ impl<'a> Infer<'a, '_> {
         let over = self.s.open(*over);
         let item = match self.s.get(over).clone() {
             Shape::Set { elem, .. } => elem,
-            Shape::Fun { range, .. } => range,
+            Shape::Fun { range, .. } | Shape::Map { range, .. } => range,
             _ => self.s.run(over).0,
         };
         let mut acc = *base;
@@ -1544,6 +1571,7 @@ impl<'a> Infer<'a, '_> {
             ExprKind::Primed(v) if !cx.init => Some(*v),
             ExprKind::Prime(x) if !cx.init => self.target(x, Cx { init: true, ..cx }, depth + 1),
             ExprKind::Label(x) => self.target(x, cx, depth + 1),
+            ExprKind::Fresh(f) => self.target(&f.sub, cx, depth + 1),
             ExprKind::Let(g, body) => {
                 let env = self.let_frame(g, cx.env);
                 self.target(body, Cx { env, ..cx }, depth + 1)
@@ -1574,6 +1602,7 @@ impl<'a> Infer<'a, '_> {
         }
         let env = match &x.kind {
             ExprKind::Label(y) => return self.unchanged(y, cx, depth + 1),
+            ExprKind::Fresh(f) => return self.unchanged(&f.sub, cx, depth + 1),
             ExprKind::Var(v) => {
                 let held = self.var(cx.now, *v);
                 return match self.var(cx.next, *v) == Shapes::BOTTOM {

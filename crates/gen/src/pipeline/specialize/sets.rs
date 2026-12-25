@@ -30,8 +30,9 @@ use warpspec_value::canon::{
 use super::builtin::holds_set;
 use super::env::{Bound, Callable, Env, Source, let_frame, lookup, push, push_from};
 use super::value::Demand;
+use super::varying::varies;
 use super::{
-    Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, static_int,
+    Halt, MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, static_int,
     too_large, unsupported,
 };
 use crate::pipeline::analysis::{
@@ -39,10 +40,13 @@ use crate::pipeline::analysis::{
     ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
 };
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, End, IterPlan,
-    SetExpr, SetOp, SetSource, Sort, Stmt,
+    ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, End,
+    FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
+
+/// Most members a register has room for of a set no stored form bounds
+const UNSIZED_ROOM: u32 = 64;
 
 /// The members `x' \in S` assigns, in TLC's order
 pub(super) enum Stream {
@@ -79,6 +83,10 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         push(self, Vec::new())
     }
 
+    fn updated(&self, e: &'a Expr, at: &Self) -> Self {
+        push_from(self, Vec::new(), Source::PartOf(e, at.clone()))
+    }
+
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
         match lookup(self, slot)? {
             (Bound::Lazy(x, xenv), _) => Some((x, xenv)),
@@ -103,6 +111,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         match at.as_ref().map(|f| &f.from) {
             Some(Source::Startup) => Origin::Settled,
             Some(Source::MemberOf(set, env)) => Origin::MemberOf(set, env.clone()),
+            Some(Source::PartOf(x, env)) => Origin::PartOf(x, env.clone()),
             Some(Source::Unknown) | None => Origin::Unknown,
         }
     }
@@ -261,6 +270,7 @@ impl<'a> Spec<'a> {
                 Ok(v)
             }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
             }
@@ -388,7 +398,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Runs `f`, which walks a set in canonical order. Where TLC is not `known` to walk it in
-    /// that order, the walk has to show nothing of its order
+    /// that order, an error in the walk stops the run: TLC may meet another first, or none
     pub(super) fn order_free<T>(
         &mut self,
         known: bool,
@@ -399,22 +409,19 @@ impl<'a> Spec<'a> {
             return f(self);
         }
         self.open();
-        let r = f(self);
+        let r = self.raising(Raising::Unordered, f);
         let stmts = self.close();
-        match r {
-            Ok(v) if !self.b.shows(&stmts) => {
-                stmts.into_iter().for_each(|s| self.b.push(s));
-                Ok(v)
-            }
-            Ok(_) | Err(Halt::Fails(_)) => Err(Halt::from(DeclineReason::IdentitySensitive {
+        let v = r?;
+        if stmts_need_runtime(&stmts) {
+            return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: id,
-                why: "a test that can fail on the members of a set whose order the syntax does \
-                      not tell"
+                why: "a runtime call in a walk of a set whose order the syntax does not tell"
                     .into(),
-            })),
-            Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => Err(h),
+            }));
         }
+        stmts.into_iter().for_each(|s| self.b.push(s));
+        Ok(v)
     }
 
     /// How many members TLC may list to walk the contexts of `binds` over `sets`
@@ -423,18 +430,21 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         sets: &[CoreVal],
         env: &Env<'a>,
-    ) -> Option<u64> {
-        let mut n = 1u64;
+        id: Option<ExprId>,
+    ) -> R<Option<u64>> {
+        let mut n = Some(1u64);
         for (b, set) in binds.iter().zip(sets) {
-            let most = u64::from(self.most(set)?);
+            let Some(most) = self.listed_most(set, id)? else {
+                return Ok(None);
+            };
             // a set TLC keeps may list repeats, no more than its parts listed
             let most = match self.form(&b.set, env).lists_canonically() {
                 true => most,
                 false => most.max(self.entries),
             };
-            n = n.checked_mul(most)?;
+            n = n.and_then(|n| n.checked_mul(most));
         }
-        Some(n)
+        Ok(n)
     }
 
     /// The members `x' \in e` assigns, in TLC's order
@@ -890,8 +900,12 @@ impl<'a> Spec<'a> {
                 self.capacity(shape)
             }
         };
-        let Some(capacity) = capacity else {
-            return too_large("a set no stored form bounds", None, id);
+        let capacity = match capacity {
+            Some(capacity) => capacity,
+            // the arena lists as many as there are
+            None if sort == Sort::Dynamic => 0,
+            None if self.has_arena() => UNSIZED_ROOM,
+            None => return too_large("a set no stored form bounds", None, id),
         };
         if capacity as usize > MAX_UNROLL {
             return too_large("a set temporary", Some(capacity as usize), id);
@@ -916,13 +930,20 @@ impl<'a> Spec<'a> {
             let inner = s.bind_members(binds, members, env, id)?;
             match kind {
                 Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
-                Collect::Map => s.value(body, &inner, st),
+                Collect::Map => {
+                    let v = s.value(body, &inner, st)?;
+                    Ok(match s.needs_arena(&[&v]) {
+                        true => s.whole(v, id),
+                        false => v,
+                    })
+                }
             }
         };
         let body = self.looped(|s| s.block(|s| body_in(s, members)))?;
         let elem = match kind {
             Collect::Filter => plan.bounds[0].sort.clone(),
             Collect::Map => match &body.end {
+                End::Yield(v) if varies(v) => Sort::Dynamic,
                 End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
                 End::If { .. } | End::Raise(_) => {
                     return unsupported("a set map without a returning body");
@@ -931,7 +952,7 @@ impl<'a> Spec<'a> {
         };
         let set = self.produce(
             SetSource::Comprehension { kind, plan, body },
-            Sort::Set(Box::new(elem.clone())),
+            sorts::set(elem.clone()),
             id,
         )?;
         if let (Collect::Filter, Some(base), CoreVal::Dynamic(t, _)) = (kind, filtered, &set) {
@@ -1018,6 +1039,15 @@ impl<'a> Spec<'a> {
             return self.subseteq(left, v.clone(), id);
         }
         match self.enumerable(left, id)? {
+            CoreVal::Static(s) if self.raising == Raising::Unordered => {
+                // a member TLC may test before one outside has to be tested too
+                let mut ok = self.bool(true);
+                for x in self.set_members(&s, id)? {
+                    let inside = self.member(CoreVal::Static(x.clone()), target, st, id)?;
+                    ok = self.connect(true, ok, inside);
+                }
+                Ok(ok)
+            }
             CoreVal::Static(s) => {
                 let mut ok = self.bool(true);
                 for x in self.set_members(&s, id)? {
@@ -1033,9 +1063,26 @@ impl<'a> Spec<'a> {
                     bounds: vec![bound],
                 };
                 let acc = self.b.fresh_temp(Sort::Bool);
+                let inside = CoreVal::Dynamic(acc, Sort::Bool);
+                if self.raising == Raising::Unordered {
+                    // a member TLC may test before one outside has to be tested too
+                    let body = self.looped(|s| {
+                        s.block(|s| {
+                            let x = s.member(x, target, st, id)?;
+                            Ok(s.connect(true, inside.clone(), x))
+                        })
+                    })?;
+                    let plan = FoldPlan::Value {
+                        sort: Sort::Bool,
+                        seed: self.bool(true),
+                        source: FoldSource::Members(plan),
+                    };
+                    self.b.push(Stmt::Fold { acc, plan, body });
+                    return Ok(inside);
+                }
                 let body = self.looped(|s| s.block(|s| s.member(x, target, st, id)))?;
                 self.b.push(Stmt::quantifier(acc, true, plan, body));
-                Ok(CoreVal::Dynamic(acc, Sort::Bool))
+                Ok(inside)
             }
         }
     }
@@ -1062,6 +1109,7 @@ impl<'a> Spec<'a> {
                 self.produce(SetSource::Power(v), sort, id)
                     .map(Stream::Dynamic)
             }
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id).map(Stream::Dynamic),
             CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
         }
     }
@@ -1195,7 +1243,9 @@ impl<'a> Spec<'a> {
                     if values.iter().all(|v| matches!(v, CoreVal::Static(_))) {
                         SetVal::Value(self.make_set(values, Some(r.id()))?)
                     } else {
-                        self.member_sort(&values, Some(r.id()))?;
+                        if !self.needs_arena(&values.iter().collect::<Vec<_>>()) {
+                            self.member_sort(&values, Some(r.id()))?;
+                        }
                         SetVal::Listed(values)
                     }
                 } else {
@@ -1321,6 +1371,11 @@ impl<'a> Spec<'a> {
                 }
                 Ok(found)
             }
+            SetVal::Nat | SetVal::Int if varies(&x) => self.unless_model(&x.clone(), id, |sp| {
+                let label = "Attempted to check if a value that is no integer is in Nat or Int";
+                let x = sp.of_kind(x, Sort::Int, (FaultCause::ModuleError, label.into()), id);
+                sp.member(x, s, st, id)
+            }),
             SetVal::Nat | SetVal::Int => {
                 let Some(i) = self.int_member(&x, FaultCause::ModuleError, id)? else {
                     return Ok(self.bool(false));
@@ -1347,6 +1402,17 @@ impl<'a> Spec<'a> {
             SetVal::Interval(lo, hi) => {
                 // TLC's IntervalValue.member returns FALSE for any value when hi < lo
                 let non_empty = self.compare(CoreBinOp::Le, lo.clone(), hi.clone(), id)?;
+                if varies(&x) {
+                    return self.short(true, non_empty, |sp| {
+                        sp.unless_model(&x.clone(), id, |sp| {
+                            let label =
+                                "Attempted to check if a value that is no integer is in an interval";
+                            let error = (FaultCause::EvalError, label.into());
+                            let x = sp.of_kind(x, Sort::Int, error, id);
+                            sp.member(x, s, st, id)
+                        })
+                    });
+                }
                 self.short(true, non_empty, |s| {
                     let Some(i) = s.int_member(&x, FaultCause::EvalError, id)? else {
                         return Ok(s.bool(false));
@@ -1366,6 +1432,10 @@ impl<'a> Spec<'a> {
                         ok = self.short(true, ok, |s| s.member(x, base, st, id))?;
                     }
                     return Ok(ok);
+                }
+                if varies(&x) && sorts::of(&x) == Sort::Dynamic {
+                    // a model value or string is no sequence, which TLC answers in ways of its own
+                    return self.raising(self.raising.entry(), |s| s.whole_seq(x, base, st, id));
                 }
                 if !matches!(sorts::of(&x), Sort::Seq(_)) {
                     return unsupported("a Seq membership test on a value without a sequence sort");
@@ -1391,7 +1461,9 @@ impl<'a> Spec<'a> {
                     format!("Attempted to check if the value {c} is in a powerset"),
                     id,
                 ),
-                (_, Sort::Set(_)) | (CoreVal::Static(_), _) => self.all_members(x, base, st, id),
+                (_, Sort::Set(_) | Sort::Dynamic) | (CoreVal::Static(_), _) => {
+                    self.all_members(x, base, st, id)
+                }
                 (CoreVal::Dynamic(..), _) => {
                     unsupported("membership in a powerset of a value that may be no set")
                 }
@@ -1415,21 +1487,35 @@ impl<'a> Spec<'a> {
                         return unsupported("a function set over a domain TLC keeps lazily");
                     }
                 };
-                let CoreVal::Static(dom_c) = &dom else {
-                    return unsupported("a function set over a domain known only at run time");
+                let keys = match &dom {
+                    CoreVal::Static(c) => match members(c) {
+                        Some(keys) => Some(keys),
+                        None => {
+                            return self.fail(
+                                FaultCause::EvalError,
+                                format!("the domain {c} of a function set is no set"),
+                                id,
+                            );
+                        }
+                    },
+                    CoreVal::Dynamic(..) => None,
                 };
-                let Some(keys) = members(dom_c) else {
-                    return self.fail(
-                        FaultCause::EvalError,
-                        format!("the domain {dom_c} of a function set is no set"),
-                        id,
-                    );
-                };
+                if matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic)) {
+                    return self.unless_model(&x, id, |s| {
+                        let have = s.domain(x.clone(), id)?;
+                        let same = s.eq(have, dom.clone(), id)?;
+                        s.short(true, same, |s| s.ranged(&x, keys, dom.clone(), r, st, id))
+                    });
+                }
                 if !self.function_like(&x, id)? {
                     return Ok(self.bool(false));
                 }
                 let have = self.domain(x.clone(), id)?;
                 let dom_ok = self.eq(have, dom.clone(), id)?;
+                let Some(keys) = keys else {
+                    return self
+                        .short(true, dom_ok, |s| s.ranged(&x, None, dom.clone(), r, st, id));
+                };
                 self.short(true, dom_ok, |s| {
                     let mut acc = s.bool(true);
                     for k in keys {
@@ -1450,6 +1536,9 @@ impl<'a> Spec<'a> {
                 Ok(ok)
             }
             SetVal::RecordSet(product) => {
+                if matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic)) {
+                    return self.unless_model(&x, id, |s| s.whole_record(&x, product, st, id));
+                }
                 if !self.function_like(&x, id)? {
                     return Ok(self.bool(false));
                 }
@@ -1469,7 +1558,7 @@ impl<'a> Spec<'a> {
             }
             SetVal::Product(factors) => match (&x, sorts::of(&x)) {
                 (CoreVal::Static(c), _) => match c.node() {
-                    Node::Model(_) => match model_member(&x, self.typed_models) {
+                    Node::Model(_) => match model_member(&x, self.types.typed()) {
                         Some(false) => Ok(self.bool(false)),
                         Some(true) | None => self.model_fault(&x, id),
                     },
@@ -1526,7 +1615,7 @@ impl<'a> Spec<'a> {
                 (CoreVal::Dynamic(..), Sort::Seq(_)) => {
                     let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, x.clone()), Sort::Int);
                     let want = CoreVal::Static(self.tree.int(factors.len() as i32));
-                    let same = self.compare(CoreBinOp::Eq, len, want, id)?;
+                    let same = self.eq(len, want, id)?;
                     self.short(true, same, |s| {
                         let mut acc = s.bool(true);
                         for (i, f) in factors.iter().enumerate() {
@@ -1539,10 +1628,30 @@ impl<'a> Spec<'a> {
                         Ok(acc)
                     })
                 }
-                (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.typed_models) {
+                (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.types.typed()) {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
                 },
+                (CoreVal::Dynamic(..), Sort::Dynamic) if self.has_arena() => {
+                    self.unless_model(&x, id, |s| {
+                        s.raising(s.raising.entry(), |s| {
+                            let len = s.length(&x, id)?;
+                            let want = s.int(factors.len())?;
+                            let same = s.eq(len, want, id)?;
+                            s.short(true, same, |s| {
+                                let mut acc = s.bool(true);
+                                for (i, f) in factors.iter().enumerate() {
+                                    let at = s.int(i + 1)?;
+                                    acc = s.short(true, acc, |s| {
+                                        let part = s.apply(x.clone(), at, id)?;
+                                        s.member(part, f, st, id)
+                                    })?;
+                                }
+                                Ok(acc)
+                            })
+                        })
+                    })
+                }
                 (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => {
                     unsupported("membership of a function or dynamic value in a Cartesian product")
                 }
@@ -1569,6 +1678,112 @@ impl<'a> Spec<'a> {
                 })
             }
         }
+    }
+
+    /// Whether every element of the sequence `x`, held whole, is in `base`
+    fn whole_seq(
+        &mut self,
+        x: CoreVal,
+        base: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let (lo, hi) = (self.int(1)?, self.length(&x, id)?);
+        self.every(Domain::Interval { lo, hi }, |s, i| {
+            let v = s.apply(x.clone(), i, id)?;
+            s.member(v, base, st, id)
+        })
+    }
+
+    /// Whether `test` holds of every member of `domain`, tested in order up to one it fails
+    fn every(
+        &mut self,
+        domain: Domain,
+        test: impl FnOnce(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let (bound, x) = self.bound(domain);
+        let bounds = vec![bound];
+        let acc = self.b.fresh_temp(Sort::Bool);
+        let body = self.looped(|s| s.block(|s| test(s, x)))?;
+        self.b
+            .push(Stmt::quantifier(acc, true, IterPlan { bounds }, body));
+        Ok(CoreVal::Dynamic(acc, Sort::Bool))
+    }
+
+    /// Whether the value of `x` at every key of its domain `dom`, listed in `keys` where they
+    /// are known, is in `range`
+    fn ranged(
+        &mut self,
+        x: &CoreVal,
+        keys: Option<Vec<CanonValue>>,
+        dom: CoreVal,
+        range: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Some(keys) = keys else {
+            return self.every(Domain::Set(dom), |s, k| {
+                let v = s.apply(x.clone(), k, id)?;
+                s.member(v, range, st, id)
+            });
+        };
+        let mut acc = self.bool(true);
+        for k in keys {
+            acc = self.short(true, acc, |s| {
+                let v = s.apply(x.clone(), CoreVal::Static(k), id)?;
+                s.member(v, range, st, id)
+            })?;
+        }
+        Ok(acc)
+    }
+
+    /// Whether the value `x` held whole is in the record set `product`. TLC walks the fields in
+    /// order until the names part, so a record of other names fails no test of a field both
+    /// have, whose errors stop the run
+    fn whole_record(
+        &mut self,
+        x: &CoreVal,
+        product: &SetVals<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let fields: Vec<_> = product.iter().map(|(n, s)| (n.clone(), s)).collect();
+        let keys = fields
+            .iter()
+            .map(|(n, _)| self.tree.str(n.clone()))
+            .collect::<Result<Vec<_>, _>>();
+        let keys = self.op(keys, FaultCause::EvalError, id)?;
+        let names = self.op(self.tree.set(keys.clone()), FaultCause::EvalError, id)?;
+        let have = self.on_arena_or_trap(ArenaOp::Domain, [x.clone()], id)?;
+        let names = [have.clone(), CoreVal::Static(names)];
+        let here = self.on_arena_or_trap(ArenaOp::Eq, names, id)?;
+        self.cond(
+            here,
+            |s| {
+                let mut acc = s.bool(true);
+                for (key, (_, want)) in keys.iter().zip(&fields) {
+                    acc = s.short(true, acc, |s| {
+                        let v = s.apply(x.clone(), CoreVal::Static(key.clone()), id)?;
+                        s.member(v, want, st, id)
+                    })?;
+                }
+                Ok(acc)
+            },
+            |s| {
+                s.raising(s.raising.entry(), |s| {
+                    for (key, (_, want)) in keys.iter().zip(&fields) {
+                        let key = CoreVal::Static(key.clone());
+                        let pair = [key.clone(), have.clone()];
+                        let held = s.on_arena(ArenaOp::In, pair, FaultCause::EvalError, id)?;
+                        s.short(true, held, |s| {
+                            let v = s.apply(x.clone(), key, id)?;
+                            s.member(v, want, st, id)
+                        })?;
+                    }
+                    Ok(s.bool(false))
+                })
+            },
+        )
     }
 
     /// Whether the record `x`, whose domain `have` is one of `rows`, is in the record set
@@ -1693,7 +1908,7 @@ impl<'a> Spec<'a> {
             | Sort::Variants(_)
             | Sort::Record(_)
             | Sort::Function { .. } => Ok(true),
-            Sort::Model => match model_member(x, self.typed_models) {
+            Sort::Model => match model_member(x, self.types.typed()) {
                 Some(false) => Ok(false),
                 Some(true) | None => self.model_fault(x, id),
             },
@@ -1719,7 +1934,7 @@ impl<'a> Spec<'a> {
     ) -> R<Option<CoreVal>> {
         match sorts::of(x) {
             Sort::Int => Ok(Some(x.clone())),
-            Sort::Model => match model_member(x, self.typed_models) {
+            Sort::Model => match model_member(x, self.types.typed()) {
                 Some(false) => Ok(None),
                 Some(true) | None => self.model_fault(x, id),
             },
@@ -1774,7 +1989,8 @@ impl<'a> Spec<'a> {
         self.binds_tuples(std::slice::from_ref(b), env)?;
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
-        let listed = self.listed_contexts(std::slice::from_ref(b), std::slice::from_ref(&set), env);
+        let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
+        let listed = self.listed_contexts(one, sets, env, id)?;
         self.lists(listed, id)?;
         let CoreVal::Static(set) = set else {
             return self.collect_set(

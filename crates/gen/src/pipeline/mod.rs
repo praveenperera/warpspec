@@ -51,9 +51,12 @@ pub use types::{
     Trap, TrapReason, VarLayout, VarRepr, Width,
 };
 
+use std::rc::Rc;
+
 use analysis::PipelineFacts;
 use control::{CompileControl, ControlledError, PollState, Polling, Unbounded};
-use lower::LowerError;
+use lower::{LowerError, Weight};
+use schema::Layout;
 use warpspec_lir::{Blocker, Dialect, GpuModule, RunnableGpu, VerdictReady};
 use warpspec_sema::startup::CompilerInput;
 
@@ -75,7 +78,7 @@ pub fn compile_under(
 ) -> Result<CompiledPackage, ControlledError> {
     let state = PollState::default();
     let control = Polling::new(control, &state);
-    package(analysis::analyze(input, options, control)?, control)
+    package(analysis::analyze_under(input, options, control)?, control)
 }
 
 /// The passes after the analysis, whose first decline is the check's
@@ -84,8 +87,31 @@ fn package(
     control: Polling<'_>,
 ) -> Result<CompiledPackage, ControlledError> {
     control.check()?;
-    let layout = schema::infer_schema(facts)?;
-    let specialized = specialize::specialize(layout, control)?;
+    let layout = Rc::new(schema::infer_schema(facts)?);
+    let (package, weight) = specialize::unrolled(
+        |unroll| written(layout.clone(), unroll, control),
+        |(_, weight)| weight.light(),
+        |(_, weight), (_, least)| weight.under(*least),
+    )?;
+    if weight.heavy() {
+        return Err(DeclineReason::UnsupportedFeature {
+            why: "a function too large to compile in the memory a check may take".into(),
+        }
+        .into());
+    }
+    Ok(package)
+}
+
+/// The package of `layout` with quantifiers unrolled up to `unroll` contexts, and the most
+/// one was
+fn written(
+    layout: Rc<Layout<'_, '_>>,
+    unroll: usize,
+    control: Polling<'_>,
+) -> Result<((CompiledPackage, Weight), usize), ControlledError> {
+    control.check()?;
+    let specialized = specialize::specialize_under(layout, unroll, control)?;
+    let contexts = specialized.unrolled();
     // a run would report the error, but the interpreter owns what TLC shows of it
     if core_ir::init_only_fails(&specialized.program().init)? {
         return Err(DeclineReason::InitialEvaluation.into());
@@ -94,7 +120,7 @@ fn package(
     let core =
         core_ir::verify_core(specialized).map_err(|e| LowerError::Internal(format!("{e:?}")))?;
     control.check()?;
-    lower::lower(core, control)
+    Ok((lower::lower_under(&core, control)?, contexts))
 }
 
 impl CompiledPackage {

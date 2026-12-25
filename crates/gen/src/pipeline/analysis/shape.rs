@@ -7,8 +7,9 @@
 //! proven and nothing after the layout may read it
 
 mod ops;
+mod orbit;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, OpError, Tree, ops as canon};
@@ -23,8 +24,25 @@ pub(crate) const MAX_SET_BITS: usize = 4096;
 /// is more likely a value than a size, and room for that many members makes a state too wide
 const STEP_SIZE: u32 = 256;
 
+/// Most keys a map's register tells the presence of
+const MAX_MAP_KEYS: usize = 64;
+
+/// Most bits of one packed leaf
+const LEAF_BITS: usize = 64;
+
 /// Most record rows a shape keeps apart
 const MAX_ROWS: usize = 64;
+
+/// How a layout holds functions on several domains
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Maps {
+    /// As the keys present and a value slot for each key any of them has
+    Stored,
+    /// As values of no common form. A set's members are held so, since the registers keep them
+    /// in TLC's order and two such functions have none there, and so is any value under a
+    /// SYMMETRY, whose permutations rename keys, or on a GPU
+    Interned,
+}
 
 /// The place of a shape in its arena
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -122,8 +140,28 @@ pub(crate) enum Shape {
         keys: Rc<[CanonValue]>,
         range: ShapeId,
     },
+    /// Functions, sequences and records on any of these keys
+    Map {
+        keys: Rc<[CanonValue]>,
+        range: ShapeId,
+    },
     /// Values with no common form
     Dynamic,
+}
+
+/// Values read as functions
+pub(crate) struct Graph {
+    pub keys: Vec<CanonValue>,
+    pub range: ShapeId,
+    /// Whether every one has all of the keys
+    pub exact: bool,
+}
+
+/// `keys` with those of `more` it lacks
+pub(crate) fn joined(mut keys: Vec<CanonValue>, more: &[CanonValue]) -> Vec<CanonValue> {
+    let held: HashSet<CanonValue> = keys.iter().cloned().collect();
+    keys.extend(more.iter().filter(|k| !held.contains(k)).cloned());
+    keys
 }
 
 /// Every shape one inference made
@@ -242,6 +280,16 @@ impl<'t> Shapes<'t> {
         }
     }
 
+    /// Whether `id` may take a Boolean value
+    pub fn may_be_bool(&self, id: ShapeId) -> bool {
+        match self.get(id) {
+            Shape::Dynamic => true,
+            Shape::Value(v) => matches!(v.node(), Node::Bool(_)),
+            Shape::Atoms(vs) => vs.iter().any(|v| matches!(v.node(), Node::Bool(_))),
+            _ => false,
+        }
+    }
+
     pub fn every_row_has(&self, id: ShapeId, name: &CanonValue) -> bool {
         let (Shape::Records(rows), Node::Str(name)) = (self.get(id), name.node()) else {
             return false;
@@ -344,7 +392,11 @@ impl<'t> Shapes<'t> {
             (Shape::Atoms(x), Shape::Atoms(y)) => {
                 let mut all = x.to_vec();
                 all.extend(y.iter().filter(|v| !x.contains(v)).cloned());
-                Shape::Atoms(all.into())
+                if all.len() <= MAX_SET_BITS {
+                    Shape::Atoms(all.into())
+                } else {
+                    Shape::Dynamic
+                }
             }
             (Shape::Int(x), Shape::Int(y)) => Shape::Int(x.join(y)),
             (Shape::Set { elem: x, card: n }, Shape::Set { elem: y, card: m }) => Shape::Set {
@@ -376,9 +428,81 @@ impl<'t> Shapes<'t> {
                     range: self.join(x, y),
                 }
             }
-            _ => Shape::Dynamic,
+            _ => match (self.graph(a), self.graph(b)) {
+                (Some(f), Some(g)) => {
+                    let range = self.join(f.range, g.range);
+                    return self.map(joined(f.keys, &g.keys), range);
+                }
+                _ => match (self.list(a, 64), self.list(b, 64)) {
+                    (Some(mut xs), Some(ys)) => {
+                        for v in ys {
+                            if !xs.contains(&v) {
+                                xs.push(v);
+                            }
+                        }
+                        if xs.len() <= 64 {
+                            Shape::Atoms(xs.into())
+                        } else {
+                            Shape::Dynamic
+                        }
+                    }
+                    _ => Shape::Dynamic,
+                },
+            },
         };
         self.add(shape)
+    }
+
+    /// The functions on some of `keys` with their values in `range`
+    pub fn map(&mut self, keys: Vec<CanonValue>, range: ShapeId) -> ShapeId {
+        match keys.len() {
+            0 => self.empty_seq(),
+            n if n > MAX_SET_BITS => Self::DYNAMIC,
+            _ => self.add(Shape::Map {
+                keys: keys.into(),
+                range,
+            }),
+        }
+    }
+
+    /// The values of `id` as functions, where the shape names every key they may have
+    pub fn graph(&mut self, id: ShapeId) -> Option<Graph> {
+        let id = self.open(id);
+        let positions = |n: usize| {
+            let keys = (1i32..).take(n).map(|i| self.tree.int(i));
+            (n <= MAX_SET_BITS).then(|| keys.collect::<Vec<_>>())
+        };
+        let (keys, exact) = match self.get(id) {
+            Shape::Fun { keys, .. } => (keys.to_vec(), true),
+            Shape::Map { keys, .. } => (keys.to_vec(), false),
+            Shape::Tuple(xs) => (positions(xs.len())?, true),
+            Shape::Seq { len, .. } => (positions((*len)? as usize)?, *len == Some(0)),
+            Shape::Records(rows) => {
+                let mut keys = Vec::new();
+                for (n, _) in rows.iter().flat_map(|r| r.0.iter()) {
+                    let key = self.tree.str(self.tree.names().get(n)?).ok()?;
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                (keys, rows.iter().all(|r| r.same_names(&rows[0])))
+            }
+            Shape::Bottom
+            | Shape::Value(_)
+            | Shape::Atoms(_)
+            | Shape::Int(_)
+            | Shape::Set { .. }
+            | Shape::Dynamic => return None,
+        };
+        let range = match self.get(id).clone() {
+            Shape::Fun { range, .. } | Shape::Map { range, .. } => range,
+            Shape::Records(rows) => {
+                let fields = rows.iter().flat_map(|r| r.0.iter());
+                self.join_all(fields.map(|(_, x)| *x))
+            }
+            _ => self.run(id).0,
+        };
+        Some(Graph { keys, range, exact })
     }
 
     /// Adds `row` to `rows`, joined with the row of its names no string field tells it from
@@ -522,6 +646,13 @@ impl<'t> Shapes<'t> {
                 keys,
                 range: self.widen(x, y, steps),
             },
+            (
+                Shape::Fun { range: x, .. } | Shape::Map { range: x, .. },
+                Shape::Map { keys, range: y },
+            ) => Shape::Map {
+                keys,
+                range: self.widen(x, y, steps),
+            },
             (_, shape) => shape,
         };
         self.add(shape)
@@ -549,7 +680,7 @@ impl<'t> Shapes<'t> {
         let f = self.open(f);
         match self.get(f).clone() {
             Shape::Bottom => Self::BOTTOM,
-            Shape::Fun { range, .. } => range,
+            Shape::Fun { range, .. } | Shape::Map { range, .. } => range,
             Shape::Seq { elem, .. } => elem,
             Shape::Tuple(xs) => {
                 let span = self.span(key).unwrap_or(Span::OPEN);
@@ -653,6 +784,10 @@ impl<'t> Shapes<'t> {
             Shape::Fun { keys, range } => self
                 .count(*range)?
                 .checked_pow(u32::try_from(keys.len()).ok()?),
+            Shape::Map { keys, range } => self
+                .count(*range)?
+                .checked_add(1)?
+                .checked_pow(u32::try_from(keys.len()).ok()?),
             Shape::Seq { .. } | Shape::Dynamic => None,
         }
     }
@@ -734,6 +869,24 @@ impl<'t> Shapes<'t> {
                         .ok()
                 })
                 .collect(),
+            Shape::Map { keys, range } => {
+                let vals = self.list(*range, limit)?;
+                let mut graphs: Vec<Vec<(CanonValue, CanonValue)>> = vec![Vec::new()];
+                for k in keys.iter() {
+                    let with = graphs.iter().flat_map(|g| {
+                        vals.iter().map(|v| {
+                            let mut g = g.clone();
+                            g.push((k.clone(), v.clone()));
+                            g
+                        })
+                    });
+                    let with: Vec<_> = with.collect();
+                    graphs.extend(with);
+                }
+                (graphs.into_iter())
+                    .map(|g| self.tree.function(g).ok())
+                    .collect()
+            }
             Shape::Seq { .. } | Shape::Dynamic => None,
         }
     }
@@ -745,8 +898,9 @@ impl<'t> Shapes<'t> {
             .map(|s| s.members().to_vec())
     }
 
-    /// The sort and bounds a layout stores the values of `id` by
-    pub fn project(&mut self, id: ShapeId) -> (Sort, Bounds) {
+    /// The sort and bounds a layout stores the values of `id` by, functions on several domains
+    /// as `maps` says
+    pub fn project(&mut self, id: ShapeId, maps: Maps) -> (Sort, Bounds) {
         let dynamic = (Sort::Dynamic, Bounds::Dynamic);
         let nothing = (Sort::Bottom, Bounds::None);
         let id = self.open(id);
@@ -756,7 +910,14 @@ impl<'t> Shapes<'t> {
             Shape::Atoms(vs) => {
                 let sort = sorts::join_all(vs.iter().map(sorts::of_value));
                 match self.sorted(vs.to_vec()) {
-                    Some(vs) if sort != Sort::Dynamic => (sort, Bounds::FiniteDomain(vs)),
+                    Some(vs)
+                        if matches!(
+                            sort,
+                            Sort::Bool | Sort::Str | Sort::Model | Sort::Variants(_)
+                        ) =>
+                    {
+                        (sort, Bounds::FiniteDomain(vs))
+                    }
                     _ => dynamic,
                 }
             }
@@ -779,7 +940,7 @@ impl<'t> Shapes<'t> {
                     (Some(n), Some(u)) => n.min(u),
                     (n, u) => n.or(u.filter(|&u| u <= STEP_SIZE)).unwrap_or(u32::MAX),
                 };
-                let (sort, bounds) = match (self.project(elem), listed) {
+                let (sort, bounds) = match (self.project(elem, Maps::Interned), listed) {
                     // the ints of a set keep their range, which orders them as their universe
                     (shape @ (Sort::Int | Sort::Bottom, _), _) | (shape, None) => shape,
                     (_, Some(vs)) => {
@@ -790,6 +951,9 @@ impl<'t> Shapes<'t> {
                         }
                     }
                 };
+                if sorts::has_dynamic(&sort) {
+                    return dynamic;
+                }
                 // with no value to hold, only the empty set is left
                 let max_len = if sort == Sort::Bottom { 0 } else { max_len };
                 (
@@ -801,7 +965,7 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Seq { elem, len } => {
-                let (sort, bounds) = self.project(elem);
+                let (sort, bounds) = self.project(elem, maps);
                 let max_len = match sort {
                     Sort::Bottom => 0,
                     _ => len.unwrap_or(u32::MAX),
@@ -815,7 +979,8 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Tuple(xs) => {
-                let parts: Vec<(Sort, Bounds)> = xs.iter().map(|x| self.project(*x)).collect();
+                let parts: Vec<(Sort, Bounds)> =
+                    xs.iter().map(|x| self.project(*x, maps)).collect();
                 if parts.iter().any(|(sort, _)| *sort == Sort::Bottom) {
                     return nothing;
                 }
@@ -824,7 +989,7 @@ impl<'t> Shapes<'t> {
                     return (Sort::Tuple(sorts), Bounds::Tuple(bounds));
                 }
                 let elem = self.join_all(xs.iter().copied());
-                let (sort, bounds) = self.project(elem);
+                let (sort, bounds) = self.project(elem, maps);
                 (
                     Sort::Seq(Box::new(sort)),
                     Bounds::SeqLen {
@@ -847,7 +1012,7 @@ impl<'t> Shapes<'t> {
                 }
                 let (mut sorts, mut bounds) = (BTreeMap::new(), BTreeMap::new());
                 for (n, s) in fields {
-                    let (sort, bound) = self.project(s);
+                    let (sort, bound) = self.project(s, maps);
                     if sort == Sort::Bottom {
                         return nothing;
                     }
@@ -858,7 +1023,7 @@ impl<'t> Shapes<'t> {
             }
             Shape::Fun { keys, range } => {
                 let dom = sorts::join_all(keys.iter().map(sorts::of_value));
-                let (range, bounds) = self.project(range);
+                let (range, bounds) = self.project(range, maps);
                 if range == Sort::Bottom {
                     return nothing;
                 }
@@ -873,7 +1038,51 @@ impl<'t> Shapes<'t> {
                     _ => dynamic,
                 }
             }
+            Shape::Map { keys, range } => {
+                let dom = sorts::join_all(keys.iter().map(sorts::of_value));
+                let (range, bounds) = self.project(range, Maps::Interned);
+                match self.sorted(keys.to_vec()) {
+                    Some(universe)
+                        if maps == Maps::Stored
+                            && universe.len() <= MAX_MAP_KEYS
+                            && !sorts::has_dynamic(&dom)
+                            && one_leaf(&range, &bounds) =>
+                    {
+                        (
+                            Sort::Function {
+                                dom: Box::new(dom),
+                                range: Box::new(range),
+                            },
+                            Bounds::Map {
+                                universe,
+                                range: Box::new(bounds),
+                            },
+                        )
+                    }
+                    _ => dynamic,
+                }
+            }
         }
+    }
+}
+
+/// Whether a value of `sort` within `bounds` is stored in one packed leaf, which is what the
+/// state decoder reads at each key of a map
+fn one_leaf(sort: &Sort, bounds: &Bounds) -> bool {
+    match (sort, bounds) {
+        (Sort::Bool | Sort::Int, _) => true,
+        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => true,
+        (Sort::Set(_), Bounds::SetCap { elem, .. }) => match &**elem {
+            Bounds::FiniteDomain(vs) => vs.len() <= LEAF_BITS,
+            Bounds::IntRange {
+                min,
+                max,
+                open_low: false,
+                open_high: false,
+            } => i128::from(*max) - i128::from(*min) < LEAF_BITS as i128,
+            _ => false,
+        },
+        _ => false,
     }
 }
 

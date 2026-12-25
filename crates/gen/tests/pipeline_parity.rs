@@ -188,7 +188,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewUnlikeInOneBranch",
-            Answer::DeclinesUncounted(End::InitError, Decline::Identity),
+            Answer::DeclinesUncounted(End::InitError, Decline::Interned),
             "VIEW Sometimes",
         ),
         (
@@ -513,9 +513,9 @@ fn many_actions_over_wide_states() {
             ),
             "INVARIANT OK\nCHECK_DEADLOCK FALSE",
         )
-        .declines(End::Pass, (514, 514, 2), Decline::Budget);
+        .compiles(End::Pass, (514, 514, 2));
     }
-    // as many successors of one state, which compile
+    // as many successors of one state
     for (name, answer, next) in [
         (
             "DispatchFamily",
@@ -666,7 +666,7 @@ Next == dst' = src /\ UNCHANGED src
 Inv == dst # [k \in 0..1 |-> k + 1]",
         "INVARIANT TypeOK Inv",
     )
-    .declines(violated("Inv"), (2, 2, 2), Decline::Identity);
+    .compiles(violated("Inv"), (2, 2, 2));
     case(
         "VariantCopy",
         r"EXTENDS Naturals
@@ -677,7 +677,7 @@ Next == dst' = src /\ UNCHANGED src
 Inv == dst # [b |-> 2]",
         "INVARIANT TypeOK Inv",
     )
-    .declines(violated("Inv"), (2, 2, 2), Decline::Feature);
+    .compiles(violated("Inv"), (2, 2, 2));
     case(
         "EmptyLogs",
         r"EXTENDS Naturals, Sequences
@@ -689,7 +689,7 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
          /\ SubSeq([i \in 1..Len(logs[2]) |-> i], 1, 0) = <<>>",
         "INVARIANTS TypeOK Empty",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
     case(
         "ConstrainedEnumChain",
         r#"EXTENDS Naturals, Sequences, TLC
@@ -703,7 +703,7 @@ Inv == Len(q) < 5
 Con == Len(q) < 2"#,
         "INVARIANT Inv\nCONSTRAINT Con",
     )
-    .declines(End::Pass, (10, 42, 2), Decline::Feature);
+    .compiles(End::Pass, (10, 42, 2));
 }
 
 #[test]
@@ -762,7 +762,7 @@ Init == q = << >> /\ flag = TRUE
 Next == UNCHANGED <<q,flag>>",
         "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+    .compiles(End::Pass, (1, 2, 1));
     case(
         "SymmetryView",
         r"EXTENDS Naturals, TLC
@@ -801,7 +801,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymWalk",
-            Answer::Declines(End::NextError, (1, 2, 1), Decline::Identity),
+            Answer::Stops(End::NextError, (1, 2, 1), Some(TrapReason::SetOrder)),
             "SymWalk",
         ),
         (
@@ -852,13 +852,13 @@ Next == UNCHANGED x"
         ),
         &format!("CONSTANTS b_1 = b_1 u = u\n{three}"),
     )
-    .declines(End::InitError, (0, 1, 1), Decline::Identity);
-    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).declines(
+    .stops(End::InitError, Some((0, 1, 1)), None);
+    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).stops(
         End::InitError,
-        (0, 1, 1),
-        Decline::Identity,
+        Some((0, 1, 1)),
+        None,
     );
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).refused(Decline::Identity);
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(End::Refused, None, None);
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
@@ -895,7 +895,11 @@ Next == Grow \/ Prune
 TypeOK == q \in Seq(Seq({F}))",
         &format!("{two}INVARIANT TypeOK"),
     )
-    .declines(End::InitError, (0, 1, 1), Decline::Identity);
+    .stops(
+        End::InitError,
+        Some((0, 1, 1)),
+        Some(TrapReason::OutsideUniverse),
+    );
 }
 
 /// Every kind of PROPERTY compiles into the module's liveness tables, beside the safety search
@@ -1056,14 +1060,7 @@ fn a_fork_past_the_packed_count() {
             .collect::<Vec<_>>()
             .join("\n    ")
     };
-    for (name, forks) in [
-        ("ForkWide", fork(1024)),
-        ("ForkFits", fork(1023)),
-        (
-            "ForkNested",
-            r"/\ \A i \in 1..31 : (TRUE \/ TRUE)".to_string(),
-        ),
-    ] {
+    for (name, forks) in [("ForkWide", fork(1024)), ("ForkFits", fork(1023))] {
         let r = case(
             name,
             &format!(
@@ -1072,8 +1069,15 @@ fn a_fork_past_the_packed_count() {
             "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
         )
         .compile_only();
-        assert_eq!(r.err(), Some(Decline::Budget), "{name}");
+        assert!(r.is_ok(), "{name}: {:?}", r.err());
     }
+    let r = case(
+        "ForkNested",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    /\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)\n    /\\ x' = 1\nInv == x = 0",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compile_only();
+    assert_eq!(r.err(), Some(Decline::Budget), "ForkNested");
 }
 
 /// Actions of one name keep their own TLC index
@@ -1097,11 +1101,7 @@ fn recursion() {
     let cases = [
         (
             "RecursiveRoot",
-            Answer::Stops(
-                invariant_error("Inv"),
-                (3, 3, 2),
-                Some(TrapReason::RecursionDepth),
-            ),
+            Answer::Compiles(invariant_error("Inv"), (3, 3, 2)),
             r#"EXTENDS Naturals, TLC
 Nodes == 1..2
 RECURSIVE Root(_, _)
@@ -1256,12 +1256,9 @@ fn regression_specs() {
         ),
         (
             "DyadicMsgs",
-            Answer::Declines(End::Pass, (10, 22, 6), Decline::Feature),
+            Answer::Stops(End::Pass, (10, 22, 6), Some(TrapReason::Unsupported)),
         ),
-        (
-            "RecTailLoop",
-            Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Budget),
-        ),
+        ("RecTailLoop", Answer::Compiles(End::Pass, (1296, 4321, 5))),
         ("AngleWitness", Answer::Compiles(End::Pass, (2, 4, 1))),
         ("SeqTailWord", Answer::Compiles(End::Pass, (7, 22, 4))),
         (
@@ -1278,7 +1275,7 @@ fn regression_specs() {
         ),
         (
             "InternLoopEffects",
-            Answer::Stops(End::Pass, (4, 4, 4), Some(TrapReason::Unsupported)),
+            Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
         ),
         (
             "InternLazyProduct",
@@ -1292,7 +1289,7 @@ fn regression_specs() {
         ("FamilyCut", Answer::Compiles(violated("Safe"), (1, 2, 1))),
         (
             "InternActionNest",
-            Answer::Declines(End::Pass, (158, 727, 8), Decline::Feature),
+            Answer::Compiles(End::Pass, (158, 727, 8)),
         ),
         (
             "InitPrunedInvError",
@@ -1322,10 +1319,7 @@ fn regression_specs() {
             Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Feature),
         ),
         ("SparseNested", Answer::Compiles(End::Pass, (350, 1163, 15))),
-        (
-            "SparseMem",
-            Answer::Declines(End::Pass, (2292, 7727, 5), Decline::Budget),
-        ),
+        ("SparseMem", Answer::Compiles(End::Pass, (2292, 7727, 5))),
         (
             "SparseStoreWide",
             Answer::Compiles(End::Pass, (598, 1130, 8)),
@@ -1348,7 +1342,7 @@ fn regression_specs() {
         ),
         (
             "SanyFront",
-            Answer::Declines(End::Pass, (20, 36, 8), Decline::Feature),
+            Answer::Stops(End::Pass, (20, 36, 8), Some(TrapReason::Unsupported)),
         ),
         ("InvBoundLt", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         ("InvBoundIn", Answer::Compiles(violated("Inv"), (3, 3, 3))),

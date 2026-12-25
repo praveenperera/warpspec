@@ -14,7 +14,7 @@ pub fn of_value(v: &CanonValue) -> Sort {
         Node::Int(_) => Sort::Int,
         Node::Str(_) => Sort::Str,
         Node::Model(_) => Sort::Model,
-        Node::Set(xs) => Sort::Set(Box::new(join_all(xs.iter().map(of_value)))),
+        Node::Set(xs) => set(join_all(xs.iter().map(of_value))),
         Node::Seq(xs) => {
             let sorts: Vec<Sort> = xs.iter().map(of_value).collect();
             match sorts.split_first() {
@@ -30,9 +30,29 @@ pub fn of_value(v: &CanonValue) -> Sort {
                 .map(|(n, x)| (Reader.str_text(n).to_owned(), of_value(x)))
                 .collect::<BTreeMap<_, _>>(),
         ),
-        Node::Fun(kv) => Sort::Function {
-            dom: Box::new(join_all(kv.iter().map(|(k, _)| of_value(k)))),
-            range: Box::new(join_all(kv.iter().map(|(_, x)| of_value(x)))),
+        Node::Fun(kv) => function(
+            join_all(kv.iter().map(|(k, _)| of_value(k))),
+            join_all(kv.iter().map(|(_, x)| of_value(x))),
+        ),
+    }
+}
+
+/// The sort of the sets of members of sort `elem`. No register lists members of varying shape,
+/// so such a set is held whole
+pub fn set(elem: Sort) -> Sort {
+    match has_dynamic(&elem) {
+        true => Sort::Dynamic,
+        false => Sort::Set(Box::new(elem)),
+    }
+}
+
+/// The sort of the functions from `dom` to `range`, held whole on keys of varying shape
+pub fn function(dom: Sort, range: Sort) -> Sort {
+    match has_dynamic(&dom) {
+        true => Sort::Dynamic,
+        false => Sort::Function {
+            dom: Box::new(dom),
+            range: Box::new(range),
         },
     }
 }
@@ -50,7 +70,7 @@ pub fn join(a: &Sort, b: &Sort) -> Sort {
     match (a, b) {
         (Sort::Bottom, x) | (x, Sort::Bottom) => x.clone(),
         (x, y) if x == y => x.clone(),
-        (Sort::Set(x), Sort::Set(y)) => Sort::Set(Box::new(join(x, y))),
+        (Sort::Set(x), Sort::Set(y)) => set(join(x, y)),
         (Sort::Seq(x), Sort::Seq(y)) => Sort::Seq(Box::new(join(x, y))),
         (Sort::Tuple(xs), Sort::Tuple(ys)) if xs.len() == ys.len() => {
             Sort::Tuple(xs.iter().zip(ys).map(|(x, y)| join(x, y)).collect())
@@ -100,17 +120,14 @@ pub fn join(a: &Sort, b: &Sort) -> Sort {
             f.clone()
         }
         (Sort::Function { dom: d1, range: r1 }, Sort::Function { dom: d2, range: r2 }) => {
-            Sort::Function {
-                dom: Box::new(join(d1, d2)),
-                range: Box::new(join(r1, r2)),
-            }
+            function(join(d1, d2), join(r1, r2))
         }
         _ => Sort::Dynamic,
     }
 }
 
 /// The record rows of a record or variant sort, none for another sort
-fn rows(s: &Sort) -> &[BTreeMap<String, Sort>] {
+pub fn rows(s: &Sort) -> &[BTreeMap<String, Sort>] {
     match s {
         Sort::Variants(rows) => rows,
         Sort::Record(row) => std::slice::from_ref(row),

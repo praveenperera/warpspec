@@ -1,0 +1,453 @@
+//! Values held whole, as handles into the run's arena
+//!
+//! A value goes from its register form to the arena part by part, and only its live parts: a
+//! key a function lacks, a position past a sequence's length and the payloads of the other
+//! record alternatives hold zeros that name no value, and the arena refuses a handle it never
+//! gave out. The way back checks at each part that the value has the form asked for
+
+use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
+use warpspec_lir::ir::{ArenaFn, Int};
+
+use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
+use crate::pipeline::core_ir::{ArenaOp, SetOp};
+use crate::pipeline::lower::rep::{Keys, Rep, index};
+
+/// Where a conversion or an operation that fails stops: the site of the check it is, none for a
+/// value no form holds
+type At = Option<FaultSiteId>;
+
+impl Ctx<'_> {
+    /// The answer of an arena operation, stopping at `site` where it has none
+    pub(super) fn arena(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        op: ArenaFn,
+        args: Vec<StagedVal>,
+        site: At,
+    ) -> LR<StagedVal> {
+        self.needs_arena()?;
+        let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
+        self.guard_fail(b, result.get().field(1)?, site)?;
+        Ok(result.get().field(0)?)
+    }
+
+    fn needs_arena(&self) -> LR<()> {
+        match self.role {
+            Role::InitialView => (self.l).no("a VIEW computation that needs the runner's arena"),
+            Role::Search
+            | Role::Build
+            | Role::BuildValue
+            | Role::Fault
+            | Role::Check(_)
+            | Role::Atom(_)
+            | Role::Fingerprint
+            | Role::Region => Ok(()),
+        }
+    }
+
+    /// `op` on `args`, which fails at `site` where TLC does
+    pub(super) fn on_arena(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        op: ArenaOp,
+        args: &[CoreVal],
+        site: FaultSiteId,
+    ) -> LR<StagedVal> {
+        let xs = (args.iter().zip(op.sorts().0))
+            .map(|(v, sort)| self.operand(v, &Rep::of(sort, self.u())?))
+            .collect::<LR<Vec<_>>>()?;
+        let site = Some(site);
+        let f = match op {
+            ArenaOp::Eq => ArenaFn::Eq,
+            ArenaOp::In => ArenaFn::Mem,
+            ArenaOp::SubsetEq => ArenaFn::Subseteq,
+            ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,
+            ArenaOp::Combine(SetOp::Intersect) => ArenaFn::Inter,
+            ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,
+            ArenaOp::Flatten => ArenaFn::BigUnion,
+            ArenaOp::Power => ArenaFn::Powerset,
+            ArenaOp::Card => ArenaFn::Card,
+            ArenaOp::First => {
+                let set = self.arena(b, ArenaFn::Members, xs, site)?;
+                self.guard_fail(b, set.clone().field(1)?.ne(u64v(0))?, site)?;
+                return Ok(StagedVal::arena(ArenaFn::At, vec![set.field(0)?, u64v(0)])?);
+            }
+            ArenaOp::Domain => ArenaFn::Domain,
+            ArenaOp::Len => ArenaFn::Len,
+            ArenaOp::Head => ArenaFn::Head,
+            ArenaOp::Tail => ArenaFn::Tail,
+            ArenaOp::Append => ArenaFn::Append,
+            ArenaOp::Concat => ArenaFn::Concat,
+            ArenaOp::SubSeq => ArenaFn::Subseq,
+            ArenaOp::Apply => ArenaFn::Apply,
+            ArenaOp::Except => ArenaFn::Except,
+            ArenaOp::Single => ArenaFn::Single,
+            ArenaOp::Merge => ArenaFn::FuncMerge,
+        };
+        self.arena(b, f, xs, site)
+    }
+
+    /// `v` in the form `to`, stopping at `site` where it has none
+    pub(super) fn convert(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        v: &CoreVal,
+        to: &Rep,
+        site: FaultSiteId,
+    ) -> LR<StagedVal> {
+        match v {
+            CoreVal::Static(_) => self.operand(v, to),
+            CoreVal::Dynamic(..) => {
+                let from = self.rep_of(v)?;
+                let x = self.operand(v, &from)?;
+                self.recast(b, &from, x, to, Some(site))
+            }
+        }
+    }
+
+    /// The register value `x` of form `from` in the form `to`
+    pub(super) fn recast(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        from: &Rep,
+        x: StagedVal,
+        to: &Rep,
+        site: At,
+    ) -> LR<StagedVal> {
+        if from == to {
+            return Ok(x);
+        }
+        let x = b.share("part", x)?;
+        let fields = |b: &mut BlockBuilder<'_, '_>, pairs: Vec<(&Rep, &Rep)>| {
+            let mut parts = Vec::with_capacity(pairs.len());
+            for (i, (r, to)) in pairs.into_iter().enumerate() {
+                let part = x.clone().field(index(i)?)?;
+                parts.push(self.recast(b, r, part, to, site)?);
+            }
+            Ok(StagedVal::tuple(parts))
+        };
+        match (from, to) {
+            (_, Rep::Handle) => self.interned(b, from, x),
+            (Rep::Handle, _) => self.typed(b, x, to, site),
+            (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
+                fields(b, rs.iter().zip(ts).collect())
+            }
+            (Rep::Record(rs), Rep::Record(ts)) if same_names(rs, ts) => fields(
+                b,
+                rs.iter().zip(ts).map(|((_, r), (_, t))| (r, t)).collect(),
+            ),
+            (Rep::Record(rs), Rep::Variants(rows)) => {
+                let row = |row: &Rep| matches!(row, Rep::Record(ts) if same_names(rs, ts));
+                let Some(tag) = rows.iter().position(row) else {
+                    return self.l.no("a record of a shape its alternatives lack");
+                };
+                let x = self.recast(b, from, x, &rows[tag], site)?;
+                Ok(Rep::variant(rows, tag, x, self.u())?)
+            }
+            _ => {
+                let whole = self.interned(b, from, x)?;
+                let whole = b.share("whole", whole)?;
+                self.typed(b, whole, to, site)
+            }
+        }
+    }
+
+    /// The handle of the register value `x` of form `rep`
+    fn interned(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: StagedVal) -> LR<StagedVal> {
+        self.needs_arena()?;
+        let u = self.u();
+        let push = |b: &mut BlockBuilder<'_, '_>, out: &StagedLocal, r: &Rep, x: StagedVal| {
+            let part = self.interned(b, r, x)?;
+            Ok::<_, super::Stop>(b.arena_stmt(ArenaFn::VecPush, vec![out.get(), part])?)
+        };
+        match rep {
+            Rep::Handle => Ok(x),
+            Rep::Bool => Ok(StagedVal::arena(ArenaFn::Boolean, vec![x])?),
+            Rep::Int => self.arena(b, ArenaFn::Int, vec![x], None),
+            Rep::Atom(k) => {
+                let table = b.const_val(&u.handles(Keys::Scalar(*k)))?;
+                Ok(table.index(x.cast(Int::U64)?)?)
+            }
+            Rep::Set(_) | Rep::Mask(_) | Rep::Members(..) => {
+                let x = b.share("set", x)?;
+                let out = self.buffer(b)?;
+                let elem = self.elem_rep(rep)?;
+                self.each_value(b, rep, &x, &|b, member| push(b, &out, &elem, member))?;
+                self.arena(b, ArenaFn::SetOfVec, vec![out.get()], None)
+            }
+            Rep::Seq(e, _) => {
+                let x = b.share("seq", x)?;
+                let out = self.buffer(b)?;
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), x.clone().field(0)?, |b, i| {
+                        held.hold(push(b, &out, e, x.clone().field(1)?.index(i)?))
+                    })
+                })?;
+                self.arena(b, ArenaFn::SeqOfVec, vec![out.get()], None)
+            }
+            Rep::Tuple(rs) => {
+                let out = self.buffer(b)?;
+                for (i, r) in rs.iter().enumerate() {
+                    push(b, &out, r, x.clone().field(index(i)?)?)?;
+                }
+                self.arena(b, ArenaFn::SeqOfVec, vec![out.get()], None)
+            }
+            Rep::Record(fs) => {
+                let out = self.buffer(b)?;
+                for (i, (name, r)) in fs.iter().enumerate() {
+                    let part = self.interned(b, r, x.clone().field(index(i)?)?)?;
+                    let name = StagedVal::u32(u.field(name)?);
+                    b.arena_stmt(ArenaFn::VecPush2, vec![out.get(), name, part])?;
+                }
+                self.arena(b, ArenaFn::RecOfVec, vec![out.get()], None)
+            }
+            Rep::Variants(rows) => {
+                let out = b.let_val("whole", StagedVal::u32(0))?;
+                for (tag, row) in rows.iter().enumerate() {
+                    let here = x.clone().field(0)?.eq(StagedVal::u32(index(tag)?))?;
+                    let payload = x.clone().field(index(tag + 1)?)?;
+                    carry(|held| {
+                        b.if_then(here, |b| {
+                            let part = held.hold(self.interned(b, row, payload))?;
+                            b.assign_local(&out, part)
+                        })
+                    })?;
+                }
+                Ok(out.get())
+            }
+            Rep::Fun(k, r) => {
+                let x = b.share("fun", x)?;
+                let out = self.buffer(b)?;
+                let n = u.keys(*k).len();
+                if n > 0 {
+                    let table = u.handles(*k);
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
+                            let mask = x.clone().field(0)?;
+                            let has = mask.shift_right(i.clone())?.bit_and(u64v(1))?;
+                            b.if_then(has.ne(u64v(0))?, |b| {
+                                let key = b.const_val(&table)?.index(i.clone())?;
+                                let part = x.clone().field(1)?.index(i)?;
+                                let part = held.hold(self.interned(b, r, part))?;
+                                b.arena_stmt(ArenaFn::VecPush2, vec![out.get(), key, part])
+                            })
+                        })
+                    })?;
+                }
+                self.arena(b, ArenaFn::FunOfVec, vec![out.get()], None)
+            }
+        }
+    }
+
+    /// A new buffer of handles, which one call that takes it consumes
+    pub(super) fn buffer(&self, b: &mut BlockBuilder<'_, '_>) -> LR<StagedLocal> {
+        self.needs_arena()?;
+        Ok(b.let_val("buffer", StagedVal::arena(ArenaFn::VecNew, vec![])?)?)
+    }
+
+    /// The value with the handle `x` in the form `rep`, stopping at `site` where it has none
+    fn typed(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        rep: &Rep,
+        site: At,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        match rep {
+            Rep::Handle => Ok(x),
+            Rep::Bool => self.arena(b, ArenaFn::GetBool, vec![x], site),
+            Rep::Int => self.arena(b, ArenaFn::GetInt, vec![x], site),
+            Rep::Atom(k) => {
+                let at = self.known(b, x, Keys::Scalar(*k), site)?;
+                Ok(at.cast(Int::U32)?)
+            }
+            Rep::Set(_) | Rep::Mask(_) | Rep::Members(..) => {
+                let out = b.let_val("set", rep.zero(u)?)?;
+                let elem = self.elem_rep(rep)?;
+                self.each_whole(b, ArenaFn::Members, x, site, &|b, _, member| {
+                    let member = self.typed(b, member, &elem, site)?;
+                    let member = b.share("member", member)?;
+                    self.collect_value(b, &out, rep, &elem, member)
+                })?;
+                Ok(out.get())
+            }
+            Rep::Seq(e, cap) => {
+                let out = b.let_val("seq", rep.zero(u)?)?;
+                let xs = self.arena(b, ArenaFn::Elems, vec![x], site)?;
+                let n = xs.clone().field(1)?;
+                self.guard_fail(b, n.clone().le(u64v(u64::from(*cap)))?, None)?;
+                b.assign(out.place().field(0)?, n)?;
+                self.each_at(b, xs, &|b, i, x| {
+                    let x = self.typed(b, x, e, site)?;
+                    Ok(b.assign(out.place().field(1)?.index(i)?, x)?)
+                })?;
+                Ok(out.get())
+            }
+            Rep::Tuple(rs) => {
+                let xs = self.arena(b, ArenaFn::Elems, vec![x], site)?;
+                self.guard_fail(b, xs.clone().field(1)?.eq(u64v(rs.len() as u64))?, site)?;
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, r) in rs.iter().enumerate() {
+                    let part =
+                        StagedVal::arena(ArenaFn::At, vec![xs.clone().field(0)?, u64v(i as u64)])?;
+                    let part = b.share("whole", part)?;
+                    parts.push(self.typed(b, part, r, site)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            Rep::Record(fs) => {
+                let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
+                self.guard_fail(b, dom.eq(self.names(fs)?)?, site)?;
+                self.fields(b, x, fs, site)
+            }
+            Rep::Variants(rows) => {
+                let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
+                let out = b.let_val("record", rep.zero(u)?)?;
+                let found = b.let_val("found", StagedVal::bool(false))?;
+                for (tag, row) in rows.iter().enumerate() {
+                    let Rep::Record(fs) = row else {
+                        return bug("a variant that is no record");
+                    };
+                    let here = dom.clone().eq(self.names(fs)?)?;
+                    carry(|held| {
+                        b.if_then(here, |b| {
+                            let row = held.hold(self.fields(b, x.clone(), fs, site))?;
+                            b.assign_local(&found, StagedVal::bool(true))?;
+                            b.assign_local(&out, Rep::variant(rows, tag, row, u)?)
+                        })
+                    })?;
+                }
+                self.guard_fail(b, found.get(), site)?;
+                Ok(out.get())
+            }
+            Rep::Fun(k, r) => {
+                let out = b.let_val("fun", rep.zero(u)?)?;
+                let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
+                self.each_whole(b, ArenaFn::Members, dom, site, &|b, _, key| {
+                    let at = self.known(b, key.clone(), *k, site)?;
+                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key], site)?;
+                    let part = self.typed(b, part, r, site)?;
+                    b.assign(out.place().field(1)?.index(at.clone())?, part)?;
+                    let keys = out.get().field(0)?.bit_or(u64v(1).shift_left(at)?)?;
+                    Ok(b.assign(out.place().field(0)?, keys)?)
+                })?;
+                Ok(out.get())
+            }
+        }
+    }
+
+    /// The fields `fs` of the record with the handle `x`, which has them all
+    fn fields(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        fs: &[(String, Rep)],
+        site: At,
+    ) -> LR<StagedVal> {
+        let mut parts = Vec::with_capacity(fs.len());
+        for (name, r) in fs {
+            let name = StagedVal::u32(self.u().field(name)?);
+            let part = self.arena(b, ArenaFn::Field, vec![x.clone(), name], site)?;
+            parts.push(self.typed(b, part, r, site)?);
+        }
+        Ok(StagedVal::tuple(parts))
+    }
+
+    /// The handle of the set of the names of `fs`
+    fn names(&self, fs: &[(String, Rep)]) -> LR<StagedVal> {
+        let tree = self.l.tree;
+        let names = fs.iter().map(|(n, _)| tree.str(tree.names().get(n)?).ok());
+        let Some(domain) = names
+            .collect::<Option<_>>()
+            .and_then(|xs| tree.set(xs).ok())
+        else {
+            return bug("a record on unranked names");
+        };
+        Ok(StagedVal::u32(self.u().handle(&domain)?))
+    }
+
+    /// The position among `keys` of the value with the handle `x`, which stops at `site` where
+    /// it is none of them
+    fn known(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        keys: Keys,
+        site: At,
+    ) -> LR<StagedVal> {
+        let n = self.u().keys(keys).len();
+        let at = b.let_val("at", u64v(n as u64))?;
+        if n > 0 {
+            let table = self.u().handles(keys);
+            b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
+                let same = b.const_val(&table)?.index(i.clone())?.eq(x)?;
+                b.if_then(same, |b| {
+                    b.assign_local(&at, i)?;
+                    b.break_loop()
+                })
+            })?;
+        }
+        self.guard_fail(b, at.get().lt(u64v(n as u64))?, site)?;
+        Ok(at.get())
+    }
+
+    /// Runs `body` on the place and handle of each part `list` gives of `x`, in order
+    pub(super) fn each_whole(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        list: ArenaFn,
+        x: StagedVal,
+        site: At,
+        body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> LR<()>,
+    ) -> LR<()> {
+        let xs = self.arena(b, list, vec![x], site)?;
+        self.each_at(b, xs, body)
+    }
+
+    /// Runs `body` on the place and handle of each part in the slice `xs`
+    pub(super) fn each_at(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        xs: StagedVal,
+        body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> LR<()>,
+    ) -> LR<()> {
+        carry(|held| {
+            b.for_range_val("i", u64v(0), xs.clone().field(1)?, |b, i| {
+                let x = StagedVal::arena(ArenaFn::At, vec![xs.field(0)?, i.clone()])?;
+                let x = b.share("whole", x)?;
+                held.hold(body(b, i, x))
+            })
+        })
+    }
+
+    /// The one of `alternatives` whose condition holds, in the form `rep`. Each is converted
+    /// where it is chosen, as the others may name no value
+    pub(super) fn one_of(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        alternatives: Vec<(StagedVal, &Rep, StagedVal)>,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let zero = rep.zero(self.u())?;
+        if alternatives.iter().all(|(_, r, _)| *r == rep) {
+            return Ok((alternatives.into_iter().rev())
+                .try_fold(zero, |acc, (here, _, x)| StagedVal::select(here, x, acc))?);
+        }
+        let out = b.let_val("chosen", zero)?;
+        for (here, r, x) in alternatives {
+            carry(|held| {
+                b.if_then(here, |b| {
+                    let x = held.hold(self.recast(b, r, x, rep, None))?;
+                    b.assign_local(&out, x)
+                })
+            })?;
+        }
+        Ok(out.get())
+    }
+}
+
+/// Whether two records have the same fields
+fn same_names(xs: &[(String, Rep)], ys: &[(String, Rep)]) -> bool {
+    xs.len() == ys.len() && xs.iter().zip(ys).all(|((x, _), (y, _))| x == y)
+}

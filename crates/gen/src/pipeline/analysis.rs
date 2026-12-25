@@ -39,10 +39,10 @@ pub(crate) use self::forms::{
     FrozenVars, LazyForm, Origin, SetClass, ShapeFrames, Target, VarForms, computed, lists_tuples,
     over_interval, set_form, target,
 };
-pub(crate) use self::recursion::{RecursionPlan, RecursionPlans, Shrink, kept_domain};
+pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
-pub(crate) use self::shape::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span};
+pub(crate) use self::shape::{MAX_SET_BITS, Maps, Row, Shape, ShapeId, Shapes, Span, joined};
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
@@ -559,15 +559,27 @@ impl fmt::Debug for ProgramFacts<'_, '_> {
 pub(super) struct LayoutHints<'i> {
     shapes: Shapes<'i>,
     vars: Vec<ShapeId>,
+    /// What the VIEW gives on those states, where the cfg names one
+    view: Option<ShapeId>,
 }
 
+/// The sort and bounds a value is laid out for, none where the hints saw it take no value
+pub(super) type Projected = Option<(Sort, Bounds)>;
+
 impl LayoutHints<'_> {
-    /// The sort and bounds each variable is laid out for, by [`warpspec_sema::hir::VarId`],
-    /// none where no state seemed to give it a value
-    pub(super) fn project(mut self) -> Vec<Option<(Sort, Bounds)>> {
-        (self.vars.iter())
-            .map(|v| Some(self.shapes.project(*v)).filter(|(sort, _)| *sort != Sort::Bottom))
-            .collect()
+    /// What each variable is laid out for, by [`warpspec_sema::hir::VarId`], the VIEW, and
+    /// any finite canonical value set the VIEW shape bounded
+    pub(super) fn project(
+        mut self,
+        maps: Maps,
+    ) -> (Vec<Projected>, Option<Projected>, Option<Vec<CanonValue>>) {
+        let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
+        let mut one = |v: ShapeId, maps: Maps| {
+            Some(self.shapes.project(v, maps)).filter(|(sort, _)| *sort != Sort::Bottom)
+        };
+        let vars = self.vars.iter().map(|v| one(*v, maps)).collect();
+        // a map in a VIEW is one the layout refuses by name
+        (vars, self.view.map(|v| one(v, Maps::Stored)), view_values)
     }
 }
 
@@ -607,7 +619,17 @@ pub(super) fn checked_facts<'i, 's>(
 }
 
 /// The facts and hints of `input`, or why the compiler declines it
-pub(super) fn analyze<'i, 's>(
+pub fn analyze<'i, 's>(
+    input: &'i CompilerInput<'s>,
+    options: CompileOptions,
+) -> Result<PipelineFacts<'i, 's>, super::lower::LowerError> {
+    let state = super::control::PollState::default();
+    let control = Polling::new(&super::control::Unbounded, &state);
+    analyze_under(input, options, control).map_err(ControlledError::unbounded)
+}
+
+/// The facts and hints of `input`, checked against `control`
+pub(super) fn analyze_under<'i, 's>(
     input: &'i CompilerInput<'s>,
     options: CompileOptions,
     control: Polling<'_>,
@@ -622,11 +644,7 @@ fn with_hints<'i, 's>(
     control: Polling<'_>,
 ) -> Result<PipelineFacts<'i, 's>, ControlledError> {
     let input = program.input;
-    if input.plan.view.is_some() || input.plan.symmetry.is_some() {
-        let why = "a VIEW or a SYMMETRY".into();
-        return Err(DeclineReason::UnsupportedFeature { why }.into());
-    }
-    let hints = infer::infer(input, &program.search, control)?;
+    let hints = infer::infer(input, &program.search, program.symmetry(), control)?;
     Ok(PipelineFacts { program, hints })
 }
 

@@ -171,7 +171,7 @@ fn branching_continuations_have_one_shared_limit() {
         (r"(\E i \in {0,1}: x = i)", 1, true),
         (r"(TRUE \/ TRUE)", 16, false),
     ] {
-        for n in [4, 12] {
+        for n in [4, 20] {
             let guards = format!(r"/\ {guard} ").repeat(n);
             let snap = frozen(&format!("Init == x = 0\nNext == {guards}/\\ x' = x"), "");
             let input = snap.compiler_input(VERDICT).unwrap();
@@ -194,33 +194,40 @@ fn branching_continuations_have_one_shared_limit() {
 
 #[test]
 fn repeated_lazy_operands_are_bounded_before_lowering() {
-    use std::fmt::Write;
-    use warpspec_gen::pipeline::{DeclineReason, compile};
-    let mut body = String::from("Init == x = 0\nA0 == x\n");
-    for j in 1..=20 {
-        let prev = j - 1;
-        writeln!(body, "A{j} == LET v == A{prev} IN IF v = 0 THEN v ELSE 0").unwrap();
-    }
-    // each `v` is one value however often the body reads it
-    let snap = frozen(&format!("{body}Next == x' = A20"), "");
-    let input = snap.compiler_input(VERDICT).unwrap();
-    let package = compile(&input, CompileOptions::default()).unwrap();
-    let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
-    let mut buf = StateBuf::new(1);
-    assert_eq!(jit.successors(&[0], &mut buf), 1);
-    assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
-    // an operand written twice is walked twice, which the shared limit ends
-    let mut body = String::from("Init == x = 0\nA0 == x\n");
-    for j in 1..=20 {
-        let prev = j - 1;
-        writeln!(body, "A{j} == (A{prev} + A{prev}) % 2").unwrap();
-    }
-    let snap = frozen(&format!("{body}Next == x' = A20"), "");
-    let input = snap.compiler_input(VERDICT).unwrap();
-    assert!(matches!(
-        compile(&input, CompileOptions::default()),
-        Err(LowerError::Declined(DeclineReason::Expansion(_)))
-    ));
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            use std::fmt::Write;
+            use warpspec_gen::pipeline::{DeclineReason, compile};
+            let mut body = String::from("Init == x = 0\nA0 == x\n");
+            for j in 1..=20 {
+                let prev = j - 1;
+                writeln!(body, "A{j} == LET v == A{prev} IN IF v = 0 THEN v ELSE 0").unwrap();
+            }
+            // each `v` is one value however often the body reads it
+            let snap = frozen(&format!("{body}Next == x' = A20"), "");
+            let input = snap.compiler_input(VERDICT).unwrap();
+            let package = compile(&input, CompileOptions::default()).unwrap();
+            let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
+            let mut buf = StateBuf::new(1);
+            assert_eq!(jit.successors(&[0], &mut buf), 1);
+            assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
+            // an operand written twice is walked twice, which the shared limit ends
+            let mut body = String::from("Init == x = 0\nA0 == x\n");
+            for j in 1..=20 {
+                let prev = j - 1;
+                writeln!(body, "A{j} == (A{prev} + A{prev}) % 2").unwrap();
+            }
+            let snap = frozen(&format!("{body}Next == x' = A20"), "");
+            let input = snap.compiler_input(VERDICT).unwrap();
+            assert!(matches!(
+                compile(&input, CompileOptions::default()),
+                Err(LowerError::Declined(DeclineReason::Expansion(_)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

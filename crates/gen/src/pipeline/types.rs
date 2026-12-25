@@ -358,7 +358,7 @@ impl Width {
 
 /// Mathematical value sort inferred by abstract interpretation (distinct from [`Bounds`] and
 /// [`VarRepr`])
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Sort {
     /// Uninhabited / not yet constrained
     Bottom,
@@ -501,7 +501,7 @@ pub struct TempId(pub u32);
 pub struct FaultSiteId(pub u32);
 
 /// Residual or constant value manipulated by the specializer
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CoreVal {
     Static(CanonValue),
     Dynamic(TempId, Sort),
@@ -636,7 +636,7 @@ pub enum CoreBinOp {
 }
 
 /// A set combination on normalized operands
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SetOp {
     Union,
     Intersect,
@@ -644,7 +644,7 @@ pub enum SetOp {
 }
 
 /// How a bounded set collects results in TLC enumeration order
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Collect {
     /// Retain the single bound member when the body is true
     Filter,
@@ -653,7 +653,7 @@ pub enum Collect {
 }
 
 /// A producer of canonical members, separate from the capacity of a stored state
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SetSource {
     /// All operands in source order, including repetitions
     Listed(Vec<CoreVal>),
@@ -672,7 +672,7 @@ pub enum SetSource {
 }
 
 /// Maximum live entries of a temporary, independent of the member universe
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SetExpr {
     /// Bound on the distinct result count
     pub capacity: u32,
@@ -681,7 +681,7 @@ pub struct SetExpr {
 }
 
 /// ANF expression node over [`CoreVal`] operands
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CoreExpr {
     Val(CoreVal),
     ReadVar(VarId),
@@ -712,10 +712,69 @@ pub enum CoreExpr {
         key: CanonValue,
         value: CoreVal,
     },
-    InternOp {
-        op: String,
-        args: Vec<CoreVal>,
+    /// `value` in the sort of the temporary it is bound to, where one of the two holds values
+    /// of varying shape: a run stops at `site` on a value the sort has none for
+    Convert {
+        value: CoreVal,
+        site: FaultSiteId,
     },
+    /// `op` on whole values of varying shape, which a run stops at `site` where it fails
+    Arena {
+        op: ArenaOp,
+        args: Vec<CoreVal>,
+        site: FaultSiteId,
+    },
+}
+
+/// An operation the run's arena computes as TLC does on whole canonical values of any kinds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArenaOp {
+    Eq,
+    /// Membership of the first operand in the second
+    In,
+    SubsetEq,
+    Combine(SetOp),
+    Flatten,
+    Power,
+    Card,
+    /// The first member of a set in TLC's order, which an empty one fails to give
+    First,
+    Domain,
+    Len,
+    Head,
+    Tail,
+    Append,
+    Concat,
+    /// `SubSeq`, whose bounds are integers in registers
+    SubSeq,
+    Apply,
+    Except,
+    /// `x :> y`
+    Single,
+    /// `f @@ g`
+    Merge,
+}
+
+impl ArenaOp {
+    /// The sorts of the operands and of the result
+    pub fn sorts(self) -> (&'static [Sort], Sort) {
+        const ANY: Sort = Sort::Dynamic;
+        match self {
+            Self::Eq | Self::In | Self::SubsetEq => (&[ANY, ANY], Sort::Bool),
+            Self::Card | Self::Len => (&[ANY], Sort::Int),
+            Self::Flatten | Self::Power | Self::First | Self::Domain | Self::Head | Self::Tail => {
+                (&[ANY], ANY)
+            }
+            Self::Combine(_)
+            | Self::Append
+            | Self::Concat
+            | Self::Apply
+            | Self::Single
+            | Self::Merge => (&[ANY, ANY], ANY),
+            Self::Except => (&[ANY, ANY, ANY], ANY),
+            Self::SubSeq => (&[ANY, Sort::Int, Sort::Int], ANY),
+        }
+    }
 }
 
 /// Verified LIR artifact distinguishing verdict-ready models from probes at the type level

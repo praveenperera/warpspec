@@ -16,11 +16,13 @@
 pub(crate) mod repr;
 
 use warpspec_abi::MAX_WORDS;
-use warpspec_sema::hir::VarId;
+use warpspec_sema::hir::{Expr, VarId};
+use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::startup::CompilerInput;
 
 pub use self::repr::{OPEN_LEN, Placement, Position, placement};
-use crate::pipeline::analysis::{PipelineFacts, ProgramFacts};
+use crate::pipeline::analysis::{Maps, PipelineFacts, ProgramFacts};
+use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
     Bounds, DeclineReason, LayoutPlan, Sort, StateSchema, VarLayout, Width,
 };
@@ -35,6 +37,7 @@ pub const VIEW_SLOT: &str = "VIEW";
 pub struct Layout<'i, 's> {
     pub(super) program: ProgramFacts<'i, 's>,
     plan: LayoutPlan,
+    view_values: Option<Vec<warpspec_value::canon::CanonValue>>,
 }
 
 impl<'i, 's> Layout<'i, 's> {
@@ -52,6 +55,11 @@ impl<'i, 's> Layout<'i, 's> {
     pub fn plan(&self) -> &LayoutPlan {
         &self.plan
     }
+
+    /// Finite canonical values of the VIEW projection when bounded, checked at run time
+    pub(super) fn view_values(&self) -> Option<&[warpspec_value::canon::CanonValue]> {
+        self.view_values.as_deref()
+    }
 }
 
 #[cfg(feature = "fixtures")]
@@ -65,6 +73,7 @@ impl<'i, 's> Layout<'i, 's> {
         Ok(Layout {
             program: crate::pipeline::analysis::checked_facts(input, opts)?,
             plan,
+            view_values: None,
         })
     }
 }
@@ -88,7 +97,8 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     }
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut end = Width::ZERO;
-    for (i, (name, shape)) in (input.program.vars.iter()).zip(hints.project()).enumerate() {
+    let (shapes, view, view_values) = hints.project(maps(input));
+    for (i, (name, shape)) in (input.program.vars.iter()).zip(shapes).enumerate() {
         let var = VarId::from_index(i);
         let Some(shape) = shape else {
             return Err(DeclineReason::UnsupportedFeature {
@@ -96,11 +106,6 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
             });
         };
         let placed = layout(var, name, shape, &program, &mut end)?;
-        if placed.repr.uses_intern() {
-            return Err(DeclineReason::InternedHandle {
-                variable: Some((var, name.to_string())),
-            });
-        }
         vars.push(placed);
     }
     if end.words_u64() > MAX_WORDS as u64 {
@@ -112,11 +117,31 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
             ),
         });
     }
+    let schema = pack(vars, end);
+    if let (Some(group), Some(view)) = (program.symmetry(), &input.plan.view) {
+        view_order(input, group, view, &schema)?;
+    }
+    let view = match view.flatten() {
+        Some((_, bounds)) if repr::holds_map(&bounds) => {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "a VIEW of a function whose domain changes".into(),
+            });
+        }
+        // the VIEW's value occupies one slot past the state's variables
+        Some(shape) => {
+            let slot = VarId::from_index(input.program.vars.len());
+            let mut end = Width::ZERO;
+            let view = layout(slot, VIEW_SLOT, shape, &program, &mut end)?;
+            Some(pack(vec![view], end))
+        }
+        // a run that reaches a state whose VIEW has a value then stops at it
+        None => None,
+    };
     let has_constraints = !input.checks.constraints.is_empty();
     let has_action_constraints = !input.checks.action_constraints.is_empty();
     let plan = LayoutPlan {
-        schema: pack(vars, end),
-        view: None,
+        schema,
+        view,
         has_symmetry: program.symmetry().is_some(),
         has_constraints,
         has_action_constraints,
@@ -124,7 +149,46 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         has_liveness: super::analysis::temporal_plan(input)
             .is_some_and(|plan| !plan.schedule.is_vacuous()),
     };
-    Ok(Layout { program, plan })
+    Ok(Layout {
+        program,
+        plan,
+        view_values,
+    })
+}
+
+/// How the states of `input` hold functions on several domains
+fn maps(input: &CompilerInput<'_>) -> Maps {
+    match input.plan.symmetry.is_some() || input.request.target().is_gpu() {
+        true => Maps::Interned,
+        false => Maps::Stored,
+    }
+}
+
+/// Declines a VIEW whose value may tell which of a state's images it is evaluated on. TLC
+/// takes the least image comparing the variables in the order of SANY's symbol table, so with
+/// two variables that move, the image the compiled code takes may be another
+fn view_order(
+    input: &CompilerInput<'_>,
+    group: &Group,
+    view: &Expr,
+    schema: &StateSchema,
+) -> Result<(), DeclineReason> {
+    let moved: Vec<bool> = schema.vars.iter().map(|v| v.repr.moved(group)).collect();
+    if moved.iter().filter(|&&m| m).count() < 2 {
+        return Ok(());
+    }
+    let program = input.program;
+    let reads = ViewProjection::analyze(view, program.ops.as_slice(), program.vars.len());
+    if reads.order_independent(&moved) {
+        return Ok(());
+    }
+    Err(DeclineReason::IdentitySensitive {
+        op: None,
+        expr: Some(view.id()),
+        why: "a VIEW with SYMMETRY that may tell which image TLC picks by the order of SANY's \
+              symbol table"
+            .into(),
+    })
 }
 
 /// Every state variable of a check whose values no packed type holds, where [`infer_schema`]
@@ -133,7 +197,7 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
     let (program, hints) = facts.into_parts();
     let input = program.input();
     let tree = &input.startup.tree;
-    (input.program.vars.iter().zip(hints.project()))
+    (input.program.vars.iter().zip(hints.project(maps(input)).0))
         .enumerate()
         .filter_map(|(i, (name, shape))| {
             let var = VarId::from_index(i);

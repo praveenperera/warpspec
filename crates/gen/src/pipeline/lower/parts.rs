@@ -6,13 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use warpspec_lir::build::state::{Leaf, read};
-use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
+use warpspec_lir::build::state::{Leaf, read, write};
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
 
 use super::rep::{Rep, Seen, Universes, visit_program};
-use super::state::Field;
+use super::state::{Entry, Field};
 use super::walk::u64v;
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreProgram, CoreVal, TempId};
 
@@ -53,6 +53,20 @@ pub struct PackedWord {
     bits: u64,
 }
 
+impl PackedWord {
+    /// Writes the bits into the state `t` of `words` words
+    pub fn store(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        t: &StagedLocal,
+        words: u64,
+    ) -> BuildResult<()> {
+        let whole = Leaf::new(words, self.word, 0, 64)?;
+        let kept = read(t.get(), whole)?.bit_and(u64v(!self.mask))?;
+        write(b, t.place(), whole, kept.bit_or(u64v(self.bits))?)
+    }
+}
+
 /// How each state variable is packed and read
 #[derive(Clone, Copy)]
 pub struct Vars<'m> {
@@ -64,7 +78,7 @@ pub struct Vars<'m> {
 
 impl<'m> Vars<'m> {
     /// The packed entry of `var` at the constant `key` with its register form
-    pub fn entry(&self, var: VarId, key: &CanonValue) -> Option<(&'m Field, &'m Rep)> {
+    pub fn entry(&self, var: VarId, key: &CanonValue) -> Option<Entry<'m>> {
         self.fields
             .get(var.index())?
             .entry(self.reps.get(var.index())?, key)
@@ -142,11 +156,9 @@ impl Parts {
                 }
                 Seen::Let(_, sort, CoreExpr::Binary(CoreBinOp::Apply, f, CoreVal::Static(k))) => {
                     let fits = |t: &TempId| match defs.get(t) {
-                        Some(Part::Read { var, .. }) => {
-                            vars.entry(*var, k).is_some_and(|(_, r)| {
-                                Rep::of(sort, vars.u).is_ok_and(|want| want == *r)
-                            })
-                        }
+                        Some(Part::Read { var, .. }) => vars.entry(*var, k).is_some_and(|entry| {
+                            Rep::of(sort, vars.u).is_ok_and(|want| want == *entry.rep)
+                        }),
                         Some(Part::Update { .. }) | None => false,
                     };
                     let direct = matches!(f, CoreVal::Dynamic(t, _) if fits(t));

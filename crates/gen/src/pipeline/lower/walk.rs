@@ -3,8 +3,8 @@
 //! `successors` walks Next's slots once, front to back, calling the search's sink at every
 //! event: a kept successor, a pruned one, and a stop. Every stop returns from the function
 //! with the count so far, so a fault in any slot ends the expansion and no later slot runs.
-//! The slots are lowered again for `build` and for `fault`, which the trace walks replay one
-//! successor at a time, all three walking the same paths in the same order: each emission (a
+//! The slots are lowered again for the walk `build` and `fault` read the end of, which the
+//! trace walks replay one successor at a time, walking the same paths in the same order: each emission (a
 //! kept or a pruned successor) has an ordinal in walk order, and a call with cursor `c` returns
 //! at emission `c`, leaving `c + 1` in the cursor, or reports that none is left with cursor 0.
 //! Checks before emission `c` passed on earlier calls, so the first failing check a call meets
@@ -23,6 +23,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -30,25 +31,34 @@ use std::rc::Rc;
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
-    BlockBuilder, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
+    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedLocal,
+    TypedVal,
 };
-use warpspec_lir::ir::{ArenaFn, Int, Ty};
+use warpspec_lir::ir::{ArenaFn, Int, Pass, Ty};
+use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
+use crate::pipeline::types::Sort;
+
 mod effect;
+mod varying;
 
 pub use effect::write_text;
 
+use super::codec::Codecs;
+use super::compare::eq;
 use super::mask::{self, Bits, UniverseId};
 use super::parts::{Part, Parts, Vars};
+use super::regions::Regions;
 use super::rep::{Keys, Kind, Rep, SetRep, Universes, ints};
-use super::state::{Field, eq, expand_mask, scalar_rep};
+use super::state::{Field, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
-use super::symmetry;
+use super::{symmetry, words_ty};
 use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
-    FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, Judge, SetOp, SetSource, Stmt, TempId,
+    FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, MANY, Seek, SetOp,
+    SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
@@ -57,6 +67,14 @@ use crate::pipeline::types::DeclineReason;
 /// The packed result of a build that made one successor with `outcome`
 pub fn one(outcome: u32) -> u32 {
     (1 << warpspec_abi::COUNT_SHIFT) | outcome
+}
+
+/// Where a slot walk's result holds the code of the fault that ended it, above its outcome
+pub const FAULT_SHIFT: u64 = 32;
+
+/// The result of a slot walk the fault of `code` ended
+pub fn stopped(code: u32) -> StagedVal {
+    u64v(u64::from(one(warpspec_abi::OVERFLOW)) | u64::from(code) << FAULT_SHIFT)
 }
 
 /// The most members a set computed at run time may have for its subsets to be listed
@@ -79,6 +97,10 @@ pub struct Lowering<'m> {
     pub tested: &'m HashSet<TempId>,
     /// The temporaries that are a state variable or an update of one
     pub parts: &'m Parts,
+    /// The functions that read and write a state's large parts
+    pub codecs: &'m Codecs,
+    /// The statements with a function of their own
+    pub regions: &'m Regions,
     /// The words of a state
     pub words: u64,
     /// Whether the caller still wants the module, asked as the walk emits
@@ -87,13 +109,13 @@ pub struct Lowering<'m> {
 
 /// A temporary as the walk reads it
 #[derive(Clone)]
-struct Held {
-    rep: Rep,
-    value: HeldValue,
+pub(super) struct Held {
+    pub(super) rep: Rep,
+    pub(super) value: HeldValue,
 }
 
 #[derive(Clone)]
-enum HeldValue {
+pub(super) enum HeldValue {
     Local(StagedLocal),
     /// The member of a listed universe at a position, whose parts the universe's tables give
     /// where they are used, so a quantifier reads only the fields its body does
@@ -105,7 +127,7 @@ enum HeldValue {
 }
 
 impl Held {
-    fn get(&self) -> StagedVal {
+    pub(super) fn get(&self) -> StagedVal {
         match &self.value {
             HeldValue::Local(l) => l.get(),
             HeldValue::Member { whole, .. } => whole.clone(),
@@ -117,6 +139,8 @@ impl Held {
 enum Walked {
     /// A set in its register form
     Set(Rep, StagedLocal),
+    /// The members of a set held whole, as the arena's slice of them
+    Whole(StagedLocal),
     /// The integers from `lo` through `hi`
     Interval { lo: StagedLocal, hi: StagedLocal },
 }
@@ -144,6 +168,16 @@ pub struct ViewShape<'m> {
 }
 
 impl<'m> Lowering<'m> {
+    /// Defines the constants and functions the walks use in `out`
+    pub fn declare(&self, out: &mut ModuleBuilder) -> LR<()> {
+        if self.codecs.shared() {
+            self.u.compared.declare(out, self)?;
+        }
+        self.u.declare(out)?;
+        self.codecs.declare(out, self.vars())?;
+        self.regions.declare(out, self, self.codecs.prefix())
+    }
+
     /// How each state variable is packed and read
     fn vars(&self) -> Vars<'m> {
         Vars {
@@ -200,111 +234,6 @@ impl Lowering<'_> {
             .collect()
     }
 
-    /// The strict order used by TLC to normalize a set, with composites compared
-    /// by size, domain and then values in the domain's order, never by the packed bits
-    pub(super) fn less(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        rep: &Rep,
-        x: StagedVal,
-        y: StagedVal,
-    ) -> LR<StagedVal> {
-        let u = self.u;
-        match rep {
-            Rep::Handle if self.view.is_some() => self.no("an ambiguous handle order under VIEW"),
-            Rep::Handle => Ok(StagedVal::arena(
-                warpspec_lir::ir::ArenaFn::SymLess,
-                vec![x, y],
-            )?),
-            Rep::Int | Rep::Atom(_) => Ok(x.lt(y)?),
-            Rep::Bool => Ok(x.logical_not()?.and(y)?),
-            Rep::Set(_) | Rep::Mask(_) => {
-                let (x, y) = (b.share("left", x)?, b.share("right", y)?);
-                match (Bits::of(rep, &x, u)?, Bits::of(rep, &y, u)?) {
-                    (Some(x), Some(y)) => Ok(x.less(y)?),
-                    _ => bug("a set of bits without words"),
-                }
-            }
-            Rep::Seq(e, cap) | Rep::Members(e, cap) => {
-                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let less = b.let_val("less", m.clone().lt(n.clone())?)?;
-                // a length never passes the capacity, and the walk never reads past it
-                let cap = u64v(u64::from(*cap));
-                let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
-                carry(|held| {
-                    b.if_then(m.clone().eq(n)?, |b| {
-                        b.for_range_val("j", u64v(0), end, |b, j| {
-                            let a = x.field(1)?.index(j.clone())?;
-                            let c = y.field(1)?.index(j)?;
-                            let differ = eq(b, e, &a, &c, u)?.logical_not()?;
-                            b.if_then(differ, |b| {
-                                let cmp = held.hold(self.less(b, e, a, c))?;
-                                b.assign_local(&less, cmp)?;
-                                b.break_loop()
-                            })
-                        })
-                    })
-                })?;
-                Ok(less.get())
-            }
-            Rep::Variants(rows) => {
-                let (a, c) = (x.clone().field(0)?, y.clone().field(0)?);
-                let mut less = a.clone().lt(c.clone())?;
-                for (i, row) in rows.iter().enumerate() {
-                    let tag = StagedVal::u32(super::rep::index(i)?);
-                    let same = a.clone().eq(tag.clone())?.and(c.clone().eq(tag)?)?;
-                    let j = super::rep::index(i + 1)?;
-                    let cmp = self.less(b, row, x.clone().field(j)?, y.clone().field(j)?)?;
-                    less = StagedVal::select(same, cmp, less)?;
-                }
-                Ok(less)
-            }
-            Rep::Record(_) | Rep::Tuple(_) => {
-                let order: Vec<_> = if let Rep::Record(fs) = rep {
-                    self.record_order(fs)?
-                        .into_iter()
-                        .map(|j| (j, &fs[j].1))
-                        .collect()
-                } else if let Rep::Tuple(xs) = rep {
-                    xs.iter().enumerate().collect()
-                } else {
-                    return bug("non-composite member");
-                };
-                let mut result = StagedVal::bool(false);
-                for (j, r) in order.into_iter().rev() {
-                    let j = super::rep::index(j)?;
-                    let (a, c) = (x.clone().field(j)?, y.clone().field(j)?);
-                    let same = eq(b, r, &a, &c, u)?;
-                    result = StagedVal::select(same, result, self.less(b, r, a, c)?)?;
-                }
-                Ok(result)
-            }
-            Rep::Fun(k, r) => {
-                // a domain is a set, compared as one before any value is
-                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let domains = bitmask_less(m.clone(), n.clone(), u)?;
-                let less = b.let_val("less", domains)?;
-                let keys = u64v(u.keys(*k).len() as u64);
-                carry(|held| {
-                    b.if_then(m.eq(n)?, |b| {
-                        // an absent key holds the zero in both, so only live values differ
-                        b.for_range_val("key", u64v(0), keys, |b, i| {
-                            let a = x.field(1)?.index(i.clone())?;
-                            let c = y.field(1)?.index(i)?;
-                            let differ = eq(b, r, &a, &c, u)?.logical_not()?;
-                            b.if_then(differ, |b| {
-                                let cmp = held.hold(self.less(b, r, a, c))?;
-                                b.assign_local(&less, cmp)?;
-                                b.break_loop()
-                            })
-                        })
-                    })
-                })?;
-                Ok(less.get())
-            }
-        }
-    }
-
     /// Declines a construct the walk cannot lower
     pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
         Err(Stop::Decline(DeclineReason::UnsupportedFeature {
@@ -326,9 +255,13 @@ impl Lowering<'_> {
 pub enum Role {
     /// `successors`: each event calls the sink, and every stop returns the count so far
     Search,
-    /// `build`: a stop leaves its site in `t[0]` and answers an overflow
+    /// The walk of `build` and `fault`: a stop leaves its site in `t[0]` and answers an
+    /// overflow beside its fault code
     Build,
-    /// `fault`: a stop answers its fault code
+    /// Outlined walk of `build` and `fault` taking state and cursor by value and returning
+    /// `(ended, t, it)` so call-mode optimization keeps the walk outlined
+    BuildValue,
+    /// A replay of one check, where a stop answers its fault code
     Fault,
     /// The projection check on a kept initial state, before the runner owns an arena
     InitialView,
@@ -340,6 +273,8 @@ pub enum Role {
     /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
     /// passed the VIEW's checks when it was generated, and each initial state when lowered
     Fingerprint,
+    /// A statement with a function of its own: a stop answers its fault code
+    Region,
 }
 
 /// The cursor of a slot walk: the emission it returns at and the one it is at
@@ -369,7 +304,38 @@ pub struct PrunedChecks {
 /// The function answering the first action property a pruned edge breaks
 pub const PRUNED_PROPERTIES: &str = "pruned_properties";
 
+/// The function answering the first check a pruned edge breaks
+const PRUNED_EDGE: &str = "pruned_edge";
+
 impl PrunedChecks {
+    /// Defines the function [`Self::code`] calls, which every place of the walk that prunes a
+    /// successor shares. It takes the states by value, as the CPU's code generator writes one
+    /// taking references out at each call
+    pub fn declare(self, out: &mut ModuleBuilder, words: u64) -> BuildResult<()> {
+        out.func(PRUNED_EDGE, Ty::Int(Int::U32), false, |f| {
+            let t = f.param("t", words_ty(words), Pass::Value)?;
+            let s = match self.properties {
+                true => Some(f.param("s", words_ty(words), Pass::Value)?),
+                false => None,
+            };
+            let mut b = f.body();
+            let code = b.let_val(
+                "check",
+                b.call("invariants_hold", vec![StagedArg::local_ref(&t)])?,
+            )?;
+            if let Some(s) = s {
+                b.if_then(code.get().eq(StagedVal::u32(0))?, |b| {
+                    let edge = b.call(
+                        PRUNED_PROPERTIES,
+                        vec![StagedArg::local_ref(&s), StagedArg::local_ref(&t)],
+                    )?;
+                    b.assign_local(&code, edge)
+                })?;
+            }
+            b.ret(code.get())
+        })
+    }
+
     /// The code of the first check the pruned edge from `s` to `t` breaks, 0 when none
     pub fn code(
         self,
@@ -377,20 +343,12 @@ impl PrunedChecks {
         s: &StagedLocal,
         t: &StagedLocal,
     ) -> BuildResult<StagedVal> {
-        let code = b.let_val(
-            "check",
-            b.call("invariants_hold", vec![StagedArg::local_ref(t)])?,
-        )?;
+        let mut args = vec![StagedArg::local_ref(t)];
         if self.properties {
-            b.if_then(code.get().eq(StagedVal::u32(0))?, |b| {
-                let edge = b.call(
-                    PRUNED_PROPERTIES,
-                    vec![StagedArg::local_ref(s), StagedArg::local_ref(t)],
-                )?;
-                b.assign_local(&code, edge)
-            })?;
+            args.push(StagedArg::local_ref(s));
         }
-        Ok(code.get())
+        let code = b.call(PRUNED_EDGE, args)?;
+        Ok(b.let_val("check", code)?.get())
     }
 }
 
@@ -398,24 +356,36 @@ impl PrunedChecks {
 /// it yields it
 type Then<'k, 'm> = &'k dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>, &CoreVal) -> LR<()>;
 
+/// The witnesses a walk has found
+#[derive(Clone)]
+enum Witnesses {
+    /// Whether it found one, past which TLC looks no further
+    Any(TypedLocal<bool>),
+    /// How many, up to [`MANY`]
+    Count(StagedLocal),
+}
+
 /// One walk's view of the function it lowers into
 #[derive(Clone)]
 pub struct Ctx<'m> {
     pub l: &'m Lowering<'m>,
     pub role: Role,
-    pub s: StagedLocal,
+    /// Absent from a shared statement that reads none of it
+    pub s: Option<StagedLocal>,
     pub t: Option<StagedLocal>,
     pub cursor: Option<Cursor>,
     pub sink: Option<SinkWalk>,
     /// Whether the walk is past the point its successor was generated (its constraints and
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
-    /// Whether the innermost ENABLED being searched found a step, past which TLC looks no further
-    found: Option<TypedLocal<bool>>,
-    temps: HashMap<TempId, Held>,
+    /// What the innermost region of witnesses being walked has found
+    found: Option<Witnesses>,
+    pub(super) temps: HashMap<TempId, Held>,
+    /// How a shared statement that may stop does
+    pub(super) ending: Option<Ending>,
     /// The function or sequence each unlisted domain is of, which its membership tests read
     /// instead of a list of its keys
-    domains: HashMap<TempId, CoreVal>,
+    pub(super) domains: HashMap<TempId, CoreVal>,
     /// The members each set written out has, which a set of bits takes one by one
     listed: HashMap<TempId, Rc<[CoreVal]>>,
 }
@@ -424,24 +394,34 @@ pub(super) fn u64v(v: u64) -> StagedVal {
     StagedVal::u64(v)
 }
 
+/// How the function of a shared statement ends without a value
+#[derive(Clone)]
+pub(super) struct Ending {
+    /// The faults it ends with
+    pub raised: Rc<RefCell<Vec<FaultKind>>>,
+    /// What it answers beside the fault's code
+    pub none: StagedLocal,
+}
+
 impl<'m> Ctx<'m> {
     pub fn new(
         l: &'m Lowering<'m>,
         role: Role,
-        s: StagedLocal,
+        s: impl Into<Option<StagedLocal>>,
         t: Option<StagedLocal>,
         cursor: Option<Cursor>,
     ) -> Self {
         Ctx {
             l,
             role,
-            s,
+            s: s.into(),
             t,
             cursor,
             sink: None,
             generated: false,
             found: None,
             temps: HashMap::new(),
+            ending: None,
             domains: HashMap::new(),
             listed: HashMap::new(),
         }
@@ -452,6 +432,14 @@ impl<'m> Ctx<'m> {
         let mut cx = Ctx::new(l, Role::Search, s, Some(t), None);
         cx.sink = Some(sink);
         cx
+    }
+
+    /// The state the walk is on
+    fn state(&self) -> LR<&StagedLocal> {
+        match &self.s {
+            Some(s) => Ok(s),
+            None => bug("a shared statement reads a state it is not given"),
+        }
     }
 
     fn u(&self) -> &'m Universes {
@@ -467,6 +455,14 @@ impl<'m> Ctx<'m> {
 
     fn stmt(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         self.l.control.tick()?;
+        match self.shared(b, s)? {
+            true => Ok(()),
+            false => self.in_place(b, s),
+        }
+    }
+
+    /// Lowers `s` here, though the statements inside it may have functions
+    pub(super) fn in_place(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         match s {
             Stmt::Let { dst, sort, def } => {
                 if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
@@ -505,13 +501,21 @@ impl<'m> Ctx<'m> {
                 self.guard_fail(b, c, Some(*site))
             }
             Stmt::Effect { effect, site } => self.effect(b, effect, site),
-            Stmt::Enabled { dst, search } => {
-                let found = b.let_typed(&format!("v{}", dst.0), TypedVal::lit(false))?;
+            Stmt::Witness { dst, seek, search } => {
+                let name = format!("v{}", dst.0);
+                let found = match seek {
+                    Seek::Any => Witnesses::Any(b.let_typed(&name, TypedVal::lit(false))?),
+                    Seek::Count => Witnesses::Count(b.let_val(&name, StagedVal::i64(0))?),
+                };
                 let mut cx = self.clone();
                 cx.found = Some(found.clone());
                 carry(|k| b.block(|b| k.hold(cx.action(b, search))))?;
-                let local = b.let_val("enabled", found.get().into_val())?;
-                self.bind(*dst, local, Rep::Bool)
+                let (found, rep) = match &found {
+                    Witnesses::Any(found) => (found.get().into_val(), Rep::Bool),
+                    Witnesses::Count(n) => (n.get(), Rep::Int),
+                };
+                let local = b.let_val("witness", found)?;
+                self.bind(*dst, local, rep)
             }
             Stmt::If {
                 cond,
@@ -596,7 +600,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Records the local holding temporary `dst`, which no statement bound before
-    fn bind(&mut self, dst: TempId, local: StagedLocal, rep: Rep) -> LR<()> {
+    pub(super) fn bind(&mut self, dst: TempId, local: StagedLocal, rep: Rep) -> LR<()> {
         let value = HeldValue::Local(local);
         self.hold(dst, Held { rep, value })
     }
@@ -701,8 +705,14 @@ impl<'m> Ctx<'m> {
             let walked = match &bound.domain {
                 Domain::Set(set) => {
                     let rep = self.rep_of(set)?;
-                    let domain = self.operand(set, &rep)?;
-                    Walked::Set(rep, b.let_val("dom", domain)?)
+                    if rep == Rep::Handle {
+                        let set = self.operand(set, &Rep::Handle)?;
+                        let xs = self.arena(b, ArenaFn::Members, vec![set], None)?;
+                        Walked::Whole(b.let_val("dom", xs)?)
+                    } else {
+                        let domain = self.operand(set, &rep)?;
+                        Walked::Set(rep, b.let_val("dom", domain)?)
+                    }
                 }
                 Domain::Interval { lo, hi } => {
                     let lo = b.let_val("lo", self.int(lo)?)?;
@@ -728,6 +738,15 @@ impl<'m> Ctx<'m> {
         };
         let (set, mask) = match walked {
             Walked::Set(rep, value) => (rep, value),
+            Walked::Whole(xs) => {
+                let x = self.clone();
+                return self.each_at(b, xs.get(), &|b, _, member| {
+                    let mut x = x.clone();
+                    let local = b.let_val(&format!("v{}", elem.0), member)?;
+                    x.bind(*elem, local, Rep::Handle)?;
+                    x.nest(b, inner, until, body)
+                });
+            }
             Walked::Interval { lo, hi } => {
                 let mut x = self.clone();
                 return carry(|held| {
@@ -858,12 +877,17 @@ impl<'m> Ctx<'m> {
                 let mut inner = cx.clone();
                 cx.searching(b, &mut |b| inner.action(b, body))
             }),
-            Action::Found => {
-                let Some(found) = &self.found else {
-                    return bug("a witness outside an ENABLED");
-                };
-                Ok(b.assign_typed(found, TypedVal::lit(true))?)
-            }
+            Action::Found => match &self.found {
+                Some(Witnesses::Any(found)) => Ok(b.assign_typed(found, TypedVal::lit(true))?),
+                Some(Witnesses::Count(n)) => {
+                    let many = StagedVal::i64(i64::from(MANY));
+                    b.if_then(n.get().lt(many)?, |b| {
+                        b.assign_local(n, n.get().wrapping_add(StagedVal::i64(1))?)
+                    })?;
+                    Ok(())
+                }
+                None => bug("a witness outside a region of witnesses"),
+            },
             Action::Generate(Generated::Incomplete { .. }) => self.incomplete(b),
             Action::Generate(Generated::Complete { state, judge }) => {
                 self.complete(b, state)?;
@@ -878,7 +902,7 @@ impl<'m> Ctx<'m> {
         b: &mut BlockBuilder<'_, '_>,
         body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
-        let Some(found) = &self.found else {
+        let Some(Witnesses::Any(found)) = &self.found else {
             return body(b);
         };
         let open = found.get().into_val().logical_not()?;
@@ -900,32 +924,38 @@ impl<'m> Ctx<'m> {
             .zip(self.l.var_reps)
             .enumerate()
         {
-            if let CoreVal::Dynamic(id, _) = v
-                && self.updated(b, &t, *id, i)?
-            {
-                continue;
+            let var = VarId::from_index(i);
+            match v {
+                CoreVal::Dynamic(id, _) if self.updated(b, &t, *id, i)? => continue,
+                CoreVal::Static(c) => {
+                    if let Some(words) = self.l.vars().packed(var, c) {
+                        for w in words {
+                            w.store(b, &t, self.l.words)?;
+                        }
+                        continue;
+                    }
+                }
+                CoreVal::Dynamic(..) => {}
             }
-            self.assign(b, &t, field, rep, v, i)?;
+            self.assign(b, &t, (var, None), (field, rep), v)?;
         }
         self.count_generated(b)?;
         self.generated = true;
         Ok(())
     }
 
-    /// Checks that `v` fits `field` of the successor `t` and stores it there
+    /// Checks that `v` fits the part `at` of the successor `t` and stores it there
     fn assign(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
-        field: &Field,
-        rep: &Rep,
+        at: (VarId, Option<&CanonValue>),
+        part: (&Field, &Rep),
         v: &CoreVal,
-        i: usize,
     ) -> LR<()> {
-        let x = b.let_val(&format!("x{i}"), self.operand(v, rep)?)?;
-        let fits = field.fits(b, &x.get(), rep, self.u())?;
-        self.guard_fail(b, fits, None)?;
-        field.store(b, &t.place(), x.get(), rep, self.u())
+        let x = b.let_val(&format!("x{}", at.0.index()), self.operand(v, part.1)?)?;
+        let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_fail(b, fits, None);
+        (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
     }
 
     /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
@@ -939,7 +969,7 @@ impl<'m> Ctx<'m> {
     ) -> LR<bool> {
         match self.l.parts.def(v) {
             Some(Part::Read { var, next: false }) if var.index() == i => {
-                self.l.fields[i].copy(b, &t.place(), &self.s.get())?;
+                self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
                 Ok(true)
             }
             Some(Part::Update {
@@ -948,13 +978,20 @@ impl<'m> Ctx<'m> {
                 key,
                 value,
             }) if var.index() == i => {
-                let Some((field, rep)) = self.l.vars().entry(*var, key) else {
+                let Some(entry) = self.l.vars().entry(*var, key) else {
                     return bug("an update of an entry its variable does not pack");
                 };
                 if !self.updated(b, t, *base, i)? {
                     return bug("an update of another variable");
                 }
-                self.assign(b, t, field, rep, value, i)?;
+                let assign = |b: &mut BlockBuilder<'_, '_>| {
+                    self.assign(b, t, (*var, Some(key)), (entry.field, entry.rep), value)
+                };
+                match entry.held(&t.get())? {
+                    // a key outside the domain leaves the function as it is
+                    Some(held) => carry(|k| b.if_then(held, |b| k.hold(assign(b))))?,
+                    None => assign(b)?,
+                }
                 Ok(true)
             }
             Some(Part::Read { .. } | Part::Update { .. }) | None => Ok(false),
@@ -1019,7 +1056,7 @@ impl<'m> Ctx<'m> {
                 };
                 // TLC checks the invariants on a successor the constraints prune, and stops
                 // at the first it breaks
-                let code = checks.code(b, &self.s, t)?;
+                let code = checks.code(b, self.state()?, t)?;
                 carry(|k| {
                     b.if_then(code.clone().ne(StagedVal::u32(0))?, |b| {
                         b.sink_pruned(code)?;
@@ -1027,11 +1064,10 @@ impl<'m> Ctx<'m> {
                     })
                 })
             }
-            Role::Build | Role::Fault => {
+            Role::Build | Role::BuildValue => {
                 let Some(c) = &self.cursor else {
                     return bug("a successor outside a slot walk");
                 };
-                let role = self.role;
                 let it = c.it.clone();
                 let here = c.at.get().eq(c.want.get())?;
                 carry(|k| {
@@ -1039,22 +1075,41 @@ impl<'m> Ctx<'m> {
                         if keyed {
                             k.hold(self.view_checks(b))?;
                         }
-                        if role == Role::Build {
-                            b.assign(
-                                it.place().index(u64v(0))?,
-                                c.at.get().wrapping_add(u64v(1))?,
-                            )?;
-                            b.ret(StagedVal::u32(one(outcome)))
-                        } else {
-                            b.ret(StagedVal::u32(0))
-                        }
+                        b.assign(
+                            it.place().index(u64v(0))?,
+                            c.at.get().wrapping_add(u64v(1))?,
+                        )?;
+                        k.hold(self.ret_build(b, u64v(one(outcome).into())))
                     })
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
-            Role::InitialView | Role::Check(_) | Role::Atom(_) | Role::Fingerprint => {
-                bug("a successor outside a slot walk")
+            Role::Fault
+            | Role::InitialView
+            | Role::Check(_)
+            | Role::Atom(_)
+            | Role::Fingerprint
+            | Role::Region => bug("a successor outside a slot walk"),
+        }
+    }
+
+    /// Returns from a slot walk, packing `(ended, t, it)` when the walk is outlined by value
+    fn ret_build(&self, b: &mut BlockBuilder<'_, '_>, ended: StagedVal) -> LR<()> {
+        match self.role {
+            Role::Build => Ok(b.ret(ended)?),
+            Role::BuildValue => {
+                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
+                    return bug("a build without a successor");
+                };
+                Ok(b.ret(StagedVal::tuple(vec![ended, t.get(), c.it.get()]))?)
             }
+            Role::Search
+            | Role::Fault
+            | Role::InitialView
+            | Role::Region
+            | Role::Fingerprint
+            | Role::Atom(_)
+            | Role::Check(_) => bug("a build return outside a slot walk"),
         }
     }
 
@@ -1067,7 +1122,7 @@ impl<'m> Ctx<'m> {
                 b.sink_overflow()?;
                 self.leave_search(b)
             }
-            Role::Build => {
+            Role::Build | Role::BuildValue => {
                 let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
                     return bug("a build without a successor");
                 };
@@ -1076,14 +1131,16 @@ impl<'m> Ctx<'m> {
                     u64v(warpspec_abi::INCOMPLETE_SITE),
                 )?;
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
-                Ok(b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))?)
+                // the host reads an incomplete successor from its site, as an encoding check
+                // whose error is TLC's
+                self.ret_build(b, stopped(warpspec_abi::FAULT_OVERFLOW))
             }
-            // the host reads an incomplete successor from its site, as an encoding check
-            // whose error is TLC's
-            Role::Fault => Ok(b.ret(StagedVal::u32(warpspec_abi::FAULT_OVERFLOW))?),
-            Role::InitialView | Role::Check(_) | Role::Atom(_) | Role::Fingerprint => {
-                bug("a successor outside a slot walk")
-            }
+            Role::Fault
+            | Role::InitialView
+            | Role::Check(_)
+            | Role::Atom(_)
+            | Role::Fingerprint
+            | Role::Region => bug("a successor outside a slot walk"),
         }
     }
 
@@ -1097,7 +1154,7 @@ impl<'m> Ctx<'m> {
         cx.temps.clear();
         carry(|k| {
             b.block(|b| {
-                cx.s = self.l.keyed(b, t.clone())?;
+                cx.s = Some(self.l.keyed(b, t.clone())?);
                 k.hold(cx.view_fault(b))
             })
         })
@@ -1229,15 +1286,16 @@ impl<'m> Ctx<'m> {
                 b.sink_overflow()?;
                 self.leave_search(b)
             }
-            Role::Build => {
+            Role::Build | Role::BuildValue => {
                 let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
                     return bug("a build without a successor");
                 };
                 b.assign(t.place().index(u64v(0))?, u64v(at))?;
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
-                Ok(b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))?)
+                self.ret_build(b, stopped(kind.to_code()))
             }
             Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
+            Role::Region => self.leave_region(b, StagedVal::u32(kind.to_code()), &[kind]),
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Atom(code) => Ok(b.ret(StagedVal::u32(code))?),
             Role::Check(code) => {
@@ -1251,21 +1309,47 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// Consume the success bit before using the result of an arena operation
-    fn arena(
+    /// Ends a shared statement's function without a value, answering `code`, one of `kinds`
+    fn leave_region(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        op: ArenaFn,
-        args: Vec<StagedVal>,
-    ) -> LR<StagedVal> {
-        if self.role == Role::InitialView {
-            return self
-                .l
-                .no("a VIEW computation that needs the runner's arena");
+        code: StagedVal,
+        kinds: &[FaultKind],
+    ) -> LR<()> {
+        let Some(Ending { raised, none }) = &self.ending else {
+            return bug("a shared statement that cannot stop has a stop");
+        };
+        let mut raised = raised.borrow_mut();
+        for kind in kinds {
+            if !raised.contains(kind) {
+                raised.push(*kind);
+            }
         }
-        let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
-        self.guard_fail(b, result.get().field(1)?, None)?;
-        Ok(result.get().field(0)?)
+        Ok(b.ret(StagedVal::tuple(vec![code, none.get()]))?)
+    }
+
+    /// Stops the walk as the shared statement that answered `code` did, with one of `kinds`
+    pub(super) fn fail_code(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        code: &StagedVal,
+        kinds: &[FaultKind],
+    ) -> LR<()> {
+        if self.role == Role::Region {
+            return self.leave_region(b, code.clone(), kinds);
+        }
+        let Some((last, others)) = kinds.split_last() else {
+            // it stops only where a check of its own fails, so the code is always 0
+            return self.fail(b, None);
+        };
+        // these answer alike whatever the fault is
+        if !matches!(self.role, Role::Search | Role::Atom(_)) {
+            for kind in others {
+                let hit = code.clone().eq(StagedVal::u32(kind.to_code()))?;
+                carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, *kind))))?;
+            }
+        }
+        self.fail_kind(b, *last)
     }
 
     // operands and expressions
@@ -1284,39 +1368,9 @@ impl<'m> Ctx<'m> {
     /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
     fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         match v {
-            CoreVal::Dynamic(t, _) => match (self.temps.get(t).map(|h| (h, &h.rep)), rep) {
-                (Some((l, r)), _) if r == rep => Ok(l.get()),
-                (Some((l, r @ Rep::Record(_))), Rep::Variants(rows)) => {
-                    let Some(i) = rows.iter().position(|row| row == r) else {
-                        return self.l.no("unknown record shape");
-                    };
-                    Ok(Rep::variant(rows, i, l.get(), self.u())?)
-                }
-                (Some((l, Rep::Tuple(rs))), Rep::Seq(e, cap))
-                    if rs.len() <= *cap as usize && rs.iter().all(|r| r == &**e) =>
-                {
-                    let parts = (0..rs.len())
-                        .map(|i| l.get().field(i as u32))
-                        .collect::<BuildResult<_>>()?;
-                    Ok(Rep::seq(e, *cap, parts, self.u())?)
-                }
-                // a tuple or record is the function on its positions or names, which a
-                // function whose domain changes may be
-                (Some((l, Rep::Tuple(rs))), Rep::Fun(k @ Keys::Scalar(Kind::Int), e))
-                    if rs.iter().all(|r| r == &**e) =>
-                {
-                    let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
-                    self.graph(&l.get(), keys, *k, e)
-                }
-                (Some((l, Rep::Record(fs))), Rep::Fun(k @ Keys::Scalar(Kind::Str), e))
-                    if fs.iter().all(|(_, r)| r == &**e) =>
-                {
-                    let names = self.l.tree.names();
-                    let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
-                    self.graph(&l.get(), keys, *k, e)
-                }
-                (Some((_, r)), _) => self.l.no(format!("a value held as {r:?} used as {rep:?}")),
-                (None, _) => bug("a temporary read before it is bound"),
+            CoreVal::Dynamic(t, sort) => match self.temps.get(t) {
+                Some(l) => self.coerce(l.get(), &l.rep, sort, rep),
+                None => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
                 Some(x) => Ok(x),
@@ -1325,10 +1379,125 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// The function form over `k` of the register `x`, whose fields are the values at `keys`
-    fn graph(
+    /// Converts a register value `val` of form `from` (and sort `sort`) into `rep`
+    fn coerce(&self, val: StagedVal, from: &Rep, sort: &Sort, rep: &Rep) -> LR<StagedVal> {
+        if from == rep {
+            return Ok(val);
+        }
+        if *sort == Sort::Bottom {
+            return Ok(rep.zero(self.u())?);
+        }
+        match (from, rep) {
+            (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
+                Ok(rep.zero(self.u())?)
+            }
+            (Rep::Seq(..), Rep::Seq(..)) if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) => {
+                Ok(rep.zero(self.u())?)
+            }
+            (Rep::Record(fs), Rep::Record(gs))
+                if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b) =>
+            {
+                let field_sorts = if let Sort::Record(map) = sort {
+                    Some(map)
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(fs.len());
+                for (i, ((name, fr), (_, gr))) in fs.iter().zip(gs).enumerate() {
+                    let fsort = field_sorts
+                        .and_then(|m| m.get(name))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce(val.clone().field(i as u32)?, fr, fsort, gr)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
+                let elem_sorts = if let Sort::Tuple(xs) = sort {
+                    Some(xs.as_slice())
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, (fr, tr)) in rs.iter().zip(ts).enumerate() {
+                    let esort = elem_sorts
+                        .and_then(|xs| xs.get(i))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce(val.clone().field(i as u32)?, fr, esort, tr)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Record(fs), Rep::Variants(rows)) => {
+                if let Some(i) = rows.iter().position(|row| row == from) {
+                    return Ok(Rep::variant(rows, i, val, self.u())?);
+                }
+                let Some(i) = rows.iter().position(|row| {
+                    matches!(row, Rep::Record(gs) if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b))
+                }) else {
+                    return self.l.no("unknown record shape");
+                };
+                let coerced = self.coerce(val, from, sort, &rows[i])?;
+                Ok(Rep::variant(rows, i, coerced, self.u())?)
+            }
+            (Rep::Tuple(rs), Rep::Seq(e, cap)) if rs.len() <= *cap as usize => {
+                let elem_sorts = if let Sort::Tuple(xs) = sort {
+                    Some(xs.as_slice())
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, r) in rs.iter().enumerate() {
+                    let esort = elem_sorts
+                        .and_then(|xs| xs.get(i))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce(val.clone().field(i as u32)?, r, esort, e)?);
+                }
+                Ok(Rep::seq(e, *cap, parts, self.u())?)
+            }
+            // a tuple or record is the function on its positions or names, which a
+            // function whose domain changes may be
+            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
+                let elem_sorts = if let Sort::Tuple(xs) = sort {
+                    Some(xs.as_slice())
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, r) in rs.iter().enumerate() {
+                    let esort = elem_sorts
+                        .and_then(|xs| xs.get(i))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce(val.clone().field(i as u32)?, r, esort, e)?);
+                }
+                let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
+                self.graph_vals(parts, keys, *k, e)
+            }
+            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e)) => {
+                let field_sorts = if let Sort::Record(map) = sort {
+                    Some(map)
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(fs.len());
+                for (i, (name, r)) in fs.iter().enumerate() {
+                    let fsort = field_sorts
+                        .and_then(|m| m.get(name))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce(val.clone().field(i as u32)?, r, fsort, e)?);
+                }
+                let names = self.l.tree.names();
+                let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
+                self.graph_vals(parts, keys, *k, e)
+            }
+            _ => self
+                .l
+                .no(format!("a value held as {from:?} used as {rep:?}")),
+        }
+    }
+
+    /// The function form over `k` of `parts`, which are the values at `keys`
+    fn graph_vals(
         &self,
-        x: &StagedVal,
+        parts: Vec<StagedVal>,
         keys: impl Iterator<Item = Option<CanonValue>>,
         k: Keys,
         range: &Rep,
@@ -1336,19 +1505,22 @@ impl<'m> Ctx<'m> {
         let u = self.u();
         let mut mask = 0u64;
         let mut vals = vec![None; u.keys(k).len()];
-        for (i, key) in keys.enumerate() {
+        for (part, key) in parts.into_iter().zip(keys) {
             let Some(j) = key.and_then(|key| u.key_index(k, &key)) else {
                 return self
                     .l
                     .no("a function on a key no function the model holds has");
             };
             mask |= 1 << j;
-            vals[j] = Some(x.clone().field(super::rep::index(i)?)?);
+            vals[j] = Some(part);
         }
-        let vals = vals
+        let mut vals = vals
             .into_iter()
             .map(|v| v.map_or_else(|| range.zero(u), Ok))
             .collect::<BuildResult<Vec<_>>>()?;
+        if vals.is_empty() {
+            vals.push(range.zero(u)?);
+        }
         Ok(StagedVal::tuple(vec![
             u64v(mask),
             StagedVal::array(range.ty(u), vals)?,
@@ -1494,19 +1666,7 @@ impl<'m> Ctx<'m> {
     /// Whether the register of `f` tells a key of it at once, by its mask of scalar keys or its
     /// length, without a list of the keys
     fn tests_keys(&self, f: &CoreVal) -> LR<bool> {
-        Ok(match self.rep_of(f)? {
-            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) | Rep::Variants(_) => true,
-            Rep::Fun(Keys::Compound(_), _)
-            | Rep::Handle
-            | Rep::Bool
-            | Rep::Int
-            | Rep::Atom(_)
-            | Rep::Set(_)
-            | Rep::Mask(_)
-            | Rep::Members(..)
-            | Rep::Tuple(_)
-            | Rep::Record(_) => false,
-        })
+        Ok(self.rep_of(f)?.tests_keys())
     }
 
     /// Whether `x` is a key of `f`, which [`Self::tests_keys`] allowed
@@ -1520,6 +1680,13 @@ impl<'m> Ctx<'m> {
             let i = self.int(x)?;
             let len = held.field(0)?.cast(Int::I64)?;
             return Ok(i.clone().ge(StagedVal::i64(1))?.and(i.le(len)?)?);
+        }
+        if let Rep::Tuple(xs) = &rep {
+            let i = self.int(x)?;
+            return Ok(i
+                .clone()
+                .ge(StagedVal::i64(1))?
+                .and(i.le(StagedVal::i64(xs.len() as i64))?)?);
         }
         let Rep::Fun(keys, _) = rep else {
             return bug("the keys of a value that is no represented function");
@@ -1591,12 +1758,12 @@ impl<'m> Ctx<'m> {
             CoreExpr::Val(v) => self.operand(v, rep),
             CoreExpr::ReadVar(x) | CoreExpr::ReadPrime(x) => {
                 let state = match (e, &self.t) {
-                    (CoreExpr::ReadPrime(_), Some(t)) => t.get(),
+                    (CoreExpr::ReadPrime(_), Some(t)) => t,
                     // the verifier allows a primed read only over an edge, whose end is `t`
                     (CoreExpr::ReadPrime(_), None) => {
                         return bug("a primed read outside an edge");
                     }
-                    _ => self.s.get(),
+                    _ => self.state()?,
                 };
                 let (Some(f), Some(r)) =
                     (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
@@ -1608,7 +1775,7 @@ impl<'m> Ctx<'m> {
                         .l
                         .no("a variable read in another form than its layout's");
                 }
-                Ok(f.read(b, &state, r, u)?)
+                self.l.codecs.read(b, state, (*x, None), (f, r), u)
             }
             CoreExpr::Unary(op, v) => match op {
                 CoreUnOp::Not => Ok(self.boolean(v)?.logical_not()?),
@@ -1685,16 +1852,8 @@ impl<'m> Ctx<'m> {
                             (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
                         }
                     }
-                    r @ (Rep::Seq(..) | Rep::Handle) => {
-                        let val = self.operand(v, &r)?;
-                        let (cap, n) = if let Rep::Seq(_, cap) = r {
-                            (cap, b.share("len", val.field(0)?)?)
-                        } else {
-                            let n = self.arena(b, ArenaFn::Len, vec![val])?.cast(Int::U64)?;
-                            // a handle has no inline bound to protect the domain buffer
-                            self.guard_fail(b, n.clone().le(u64v(u64::from(u.seq_cap)))?, None)?;
-                            (u.seq_cap, n)
-                        };
+                    ref r @ Rep::Seq(_, cap) => {
+                        let n = b.share("len", self.operand(v, r)?.field(0)?)?;
                         if let Rep::Members(e, size) = rep {
                             let out = b.let_val("domain", rep.zero(u)?)?;
                             if *size < cap || **e != Rep::Int {
@@ -1740,7 +1899,8 @@ impl<'m> Ctx<'m> {
                             }
                         }
                     }
-                    Rep::Bool
+                    Rep::Handle
+                    | Rep::Bool
                     | Rep::Int
                     | Rep::Atom(_)
                     | Rep::Set(_)
@@ -1754,10 +1914,8 @@ impl<'m> Ctx<'m> {
                 CoreUnOp::Len => match self.rep_of(v)? {
                     Rep::Tuple(xs) => Ok(StagedVal::i64(xs.len() as i64)),
                     r @ Rep::Seq(..) => Ok(self.operand(v, &r)?.field(0)?.cast(Int::I64)?),
-                    Rep::Handle => {
-                        self.arena(b, ArenaFn::Len, vec![self.operand(v, &Rep::Handle)?])
-                    }
-                    Rep::Bool
+                    Rep::Handle
+                    | Rep::Bool
                     | Rep::Int
                     | Rep::Atom(_)
                     | Rep::Set(_)
@@ -1778,47 +1936,30 @@ impl<'m> Ctx<'m> {
                     // the check before it rules out the empty sequence
                     Ok(self.operand(v, &r)?.field(1)?.index(u64v(0))?)
                 }
-                CoreUnOp::Tail if rep == &Rep::Handle => {
-                    self.arena(b, ArenaFn::Tail, vec![self.operand(v, rep)?])
-                }
                 CoreUnOp::Tail => {
                     let r = self.seq_rep(v)?;
                     let Rep::Seq(e, cap) = &r else {
                         return bug("a sequence form that is no sequence");
                     };
-                    let s = b.let_val("tail_of", self.operand(v, &r)?)?;
+                    let s = b.let_val("tail", self.operand(v, &r)?)?;
                     let n = b.share("len", s.get().field(0)?)?;
-                    let mut parts = Vec::with_capacity(*cap as usize);
-                    for j in 0..u64::from(*cap) {
-                        parts.push(if j + 1 < u64::from(*cap) {
-                            s.get().field(1)?.index(u64v(j + 1))?
-                        } else {
-                            e.zero(u)?
-                        });
+                    if *cap == 0 {
+                        return Ok(s.get());
                     }
                     // the check before it rules out the empty sequence, and the length never
                     // wraps whatever it proved
-                    let len = StagedVal::select(
-                        n.clone().eq(u64v(0))?,
-                        u64v(0),
-                        n.wrapping_sub(u64v(1))?,
-                    )?;
-                    Ok(StagedVal::tuple(vec![
-                        len,
-                        StagedVal::array(e.ty(u), parts)?,
-                    ]))
+                    b.if_then(n.clone().gt(u64v(0))?, |b| {
+                        let last = b.share("last", n.wrapping_sub(u64v(1))?)?;
+                        b.for_range_val("i", u64v(0), last.clone(), |b, i| {
+                            let v = (s.get().field(1)?).index(i.clone().wrapping_add(u64v(1))?)?;
+                            b.assign(s.place().field(1)?.index(i)?, v)
+                        })?;
+                        b.assign(s.place().field(1)?.index(last.clone())?, e.zero(u)?)?;
+                        b.assign(s.place().field(0)?, last)
+                    })?;
+                    Ok(s.get())
                 }
             },
-            CoreExpr::Binary(op @ (CoreBinOp::Append | CoreBinOp::Concat), x, y)
-                if rep == &Rep::Handle =>
-            {
-                let op = if matches!(op, CoreBinOp::Append) {
-                    ArenaFn::Append
-                } else {
-                    ArenaFn::Concat
-                };
-                self.arena(b, op, vec![self.operand(x, rep)?, self.operand(y, rep)?])
-            }
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Apply, x, y) => self.apply(b, x, y, rep),
@@ -1915,7 +2056,8 @@ impl<'m> Ctx<'m> {
                 b.assign(f.place().field(0)?, keys)?;
                 Ok(f.get())
             }
-            CoreExpr::InternOp { .. } => self.l.no("an interned-value operation"),
+            CoreExpr::Convert { value, site } => self.convert(b, value, rep, *site),
+            CoreExpr::Arena { op, args, site } => self.on_arena(b, *op, args, *site),
         }
     }
 
@@ -2113,8 +2255,23 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
         x: &CoreVal,
     ) -> LR<()> {
-        if let Rep::Members(e, _) = rep {
-            return self.insert(b, out, rep, self.operand(x, e)?);
+        match rep {
+            Rep::Members(e, _) => return self.insert(b, out, rep, self.operand(x, e)?),
+            // a set held whole is gathered in the buffer `out` names
+            Rep::Handle => {
+                let x = self.operand(x, rep)?;
+                return Ok(b.arena_stmt(ArenaFn::VecPush, vec![out.get(), x])?);
+            }
+            Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Mask(_)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Seq(..) => {}
         }
         let at = self.place(b, x, rep)?;
         self.add(b, out, rep, at)
@@ -2181,6 +2338,21 @@ impl<'m> Ctx<'m> {
 
     fn set(&self, b: &mut BlockBuilder<'_, '_>, source: &SetSource, rep: &Rep) -> LR<StagedVal> {
         let u = self.u();
+        if *rep == Rep::Handle {
+            let out = self.buffer(b)?;
+            match source {
+                SetSource::Listed(xs) => {
+                    xs.iter().try_for_each(|x| self.collect(b, &out, rep, x))?
+                }
+                SetSource::Comprehension { kind, plan, body } => {
+                    self.comprehend(b, (*kind, plan, body), &out, rep)?;
+                }
+                SetSource::Combine(..) | SetSource::Flatten(_) | SetSource::Power(_) => {
+                    return bug("an operation on sets held whole outside the arena");
+                }
+            }
+            return self.arena(b, ArenaFn::SetOfVec, vec![out.get()], None);
+        }
         let elem = self.elem_rep(rep)?;
         if let SetSource::Combine(op, x, y) = source
             && !matches!(rep, Rep::Members(..))
@@ -2287,23 +2459,31 @@ impl<'m> Ctx<'m> {
                 })?;
             }
             SetSource::Comprehension { kind, plan, body } => {
-                let mut cx = self.clone();
-                cx.plan(b, &plan.bounds, None, &|cx, b| {
-                    cx.block_then(b, body, &|cx, b, v| match kind {
-                        Collect::Map => cx.collect(b, &out, rep, v),
-                        Collect::Filter => {
-                            let bound = &plan.bounds[0];
-                            let x = CoreVal::Dynamic(bound.elem, bound.sort.clone());
-                            let keep = cx.boolean(v)?;
-                            carry(|held| {
-                                b.if_then(keep, |b| held.hold(cx.collect(b, &out, rep, &x)))
-                            })
-                        }
-                    })
-                })?;
+                self.comprehend(b, (*kind, plan, body), &out, rep)?;
             }
         }
         Ok(out.get())
+    }
+
+    /// Puts every member a comprehension makes in the set `out`
+    fn comprehend(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        (kind, plan, body): (Collect, &IterPlan, &Block),
+        out: &StagedLocal,
+        rep: &Rep,
+    ) -> LR<()> {
+        self.clone().plan(b, &plan.bounds, None, &|cx, b| {
+            cx.block_then(b, body, &|cx, b, v| match kind {
+                Collect::Map => cx.collect(b, out, rep, v),
+                Collect::Filter => {
+                    let bound = &plan.bounds[0];
+                    let x = CoreVal::Dynamic(bound.elem, bound.sort.clone());
+                    let keep = cx.boolean(v)?;
+                    carry(|held| b.if_then(keep, |b| held.hold(cx.collect(b, out, rep, &x))))
+                }
+            })
+        })
     }
 
     /// Whether `x` and `y` are one member of a listed universe, none where the walk knows no
@@ -2337,7 +2517,7 @@ impl<'m> Ctx<'m> {
                 let packed = match self.l.parts.compared(self.l.vars(), x, y) {
                     Some(c) => {
                         let t = self.t.as_ref().map(|t| t.get());
-                        c.emit(b, &self.s.get(), t.as_ref(), self.l.words)?
+                        c.emit(b, &self.state()?.get(), t.as_ref(), self.l.words)?
                     }
                     None => None,
                 };
@@ -2494,15 +2674,16 @@ impl<'m> Ctx<'m> {
     ) -> LR<StagedVal> {
         let u = self.u();
         if let (Some(Part::Read { var, next }), CoreVal::Static(key)) = (self.l.parts.part(f), k)
-            && let Some((field, r)) = self.l.vars().entry(*var, key)
-            && r == rep
+            && let Some(entry) = self.l.vars().entry(*var, key)
+            && entry.rep == rep
         {
             let state = match (next, &self.t) {
-                (true, Some(t)) => t.get(),
+                (true, Some(t)) => t,
                 (true, None) => return bug("a primed read outside an edge"),
-                (false, _) => self.s.get(),
+                (false, _) => self.state()?,
             };
-            return field.read(b, &state, r, u);
+            let part = (entry.field, rep);
+            return self.l.codecs.read(b, state, (*var, Some(key)), part, u);
         }
         if let (Some((id, at)), CoreVal::Static(key)) = (self.member_of(f), k)
             && let Node::Str(name) = key.node()
@@ -2513,25 +2694,6 @@ impl<'m> Ctx<'m> {
         let fr = self.rep_of(f)?;
         let fv = b.share("base", self.operand(f, &fr)?)?;
         match &fr {
-            Rep::Handle => {
-                let key = self.arena(b, ArenaFn::Int, vec![self.int(k)?])?;
-                let x = self.arena(b, ArenaFn::Apply, vec![fv, key])?;
-                if *rep == Rep::Handle {
-                    return Ok(x);
-                }
-                if *rep != Rep::Atom(Kind::Model) {
-                    return self.l.no("unpacking an interned function result");
-                }
-                let mut found = StagedVal::bool(false);
-                let mut result = StagedVal::u32(0);
-                for (i, v) in u.values(Kind::Model).iter().enumerate() {
-                    let hit = x.clone().eq(StagedVal::u32(u.handle(v)?))?;
-                    found = found.or(hit.clone())?;
-                    result = StagedVal::select(hit, StagedVal::u32(super::rep::index(i)?), result)?;
-                }
-                self.guard_fail(b, found, None)?;
-                Ok(result)
-            }
             Rep::Fun(kind, r) => {
                 if **r != *rep {
                     return self.l.no("a function's value in another form");
@@ -2566,19 +2728,13 @@ impl<'m> Ctx<'m> {
                         .no(format!("the tuple applied to {c}, outside its domain")),
                 },
                 CoreVal::Dynamic(..) => {
-                    if rs.iter().any(|r| r != rep) {
-                        return self.l.no("a tuple of mixed parts indexed at run time");
-                    }
                     let i = self.int(k)?;
-                    let mut acc = rep.zero(u)?;
-                    for j in (0..rs.len()).rev() {
-                        acc = StagedVal::select(
-                            i.clone().eq(StagedVal::i64(j as i64 + 1))?,
-                            fv.clone().field(j as u32)?,
-                            acc,
-                        )?;
+                    let mut parts = Vec::with_capacity(rs.len());
+                    for (j, r) in rs.iter().enumerate() {
+                        let here = i.clone().eq(StagedVal::i64(j as i64 + 1))?;
+                        parts.push((here, r, fv.clone().field(super::rep::index(j)?)?));
                     }
-                    Ok(acc)
+                    self.one_of(b, parts, rep)
                 }
             },
             Rep::Seq(e, cap) => {
@@ -2608,29 +2764,22 @@ impl<'m> Ctx<'m> {
                 let CoreVal::Static(key) = k else {
                     return self.l.no("a variant field chosen at run time");
                 };
-                let mut result = rep.zero(u)?;
+                let mut fields = Vec::with_capacity(rows.len());
                 for (tag, row) in rows.iter().enumerate() {
                     let Rep::Record(fs) = row else {
                         return bug("non-record variant");
                     };
                     if let Some(i) = field_index(fs, key) {
-                        if fs[i].1 != *rep {
-                            return self.l.no("a variant field of another sort");
-                        }
+                        let here =
+                            (fv.clone().field(0)?).eq(StagedVal::u32(super::rep::index(tag)?))?;
                         let field = fv
                             .clone()
                             .field(super::rep::index(tag + 1)?)?
                             .field(super::rep::index(i)?)?;
-                        result = StagedVal::select(
-                            fv.clone()
-                                .field(0)?
-                                .eq(StagedVal::u32(super::rep::index(tag)?))?,
-                            field,
-                            result,
-                        )?;
+                        fields.push((here, &fs[i].1, field));
                     }
                 }
-                Ok(result)
+                self.one_of(b, fields, rep)
             }
             Rep::Record(fs) => {
                 match k {
@@ -2649,27 +2798,24 @@ impl<'m> Ctx<'m> {
                         // the domain check dominates this lookup. Match string ranks,
                         // not the lexical positions of the record's fields
                         let key = self.operand(k, &Rep::Atom(Kind::Str))?;
-                        let mut result = rep.zero(u)?;
-                        for (i, (name, field)) in fs.iter().enumerate() {
-                            if field != rep {
-                                return self
-                                    .l
-                                    .no("a dynamic record lookup with differing field forms");
-                            }
-                            result = StagedVal::select(
-                                key.clone().eq(self.field_rank(name)?)?,
-                                fv.clone().field(super::rep::index(i)?)?,
-                                result,
-                            )?;
+                        let mut fields = Vec::with_capacity(fs.len());
+                        for (i, (name, r)) in fs.iter().enumerate() {
+                            let here = key.clone().eq(self.field_rank(name)?)?;
+                            fields.push((here, r, fv.clone().field(super::rep::index(i)?)?));
                         }
-                        Ok(result)
+                        self.one_of(b, fields, rep)
                     }
                 }
             }
-            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) | Rep::Members(..) => {
-                self.l
-                    .no("an application of a value that is no represented function")
-            }
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Mask(_)
+            | Rep::Members(..) => self
+                .l
+                .no("an application of a value that is no represented function"),
         }
     }
 
@@ -2874,11 +3020,8 @@ impl Ctx<'_> {
         let s = b.let_val("app", self.operand(x, rep)?)?;
         let n = b.share("len", s.get().field(0)?)?;
         self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None)?;
-        let v = b.share("element", self.operand(y, e)?)?;
-        for j in 0..u64::from(*cap) {
-            b.if_then(n.clone().eq(u64v(j))?, |b| {
-                b.assign(s.place().field(1)?.index(u64v(j))?, v.clone())
-            })?;
+        if *cap > 0 {
+            b.assign(s.place().field(1)?.index(n.clone())?, self.operand(y, e)?)?;
         }
         b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?;
         Ok(s.get())
@@ -2893,34 +3036,23 @@ impl Ctx<'_> {
         y: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
-        let Rep::Seq(e, cap) = rep else {
+        let Rep::Seq(_, cap) = rep else {
             return self.l.no("\\o in another form");
         };
-        let p = b.let_val("cat_l", self.operand(x, rep)?)?;
-        let q = b.let_val("cat_r", self.operand(y, rep)?)?;
-        let (m, n) = (p.get().field(0)?, q.get().field(0)?);
-        let m = b.share("len", m)?;
-        let total = b.share("total", m.clone().wrapping_add(n)?)?;
+        let out = b.let_val("cat", self.operand(x, rep)?)?;
+        let right = b.let_val("cat_r", self.operand(y, rep)?)?;
+        let m = b.share("len", out.get().field(0)?)?;
+        let n = b.share("more", right.get().field(0)?)?;
+        let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
         self.guard_fail(b, total.clone().le(u64v(u64::from(*cap)))?, None)?;
-        let mut parts = Vec::with_capacity(*cap as usize);
-        for j in 0..u64::from(*cap) {
-            // past the left sequence, the right one's element at `j - m`, every position past
-            // its length already its zero
-            let from_right = StagedVal::select(
-                u64v(j).ge(m.clone())?,
-                u64v(j).wrapping_sub(m.clone())?,
-                u64v(0),
-            )?;
-            parts.push(StagedVal::select(
-                u64v(j).lt(m.clone())?,
-                p.get().field(1)?.index(u64v(j))?,
-                q.get().field(1)?.index(from_right)?,
-            )?);
+        if *cap > 0 {
+            b.for_range_val("i", u64v(0), n, |b, i| {
+                let v = right.get().field(1)?.index(i.clone())?;
+                b.assign(out.place().field(1)?.index(m.clone().wrapping_add(i)?)?, v)
+            })?;
         }
-        Ok(StagedVal::tuple(vec![
-            total,
-            StagedVal::array(e.ty(self.u()), parts)?,
-        ]))
+        b.assign(out.place().field(0)?, total)?;
+        Ok(out.get())
     }
 }
 
@@ -2939,7 +3071,7 @@ fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
 }
 
 /// TLC's order on the domains of two functions over one list of keys
-fn bitmask_less(x: StagedVal, y: StagedVal, u: &Universes) -> LR<StagedVal> {
+pub(super) fn bitmask_less(x: StagedVal, y: StagedVal, u: &Universes) -> LR<StagedVal> {
     let rep = Rep::Set(Kind::Int);
     match (Bits::of(&rep, &x, u)?, Bits::of(&rep, &y, u)?) {
         (Some(x), Some(y)) => Ok(x.less(y)?),

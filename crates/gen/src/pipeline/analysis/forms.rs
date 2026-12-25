@@ -112,6 +112,8 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)>;
     /// What is known of the evaluated value `slot` names
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self>;
+    /// The frames inside an update of the EXCEPT `e`, written in `at`, which names `@`
+    fn updated(&self, e: &'a Expr, at: &Self) -> Self;
 }
 
 /// What is known of a value a local name was given
@@ -122,6 +124,8 @@ pub(crate) enum Origin<'a, F> {
     Settled,
     /// It is a member of a set, or a part of one
     MemberOf(&'a Expr, F),
+    /// It is a part of this value
+    PartOf(&'a Expr, F),
     /// It is parameter `.1` of the definition with body `.0`
     Parameter(ExprId, u32),
 }
@@ -131,6 +135,9 @@ pub(crate) enum Origin<'a, F> {
 enum Asked {
     /// TLC computed every set in it when it built the value
     Computed,
+    /// [`Asked::Computed`], and it computed the domain of every function in it and every set
+    /// in a key
+    Keyed,
     /// TLC holds every sequence in it as a tuple, which a tuple of names binds, and none as a
     /// function on `1..n`, which it refuses to bind
     Tuples,
@@ -140,7 +147,18 @@ enum Asked {
 #[derive(Debug)]
 pub(crate) struct VarForms {
     computed: Holders,
+    keyed: Holders,
     tuples: Holders,
+}
+
+impl VarForms {
+    fn of(&self, asked: Asked) -> &Holders {
+        match asked {
+            Asked::Computed => &self.computed,
+            Asked::Keyed => &self.keyed,
+            Asked::Tuples => &self.tuples,
+        }
+    }
 }
 
 /// The variables and parameters every value of which has what is asked
@@ -168,7 +186,7 @@ pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
     e: &'a Expr,
     frames: &F,
 ) -> SetClass {
-    Forms::new(input, &vars.computed, Asked::Computed).class(e, frames, DEPTH)
+    Forms::new(input, vars, Asked::Computed).class(e, frames, DEPTH)
 }
 
 /// Whether TLC computed the set `e` evaluates to and every set inside it at once, so that it
@@ -179,7 +197,7 @@ pub(crate) fn computed<'a, F: ShapeFrames<'a>>(
     e: &'a Expr,
     frames: &F,
 ) -> bool {
-    let forms = || Forms::new(input, &vars.computed, Asked::Computed);
+    let forms = || Forms::new(input, vars, Asked::Computed);
     forms().class(e, frames, DEPTH).reduces() == Some(true) && forms().settled(e, frames, DEPTH)
 }
 
@@ -190,7 +208,7 @@ pub(crate) fn lists_tuples<'a, F: ShapeFrames<'a>>(
     e: &'a Expr,
     frames: &F,
 ) -> bool {
-    Forms::new(input, &vars.tuples, Asked::Tuples).settled(e, frames, DEPTH)
+    Forms::new(input, vars, Asked::Tuples).settled(e, frames, DEPTH)
 }
 
 /// Whether TLC builds the function `e` over an interval, whose keys it walks in ascending
@@ -201,7 +219,7 @@ pub(crate) fn over_interval<'a, F: ShapeFrames<'a>>(
     e: &'a Expr,
     frames: &F,
 ) -> bool {
-    let forms = Forms::new(input, &vars.computed, Asked::Computed);
+    let forms = Forms::new(input, vars, Asked::Computed);
     let (mut e, mut frames) = (e, frames.clone());
     while let Some((body, inner)) = forms.follow(e, &frames) {
         if forms.next(1).is_none() {
@@ -223,19 +241,32 @@ pub(crate) fn over_interval<'a, F: ShapeFrames<'a>>(
 
 struct Forms<'a, 'v> {
     input: &'a CompilerInput<'a>,
-    vars: &'v Holders,
+    vars: &'v VarForms,
     asked: Asked,
     steps: Cell<u32>,
 }
 
 impl<'a, 'v> Forms<'a, 'v> {
-    fn new(input: &'a CompilerInput<'a>, vars: &'v Holders, asked: Asked) -> Self {
+    fn new(input: &'a CompilerInput<'a>, vars: &'v VarForms, asked: Asked) -> Self {
         Forms {
             input,
             vars,
             asked,
             steps: Cell::new(STEPS),
         }
+    }
+
+    /// Whether every set in the value of `e` that a key may hold too, and every domain, is one
+    /// TLC computed, which `DOMAIN` then gives as it is
+    fn keyed<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
+        let forms = Forms {
+            asked: Asked::Keyed,
+            steps: Cell::new(self.steps.get()),
+            ..*self
+        };
+        let keyed = forms.settled(e, frames, depth);
+        self.steps.set(forms.steps.get());
+        keyed
     }
 
     /// One node nearer to `depth`, or none once the question has visited enough
@@ -383,10 +414,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                 // startup keeps the value alone, not how TLC holds a sequence in it
                 Origin::Settled => !tuples,
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
-                Origin::Parameter(body, i) => !self.vars.lost.contains(&(body, i)),
+                Origin::PartOf(x, at) => self.settled(x, &at, next),
+                Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
             },
             ExprKind::Var(v) | ExprKind::Primed(v) => {
-                self.vars.vars.get(v.index()).copied().unwrap_or(false)
+                self.holders().vars.get(v.index()).copied().unwrap_or(false)
             }
             ExprKind::Prime(x) => of(x),
             ExprKind::If(_, a, b) => of(a) && of(b),
@@ -409,12 +441,23 @@ impl<'a, 'v> Forms<'a, 'v> {
             // the domain
             ExprKind::FuncCons(binds, body) => {
                 let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
-                (!tuples || binds.len() > 1 || self.no_sequence(&binds[0].set))
-                    && self.settled(body, &inner, next)
+                // over a set TLC keeps, the function keeps it as its domain
+                let computed = |b: &'a Bind| {
+                    self.class(&b.set, frames, next).reduces() == Some(true) && of(&b.set)
+                };
+                let keys = match self.asked {
+                    Asked::Computed => true,
+                    // a function of several arguments may give its domain as a product
+                    Asked::Keyed => {
+                        matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && computed(b))
+                    }
+                    Asked::Tuples => binds.len() > 1 || self.no_sequence(&binds[0].set),
+                };
+                keys && self.settled(body, &inner, next)
             }
             ExprKind::Field(x, _) | ExprKind::App(x, _) => of(x),
             ExprKind::Except(f, ups) => {
-                // `@` is a part of `f`, so an update that only adds to it settles as `f` does
+                // `@` is a part of `f` or of an earlier update, so it settles where they do
                 let at = frames.arguments(std::slice::from_ref(&**f), frames);
                 of(f) && ups.iter().all(|(_, x)| self.settled(x, &at, next))
             }
@@ -444,11 +487,18 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => all(args),
                 B::ColonGt | B::AtAt => !tuples && all(args),
+                B::Domain => !tuples && self.keyed(&args[0], frames, next),
+                // the definition's own body gives a bag operation's result
+                B::BagMethod(_) => args.last().is_some_and(of),
                 B::Subset | B::Seq | B::BigUnion | B::SelectSeq => tuples && of(&args[0]),
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    fn holders(&self) -> &Holders {
+        self.vars.of(self.asked)
     }
 
     /// Whether no function on `keys` is one TLA+ calls a sequence
@@ -486,6 +536,8 @@ enum Layer<'a> {
     Arguments(&'a [Expr], Scope<'a>),
     /// The names bound to members of a set
     Members(&'a Expr, Scope<'a>),
+    /// `@` in an update of this EXCEPT
+    Updated(&'a Expr, Scope<'a>),
     /// The parameters of the definition with this body
     Parameters(ExprId),
     /// Values startup normalized
@@ -536,6 +588,10 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
         self.push(Layer::Values)
     }
 
+    fn updated(&self, e: &'a Expr, at: &Self) -> Self {
+        self.push(Layer::Updated(e, at.clone()))
+    }
+
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
         let at = self.at(slot.depth)?;
         match &at.0.as_ref()?.0 {
@@ -544,13 +600,18 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
                 (d.params.is_empty() && !d.recursive).then(|| (&d.body, at.clone()))
             }
             Layer::Arguments(args, caller) => Some((args.get(slot.idx as usize)?, caller.clone())),
-            Layer::Members(..) | Layer::Parameters(_) | Layer::Constants | Layer::Values => None,
+            Layer::Members(..)
+            | Layer::Updated(..)
+            | Layer::Parameters(_)
+            | Layer::Constants
+            | Layer::Values => None,
         }
     }
 
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         match self.at(slot.depth).and_then(|s| s.0.as_deref()) {
             Some((Layer::Members(set, at), _)) => Origin::MemberOf(set, at.clone()),
+            Some((Layer::Updated(e, at), _)) => Origin::PartOf(e, at.clone()),
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
             Some((Layer::Constants, _)) => Origin::Settled,
             Some((Layer::Let(_) | Layer::Arguments(..) | Layer::Values, _)) | None => {
@@ -572,7 +633,7 @@ enum Given {
 /// What an equation or membership assigns
 pub(crate) enum Target {
     Variable(VarId),
-    /// What the caller gave a parameter
+    /// What the caller gave a parameter, which the walk to it primed
     Argument,
     Nothing,
     /// A chain of names too long to follow
@@ -581,28 +642,40 @@ pub(crate) enum Target {
 
 /// What an equation or membership with `lhs`, written in `frames`, on its left assigns:
 /// `init` where it stands in Init or under a prime, which name a variable without one. The
-/// analysis and the walk both read it here, so they agree on what an action assigns
+/// analysis and the walk both read it here, so they agree on what an action assigns. A
+/// parameter with no prime on it is no target: a call that gives one a variable to assign
+/// names the variable itself. `slots` counts the values the step holds: an ENABLED's witness
+/// has one past the state's variables for each variable an instance primes apart
 pub(crate) fn target<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     lhs: &'a Expr,
     init: bool,
+    slots: usize,
     frames: &F,
 ) -> Target {
+    let argument = |now: bool| match now == init {
+        true => Target::Nothing,
+        false => Target::Argument,
+    };
     let (mut e, mut init, mut frames) = (lhs, init, frames.clone());
     for _ in 0..DEPTH {
         match &e.kind {
             ExprKind::Var(v) if init => return Target::Variable(*v),
             ExprKind::Primed(v) if !init => return Target::Variable(*v),
             ExprKind::Prime(x) if !init => (e, init) = (x, true),
+            ExprKind::Fresh(f) => match f.slot as usize {
+                slot if init && slot < slots => return Target::Variable(VarId::from_index(slot)),
+                _ => e = &f.sub,
+            },
             ExprKind::Label(x) => e = x,
             ExprKind::Let(g, body) => (e, frames) = (body, frames.let_group(g)),
             ExprKind::Local(slot) => match frames.alias(*slot) {
                 Some((x, at)) => (e, frames) = (x, at),
-                None => return Target::Argument,
+                None => return argument(init),
             },
             ExprKind::CallLocal(slot, args) if args.is_empty() => match frames.alias(*slot) {
                 Some((x, at)) => (e, frames) = (x, at),
-                None => return Target::Argument,
+                None => return argument(init),
             },
             ExprKind::Call(op, args) if args.is_empty() && !input.program.ops[*op].rec_fn => {
                 (e, frames) = (&input.program.ops[*op].body, F::global());
@@ -663,10 +736,15 @@ pub(super) fn variables<'a>(
     if scan.indirect {
         (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
     }
-    let forms = VarForms {
-        computed: scan.holders(Asked::Computed),
-        tuples: scan.holders(Asked::Tuples),
+    let mut forms = VarForms {
+        computed: scan.unasked(),
+        keyed: scan.unasked(),
+        tuples: scan.unasked(),
     };
+    // a set of keys is computed only where the function is keyed
+    for asked in [Asked::Keyed, Asked::Computed, Asked::Tuples] {
+        scan.settle(asked, &mut forms);
+    }
     let frozen = (scan.changed.iter().zip(&scan.escaped))
         .map(|(changed, escaped)| !changed && !escaped)
         .collect();
@@ -685,7 +763,12 @@ impl<'a> Forms<'a, '_> {
         let of = |x: &'a Expr| self.settled_parts(x, frames, next);
         match &e.kind {
             ExprKind::FuncSet(d, r) => {
-                (self.asked == Asked::Computed || self.no_sequence(d)) && of(r)
+                let keys = match self.asked {
+                    Asked::Computed => true,
+                    Asked::Keyed => of(d),
+                    Asked::Tuples => self.no_sequence(d),
+                };
+                keys && of(r)
             }
             ExprKind::RecordSet(fs) => fs.iter().all(|(_, x)| of(x)),
             ExprKind::Product(xs) => xs.iter().all(of),
@@ -703,15 +786,20 @@ impl<'a> Forms<'a, '_> {
 }
 
 impl<'a> Scan<'a> {
-    /// The variables and parameters every assignment and every call gives a value that has
-    /// what is `asked`
-    fn holders(&self, asked: Asked) -> Holders {
-        let mut held = Holders {
+    /// The variables and parameters the scan sees everything given to
+    fn unasked(&self) -> Holders {
+        Holders {
             vars: self.escaped.iter().map(|e| !e).collect(),
             lost: self.hidden.clone(),
-        };
+        }
+    }
+
+    /// Leaves in the holders of `asked` those every assignment and every call gives a value
+    /// that has it
+    fn settle(&self, asked: Asked, all: &mut VarForms) {
         loop {
-            let forms = || Forms::new(self.input, &held, asked);
+            let held = all.of(asked);
+            let forms = || Forms::new(self.input, all, asked);
             let settled = |given: Given, e, scope| {
                 forms().settled(e, scope, DEPTH)
                     || matches!(given, Given::Part) && forms().settled_parts(e, scope, DEPTH)
@@ -725,15 +813,21 @@ impl<'a> Scan<'a> {
                 .map(|(p, ..)| *p)
                 .collect();
             if vars.is_empty() && lost.is_empty() {
-                return held;
+                return;
             }
+            let held = match asked {
+                Asked::Computed => &mut all.computed,
+                Asked::Keyed => &mut all.keyed,
+                Asked::Tuples => &mut all.tuples,
+            };
             vars.iter().for_each(|v| held.vars[v.index()] = false);
             held.lost.extend(lost);
         }
     }
 
     fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
-        let v = match target(self.input, lhs, self.init, scope) {
+        let vars = self.changed.len();
+        let v = match target(self.input, lhs, self.init, vars, scope) {
             Target::Variable(v) => v,
             Target::Argument | Target::Deep => {
                 self.indirect = true;
@@ -794,11 +888,14 @@ impl<'a> Scan<'a> {
                 }
             }
             ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) => {
+                let vars = self.changed.len();
                 for a in args {
-                    if let Target::Variable(v) = target(self.input, a, self.init, scope) {
-                        self.escaped[v.index()] = true;
+                    match target(self.input, a, self.init, vars, scope) {
+                        Target::Variable(v) => self.escaped[v.index()] = true,
+                        Target::Argument | Target::Deep => self.indirect = true,
+                        Target::Nothing => {}
                     }
-                    if let Target::Variable(v) = target(self.input, a, true, scope) {
+                    if let Target::Variable(v) = target(self.input, a, true, vars, scope) {
                         self.named.push(v);
                     }
                 }
@@ -854,7 +951,7 @@ impl<'a> Scan<'a> {
                             ix.iter().for_each(|i| self.visit(i, scope));
                         }
                     }
-                    self.visit(x, &scope.push(Layer::Values));
+                    self.visit(x, &scope.updated(e, scope));
                 }
             }
             _ => e.each_child(&mut |c| self.visit(c, scope)),

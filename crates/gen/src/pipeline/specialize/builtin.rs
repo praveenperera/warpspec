@@ -29,7 +29,7 @@ use super::{
     unsupported,
 };
 use crate::pipeline::core_ir::{
-    Collect, Domain, End, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
+    ArenaOp, Collect, Domain, End, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
 use crate::pipeline::types::{DeclineReason, EffectGrant, TrapReason};
@@ -161,6 +161,7 @@ impl<'a> Spec<'a> {
                     let sort = Sort::Set(Box::new(sorts::of(&v)));
                     self.produce(SetSource::Power(v), sort, id)
                 }
+                v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
                 CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
             },
             B::BigUnion => match arg(0) {
@@ -185,6 +186,7 @@ impl<'a> Spec<'a> {
                     let sort = sorts::elem(&sorts::of(&v));
                     self.produce(SetSource::Flatten(v), sort, id)
                 }
+                v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_union(v, id),
                 CoreVal::Dynamic(..) => unsupported("UNION of a value other than a set of sets"),
             },
             B::Domain => self.domain(arg(0), id),
@@ -197,9 +199,7 @@ impl<'a> Spec<'a> {
                     };
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
-                v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    Ok(self.bind(CoreExpr::Unary(CoreUnOp::Card, v), Sort::Int))
-                }
+                v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
                 CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
             },
             B::IsFiniteSet => match arg(0) {
@@ -211,13 +211,20 @@ impl<'a> Spec<'a> {
             },
             B::Len => {
                 let v = arg(0);
-                if matches!(v, CoreVal::Dynamic(..)) && !is_sequence(&sorts::of(&v)) {
+                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && *s != Sort::Dynamic) {
                     return unsupported("Len of a value whose sort is no sequence");
                 }
                 self.length(&v, id)
             }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
+            B::ColonGt | B::AtAt if all_static(&vals).is_none() => {
+                let op = match b == B::AtAt {
+                    true => ArenaOp::Merge,
+                    false => ArenaOp::Single,
+                };
+                self.on_arena(op, [arg(0), arg(1)], FaultCause::ModuleError, id)
+            }
             B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
             }),
@@ -289,7 +296,8 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let sort = sorts::of(&self.value(operand, env, st)?);
+        let given = self.value(operand, env, st)?;
+        let sort = sorts::of(&given);
         let (converts, what) = match check {
             BagCheck::Set => (matches!(sort, Sort::Set(_)), "a finite set"),
             BagCheck::Function => (sort.is_function(), "a function with a finite domain"),
@@ -297,6 +305,15 @@ impl<'a> Spec<'a> {
                 return unsupported("a Bags operator without a proven operand plan");
             }
         };
+        if sort == Sort::Dynamic && matches!(given, CoreVal::Dynamic(..)) {
+            // counting the set or listing the keys fails on just the values TLC does not convert
+            let op = match check == BagCheck::Set {
+                true => ArenaOp::Card,
+                false => ArenaOp::Domain,
+            };
+            self.on_arena(op, [given], FaultCause::ModuleError, id)?;
+            return self.value(body, env, st);
+        }
         if converts {
             return self.value(body, env, st);
         }
@@ -340,24 +357,33 @@ impl<'a> Spec<'a> {
             );
         }
         let shape = sorts::of(input);
-        if matches!(
+        let varies = shape == Sort::Dynamic && matches!(input, CoreVal::Dynamic(..));
+        if varies && method != FoldMethod::Set {
+            // the methods refuse a value of another kind than they walk before any step
+            let sequence = matches!(
+                method,
+                FoldMethod::Left
+                    | FoldMethod::Right
+                    | FoldMethod::LeftDomain
+                    | FoldMethod::RightDomain
+            );
+            let op = match sequence {
+                true => ArenaOp::Len,
+                false => ArenaOp::Domain,
+            };
+            self.on_arena(op, [input.clone()], FaultCause::ModuleError, id)?;
+        } else if matches!(
             method,
             FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
         ) && !is_sequence(&shape)
         {
-            if matches!(shape, Sort::Dynamic) {
-                return unsupported("a fold over a value of varying shape");
-            }
             return self.fail(
                 FaultCause::ModuleError,
                 "Expected a sequence as the fold argument".into(),
                 id,
             );
         }
-        if method != FoldMethod::Set && !shape.is_function() {
-            if matches!(shape, Sort::Dynamic) {
-                return unsupported("a fold over a value of varying shape");
-            }
+        if method != FoldMethod::Set && !varies && !shape.is_function() {
             let name = if method == FoldMethod::Bag {
                 "FoldBag"
             } else if method == FoldMethod::OnSet {
@@ -375,10 +401,9 @@ impl<'a> Spec<'a> {
             (FoldMethod::Set, _) => self.enumerable(input.clone(), id)?,
             (_, Some(keys)) => {
                 let sort = sorts::of(keys);
-                if matches!(sort, Sort::Dynamic | Sort::Bottom) {
-                    return unsupported("a fold with varying key set shape");
-                }
-                if !matches!(sort, Sort::Set(_)) {
+                if sort == Sort::Dynamic && matches!(keys, CoreVal::Dynamic(..)) {
+                    self.cardinality(keys.clone(), id)?;
+                } else if !matches!(sort, Sort::Set(_)) {
                     return self.fail(
                         FaultCause::ModuleError,
                         "Expected a set as the fourth argument of FoldFunctionOnSet".into(),
@@ -547,18 +572,7 @@ impl<'a> Spec<'a> {
 
     fn fold_count(&mut self, bag: &CoreVal, key: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let count = self.apply(bag.clone(), key.clone(), id)?;
-        let sort = sorts::of(&count);
-        if matches!(sort, Sort::Dynamic | Sort::Bottom) {
-            return unsupported("a bag with varying multiplicity shape");
-        }
-        if sort != Sort::Int {
-            return self.fail(
-                FaultCause::ModuleError,
-                "Invalid FoldBag multiplicity".into(),
-                id,
-            );
-        }
-        Ok(count)
+        self.integer(count, FaultCause::ModuleError, id)
     }
 
     fn fold_item(&mut self, step: &FoldBody<'a>, input: &CoreVal, key: CoreVal) -> R<CoreVal> {
@@ -589,7 +603,7 @@ impl<'a> Spec<'a> {
 
     /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
     /// accumulators until it gives back no more than it took
-    fn fold_loop(
+    pub(super) fn fold_loop(
         &mut self,
         seed: CoreVal,
         source: FoldSource,
@@ -611,7 +625,7 @@ impl<'a> Spec<'a> {
                 Err(h) => return Err(h),
             };
             let wider = sorts::join(&sort, &given);
-            if sorts::has_dynamic(&wider) {
+            if sorts::has_dynamic(&wider) && !self.has_arena() {
                 return unsupported("a fold whose accumulator has values of different shapes");
             }
             let joined = self.shapes.join(held, shape);
@@ -635,9 +649,15 @@ impl<'a> Spec<'a> {
         source: FoldSource,
         f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
+        let seed = self.convert(seed, &sort, None);
         let acc = self.temp(sort.clone(), shape);
         let value = CoreVal::Dynamic(acc, sort.clone());
-        let body = self.looped(|s| s.block(|s| f(s, value.clone())))?;
+        let body = self.looped(|s| {
+            s.block(|s| {
+                let v = f(s, value.clone())?;
+                Ok(s.convert(v, &sort, None))
+            })
+        })?;
         if let End::Yield(v) = &body.end
             && sorts::join(&sorts::of(v), &sort) != sort
         {
@@ -686,6 +706,9 @@ impl<'a> Spec<'a> {
         let why = match self.phase {
             _ if self.raising == Raising::Entry => {
                 "an effect in a function entry, which TLC may never build"
+            }
+            _ if self.raising == Raising::Unordered => {
+                "an effect in a walk of a set whose order the syntax does not tell"
             }
             EffectPhase::State => "an effect in an invariant or the VIEW",
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
@@ -858,9 +881,19 @@ impl<'a> Spec<'a> {
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
         let sort = sorts::join(&sa, &sb);
+        let sets = [&sa, &sb].map(|s| matches!(s, Sort::Set(_) | Sort::Dynamic));
+        if sets == [true, true]
+            && self.has_arena()
+            && !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
+        {
+            let (n, m) = (self.listed_most(&a, id)?, self.listed_most(&b, id)?);
+            let listed = n.zip(m).map(|(n, m)| n + m);
+            self.lists(listed.map(|n| n.max(self.entries)), id)?;
+            return self.on_arena(ArenaOp::Combine(op), [a, b], FaultCause::EvalError, id);
+        }
         if !matches!(sa, Sort::Set(_))
             || !matches!(sb, Sort::Set(_))
-            || !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.typed_models)
+            || !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
         {
             return super::value::mixed(
                 id,
@@ -889,6 +922,27 @@ impl<'a> Spec<'a> {
             return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
         }
         let ss = sorts::of(&s);
+        if ss == Sort::Dynamic {
+            let op = if head { ArenaOp::Head } else { ArenaOp::Tail };
+            return self.on_arena(op, [s], FaultCause::ModuleError, id);
+        }
+        // the parts of a tuple have forms of their own
+        if let Sort::Tuple(xs) = &ss
+            && sorts::has_dynamic(&sorts::apply(&ss))
+            && !xs.is_empty()
+        {
+            let first = self.int(1)?;
+            if head {
+                return self.apply(s, first, id);
+            }
+            let parts = (2..=xs.len())
+                .map(|i| {
+                    let at = self.int(i)?;
+                    self.apply(s.clone(), at, id)
+                })
+                .collect::<R<Vec<_>>>()?;
+            return self.make_seq(parts, id);
+        }
         if !is_sequence(&ss) {
             return unsupported("Head or Tail of a value whose sort is no sequence");
         }
@@ -908,7 +962,7 @@ impl<'a> Spec<'a> {
         } else {
             (CoreUnOp::Tail, Sort::Seq(Box::new(sorts::apply(&ss))))
         };
-        if sorts::has_dynamic(&sort) {
+        if sorts::has_dynamic(&sort) && !self.has_arena() {
             return unsupported("Head or Tail of a sequence of values of varying shape");
         }
         Ok(self.bind(CoreExpr::Unary(op, s), sort))
@@ -925,13 +979,16 @@ impl<'a> Spec<'a> {
             });
         }
         let [s, m, n] = vals;
+        if sorts::of(&s) == Sort::Dynamic {
+            let m = self.integer(m, FaultCause::ModuleError, id)?;
+            let n = self.integer(n, FaultCause::ModuleError, id)?;
+            return self.on_arena(ArenaOp::SubSeq, [s, m, n], FaultCause::ModuleError, id);
+        }
         if !is_sequence(&sorts::of(&s)) {
             return unsupported("SubSeq of a value whose sort is no sequence");
         }
         let shape = self.shape(&s);
-        let Some(cap) = self.shapes.run(shape).1 else {
-            return unsupported("SubSeq of a sequence no stored form bounds");
-        };
+        let cap = self.shapes.run(shape).1;
         let one = CoreVal::Static(self.tree.int(1));
         let len = self.length(&s, id)?;
         // TLC tests that both bounds are integers, in this order, before it returns the empty
@@ -1073,6 +1130,14 @@ impl<'a> Spec<'a> {
             return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
         }
         let (sx, sy) = (sorts::of(&x), sorts::of(&y));
+        if sx == Sort::Dynamic || (!append && sy == Sort::Dynamic) {
+            let op = if append {
+                ArenaOp::Append
+            } else {
+                ArenaOp::Concat
+            };
+            return self.on_arena(op, [x, y], FaultCause::ModuleError, id);
+        }
         if !is_sequence(&sx) || (!append && !is_sequence(&sy)) {
             return unsupported("Append or \\o of a value whose sort is no sequence");
         }
@@ -1083,9 +1148,12 @@ impl<'a> Spec<'a> {
         } else {
             sorts::join(&sorts::apply(&sx), &sorts::apply(&sy))
         };
-        if sorts::has_dynamic(&elem) {
+        if sorts::has_dynamic(&elem) && !self.has_arena() {
             return unsupported("a sequence of values of varying shape");
         }
+        let whole = Sort::Seq(Box::new(elem.clone()));
+        let x = self.convert(x, &whole, id);
+        let y = self.convert(y, if append { &elem } else { &whole }, id);
         let op = if append {
             CoreBinOp::Append
         } else {
@@ -1101,7 +1169,13 @@ impl<'a> Spec<'a> {
     }
 
     /// Fold with the startup policy, or guard the wide result before its next use
-    fn arith(&mut self, op: CoreBinOp, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn arith(
+        &mut self,
+        op: CoreBinOp,
+        x: CoreVal,
+        y: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         let x = self.integer(x, FaultCause::EvalError, id)?;
         let y = self.integer(y, FaultCause::EvalError, id)?;
         if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {

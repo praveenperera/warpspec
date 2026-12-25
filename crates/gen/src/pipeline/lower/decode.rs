@@ -28,7 +28,7 @@ use super::mask;
 use super::rep::{Keys, Kind, Rep, index};
 use super::state::Field;
 use super::stop::{LR, bug, carry};
-use super::walk::{Lowering, Role, u64v};
+use super::walk::{Lowering, u64v};
 use super::{ExecutableSlot, U32, slot_fn, words_ty};
 use crate::pipeline::{DeclineReason, StateSchema};
 
@@ -385,15 +385,19 @@ pub fn pruned_trace(
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     out.meta_mut().words = words;
-    l.u.declare(&mut out)?;
     // only a pruned successor is decoded, which TLC never fingerprints, so this module keys
-    // no state
+    // no state; `rust_emit` permits only `pruned_var`, `pruned_build`, and `u<digits>` here
+    let codecs = super::codec::Codecs::empty("pruned_");
+    let regions = super::regions::Regions::default();
     let l = &Lowering {
         view: None,
         symmetry: None,
+        codecs: &codecs,
+        regions: &regions,
         ..*l
     };
-    slot_fn(&mut out, l, slots, words, Role::Build, "pruned_build")?;
+    l.u.declare(&mut out)?;
+    slot_fn(&mut out, l, slots, words, "pruned_build", None)?;
     let visit = Visit {
         l,
         strings: &strings,
@@ -418,7 +422,7 @@ pub fn pruned_trace(
             )?;
             // a rebuild that is not the pruned successor decodes to no value: the visitor
             // call names a string past the table, which the decoder refuses as an error
-            let outcome = build_outcome(TypedVal::from_val(built)?).into_val();
+            let outcome = build_outcome(TypedVal::from_val(built.cast(Int::U32)?)?).into_val();
             b.guard(
                 outcome.eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
                 |b| {

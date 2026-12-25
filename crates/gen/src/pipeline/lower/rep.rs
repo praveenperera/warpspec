@@ -11,9 +11,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
-use warpspec_lir::ir::{Int, Ty};
+use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
+use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::{
@@ -121,6 +122,8 @@ pub struct Universes {
     /// The longest sequence the layout or the model names; a longer one computed at run time
     /// stops the search with an encoding error
     pub seq_cap: u32,
+    /// The forms compared by functions of their own
+    pub(super) compared: Compared,
 }
 
 impl Universes {
@@ -251,6 +254,7 @@ impl Universes {
             }
         }
         let mut u = Universes {
+            compared: Compared::default(),
             seed: needs_arena.then(|| std::cell::RefCell::new(super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
@@ -427,9 +431,39 @@ impl Universes {
         &self.listed[id.0 as usize]
     }
 
-    /// Adds the tables of every listed universe to the module that reads them
+    /// Adds the tables of every listed universe to the module that reads them, and the handles
+    /// of every atom and key where the module has an arena
     pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
-        self.listed.iter().try_for_each(|u| u.declare(out))
+        self.listed.iter().try_for_each(|u| u.declare(out))?;
+        if self.seed.is_none() {
+            return Ok(());
+        }
+        let scalars = [Kind::Bool, Kind::Int, Kind::Str, Kind::Model].map(Keys::Scalar);
+        for keys in (scalars.into_iter()).chain((0..self.compounds.len()).map(Keys::Compound)) {
+            let values = self.keys(keys);
+            if values.is_empty() {
+                continue;
+            }
+            let ty = Ty::Array(Box::new(Ty::Int(Int::U32)), values.len() as u64);
+            let handles = (values.iter())
+                .map(|v| Ok(ConstVal::Int(self.handle(v)?.into())))
+                .collect::<BuildResult<_>>()?;
+            out.add_const(self.handles(keys), ty, ConstVal::Array(handles))?;
+        }
+        Ok(())
+    }
+
+    /// The table of the handles of the keys `keys`, which has no entry where they are none
+    pub(super) fn handles(&self, keys: Keys) -> String {
+        match keys {
+            Keys::Scalar(k) => format!("whole_{k:?}").to_lowercase(),
+            Keys::Compound(i) => format!("whole_{i}"),
+        }
+    }
+
+    /// The id the arena knows the record field `name` by
+    pub(super) fn field(&self, name: &str) -> BuildResult<u32> {
+        self.seeded(|seed| seed.field(name))
     }
 
     /// Every member of every listed universe
@@ -438,12 +472,16 @@ impl Universes {
     }
 
     pub(super) fn handle(&self, value: &CanonValue) -> BuildResult<u32> {
-        self.seed
-            .as_ref()
-            .ok_or_else(|| BuildError::InvalidLayout("handle without arena".into()))?
-            .borrow_mut()
-            .value(value)
-            .map_err(|e| BuildError::InvalidLayout(e.to_string()))
+        self.seeded(|seed| seed.value(value))
+    }
+
+    fn seeded(
+        &self,
+        id: impl FnOnce(&mut super::arena::Seed) -> warpspec_intern::Rt<u32>,
+    ) -> BuildResult<u32> {
+        let seed = (self.seed.as_ref())
+            .ok_or_else(|| BuildError::InvalidLayout("handle without arena".into()))?;
+        id(&mut seed.borrow_mut()).map_err(|e| BuildError::InvalidLayout(e.to_string()))
     }
 
     fn values_mut(&mut self, k: Kind) -> &mut Vec<CanonValue> {
@@ -958,7 +996,8 @@ fn expr_may_stop(e: &CoreExpr) -> bool {
             | CoreBinOp::Range => false,
         },
         // interned values stop where the arena is full, which `may_stop` asks of the module
-        CoreExpr::InternOp { .. }
+        CoreExpr::Convert { .. }
+        | CoreExpr::Arena { .. }
         | CoreExpr::Val(_)
         | CoreExpr::ReadVar(_)
         | CoreExpr::ReadPrime(_)
@@ -1098,7 +1137,7 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
                 }
                 visit_block(body, f);
             }
-            Stmt::Enabled { search, .. } => visit_action(search, f),
+            Stmt::Witness { search, .. } => visit_action(search, f),
         }
     }
 }
@@ -1139,7 +1178,8 @@ fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
             f(Seen::Key(key));
             f(Seen::Val(value, false));
         }
-        CoreExpr::InternOp { args, .. } => args.iter().for_each(|v| f(Seen::Val(v, false))),
+        CoreExpr::Convert { value, .. } => f(Seen::Val(value, false)),
+        CoreExpr::Arena { args, .. } => args.iter().for_each(|v| f(Seen::Val(v, false))),
     }
 }
 
@@ -1208,6 +1248,22 @@ impl Rep {
         Self::shape(sort, u, 1, &mut NodeBudget::default())
     }
 
+    /// The form of the parts of a collection. One whose parts have no sort holds none, so any
+    /// form pads it
+    fn part(
+        sort: &Sort,
+        u: &Universes,
+        copies: u64,
+        width: &mut NodeBudget,
+    ) -> Result<Rep, DeclineReason> {
+        if *sort == Sort::Bottom {
+            width.charge(copies)?;
+            Ok(Rep::Bool)
+        } else {
+            Self::shape(sort, u, copies, width)
+        }
+    }
+
     fn shape(
         sort: &Sort,
         u: &Universes,
@@ -1237,13 +1293,7 @@ impl Rep {
                     return Err(unsupported(format!("a set temporary of {cap} members")));
                 }
                 let count = copies.saturating_mul(u64::from(cap.max(1)));
-                let elem = if **e == Sort::Bottom {
-                    width.charge(count)?;
-                    Rep::Bool
-                } else {
-                    Self::shape(e, u, count, width)?
-                };
-                Rep::Members(Box::new(elem), cap.max(1))
+                Rep::Members(Box::new(Self::part(e, u, count, width)?), cap.max(1))
             }
             Sort::Tuple(xs) if !xs.is_empty() => Rep::Tuple(
                 xs.iter()
@@ -1292,7 +1342,7 @@ impl Rep {
                 }
                 Rep::Fun(
                     k,
-                    Box::new(Self::shape(
+                    Box::new(Self::part(
                         range,
                         u,
                         copies.saturating_mul(u.keys(k).len() as u64),
@@ -1301,7 +1351,7 @@ impl Rep {
                 )
             }
             Sort::Seq(e) => Rep::Seq(
-                Box::new(Self::shape(
+                Box::new(Self::part(
                     e,
                     u,
                     copies.saturating_mul(u64::from(u.seq_cap)),
@@ -1309,7 +1359,8 @@ impl Rep {
                 )?),
                 u.seq_cap,
             ),
-            other @ Sort::Bottom | other @ Sort::Tuple(_) | other @ Sort::Record(_) => {
+            Sort::Bottom => Rep::Bool,
+            other @ Sort::Tuple(_) | other @ Sort::Record(_) => {
                 return Err(unsupported(format!("a value of sort {other:?}")));
             }
         })
@@ -1335,12 +1386,29 @@ impl Rep {
             Rep::Record(fs) => Ty::Tuple(fs.iter().map(|(_, x)| x.ty(u)).collect()),
             Rep::Fun(k, r) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
-                Ty::Array(Box::new(r.ty(u)), u.keys(*k).len() as u64),
+                Ty::Array(Box::new(r.ty(u)), (u.keys(*k).len() as u64).max(1)),
             ]),
             Rep::Members(e, cap) | Rep::Seq(e, cap) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
-                Ty::Array(Box::new(e.ty(u)), u64::from(*cap)),
+                Ty::Array(Box::new(e.ty(u)), u64::from(*cap).max(1)),
             ]),
+        }
+    }
+
+    /// Whether a test of a function of this form for a key needs no list of its keys
+    pub(super) fn tests_keys(&self) -> bool {
+        match self {
+            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) | Rep::Variants(_) => true,
+            Rep::Fun(Keys::Compound(_), _)
+            | Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Mask(_)
+            | Rep::Members(..)
+            | Rep::Tuple(_)
+            | Rep::Record(_) => false,
         }
     }
 
@@ -1369,11 +1437,11 @@ impl Rep {
             ),
             Rep::Fun(k, r) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
-                StagedVal::fill(r.zero(u)?, u.keys(*k).len() as u64),
+                StagedVal::fill(r.zero(u)?, (u.keys(*k).len() as u64).max(1)),
             ]),
             Rep::Members(e, cap) | Rep::Seq(e, cap) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
-                StagedVal::fill(e.zero(u)?, u64::from(*cap)),
+                StagedVal::fill(e.zero(u)?, u64::from(*cap).max(1)),
             ]),
         })
     }
@@ -1382,7 +1450,7 @@ impl Rep {
     pub fn seq(e: &Rep, cap: u32, elems: Vec<StagedVal>, u: &Universes) -> BuildResult<StagedVal> {
         let n = elems.len() as u64;
         let mut all = elems;
-        while (all.len() as u64) < u64::from(cap) {
+        while (all.len() as u64) < u64::from(cap).max(1) {
             all.push(e.zero(u)?);
         }
         Ok(StagedVal::tuple(vec![

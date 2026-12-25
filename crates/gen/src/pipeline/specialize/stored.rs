@@ -11,10 +11,12 @@ use warpspec_sema::hir::{BuiltinId, VarId};
 use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
 use super::Spec;
-use crate::pipeline::analysis::{MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span};
+use crate::pipeline::analysis::{
+    MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span, joined,
+};
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp, SetSource,
-    Sort, TempId,
+    ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp,
+    SetSource, Sort, TempId,
 };
 use crate::pipeline::types::VarRepr;
 
@@ -116,7 +118,7 @@ impl Stored<'_> {
                 .iter()
                 .flat_map(|row| row.0.iter())
                 .try_for_each(|(_, x)| self.integers(*x, out, seen)),
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range } | Shape::Map { keys, range } => {
                 keys.iter().for_each(|k| set_members_of(k, out));
                 self.integers(*range, out, seen)
             }
@@ -129,17 +131,19 @@ impl Stored<'_> {
             |s: Span, i: i64| s.hi.is_some_and(|hi| hi < i) || s.lo.is_some_and(|lo| lo > i);
         match e {
             CoreExpr::Binary(CoreBinOp::Apply, f, k) => {
-                let (f, k) = (self.shape(f)?, self.shape(k)?);
+                let f = self.shape(f)?;
+                let keys = self.shapes.builtin(BuiltinId::Domain, &[f]);
+                let keys = self.shapes.known(keys).cloned();
+                if let Some(tested) = tested {
+                    return ops::is_subseteq::<_, OpError>(self.shapes.tree, tested, &keys?).ok();
+                }
+                let k = self.shape(k)?;
                 if let Some(key) = self.shapes.known(k)
                     && self.shapes.every_row_has(f, key)
                 {
                     return Some(true);
                 }
-                let keys = self.shapes.builtin(BuiltinId::Domain, &[f]);
-                let keys = self.shapes.known(keys)?.clone();
-                if let Some(tested) = tested {
-                    return ops::is_subseteq::<_, OpError>(self.shapes.tree, tested, &keys).ok();
-                }
+                let keys = keys?;
                 Some(all_in(&self.shapes, k, &keys) == Some(true))
             }
             CoreExpr::Binary(CoreBinOp::Div, _, q) => {
@@ -249,7 +253,11 @@ impl Spec<'_> {
                 let range = self.stored(range);
                 self.shapes.function(keys.clone(), vec![range; keys.len()])
             }
-            VarRepr::Map { .. } | VarRepr::Interned => Shapes::DYNAMIC,
+            VarRepr::Map { universe, range } => {
+                let range = self.stored(range);
+                self.shapes.map(universe.clone(), range)
+            }
+            VarRepr::Interned => Shapes::DYNAMIC,
         }
     }
 
@@ -300,7 +308,7 @@ impl Spec<'_> {
     /// Binds the pure node `expr` of `sort` with the shape its operands give it, or gives the
     /// one value that shape has
     pub(super) fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
-        let shape = self.computed_shape(&expr);
+        let shape = self.computed_shape(&expr, &sort);
         // a comprehension also runs its body, whose checks and effects stay
         let runs = matches!(&expr, CoreExpr::Set(set)
             if matches!(set.source, SetSource::Comprehension { .. }));
@@ -409,7 +417,40 @@ impl Spec<'_> {
         }
     }
 
-    fn computed_shape(&mut self, expr: &CoreExpr) -> ShapeId {
+    /// How many values the stored form of `v` may have, none where nothing bounds them
+    pub(super) fn values(&mut self, v: &CoreVal) -> Option<u64> {
+        let shape = self.shape(v);
+        self.shapes.count(shape)
+    }
+
+    /// The shape of what the arena computes, which follows its operands' as a register's does
+    fn arena_shape(&mut self, op: ArenaOp, args: &[CoreVal]) -> ShapeId {
+        use BuiltinId as B;
+        let xs: Vec<ShapeId> = args.iter().map(|x| self.shape(x)).collect();
+        let b = match op {
+            ArenaOp::Eq | ArenaOp::In | ArenaOp::SubsetEq => return self.shapes.booleans(),
+            ArenaOp::First => return self.shapes.elem(xs[0]),
+            ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
+            ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),
+            ArenaOp::Single | ArenaOp::Merge => return Shapes::DYNAMIC,
+            ArenaOp::Combine(SetOp::Union) => B::Union,
+            ArenaOp::Combine(SetOp::Intersect) => B::Intersect,
+            ArenaOp::Combine(SetOp::Difference) => B::SetMinus,
+            ArenaOp::Flatten => B::BigUnion,
+            ArenaOp::Power => B::Subset,
+            ArenaOp::Card => B::Cardinality,
+            ArenaOp::Domain => B::Domain,
+            ArenaOp::Len => B::Len,
+            ArenaOp::Head => B::Head,
+            ArenaOp::Tail => B::Tail,
+            ArenaOp::Append => B::Append,
+            ArenaOp::Concat => B::Concat,
+            ArenaOp::SubSeq => B::SubSeq,
+        };
+        self.shapes.builtin(b, &xs)
+    }
+
+    fn computed_shape(&mut self, expr: &CoreExpr, sort: &Sort) -> ShapeId {
         use BuiltinId as B;
         match expr {
             CoreExpr::Val(v) => self.shape(v),
@@ -483,7 +524,11 @@ impl Spec<'_> {
                 let (f, v) = (self.shape(base), self.shape(value));
                 self.inserted(f, key, v)
             }
-            CoreExpr::InternOp { .. } => Shapes::DYNAMIC,
+            CoreExpr::Convert { value, .. } => match self.shape(value) {
+                Shapes::DYNAMIC => self.sorted(sort),
+                shape => shape,
+            },
+            CoreExpr::Arena { op, args, .. } => self.arena_shape(*op, args),
         }
     }
 
@@ -514,6 +559,13 @@ impl Spec<'_> {
         let f = self.shapes.open(f);
         let (mut keys, range) = match self.shapes.get(f) {
             Shape::Fun { keys, range } => (keys.to_vec(), *range),
+            Shape::Map { keys, range } => {
+                let (keys, range) = (keys.to_vec(), *range);
+                let range = self.shapes.join(range, v);
+                return self
+                    .shapes
+                    .map(joined(keys, std::slice::from_ref(key)), range);
+            }
             Shape::Seq { len: Some(0), .. } => (Vec::new(), Shapes::BOTTOM),
             _ => return Shapes::DYNAMIC,
         };
