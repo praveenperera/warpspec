@@ -2153,6 +2153,64 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         w.end.unwrap_or(OrderedWalk::Walked(count))
     }
 
+    fn lean_builds<F: FnMut(u32, u32, crate::generated::BuildOutcome, &[u64; W]) -> bool>(
+        s: &[u64; W],
+        visit: &mut F,
+    ) -> crate::generated::OrderedWalk {
+        use crate::generated::{BuildOutcome, OrderedWalk};
+        let l = model::<W>();
+        let Some(walk) = l.traced_ordered else {
+            return OrderedWalk::Missing;
+        };
+        struct LeanWalk<'v, F> {
+            visit: &'v mut F,
+            words: usize,
+            slots: usize,
+            end: Option<OrderedWalk>,
+        }
+        #[allow(clippy::too_many_arguments, reason = "the model ABI's callback signature")]
+        unsafe extern "C" fn emit_lean<const W: usize, F: FnMut(u32, u32, BuildOutcome, &[u64; W]) -> bool>(
+            user: *mut c_void,
+            slot: u32,
+            copies: u32,
+            outcome: u32,
+            code: u32,
+            site: u64,
+            _cursor: *const u64,
+            _cursor_len: usize,
+            state: *const u64,
+        ) -> u32 {
+            // SAFETY: `user` is the `LeanWalk` passed to `walk`
+            let w = unsafe { &mut *user.cast::<LeanWalk<'_, F>>() };
+            if w.end.is_some() {
+                return 1;
+            }
+            let Some(outcome) = BuildOutcome::of_event(outcome, code, site) else {
+                w.end = Some(OrderedWalk::Malformed);
+                return 1;
+            };
+            if copies == 0 || (slot as usize) >= w.slots || (w.words != 0 && state.is_null()) {
+                w.end = Some(OrderedWalk::Malformed);
+                return 1;
+            }
+            let mut t = [0u64; W];
+            if W == 1 && w.words == 1 {
+                // SAFETY: the ABI's emit contract guarantees 1 readable word at `state`
+                t[0] = unsafe { *state };
+            } else {
+                // SAFETY: the ABI's emit contract: `state` holds `w.words <= W` words
+                unsafe {
+                    std::ptr::copy_nonoverlapping(state, t.as_mut_ptr(), w.words);
+                }
+            }
+            u32::from((w.visit)(slot, copies, outcome, &t))
+        }
+        let mut w = LeanWalk { visit, words: l.words, slots: l.meta.slot_names.len(), end: None };
+        // SAFETY: the ABI's traced_ordered contract; `w` outlives the call
+        let count = unsafe { walk(l.ctx, s.as_ptr(), emit_lean::<W, F>, (&raw mut w).cast()) };
+        w.end.unwrap_or(OrderedWalk::Walked(count))
+    }
+
     fn traced_pruned(s: &[u64; W], f: &mut dyn FnMut(u32, u32, &[u64])) {
         let l = model::<W>();
         let Some(p) = l.pruned else {
