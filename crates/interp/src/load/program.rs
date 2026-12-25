@@ -196,9 +196,6 @@ pub struct FrozenProgram {
     /// Calls to zero-written-arity operators parameterized solely by enclosing parameterized
     /// `INSTANCE` parameters, which action alias resolution unfolds like nullary definitions
     pub(crate) threaded_aliases: HashSet<ExprId>,
-    /// Calls and `LET`-instance references that cross into a substituting `INSTANCE`
-    /// (`SubstInNode`), where TLC's `UNCHANGED` unwraps only a single variable
-    pub(crate) subst_boundary_calls: HashSet<ExprId>,
     /// The operators TLC computes in Java, by a method that casts each argument to a value
     pub(crate) java_operators: HashSet<OpId>,
     pub(crate) has_specification: bool,

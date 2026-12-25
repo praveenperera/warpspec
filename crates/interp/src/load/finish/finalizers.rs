@@ -378,6 +378,7 @@ impl Scheduled<'_> {
                 ops: Ops::new(ops),
                 consts: const_names,
                 names,
+                subst_boundary_calls: subst_boundary_calls.into_set(),
             },
             plan: CheckPlan {
                 init,
@@ -395,7 +396,6 @@ impl Scheduled<'_> {
             locations: locations.into_inner(),
             applied_parameters: applied.into_names(),
             threaded_aliases: threaded_aliases.into_set(),
-            subst_boundary_calls: subst_boundary_calls.into_set(),
             java_operators,
             has_specification: cfg.specification.is_some(),
             fingerprint_source,

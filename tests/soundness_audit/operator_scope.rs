@@ -397,12 +397,12 @@ Init == x = 0
 Next == UNCHANGED I!vars
 ====
 "#;
-    assert_verdict_past(
+    // non-parameterized UNCHANGED I!vars matches TLC exit 75 directly on ALL backends
+    assert_verdict(
         "non-parameterized UNCHANGED I!vars across instance substitution",
         non_param_tuple,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
 
@@ -414,12 +414,11 @@ Init == v = 0
 Next == UNCHANGED I!vars
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "implicit substitution UNCHANGED I!vars",
         implicit_tuple,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
     let bare_tuple = r#"---- MODULE M ----
@@ -429,12 +428,11 @@ Init == x = 0
 Next == UNCHANGED vars
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "bare INSTANCE UNCHANGED vars",
         bare_tuple,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
 
@@ -445,12 +443,11 @@ Init == x = 0
 Next == LET I == INSTANCE L WITH v <- x IN UNCHANGED I!vars
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "LET INSTANCE UNCHANGED I!vars",
         let_inst_tuple,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
     let let_mid_inner = r#"---- MODULE M ----
@@ -459,12 +456,11 @@ Init == x = 0
 Next == LET I == INSTANCE Mid WITH a <- x IN I!Keep
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "LET INSTANCE Mid with inner UNCHANGED I!vars",
         let_mid_inner,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf), ("Mid", mid)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
 
@@ -476,12 +472,11 @@ Init == x = 0
 Next == UNCHANGED <<x, I!vars>>
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "UNCHANGED <<x, I!vars>> assigns x before verifying I!vars",
         x_then_ivars,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
     let ivars_then_x = r#"---- MODULE M ----
@@ -491,28 +486,26 @@ Init == x = 0
 Next == UNCHANGED <<I!vars, x>>
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "UNCHANGED <<I!vars, x>> fails before x is assigned",
         ivars_then_x,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
 
-    // LET, Label, and [A]_(I!vars) tuple wrappers -> TLC exit 75
+    // LET, Label, and [A]_(I!vars) tuple wrappers -> TLC exit 75 on all backends
     let let_tuple = r#"---- MODULE M ----
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED (LET t == <<x>> IN t)
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "UNCHANGED (LET t == <<x>> IN t)",
         let_tuple,
         "INIT Init\nNEXT Next\n",
         &[],
-        Verdict::Refused,
         Verdict::Error(75),
     );
     let label_tuple = r#"---- MODULE M ----
@@ -521,12 +514,11 @@ Init == x = 0
 Next == UNCHANGED (Lab :: <<x>>)
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "UNCHANGED (Lab :: <<x>>)",
         label_tuple,
         "INIT Init\nNEXT Next\n",
         &[],
-        Verdict::Refused,
         Verdict::Error(75),
     );
     let square_ivars = r#"---- MODULE M ----
@@ -536,17 +528,16 @@ Init == x = 0
 Next == [x = 1 /\ x' = 1]_(I!vars)
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "square action subscript [A]_(I!vars)",
         square_ivars,
         "INIT Init\nNEXT Next\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
 
-    // ENABLED (UNCHANGED I!vars) in both Next and INVARIANT (non-parameterized and
-    // parameterized) -> TLC exit 75
+    // ENABLED (UNCHANGED I!vars) in INVARIANT matches TLC exit 75 on ALL backends; in Next,
+    // compiled backends decline ENABLED inside an action while interp/auto exits 75
     let enabled_inv_non_param = r#"---- MODULE M ----
 VARIABLE x
 I == INSTANCE L WITH v <- x
@@ -555,12 +546,11 @@ Next == x' = x
 Inv == ENABLED (UNCHANGED I!vars)
 ====
 "#;
-    assert_verdict_past(
+    assert_verdict(
         "non-parameterized INVARIANT ENABLED (UNCHANGED I!vars)",
         enabled_inv_non_param,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
     let enabled_non_param = r#"---- MODULE M ----
@@ -685,12 +675,11 @@ Init == x = 0
 Next == UNCHANGED (LET t == x IN t)
 ====
 "#;
-    assert_verdict_past(
-        "UNCHANGED (LET t == x IN t) passes on interp and declines cleanly on compiled",
+    assert_verdict(
+        "UNCHANGED (LET t == x IN t) passes on all backends",
         let_single_var,
         "INIT Init\nNEXT Next\n",
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
 
@@ -923,20 +912,125 @@ ActCon == I!Next \/ UNCHANGED I!vars
         Verdict::Ok(1, 2),
     );
 
-    // unassigned conjunction prefix and mixed disjunct helper remain declined on compiled
-    // backends and exit 75 on interp/auto
-    assert_verdict_past(
-        "Next == UNCHANGED I!vars /\\ x' = x stays declined on compiled and exits 75",
+    // unassigned conjunction prefix and mixed disjunct helper match TLC exit 75 on all backends
+    assert_verdict(
+        "Next == UNCHANGED I!vars /\\ x' = x exits 75 on all backends",
         main,
         "INIT Init\nNEXT NextBadOrder\n",
         &[("L", leaf)],
-        Verdict::Refused,
         Verdict::Error(75),
     );
-    assert_verdict_past(
-        "Next == (x' = x /\\ Helper) \\/ Helper stays declined on compiled and exits 75",
+    assert_verdict(
+        "Next == (x' = x /\\ Helper) \\/ Helper exits 75 on all backends",
         main,
         "INIT Init\nNEXT NextSplitBad\n",
+        &[("L", leaf)],
+        Verdict::Error(75),
+    );
+
+    // parameterized helper and disjunction pre-assignments compile and pass on ALL backends
+    let preassigned = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Step(n) == x' = n
+NextStepPre == Step(0) /\ UNCHANGED I!vars
+NextDisjPre == (x' = 0 \/ x' = 1) /\ UNCHANGED I!vars
+====
+"#;
+    assert_verdict(
+        "Step(0) /\\ UNCHANGED I!vars compiles and passes on all backends",
+        preassigned,
+        "INIT Init\nNEXT NextStepPre\n",
+        &[("L", leaf)],
+        Verdict::Ok(1, 2),
+    );
+    assert_verdict(
+        "(x' = 0 \\/ x' = 1) /\\ UNCHANGED I!vars compiles and passes on all backends",
+        preassigned,
+        "INIT Init\nNEXT NextDisjPre\n",
+        &[("L", leaf)],
+        Verdict::Ok(1, 2),
+    );
+
+    // multi-var UNCHANGED I!vars with x' assigned to a different value and y' unassigned must
+    // still evaluate all of then before comparing and exit 75 (not prune) on ALL backends
+    let leaf2 = r#"---- MODULE L2 ----
+VARIABLES v, w
+vars == <<v, w>>
+====
+"#;
+    let multi_var = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLES x, y
+I == INSTANCE L2 WITH v <- x, w <- y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ UNCHANGED I!vars
+====
+"#;
+    assert_verdict(
+        "x' = 1 /\\ UNCHANGED I!vars with y' unassigned exits 75 on all backends",
+        multi_var,
+        "INIT Init\nNEXT Next\n",
+        &[("L2", leaf2)],
+        Verdict::Error(75),
+    );
+
+    // ENABLED reaching UNCHANGED across LET, operator argument, LAMBDA, and label indirection
+    let indirect = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+I == INSTANCE L WITH v <- x
+Init == x = 0
+Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ UNCHANGED x)
+K(A) == ENABLED A
+KOp(Op(_)) == ENABLED Op(1)
+Bad(n) == UNCHANGED I!vars
+InvLetB == x < 2 \/ LET B == UNCHANGED I!vars IN ENABLED B
+InvLetT == LET t == I!vars IN ENABLED (UNCHANGED t)
+InvK == K(UNCHANGED I!vars)
+InvKOp == KOp(Bad)
+InvKLam == KOp(LAMBDA n : UNCHANGED I!vars)
+InvLetParam == LET B(k) == UNCHANGED I!vars IN ENABLED B(1)
+InvLetLab == LET L == Lab :: <<x>> IN ENABLED (UNCHANGED L)
+NextLetB == (LET B == UNCHANGED I!vars IN ENABLED B) /\ x' = x
+====
+"#;
+    // InvLetB fails on successor x = 2 (TLC exit 76); the rest fail on initial state (exit 75)
+    assert_verdict(
+        "Inv == x < 2 \\/ LET B == UNCHANGED I!vars IN ENABLED B exits 76 on all backends",
+        indirect,
+        "INIT Init\nNEXT Next\nINVARIANT InvLetB\n",
+        &[("L", leaf)],
+        Verdict::Error(76),
+    );
+    for (label, inv) in [
+        ("LET t == I!vars IN ENABLED (UNCHANGED t)", "InvLetT"),
+        ("K(UNCHANGED I!vars) with K(A) == ENABLED A", "InvK"),
+        ("KOp(Bad) with KOp(Op(_)) == ENABLED Op(1)", "InvKOp"),
+        ("KOp(LAMBDA n : UNCHANGED I!vars)", "InvKLam"),
+        (
+            "LET B(k) == UNCHANGED I!vars IN ENABLED B(1)",
+            "InvLetParam",
+        ),
+        (
+            "LET L == Lab :: <<x>> IN ENABLED (UNCHANGED L)",
+            "InvLetLab",
+        ),
+    ] {
+        assert_verdict(
+            label,
+            indirect,
+            &format!("INIT Init\nNEXT Next\nINVARIANT {inv}\n"),
+            &[("L", leaf)],
+            Verdict::Error(75),
+        );
+    }
+    assert_verdict_past(
+        "Next == (LET B == UNCHANGED I!vars IN ENABLED B) /\\ x' = x",
+        indirect,
+        "INIT Init\nNEXT NextLetB\n",
         &[("L", leaf)],
         Verdict::Refused,
         Verdict::Error(75),

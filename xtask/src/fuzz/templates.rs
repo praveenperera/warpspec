@@ -21,8 +21,9 @@
 //!   methods, definitions another module wrote replaced by printing bodies, variables named
 //!   like a loaded Java method, SPECIFICATION conjuncts replaced by Java methods or
 //!   definitions, uses bound to TLCGet, scoped replacements of a Java method another `<-`
-//!   names, a scalar value beside a table of the same name, and a definition with a literal
-//!   body passed through `INSTANCE ... WITH` to a Java fold or sort
+//!   names, a scalar value beside a table of the same name, a definition with a literal
+//!   body passed through `INSTANCE ... WITH` to a Java fold or sort, and `UNCHANGED` across
+//!   substituting `INSTANCE`, `LET`, label, and `ENABLED` indirection boundaries
 //! - `multiplicity`: primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate
 //!   one successor many times (often past 16), beside nested and multi-path `EXCEPT`s, and
 //!   unbuilt unions walked with their repeats, held, assigned or converted by `TLCEval`
@@ -953,10 +954,102 @@ fn literal_operators(rng: &mut Rng) -> TextSpec {
 }
 
 /// A source wrapper and a Java fallback both have to see their configured helpers
+/// `UNCHANGED` across substituting `INSTANCE`, `LET`, and label boundaries, directly in
+/// `Next` and reached through `ENABLED` via `LET`, operator arguments, and `LAMBDA`
+fn unchanged_boundary(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["unchanged_boundary"]);
+    let start = rng.range(0, 4);
+    let step_to = start + 1;
+    let target = match rng.below(5) {
+        0 => {
+            features.insert("unchanged_instance_tuple");
+            "UNCHANGED I!vars"
+        }
+        1 => {
+            features.insert("unchanged_instance_var");
+            "UNCHANGED I!W"
+        }
+        2 => {
+            features.insert("unchanged_let_tuple");
+            "UNCHANGED (LET t == <<x>> IN t)"
+        }
+        3 => {
+            features.insert("unchanged_label_tuple");
+            "UNCHANGED (Lab :: <<x>>)"
+        }
+        _ => {
+            features.insert("unchanged_let_var");
+            "UNCHANGED (LET t == x IN t)"
+        }
+    };
+    let (next, inv) = match rng.below(5) {
+        0 => {
+            features.insert("unchanged_direct");
+            (target.to_owned(), format!("x >= {start}"))
+        }
+        1 => {
+            features.insert("unchanged_preassigned");
+            (
+                format!("(Step({start}) \\/ x' = {step_to}) /\\ {target}"),
+                format!("x >= {start}"),
+            )
+        }
+        2 => {
+            features.insert("unchanged_enabled_let");
+            (
+                format!("x < {step_to} /\\ x' = x + 1"),
+                format!("LET B == {target} IN ENABLED B"),
+            )
+        }
+        3 => {
+            features.insert("unchanged_enabled_op");
+            (
+                format!("x < {step_to} /\\ x' = x + 1"),
+                format!("K({target})"),
+            )
+        }
+        _ => {
+            features.insert("unchanged_enabled_lambda");
+            let lam_target = target.replace("Lab ::", "Lab(n) ::");
+            (
+                format!("x < {step_to} /\\ x' = x + 1"),
+                format!("KOp(LAMBDA n : {lam_target})"),
+            )
+        }
+    };
+    TextSpec {
+        module: format!(
+            r#"---- MODULE {MODULE} ----
+EXTENDS Naturals
+---- MODULE Leaf ----
+VARIABLE v
+W == v
+vars == <<v>>
+====
+VARIABLE x
+I == INSTANCE Leaf WITH v <- x
+Step(n) == x' = n
+K(A) == ENABLED A
+KOp(Op(_)) == ENABLED Op(1)
+Init == x = {start}
+Next == {next}
+Inv == {inv}
+====
+"#
+        ),
+        cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n".to_owned(),
+        features,
+    }
+}
+
 fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(16) == 3 {
         rng.next_u64();
         return literal_operators(rng);
+    }
+    if rng.clone().below(16) == 5 {
+        rng.next_u64();
+        return unchanged_boundary(rng);
     }
     match rng.below(4) {
         0 => return nested_overrides(rng),
@@ -5239,6 +5332,17 @@ mod tests {
                 "literal_sort_seq",
                 "literal_nested_instance",
                 "literal_direct_instance",
+                "unchanged_boundary",
+                "unchanged_instance_tuple",
+                "unchanged_instance_var",
+                "unchanged_let_tuple",
+                "unchanged_label_tuple",
+                "unchanged_let_var",
+                "unchanged_direct",
+                "unchanged_preassigned",
+                "unchanged_enabled_let",
+                "unchanged_enabled_op",
+                "unchanged_enabled_lambda",
             ])
         );
         let o = features(Template::Override);

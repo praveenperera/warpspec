@@ -1539,7 +1539,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             out.push(var);
             return Ok(());
         }
-        let crosses_subst = self.m.prog.subst_boundary_calls.contains(&x.id());
+        let crosses_subst = self.m.prog.hir.subst_boundary_calls.contains(&x.id());
         let threaded = self.m.prog.threaded_aliases.contains(&x.id());
         match &x.kind {
             ExprKind::Tuple(xs) => {

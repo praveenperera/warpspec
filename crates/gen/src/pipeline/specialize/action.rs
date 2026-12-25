@@ -733,26 +733,150 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The parts of `UNCHANGED x` in order, through tuples and the definitions that name them:
-    /// each variable, and each other expression, which TLC compares with its primed value
-    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Rc<[Same<'a>]>> {
-        let mut parts = Vec::new();
-        self.tuple_parts(x, env, &mut parts)?;
-        let mut out = Vec::with_capacity(parts.len());
-        for (x, env) in parts {
-            if let ExprKind::Var(v) = &x.kind {
-                out.push(Same::Var(*v));
-            } else if let ExprKind::Fresh(f) = &x.kind {
-                if (f.slot as usize) < st.primed.len() {
-                    out.push(Same::Apart(VarId::from_index(f.slot as usize), &f.sub, env));
-                } else {
-                    out.extend(self.unchanged_parts(&f.sub, &env, st)?.iter().cloned());
-                }
+    /// Single-variable lookup for `UNCHANGED`, matching TLC's `getVar`: unwraps labels,
+    /// `LET ... IN`, zero-arity definitions (including across substituting `INSTANCE`
+    /// boundaries), and local bindings when the target resolves to one variable
+    fn unchanged_var(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<Same<'a>>> {
+        if let ExprKind::Var(v) = &x.kind {
+            return Ok(Some(Same::Var(*v)));
+        }
+        if let ExprKind::Fresh(f) = &x.kind {
+            return if (f.slot as usize) < st.primed.len() {
+                Ok(Some(Same::Apart(
+                    VarId::from_index(f.slot as usize),
+                    &f.sub,
+                    env.clone(),
+                )))
             } else {
-                out.push(Same::Whole(x, env));
+                self.unchanged_var(&f.sub, env, st)
+            };
+        }
+        if let ExprKind::Label(y) = &x.kind {
+            return self.unchanged_var(y, env, st);
+        }
+        if let ExprKind::Let(g, body) = &x.kind {
+            let lenv = self.let_env(g, env);
+            return self.unchanged_var(body, &lenv, st);
+        }
+        if let ExprKind::Call(op, args) = &x.kind
+            && args.is_empty()
+            && let def = &self.input.program.ops[*op]
+            && def.params.is_empty()
+            && !def.rec_fn
+            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+        {
+            return self.unfold(|s| s.unchanged_var(&def.body, &None, st));
+        }
+        if let ExprKind::Local(slot) = &x.kind {
+            return match lookup(env, *slot) {
+                Some((Bound::Lazy(scoped), _)) => self.unchanged_var(scoped.expr, &scoped.env, st),
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.no_let_effects(def)?;
+                    self.unfold(|s| s.unchanged_var(&def.body, &at, st))
+                }
+                Some((Bound::Op(Callable::Global(op)), _)) => {
+                    let def = &self.input.program.ops[op];
+                    if def.params.is_empty()
+                        && !def.rec_fn
+                        && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+                    {
+                        self.unfold(|s| s.unchanged_var(&def.body, &None, st))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Some((Bound::Op(Callable::Let(def, at)), _)) if def.params.is_empty() => {
+                    self.no_let_effects(def)?;
+                    self.unfold(|s| s.unchanged_var(&def.body, &at, st))
+                }
+                Some((
+                    Bound::Let(_)
+                    | Bound::Op(Callable::Let(..) | Callable::Lambda(..))
+                    | Bound::Val(_),
+                    _,
+                ))
+                | None => Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
+    /// The parts of `UNCHANGED x` in order, matching TLC's `processUnchangedImpl` and
+    /// `enabledUnchangedImpl`: first resolve a single variable through any alias (`getVar`),
+    /// and otherwise unfold only tuples and zero-arity definitions or local bindings that do
+    /// not cross a substituting `INSTANCE` (`SubstInNode`), `LET ... IN`, or label wrapper;
+    /// any other expression is compared whole as `e' = e`
+    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Rc<[Same<'a>]>> {
+        let mut out = Vec::new();
+        self.flatten_unchanged(x, env, st, &mut out)?;
+        Ok(out.into())
+    }
+
+    fn flatten_unchanged(
+        &mut self,
+        x: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        out: &mut Vec<Same<'a>>,
+    ) -> R<()> {
+        if let Some(var) = self.unchanged_var(x, env, st)? {
+            out.push(var);
+            return Ok(());
+        }
+        if let ExprKind::Tuple(xs) = &x.kind {
+            return xs
+                .iter()
+                .try_for_each(|y| self.flatten_unchanged(y, env, st, out));
+        }
+        if let ExprKind::Fresh(f) = &x.kind
+            && (f.slot as usize) >= st.primed.len()
+        {
+            return self.flatten_unchanged(&f.sub, env, st, out);
+        }
+        let crosses_subst = self.input.program.subst_boundary_calls.contains(&x.id());
+        if !crosses_subst
+            && let ExprKind::Call(op, args) = &x.kind
+            && args.is_empty()
+            && let def = &self.input.program.ops[*op]
+            && def.params.is_empty()
+            && !def.rec_fn
+            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+        {
+            return self.unfold(|s| s.flatten_unchanged(&def.body, &None, st, out));
+        }
+        if !crosses_subst && let ExprKind::Local(slot) = &x.kind {
+            match lookup(env, *slot) {
+                Some((Bound::Lazy(scoped), _)) => {
+                    return self.flatten_unchanged(scoped.expr, &scoped.env, st, out);
+                }
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.no_let_effects(def)?;
+                    return self.unfold(|s| s.flatten_unchanged(&def.body, &at, st, out));
+                }
+                Some((Bound::Op(Callable::Global(op)), _)) => {
+                    let def = &self.input.program.ops[op];
+                    if def.params.is_empty()
+                        && !def.rec_fn
+                        && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+                    {
+                        return self.unfold(|s| s.flatten_unchanged(&def.body, &None, st, out));
+                    }
+                }
+                Some((Bound::Op(Callable::Let(def, at)), _)) if def.params.is_empty() => {
+                    self.no_let_effects(def)?;
+                    return self.unfold(|s| s.flatten_unchanged(&def.body, &at, st, out));
+                }
+                Some((
+                    Bound::Let(_)
+                    | Bound::Op(Callable::Let(..) | Callable::Lambda(..))
+                    | Bound::Val(_),
+                    _,
+                ))
+                | None => {}
             }
         }
-        Ok(out.into())
+        out.push(Same::Whole(x, env.clone()));
+        Ok(())
     }
 
     /// The parts of an `UNCHANGED` from `at` on: a variable the path has not assigned gets its

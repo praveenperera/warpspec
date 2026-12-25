@@ -7,7 +7,7 @@
 
 use crate::binding::{InitialBindings, LoadedModules, PlanRefusal};
 use crate::evaluation::DefinitionSlot;
-use crate::hir::{ConstId, Expr, Names, OpId, Ops, VarId};
+use crate::hir::{ConstId, Expr, ExprId, Names, OpId, Ops, VarId};
 use crate::level::Level;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -29,6 +29,9 @@ pub struct ResolvedProgram {
     pub consts: Vec<String>,
     /// The strings the program states, by [`crate::hir::Name`]
     pub names: Names,
+    /// Calls and `LET`-instance references that cross into a substituting `INSTANCE`
+    /// (`SubstInNode`), where TLC's `UNCHANGED` unwraps only a single variable
+    pub subst_boundary_calls: HashSet<ExprId>,
 }
 
 impl ResolvedProgram {
@@ -487,6 +490,7 @@ mod tests {
             ops,
             consts: vec!["N".into()],
             names: Names::default(),
+            subst_boundary_calls: super::HashSet::new(),
         };
         assert_eq!(p.var_name(VarId::from_index(1)), "y");
         assert_eq!(p.const_name(ConstId::from_index(0)), "N");
