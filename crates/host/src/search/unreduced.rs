@@ -56,8 +56,14 @@ fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
 
 /// Checks temporal PROPERTIES over the full concrete state graph
 pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
-    let _mute = MuteGuard::enter::<P>();
     let meta = P::meta();
+    if meta.runtime.is_some_and(|rt| rt.one_worker) {
+        return Err(crate::HostStop::unsupported(
+            "temporal PROPERTIES under SYMMETRY cannot run a second pass when the model writes TLC registers or random draws",
+        )
+        .into());
+    }
+    let _mute = MuteGuard::enter::<P>();
     let spill = storage.live_spill()?;
     let mut recorder = Recorder::<P>::new_full_states(&spill)?;
     let mut table = Visited::new_concrete::<P>(storage, Numbering::Numbered)?;

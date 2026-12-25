@@ -2196,7 +2196,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             let mut t = [0u64; W];
             if W == 1 && w.words == 1 {
                 // SAFETY: the ABI's emit contract guarantees 1 readable word at `state`
-                t[0] = unsafe { *state };
+                t[0] = unsafe { std::ptr::read_unaligned(state) };
             } else {
                 // SAFETY: the ABI's emit contract: `state` holds `w.words <= W` words
                 unsafe {

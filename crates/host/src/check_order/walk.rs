@@ -5,7 +5,7 @@
 //! exact seed and trace ID through the ordered path to construct the verified claim evidence
 
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::CheckMode;
@@ -270,11 +270,6 @@ struct WorkerScratch<St> {
     order: Vec<usize>,
     kept: Vec<St>,
     other: Vec<u32>,
-    /// Fast-path batch totals when no walk in the batch triggered replay
-    batch_generated: u64,
-    batch_completed: u64,
-    batch_max_depth: u64,
-    batch_total_depth: u64,
 }
 
 impl<St> WorkerScratch<St> {
@@ -285,11 +280,47 @@ impl<St> WorkerScratch<St> {
             order: Vec::with_capacity(actions),
             kept: Vec::new(),
             other: Vec::new(),
-            batch_generated: 0,
-            batch_completed: 0,
-            batch_max_depth: 0,
-            batch_total_depth: 0,
         }
+    }
+}
+
+/// Per-chunk totals written only when a worker completes all walks in that chunk cleanly.
+/// Reset by the coordinator before each `pool.run` so idle workers can never double-count stale
+/// totals, and completed chunks before a failing walk need not be replayed
+#[repr(align(64))]
+struct ChunkSlot {
+    done: AtomicBool,
+    generated: AtomicU64,
+    completed: AtomicU64,
+    max_depth: AtomicU64,
+    total_depth: AtomicU64,
+}
+
+impl ChunkSlot {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            generated: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            max_depth: AtomicU64::new(0),
+            total_depth: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&mut self) {
+        *self.done.get_mut() = false;
+        *self.generated.get_mut() = 0;
+        *self.completed.get_mut() = 0;
+        *self.max_depth.get_mut() = 0;
+        *self.total_depth.get_mut() = 0;
+    }
+
+    fn store(&self, generated: u64, completed: u64, max_depth: u64, total_depth: u64) {
+        self.generated.store(generated, Ordering::Relaxed);
+        self.completed.store(completed, Ordering::Relaxed);
+        self.max_depth.store(max_depth, Ordering::Relaxed);
+        self.total_depth.store(total_depth, Ordering::Relaxed);
+        self.done.store(true, Ordering::Relaxed);
     }
 }
 
@@ -798,102 +829,144 @@ pub(crate) fn search<P: Spec>(
     let mut walks_per_worker = MIN_WALKS;
     let mut scratches: Vec<Mutex<WorkerScratch<P::St>>> =
         (0..workers).map(|_| Mutex::new(WorkerScratch::new(actions))).collect();
+    let mut chunks: Vec<ChunkSlot> = Vec::new();
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN));
         while start < end {
             let each = workers as u64 * walks_per_worker;
             let limit = end.min(start.saturating_add(each));
             let batch_len = (limit - start) as usize;
+            let n_chunks = batch_len.div_ceil(GRAIN);
+            if chunks.len() < n_chunks {
+                chunks.resize_with(n_chunks, ChunkSlot::new);
+            }
+            // reset every chunk slot on the coordinator before workers enter the batch so a
+            // worker that sits out a batch can never contribute stale totals
+            for slot in &mut chunks[..n_chunks] {
+                slot.reset();
+            }
             let before = (stats.generated, stats.completed_walks);
-            let next = AtomicUsize::new(0);
+            let next_chunk = AtomicUsize::new(0);
             let cut = AtomicUsize::new(usize::MAX);
-            pool.run(workers.min(batch_len), &|id| {
+            let chunks_ref = &chunks[..n_chunks];
+            pool.run(workers.min(n_chunks), &|id| {
                 let mut scratch = id.own(&scratches);
-                scratch.batch_generated = 0;
-                scratch.batch_completed = 0;
-                scratch.batch_max_depth = 0;
-                scratch.batch_total_depth = 0;
                 loop {
-                    let from = next.fetch_add(GRAIN, Ordering::Relaxed);
-                    if from >= batch_len || from >= cut.load(Ordering::Relaxed) {
+                    let c = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if c >= n_chunks {
+                        return;
+                    }
+                    let from = c * GRAIN;
+                    if from >= cut.load(Ordering::Relaxed) {
                         return;
                     }
                     let to = batch_len.min(from + GRAIN);
+                    let mut chunk_gen = 0u64;
+                    let mut chunk_comp = 0u64;
+                    let mut chunk_max = 0u64;
+                    let mut chunk_tot = 0u64;
+                    let mut clean = true;
                     for i in from..to {
                         if i >= cut.load(Ordering::Relaxed) {
-                            return;
+                            clean = false;
+                            break;
                         }
                         match behavior_lean::<P>(start + i as u64, w, mode, deadlock, &mut scratch) {
                             LeanEnd::Done { generated, depth } => {
-                                if let (Some(g), Some(td)) = (
-                                    scratch.batch_generated.checked_add(generated),
-                                    scratch.batch_total_depth.checked_add(depth),
-                                ) {
-                                    scratch.batch_generated = g;
-                                    scratch.batch_completed += 1;
-                                    scratch.batch_max_depth = scratch.batch_max_depth.max(depth);
-                                    scratch.batch_total_depth = td;
+                                if let (Some(g), Some(td)) =
+                                    (chunk_gen.checked_add(generated), chunk_tot.checked_add(depth))
+                                {
+                                    chunk_gen = g;
+                                    chunk_comp += 1;
+                                    chunk_max = chunk_max.max(depth);
+                                    chunk_tot = td;
                                 } else {
                                     cut.fetch_min(i, Ordering::Relaxed);
-                                    return;
+                                    clean = false;
+                                    break;
                                 }
                             }
                             LeanEnd::Replay => {
                                 cut.fetch_min(i, Ordering::Relaxed);
-                                return;
+                                clean = false;
+                                break;
                             }
                         }
+                    }
+                    if clean {
+                        chunks_ref[c].store(chunk_gen, chunk_comp, chunk_max, chunk_tot);
+                    } else {
+                        return;
                     }
                 }
             });
             if cut.load(Ordering::Relaxed) == usize::MAX {
-                for slot in &mut scratches {
-                    let scratch = slot.get_mut().unwrap_or_else(PoisonError::into_inner);
+                for slot in &mut chunks[..n_chunks] {
+                    debug_assert!(*slot.done.get_mut(), "clean batch left an unfinished chunk");
                     stats.generated = stats
                         .generated
-                        .checked_add(scratch.batch_generated)
+                        .checked_add(*slot.generated.get_mut())
                         .ok_or_else(|| eyre!("simulation count overflow"))?;
-                    stats.completed_walks += scratch.batch_completed;
-                    stats.max_depth_reached = stats.max_depth_reached.max(scratch.batch_max_depth);
+                    stats.completed_walks += *slot.completed.get_mut();
+                    stats.max_depth_reached = stats.max_depth_reached.max(*slot.max_depth.get_mut());
                     stats.total_depth = stats
                         .total_depth
-                        .checked_add(scratch.batch_total_depth)
+                        .checked_add(*slot.total_depth.get_mut())
                         .ok_or_else(|| eyre!("simulation depth overflow"))?;
                 }
             } else {
-                // replay this batch in walk order up to the first failing walk
+                // sum completed chunks directly and replay only incomplete chunks in walk order
+                // so the earliest failing walk always wins without re-running completed prefixes
                 let scratch = scratches[0].get_mut().unwrap_or_else(PoisonError::into_inner);
-                for id in start..limit {
-                    match behavior_lean::<P>(id, w, mode, deadlock, scratch) {
-                        LeanEnd::Done { generated, depth } => {
-                            stats.generated = stats
-                                .generated
-                                .checked_add(generated)
-                                .ok_or_else(|| eyre!("simulation count overflow"))?;
-                            stats.completed_walks += 1;
-                            stats.max_depth_reached = stats.max_depth_reached.max(depth);
-                            stats.total_depth = stats
-                                .total_depth
-                                .checked_add(depth)
-                                .ok_or_else(|| eyre!("simulation depth overflow"))?;
-                        }
-                        LeanEnd::Replay => {
-                            let (count, end) = behavior::<P>(id, w, mode, deadlock)?;
-                            stats.generated = stats
-                                .generated
-                                .checked_add(count)
-                                .ok_or_else(|| eyre!("simulation count overflow"))?;
-                            match end {
-                                End::Done { depth } => {
-                                    stats.completed_walks += 1;
-                                    stats.max_depth_reached = stats.max_depth_reached.max(depth);
-                                    stats.total_depth = stats
-                                        .total_depth
-                                        .checked_add(depth)
-                                        .ok_or_else(|| eyre!("simulation depth overflow"))?;
+                for (c, slot) in chunks[..n_chunks].iter_mut().enumerate() {
+                    if *slot.done.get_mut() {
+                        stats.generated = stats
+                            .generated
+                            .checked_add(*slot.generated.get_mut())
+                            .ok_or_else(|| eyre!("simulation count overflow"))?;
+                        stats.completed_walks += *slot.completed.get_mut();
+                        stats.max_depth_reached = stats.max_depth_reached.max(*slot.max_depth.get_mut());
+                        stats.total_depth = stats
+                            .total_depth
+                            .checked_add(*slot.total_depth.get_mut())
+                            .ok_or_else(|| eyre!("simulation depth overflow"))?;
+                        continue;
+                    }
+                    let from = c * GRAIN;
+                    let to = batch_len.min(from + GRAIN);
+                    for i in from..to {
+                        let id = start + i as u64;
+                        match behavior_lean::<P>(id, w, mode, deadlock, scratch) {
+                            LeanEnd::Done { generated, depth } => {
+                                stats.generated = stats
+                                    .generated
+                                    .checked_add(generated)
+                                    .ok_or_else(|| eyre!("simulation count overflow"))?;
+                                stats.completed_walks += 1;
+                                stats.max_depth_reached = stats.max_depth_reached.max(depth);
+                                stats.total_depth = stats
+                                    .total_depth
+                                    .checked_add(depth)
+                                    .ok_or_else(|| eyre!("simulation depth overflow"))?;
+                            }
+                            LeanEnd::Replay => {
+                                let (count, end) = behavior::<P>(id, w, mode, deadlock)?;
+                                stats.generated = stats
+                                    .generated
+                                    .checked_add(count)
+                                    .ok_or_else(|| eyre!("simulation count overflow"))?;
+                                match end {
+                                    End::Done { depth } => {
+                                        stats.completed_walks += 1;
+                                        stats.max_depth_reached = stats.max_depth_reached.max(depth);
+                                        stats.total_depth = stats
+                                            .total_depth
+                                            .checked_add(depth)
+                                            .ok_or_else(|| eyre!("simulation depth overflow"))?;
+                                    }
+                                    End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
+                                    End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
                                 }
-                                End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
-                                End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
                             }
                         }
                     }
@@ -909,4 +982,251 @@ pub(crate) fn search<P: Spec>(
             end: WalkEnd::Completed,
         }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use crate::generated::{InitReplay, LiveMeta, ModelCode, OrderedBuild, OverflowAction, SpecMeta};
+
+    /// Two-action 7-state model; when `FAIL_AT != 0`, triggers an invariant violation once a
+    /// walk reaches `x == FAIL_AT` (rare on a deep random walk so failures occur late in a
+    /// multi-worker batch)
+    struct SimModel<const FAIL_AT: u64>;
+
+    const fn empty_live() -> LiveMeta {
+        LiveMeta {
+            on: false,
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: &[],
+            fair: &[],
+            init: &[],
+            action: &[],
+            checks: &[],
+            tableau: None,
+            solutions: &[],
+            safety_sinks: &[],
+        }
+    }
+
+    impl<const FAIL_AT: u64> Spec for SimModel<FAIL_AT> {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static PASS: SpecMeta = SpecMeta {
+                name: "sim_pass",
+                code: ModelCode::Generated(b"sim_pass"),
+                check_deadlock: true,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["A", "B"],
+                tlc_action_ids: &[0, 1],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: empty_live(),
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            static FAIL: SpecMeta = SpecMeta {
+                name: "sim_fail",
+                code: ModelCode::Generated(b"sim_fail"),
+                invariant_names: &["NotTarget"],
+                live: empty_live(),
+                ..PASS
+            };
+            if FAIL_AT == 0 { &PASS } else { &FAIL }
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            let x = s[0];
+            if FAIL_AT == 0 {
+                let a = (x + 1) % 7;
+                let b = (x + 2) % 7;
+                sink.generated();
+                sink.emit(&[a]);
+                sink.generated();
+                sink.emit(&[b]);
+                2
+            } else {
+                // action 0 increments toward FAIL_AT, action 1 resets to 0
+                let a = x + 1;
+                sink.generated();
+                sink.emit(&[a]);
+                sink.generated();
+                sink.emit(&[0]);
+                2
+            }
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(FAIL_AT != 0 && s[0] == FAIL_AT)
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned successors")
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned initial states")
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned successors")
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned initial states")
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            bail!("no overflow successors")
+        }
+
+        fn ordered_builds(
+            s: &Self::St,
+            visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool,
+        ) -> OrderedWalk {
+            let x = s[0];
+            let nexts = if FAIL_AT == 0 {
+                [(0u32, (x + 1) % 7), (1u32, (x + 2) % 7)]
+            } else {
+                [(0u32, x + 1), (1u32, 0)]
+            };
+            for (i, (slot, nxt)) in nexts.into_iter().enumerate() {
+                let cursor = [i as u64];
+                let st = [nxt];
+                if visit(OrderedBuild {
+                    slot,
+                    cursor: &cursor,
+                    copies: 1,
+                    outcome: BuildOutcome::Kept,
+                    state: &st,
+                }) {
+                    return OrderedWalk::Walked(i as u32 + 1);
+                }
+            }
+            OrderedWalk::Walked(2)
+        }
+    }
+
+    fn walk_req(requested: u64, depth: u64, workers: u32) -> WalkRequest {
+        WalkRequest {
+            requested: NonZeroU64::new(requested).unwrap(),
+            depth: NonZeroU64::new(depth).unwrap(),
+            seed: 1,
+            workers: std::num::NonZeroU32::new(workers).unwrap(),
+            selected_walk: None,
+            actions: 2,
+        }
+    }
+
+    #[test]
+    fn parallel_simulation_matches_single_worker_across_batch_boundaries() {
+        // 257 = 4 * MIN_WALKS + 1: forces a 1-walk second batch where 3 of 4 workers sit idle
+        for requested in [256u64, 257, 300, 1000] {
+            let one = search::<SimModel<0>>(&walk_req(requested, 20, 1), CheckMode::Simulate, true).unwrap();
+            for workers in [4u32, 8] {
+                let par = search::<SimModel<0>>(&walk_req(requested, 20, workers), CheckMode::Simulate, true).unwrap();
+                assert_eq!(par, one, "requested={requested} workers={workers}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_simulation_late_failure_matches_single_worker_order() {
+        // With seed 1, reaching x == 14 first happens on walk 2512, deep inside a multi-worker
+        // batch on both 4 and 8 workers
+        let one = search::<SimModel<14>>(&walk_req(5000, 40, 1), CheckMode::Simulate, true).unwrap();
+        let SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::Failure { .. } }) = &one else {
+            panic!("expected a late violation, got {one:?}");
+        };
+        assert_eq!(stats.completed_walks, 2512);
+        for workers in [4u32, 8] {
+            let par = search::<SimModel<14>>(&walk_req(5000, 40, workers), CheckMode::Simulate, true).unwrap();
+            assert_eq!(par, one, "late failure workers={workers}");
+        }
+    }
 }

@@ -198,16 +198,18 @@ impl<P: Spec> Search<'_, P> {
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
-        let can_fast_bitmap = matches!(route, Route::Parallel(_))
-            && self.table.bitmap().is_some()
-            && checks.plain
-            && self.live.is_none()
-            && !self.full_states
-            && !keep_all
-            && self.seen.checkpoint.is_none()
-            && dfid.is_none()
-            && sizes.is_none()
-            && self.storage.frontier.is_none();
+        let can_fast_bitmap = bitmap::eligible(
+            matches!(route, Route::Parallel(_)),
+            self.table.bitmap().is_some(),
+            checks.plain,
+            self.live.is_none(),
+            self.full_states,
+            keep_all,
+            self.seen.checkpoint.is_some(),
+            dfid.is_some(),
+            sizes.is_some(),
+            self.storage,
+        );
         let mut fast_bitmap_tried = false;
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
@@ -489,6 +491,29 @@ impl<P: Spec> Search<'_, P> {
             }
         }
         if self.full_states && totals.distinct > 0 {
+            // pre-build Pass 1's small StopPath so Pass 1's visited table, lineage, and frontier
+            // can be released before Pass 2 allocates its own spill budget
+            let prebuilt_stop = if !self.rows.listed
+                && let Some(before) = last_before
+            {
+                let lpath = self.lineage.path(last_row)?;
+                let stem = lineage::replay::<P>(&lpath, self.table, None)?;
+                let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                Some(StopPath {
+                    root: stem.root,
+                    root_state: stem.root_state,
+                    steps: stem.steps,
+                    last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
+                    before,
+                })
+            } else {
+                None
+            };
+            self.table.release();
+            self.lineage.release();
+            if !keep_all {
+                self.seen.states.release();
+            }
             let outcome = match unreduced::check::<P>(self.storage) {
                 Ok(outcome) => outcome,
                 Err(e) => return refused(e),
@@ -507,17 +532,7 @@ impl<P: Spec> Search<'_, P> {
                             status: TemporalStatus::Complete,
                         })));
                     }
-                    let before = last_before.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
-                    let lpath = self.lineage.path(last_row)?;
-                    let stem = lineage::replay::<P>(&lpath, self.table, None)?;
-                    let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
-                    let stop = StopPath {
-                        root: stem.root,
-                        root_state: stem.root_state,
-                        steps: stem.steps,
-                        last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
-                        before,
-                    };
+                    let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
                     return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
                         stop,
                         lasso,

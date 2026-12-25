@@ -20,8 +20,37 @@ use warpspec_store::dense::{AtomicBitmap, Insert};
 use super::pool::Pool;
 use super::route::Quiet;
 use super::span::Checks;
+use crate::Storage;
 use crate::check_order::eval_action_props;
 use crate::generated::{GenSink, Spec};
+
+/// Whether a search may take the lock-free bitmap fast path. Requires plain in-memory bitmap
+/// storage without spilling, frontiers, checkpoints, liveness, or full discovery retention
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eligible(
+    parallel: bool,
+    has_bitmap: bool,
+    plain: bool,
+    no_live: bool,
+    full_states: bool,
+    keep_all: bool,
+    checkpoint: bool,
+    dfid: bool,
+    custom_sizes: bool,
+    storage: &Storage,
+) -> bool {
+    parallel
+        && has_bitmap
+        && plain
+        && no_live
+        && !full_states
+        && !keep_all
+        && !checkpoint
+        && !dfid
+        && !custom_sizes
+        && storage.frontier.is_none()
+        && storage.spill.is_none()
+}
 
 /// States a worker claims at a time during a wide level
 const CHUNK: usize = 256;
@@ -334,4 +363,353 @@ pub(super) fn run<P: Spec>(
     }
 
     Ok(Some(FastTotals { totals, kept: kept_total, widest }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+
+    use color_eyre::eyre::bail;
+    use warpspec_abi::wire::claim::{
+        BfsExit, Encoding, ExecutionId, Request, Search, SearchExit, StartupId,
+    };
+    use warpspec_store::dense::DenseKey;
+
+    use crate::StorageTable;
+    use crate::generated::{
+        BuildOutcome, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
+        SpecMeta,
+    };
+    use crate::search::{Discoveries, InitEvidence, Properties, run_sized};
+
+    const fn empty_live() -> LiveMeta {
+        LiveMeta {
+            on: false,
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: &[],
+            fair: &[],
+            init: &[],
+            action: &[],
+            checks: &[],
+            tableau: None,
+            solutions: &[],
+            safety_sinks: &[],
+        }
+    }
+
+    /// Dense 1-word fan-out graph parameterized by behavior:
+    /// - `MODE = 0`: passing graph of 1,500 states (levels wide enough to exercise parallel chunks)
+    /// - `MODE = 1`: invariant violation at state 700
+    /// - `MODE = 2`: deadlock at state 650
+    /// - `MODE = 3`: action property violation on transition `600 -> 601`
+    struct DenseModel<const MODE: u8>;
+
+    impl<const MODE: u8> DenseModel<MODE> {
+        fn next_states(x: u64) -> Vec<u64> {
+            match MODE {
+                0 | 1 | 3 => {
+                    if x == 0 {
+                        (1..=600).collect()
+                    } else if x <= 600 {
+                        let a = 600 + x;
+                        let b = if x + 1 <= 600 { x + 1 } else { 1 };
+                        vec![a, b]
+                    } else if x < 1499 {
+                        vec![x + 1]
+                    } else {
+                        vec![0]
+                    }
+                }
+                2 => {
+                    if x == 0 {
+                        (1..=600).collect()
+                    } else if x == 650 {
+                        Vec::new()
+                    } else if x <= 600 {
+                        vec![600 + x]
+                    } else {
+                        vec![0]
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    impl<const MODE: u8> Spec for DenseModel<MODE> {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static PASS: SpecMeta = SpecMeta {
+                name: "dense_pass",
+                code: ModelCode::Generated(b"dense_pass"),
+                check_deadlock: true,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 12,
+                live: empty_live(),
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            static INV: SpecMeta = SpecMeta {
+                name: "dense_inv",
+                code: ModelCode::Generated(b"dense_inv"),
+                invariant_names: &["Safe"],
+                live: empty_live(),
+                ..PASS
+            };
+            static DEADLOCK: SpecMeta = SpecMeta {
+                name: "dense_deadlock",
+                code: ModelCode::Generated(b"dense_deadlock"),
+                live: empty_live(),
+                ..PASS
+            };
+            static ACT: SpecMeta = SpecMeta {
+                name: "dense_act",
+                code: ModelCode::Generated(b"dense_act"),
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 1,
+                    atom_names: &["OkStep"],
+                    fair: &[],
+                    init: &[],
+                    action: &[("ActProp", 0)],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                ..PASS
+            };
+            match MODE {
+                0 => &PASS,
+                1 => &INV,
+                2 => &DEADLOCK,
+                3 => &ACT,
+                _ => unreachable!(),
+            }
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            let nexts = Self::next_states(s[0]);
+            for &x in &nexts {
+                sink.generated();
+                sink.emit(&[x]);
+            }
+            nexts.len() as u32
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(MODE == 1 && s[0] == 700)
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            DenseKey::fingerprint(s[0])
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(s: &Self::St, t: &Self::St, _: bool, bits: &mut [u64]) -> u32 {
+            if MODE == 3 {
+                // bit 0 is OkStep: false when stepping 600 -> 1200
+                if !(s[0] == 600 && t[0] == 1200) {
+                    bits[0] |= 1;
+                }
+            }
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned successors")
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned initial states")
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned successors")
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned initial states")
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            bail!("no overflow successors")
+        }
+
+        fn ordered_builds(
+            s: &Self::St,
+            visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool,
+        ) -> OrderedWalk {
+            let nexts = Self::next_states(s[0]);
+            for (i, &x) in nexts.iter().enumerate() {
+                let cursor = [i as u64];
+                let st = [x];
+                if visit(OrderedBuild {
+                    slot: 0,
+                    cursor: &cursor,
+                    copies: 1,
+                    outcome: BuildOutcome::Kept,
+                    state: &st,
+                }) {
+                    return OrderedWalk::Walked(i as u32 + 1);
+                }
+            }
+            OrderedWalk::Walked(nexts.len() as u32)
+        }
+    }
+
+    fn run_model<const MODE: u8>(storage: &Storage) -> SearchExit {
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: DenseModel::<MODE>::meta().name.to_owned().try_into().unwrap(),
+            words: 1u64.try_into().unwrap(),
+            deadlock: true,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let mut seen = Discoveries::<DenseModel<MODE>>::new(storage).unwrap();
+        let exit = run_sized(
+            &mut seen,
+            &request,
+            storage,
+            Properties::Checked,
+            InitEvidence::Strict,
+            None,
+        )
+        .unwrap();
+        if storage.table == StorageTable::Automatic && storage.spill.is_none() {
+            assert_eq!(seen.index, Some(warpspec_abi::wire::VisitedIndex::Bitmap));
+        }
+        exit
+    }
+
+    #[test]
+    fn bitmap_fast_path_matches_ordered_search_across_workers_and_respects_spill() {
+        let dir = std::env::temp_dir().join(format!("warpspec-bitmap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // --spill must disable the bitmap fast path even when the bitmap fits in RAM
+        let plain_storage = Storage::default();
+        assert!(eligible(true, true, true, true, false, false, false, false, false, &plain_storage));
+        let spill_storage = Storage {
+            spill: Some((PathBuf::from(&dir), 64 << 20)),
+            ..Default::default()
+        };
+        assert!(!eligible(true, true, true, true, false, false, false, false, false, &spill_storage));
+
+        // 0: passing wide graph (> 512 states per level), 1: invariant, 2: deadlock, 3: action property
+        let ref_pass = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_pass, SearchExit::Bfs(BfsExit::Finished { totals, .. }) if totals.distinct == 1500));
+        let ref_inv = run_model::<1>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_inv, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+        let ref_dead = run_model::<2>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_dead, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+        let ref_act = run_model::<3>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_act, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+
+        for workers in [1usize, 2, 4] {
+            let auto = Storage {
+                table: StorageTable::Automatic,
+                workers: NonZeroUsize::new(workers),
+                ..Default::default()
+            };
+            assert_eq!(run_model::<0>(&auto), ref_pass, "pass workers={workers}");
+            assert_eq!(run_model::<1>(&auto), ref_inv, "inv workers={workers}");
+            assert_eq!(run_model::<2>(&auto), ref_dead, "deadlock workers={workers}");
+            assert_eq!(run_model::<3>(&auto), ref_act, "act workers={workers}");
+        }
+
+        // spilled run on the passing dense model also matches exactly without using bitmap::run
+        let spilled = Storage {
+            table: StorageTable::Automatic,
+            workers: NonZeroUsize::new(4),
+            spill: Some((dir.clone(), 64 << 20)),
+            ..Default::default()
+        };
+        assert_eq!(run_model::<0>(&spilled), ref_pass, "spilled pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

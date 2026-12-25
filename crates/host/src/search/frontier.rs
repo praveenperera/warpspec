@@ -241,6 +241,14 @@ impl<P: Spec> Discovered<P> {
         }
     }
 
+    /// Drops all stored state blocks and spill files when the frontier is no longer needed
+    pub(crate) fn release(&mut self) {
+        self.kept = Kept::Packed(Packed::from_offset(P::W, 0));
+        let mut read = self.read.borrow_mut();
+        read.0 = 0..0;
+        read.1 = Vec::new();
+    }
+
     /// Drops packed state blocks strictly before `id`, freeing expanded BFS levels
     pub(crate) fn drop_before(&mut self, id: usize) {
         let mut read = self.read.borrow_mut();
