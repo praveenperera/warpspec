@@ -133,10 +133,15 @@ pub(super) fn infer<'a>(
         depth: 0,
         steps: steps(input),
     };
-    let states = run.search(search);
+    let (states, exact_states) = run.search(search);
     let mut vars = run.parts(states);
+    let mut exact_vars = run.parts(exact_states);
     if let Some(group) = symmetry {
         vars = vars.into_iter().map(|v| run.s.closed(v, group)).collect();
+        exact_vars = exact_vars
+            .into_iter()
+            .map(|v| run.s.closed(v, group))
+            .collect();
     }
     let states = run.state(vars.clone());
     let view = input.plan.view.as_ref().map(|view| {
@@ -153,6 +158,7 @@ pub(super) fn infer<'a>(
         None => Ok(LayoutHints {
             shapes: run.s,
             vars,
+            exact_vars,
             view,
         }),
     }
@@ -183,8 +189,8 @@ fn steps(input: &CompilerInput<'_>) -> Vec<i64> {
 }
 
 impl<'a> Infer<'a, '_> {
-    /// Every state the search generates
-    fn search(&mut self, search: &SearchPlan<'a>) -> ShapeId {
+    /// Every state the search generates, paired with the states observed before widening
+    fn search(&mut self, search: &SearchPlan<'a>) -> (ShapeId, ShapeId) {
         let vars = self.input.program.vars.len();
         let none = self.state(vec![Shapes::BOTTOM; vars]);
         let start = Cx {
@@ -199,9 +205,13 @@ impl<'a> Infer<'a, '_> {
             .map(|a| (a.root.expr, self.captured(&a.frames)))
             .collect();
         let (mut all, mut kept) = (first, first_kept);
+        let mut exact = first;
         for round in 0..MAX_ROUNDS {
             let made = self.round(&actions, kept, none);
             all = self.join_states(all, made);
+            if round < EXACT_ROUNDS {
+                exact = self.join_states(exact, made);
+            }
             let reached = self.kept(made, kept);
             let grown = self.widened(kept, reached, round);
             if grown == kept || self.halted.is_some() {
@@ -220,7 +230,7 @@ impl<'a> Infer<'a, '_> {
             }
             kept = narrowed;
         }
-        all
+        (all, exact)
     }
 
     fn round(&mut self, actions: &[(&'a Expr, EnvId)], now: ShapeId, none: ShapeId) -> ShapeId {

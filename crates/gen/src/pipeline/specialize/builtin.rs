@@ -687,9 +687,13 @@ impl<'a> Spec<'a> {
     /// Writes an ordered effect where the walk stands
     fn effect(&mut self, effect: Effect) -> R<()> {
         if self.effects == EffectGrant::Denied {
+            let why = match self.input.request.target().is_gpu() {
+                true => "a GPU target performs no print, register or random effect",
+                false => "the compilation is granted no effects",
+            };
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
-                why: "an effect on a target that allows none".into(),
+                why: why.into(),
             }));
         }
         self.effect_gate()?;
@@ -750,10 +754,16 @@ impl<'a> Spec<'a> {
             // TLC raises on a negative register, which no statement here models
             (Some(i), _) if i < 0 => unsupported("a negative TLC register"),
             (Some(i), _) => Ok(StartupRegister::Index(i64::from(i))),
-            (None, Some(name)) => Err(Halt::from(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: format!("the named TLC register {name:?}"),
-            })),
+            // a named register has no compiled slot; under a dynamic guard (such as a short-
+            // circuited invariant or a _POSSIBLE tracker after a raising constraint) it traps
+            // if reached, and otherwise declines the check
+            (None, Some(name)) => Err(Halt::Decline(super::Doubt::new(
+                crate::pipeline::types::TrapReason::Unsupported,
+                DeclineReason::UnsupportedEffect {
+                    op: None,
+                    why: format!("the named TLC register {name:?}"),
+                },
+            ))),
             (None, None) => unsupported("a register key that is neither an integer nor a string"),
         }
     }
@@ -775,17 +785,37 @@ impl<'a> Spec<'a> {
             };
         }
         // a register Init leaves unset or holding no integer is declined rather than read: TLC
-        // would raise on the first or give a value whose sort the walk cannot know
+        // would raise on the first or give a value whose sort the walk cannot know. When no
+        // reachable expression writes any register and startup left it unset, TLC always raises
+        // EvalError if the read is reached
         if !self.int_registers.contains(&reg) {
+            if !self.facts.effects.reached().writes_registers
+                && !self
+                    .input
+                    .startup
+                    .registers
+                    .iter()
+                    .any(|(key, _)| key == &reg)
+            {
+                return self.fail(
+                    FaultCause::EvalError,
+                    format!("TLCGet({reg:?}) is not set"),
+                    id,
+                );
+            }
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
             }));
         }
         if self.effects == EffectGrant::Denied {
+            let why = match self.input.request.target().is_gpu() {
+                true => "a GPU target performs no print, register or random effect",
+                false => "the compilation is granted no effects",
+            };
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
-                why: "a register read on a target that allows no effects".into(),
+                why: why.into(),
             }));
         }
         self.read_gate(&reg)?;
@@ -825,6 +855,12 @@ impl<'a> Spec<'a> {
         st: &St,
         _id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if matches!(
+            st.mode,
+            Mode::State | Mode::View | Mode::Atom | Mode::Edge | Mode::Post
+        ) {
+            return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
+        }
         let reg = self.register(&key)?;
         match (&mut self.regs, &value) {
             (Some(regs), CoreVal::Static(v)) => {
@@ -842,9 +878,6 @@ impl<'a> Spec<'a> {
                 }));
             }
             (None, _) => {}
-        }
-        if matches!(st.mode, Mode::State | Mode::Atom | Mode::Edge | Mode::Post) {
-            return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
         }
         self.effect(Effect::WriteRegister { key: reg, value })?;
         Ok(self.bool(true))
@@ -1160,7 +1193,7 @@ impl<'a> Spec<'a> {
             CoreBinOp::Concat
         };
         let r = self.bind(CoreExpr::Binary(op, x, y), Sort::Seq(Box::new(elem)));
-        if op == CoreBinOp::Concat {
+        if matches!(op, CoreBinOp::Concat | CoreBinOp::Append) {
             let shape = self.shape(&r);
             let most = self.shapes.run(shape).1.filter(|n| *n <= SEQ_ROOM);
             self.joined = self.joined.max(most.unwrap_or(0));

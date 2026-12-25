@@ -173,6 +173,7 @@ impl<'a> Spec<'a> {
             Mode::Init => Walk::Init,
             Mode::Next => Walk::Next(self.after_assigned),
             Mode::State
+            | Mode::View
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
@@ -385,6 +386,7 @@ impl<'a> Spec<'a> {
             Mode::Init => true,
             Mode::Next => false,
             Mode::State
+            | Mode::View
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
@@ -807,6 +809,7 @@ impl<'a> Spec<'a> {
                 ),
                 Mode::Next
                 | Mode::State
+                | Mode::View
                 | Mode::Candidate
                 | Mode::Step
                 | Mode::Primed
@@ -851,6 +854,7 @@ impl<'a> Spec<'a> {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next
             | Mode::State
+            | Mode::View
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
@@ -895,8 +899,11 @@ impl<'a> Spec<'a> {
             Err(h) => Err(self.closed(h)),
         };
         self.stage = before;
+        let check_stmts = self.close();
+        let guarded = stmts_may_raise(&check_stmts);
         let j = match r {
             Ok(v) => match static_bool(&v) {
+                Some(true) if guarded => self.conditional(|s| s.judge(rest, state)),
                 Some(true) => self.judge(rest, state),
                 Some(false) => Ok(Judge::Prune),
                 None => {
@@ -912,8 +919,27 @@ impl<'a> Spec<'a> {
             },
             Err(f) => f.map(Fails::judge),
         };
-        let stmts = self.close();
         self.entries = entries;
-        j.map(|j| judge_prefix(stmts, j))
+        j.map(|j| judge_prefix(check_stmts, j))
     }
+}
+
+/// Whether any statement in `stmts` can raise a fault, guarding later constraints
+fn stmts_may_raise(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Check { .. } => true,
+        Stmt::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
+        Stmt::Fold { body, .. } => block_may_raise(body),
+        Stmt::Witness { .. } => true,
+        Stmt::Let { .. } | Stmt::Effect { .. } => false,
+    })
+}
+
+fn block_may_raise(b: &super::Block) -> bool {
+    stmts_may_raise(&b.stmts)
+        || match &b.end {
+            super::End::Yield(_) => false,
+            super::End::Raise(_) => true,
+            super::End::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
+        }
 }

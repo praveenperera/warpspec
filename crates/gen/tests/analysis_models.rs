@@ -128,11 +128,11 @@ fn no_wrong_hint_gives_a_model_a_wrong_answer() {
 fn a_run_that_reaches_a_trap_stops_without_an_answer() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let functions = "EXTENDS Integers\nVARIABLES x, s\nInit == x = 0 /\\ s = {1}\n\
-                     Next == x < 2 /\\ x' = x + 1 /\\ s' = s \\cup {x}\n\
-                     Inv == x < 2 \\/ \\E f \\in [s -> s] : f[1] = 1";
+                     Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x}\n\
+                     Inv == x < 6 \\/ \\E f \\in [s -> s] : f[1] = 1";
     Case::new("ReachUnsupported", functions, cfg).stops(
         End::Pass,
-        Some((3, 3, 3)),
+        Some((7, 7, 7)),
         Some(TrapReason::Unsupported),
     );
     let subsets = "EXTENDS Integers, FiniteSets\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\n\

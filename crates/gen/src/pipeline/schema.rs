@@ -23,11 +23,11 @@ use warpspec_sema::startup::CompilerInput;
 pub use self::repr::{OPEN_LEN, Placement, Position, placement};
 use crate::pipeline::analysis::{Maps, PipelineFacts, ProgramFacts};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{
-    Bounds, DeclineReason, LayoutPlan, Sort, StateSchema, VarLayout, Width,
-};
 #[cfg(feature = "fixtures")]
-use crate::pipeline::types::{CompileOptions, VarRepr};
+use crate::pipeline::types::VarRepr;
+use crate::pipeline::types::{
+    Bounds, CompileOptions, DeclineReason, LayoutPlan, Sort, StateSchema, VarLayout, Width,
+};
 
 /// The name of the layout slot a VIEW's value occupies
 pub const VIEW_SLOT: &str = "VIEW";
@@ -105,7 +105,9 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
                 why: format!("no state the search generates gives variable {name} a value"),
             });
         };
-        let placed = layout(var, name, shape, &program, &mut end)?;
+        let mut opts = *program.options();
+        opts.seq_cap_room &= program.constrained_sequences().contains(&var);
+        let placed = layout(var, name, shape, &program, &opts, &mut end)?;
         vars.push(placed);
     }
     if end.words_u64() > MAX_WORDS as u64 {
@@ -131,7 +133,14 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         Some(shape) => {
             let slot = VarId::from_index(input.program.vars.len());
             let mut end = Width::ZERO;
-            let view = layout(slot, VIEW_SLOT, shape, &program, &mut end)?;
+            let view = layout(
+                slot,
+                VIEW_SLOT,
+                shape,
+                &program,
+                program.options(),
+                &mut end,
+            )?;
             Some(pack(vec![view], end))
         }
         // a run that reaches a state whose VIEW has a value then stops at it
@@ -220,9 +229,10 @@ fn layout(
     name: &str,
     (sort, bounds): (Sort, Bounds),
     program: &ProgramFacts<'_, '_>,
+    opts: &CompileOptions,
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
-    let (input, opts) = (program.input(), program.options());
+    let input = program.input();
     let tree = &input.startup.tree;
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, opts, input.config.integers)?;

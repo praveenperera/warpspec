@@ -277,9 +277,9 @@ impl<'a> Spec<'a> {
                 let k = CoreVal::Static(self.string(*n)?);
                 self.apply(r, k, id)?
             }
-            ExprKind::FuncSet(..) | ExprKind::RecordSet(_) | ExprKind::Product(_) => {
-                CoreVal::Static(self.static_set(e, env, st)?)
-            }
+            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st)?,
+            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st)?,
+            ExprKind::Product(xs) => self.product_set(xs, id, env, st)?,
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st)?,
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st)?,
             ExprKind::AngleAct(a, v) => {
@@ -290,7 +290,10 @@ impl<'a> Spec<'a> {
                 })?
             }
             ExprKind::Enabled(a) => match st.mode {
-                Mode::State | Mode::Atom | Mode::Edge => self.enabled(a, None, env)?,
+                Mode::View if self.input.plan.symmetry.is_some() => {
+                    return unsupported("an ENABLED in a VIEW under SYMMETRY");
+                }
+                Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env)?,
                 Mode::Init
                 | Mode::Next
                 | Mode::Candidate
@@ -437,7 +440,11 @@ impl<'a> Spec<'a> {
         match st.mode {
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
-            Mode::Next | Mode::State | Mode::Step | Mode::Atom | Mode::Edge => {
+            Mode::View if self.input.plan.symmetry.is_some() => {
+                let sort = self.var_sort(v);
+                Ok(self.bind(CoreExpr::ReadVar(v), sort))
+            }
+            Mode::Next | Mode::State | Mode::View | Mode::Step | Mode::Atom | Mode::Edge => {
                 Ok(self.fixed(v).unwrap_or_else(|| {
                     let sort = self.var_sort(v);
                     self.bind(CoreExpr::ReadVar(v), sort)
@@ -460,7 +467,7 @@ impl<'a> Spec<'a> {
             ),
             Mode::Edge => Ok(self.read_post(v)),
             Mode::Primed | Mode::Post => unsupported("a doubly primed variable"),
-            Mode::Init | Mode::State | Mode::Atom => {
+            Mode::Init | Mode::State | Mode::View | Mode::Atom => {
                 unsupported("a primed variable outside an action")
             }
         }
@@ -545,10 +552,13 @@ impl<'a> Spec<'a> {
                 continue;
             }
             if self.facts.effects.at(a.id()).any() {
-                return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: "an argument with effects, which TLC evaluates at each use".into(),
-                }));
+                return Err(Halt::Decline(super::Doubt::new(
+                    crate::pipeline::types::TrapReason::Unsupported,
+                    DeclineReason::UnsupportedEffect {
+                        op: None,
+                        why: "an argument with effects, which TLC evaluates at each use".into(),
+                    },
+                )));
             }
             out.push(Bound::Lazy(a, env.clone()));
         }
@@ -2129,35 +2139,119 @@ impl<'a> Spec<'a> {
         ))
     }
 
-    /// A set of functions, records or tuples, its parts evaluated once in order and listed
-    fn static_set(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CanonValue> {
-        let id = Some(e.id());
-        let mut keys: Vec<CanonValue> = Vec::new();
-        let mut choices = Vec::new();
-        let what = if let ExprKind::FuncSet(d, r) = &e.kind {
-            let dom = self.listed(d, env, st, id)?;
-            let rng = self.listed(r, env, st, id)?;
-            keys = self.set_members(&dom, id)?.to_vec();
-            choices = vec![rng; keys.len()];
-            "a set of functions"
-        } else if let ExprKind::RecordSet(fs) = &e.kind {
-            for (n, x) in fs {
-                keys.push(self.string(*n)?);
-                choices.push(self.listed(x, env, st, id)?);
+    /// A set of functions `[d -> r]`, evaluating domain and range once in order
+    fn func_set(
+        &mut self,
+        d: &'a Expr,
+        r: &'a Expr,
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        let dom = self.value(d, env, st)?;
+        let dom = self.enumerable(dom, id)?;
+        let rng = self.value(r, env, st)?;
+        let rng = self.enumerable(rng, id)?;
+        if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
+            let keys = self.set_members(dc, id)?.to_vec();
+            let choices = vec![rc.clone(); keys.len()];
+            return self
+                .build_static_product(keys, choices, "a set of functions", id)
+                .map(CoreVal::Static);
+        }
+        const FUNC_SET_CASES: usize = 32;
+        let ds = match &dom {
+            CoreVal::Static(c) => Some(vec![c.clone()]),
+            CoreVal::Dynamic(..) => {
+                let shape = self.shape(&dom);
+                self.shapes.list(shape, FUNC_SET_CASES)
             }
-            "a set of records"
-        } else if let ExprKind::Product(xs) = &e.kind {
-            for (i, x) in xs.iter().enumerate() {
-                let Ok(i) = i32::try_from(i + 1) else {
-                    return unsupported("a product of more sets than 32-bit indices");
-                };
-                keys.push(self.tree.int(i));
-                choices.push(self.listed(x, env, st, id)?);
-            }
-            "a product of sets"
-        } else {
-            return unsupported("a set of functions of another form");
         };
+        let rs = match &rng {
+            CoreVal::Static(c) => Some(vec![c.clone()]),
+            CoreVal::Dynamic(..) => {
+                let shape = self.shape(&rng);
+                self.shapes.list(shape, FUNC_SET_CASES)
+            }
+        };
+        let Some((ds, rs)) = ds.zip(rs).filter(|(ds, rs)| {
+            ds.len()
+                .checked_mul(rs.len())
+                .is_some_and(|n| n <= FUNC_SET_CASES)
+        }) else {
+            return unsupported("a set of functions over a set known only at run time");
+        };
+        let mut pairs = Vec::with_capacity(ds.len() * rs.len());
+        for di in &ds {
+            for rj in &rs {
+                pairs.push((di.clone(), rj.clone()));
+            }
+        }
+        self.func_set_cases(&dom, &rng, &pairs, id)
+    }
+
+    /// A set of records `[f1: S1, ...]`, evaluating each field set once in order
+    fn record_set(
+        &mut self,
+        fs: &'a [(warpspec_sema::hir::Name, Expr)],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        let mut names = Vec::with_capacity(fs.len());
+        let mut keys = Vec::with_capacity(fs.len());
+        let mut vals = Vec::with_capacity(fs.len());
+        for (n, x) in fs {
+            names.push(*n);
+            keys.push(self.string(*n)?);
+            let v = self.value(x, env, st)?;
+            vals.push(self.enumerable(v, id)?);
+        }
+        if let Some(choices) = all_static(&vals) {
+            return self
+                .build_static_product(keys, choices, "a set of records", id)
+                .map(CoreVal::Static);
+        }
+        self.dynamic_product(vals, id, move |s, members| {
+            let fields = names.iter().copied().zip(members).collect();
+            s.make_record(fields, id)
+        })
+    }
+
+    /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order
+    fn product_set(
+        &mut self,
+        xs: &'a [Expr],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        let mut keys = Vec::with_capacity(xs.len());
+        let mut vals = Vec::with_capacity(xs.len());
+        for (i, x) in xs.iter().enumerate() {
+            let Ok(i) = i32::try_from(i + 1) else {
+                return unsupported("a product of more sets than 32-bit indices");
+            };
+            keys.push(self.tree.int(i));
+            let v = self.value(x, env, st)?;
+            vals.push(self.enumerable(v, id)?);
+        }
+        if let Some(choices) = all_static(&vals) {
+            return self
+                .build_static_product(keys, choices, "a product of sets", id)
+                .map(CoreVal::Static);
+        }
+        self.dynamic_product(vals, id, move |s, members| s.make_seq(members, id))
+    }
+
+    /// Lists a static function, record or Cartesian product set over `keys` and `choices`
+    fn build_static_product(
+        &mut self,
+        keys: Vec<CanonValue>,
+        choices: Vec<CanonValue>,
+        what: &'static str,
+        id: Option<ExprId>,
+    ) -> R<CanonValue> {
         let factors = choices
             .iter()
             .map(|set| self.set_members(set, id))
@@ -2180,17 +2274,87 @@ impl<'a> Spec<'a> {
         self.op(self.tree.set(out), FaultCause::EvalError, id)
     }
 
-    /// Evaluate each factor once and reject a non-set before entering the next
-    fn listed(&mut self, x: &'a Expr, env: &Env<'a>, st: &St, id: Option<ExprId>) -> R<CanonValue> {
-        match self.value(x, env, st)? {
-            CoreVal::Static(c) => {
-                self.set_members(&c, id)?;
-                Ok(c)
+    /// Builds a Cartesian product or record set whose factors include a dynamic set
+    fn dynamic_product(
+        &mut self,
+        vals: Vec<CoreVal>,
+        id: Option<ExprId>,
+        build: impl FnOnce(&mut Self, Vec<CoreVal>) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let listed = vals
+            .iter()
+            .try_fold(1u64, |n, v| n.checked_mul(self.most(v).map(u64::from)?));
+        self.lists(listed, id)?;
+        let (plan, members) = self.plan(vals.into_iter().map(Domain::Set).collect());
+        let body = self.looped(|s| {
+            s.block(|s| {
+                let v = build(s, members)?;
+                Ok(match s.needs_arena(&[&v]) {
+                    true => s.whole(v, id),
+                    false => v,
+                })
+            })
+        })?;
+        let elem = match &body.end {
+            End::Yield(v) if varies(v) => Sort::Dynamic,
+            End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
+            End::If { .. } | End::Raise(_) => {
+                return unsupported("a product set without a returning body");
             }
-            CoreVal::Dynamic(..) => {
-                unsupported("a set of functions over a set known only at run time")
+        };
+        self.produce(
+            SetSource::Comprehension {
+                kind: Collect::Map,
+                plan,
+                body,
+            },
+            sorts::set(elem),
+            id,
+        )
+    }
+
+    /// Case-splits `[dom -> rng]` over the finite sets inferred for its dynamic operand(s),
+    /// trapping if a run-time value lies outside the inferred shape
+    fn func_set_cases(
+        &mut self,
+        dom: &CoreVal,
+        rng: &CoreVal,
+        pairs: &[(CanonValue, CanonValue)],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Some(((di, rj), rest)) = pairs.split_first() else {
+            let site = self.trap(
+                TrapReason::OutsideUniverse,
+                "a function set operand lies outside its inferred shape".into(),
+                id,
+            );
+            return Err(Halt::Fails(Fails::Raise(site)));
+        };
+        let hit = match (dom, rng) {
+            (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
+                self.eq(dom.clone(), CoreVal::Static(di.clone()), id)?
             }
-        }
+            (CoreVal::Static(_), CoreVal::Dynamic(..)) => {
+                self.eq(rng.clone(), CoreVal::Static(rj.clone()), id)?
+            }
+            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
+                let d_ok = self.eq(dom.clone(), CoreVal::Static(di.clone()), id)?;
+                self.short(true, d_ok, |s| {
+                    s.eq(rng.clone(), CoreVal::Static(rj.clone()), id)
+                })?
+            }
+            (CoreVal::Static(_), CoreVal::Static(_)) => self.bool(true),
+        };
+        self.cond(
+            hit,
+            |s| {
+                let keys = s.set_members(di, id)?.to_vec();
+                let choices = vec![rj.clone(); keys.len()];
+                s.build_static_product(keys, choices, "a set of functions", id)
+                    .map(CoreVal::Static)
+            },
+            |s| s.func_set_cases(dom, rng, rest, id),
+        )
     }
 }
 

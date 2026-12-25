@@ -1,7 +1,7 @@
 //! A split may replace current-state reads, but a primed LET still reads the
 //! successor, even when both uses share the same definition
 
-use crate::harness::{counts, json, repo, run};
+use crate::harness::{closing, counts, json, repo, run};
 use crate::support::{BACKENDS, arg};
 
 /// TLC: 4 states generated, 2 distinct, depth 1 (results/tlc/regress/split_prime-w1.log), in
@@ -69,7 +69,7 @@ fn changing_the_primed_guard_changes_both_initial_states() {
             let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
             assert_eq!(code, Some(exit), "{backend}: {v}");
             assert_eq!(counts(&v), totals);
-            assert_eq!(v["stats"]["init"], 2);
+            assert_eq!(closing(&v)["init"], 2, "{backend}: {v}");
             assert!(v["error"].is_null());
             if exit == 11 {
                 assert_eq!(v["trace"].as_array().unwrap().len(), 1);

@@ -283,6 +283,9 @@ pub struct Cursor {
     pub it: StagedLocal,
     pub want: StagedLocal,
     pub at: StagedLocal,
+    /// When set, `fail_kind` and `incomplete` overwrite `t[0]` with the error-site marker only
+    /// when true so `fault` keeps `t` intact as the failed concrete successor
+    pub mark_site: Option<StagedLocal>,
 }
 
 /// What a `successors` walk keeps across every slot: the successors generated so far, which
@@ -1126,10 +1129,18 @@ impl<'m> Ctx<'m> {
                 let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
                     return bug("a build without a successor");
                 };
-                b.assign(
-                    t.place().index(u64v(0))?,
-                    u64v(warpspec_abi::INCOMPLETE_SITE),
-                )?;
+                match &c.mark_site {
+                    Some(mark) => b.if_then(mark.get(), |b| {
+                        b.assign(
+                            t.place().index(u64v(0))?,
+                            u64v(warpspec_abi::INCOMPLETE_SITE),
+                        )
+                    })?,
+                    None => b.assign(
+                        t.place().index(u64v(0))?,
+                        u64v(warpspec_abi::INCOMPLETE_SITE),
+                    )?,
+                }
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                 // the host reads an incomplete successor from its site, as an encoding check
                 // whose error is TLC's
@@ -1290,7 +1301,12 @@ impl<'m> Ctx<'m> {
                 let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
                     return bug("a build without a successor");
                 };
-                b.assign(t.place().index(u64v(0))?, u64v(at))?;
+                match &c.mark_site {
+                    Some(mark) => b.if_then(mark.get(), |b| {
+                        b.assign(t.place().index(u64v(0))?, u64v(at))
+                    })?,
+                    None => b.assign(t.place().index(u64v(0))?, u64v(at))?,
+                }
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                 self.ret_build(b, stopped(kind.to_code()))
             }
@@ -2171,6 +2187,13 @@ impl<'m> Ctx<'m> {
             return Ok((None, at));
         }
         let rep = self.rep_of(x)?;
+        let target = self.u().universe(id).rep().clone();
+        if rep != target
+            && !matches!(target, Rep::Variants(_))
+            && let Ok(coerced) = self.operand(x, &target)
+        {
+            return self.place_value(b, &target, coerced, set);
+        }
         self.place_value(b, &rep, self.operand(x, &rep)?, set)
     }
 

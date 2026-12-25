@@ -25,10 +25,11 @@ mod recursion;
 mod search;
 mod shape;
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use warpspec_sema::evaluation::Entry;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, OpId};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
 use warpspec_value::canon::CanonValue;
@@ -497,6 +498,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) recursion: RecursionPlans,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars,
+    constrained_sequences: BTreeSet<VarId>,
     symmetry: Option<Group>,
 }
 
@@ -514,6 +516,11 @@ impl<'i, 's> ProgramFacts<'i, 's> {
     /// Every effect the search may perform
     pub fn reached_effects(&self) -> EffectSummary {
         self.effects.reached()
+    }
+
+    /// Sequence variables whose length a CONSTRAINT inspects
+    pub(crate) fn constrained_sequences(&self) -> &BTreeSet<VarId> {
+        &self.constrained_sequences
     }
 
     /// The group of the cfg's SYMMETRY
@@ -534,17 +541,48 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let symmetry = Group::parse(input)?;
         let search = prepared.admit()?;
         let (forms, frozen) = forms::variables(input, &search);
+        let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects: EffectFacts::of(input, &graph),
             recursion: RecursionPlans::of(input),
             forms,
             frozen,
+            constrained_sequences,
             input,
             options,
             search,
             symmetry,
         })
     }
+}
+
+/// Sequence variables whose `Len(v)` a CONSTRAINT inspects, following zero-argument definitions
+fn constrained_sequences(input: &CompilerInput<'_>) -> BTreeSet<VarId> {
+    fn walk(
+        input: &CompilerInput<'_>,
+        e: &Expr,
+        seen: &mut BTreeSet<OpId>,
+        out: &mut BTreeSet<VarId>,
+    ) {
+        match &e.kind {
+            ExprKind::Builtin(BuiltinId::Len, args) if args.len() == 1 => {
+                if let ExprKind::Var(v) = args[0].kind {
+                    out.insert(v);
+                }
+            }
+            ExprKind::Call(op, args) if args.is_empty() && seen.insert(*op) => {
+                walk(input, &input.program.ops[*op].body, seen, out);
+            }
+            _ => {}
+        }
+        e.each_child(&mut |c| walk(input, c, seen, out));
+    }
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for c in &input.checks.constraints {
+        walk(input, c.expr, &mut seen, &mut out);
+    }
+    out
 }
 
 impl fmt::Debug for ProgramFacts<'_, '_> {
@@ -559,6 +597,9 @@ impl fmt::Debug for ProgramFacts<'_, '_> {
 pub(super) struct LayoutHints<'i> {
     shapes: Shapes<'i>,
     vars: Vec<ShapeId>,
+    /// Pre-widen shapes observed in the initial exact rounds, preserving concrete integer bounds
+    /// when a growing side is later left open
+    exact_vars: Vec<ShapeId>,
     /// What the VIEW gives on those states, where the cfg names one
     view: Option<ShapeId>,
 }
@@ -574,12 +615,21 @@ impl LayoutHints<'_> {
         maps: Maps,
     ) -> (Vec<Projected>, Option<Projected>, Option<Vec<CanonValue>>) {
         let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
-        let mut one = |v: ShapeId, maps: Maps| {
-            Some(self.shapes.project(v, maps)).filter(|(sort, _)| *sort != Sort::Bottom)
+        let mut one = |v: ShapeId, exact: Option<ShapeId>, maps: Maps| {
+            Some(self.shapes.project_with(v, exact, maps)).filter(|(sort, _)| *sort != Sort::Bottom)
         };
-        let vars = self.vars.iter().map(|v| one(*v, maps)).collect();
+        let vars = self
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| one(*v, self.exact_vars.get(i).copied(), maps))
+            .collect();
         // a map in a VIEW is one the layout refuses by name
-        (vars, self.view.map(|v| one(v, Maps::Stored)), view_values)
+        (
+            vars,
+            self.view.map(|v| one(v, None, Maps::Stored)),
+            view_values,
+        )
     }
 }
 
@@ -635,7 +685,6 @@ pub(super) fn analyze_under<'i, 's>(
     control: Polling<'_>,
 ) -> Result<PipelineFacts<'i, 's>, ControlledError> {
     let program = checked_facts(input, options)?;
-    effects(&program)?;
     with_hints(program, control)
 }
 

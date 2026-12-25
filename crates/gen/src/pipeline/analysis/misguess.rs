@@ -12,6 +12,7 @@ impl PipelineFacts<'_, '_> {
         for v in hints.vars.iter_mut().chain(&mut hints.view) {
             *v = draw.wrong(&mut hints.shapes, *v);
         }
+        hints.exact_vars = hints.vars.clone();
         self
     }
 }

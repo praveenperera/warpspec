@@ -477,9 +477,14 @@ impl<'a> Spec<'a> {
         }
         let class = self.form(e, env);
         // TLC keeps UNION lazily over some sets, listing the overlaps of their members
-        if matches!(e.kind, ExprKind::Builtin(BuiltinId::BigUnion, _))
+        if let ExprKind::Builtin(BuiltinId::BigUnion, args) = &e.kind
             && class.reduces() != Some(true)
         {
+            if let [inner] = args.as_slice()
+                && let Some(stream) = self.separated_big_union(inner, env, st, id)?
+            {
+                return Ok(stream);
+            }
             return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: id,
@@ -525,6 +530,68 @@ impl<'a> Spec<'a> {
     /// `a \cup b`: TLC evaluates the left operand before the right, then asks the first side
     /// that reduces to take the other: two that reduce make one normalized set; one that
     /// reduces goes first in a lazy union (duplicates included); neither keeps written order
+    /// A static `UNION inner` whose outer set lists canonically, whose component sets each
+    /// enumerate distinct members without repeats, and whose non-empty components are strictly
+    /// separated in TLC's order: lazy enumeration then matches canonical order with zero repeats
+    fn separated_big_union(
+        &mut self,
+        inner: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<Stream>> {
+        if !self.form(inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any() {
+            return Ok(None);
+        }
+        let Some((src, src_env)) = self.set_source(inner, env, 32)? else {
+            return Ok(None);
+        };
+        let distinct_parts = if let ExprKind::SetMap(body, binds) = &src.kind {
+            let inner_env = member_frames(binds, &src_env);
+            self.enumerates_distinct(body, &inner_env, 32)?
+        } else if let ExprKind::SetEnum(xs) = &src.kind {
+            let mut ok = true;
+            for x in xs {
+                if !self.enumerates_distinct(x, &src_env, 32)? {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if !distinct_parts {
+            return Ok(None);
+        }
+        self.open();
+        let evaluated = self.value(inner, env, st);
+        let stmts = self.close();
+        let Ok(CoreVal::Static(outer)) = evaluated else {
+            return Ok(None);
+        };
+        if !stmts.is_empty() {
+            return Ok(None);
+        }
+        let parts = self.set_members(&outer, id)?.to_vec();
+        let mut out = Vec::new();
+        let mut prev_last: Option<CanonValue> = None;
+        for part in &parts {
+            let ms = self.set_members(part, id)?;
+            if let (Some(prev), Some(first)) = (&prev_last, ms.first())
+                && self.tree.cmp(prev, first) != Ok(std::cmp::Ordering::Less)
+            {
+                return Ok(None);
+            }
+            if let Some(last) = ms.last() {
+                prev_last = Some(last.clone());
+            }
+            out.extend_from_slice(ms);
+        }
+        self.lists(Some(out.len() as u64), id)?;
+        Ok(Some(Stream::Static(out)))
+    }
+
     fn union_stream(
         &mut self,
         e: &'a Expr,

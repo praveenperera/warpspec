@@ -1282,10 +1282,7 @@ fn regression_specs() {
             Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::Unsupported)),
         ),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
-        (
-            "FamilyLoops",
-            Answer::Declines(End::Pass, (42, 1476, 11), Decline::Feature),
-        ),
+        ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),
         ("FamilyCut", Answer::Compiles(violated("Safe"), (1, 2, 1))),
         (
             "InternActionNest",

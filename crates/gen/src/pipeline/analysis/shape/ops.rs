@@ -363,6 +363,22 @@ fn arithmetic(b: BuiltinId, xs: &[Span]) -> Span {
         }
         (B::Times, [x, y]) => corners(*x, *y, i64::checked_mul),
         (B::Div, [x, y]) if y.lo.is_some_and(|l| l > 0) => corners(*x, *y, i64::checked_div_euclid),
+        (B::Div, [x, y]) if y.lo == Some(0) && y.hi.is_some_and(|h| h > 0) => corners(
+            *x,
+            Span {
+                lo: Some(1),
+                hi: y.hi,
+            },
+            i64::checked_div_euclid,
+        ),
+        (B::Div, [x, y]) if y.hi == Some(0) && y.lo.is_some_and(|l| l < 0) => corners(
+            *x,
+            Span {
+                lo: y.lo,
+                hi: Some(-1),
+            },
+            i64::checked_div_euclid,
+        ),
         (B::Mod, [_, y]) => Span {
             lo: Some(0),
             hi: y.hi.and_then(|h| h.checked_sub(1)),

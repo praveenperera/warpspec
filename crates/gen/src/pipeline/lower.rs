@@ -1115,11 +1115,12 @@ fn slot_fn(
                      s: &warpspec_lir::build::StagedLocal,
                      t: &warpspec_lir::build::StagedLocal,
                      it: &warpspec_lir::build::StagedLocal,
+                     mark: Option<&warpspec_lir::build::StagedLocal>,
                      role: Role,
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
         for (i, slot) in slice.iter().enumerate() {
-            let (s, t, it) = (s.clone(), t.clone(), it.clone());
+            let (s, t, it, mark) = (s.clone(), t.clone(), it.clone(), mark.cloned());
             sw.arm(&[(offset + i) as i128], |b| {
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
@@ -1127,6 +1128,7 @@ fn slot_fn(
                     it: it.clone(),
                     want,
                     at,
+                    mark_site: mark,
                 };
                 let mut cx = Ctx::new(l, role, s, Some(t.clone()), Some(cursor));
                 let exhausted = |b: &mut BlockBuilder<'_, '_>| {
@@ -1158,7 +1160,7 @@ fn slot_fn(
                 let k = f.param("k", U32, Pass::Value)?;
                 let it = f.param("it", words_ty(1), Pass::RefMut)?;
                 f.body().switch(k.get(), |sw| {
-                    emit_arms(sw, 0, slots, &s, &t, &it, Role::Build, held)?;
+                    emit_arms(sw, 0, slots, &s, &t, &it, None, Role::Build, held)?;
                     sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
                 })
             })
@@ -1177,11 +1179,22 @@ fn slot_fn(
                         let t_in = f.param("t", words_ty(words), Pass::Value)?;
                         let k = f.param("k", U32, Pass::Value)?;
                         let it_in = f.param("it", words_ty(1), Pass::Value)?;
+                        let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                         let mut b = f.body();
                         let t = b.let_val("t_mut", t_in.get())?;
                         let it = b.let_val("it_mut", it_in.get())?;
                         b.switch(k.get(), |sw| {
-                            emit_arms(sw, offset, chunk, &s, &t, &it, Role::BuildValue, held)?;
+                            emit_arms(
+                                sw,
+                                offset,
+                                chunk,
+                                &s,
+                                &t,
+                                &it,
+                                Some(&mark),
+                                Role::BuildValue,
+                                held,
+                            )?;
                             sw.default(|b| {
                                 b.ret(StagedVal::tuple(vec![
                                     stopped(warpspec_abi::FAULT_OVERFLOW),
@@ -1198,13 +1211,15 @@ fn slot_fn(
                 let t = f.param("t", words_ty(words), Pass::Value)?;
                 let k = f.param("k", U32, Pass::Value)?;
                 let it = f.param("it", words_ty(1), Pass::Value)?;
+                let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                 let mut b = f.body();
                 let group = k.get().shift_right(StagedVal::u32(4))?;
                 b.switch(group, |sw| {
                     let count = slots.len().div_ceil(CHUNK);
                     for g in 0..count {
                         let cname = format!("{build}_chunk_{g}");
-                        let (s, t, k, it) = (s.clone(), t.clone(), k.clone(), it.clone());
+                        let (s, t, k, it, mark) =
+                            (s.clone(), t.clone(), k.clone(), it.clone(), mark.clone());
                         sw.arm(&[g as i128], |b| {
                             let res = b.call(
                                 &cname,
@@ -1213,6 +1228,7 @@ fn slot_fn(
                                     StagedArg::local_ref(&t),
                                     StagedArg::value(k.get()),
                                     StagedArg::local_ref(&it),
+                                    StagedArg::value(mark.get()),
                                 ],
                             )?;
                             b.ret(res)
@@ -1234,11 +1250,22 @@ fn slot_fn(
                     let t_in = f.param("t", words_ty(words), Pass::Value)?;
                     let k = f.param("k", U32, Pass::Value)?;
                     let it_in = f.param("it", words_ty(1), Pass::Value)?;
+                    let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                     let mut b = f.body();
                     let t = b.let_val("t_mut", t_in.get())?;
                     let it = b.let_val("it_mut", it_in.get())?;
                     b.switch(k.get(), |sw| {
-                        emit_arms(sw, 0, slots, &s, &t, &it, Role::BuildValue, held)?;
+                        emit_arms(
+                            sw,
+                            0,
+                            slots,
+                            &s,
+                            &t,
+                            &it,
+                            Some(&mark),
+                            Role::BuildValue,
+                            held,
+                        )?;
                         sw.default(|b| {
                             b.ret(StagedVal::tuple(vec![
                                 stopped(warpspec_abi::FAULT_OVERFLOW),
@@ -1257,15 +1284,16 @@ fn slot_fn(
                 let t = f.param("t", words_ty(words), Pass::RefMut)?;
                 let k = f.param("k", U32, Pass::Value)?;
                 let it = f.param("it", words_ty(1), Pass::RefMut)?;
+                let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                 f.body().switch(k.get(), |sw| {
-                    emit_arms(sw, 0, slots, &s, &t, &it, Role::Build, held)?;
+                    emit_arms(sw, 0, slots, &s, &t, &it, Some(&mark), Role::Build, held)?;
                     sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
                 })
             })
         })?;
     }
-    let answers = [(Some(build), 0), (fault, FAULT_SHIFT)];
-    for (name, shift) in answers {
+    let answers = [(Some(build), 0, true), (fault, FAULT_SHIFT, false)];
+    for (name, shift, mark_site) in answers {
         let Some(name) = name else { continue };
         out.func(name, U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -1278,6 +1306,7 @@ fn slot_fn(
                 StagedArg::local_ref(&t),
                 StagedArg::value(k.get()),
                 StagedArg::local_ref(&it),
+                StagedArg::value(StagedVal::bool(mark_site)),
             ];
             let ended = b.call(&walk, args)?;
             if by_value {

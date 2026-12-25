@@ -396,8 +396,10 @@ pub(crate) enum Mode {
     Init,
     /// Next: an unprimed variable is the current state's, a primed one the successor's
     Next,
-    /// An invariant or VIEW over one state
+    /// An invariant over one state
     State,
+    /// A VIEW over one state, which under SYMMETRY is the state's least image
+    View,
     /// A CONSTRAINT over a complete candidate: an unprimed variable is the candidate's, and
     /// a primed one names nothing, as TLC evaluates it with no next state
     Candidate,
@@ -456,7 +458,7 @@ impl St {
             Mode::Edge => Mode::Post,
             Mode::Primed | Mode::Post => return unsupported("a doubly primed expression"),
             Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
-            Mode::Init | Mode::State | Mode::Atom => {
+            Mode::Init | Mode::State | Mode::View | Mode::Atom => {
                 return unsupported("a primed expression outside an action");
             }
         };
@@ -487,7 +489,7 @@ pub(crate) struct Spec<'a> {
     held: HashMap<TempId, ShapeId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
-    /// The most elements a `\o` so far gives, as [`Registers::joined`] counts them
+    /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
     kept_domains: HashMap<ExprId, CanonValue>,
@@ -914,7 +916,7 @@ impl<'a> Spec<'a> {
         };
         self.phase = EffectPhase::State;
         let st = St {
-            mode: Mode::State,
+            mode: Mode::View,
             primed: vec![None; self.vars()],
         };
         let block = self

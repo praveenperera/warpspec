@@ -13,7 +13,7 @@ use warpspec_gen::pipeline::{
     ProbePlatform, compile, lower::LowerError,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, Stop, startup};
-use warpspec_lir::{ProbeModule, VerifiedModule};
+use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule};
 
 // the compiler accepts CPU requests; GPU eligibility is checked on the verified LIR
 const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -265,8 +265,10 @@ struct Catalog {
     missing: Vec<&'static str>,
 }
 
-// models checked beside those in `model/gen`; `source` finds each one's spec and config
-const FIXTURES: [&str; 24] = [
+// models checked beside those in `model/gen`; `source` finds each one's spec and config.
+// `wide_fork` is omitted from the simulator sweep because without fork-count collapsing its
+// 2^30 copies exceed the LIR interpreter's fuel budget; `trace_sim` still loads it directly
+const FIXTURES: [&str; 23] = [
     "abi_faults",
     "cdot_sites",
     "generated_site",
@@ -290,7 +292,6 @@ const FIXTURES: [&str; 24] = [
     "view_eval_error",
     "view_init_error",
     "view_record",
-    "wide_fork",
 ];
 
 fn catalog() -> &'static Catalog {
@@ -309,7 +310,15 @@ fn catalog() -> &'static Catalog {
         checked.dedup();
         for name in checked {
             match recorded(&name) {
-                Ok((v, p)) => models.push((name, v, p)),
+                Ok((v, p)) => {
+                    if let Err(err) =
+                        GpuModule::try_from(v.clone()).and_then(|_| GpuModule::try_from(p.clone()))
+                    {
+                        eprintln!("{name}: not GPU eligible: {err}");
+                        continue;
+                    }
+                    models.push((name, v, p));
+                }
                 Err(reason) => eprintln!("{name}: declined: {reason}"),
             }
         }

@@ -899,11 +899,17 @@ impl<'t> Shapes<'t> {
     }
 
     /// The sort and bounds a layout stores the values of `id` by, functions on several domains
-    /// as `maps` says
-    pub fn project(&mut self, id: ShapeId, maps: Maps) -> (Sort, Bounds) {
+    /// as `maps` says, preserving pre-widen integer bounds from `exact` when a side is left open
+    pub fn project_with(
+        &mut self,
+        id: ShapeId,
+        exact: Option<ShapeId>,
+        maps: Maps,
+    ) -> (Sort, Bounds) {
         let dynamic = (Sort::Dynamic, Bounds::Dynamic);
         let nothing = (Sort::Bottom, Bounds::None);
         let id = self.open(id);
+        let exact = exact.map(|e| self.open(e));
         match self.get(id).clone() {
             Shape::Bottom => nothing,
             Shape::Value(_) | Shape::Dynamic => dynamic,
@@ -921,16 +927,38 @@ impl<'t> Shapes<'t> {
                     _ => dynamic,
                 }
             }
-            Shape::Int(s) => (
-                Sort::Int,
-                Bounds::IntRange {
-                    min: s.lo.or(s.hi.map(|h| h.min(0))).unwrap_or(0),
-                    max: s.hi.or(s.lo.map(|l| l.max(0))).unwrap_or(0),
-                    open_low: s.lo.is_none(),
-                    open_high: s.hi.is_none(),
-                },
-            ),
+            Shape::Int(s) => {
+                let seen = exact.and_then(|e| self.span(e));
+                let mut min =
+                    s.lo.or_else(|| seen.and_then(|x| x.lo))
+                        .or(s.hi.map(|h| h.min(0)))
+                        .unwrap_or(0);
+                let mut max =
+                    s.hi.or_else(|| seen.and_then(|x| x.hi))
+                        .or(s.lo.map(|l| l.max(0)))
+                        .unwrap_or(0);
+                if min > max {
+                    if s.lo.is_some() {
+                        max = min;
+                    } else {
+                        min = max;
+                    }
+                }
+                (
+                    Sort::Int,
+                    Bounds::IntRange {
+                        min,
+                        max,
+                        open_low: s.lo.is_none(),
+                        open_high: s.hi.is_none(),
+                    },
+                )
+            }
             Shape::Set { elem, card } => {
+                let exact_elem = exact.and_then(|e| match self.get(e) {
+                    Shape::Set { elem, .. } => Some(*elem),
+                    _ => None,
+                });
                 let listed = self
                     .list(elem, MAX_SET_BITS)
                     .and_then(|vs| self.sorted(vs))
@@ -940,17 +968,18 @@ impl<'t> Shapes<'t> {
                     (Some(n), Some(u)) => n.min(u),
                     (n, u) => n.or(u.filter(|&u| u <= STEP_SIZE)).unwrap_or(u32::MAX),
                 };
-                let (sort, bounds) = match (self.project(elem, Maps::Interned), listed) {
-                    // the ints of a set keep their range, which orders them as their universe
-                    (shape @ (Sort::Int | Sort::Bottom, _), _) | (shape, None) => shape,
-                    (_, Some(vs)) => {
-                        let sort = sorts::join_all(vs.iter().map(sorts::of_value));
-                        match sorts::has_dynamic(&sort) {
-                            true => return dynamic,
-                            false => (sort, Bounds::FiniteDomain(vs)),
+                let (sort, bounds) =
+                    match (self.project_with(elem, exact_elem, Maps::Interned), listed) {
+                        // the ints of a set keep their range, which orders them as their universe
+                        (shape @ (Sort::Int | Sort::Bottom, _), _) | (shape, None) => shape,
+                        (_, Some(vs)) => {
+                            let sort = sorts::join_all(vs.iter().map(sorts::of_value));
+                            match sorts::has_dynamic(&sort) {
+                                true => return dynamic,
+                                false => (sort, Bounds::FiniteDomain(vs)),
+                            }
                         }
-                    }
-                };
+                    };
                 if sorts::has_dynamic(&sort) {
                     return dynamic;
                 }
@@ -965,7 +994,12 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Seq { elem, len } => {
-                let (sort, bounds) = self.project(elem, maps);
+                let exact_elem = exact.and_then(|e| match self.get(e).clone() {
+                    Shape::Seq { elem, .. } => Some(elem),
+                    Shape::Tuple(xs) if !xs.is_empty() => Some(self.join_all(xs.iter().copied())),
+                    _ => None,
+                });
+                let (sort, bounds) = self.project_with(elem, exact_elem, maps);
                 let max_len = match sort {
                     Sort::Bottom => 0,
                     _ => len.unwrap_or(u32::MAX),
@@ -979,8 +1013,15 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Tuple(xs) => {
-                let parts: Vec<(Sort, Bounds)> =
-                    xs.iter().map(|x| self.project(*x, maps)).collect();
+                let exact_parts: Option<Vec<ShapeId>> = exact.and_then(|e| match self.get(e) {
+                    Shape::Tuple(ys) if ys.len() == xs.len() => Some(ys.to_vec()),
+                    _ => None,
+                });
+                let parts: Vec<(Sort, Bounds)> = xs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| self.project_with(*x, exact_parts.as_ref().map(|ys| ys[i]), maps))
+                    .collect();
                 if parts.iter().any(|(sort, _)| *sort == Sort::Bottom) {
                     return nothing;
                 }
@@ -989,7 +1030,8 @@ impl<'t> Shapes<'t> {
                     return (Sort::Tuple(sorts), Bounds::Tuple(bounds));
                 }
                 let elem = self.join_all(xs.iter().copied());
-                let (sort, bounds) = self.project(elem, maps);
+                let exact_elem = exact_parts.map(|ys| self.join_all(ys));
+                let (sort, bounds) = self.project_with(elem, exact_elem, maps);
                 (
                     Sort::Seq(Box::new(sort)),
                     Bounds::SeqLen {
@@ -1010,9 +1052,26 @@ impl<'t> Shapes<'t> {
                         fields.insert(n.to_string(), joined);
                     }
                 }
+                let exact_fields: BTreeMap<String, ShapeId> = exact
+                    .and_then(|e| match self.get(e).clone() {
+                        Shape::Records(erows) => {
+                            let mut map = BTreeMap::new();
+                            for row in erows.iter() {
+                                for (n, s) in row.0.iter() {
+                                    let old = map.get(&**n).copied().unwrap_or(Self::BOTTOM);
+                                    let joined = self.join(old, *s);
+                                    map.insert(n.to_string(), joined);
+                                }
+                            }
+                            Some(map)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 let (mut sorts, mut bounds) = (BTreeMap::new(), BTreeMap::new());
                 for (n, s) in fields {
-                    let (sort, bound) = self.project(s, maps);
+                    let exact_s = exact_fields.get(&n).copied();
+                    let (sort, bound) = self.project_with(s, exact_s, maps);
                     if sort == Sort::Bottom {
                         return nothing;
                     }
@@ -1022,8 +1081,12 @@ impl<'t> Shapes<'t> {
                 (Sort::Record(sorts), Bounds::Record(bounds))
             }
             Shape::Fun { keys, range } => {
+                let exact_range = exact.and_then(|e| match self.get(e) {
+                    Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
+                    _ => None,
+                });
                 let dom = sorts::join_all(keys.iter().map(sorts::of_value));
-                let (range, bounds) = self.project(range, maps);
+                let (range, bounds) = self.project_with(range, exact_range, maps);
                 if range == Sort::Bottom {
                     return nothing;
                 }
@@ -1039,8 +1102,12 @@ impl<'t> Shapes<'t> {
                 }
             }
             Shape::Map { keys, range } => {
+                let exact_range = exact.and_then(|e| match self.get(e) {
+                    Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
+                    _ => None,
+                });
                 let dom = sorts::join_all(keys.iter().map(sorts::of_value));
-                let (range, bounds) = self.project(range, Maps::Interned);
+                let (range, bounds) = self.project_with(range, exact_range, Maps::Interned);
                 match self.sorted(keys.to_vec()) {
                     Some(universe)
                         if maps == Maps::Stored
