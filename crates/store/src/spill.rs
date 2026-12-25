@@ -1068,8 +1068,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
     let mut cur = Frontier::new(w, s.chunk);
     cur.push(&mut s.store, shape.init)?;
     cur.seal(&mut s.store)?;
-    let next = Frontier::new(w, s.chunk);
-    let (c, cur) = s.level(cur, next, Misses::default(), Counts::default(), true, 0)?;
+    let (c, cur) = s.level(cur, true, 0)?;
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC
     tot.gen_all += shape.init_generated;
     tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
@@ -1111,8 +1110,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             tot.depth += 1;
             tot.widest = tot.widest.max(cur.states);
             self.eng.progress(tot.depth, tot.gen_all, tot.distinct, cur.states);
-            let next = Frontier::new(self.w, self.chunk);
-            let (c, next) = self.level(cur, next, Misses::default(), Counts::default(), false, tot.depth)?;
+            let (c, next) = self.level(cur, false, tot.depth)?;
             tot.gen_all = tot.gen_all.saturating_add(c.gen_all);
             tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
             tot.distinct += next.states;
@@ -1130,14 +1128,16 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         Ok((tot, report))
     }
 
-    /// Expands every state of `cur`, a level at `depth`, onto `next` (which may already hold
-    /// some of the level's new states, with `misses` and `acc` what was found before); what the
-    /// expansion counted and the next level. A level's errors are reported once all of it has
-    /// run, as the plain search reports them
-    fn level(&mut self, mut cur: Frontier, mut next: Frontier, mut misses: Misses, mut acc: Counts, seed: bool, depth: u64) -> Result<(Counts, Frontier)> {
+    /// Expands every state of `cur`, a level at `depth`; returns what the expansion counted and
+    /// the next level. A level's errors are reported once all of it has run, as the plain search
+    /// reports them
+    fn level(&mut self, mut cur: Frontier, seed: bool, depth: u64) -> Result<(Counts, Frontier)> {
         self.eng.begin_level(depth);
         let t = Instant::now();
         let width = cur.states;
+        let mut next = Frontier::new(self.w, self.chunk);
+        let mut misses = Misses::default();
+        let mut acc = Counts::default();
         if seed {
             // first, so a level that ends the run early weighs them too
             acc.expand.add(self.init_faults);
@@ -1780,7 +1780,7 @@ mod tests {
         let mut cur = Frontier::new(1, s.chunk);
         cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
         cur.seal(&mut s.store).unwrap();
-        let Err(err) = s.level(cur, Frontier::new(1, s.chunk), Misses::default(), Counts::default(), false, 1) else {
+        let Err(err) = s.level(cur, false, 1) else {
             panic!("the invariant fails");
         };
         assert_eq!(err.to_string(), "checker error: invariant 2 violated");
@@ -1908,7 +1908,7 @@ mod tests {
             let mut cur = Frontier::new(1, s.chunk);
             cur.push(&mut s.store, &states).unwrap();
             cur.seal(&mut s.store).unwrap();
-            let Err(err) = s.level(cur, Frontier::new(1, s.chunk), Misses::default(), Counts::default(), false, 1) else {
+            let Err(err) = s.level(cur, false, 1) else {
                 panic!("{name}: the level stops");
             };
             assert_eq!(err.to_string(), want, "{name}");
