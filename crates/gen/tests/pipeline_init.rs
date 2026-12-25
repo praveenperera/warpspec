@@ -556,7 +556,7 @@ fn the_cli_gives_tlcs_answer_on_every_init_case() {
     }
 }
 
-/// Golden words from the interpreter's settled Value::hash64, not the packed encodings
+/// Golden structural key words from the compiled VIEW hasher, independent of packed layout
 #[test]
 fn view_fingerprints_match_structural_values() {
     for (expr, hash) in [
@@ -601,4 +601,158 @@ V == x",
         package(&handles, CompileTarget::Gpu),
         Err(LowerError::Declined(DeclineReason::InternedHandle { .. }))
     ));
+}
+
+#[test]
+fn bitmask_filter_and_subset_folding_preserve_semantics_and_faults() {
+    // multi-word bitmask set (70 elements) with constant filter and SUBSET check
+    let folded = Case {
+        name: "MaskFold",
+        body: r"VARIABLE s
+U == 0..69
+Init == s = {0, 65}
+Next == \E x \in {m \in s : m >= 64} :
+            \/ s' = s \cup {x - 64}
+            \/ s' = s \cup {66}
+Inv == s \in SUBSET U",
+        cfg: "INIT Init\nNEXT Next\nINVARIANT Inv",
+    };
+    // fault-raising filter predicate: member 0 faults at runtime and must NOT be folded away
+    let fault_hit = Case {
+        name: "MaskFaultHit",
+        body: r"VARIABLE s
+Init == s = {0, 2}
+Next == s' = {m \in s : 10 \div m > 0}",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    // fault-possible universe (0 in {0, 1, 2}) where runtime set avoids 0: must fall back cleanly
+    let fault_avoided = Case {
+        name: "MaskFaultAvoided",
+        body: r"VARIABLE s
+Init == s = {1, 2} \/ s = {1}
+Next == s' = {m \in s : 10 \div m > 0}",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    for (case, expected_exit) in [(&folded, 0), (&fault_hit, 255), (&fault_avoided, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(case, dir.path());
+        let mut results = Vec::new();
+        for backend in ["jit", "interp"] {
+            let out = Command::new(binary())
+                .args(["check", "--json", "--cpu-backend", backend])
+                .arg(&spec)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{} ({backend}): {out:?}",
+                case.name
+            );
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            results.push(r);
+        }
+        if expected_exit == 0 {
+            assert_eq!(
+                results[0]["stats"]["distinct"], results[1]["stats"]["distinct"],
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                results[0]["stats"]["generated"], results[1]["stats"]["generated"],
+                "{}",
+                case.name
+            );
+            assert_eq!(results[0]["result"], "ok", "{}", case.name);
+        }
+    }
+}
+
+#[test]
+fn full_symmetric_function_canonicalization_matches_interpreter() {
+    // S_3 on a total function N -> 0..2: C(3 + 3 - 1, 3) = 10 distinct orbits
+    let orbits = Case {
+        name: "SymFunOrbits",
+        body: r"CONSTANT N
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> 0]
+Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]",
+        cfg: "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next",
+    };
+    // symmetric Next with a single step [1,0,0] -> [2,0,0]: exercises full S_3 sorting network
+    // and checks that an asymmetric invariant on n1 catches the violation
+    let asym_hit = Case {
+        name: "SymFunAsymHit",
+        body: r"CONSTANT N, n1, n2, n3
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> IF n = n1 THEN 1 ELSE 0]
+Next == \E n \in N : f[n] = 1 /\ f' = [f EXCEPT ![n] = 2]
+Inv == f[n1] < 2",
+        cfg: "CONSTANT N = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nCONSTANT n3 = n3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    };
+    // same transition, asymmetric invariant on n3: canon puts 2 in slot 2, but actual f[n3] stays 0
+    let asym_pass = Case {
+        name: "SymFunAsymPass",
+        body: r"CONSTANT N, n1, n2, n3
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> IF n = n1 THEN 1 ELSE 0]
+Next == \E n \in N : f[n] = 1 /\ f' = [f EXCEPT ![n] = 2]
+Inv == f[n3] < 2",
+        cfg: "CONSTANT N = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nCONSTANT n3 = n3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    };
+    // VIEW + SYMMETRY uses the TLC-ordered path and must match the interpreter
+    let with_view = Case {
+        name: "SymFunView",
+        body: r"CONSTANT N
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> 0]
+Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]
+V == f",
+        cfg: "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next",
+    };
+    for (case, expected_exit, expected_distinct) in [
+        (&orbits, 0, Some(10)),
+        (&asym_hit, 12, None),
+        (&asym_pass, 0, Some(2)),
+        (&with_view, 0, Some(10)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(case, dir.path());
+        let mut results = Vec::new();
+        for backend in ["jit", "interp"] {
+            let out = Command::new(binary())
+                .args(["check", "--json", "--cpu-backend", backend])
+                .arg(&spec)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{} ({backend}): {out:?}",
+                case.name
+            );
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if let Some(d) = expected_distinct {
+                assert_eq!(r["stats"]["distinct"], d, "{} ({backend}): {r}", case.name);
+            } else {
+                assert_eq!(
+                    r["violation"]["property"], "Inv",
+                    "{} ({backend}): {r}",
+                    case.name
+                );
+            }
+            results.push(r);
+        }
+        if expected_distinct.is_some() {
+            assert_eq!(
+                results[0]["stats"]["generated"], results[1]["stats"]["generated"],
+                "{}: generated mismatch",
+                case.name
+            );
+        }
+    }
 }

@@ -1,8 +1,9 @@
 //! Structural keys for VIEW, independent of state offsets, field widths and padding
 //!
-//! The low word follows the interpreter's settled Value::hash64 and list::hash_part_hashes.
-//! The second word still mixes the canonical packed projection independently. Neither word
-//! replaces the concrete row passed to the search
+//! The low word hashes the projected value structurally in TLC order using the same
+//! splitmix64 tags and list mixer as `warpspec_tlc_value` (always listing set elements rather
+//! than using its O(1) contiguous-interval shortcut). The second word mixes the canonical
+//! packed projection independently. Neither word replaces the concrete row passed to the search
 
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V, TypedVal};
 use warpspec_lir::ir::Int;
@@ -25,6 +26,14 @@ const LIST: u64 = 0x243f_6a88_85a3_08d3;
 
 pub(super) const STEPS: [(u32, u64); 2] =
     [(30, 0xbf58_476d_1ce4_e5b9), (27, 0x94d0_49bb_1331_11eb)];
+
+fn mix_u64(mut x: u64) -> u64 {
+    for (shift, factor) in STEPS {
+        x ^= x >> shift;
+        x = x.wrapping_mul(factor);
+    }
+    x ^ (x >> 31)
+}
 
 fn add(b: &mut BlockBuilder<'_, '_>, h: &StagedLocal, v: V) -> BuildResult<()> {
     mix(b, h, v, &STEPS, 31)
@@ -54,7 +63,7 @@ fn finish(b: &mut BlockBuilder<'_, '_>, tag: u64, list: StagedLocal) -> BuildRes
     Ok(start(b, tag, nonzero(list.get())?)?.get())
 }
 
-fn scalar(b: &mut BlockBuilder<'_, '_>, c: &CanonValue) -> LR<V> {
+fn scalar_u64(c: &CanonValue) -> LR<u64> {
     let (tag, bits) = match c.node() {
         Node::Bool(v) => (BOOL, u64::from(v)),
         Node::Int(i) => (INT, i64::from(i) as u64),
@@ -62,7 +71,7 @@ fn scalar(b: &mut BlockBuilder<'_, '_>, c: &CanonValue) -> LR<V> {
         Node::Model(n) => (MODEL, u64::from(n.rank())),
         _ => return bug("a compound value in a scalar universe"),
     };
-    Ok(start(b, tag, u64v(bits))?.get())
+    Ok(mix_u64(tag ^ bits))
 }
 
 impl Lowering<'_> {
@@ -70,14 +79,14 @@ impl Lowering<'_> {
     pub(super) fn view_hash(&self, b: &mut BlockBuilder<'_, '_>, x: V, rep: &Rep) -> LR<V> {
         let x = b.share("projected", x)?;
         match rep {
-            Rep::Bool => Ok(start(b, BOOL, V::select(x, u64v(1), u64v(0))?)?.get()),
+            Rep::Bool => Ok(V::select(x, u64v(mix_u64(BOOL ^ 1)), u64v(mix_u64(BOOL)))?),
             Rep::Int => Ok(start(b, INT, x.cast(Int::U64)?)?.get()),
             Rep::Atom(k) => {
                 let hashes = self
                     .u
                     .values(*k)
                     .iter()
-                    .map(|v| scalar(b, v))
+                    .map(|v| Ok(u64v(scalar_u64(v)?)))
                     .collect::<LR<Vec<_>>>()?;
                 let table = V::array(warpspec_lir::ir::Ty::Int(Int::U64), hashes)?;
                 Ok(table.index(x.cast(Int::U64)?)?)
@@ -99,7 +108,7 @@ impl Lowering<'_> {
                 Ok(finish(b, tag, h)?)
             }
             Rep::Tuple(parts) => {
-                let h = start(b, LIST, u64v(parts.len() as u64))?;
+                let h = b.let_val("hash", u64v(mix_u64(LIST ^ parts.len() as u64)))?;
                 for (i, r) in parts.iter().enumerate() {
                     let child = self.view_hash(b, x.clone().field(index(i)?)?, r)?;
                     add(b, &h, child)?;
@@ -107,13 +116,13 @@ impl Lowering<'_> {
                 Ok(finish(b, SEQ, h)?)
             }
             Rep::Record(fields) => {
-                let h = start(b, LIST, u64v(fields.len() as u64))?;
+                let h = b.let_val("hash", u64v(mix_u64(LIST ^ fields.len() as u64)))?;
                 for i in self.record_order(fields)? {
                     let (name, r) = &fields[i];
                     let Some(name) = self.tree.names().get(name) else {
                         return bug("unranked VIEW field");
                     };
-                    let key = start(b, STR, u64v(u64::from(name.rank())))?.get();
+                    let key = u64v(mix_u64(STR ^ u64::from(name.rank())));
                     let child = self.view_hash(b, x.clone().field(index(i)?)?, r)?;
                     let entry = pair(b, key, child)?;
                     add(b, &h, entry)?;
@@ -181,7 +190,7 @@ impl Lowering<'_> {
             let member = mask.clone().bit_and(u64v(1 << i))?.ne(u64v(0))?;
             carry(|held| {
                 b.if_then(member, |b| {
-                    let key = held.hold(constant(b, key))?;
+                    let key = u64v(held.hold(constant_u64(key))?);
                     let item = match values {
                         Some((values, r)) => {
                             let value = values.clone().index(u64v(i as u64))?;
@@ -200,7 +209,9 @@ impl Lowering<'_> {
 
 /// Hash a proven arena value by content. The id is only a selector into the seeded
 /// alternatives: it has no meaning outside the arena that constructed it
-fn constant(b: &mut BlockBuilder<'_, '_>, v: &CanonValue) -> LR<V> {
+fn constant_u64(v: &CanonValue) -> LR<u64> {
+    let finish_u64 = |tag: u64, h: u64| mix_u64(tag ^ if h == 0 { 1 } else { h });
+    let pair_u64 = |key: u64, value: u64| mix_u64(key ^ value.rotate_left(32));
     match v.node() {
         Node::Set(xs) | Node::Seq(xs) => {
             let tag = if matches!(v.node(), Node::Set(_)) {
@@ -208,34 +219,31 @@ fn constant(b: &mut BlockBuilder<'_, '_>, v: &CanonValue) -> LR<V> {
             } else {
                 SEQ
             };
-            let h = start(b, LIST, u64v(xs.len() as u64))?;
+            let mut h = mix_u64(LIST ^ xs.len() as u64);
             for x in xs {
-                let part = constant(b, x)?;
-                add(b, &h, part)?;
+                h = mix_u64(h ^ constant_u64(x)?);
             }
-            Ok(finish(b, tag, h)?)
+            Ok(finish_u64(tag, h))
         }
         Node::Rec(fs) => {
-            let h = start(b, LIST, u64v(fs.len() as u64))?;
+            let mut h = mix_u64(LIST ^ fs.len() as u64);
             for (name, value) in fs {
-                let key = start(b, STR, u64v(u64::from(name.rank())))?.get();
-                let value = constant(b, value)?;
-                let entry = pair(b, key, value)?;
-                add(b, &h, entry)?;
+                let key = mix_u64(STR ^ u64::from(name.rank()));
+                let value = constant_u64(value)?;
+                h = mix_u64(h ^ pair_u64(key, value));
             }
-            Ok(finish(b, FUN, h)?)
+            Ok(finish_u64(FUN, h))
         }
         Node::Fun(graph) => {
-            let h = start(b, LIST, u64v(graph.len() as u64))?;
+            let mut h = mix_u64(LIST ^ graph.len() as u64);
             for (key, value) in graph {
-                let key = constant(b, key)?;
-                let value = constant(b, value)?;
-                let entry = pair(b, key, value)?;
-                add(b, &h, entry)?;
+                let key = constant_u64(key)?;
+                let value = constant_u64(value)?;
+                h = mix_u64(h ^ pair_u64(key, value));
             }
-            Ok(finish(b, FUN, h)?)
+            Ok(finish_u64(FUN, h))
         }
-        _ => scalar(b, v),
+        _ => scalar_u64(v),
     }
 }
 
@@ -258,7 +266,7 @@ impl super::walk::ViewShape<'_> {
             carry(|held| {
                 b.if_then(same, |b| {
                     if let Some(out) = hash {
-                        let h = held.hold(constant(b, value))?;
+                        let h = u64v(held.hold(constant_u64(value))?);
                         b.assign_local(out, h)?;
                     }
                     b.assign_local(&found, V::bool(true))
