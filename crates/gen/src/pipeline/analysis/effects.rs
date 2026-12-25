@@ -171,20 +171,28 @@ impl Walk {
             ExprKind::Let(g, body) => {
                 let none = EffectSummary::default();
                 self.frames.push(vec![Slot::Definition(none); g.defs.len()]);
-                let rounds = if g.defs.iter().any(|d| d.recursive) {
-                    2
-                } else {
-                    1
-                };
-                for _ in 0..rounds {
+                let recursive = g.defs.iter().any(|d| d.recursive);
+                loop {
+                    let mut grown = false;
                     for (i, d) in g.defs.iter().enumerate() {
                         let got = match d.params.is_empty() {
                             true => self.visit(&d.body),
                             false => self.within(vec![params(&d.params)], &d.body),
                         };
                         if let Some(frame) = self.frames.last_mut() {
-                            frame[i] = Slot::Definition(got);
+                            let prev = match frame[i] {
+                                Slot::Definition(s) => s,
+                                Slot::Value | Slot::Operator => none,
+                            };
+                            let next = prev.join(got);
+                            if next != prev {
+                                frame[i] = Slot::Definition(next);
+                                grown = true;
+                            }
                         }
+                    }
+                    if !recursive || !grown {
+                        break;
                     }
                 }
                 out = out.join(self.visit(body));

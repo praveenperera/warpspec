@@ -473,7 +473,7 @@ fn build_raw(
         control,
     };
     if l.view.is_some() {
-        initial_views(budget, &l, &mut init, words)?;
+        initial_views(budget, &l, input, &mut init, words)?;
     }
     if let init::InitEnd::Fault(f) = &init.end {
         // no runner replays an Init that stops partway, so the interpreter checks it
@@ -506,7 +506,7 @@ fn build_raw(
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
-            init: initial_pruned(budget, &l, program, &init, words)?,
+            init: initial_pruned(budget, &l, input, program, &init, words)?,
         }
     } else {
         PrunedChecks::Dropped
@@ -725,6 +725,7 @@ fn view_key<'m>(
 fn initial_views(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
+    input: &CompilerInput<'_>,
     init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), ControlledError> {
@@ -746,10 +747,17 @@ fn initial_views(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
+    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
     for (i, s) in init.words.chunks_exact(words as usize).enumerate() {
         let code = it
-            .call("view_fault", &mut [packed(s)], None)
+            .call(
+                "view_fault",
+                &mut [packed(s)],
+                sink.as_mut()
+                    .map(|s| s as &mut dyn warpspec_lir::interp::Sink),
+            )
             .map_err(|e| ran("the VIEW check", e))?;
+        check_arena_sink("the VIEW check", sink.as_ref())?;
         if code.bits() != Some(0) {
             let raised = code
                 .bits()
@@ -817,6 +825,7 @@ struct FailingInit {
 fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
+    input: &CompilerInput<'_>,
     program: &CoreProgram,
     init: &init::InitStates,
     words: u64,
@@ -840,6 +849,7 @@ fn initial_pruned(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the initial checks", e))?;
+    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
     let mut failing = Vec::new();
     for (j, p) in init.pruned.iter().enumerate() {
         let Some(s) = &p.words else {
@@ -851,9 +861,17 @@ fn initial_pruned(
             }
             .into());
         };
-        let check = |name: &str| -> Result<u32, LowerError> {
-            it.call(name, &mut [packed(s)], None)
-                .map_err(|e| ran("the initial checks", e))?
+        let mut check = |name: &str| -> Result<u32, LowerError> {
+            let result = it
+                .call(
+                    name,
+                    &mut [packed(s)],
+                    sink.as_mut()
+                        .map(|s| s as &mut dyn warpspec_lir::interp::Sink),
+                )
+                .map_err(|e| ran("the initial checks", e))?;
+            check_arena_sink("the initial checks", sink.as_ref())?;
+            result
                 .bits()
                 .and_then(|c| u32::try_from(c).ok())
                 .ok_or_else(|| LowerError::Internal("a check's code out of range".into()))
@@ -871,6 +889,51 @@ fn initial_pruned(
         }
     }
     Ok(failing)
+}
+
+/// Builds the module's interning seed descriptor (including symmetry permutations) once
+/// lowering has registered all constant handles
+fn intern_spec(
+    l: &Lowering<'_>,
+    input: &CompilerInput<'_>,
+) -> Result<Option<warpspec_lir::ir::Intern>, DeclineReason> {
+    let Some(seed) = &l.u.seed else {
+        return Ok(None);
+    };
+    let mut spec = seed.borrow().descriptor();
+    use warpspec_value::canon::{Node, Read, Reader};
+    let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
+        Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
+        _ => Err(unsupported("SYMMETRY over typed or non-model values")),
+    };
+    for permutation in &input.permutations {
+        spec.perms.push(
+            permutation
+                .moves
+                .iter()
+                .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
+                .collect::<Result<_, DeclineReason>>()?,
+        );
+    }
+    Ok(Some(spec))
+}
+
+/// Checks whether the compile-time LIR arena sink recorded an unanswered operation
+fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), LowerError> {
+    let Some(unanswered) = sink.and_then(arena::ArenaSink::unanswered) else {
+        return Ok(());
+    };
+    match unanswered {
+        warpspec_intern::Unanswered::InvalidHandle(h) => Err(LowerError::Internal(format!(
+            "{what} passed an invalid arena handle: {h:?}"
+        ))),
+        warpspec_intern::Unanswered::Declined(d) => {
+            Err(unsupported(format!("{what} hit an arena decline: {d}")).into())
+        }
+        warpspec_intern::Unanswered::Stopped(s) => {
+            Err(unsupported(format!("{what} hit an arena limit: {s}")).into())
+        }
+    }
 }
 
 fn module(
@@ -1074,22 +1137,7 @@ fn module(
         let schedule = temporal_plan(input).map(|p| p.schedule);
         live::build(&mut out, l, program, schedule, words)?;
     }
-    if let Some(seed) = &l.u.seed {
-        let mut spec = seed.borrow().descriptor();
-        use warpspec_value::canon::{Node, Read, Reader};
-        let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
-            Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
-            _ => Err(unsupported("SYMMETRY over typed or non-model values")),
-        };
-        for permutation in &input.permutations {
-            spec.perms.push(
-                permutation
-                    .moves
-                    .iter()
-                    .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
-                    .collect::<Result<_, DeclineReason>>()?,
-            );
-        }
+    if let Some(spec) = intern_spec(l, input)? {
         out.set_intern(spec);
     }
     *budget = out.budget();

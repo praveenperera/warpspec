@@ -624,16 +624,10 @@ impl<'a> Spec<'a> {
         let mut same = self.bool(true);
         for ((now, then), (part, _)) in now.into_iter().zip(then).zip(&parts) {
             let id = Some(part.id());
-            same = match (&now, &then) {
-                // only comparing two known values can raise, which a difference before them hides
-                (CoreVal::Static(_), CoreVal::Static(_)) => {
-                    self.short(true, same, |s| s.eq(now, then, id))?
-                }
-                (CoreVal::Dynamic(..), _) | (_, CoreVal::Dynamic(..)) => {
-                    let part = self.eq(now, then, id)?;
-                    self.connect(true, same, part)
-                }
-            };
+            same = self.short(true, same, |s| s.eq(now, then, id))?;
+            if static_bool(&same) == Some(false) {
+                break;
+            }
         }
         Ok(same)
     }

@@ -2000,11 +2000,23 @@ impl<'m> Ctx<'m> {
                     let at = b.share("at", bits.first()?)?;
                     return Ok(self.member(k, &at)?);
                 }
+                if let Rep::Mask(id) = r {
+                    let x = b.share("set", self.operand(domain, &r)?)?;
+                    let Some(bits) = Bits::of(&r, &x, u)? else {
+                        return bug("a set of bits without words");
+                    };
+                    let at = b.share("at", bits.first()?)?;
+                    let listed = u.universe(id);
+                    if listed.rep() != rep {
+                        return self.l.no("CHOOSE member in another form than its universe");
+                    }
+                    return Ok(listed.member(b, &at, u)?);
+                }
                 let Rep::Members(e, _) = &r else {
-                    return bug("CHOOSE over an unplaced set");
+                    return self.l.no("CHOOSE over an unplaced set");
                 };
                 if **e != *rep {
-                    return bug("CHOOSE member sort");
+                    return self.l.no("CHOOSE member in another form than its set");
                 }
                 // the check before it rules out the empty set
                 Ok(self.operand(domain, &r)?.field(1)?.index(u64v(0))?)

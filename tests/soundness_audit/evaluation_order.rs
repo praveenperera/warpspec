@@ -1284,3 +1284,59 @@ fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
         }
     }
 }
+
+#[test]
+fn arena_singleton_shape_preserves_runtime_invariant_errors() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        (
+            "ArenaBindApply",
+            "---- MODULE M ----\nVARIABLE s\nInit == s = <<5>>\nNext == s' = <<>>\nInv == s[\"a\"] = 5\n====\n",
+        ),
+        (
+            "ArenaBindHead",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE s\nInit == s = <<5>>\nNext == s' = <<>>\nInv == Head(s) = 5\n====\n",
+        ),
+        (
+            "ArenaBindFirst",
+            "---- MODULE M ----\nVARIABLE s\nInit == s = {5}\nNext == s' = {}\nInv == (CHOOSE x \\in s : TRUE) = 5\n====\n",
+        ),
+    ];
+    for (name, tla) in cases {
+        let interp = check_modes(tla, cfg, &[], "interp");
+        let (interp_code, interp_v) = &interp[0].1;
+        assert_eq!(interp_v["result"], "error", "{name} interp: {interp_v}");
+        assert_eq!(interp_v["error"]["invariant"], "Inv", "{name}: {interp_v}");
+        for backend in BACKENDS {
+            for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+                assert_eq!(code, *interp_code, "{name} {mode}: {v}");
+                assert_eq!(v["result"], "error", "{name} {mode}: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{name} {mode}: {v}");
+            }
+        }
+    }
+    // multi-initial-state form: compiled backends must never falsely report ok (exit 0)
+    let two_init = "---- MODULE M ----\nVARIABLE s\nInit == s \\in {<<>>, <<5>>}\nNext == s' = s\nInv == s[\"a\"] = 5\n====\n";
+    for backend in BACKENDS {
+        for (mode, (code, v)) in check_modes(two_init, cfg, &[], backend) {
+            assert_ne!(code, Some(0), "two-init {mode} falsely passed: {v}");
+            assert_ne!(v["result"], "ok", "two-init {mode} falsely passed: {v}");
+        }
+    }
+}
+
+#[test]
+fn unchanged_tuple_short_circuits_incomparable_dynamic_tail() {
+    let tla = "---- MODULE M ----\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\nNext == (x' = 1 /\\ y' = \"a\" /\\ ~UNCHANGED <<x, y>>) \\/ (x' = x /\\ y' = y)\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            assert_answer(
+                &format!("UnchangedShortCircuit {mode}"),
+                code,
+                &v,
+                &Answer::passed((2, 4, 2)),
+            );
+        }
+    }
+}

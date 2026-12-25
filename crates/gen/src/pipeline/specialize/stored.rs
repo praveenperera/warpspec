@@ -305,14 +305,13 @@ impl Spec<'_> {
         }
     }
 
-    /// Binds the pure node `expr` of `sort` with the shape its operands give it, or gives the
-    /// one value that shape has
+    /// Binds the node `expr` of `sort` with the shape its operands give it, or folds a pure
+    /// non-failing node to the single value its shape has
     pub(super) fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
         let shape = self.computed_shape(&expr, &sort);
-        // a comprehension also runs its body, whose checks and effects stay
-        let runs = matches!(&expr, CoreExpr::Set(set)
-            if matches!(set.source, SetSource::Comprehension { .. }));
-        if !runs && let Some(v) = self.shapes.known(shape) {
+        if !may_fail_or_run(&expr)
+            && let Some(v) = self.shapes.known(shape)
+        {
             return CoreVal::Static(v.clone());
         }
         let v = self.b.bind(expr, sort);
@@ -320,6 +319,64 @@ impl Spec<'_> {
             self.holds(t, shape);
         }
         v
+    }
+
+    /// Whether every value described by `shape` is representable in `sort`
+    fn shape_matches_sort(&self, shape: ShapeId, sort: &Sort) -> bool {
+        if matches!(sort, Sort::Dynamic) {
+            return true;
+        }
+        match self.shapes.get(shape) {
+            Shape::Bottom => true,
+            Shape::Dynamic => false,
+            Shape::Value(v) => super::sorts::join(&super::sorts::of_value(v), sort) == *sort,
+            Shape::Atoms(vs) => vs
+                .iter()
+                .all(|v| super::sorts::join(&super::sorts::of_value(v), sort) == *sort),
+            Shape::Int(_) => matches!(sort, Sort::Int),
+            Shape::Set { elem, .. } => {
+                matches!(sort, Sort::Set(e) if self.shape_matches_sort(*elem, e))
+            }
+            Shape::Seq { elem, .. } => {
+                matches!(sort, Sort::Seq(e) if self.shape_matches_sort(*elem, e))
+            }
+            Shape::Tuple(xs) => match sort {
+                Sort::Tuple(ys) => {
+                    xs.len() == ys.len()
+                        && xs
+                            .iter()
+                            .zip(ys)
+                            .all(|(x, y)| self.shape_matches_sort(*x, y))
+                }
+                Sort::Seq(e) => xs.iter().all(|x| self.shape_matches_sort(*x, e)),
+                _ => false,
+            },
+            Shape::Records(rows) => match sort {
+                Sort::Record(fs) => rows.iter().all(|row| {
+                    row.0.len() == fs.len()
+                        && row.0.iter().zip(fs).all(|((rn, rs), (fn_, fs_))| {
+                            rn.as_ref() == fn_.as_str() && self.shape_matches_sort(*rs, fs_)
+                        })
+                }),
+                Sort::Variants(cases) => rows.iter().all(|row| {
+                    cases.iter().any(|fs| {
+                        row.0.len() == fs.len()
+                            && row.0.iter().zip(fs).all(|((rn, rs), (fn_, fs_))| {
+                                rn.as_ref() == fn_.as_str() && self.shape_matches_sort(*rs, fs_)
+                            })
+                    })
+                }),
+                _ => false,
+            },
+            Shape::Fun { keys, range } | Shape::Map { keys, range } => match sort {
+                Sort::Function { dom, range: r } => {
+                    keys.iter()
+                        .all(|k| super::sorts::join(&super::sorts::of_value(k), dom) == **dom)
+                        && self.shape_matches_sort(*range, r)
+                }
+                _ => false,
+            },
+        }
     }
 
     /// A temporary of `sort` some statement will give values of `shape`
@@ -526,7 +583,8 @@ impl Spec<'_> {
             }
             CoreExpr::Convert { value, .. } => match self.shape(value) {
                 Shapes::DYNAMIC => self.sorted(sort),
-                shape => shape,
+                shape if self.shape_matches_sort(shape, sort) => shape,
+                _ => self.sorted(sort),
             },
             CoreExpr::Arena { op, args, .. } => self.arena_shape(*op, args),
         }
@@ -629,5 +687,31 @@ impl Spec<'_> {
     /// The shape of the values the layout stores for `v`
     pub(super) fn var_shape(&self, v: VarId) -> ShapeId {
         self.vars.get(v.index()).copied().unwrap_or(Shapes::DYNAMIC)
+    }
+}
+
+/// Whether `expr` may raise, trap, or run side effects at run time without a preceding
+/// `Stmt::Check` having already proved it succeeds
+fn may_fail_or_run(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::Arena { .. } | CoreExpr::Convert { .. } => true,
+        CoreExpr::Set(set) => match set.source {
+            SetSource::Comprehension { .. }
+            | SetSource::Power(_)
+            | SetSource::Flatten(_)
+            | SetSource::Combine(..)
+            | SetSource::Listed(_) => true,
+        },
+        CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Binary(..)
+        | CoreExpr::Select { .. }
+        | CoreExpr::First(_)
+        | CoreExpr::MakeSeq(_)
+        | CoreExpr::MakeRecord(_)
+        | CoreExpr::Except { .. }
+        | CoreExpr::Insert { .. } => false,
     }
 }

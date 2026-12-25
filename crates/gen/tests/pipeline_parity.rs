@@ -1524,3 +1524,172 @@ Next == x' = 1 - x"
         .compiles(End::Pass, (2, 3, 2));
     }
 }
+
+/// Arena and Convert expressions carry their own runtime checks and must never constant-fold
+/// to a singleton shape value and drop an evaluation error
+#[test]
+fn arena_and_convert_nodes_never_fold_away_runtime_faults() {
+    case(
+        "ArenaBindApply",
+        r#"VARIABLE s
+Init == s = <<5>>
+Next == s' = <<>>
+Inv == s["a"] = 5"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "ArenaBindHead",
+        r"EXTENDS Sequences
+VARIABLE s
+Init == s = <<5>>
+Next == s' = <<>>
+Inv == Head(s) = 5",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "ArenaBindFirst",
+        r"VARIABLE s
+Init == s = {5}
+Next == s' = {}
+Inv == (CHOOSE x \in s : TRUE) = 5",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "ArenaBindConvert",
+        r#"EXTENDS Naturals
+VARIABLE s
+Init == s = <<5>>
+Next == s' = <<>>
+Inv == s["a"] + 1 = 6"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "ConvertShapeMismatch",
+        r#"EXTENDS Naturals
+VARIABLE x
+Init == x = "a"
+Next == x' = 1
+Inv == x + 1 = 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+}
+
+/// UNCHANGED on a tuple short-circuits at the first differing member even for dynamic values
+#[test]
+fn unchanged_tuple_short_circuits_dynamic_comparisons() {
+    case(
+        "UnchangedShortCircuit",
+        r#"VARIABLES x, y
+Init == x = 0 /\ y = 1
+Next == (x' = 1 /\ y' = "a" /\ ~UNCHANGED <<x, y>>) \/ (x' = x /\ y' = y)"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 4, 2));
+}
+
+/// Comparing variant records under SYMMETRY must not touch inactive handle payloads
+#[test]
+fn symmetry_over_variant_records_with_handles_skips_inactive_payloads() {
+    case(
+        "SymVariantHandle",
+        r"EXTENDS TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init == x \in {[a |-> 1], [a |-> p1], [b |-> p2]}
+Next == x' = x",
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 6, 1));
+}
+
+/// CHOOSE over a set represented as a universe bitmask decodes the first set bit
+#[test]
+fn choose_first_lowers_mask_represented_sets() {
+    case(
+        "MaskChooseFirst",
+        r"VARIABLE msgs
+Init == msgs = {[a |-> 1], [a |-> 2]}
+Next == msgs # {} /\ msgs' = msgs \ {CHOOSE m \in msgs : TRUE}",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 3, 3));
+}
+
+/// Pruned initial-state checks run with an arena sink when invariants call arena operations
+#[test]
+fn pruned_initial_checks_run_with_arena_sink() {
+    // exact repro: pruned ordinal-0 state (x = m1) violates Inv without ICE
+    let viol = case(
+        "PrunedInitArenaViol",
+        r"CONSTANT m1
+VARIABLE x
+Init == x \in {1, m1}
+Next == x' = x
+C == x = 1
+Inv == x = 1",
+        "CONSTANT m1 = m1\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .run();
+    assert_eq!(viol.reference.end, violated("Inv"));
+    assert_eq!(viol.reference.counts, Some((0, 1, 0)));
+    let model = viol
+        .compiled
+        .expect("startup gives snapshot")
+        .expect("compiles with arena sink");
+    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.init_at, vec![1, 0]);
+    assert_eq!(
+        model.found().stop,
+        Some(warpspec_cranelift::bfs::Stop::Pruned(1))
+    );
+    model.engines_agree();
+    // pruned ordinal-1 state (x = 1) violates Inv after kept x = m1
+    case(
+        "PrunedInitArenaViolLast",
+        r"CONSTANT m1
+VARIABLE x
+Init == x \in {1, m1}
+Next == x' = x
+C == x = m1
+Inv == x = m1",
+        "CONSTANT m1 = m1\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(violated("Inv"), (1, 2, 0));
+    case(
+        "PrunedInitArenaPass",
+        r"CONSTANT m1
+VARIABLE x
+Init == x \in {1, m1}
+Next == x' = x
+C == x = 1
+Inv == x = 1 \/ x = m1",
+        "CONSTANT m1 = m1\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1, 3, 1));
+}
+
+/// Mutually recursive LET groups of three or more definitions propagate effects to fixpoint
+#[test]
+fn mutually_recursive_let_effects_reach_fixpoint() {
+    case(
+        "LetMutRecEffectsNext",
+        r"EXTENDS Naturals, TLC
+VARIABLE x
+SetViaLet(n) ==
+  LET RECURSIVE A(_), B(_), C(_)
+      A(k) == IF k = 0 THEN TRUE ELSE B(k)
+      B(k) == C(k)
+      C(k) == TLCSet(1, k) /\ A(k - 1)
+  IN A(n)
+Init == x = 0
+Next == (x = 0 /\ SetViaLet(1) /\ x' = 1) \/ (x = 1 /\ x' = TLCGet(1))",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .declines(End::Pass, (2, 3, 2), Decline::Effect);
+}

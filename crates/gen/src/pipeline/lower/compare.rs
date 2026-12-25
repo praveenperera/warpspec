@@ -344,15 +344,26 @@ impl Lowering<'_> {
             }
             Rep::Variants(rows) => {
                 let (a, c) = (x.clone().field(0)?, y.clone().field(0)?);
-                let mut less = a.clone().lt(c.clone())?;
-                for (i, row) in rows.iter().enumerate() {
-                    let tag = StagedVal::u32(index(i)?);
-                    let same = a.clone().eq(tag.clone())?.and(c.clone().eq(tag)?)?;
-                    let j = index(i + 1)?;
-                    let cmp = self.less(b, row, x.clone().field(j)?, y.clone().field(j)?)?;
-                    less = StagedVal::select(same, cmp, less)?;
-                }
-                Ok(less)
+                let less = b.let_val("less", a.clone().lt(c.clone())?)?;
+                carry(|held| {
+                    for (i, row) in rows.iter().enumerate() {
+                        let tag = StagedVal::u32(index(i)?);
+                        let same = a.clone().eq(tag.clone())?.and(c.clone().eq(tag)?)?;
+                        let j = index(i + 1)?;
+                        // guard each variant so inactive payloads (e.g. Handle(0)) are never read
+                        b.if_then(same, |b| {
+                            let cmp = held.hold(self.less(
+                                b,
+                                row,
+                                x.clone().field(j)?,
+                                y.clone().field(j)?,
+                            ))?;
+                            b.assign_local(&less, cmp)
+                        })?;
+                    }
+                    Ok(())
+                })?;
+                Ok(less.get())
             }
             Rep::Record(_) | Rep::Tuple(_) => {
                 let order: Vec<_> = if let Rep::Record(fs) = rep {
@@ -365,14 +376,24 @@ impl Lowering<'_> {
                 } else {
                     return bug("non-composite member");
                 };
-                let mut result = StagedVal::bool(false);
-                for (j, r) in order.into_iter().rev() {
-                    let j = index(j)?;
-                    let (a, c) = (x.clone().field(j)?, y.clone().field(j)?);
-                    let same = eq(b, r, &a, &c, u)?;
-                    result = StagedVal::select(same, result, self.less(b, r, a, c)?)?;
-                }
-                Ok(result)
+                let less = b.let_val("less", StagedVal::bool(false))?;
+                let decided = b.let_val("decided", StagedVal::bool(false))?;
+                carry(|held| {
+                    for (j, r) in order {
+                        let j = index(j)?;
+                        b.if_then(decided.get().logical_not()?, |b| {
+                            let (a, c) = (x.clone().field(j)?, y.clone().field(j)?);
+                            let differ = eq(b, r, &a, &c, u)?.logical_not()?;
+                            b.if_then(differ, |b| {
+                                let cmp = held.hold(self.less(b, r, a, c))?;
+                                b.assign_local(&less, cmp)?;
+                                b.assign_local(&decided, StagedVal::bool(true))
+                            })
+                        })?;
+                    }
+                    Ok(())
+                })?;
+                Ok(less.get())
             }
             Rep::Fun(k, r) => {
                 // a domain is a set, compared as one before any value is

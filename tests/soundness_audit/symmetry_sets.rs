@@ -189,3 +189,27 @@ Inv == ~(c = 3 /\ y = x)
         }
     }
 }
+
+#[test]
+fn symmetry_over_variant_handle_records_does_not_abort() {
+    // Variant records with interned handle fields leave inactive variant payloads zeroed;
+    // symmetry ordering must not pass inactive Handle(0) payloads to SymLess.
+    // TLC: exit 0, 6 generated, 3 distinct, depth 1.
+    let tla = r"---- MODULE SymVariantHandle ----
+EXTENDS TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init == x \in {[a |-> 1], [a |-> p1], [b |-> p2]}
+Next == x' = x
+====";
+    let cfg =
+        "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (spec, cfg_path) = crate::support::write_spec(dir.path(), "SymVariantHandle", tla, cfg);
+    for backend in crate::support::BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg_path, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(crate::harness::counts(&v), (3, 6, 1), "{backend}: {v}");
+    }
+}
