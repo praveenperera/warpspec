@@ -892,10 +892,14 @@ unsafe extern "C" fn intern_unanswered(
     let Some(why) = arena_of(ctx).unanswered() else {
         return 0;
     };
+    let status = match why {
+        warpspec_intern::Unanswered::Declined(_) | warpspec_intern::Unanswered::Stopped(_) => 1,
+        warpspec_intern::Unanswered::InvalidHandle(_) => 2,
+    };
     let why = why.to_string();
     // SAFETY: the ABI's unanswered contract; `why` outlives the call
     unsafe { write(user, why.as_ptr(), why.len()) };
-    1
+    status
 }
 
 unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32 {

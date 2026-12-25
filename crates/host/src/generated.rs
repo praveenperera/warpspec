@@ -875,6 +875,39 @@ impl InitReplay {
     }
 }
 
+/// Why an operation a model asked of its interned-value arena left no proven answer
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArenaUnanswered {
+    /// The value core declined an operation or hit an arena resource stop; no verdict is
+    /// proven, and automatic runs may fall back to the interpreter
+    Unsettled(String),
+    /// A state or compiled operation named an invalid arena handle; this is an internal
+    /// compiler or runtime fault and must never fall back silently
+    Internal(String),
+}
+
+impl ArenaUnanswered {
+    /// Classifies an arena failure into an unsettled stop or an internal fault
+    pub fn from_intern(why: &warpspec_intern::Unanswered) -> Self {
+        match why {
+            warpspec_intern::Unanswered::Declined(_)
+            | warpspec_intern::Unanswered::Stopped(_) => Self::Unsettled(why.to_string()),
+            warpspec_intern::Unanswered::InvalidHandle(_) => Self::Internal(why.to_string()),
+        }
+    }
+
+    /// Converts this arena failure into the matching claim stop
+    pub(crate) fn into_stop(
+        self,
+        progress: warpspec_abi::wire::claim::Progress,
+    ) -> warpspec_abi::wire::claim::SearchExit {
+        match self {
+            Self::Unsettled(why) => claim_unsettled(why, progress),
+            Self::Internal(why) => claim_internal(why, progress),
+        }
+    }
+}
+
 /// The arena of a generated model whose states hold handles into it, as the generator's
 /// `INTERN_HOOKS` names it. A handle means a value only in the arena that issued it, so a
 /// checkpoint saves the arena with the states and restores it before the model first runs
@@ -887,7 +920,7 @@ pub struct InternHooks {
     /// Why an operation the model asked of its arena got neither a value nor TLC's error.
     /// The compiled code sees only that the operation failed and raises it as an error, so
     /// a run that met one has no verdict of its own
-    pub unanswered: fn() -> Option<String>,
+    pub unanswered: fn() -> Option<ArenaUnanswered>,
 }
 
 /// The code a model runs, as a checkpoint identifies it
@@ -1916,16 +1949,25 @@ macro_rules! intern_of {
         const INTERN_HOOKS: Option<(
             fn() -> Vec<u8>,
             fn(&[u8]) -> Result<(), String>,
-            fn() -> Option<String>,
+            fn() -> Option<::warpspec_intern::Unanswered>,
         )> = None;
         {
             #[allow(unused_imports)]
             use $name::*;
-            match INTERN_HOOKS {
-                Some((export, install, unanswered)) => Some($crate::generated::InternHooks {
+            const HOOKS: Option<(
+                fn() -> Vec<u8>,
+                fn(&[u8]) -> Result<(), String>,
+                fn() -> Option<::warpspec_intern::Unanswered>,
+            )> = INTERN_HOOKS;
+            fn read_unanswered() -> Option<$crate::generated::ArenaUnanswered> {
+                let (_, _, unanswered) = HOOKS?;
+                unanswered().as_ref().map($crate::generated::ArenaUnanswered::from_intern)
+            }
+            match HOOKS {
+                Some((export, install, _)) => Some($crate::generated::InternHooks {
                     export,
                     install,
-                    unanswered,
+                    unanswered: read_unanswered,
                 }),
                 None => None,
             }
@@ -2553,16 +2595,21 @@ impl GenArgs {
 pub trait Answer {
     /// The result of a run that met an operation its arena could neither answer nor raise
     /// as TLC's error, `why`
-    fn unanswered(self, why: String) -> Self;
+    fn unanswered(self, why: ArenaUnanswered) -> Self;
 }
 
 impl<T> Answer for Result<T> {
-    fn unanswered(self, why: String) -> Self {
+    fn unanswered(self, why: ArenaUnanswered) -> Self {
         // whatever the run found came after an operation whose failure the compiled code
         // raised as an error TLC may not raise, so none of it is TLC's answer
-        Err(Report::new(crate::HostStop::unsettled(format!(
-            "the compiled model cannot settle TLC's answer: {why}"
-        ))))
+        match why {
+            ArenaUnanswered::Unsettled(why) => Err(Report::new(crate::HostStop::unsettled(format!(
+                "the compiled model cannot settle TLC's answer: {why}"
+            )))),
+            ArenaUnanswered::Internal(why) => Err(eyre!(
+                "the compiled model hit an invalid arena handle: {why}"
+            )),
+        }
     }
 }
 
@@ -2982,6 +3029,19 @@ pub(crate) fn claim_unsettled(
     })
 }
 
+pub(crate) fn claim_internal(
+    why: impl Into<String>,
+    progress: warpspec_abi::wire::claim::Progress,
+) -> warpspec_abi::wire::claim::SearchExit {
+    use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop};
+    SearchExit::Stopped(EngineStop {
+        reason: Stop::Internal {
+            message: why.into().try_into().expect("nonempty internal message"),
+        },
+        progress,
+    })
+}
+
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a> {
     /// The installed model the search runs, by name: the request's own model for a runner
@@ -3011,14 +3071,15 @@ impl WithModel for ClaimSearch<'_> {
             None => crate::search::run::<P>(&mut seen, request, self.storage)?,
         };
         // any non-unsettled, non-internal outcome reached after a declined value-core operation
-        // cannot prove TLC's verdict, counts, or fault; replace it before admitting the claim
+        // or invalid handle cannot prove TLC's verdict, counts, or fault; replace it before
+        // admitting the claim
         let outcome = match outcome {
             SearchExit::Stopped(EngineStop {
                 reason: Stop::Unsettled { .. } | Stop::Internal { .. },
                 ..
             }) => outcome,
             other => match meta.intern.and_then(|h| (h.unanswered)()) {
-                Some(why) => claim_unsettled(why, Progress::Unavailable),
+                Some(why) => why.into_stop(Progress::Unavailable),
                 None => other,
             },
         };
@@ -3061,6 +3122,28 @@ impl WithModel for ClaimSearch<'_> {
 mod tests {
     use super::*;
     use crate::bfs::test_support::{args, breadth_first};
+
+    #[test]
+    fn arena_unanswered_classifies_invalid_handle_as_internal_fault() {
+        use warpspec_abi::wire::claim::{EngineStop, Progress, SearchExit, Stop};
+        use warpspec_intern::{Handle, ResourceStop, Unanswered};
+
+        let invalid = Unanswered::InvalidHandle(Handle::FAILED);
+        let mapped_invalid = ArenaUnanswered::from_intern(&invalid);
+        assert!(matches!(mapped_invalid, ArenaUnanswered::Internal(_)));
+        assert!(matches!(
+            mapped_invalid.into_stop(Progress::Unavailable),
+            SearchExit::Stopped(EngineStop { reason: Stop::Internal { .. }, .. })
+        ));
+
+        let stopped = Unanswered::Stopped(ResourceStop::Capacity { table: "value" });
+        let mapped_stopped = ArenaUnanswered::from_intern(&stopped);
+        assert!(matches!(mapped_stopped, ArenaUnanswered::Unsettled(_)));
+        assert!(matches!(
+            mapped_stopped.into_stop(Progress::BeforeInit),
+            SearchExit::Stopped(EngineStop { reason: Stop::Unsettled { .. }, .. })
+        ));
+    }
 
     #[test]
     fn decoder_failure_takes_precedence_over_visitor_output() {

@@ -246,8 +246,10 @@ typedef struct {
        nonzero when it cannot, as once the model has used it */
     uint32_t (*install_arena)(void *ctx, const uint8_t *bytes, size_t len);
     /* version 20, required: when an operation the model asked of its arena got neither a value
-       nor TLC's error, writes why and returns 1; returns 0 when every operation was answered.
-       The runner reads it once the search ends and gives no verdict when it returns 1 */
+       nor TLC's error, writes why and returns 1 for a declined operation or resource stop
+       (unsettled) or 2 for an invalid arena handle (internal fault); returns 0 when every
+       operation was answered. The runner reads it once the search ends and gives no verdict
+       when it returns nonzero */
     uint32_t (*unanswered)(void *ctx, ws_write_bytes write, void *user);
 } ws_model_intern;
 

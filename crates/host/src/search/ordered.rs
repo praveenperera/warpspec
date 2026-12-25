@@ -28,7 +28,7 @@ use super::span::{self, Checks, End, Sizes, Spans};
 use super::unreduced;
 use super::visited::{Numbering, Visited};
 use super::{Discoveries, Tally};
-use crate::checkpoint::Loaded;
+use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
 use crate::generated::{BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal};
 use crate::liveness::claim::{Generated, Next, Recorder};
@@ -690,7 +690,7 @@ impl<P: Spec> Search<'_, P> {
             depth: cursor.level.level.get(),
             widest: tally.widest,
         };
-        let paused = ck.boundary(&counts, |stage| {
+        match ck.boundary(&counts, |stage| {
             self.table.save_checkpoint(stage)?;
             stage.lineage(|out| self.lineage.save(out))?;
             stage.frontier(P::W, |out| {
@@ -699,11 +699,14 @@ impl<P: Spec> Search<'_, P> {
                 }
                 Ok(())
             })
-        })?;
-        if !paused {
-            return Ok(None);
+        })? {
+            Boundary::Continue => Ok(None),
+            Boundary::Pause => Ok(Some(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
+                sequence: ck.sequence()?,
+                frontier: cursor.level,
+            })))),
+            Boundary::Unanswered(why) => Ok(Some(why.into_stop(Progress::Unavailable))),
         }
-        Ok(Some(SearchExit::Bfs(BfsExit::Paused(Checkpoint { sequence: ck.sequence()?, frontier: cursor.level }))))
     }
 
     /// Goes on from a saved v2 checkpoint, restoring visited keys, lineage, and the current
