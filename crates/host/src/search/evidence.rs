@@ -113,49 +113,47 @@ pub(crate) fn stop_path<P: Spec>(
 /// kept successor is already in the visited set)
 pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Result<Vec<Emission>> {
     let meta = P::meta();
-    if meta.runtime.is_some() {
-        crate::rt::set_level(level);
-        crate::rt::expand_begin();
-    }
     let mut counter = EmissionCounter::default();
     let mut emissions = Vec::new();
     let mut bad: Option<&'static str> = None;
-    let walked = P::ordered_builds(state, &mut |b| {
-        if b.copies == 0 {
-            bad = Some("malformed original build evidence");
-            return true;
-        }
-        let Some(action) = meta
-            .tlc_action_ids
-            .get(b.slot as usize)
-            .copied()
-            .filter(|a| *a != warpspec_abi::NO_SLOT)
-        else {
-            bad = Some("missing TLC action evidence");
-            return true;
-        };
-        let admission = match b.outcome {
-            BuildOutcome::Kept => Admission::Visited,
-            BuildOutcome::Pruned { .. } => Admission::Pruned,
-            BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
-                bad = Some("unexpected build failure replaying final row");
+    let walked = lineage::at_replay_level::<P, _>(level, || {
+        P::ordered_builds(state, &mut |b| {
+            if b.copies == 0 {
+                bad = Some("malformed original build evidence");
                 return true;
             }
-        };
-        for copy in 0..b.copies {
-            let Some(number) = counter.number(action) else {
-                bad = Some(ACTIONS_OUT_OF_ORDER);
+            let Some(action) = meta
+                .tlc_action_ids
+                .get(b.slot as usize)
+                .copied()
+                .filter(|a| *a != warpspec_abi::NO_SLOT)
+            else {
+                bad = Some("missing TLC action evidence");
                 return true;
             };
-            emissions.push(Emission {
-                occurrence: occurrence(action, number, &b, copy),
-                candidate: Candidate {
-                    state: b.state.as_ref()[..P::words()].to_vec(),
-                    admission: admission.clone(),
-                },
-            });
-        }
-        false
+            let admission = match b.outcome {
+                BuildOutcome::Kept => Admission::Visited,
+                BuildOutcome::Pruned { .. } => Admission::Pruned,
+                BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
+                    bad = Some("unexpected build failure replaying final row");
+                    return true;
+                }
+            };
+            for copy in 0..b.copies {
+                let Some(number) = counter.number(action) else {
+                    bad = Some(ACTIONS_OUT_OF_ORDER);
+                    return true;
+                };
+                emissions.push(Emission {
+                    occurrence: occurrence(action, number, &b, copy),
+                    candidate: Candidate {
+                        state: b.state.as_ref()[..P::words()].to_vec(),
+                        admission: admission.clone(),
+                    },
+                });
+            }
+            false
+        })
     });
     if let Some(why) = bad {
         bail!("checker error: {why}");
@@ -189,52 +187,50 @@ fn edge_in(emissions: &[Emission], from: &[u64], words: &[u64]) -> Option<Edge> 
 /// Replays `from` via `ordered_builds` to locate the first kept occurrence reaching `to_words`
 fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Result<Option<Edge>> {
     let meta = P::meta();
-    if meta.runtime.is_some() {
-        crate::rt::set_level(level);
-        crate::rt::expand_begin();
-    }
     let mut counter = EmissionCounter::default();
     let mut found: Option<Edge> = None;
     let mut bad: Option<&'static str> = None;
-    let walked = P::ordered_builds(from, &mut |b| {
-        if b.copies == 0 {
-            bad = Some("malformed original build evidence");
-            return true;
-        }
-        let Some(action) = meta
-            .tlc_action_ids
-            .get(b.slot as usize)
-            .copied()
-            .filter(|a| *a != warpspec_abi::NO_SLOT)
-        else {
-            bad = Some("missing TLC action evidence");
-            return true;
-        };
-        match b.outcome {
-            BuildOutcome::Kept => {
-                for copy in 0..b.copies {
-                    let Some(number) = counter.number(action) else {
-                        bad = Some(ACTIONS_OUT_OF_ORDER);
-                        return true;
-                    };
-                    if &b.state.as_ref()[..P::words()] == to_words {
-                        found = Some(Edge::Real { occurrence: occurrence(action, number, &b, copy) });
-                        return true;
-                    }
-                }
-                false
+    let walked = lineage::at_replay_level::<P, _>(level, || {
+        P::ordered_builds(from, &mut |b| {
+            if b.copies == 0 {
+                bad = Some("malformed original build evidence");
+                return true;
             }
-            BuildOutcome::Pruned { .. } => {
-                for _ in 0..b.copies {
-                    if counter.number(action).is_none() {
-                        bad = Some(ACTIONS_OUT_OF_ORDER);
-                        return true;
+            let Some(action) = meta
+                .tlc_action_ids
+                .get(b.slot as usize)
+                .copied()
+                .filter(|a| *a != warpspec_abi::NO_SLOT)
+            else {
+                bad = Some("missing TLC action evidence");
+                return true;
+            };
+            match b.outcome {
+                BuildOutcome::Kept => {
+                    for copy in 0..b.copies {
+                        let Some(number) = counter.number(action) else {
+                            bad = Some(ACTIONS_OUT_OF_ORDER);
+                            return true;
+                        };
+                        if &b.state.as_ref()[..P::words()] == to_words {
+                            found = Some(Edge::Real { occurrence: occurrence(action, number, &b, copy) });
+                            return true;
+                        }
                     }
+                    false
                 }
-                false
+                BuildOutcome::Pruned { .. } => {
+                    for _ in 0..b.copies {
+                        if counter.number(action).is_none() {
+                            bad = Some(ACTIONS_OUT_OF_ORDER);
+                            return true;
+                        }
+                    }
+                    false
+                }
+                BuildOutcome::Failed { .. } | BuildOutcome::Fork => true,
             }
-            BuildOutcome::Failed { .. } | BuildOutcome::Fork => true,
-        }
+        })
     });
     if let Some(why) = bad {
         bail!("checker error: {why}");
@@ -370,13 +366,9 @@ pub(crate) fn finite_path_from_lineage<P: Spec>(
     ids: &[u32],
 ) -> Result<Path> {
     let first = *ids.first().ok_or_else(|| eyre!("a finite temporal counterexample has no states"))?;
-    let mut nodes: HashMap<u32, (P::St, u64)> = HashMap::new();
+    let mut nodes: HashMap<u64, (P::St, u64)> = HashMap::new();
     for &id in ids {
-        if let std::collections::hash_map::Entry::Vacant(entry) = nodes.entry(id) {
-            let lpath = lineage.path(u64::from(id))?;
-            let stem = lineage::replay::<P>(&lpath, visited, None)?;
-            entry.insert((stem.end, stem.steps.len() as u64 + 1));
-        }
+        lineage::resolve_node::<P>(lineage, visited, u64::from(id), &mut nodes)?;
     }
     let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
     let ordinal = lineage
@@ -384,15 +376,15 @@ pub(crate) fn finite_path_from_lineage<P: Spec>(
         .ok_or_else(|| eyre!("a finite temporal counterexample starts at a non-root state"))?;
     let mut steps = Vec::with_capacity(ids.len().saturating_sub(1));
     for pair in ids.windows(2) {
-        let (from_state, from_level) = nodes[&pair[0]];
-        let to_words = words(&nodes[&pair[1]].0);
+        let (from_state, from_level) = nodes[&u64::from(pair[0])];
+        let to_words = words(&nodes[&u64::from(pair[1])].0);
         let Some(Edge::Real { occurrence }) = edge_from_state::<P>(&from_state, &to_words, from_level)? else {
             bail!("a finite temporal counterexample leaves the search");
         };
         steps.push(Step { occurrence, state: to_words });
     }
     Ok(Path {
-        initial: Initial { ordinal, state: words(&nodes[&first].0) },
+        initial: Initial { ordinal, state: words(&nodes[&u64::from(first)].0) },
         steps,
     })
 }
@@ -431,25 +423,21 @@ pub(crate) fn lasso_from_lineage<P: Spec>(
     cycle: &Cycle,
 ) -> Result<Lasso> {
     ensure!(!cycle.nodes.is_empty(), "a temporal counterexample has no nodes");
-    let mut recovered: HashMap<u32, (P::St, u64)> = HashMap::new();
+    let mut recovered: HashMap<u64, (P::St, u64)> = HashMap::new();
     for &(id, _) in &cycle.nodes {
-        if let std::collections::hash_map::Entry::Vacant(entry) = recovered.entry(id) {
-            let lpath = lineage.path(u64::from(id))?;
-            let stem = lineage::replay::<P>(&lpath, visited, None)?;
-            entry.insert((stem.end, stem.steps.len() as u64 + 1));
-        }
+        lineage::resolve_node::<P>(lineage, visited, u64::from(id), &mut recovered)?;
     }
     let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
     let next = |i: usize| if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 };
     let mut nodes = Vec::with_capacity(cycle.nodes.len());
     for (i, &(id, tableau)) in cycle.nodes.iter().enumerate() {
-        let (from_state, from_level) = recovered[&id];
+        let (from_state, from_level) = recovered[&u64::from(id)];
         let to = next(i);
         let to_id = cycle.nodes[to].0;
         let edge = if to_id == id {
             Edge::Stutter {}
         } else {
-            let to_words = words(&recovered[&to_id].0);
+            let to_words = words(&recovered[&u64::from(to_id)].0);
             edge_from_state::<P>(&from_state, &to_words, from_level)?
                 .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?
         };

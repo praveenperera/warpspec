@@ -144,6 +144,42 @@ impl DiscoveryRuns {
         })
     }
 
+    /// An empty index configured for streaming keys out of an in-memory store without exceeding
+    /// the remaining host-memory headroom `transfer_ram`: caps the staging buffer at 4,096
+    /// entries (~192 KiB) and sends runs beyond `transfer_ram` straight to disk. Call
+    /// [`Self::set_budget`] once the old store has been dropped
+    pub fn new_for_transfer(dir: &std::path::Path, transfer_ram: u64) -> Result<Self> {
+        let buffered = if transfer_ram == 0 {
+            4096
+        } else {
+            (transfer_ram / 4 / BUFFERED).clamp(FENCE as u64, 4096)
+        };
+        let runs = Config { dir: dir.to_path_buf(), ram: transfer_ram.saturating_sub(buffered * BUFFERED) };
+        Ok(Self {
+            runs: Vec::new(),
+            store: Store::new(&runs, 1)?,
+            pending: BTreeMap::new(),
+            buffered: buffered as usize,
+            serial: 0,
+        })
+    }
+
+    /// Restores the host-memory budget and staging threshold for future runs after the old
+    /// in-memory store has been dropped
+    pub fn set_budget(&mut self, ram: u64) {
+        let buffered = (ram / 4 / BUFFERED).clamp(FENCE as u64, 16 * MIN_PIECE);
+        self.buffered = buffered as usize;
+        self.store.set_budget(ram.saturating_sub(buffered * BUFFERED));
+    }
+
+    /// Flushes any buffered entries into a sorted run immediately
+    pub fn flush_pending(&mut self) -> Result<()> {
+        if !self.pending.is_empty() {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     /// Buffered batches flushed and runs written to files, including merges
     pub fn run_counts(&self) -> (u64, u64) {
         (self.store.stats.flushes, self.store.stats.file_runs)

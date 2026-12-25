@@ -781,8 +781,10 @@ impl Session {
             return Ok(None);
         }
         use warpspec_abi::wire::claim::{Encoding, Search};
+        if request.seen_states {
+            bail!("checkpoint recovery does not support specs that inspect seen states");
+        }
         if request.search != Search::Bfs
-            || request.seen_states
             || !matches!(request.encoding, Encoding::Packed { .. })
             || P::meta().runtime.is_some()
         {
@@ -1102,6 +1104,26 @@ mod tests {
             let err = Session::open::<P>(&args, true, false).err().expect("blank path");
             assert_eq!(err.to_string(), "checkpoint directory cannot be blank");
         }
+        let mut seen_req = warpspec_abi::wire::claim::Request {
+            startup: warpspec_abi::wire::claim::StartupId::fresh(),
+            execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+            encoding: warpspec_abi::wire::claim::Encoding::Packed {
+                artifact: warpspec_abi::wire::claim::ArtifactId::from_hex(&"a5".repeat(32)).expect("digest"),
+            },
+            model: P::meta().name.to_owned().try_into().expect("model name"),
+            words: (P::words() as u64).try_into().expect("state width"),
+            deadlock: false,
+            liveness: false,
+            seen_states: true,
+            search: warpspec_abi::wire::claim::Search::Bfs,
+        };
+        let ck = CheckpointArgs { checkpoint: Some(PathBuf::from("unused")), ..Default::default() };
+        let err = Session::claim::<P>(&ck, &seen_req, false).err().expect("seen_states refused");
+        assert_eq!(err.to_string(), "checkpoint recovery does not support specs that inspect seen states");
+        seen_req.seen_states = false;
+        seen_req.search = warpspec_abi::wire::claim::Search::Continue;
+        let err = Session::claim::<P>(&ck, &seen_req, false).err().expect("continue refused");
+        assert_eq!(err.to_string(), "checkpoint recovery requires a CPU safety search without runtime effects");
     }
 
     /// Older v1 checkpoints are refused cleanly by version, never guessed at, and missing or

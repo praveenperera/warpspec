@@ -570,10 +570,8 @@ impl<P: Spec> Search<'_, P> {
     /// search that pauses there
     fn save(&mut self, cursor: &Cursor, index: usize) -> Result<Option<SearchExit>> {
         let Discoveries { checkpoint: Some(ck), states, tally, .. } = &mut *self.seen else { return Ok(None) };
-        ensure!(
-            !self.storage.graph && !self.request.seen_states,
-            "checkpoints require a safety search without full graph or seen-state capture"
-        );
+        ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
+        ensure!(!self.storage.graph, "checkpoints require a safety search without full graph capture");
         let current = index..cursor.end();
         let counts = Totals {
             init: self.prefix.inserted,
@@ -603,10 +601,8 @@ impl<P: Spec> Search<'_, P> {
     /// frontier level directly. An exit where the store has no room for the visited set
     fn recover(&mut self, saved: &Loaded, cursor: &mut Cursor) -> Result<Option<SearchExit>> {
         let meta = P::meta();
-        ensure!(
-            !self.storage.graph && !self.request.seen_states,
-            "checkpoint recovery requires a safety search without full graph or seen-state capture"
-        );
+        ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
+        ensure!(!self.storage.graph, "checkpoint recovery requires a safety search without full graph capture");
         ensure!(saved.tot.init == self.prefix.inserted, "checkpoint Init differs");
         ensure!(
             saved.tot.depth >= 1

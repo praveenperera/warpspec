@@ -723,11 +723,24 @@ impl Visited {
         if self.spill.is_some() && matches!(self.store, Store::Compact { .. }) { self.move_to_files() } else { Err(IndexStop::Full(full)) }
     }
 
-    /// Extracts every key (and discovery ID when numbered) straight from the current store into
-    /// sorted runs on disk, so expanded levels need not stay in memory
+    /// Streams every key (and discovery ID when numbered) directly from the current store into
+    /// sorted runs bounded to the remaining RAM headroom (`cfg.ram - old_bytes`), flushing any
+    /// excess straight to disk while the old store is still alive so peak index memory stays
+    /// within the configured budget, then drops the old store and restores `cfg.ram`
     fn move_to_files(&mut self) -> Result<(), IndexStop> {
-        let cfg = self.spill.as_ref().ok_or_else(|| eyre!("a store with no directory moved to files"))?;
-        let mut runs = DiscoveryRuns::new(cfg)?;
+        if matches!(self.store, Store::Runs(_)) {
+            return Ok(());
+        }
+        let cfg = self.spill.as_ref().ok_or_else(|| eyre!("a store with no directory moved to files"))?.clone();
+        let old_bytes = match &self.store {
+            Store::Bitmap { bits, numbers } => bits.bytes() + numbers.as_ref().map_or(0, |n| n.slots().saturating_mul(n.slot_bytes())),
+            Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.slots().saturating_mul(n.slot_bytes())),
+            Store::Narrow(table) => table.slots().saturating_mul(table.slot_bytes()),
+            Store::Wide(table) => table.slots().saturating_mul(table.slot_bytes()),
+            Store::Runs(_) => 0,
+        };
+        let transfer_ram = cfg.ram.saturating_sub(old_bytes);
+        let mut runs = DiscoveryRuns::new_for_transfer(&cfg.dir, transfer_ram)?;
         match &self.store {
             Store::Bitmap { numbers: Some(table), .. } => {
                 for slot in 0..table.slots() as usize {
@@ -776,9 +789,16 @@ impl Visited {
                     err?;
                 }
             }
-            Store::Runs(_) => return Ok(()),
+            Store::Runs(_) => unreachable!("checked above"),
         }
+        if transfer_ram == 0 {
+            runs.flush_pending()?;
+        }
+        // drop the old in-memory backing before restoring the full run RAM budget
         self.store = Store::Runs(Box::new(runs));
+        if let Store::Runs(runs) = &mut self.store {
+            runs.set_budget(cfg.ram);
+        }
         Ok(())
     }
 
@@ -941,5 +961,55 @@ mod tests {
             assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);
         }
         assert!(matches!(visited.admit::<Params>(8, &[8]), Err(IndexStop::Full(CapacityKind::TableFull))));
+    }
+
+    #[test]
+    fn move_to_files_spills_without_duplicating_in_ram_and_preserves_all_keys() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let dir = std::env::temp_dir().join(format!("warpspec-visited-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let compact_nb = 64u64;
+        let compact = Policy::Compact(compact_nb.try_into().expect("bucket count"));
+        let compact_tight_ram = (crate::cset::Geo::new(compact_nb).bytes() + 256) * 2;
+        let cases = [
+            ("exact-keys-tight", Policy::Exact, Numbering::KeysAlone, 140 << 10, 3000u64, true),
+            ("exact-num-tight", Policy::Exact, Numbering::Numbered, 140 << 10, 1000u64, true),
+            ("wide-num-tight", Policy::Wide, Numbering::Numbered, 210 << 10, 1000u64, true),
+            ("compact-keys-tight", compact, Numbering::KeysAlone, compact_tight_ram, 300u64, true),
+            ("compact-keys-ram", compact, Numbering::KeysAlone, 4 << 20, 300u64, false),
+        ];
+        for (name, table, numbering, ram, count, expect_file) in cases {
+            let sub = dir.join(name);
+            let storage = Storage { table, spill: Some((sub, ram)), ..Default::default() };
+            let mut visited = Visited::new::<Params>(&storage, numbering).unwrap();
+            assert!(!visited.files(), "{name} should begin in memory");
+            for id in 0..count {
+                assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New, "{name} {id}");
+            }
+            visited.move_to_files().unwrap();
+            assert!(visited.files(), "{name} should switch to sorted runs");
+            let VisitedIndex::Spill { flushes, file_runs } = visited.summary() else {
+                panic!("{name}: expected spill summary, got {:?}", visited.summary());
+            };
+            if expect_file {
+                assert!(flushes > 0 && file_runs > 0, "{name}: tight headroom must flush excess runs to disk");
+            } else {
+                assert_eq!(file_runs, 0, "{name}: ample headroom should keep transferred runs in RAM");
+            }
+            for id in 0..count {
+                let key = visited.key::<Params>(&[id]);
+                assert!(visited.contains::<Params>(key).unwrap(), "{name} missing {id}");
+                if numbering == Numbering::Numbered {
+                    assert_eq!(visited.find::<Params>(key).unwrap(), Some(id), "{name} id {id}");
+                }
+            }
+            assert!(!visited.contains::<Params>(visited.key::<Params>(&[99_999])).unwrap(), "{name} absent");
+            // further inserts continue working under the restored budget
+            for id in count..count + 64 {
+                assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New, "{name} post {id}");
+            }
+            assert!(visited.contains::<Params>(visited.key::<Params>(&[count + 63])).unwrap(), "{name} post last");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

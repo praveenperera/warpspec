@@ -5,6 +5,8 @@
 //! among that parent's kept successors. Entries pack into varint-compressed blocks of
 //! [`BLOCK_ENTRIES`] discoveries, stored in memory or backed by [`Pages`] when spilling
 
+use std::collections::HashMap;
+
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{Occurrence, PathStep};
@@ -248,6 +250,21 @@ impl Lineage {
         usize::try_from(id).ok().and_then(|i| self.roots.get(i)).map(|r| r.ordinal)
     }
 
+    /// Index into `Spec::init()` of root discovery `id`, or None if `id` is not a root
+    pub(crate) fn root_init_index(&self, id: u64) -> Option<u32> {
+        usize::try_from(id).ok().and_then(|i| self.roots.get(i)).map(|r| r.init_index)
+    }
+
+    /// Parent discovery and kept-successor ordinal of `id`, or None if `id` is a root
+    pub(crate) fn step_of(&self, id: u64, scratch: &mut Vec<u8>) -> Result<Option<(u64, u64)>> {
+        ensure!(id < self.len(), "lineage discovery {id} out of range 0..{}", self.len());
+        if id < self.roots.len() as u64 {
+            Ok(None)
+        } else {
+            self.entry(id, scratch).map(Some)
+        }
+    }
+
     /// Records a distinct initial-state discovery before any non-root discovery
     pub(crate) fn push_root(&mut self, ordinal: u64, init_index: u32) -> Result<()> {
         ensure!(self.non_roots == 0, "cannot push root after non-root discoveries");
@@ -462,33 +479,36 @@ fn write_block(out: &mut Out, first_parent: u64, count: u16, bytes: &[u8]) -> Re
     Ok(())
 }
 
-/// Replays `path` from its concrete initial state through `Spec::ordered_builds`, checking each
-/// reached state's key against `visited` (and discovery number where numbered) and the final
-/// state against `expected_end` when given. A mismatch stops with a checker error
-pub(crate) fn replay<P: Spec>(
-    path: &LineagePath,
-    visited: &Visited,
-    expected_end: Option<&P::St>,
-) -> Result<Stem<P>> {
-    let meta = P::meta();
-    let root_state_val = *P::init()
-        .get(path.init_index as usize)
-        .ok_or_else(|| eyre!("checker error: lineage root index {} out of range", path.init_index))?;
-    verify_visited::<P>(visited, &root_state_val, path.root_id, "root")?;
-
-    let mut cur = root_state_val;
-    let mut steps = Vec::with_capacity(path.steps.len());
-    for (step_idx, &(target_kept, expected_id)) in path.steps.iter().enumerate() {
-        if meta.runtime.is_some() {
-            crate::rt::set_level(step_idx as u64 + 1);
+/// Runs `f` with the TLC level temporarily set to `level` (restored on return or unwind) when
+/// the model has runtime effects
+pub(crate) fn at_replay_level<P: Spec, T>(level: u64, f: impl FnOnce() -> T) -> T {
+    if P::meta().runtime.is_some() {
+        crate::rt::at_level(level, || {
             crate::rt::expand_begin();
-        }
-        let mut counter = EmissionCounter::default();
-        let mut kept = 0u64;
-        let mut built = 0u64;
-        let mut found: Option<(Occurrence, P::St)> = None;
-        let mut bad: Option<&'static str> = None;
-        let walked = P::ordered_builds(&cur, &mut |b| {
+            f()
+        })
+    } else {
+        f()
+    }
+}
+
+/// Replays one step from `cur` at 1-based `level`, selecting kept successor `target_kept` and
+/// verifying it against `visited` (and `expected_id` when numbered)
+fn replay_step<P: Spec>(
+    cur: &P::St,
+    level: u64,
+    target_kept: u64,
+    expected_id: u64,
+    visited: &Visited,
+) -> Result<(Occurrence, P::St)> {
+    let meta = P::meta();
+    let mut counter = EmissionCounter::default();
+    let mut kept = 0u64;
+    let mut built = 0u64;
+    let mut found: Option<(Occurrence, P::St)> = None;
+    let mut bad: Option<&'static str> = None;
+    let walked = at_replay_level::<P, _>(level, || {
+        P::ordered_builds(cur, &mut |b| {
             if b.copies == 0 {
                 bad = Some("malformed original build evidence");
                 return true;
@@ -533,17 +553,85 @@ pub(crate) fn replay<P: Spec>(
                 }
                 BuildOutcome::Failed { .. } | BuildOutcome::Fork => true,
             }
-        });
-        if let Some(why) = bad {
-            bail!("checker error: {why}");
+        })
+    });
+    if let Some(why) = bad {
+        bail!("checker error: {why}");
+    }
+    if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
+        bail!("checker error: missing original build evidence during lineage replay");
+    }
+    let (occ, next_state) = found.ok_or_else(|| {
+        eyre!("checker error: lineage replay level {level} kept ordinal {target_kept} was not produced")
+    })?;
+    verify_visited::<P>(visited, &next_state, expected_id, "step")?;
+    Ok((occ, next_state))
+}
+
+/// Resolves discovery `id` to its concrete state and 1-based depth, reusing already-resolved
+/// ancestors in `cache` so rebuilding a multi-node counterexample replays each ancestor at
+/// most once (O(N) instead of O(N^2))
+pub(crate) fn resolve_node<P: Spec>(
+    lineage: &Lineage,
+    visited: &Visited,
+    id: u64,
+    cache: &mut HashMap<u64, (P::St, u64)>,
+) -> Result<(P::St, u64)> {
+    if let Some(&hit) = cache.get(&id) {
+        return Ok(hit);
+    }
+    let mut suffix: Vec<(u64, u64)> = Vec::new();
+    let mut scratch = Vec::new();
+    let mut cur = id;
+    let (mut state, mut level) = loop {
+        if let Some(&hit) = cache.get(&cur) {
+            break hit;
         }
-        if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-            bail!("checker error: missing original build evidence during lineage replay");
+        match lineage.step_of(cur, &mut scratch)? {
+            None => {
+                let init_index = lineage
+                    .root_init_index(cur)
+                    .ok_or_else(|| eyre!("checker error: lineage root {cur} out of range"))?;
+                let root_state = *P::init()
+                    .get(init_index as usize)
+                    .ok_or_else(|| eyre!("checker error: lineage root index {init_index} out of range"))?;
+                verify_visited::<P>(visited, &root_state, cur, "root")?;
+                cache.insert(cur, (root_state, 1));
+                break (root_state, 1);
+            }
+            Some((parent, kept)) => {
+                ensure!(parent < cur, "cyclic lineage: parent {parent} >= discovery {cur}");
+                suffix.push((kept, cur));
+                cur = parent;
+            }
         }
-        let (occ, next_state) = found.ok_or_else(|| {
-            eyre!("checker error: lineage replay step {step_idx} kept ordinal {target_kept} was not produced")
-        })?;
-        verify_visited::<P>(visited, &next_state, expected_id, "step")?;
+    };
+    for &(kept, next_id) in suffix.iter().rev() {
+        let (_, next_state) = replay_step::<P>(&state, level, kept, next_id, visited)?;
+        level += 1;
+        cache.insert(next_id, (next_state, level));
+        state = next_state;
+    }
+    Ok((state, level))
+}
+
+/// Replays `path` from its concrete initial state through `Spec::ordered_builds`, checking each
+/// reached state's key against `visited` (and discovery number where numbered) and the final
+/// state against `expected_end` when given. A mismatch stops with a checker error
+pub(crate) fn replay<P: Spec>(
+    path: &LineagePath,
+    visited: &Visited,
+    expected_end: Option<&P::St>,
+) -> Result<Stem<P>> {
+    let root_state_val = *P::init()
+        .get(path.init_index as usize)
+        .ok_or_else(|| eyre!("checker error: lineage root index {} out of range", path.init_index))?;
+    verify_visited::<P>(visited, &root_state_val, path.root_id, "root")?;
+
+    let mut cur = root_state_val;
+    let mut steps = Vec::with_capacity(path.steps.len());
+    for (step_idx, &(target_kept, expected_id)) in path.steps.iter().enumerate() {
+        let (occ, next_state) = replay_step::<P>(&cur, step_idx as u64 + 1, target_kept, expected_id, visited)?;
         steps.push(PathStep { occurrence: occ, state: next_state.as_ref()[..P::words()].to_vec() });
         cur = next_state;
     }
@@ -842,6 +930,7 @@ mod tests {
         fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
 
         fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            DEEP_CHAIN_CALLS.with(|c| c.set(c.get() + 1));
             if s[0] < 1500 {
                 let next = [s[0] + 1];
                 let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &next });
@@ -878,6 +967,10 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static DEEP_CHAIN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn replay_recovers_deep_chain_and_rejects_key_mismatch() {
         let storage = Storage { table: Table::Exact, ..Default::default() };
@@ -905,5 +998,45 @@ mod tests {
         partial.admit::<DeepChain>(0, &[0]).unwrap();
         let err = replay::<DeepChain>(&path, &partial, None).err().unwrap();
         assert!(err.to_string().contains("absent from visited set"), "{err:#}");
+    }
+
+    #[test]
+    fn temporal_counterexample_rebuild_from_lineage_is_linear() {
+        use super::super::evidence::{finite_path_from_lineage, lasso_from_lineage};
+        use crate::liveness::claim::Cycle;
+
+        const N: u32 = 600;
+        let storage = Storage { table: Table::Exact, ..Default::default() };
+        let mut visited = Visited::new::<DeepChain>(&storage, Numbering::Numbered).unwrap();
+        let mut log = Lineage::new(None).unwrap();
+        visited.admit::<DeepChain>(0, &[0]).unwrap();
+        log.push_root(0, 0).unwrap();
+        for x in 1..=u64::from(N) {
+            visited.admit::<DeepChain>(x, &[x]).unwrap();
+            log.push(x - 1, 0).unwrap();
+        }
+
+        // finite temporal path over 0..=600: O(N) lineage resolution + O(N) edge lookup = 2*N calls
+        let ids: Vec<u32> = (0..=N).collect();
+        DEEP_CHAIN_CALLS.with(|c| c.set(0));
+        let path = finite_path_from_lineage::<DeepChain>(&log, &visited, &ids).unwrap();
+        let calls = DEEP_CHAIN_CALLS.with(std::cell::Cell::get);
+        assert_eq!(path.steps.len(), N as usize);
+        assert_eq!(path.steps.last().unwrap().state, vec![u64::from(N)]);
+        assert_eq!(calls, 2 * N as usize, "expected linear O(N) replay, got {calls} calls");
+
+        // lasso stem 0..=600 closing by stutter on node 600: O(N) calls (quadratic would be >180k)
+        let cycle = Cycle {
+            check: 0,
+            nodes: (0..=N).map(|id| (id, 0)).collect(),
+            close: N as usize,
+            witnesses: vec![],
+        };
+        DEEP_CHAIN_CALLS.with(|c| c.set(0));
+        let lasso = lasso_from_lineage::<DeepChain>(&log, &visited, "Live", &cycle).unwrap();
+        let calls = DEEP_CHAIN_CALLS.with(std::cell::Cell::get);
+        assert_eq!(lasso.nodes.len(), N as usize + 1);
+        assert_eq!(lasso.close_to, u64::from(N));
+        assert_eq!(calls, 2 * N as usize, "expected linear O(N) lasso replay, got {calls} calls");
     }
 }
