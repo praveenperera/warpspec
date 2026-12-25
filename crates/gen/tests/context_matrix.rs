@@ -17,13 +17,37 @@ mod parity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use parity::{Case, Decline, Outcome, on_checker_stack};
+use parity::{Case, Counts, Decline, End, MisguessRun, Outcome, Reference, on_checker_stack};
+use warpspec_abi::RaisedKind;
+use warpspec_interp::{Pruner, Verdict};
+use warpspec_value::TlcException;
 
 /// Helper module used by `INSTANCE` contexts so two operators share one substituted expression
 const HELPER_MODULE: &str = "\
 CONSTANT P
 UseA == P
 UseB == <<P>>[1]";
+
+/// Expected reference/TLC behavior when a [`Probe`] is evaluated at `{p} = 1`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeExpect {
+    /// Evaluates cleanly at `{p} = 1` and satisfies `test` (`TRUE`)
+    Pass,
+    /// Evaluates cleanly as a Boolean expression (`INVARIANT`, `CONSTRAINT`, `VIEW`, or
+    /// post-assignment guard), but forks in pre-assignment action position (`DirectNext`,
+    /// `LetRepeated`, `OpRepeated`, `QuantCommaExists`, `InstanceTop`) where TLC explores every
+    /// `\/` / `\E` branch and hits the `ModuleError` on the second branch
+    PassUnlessActionFork,
+    /// Evaluates cleanly at `{p} = 1` and falsifies `test` (`FALSE`)
+    False,
+    /// Raises a core TLC evaluation error (`RaisedKind::Core`, exit 75 in `Next` / exit 76 in `Inv`)
+    CoreError,
+    /// Raises a standard-module error (`RaisedKind::Module`, exit 255 in `Next` / exit 76 in `Inv`)
+    ModuleError,
+    /// Interpreter currently refuses the expression when compared via `probe.test` (known
+    /// pre-existing refusal gap; `ViewMerge` evaluates `probe.expr` directly and raises `CoreError`)
+    InterpRefused,
+}
 
 /// One operator or error-class probe parameterized by an integer state expression `p` (0 = safe
 /// baseline value, 1 = active/error-triggering value)
@@ -40,6 +64,8 @@ struct Probe {
     test: &'static str,
     /// Alternate-shape value used in `IfMixed` to exercise narrowing / mixed-form `IF` arms
     mixed_alt: &'static str,
+    /// Expected TLC/reference outcome when `{p} = 1`
+    expect: ProbeExpect,
 }
 
 impl Probe {
@@ -546,6 +572,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Len(IF {p} = 0 THEN <<1>> ELSE <<1, 2>>)",
         test: "{r} = 2",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "LenWrongType",
@@ -554,6 +581,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Len(IF {p} = 0 THEN <<1>> ELSE 1)",
         test: "{r} = 1",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "HeadValid",
@@ -562,6 +590,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Head(IF {p} = 0 THEN <<1>> ELSE <<2, 3>>)",
         test: "{r} = 2",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "HeadEmpty",
@@ -570,6 +599,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Head(IF {p} = 0 THEN <<1>> ELSE <<>>)",
         test: "{r} = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "HeadWrongType",
@@ -578,6 +608,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Head(IF {p} = 0 THEN <<1>> ELSE 1)",
         test: "{r} = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "TailValid",
@@ -586,6 +617,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Tail(IF {p} = 0 THEN <<1, 2>> ELSE <<1, 2, 3>>)",
         test: "{r} = <<2, 3>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "TailEmpty",
@@ -594,6 +626,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Tail(IF {p} = 0 THEN <<1, 2>> ELSE <<>>)",
         test: "{r} = <<>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "SubSeqValid",
@@ -602,6 +635,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SubSeq(<<1, 2, 3>>, 1, {p} + 1)",
         test: "{r} = <<1, 2>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "SubSeqOutOfRange",
@@ -610,6 +644,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SubSeq(<<1, 2>>, 1, IF {p} = 0 THEN 2 ELSE 5)",
         test: "{r} = <<1, 2>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "SubSeqEmptyBounds",
@@ -618,6 +653,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SubSeq(<<1, 2>>, {p} + 1, 1)",
         test: "{r} = <<>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "AppendValid",
@@ -626,6 +662,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Append(<<1>>, {p} + 1)",
         test: "{r} = <<1, 2>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "AppendWrongType",
@@ -634,6 +671,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Append(IF {p} = 0 THEN <<1>> ELSE 1, 2)",
         test: "{r} = <<1, 2>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "CardinalityValid",
@@ -642,6 +680,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Cardinality(IF {p} = 0 THEN {1} ELSE {1, 2})",
         test: "{r} = 2",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "CardinalityWrongType",
@@ -650,6 +689,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "Cardinality(IF {p} = 0 THEN {1} ELSE 1)",
         test: "{r} = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     // `SetToBag` and `BagAdd` check their result with `BagToSet` so compiled cells exercise full
     // execution parity; `CopiesIn` and `BagCardinality` probes below still stop in compiled runs
@@ -660,6 +700,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SetToBag(IF {p} = 0 THEN {1} ELSE {1, 2})",
         test: "BagToSet({r}) = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "SetToBagWrongType",
@@ -668,6 +709,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SetToBag(IF {p} = 0 THEN {1} ELSE 1)",
         test: "BagToSet({r}) = {1}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "BagToSetValid",
@@ -676,6 +718,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "BagToSet(SetToBag(IF {p} = 0 THEN {1} ELSE {1, 2}))",
         test: "{r} = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "BagToSetWrongType",
@@ -684,6 +727,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "BagToSet(IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
         test: "{r} = {1}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "BagCardinalityValid",
@@ -692,6 +736,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "BagCardinality(SetToBag(IF {p} = 0 THEN {1} ELSE {1, 2}))",
         test: "{r} = 2",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "BagCardinalityWrongType",
@@ -700,6 +745,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "BagCardinality(IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
         test: "{r} = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "CopiesInValid",
@@ -708,6 +754,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "CopiesIn(1, SetToBag(IF {p} = 0 THEN {2} ELSE {1, 2}))",
         test: "{r} = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "CopiesInWrongType",
@@ -716,6 +763,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "CopiesIn(1, IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
         test: "{r} = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "BagAddValid",
@@ -724,6 +772,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "BagAdd(SetToBag({1}), {p} + 1)",
         test: "BagToSet({r}) = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "BagAddWrongType",
@@ -732,6 +781,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "BagAdd(IF {p} = 0 THEN SetToBag({1}) ELSE 1, 2)",
         test: "BagToSet({r}) = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "SelectSeqValid",
@@ -740,6 +790,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SelectSeq(IF {p} = 0 THEN <<0>> ELSE <<0, 1, 2>>, IsPos)",
         test: "{r} = <<1, 2>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "SelectSeqWrongType",
@@ -748,6 +799,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SelectSeq(IF {p} = 0 THEN <<1>> ELSE 1, IsPos)",
         test: "{r} = <<1>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "SelectSeqEmpty",
@@ -756,6 +808,7 @@ const STD_MODULE_PROBES: &[Probe] = &[
         expr: "SelectSeq(IF {p} = 0 THEN <<1>> ELSE <<>>, IsPos)",
         test: "{r} = <<>>",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
 ];
 
@@ -768,6 +821,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "{1, {p} + 1} = {{p} + 1, 1}",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "EqMixedKind",
@@ -776,6 +830,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "(IF {p} = 0 THEN 1 ELSE \"a\") = 1",
         test: "~({r})",
         mixed_alt: "{0}",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "EqViolates",
@@ -784,6 +839,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "{1, {p}} = {1, 2}",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::False,
     },
     Probe {
         name: "InValid",
@@ -792,6 +848,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "{p} \\in {0, 1}",
         test: "{r}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "InWrongType",
@@ -800,6 +857,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "{p} \\in (IF {p} = 0 THEN {0} ELSE 2)",
         test: "{r}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "InMixedKind",
@@ -808,6 +866,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "(IF {p} = 0 THEN 1 ELSE \"a\") \\in {1, 2}",
         test: "~({r})",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "SubseteqValid",
@@ -816,6 +875,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "{{p}} \\subseteq {0, 1}",
         test: "{r}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "SubseteqWrongType",
@@ -824,6 +884,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "(IF {p} = 0 THEN {0} ELSE 1) \\subseteq {0, 1}",
         test: "{r}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "SetCupCapDiff",
@@ -832,6 +893,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "(({0} \\cup {{p}, 2}) \\cap {1, 2}) \\ {2}",
         test: "{r} = {1}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "LazySetOps",
@@ -840,6 +902,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "((1..({p} + 1)) \\cup {3}) \\cap {2, 3}",
         test: "{r} = {2, 3}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "BigUnionValid",
@@ -848,6 +911,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "UNION (IF {p} = 0 THEN {{0}} ELSE {{1}, {2}})",
         test: "{r} = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "SubsetValid",
@@ -856,6 +920,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "SUBSET (IF {p} = 0 THEN {} ELSE {1})",
         test: "Cardinality({r}) = 2",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "CrossValid",
@@ -864,6 +929,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "{0} \\X {{p}}",
         test: "{r} = {<<0, 1>>}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "CrossWrongType",
@@ -872,6 +938,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "(IF {p} = 0 THEN {0} ELSE 1) \\X {2}",
         test: "{r} = {<<0, 2>>}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "RecordSetValid",
@@ -880,6 +947,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "[a |-> {p}, b |-> 1] \\in [a : {0, 1}, b : {1}]",
         test: "{r}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "FuncSetValid",
@@ -888,6 +956,7 @@ const SET_MIXED_PROBES: &[Probe] = &[
         expr: "[k \\in {1} |-> {p}] \\in [{1} -> {0, 1}]",
         test: "{r}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
 ];
 
@@ -900,6 +969,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "(({p} + 5) * 2 - 3) \\div 3 + (7 % ({p} + 2))",
         test: "{r} = 4",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "ArithViolates",
@@ -908,6 +978,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "{p} + 1",
         test: "{r} = 1",
         mixed_alt: "{0}",
+        expect: ProbeExpect::False,
     },
     Probe {
         name: "RangeValid",
@@ -916,6 +987,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "1..({p} + 1)",
         test: "{r} = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "DivByZero",
@@ -924,6 +996,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "1 \\div (1 - {p})",
         test: "{r} = 1",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "ModByZero",
@@ -932,6 +1005,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "1 % (1 - {p})",
         test: "{r} = 0",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "ArithWrongType",
@@ -940,6 +1014,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "(IF {p} = 0 THEN 1 ELSE \"a\") + 1",
         test: "{r} = 2",
         mixed_alt: "{0}",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "FnApplyOutOfDomain",
@@ -948,6 +1023,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "([i \\in {0} |-> i + 1])[{p}]",
         test: "{r} = 1",
         mixed_alt: "{0}",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "SeqIndexOutOfDomain",
@@ -956,6 +1032,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "<<10>>[{p} + 1]",
         test: "{r} = 10",
         mixed_alt: "{0}",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "ExceptValid",
@@ -964,6 +1041,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "[[a |-> 0, b |-> 1] EXCEPT !.a = {p} + 2].a",
         test: "{r} = 3",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "ExceptWrongKind",
@@ -972,6 +1050,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "[(IF {p} = 0 THEN [a |-> 0] ELSE 1) EXCEPT !.a = 2]",
         test: "{r}.a = 2",
         mixed_alt: "{0}",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "DomainValid",
@@ -980,6 +1059,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "DOMAIN (IF {p} = 0 THEN <<1>> ELSE <<1, 2>>)",
         test: "{r} = {1, 2}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "DomainWrongType",
@@ -988,6 +1068,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "DOMAIN (IF {p} = 0 THEN <<1>> ELSE 1)",
         test: "{r} = {1}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "ChooseMatch",
@@ -996,6 +1077,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "CHOOSE v \\in {0, 1, 2} : v = {p} + 1",
         test: "{r} = 2",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "ChooseNoWitness",
@@ -1004,6 +1086,7 @@ const ARITH_INDEX_PROBES: &[Probe] = &[
         expr: "CHOOSE v \\in {0, 1} : v = (IF {p} = 0 THEN 0 ELSE 9)",
         test: "{r} = 0",
         mixed_alt: "{0}",
+        expect: ProbeExpect::CoreError,
     },
 ];
 
@@ -1016,6 +1099,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "({p} = 0) /\\ (1 \\div (1 - {p}) = 1)",
         test: "~({r})",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "AndReachedError",
@@ -1024,6 +1108,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "(1 \\div (1 - {p}) = 1) /\\ ({p} = 0)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "OrShortCircuit",
@@ -1032,6 +1117,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "({p} = 1) \\/ (1 \\div (1 - {p}) = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::PassUnlessActionFork,
     },
     Probe {
         name: "OrReachedError",
@@ -1040,6 +1126,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "(1 \\div (1 - {p}) = 1) \\/ ({p} = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "ImpliesShortCircuit",
@@ -1048,6 +1135,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "({p} = 0) => (1 \\div (1 - {p}) = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "ImpliesReachedError",
@@ -1056,6 +1144,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "({p} = 1) => (1 \\div (1 - {p}) = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "IfShortCircuit",
@@ -1064,6 +1153,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "IF {p} = 1 THEN 1 ELSE 1 \\div (1 - {p})",
         test: "{r} = 1",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "IfReachedError",
@@ -1072,6 +1162,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "IF {p} = 0 THEN 1 ELSE 1 \\div (1 - {p})",
         test: "{r} = 1",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "ExistsShortCircuit",
@@ -1080,6 +1171,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "\\E k \\in {0, 1} : k = 0 \\/ (1 \\div (1 - {p}) = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::PassUnlessActionFork,
     },
     Probe {
         name: "ExistsReachedError",
@@ -1088,6 +1180,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "\\E k \\in {0, 1} : k = 1 /\\ (1 \\div (1 - {p}) = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
     Probe {
         name: "ForallShortCircuit",
@@ -1096,6 +1189,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "\\A k \\in {0, 1} : k = 1 /\\ (1 \\div (1 - {p}) = 1)",
         test: "~({r})",
         mixed_alt: "{0}",
+        expect: ProbeExpect::Pass,
     },
     Probe {
         name: "ForallReachedError",
@@ -1104,6 +1198,7 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
         expr: "\\A k \\in {0, 1} : k = 0 => (1 \\div (1 - {p}) = 1)",
         test: "{r}",
         mixed_alt: "{0}",
+        expect: ProbeExpect::ModuleError,
     },
 ];
 
@@ -1142,6 +1237,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "SUBSET (IF {p} = 0 THEN {} ELSE 1)",
         test: "Cardinality({r}) = 1",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "SetCupWrongType",
@@ -1150,6 +1246,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "{0} \\cup (IF {p} = 0 THEN {1} ELSE 2)",
         test: "{r} = {0, 1}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::InterpRefused,
     },
     Probe {
         name: "BigUnionWrongType",
@@ -1158,6 +1255,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "UNION (IF {p} = 0 THEN {{0}} ELSE {1})",
         test: "{r} = {0}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::InterpRefused,
     },
     Probe {
         name: "BigUnionNonSetWrongType",
@@ -1166,6 +1264,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "UNION (IF {p} = 0 THEN {{0}} ELSE 1)",
         test: "{r} = {0}",
         mixed_alt: "<<0>>",
+        expect: ProbeExpect::InterpRefused,
     },
 ];
 
@@ -1184,6 +1283,355 @@ const EXTRA_CONTEXT_PROBES: &[Probe] = &[
     SHORT_CIRCUIT_PROBES[1], // AndReachedError
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExpectedFault {
+    Next {
+        raised: RaisedKind,
+        pruner: Option<Pruner>,
+    },
+    Init(TlcException),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExpectedRef {
+    end: End,
+    counts: Option<Counts>,
+    fault: Option<ExpectedFault>,
+}
+
+fn expected_reference(ctx: Context, probe: &Probe) -> ExpectedRef {
+    let err_raised = |e: ProbeExpect| match e {
+        ProbeExpect::CoreError => RaisedKind::Core,
+        ProbeExpect::ModuleError => RaisedKind::Module,
+        _ => unreachable!(),
+    };
+    let err_init_exc = |e: ProbeExpect| match e {
+        ProbeExpect::CoreError => TlcException::Runtime,
+        ProbeExpect::ModuleError => TlcException::Eval,
+        _ => unreachable!(),
+    };
+
+    match (ctx, probe.expect) {
+        // Lazy/untaken/short-circuited contexts never evaluate the probe at x = 1
+        (Context::OpUnused | Context::IfUntaken, _) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((3, 3, 3)),
+            fault: None,
+        },
+        (Context::PrunedFalseBefore, _) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        // `ViewMerge` evaluates `probe.expr` directly (without `probe.test`), so the 3
+        // `InterpRefused` set probes raise `Core` `NextError` in `ViewMerge` rather than refusing
+        (Context::ViewMerge, ProbeExpect::InterpRefused) => ExpectedRef {
+            end: End::NextError,
+            counts: Some((1, 2, 1)),
+            fault: Some(ExpectedFault::Next {
+                raised: RaisedKind::Core,
+                pruner: None,
+            }),
+        },
+        // Interpreter refuses these 3 set probes in every other active evaluation context
+        (_, ProbeExpect::InterpRefused) => ExpectedRef {
+            end: End::Refused,
+            counts: None,
+            fault: None,
+        },
+        // Direct and wrapper Next contexts where x: 0 -> 1 -> 2 when probe holds at x = 1
+        (
+            Context::DirectNext
+            | Context::LetSingle
+            | Context::LetRepeated
+            | Context::LetShadowed
+            | Context::LetDependent
+            | Context::OpSingle
+            | Context::OpRepeated
+            | Context::OpShadowed
+            | Context::IfTaken
+            | Context::QuantNested
+            | Context::QuantCommaForall
+            | Context::QuantCommaExists
+            | Context::InstanceTop
+            | Context::InstanceLet,
+            ProbeExpect::Pass,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((3, 3, 3)),
+            fault: None,
+        },
+        (
+            Context::DirectNext
+            | Context::LetSingle
+            | Context::LetRepeated
+            | Context::LetShadowed
+            | Context::LetDependent
+            | Context::OpSingle
+            | Context::OpRepeated
+            | Context::OpShadowed
+            | Context::IfTaken
+            | Context::QuantNested
+            | Context::QuantCommaForall
+            | Context::QuantCommaExists
+            | Context::InstanceTop
+            | Context::InstanceLet,
+            ProbeExpect::PassUnlessActionFork,
+        ) => ExpectedRef {
+            end: End::NextError,
+            counts: Some((3, 3, 3)),
+            fault: Some(ExpectedFault::Next {
+                raised: RaisedKind::Module,
+                pruner: None,
+            }),
+        },
+        (
+            Context::DirectNext
+            | Context::LetSingle
+            | Context::LetRepeated
+            | Context::LetShadowed
+            | Context::LetDependent
+            | Context::OpSingle
+            | Context::OpRepeated
+            | Context::OpShadowed
+            | Context::IfTaken
+            | Context::QuantNested
+            | Context::QuantCommaForall
+            | Context::QuantCommaExists
+            | Context::InstanceTop
+            | Context::InstanceLet,
+            ProbeExpect::False,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        (
+            Context::DirectNext
+            | Context::LetSingle
+            | Context::LetRepeated
+            | Context::LetShadowed
+            | Context::LetDependent
+            | Context::OpSingle
+            | Context::OpRepeated
+            | Context::OpShadowed
+            | Context::IfTaken
+            | Context::QuantNested
+            | Context::QuantCommaForall
+            | Context::QuantCommaExists
+            | Context::InstanceTop
+            | Context::InstanceLet
+            | Context::PrunedFalseAfter,
+            e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError),
+        ) => ExpectedRef {
+            end: End::NextError,
+            counts: Some((2, 2, 2)),
+            fault: Some(ExpectedFault::Next {
+                raised: err_raised(e),
+                pruner: None,
+            }),
+        },
+        (
+            Context::PrunedFalseAfter,
+            ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork | ProbeExpect::False,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        // Invariant contexts (x = 0 -> x = 1, checked at x = 1)
+        (
+            Context::DirectInv | Context::DirectInvAll | Context::LetInv | Context::IfMixed,
+            ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        (
+            Context::DirectInv | Context::DirectInvAll | Context::LetInv | Context::IfMixed,
+            ProbeExpect::False,
+        ) => ExpectedRef {
+            end: End::Violated("Inv".into()),
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        (
+            Context::DirectInv | Context::DirectInvAll | Context::LetInv | Context::IfMixed,
+            ProbeExpect::CoreError | ProbeExpect::ModuleError,
+        ) => ExpectedRef {
+            end: End::InvariantError("Inv".into()),
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        // CONSTRAINT & ACTION_CONSTRAINT pruning contexts
+        (
+            Context::PrunedConstraint | Context::PrunedActionConstraint,
+            ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 2, 2)),
+            fault: None,
+        },
+        (Context::PrunedConstraint | Context::PrunedActionConstraint, ProbeExpect::False) => {
+            ExpectedRef {
+                end: End::Pass,
+                counts: Some((1, 2, 1)),
+                fault: None,
+            }
+        }
+        (Context::PrunedConstraint, e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError)) => {
+            ExpectedRef {
+                end: End::NextError,
+                counts: Some((1, 2, 1)),
+                fault: Some(ExpectedFault::Next {
+                    raised: err_raised(e),
+                    pruner: Some(Pruner::Constraint),
+                }),
+            }
+        }
+        (
+            Context::PrunedActionConstraint,
+            e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError),
+        ) => ExpectedRef {
+            end: End::NextError,
+            counts: Some((1, 2, 1)),
+            fault: Some(ExpectedFault::Next {
+                raised: err_raised(e),
+                pruner: Some(Pruner::ActionConstraint),
+            }),
+        },
+        // VIEW contexts (evaluate `probe.expr`, not `probe.test`)
+        (
+            Context::ViewMerge,
+            ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork | ProbeExpect::False,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 3, 2)),
+            fault: None,
+        },
+        (Context::ViewMerge, e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError)) => {
+            ExpectedRef {
+                end: End::NextError,
+                counts: Some((1, 2, 1)),
+                fault: Some(ExpectedFault::Next {
+                    raised: err_raised(e),
+                    pruner: None,
+                }),
+            }
+        }
+        (
+            Context::ViewInit,
+            ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork | ProbeExpect::False,
+        ) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((1, 2, 1)),
+            fault: None,
+        },
+        (Context::ViewInit, e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError)) => {
+            ExpectedRef {
+                end: End::InitError,
+                counts: Some((0, 1, 1)),
+                fault: Some(ExpectedFault::Init(err_init_exc(e))),
+            }
+        }
+        // Init & primed Next contexts
+        (Context::InInit, ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((2, 4, 1)),
+            fault: None,
+        },
+        (Context::InInit, ProbeExpect::False) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((1, 2, 1)),
+            fault: None,
+        },
+        (Context::InInit, e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError)) => ExpectedRef {
+            end: End::InitError,
+            counts: Some((1, 1, 1)),
+            fault: Some(ExpectedFault::Init(err_init_exc(e))),
+        },
+        (Context::InNextPrimed, ProbeExpect::Pass | ProbeExpect::PassUnlessActionFork) => {
+            ExpectedRef {
+                end: End::Pass,
+                counts: Some((2, 2, 2)),
+                fault: None,
+            }
+        }
+        (Context::InNextPrimed, ProbeExpect::False) => ExpectedRef {
+            end: End::Pass,
+            counts: Some((1, 1, 1)),
+            fault: None,
+        },
+        (Context::InNextPrimed, e @ (ProbeExpect::CoreError | ProbeExpect::ModuleError)) => {
+            ExpectedRef {
+                end: End::NextError,
+                counts: Some((1, 1, 1)),
+                fault: Some(ExpectedFault::Next {
+                    raised: err_raised(e),
+                    pruner: None,
+                }),
+            }
+        }
+    }
+}
+
+fn check_reference(
+    cell: &str,
+    expected: &ExpectedRef,
+    reference: &Reference,
+    verdict: Option<&Verdict>,
+) -> Option<String> {
+    if reference.end != expected.end {
+        return Some(format!(
+            "{cell}: reference end {:?} != expected {:?}",
+            reference.end, expected.end
+        ));
+    }
+    if reference.counts != expected.counts {
+        return Some(format!(
+            "{cell}: reference counts {:?} != expected {:?}",
+            reference.counts, expected.counts
+        ));
+    }
+    match (&expected.fault, verdict) {
+        (Some(ExpectedFault::Next { raised, pruner }), Some(Verdict::NextError { cause, .. })) => {
+            if cause.raised() != *raised || cause.pruner() != *pruner {
+                return Some(format!(
+                    "{cell}: reference NextError ({:?}, {:?}) != expected ({raised:?}, {pruner:?})",
+                    cause.raised(),
+                    cause.pruner()
+                ));
+            }
+        }
+        (Some(ExpectedFault::Next { .. }), other) => {
+            return Some(format!(
+                "{cell}: expected Verdict::NextError, got {other:?}"
+            ));
+        }
+        (Some(ExpectedFault::Init(exc)), Some(Verdict::InitError { message, .. })) => {
+            if message.exception() != Some(*exc) {
+                return Some(format!(
+                    "{cell}: reference InitError exception {:?} != expected Some({exc:?})",
+                    message.exception()
+                ));
+            }
+        }
+        (Some(ExpectedFault::Init(_)), other) => {
+            return Some(format!(
+                "{cell}: expected Verdict::InitError, got {other:?}"
+            ));
+        }
+        (None, Some(v @ (Verdict::NextError { .. } | Verdict::InitError { .. }))) => {
+            return Some(format!(
+                "{cell}: unexpected reference error verdict {v:?} when none expected"
+            ));
+        }
+        (None, _) => {}
+    }
+    None
+}
+
 #[derive(Default)]
 struct MatrixStats {
     total: usize,
@@ -1192,6 +1640,7 @@ struct MatrixStats {
     declined: BTreeMap<String, Decline>,
     stopped: BTreeSet<String>,
     wrong: BTreeMap<String, String>,
+    ref_mismatches: Vec<String>,
 }
 
 fn diff_exact_set(
@@ -1342,6 +1791,12 @@ impl MatrixStats {
                 let case = ctx.build(probe);
                 let cell = format!("{}_{}", ctx.name(), probe.name);
                 let (ran, verdict) = case.run_with_verdict();
+                let expected_ref = expected_reference(ctx, probe);
+                if let Some(mismatch) =
+                    check_reference(&cell, &expected_ref, &ran.reference, verdict.as_ref())
+                {
+                    self.ref_mismatches.push(mismatch);
+                }
                 match &ran.compiled {
                     None => {
                         self.settled.insert(cell);
@@ -1392,6 +1847,12 @@ impl MatrixStats {
         let line = self.summary_line(label);
         println!("{line}");
         assert!(
+            self.ref_mismatches.is_empty(),
+            "{label}: {} reference expectation mismatch(es):\n{}",
+            self.ref_mismatches.len(),
+            self.ref_mismatches.join("\n")
+        );
+        assert!(
             self.wrong.is_empty(),
             "{label}: {} wrong cell(s):\n{}",
             self.wrong.len(),
@@ -1424,19 +1885,40 @@ impl MatrixStats {
     fn assert_exact_with_known_wrong(
         &self,
         label: &str,
-        expected_known_wrong: &[(&str, &str)],
+        expected_interp_refusals: &[(&str, &str)],
+        expected_compiler_bugs: &[(&str, &str)],
         expected_declined: &[(&str, Decline)],
         expected_stopped: &[&str],
     ) {
         let line = self.summary_line(label);
         println!("{line}");
         assert!(
+            self.ref_mismatches.is_empty(),
+            "{label}: {} reference expectation mismatch(es):\n{}",
+            self.ref_mismatches.len(),
+            self.ref_mismatches.join("\n")
+        );
+        assert!(
             self.settled.is_empty(),
             "{label}: unexpected startup-settled cells: {:?}",
             self.settled
         );
+        assert!(
+            expected_interp_refusals.windows(2).all(|w| w[0].0 < w[1].0),
+            "{label}: expected_interp_refusals must be strictly sorted"
+        );
+        assert!(
+            expected_compiler_bugs.windows(2).all(|w| w[0].0 < w[1].0),
+            "{label}: expected_compiler_bugs must be strictly sorted"
+        );
+        let mut combined: Vec<(&str, &str)> = expected_interp_refusals
+            .iter()
+            .chain(expected_compiler_bugs)
+            .copied()
+            .collect();
+        combined.sort_by_key(|&(cell, _)| cell);
         let mut diffs = Vec::new();
-        if let Some(d) = diff_exact_wrong(label, &self.wrong, expected_known_wrong) {
+        if let Some(d) = diff_exact_wrong(label, &self.wrong, &combined) {
             diffs.push(d);
         }
         if let Some(d) = diff_exact_declined(label, &self.declined, expected_declined) {
@@ -1666,13 +2148,16 @@ fn extra_context_variants_control_view_matrix() {
 }
 
 /// Active regression lock for confirmed pre-existing `master` operator error-class and refusal
-/// bugs (see `KNOWN_MASTER_BUG_PROBES` doc comment for exact TLC, interpreter, and compiled
-/// verdicts). Locks today's exact known-wrong cells and their diagnostics while enforcing zero
-/// unexpected wrongs on the remaining cells; the follow-up operator error-class PR will remove
-/// this allowlist and add `tests/soundness_audit/` regression cases
+/// gaps (see `KNOWN_MASTER_BUG_PROBES` doc comment for exact TLC, interpreter, and compiled
+/// verdicts). Separates the 11 cells where the interpreter refuses while the compiler already
+/// matches TLC from the 15 real compiler error-class bugs, locking every diagnostic string; the
+/// follow-up operator error-class PR will remove the compiler bug list and add
+/// `tests/soundness_audit/` regression cases
 #[test]
 fn known_master_bug_set_error_class_and_refusal_parity() {
-    const EXPECTED_KNOWN_WRONG: &[(&str, &str)] = &[
+    /// Interpreter returns `End::Refused`, while the compiled model already matches TLC
+    /// (exit 76 `InvariantError("Inv")` on `DirectInv`/`IfMixed`, exit 75 `EvalError` on `Next`)
+    const EXPECTED_INTERP_REFUSAL_COMPILER_MATCHES_TLC: &[(&str, &str)] = &[
         (
             "DirectInv_BigUnionNonSetWrongType",
             "DirectInv_BigUnionNonSetWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
@@ -1686,20 +2171,8 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
             "DirectInv_SetCupWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
         ),
         (
-            "DirectNext_BigUnionNonSetWrongType",
-            "DirectNext_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
             "DirectNext_BigUnionWrongType",
             "DirectNext_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "DirectNext_SetCupWrongType",
-            "DirectNext_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "DirectNext_SubsetWrongType",
-            "DirectNext_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
         ),
         (
             "IfMixed_BigUnionNonSetWrongType",
@@ -1714,12 +2187,40 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
             "IfMixed_SetCupWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
         ),
         (
-            "InstanceTop_BigUnionNonSetWrongType",
-            "InstanceTop_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
             "InstanceTop_BigUnionWrongType",
             "InstanceTop_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "LetRepeated_BigUnionWrongType",
+            "LetRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "OpRepeated_BigUnionWrongType",
+            "OpRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "QuantCommaExists_BigUnionWrongType",
+            "QuantCommaExists_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+    ];
+    /// Real compiler error-class bugs: compiled model emits `ModuleError` (exit 255) instead of
+    /// TLC's `Core` `EvalError` (exit 75) via `no_more_than -> cardinality`
+    const EXPECTED_COMPILER_ERROR_CLASS_BUGS: &[(&str, &str)] = &[
+        (
+            "DirectNext_BigUnionNonSetWrongType",
+            "DirectNext_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
+        ),
+        (
+            "DirectNext_SetCupWrongType",
+            "DirectNext_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
+        ),
+        (
+            "DirectNext_SubsetWrongType",
+            "DirectNext_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
+        ),
+        (
+            "InstanceTop_BigUnionNonSetWrongType",
+            "InstanceTop_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
         ),
         (
             "InstanceTop_SetCupWrongType",
@@ -1734,10 +2235,6 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
             "LetRepeated_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
         ),
         (
-            "LetRepeated_BigUnionWrongType",
-            "LetRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
             "LetRepeated_SetCupWrongType",
             "LetRepeated_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
         ),
@@ -1750,10 +2247,6 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
             "OpRepeated_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
         ),
         (
-            "OpRepeated_BigUnionWrongType",
-            "OpRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
             "OpRepeated_SetCupWrongType",
             "OpRepeated_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
         ),
@@ -1764,10 +2257,6 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
         (
             "QuantCommaExists_BigUnionNonSetWrongType",
             "QuantCommaExists_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "QuantCommaExists_BigUnionWrongType",
-            "QuantCommaExists_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
         (
             "QuantCommaExists_SetCupWrongType",
@@ -1799,26 +2288,29 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
         stats.run_cells(Context::CANONICAL, KNOWN_MASTER_BUG_PROBES);
         stats.assert_exact_with_known_wrong(
             "known_master_bugs",
-            EXPECTED_KNOWN_WRONG,
+            EXPECTED_INTERP_REFUSAL_COMPILER_MATCHES_TLC,
+            EXPECTED_COMPILER_ERROR_CLASS_BUGS,
             EXPECTED_DECLINED,
             EXPECTED_STOPPED,
         );
     });
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MisguessCellOutcome {
-    Agrees,
-    Declined,
-    Stopped,
+    Agrees { changed_layout: bool },
+    Declined(Decline),
+    Stopped { changed_layout: bool },
 }
 
 #[test]
 fn misguess_context_operator_parity() {
-    use MisguessCellOutcome as M;
-    // Seeds chosen to exercise narrow (1), shifted/declined (2), widened var `Span::OPEN` (4), and
-    // widened view `Span::OPEN` (8) hints so every row hits `Agrees` on at least one mutated hint
-    const SEEDS: [u64; 4] = [1, 2, 4, 8];
+    // Seeds chosen after checking `misguess` layout mutations:
+    // - seed 2 declines with `Decline::Layout` across all 63 rows
+    // - seeds 4 and 5 widen the state variable `x` (`changed_layout = true`) and mutate `VIEW`
+    // - seed 8 leaves `x` unchanged and mutates `VIEW` so every `ViewMerge` row (including
+    //   `ViewMerge_ArithValid`) reaches `Agrees` with a genuinely mutated layout
+    const SEEDS: &[u64] = &[2, 4, 5, 8];
     const MISGUESS_CONTEXTS: &[Context] = &[
         Context::DirectNext,
         Context::DirectInv,
@@ -1839,341 +2331,189 @@ fn misguess_context_operator_parity() {
         ARITH_INDEX_PROBES[6],   // FnApplyOutOfDomain
         SHORT_CIRCUIT_PROBES[0], // AndShortCircuit
     ];
-    const EXPECTED_ROWS: &[(&str, [M; 4])] = &[
-        (
-            "DirectNext_LenValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectNext_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectNext_SetCupCapDiff",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectNext_ArithValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectNext_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectNext_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectNext_AndShortCircuit",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_LenValid",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_SetCupCapDiff",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_ArithValid",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "DirectInv_AndShortCircuit",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_LenValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_SetCupCapDiff",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_ArithValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "LetRepeated_AndShortCircuit",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_LenValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_SetCupCapDiff",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_ArithValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "OpRepeated_AndShortCircuit",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_LenValid",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_SetCupCapDiff",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_ArithValid",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "IfMixed_AndShortCircuit",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_LenValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_SetCupCapDiff",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_ArithValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "QuantCommaExists_AndShortCircuit",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_LenValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_SetCupCapDiff",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_ArithValid",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "InstanceTop_AndShortCircuit",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_LenValid",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_SetCupCapDiff",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_ArithValid",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_DivByZero",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "PrunedConstraint_AndShortCircuit",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "ViewMerge_LenValid",
-            [M::Stopped, M::Declined, M::Stopped, M::Agrees],
-        ),
-        (
-            "ViewMerge_HeadEmpty",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "ViewMerge_SetCupCapDiff",
-            [M::Stopped, M::Declined, M::Stopped, M::Agrees],
-        ),
-        (
-            "ViewMerge_ArithValid",
-            [M::Declined, M::Declined, M::Declined, M::Agrees],
-        ),
-        (
-            "ViewMerge_DivByZero",
-            [M::Declined, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "ViewMerge_FnApplyOutOfDomain",
-            [M::Agrees, M::Declined, M::Agrees, M::Agrees],
-        ),
-        (
-            "ViewMerge_AndShortCircuit",
-            [M::Stopped, M::Declined, M::Agrees, M::Agrees],
-        ),
+    const DL: MisguessCellOutcome = MisguessCellOutcome::Declined(Decline::Layout);
+    const DF: MisguessCellOutcome = MisguessCellOutcome::Declined(Decline::Feature);
+    const AM: MisguessCellOutcome = MisguessCellOutcome::Agrees {
+        changed_layout: true,
+    };
+    const AU: MisguessCellOutcome = MisguessCellOutcome::Agrees {
+        changed_layout: false,
+    };
+    const SM: MisguessCellOutcome = MisguessCellOutcome::Stopped {
+        changed_layout: true,
+    };
+    // Exact expected outcome per `(cell, seed)` for `SEEDS = [2, 4, 5, 8]`, locking exact
+    // `Decline` variants and whether each `Agrees`/`Stopped` run genuinely changed `LayoutPlan`
+    const EXPECTED_ROWS: &[(&str, [MisguessCellOutcome; 4])] = &[
+        ("DirectInv_AndShortCircuit", [DL, AM, AM, AU]),
+        ("DirectInv_ArithValid", [DL, AM, AM, AU]),
+        ("DirectInv_DivByZero", [DL, AM, AM, AU]),
+        ("DirectInv_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("DirectInv_HeadEmpty", [DL, AM, AM, AU]),
+        ("DirectInv_LenValid", [DL, AM, AM, AU]),
+        ("DirectInv_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("DirectNext_AndShortCircuit", [DL, AM, AM, AU]),
+        ("DirectNext_ArithValid", [DL, AM, AM, AU]),
+        ("DirectNext_DivByZero", [DL, AM, AM, AU]),
+        ("DirectNext_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("DirectNext_HeadEmpty", [DL, AM, AM, AU]),
+        ("DirectNext_LenValid", [DL, AM, AM, AU]),
+        ("DirectNext_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("IfMixed_AndShortCircuit", [DL, AM, AM, AU]),
+        ("IfMixed_ArithValid", [DL, AM, AM, AU]),
+        ("IfMixed_DivByZero", [DL, AM, AM, AU]),
+        ("IfMixed_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("IfMixed_HeadEmpty", [DL, AM, AM, AU]),
+        ("IfMixed_LenValid", [DL, AM, AM, AU]),
+        ("IfMixed_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("InstanceTop_AndShortCircuit", [DL, AM, AM, AU]),
+        ("InstanceTop_ArithValid", [DL, AM, AM, AU]),
+        ("InstanceTop_DivByZero", [DL, AM, AM, AU]),
+        ("InstanceTop_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("InstanceTop_HeadEmpty", [DL, AM, AM, AU]),
+        ("InstanceTop_LenValid", [DL, AM, AM, AU]),
+        ("InstanceTop_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("LetRepeated_AndShortCircuit", [DL, AM, AM, AU]),
+        ("LetRepeated_ArithValid", [DL, AM, AM, AU]),
+        ("LetRepeated_DivByZero", [DL, AM, AM, AU]),
+        ("LetRepeated_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("LetRepeated_HeadEmpty", [DL, AM, AM, AU]),
+        ("LetRepeated_LenValid", [DL, AM, AM, AU]),
+        ("LetRepeated_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("OpRepeated_AndShortCircuit", [DL, AM, AM, AU]),
+        ("OpRepeated_ArithValid", [DL, AM, AM, AU]),
+        ("OpRepeated_DivByZero", [DL, AM, AM, AU]),
+        ("OpRepeated_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("OpRepeated_HeadEmpty", [DL, AM, AM, AU]),
+        ("OpRepeated_LenValid", [DL, AM, AM, AU]),
+        ("OpRepeated_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("PrunedConstraint_AndShortCircuit", [DL, AM, AM, AU]),
+        ("PrunedConstraint_ArithValid", [DL, AM, AM, AU]),
+        ("PrunedConstraint_DivByZero", [DL, AM, AM, AU]),
+        ("PrunedConstraint_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("PrunedConstraint_HeadEmpty", [DL, AM, AM, AU]),
+        ("PrunedConstraint_LenValid", [DL, AM, AM, AU]),
+        ("PrunedConstraint_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("QuantCommaExists_AndShortCircuit", [DL, AM, AM, AU]),
+        ("QuantCommaExists_ArithValid", [DL, AM, AM, AU]),
+        ("QuantCommaExists_DivByZero", [DL, AM, AM, AU]),
+        ("QuantCommaExists_FnApplyOutOfDomain", [DL, AM, AM, AU]),
+        ("QuantCommaExists_HeadEmpty", [DL, AM, AM, AU]),
+        ("QuantCommaExists_LenValid", [DL, AM, AM, AU]),
+        ("QuantCommaExists_SetCupCapDiff", [DL, AM, AM, AU]),
+        ("ViewMerge_AndShortCircuit", [DL, AM, DF, AM]),
+        ("ViewMerge_ArithValid", [DL, DF, DF, AM]),
+        ("ViewMerge_DivByZero", [DL, AM, AM, AU]),
+        ("ViewMerge_FnApplyOutOfDomain", [DL, AM, AM, AM]),
+        ("ViewMerge_HeadEmpty", [DL, AM, AM, AM]),
+        ("ViewMerge_LenValid", [DL, SM, AM, AM]),
+        ("ViewMerge_SetCupCapDiff", [DL, SM, DF, AM]),
     ];
 
-    let mut expected_map: BTreeMap<&str, [M; 4]> = BTreeMap::new();
-    for &(cell, outcomes) in EXPECTED_ROWS {
-        assert!(
-            expected_map.insert(cell, outcomes).is_none(),
-            "duplicate misguess expected row `{cell}`"
-        );
-    }
+    assert!(
+        EXPECTED_ROWS.windows(2).all(|w| w[0].0 < w[1].0),
+        "misguess EXPECTED_ROWS must stay strictly sorted"
+    );
+    let expected_map: BTreeMap<&str, &[MisguessCellOutcome; 4]> =
+        EXPECTED_ROWS.iter().map(|(k, v)| (*k, v)).collect();
+    assert_eq!(
+        expected_map.len(),
+        MISGUESS_CONTEXTS.len() * MISGUESS_PROBES.len(),
+        "misguess EXPECTED_ROWS must cover every (context, probe) cell once"
+    );
 
     on_checker_stack(|| {
-        let (mut total, mut compiled_agreed, mut declined, mut stopped) = (0, 0, 0, 0);
+        let mut total = 0usize;
+        let mut mutated_agreed = 0usize;
+        let mut unchanged_agreed = 0usize;
+        let mut declined = 0usize;
+        let mut stopped = 0usize;
         let mut wrong = Vec::new();
-        let mut actual_map: BTreeMap<String, [M; 4]> = BTreeMap::new();
+        let mut row_mismatches = Vec::new();
+        let mut rows_without_mutated_agree = Vec::new();
+        let mut seen_cells = BTreeSet::new();
+
         for &ctx in MISGUESS_CONTEXTS {
             for probe in MISGUESS_PROBES {
                 let case = ctx.build(probe);
                 let cell = format!("{}_{}", ctx.name(), probe.name);
+                assert!(
+                    seen_cells.insert(cell.clone()),
+                    "duplicate misguess cell `{cell}`"
+                );
                 let (ran, verdict) = case.run_with_verdict();
+                let expected_ref = expected_reference(ctx, probe);
+                if let Some(mismatch) =
+                    check_reference(&cell, &expected_ref, &ran.reference, verdict.as_ref())
+                {
+                    panic!("{mismatch}");
+                }
                 let Some(Ok(model)) = &ran.compiled else {
                     panic!("misguess baseline cell `{cell}` failed to compile under normal hints");
                 };
-                let mut row = [M::Agrees; 4];
-                for (idx, &seed) in SEEDS.iter().enumerate() {
+                let expected_row = *expected_map
+                    .get(cell.as_str())
+                    .unwrap_or_else(|| panic!("missing expected misguess row for `{cell}`"));
+                let mut actual_row = Vec::with_capacity(SEEDS.len());
+                let mut row_mutated_agrees = 0usize;
+                for &seed in SEEDS {
                     total += 1;
-                    match model.misguessed_strict(&ran.reference, verdict.as_ref(), seed) {
+                    let MisguessRun {
+                        outcome,
+                        changed_layout,
+                    } = model.misguessed_strict(&ran.reference, verdict.as_ref(), seed);
+                    match outcome {
                         Outcome::Agrees => {
-                            compiled_agreed += 1;
-                            row[idx] = M::Agrees;
+                            if changed_layout {
+                                mutated_agreed += 1;
+                                row_mutated_agrees += 1;
+                            } else {
+                                unchanged_agreed += 1;
+                            }
+                            actual_row.push(MisguessCellOutcome::Agrees { changed_layout });
                         }
-                        Outcome::Declined(_) => {
+                        Outcome::Declined(d) => {
                             declined += 1;
-                            row[idx] = M::Declined;
+                            actual_row.push(MisguessCellOutcome::Declined(d));
                         }
                         Outcome::Stopped => {
                             stopped += 1;
-                            row[idx] = M::Stopped;
+                            actual_row.push(MisguessCellOutcome::Stopped { changed_layout });
                         }
                         Outcome::Wrong(why) => {
                             wrong.push(format!("{cell} seed={seed}: {why}"));
                         }
                     }
                 }
-                assert!(
-                    row.contains(&M::Agrees),
-                    "misguess cell `{cell}` never reached Agrees across seeds {SEEDS:?}: {row:?}"
-                );
-                assert!(
-                    actual_map.insert(cell.clone(), row).is_none(),
-                    "duplicate misguess cell `{cell}`"
-                );
+                if row_mutated_agrees == 0 {
+                    rows_without_mutated_agree.push(cell.clone());
+                }
+                if actual_row.len() == expected_row.len() && actual_row.as_slice() != expected_row {
+                    row_mismatches.push(format!(
+                        "{cell}: actual {actual_row:?} != expected {expected_row:?}"
+                    ));
+                }
             }
         }
-        println!(
-            "[misguess] total={total} compiled_agreed={compiled_agreed} declined={declined} stopped={stopped} wrong={}",
+
+        eprintln!(
+            "[misguess] total={total} mutated_agreed={mutated_agreed} unchanged_agreed={unchanged_agreed} declined={declined} stopped={stopped} wrong={}",
             wrong.len()
         );
         assert!(
             wrong.is_empty(),
-            "misguess: {} wrong run(s):\n{}",
+            "misguess parity had {} wrong outcome(s):\n{}",
             wrong.len(),
             wrong.join("\n")
         );
-        let mut diffs = Vec::new();
-        for (cell, actual) in &actual_map {
-            match expected_map.get(cell.as_str()) {
-                Some(expected) if expected == actual => {}
-                Some(expected) => {
-                    diffs.push(format!("{cell}: expected {expected:?}, got {actual:?}"))
-                }
-                None => diffs.push(format!("{cell}: unexpected cell with outcomes {actual:?}")),
-            }
-        }
-        for &cell in expected_map.keys() {
-            if !actual_map.contains_key(cell) {
-                diffs.push(format!("{cell}: expected cell missing from run"));
-            }
-        }
         assert!(
-            diffs.is_empty(),
-            "misguess outcomes changed:\n{}",
-            diffs.join("\n")
+            rows_without_mutated_agree.is_empty(),
+            "every misguess row must reach Agrees with a mutated layout at least once; missing: {rows_without_mutated_agree:?}"
+        );
+        assert!(
+            row_mismatches.is_empty(),
+            "misguess per-seed outcomes drifted from expected table:\n{}",
+            row_mismatches.join("\n")
         );
     });
 }

@@ -641,7 +641,7 @@ A check of no variables has no state to pack, so the layout refuses it (`StateSh
 
 - A case the pipeline compiles is searched on the raw and the optimized LIR, each on the LIR interpreter and Cranelift. States, fingerprints, checks, prints and trace walks must agree, and the counts and verdict must be the reference interpreter's. Some cases also run the emitted Rust runner through rustc.
 - A case the pipeline does not compile must give the typed `DeclineReason` the test names, and the interpreter must still give TLC's counts and verdict or refuse.
-- `context_matrix` crosses 28 TLA+ context wrappers (direct `Next`/`INVARIANT`, `LET`, operator arguments, `IF`, quantifiers, `INSTANCE`, pruned successors, `VIEW`, and `Init`/primed scopes) with operator and error-class probes under real hints and `misguess` wrong hints, checking raw vs optimized LIR, LIR interpreter vs Cranelift steps and traced successors, counts, error classes, and exact typed declines and stops against the reference interpreter (its probes do not emit `Print` effects).
+- `context_matrix` crosses 10 primary TLA+ context wrappers with 73 operator and error-class probes plus 18 additional context sub-variants with 11 cross-family probes (covering direct `Next`/`INVARIANT`, `LET`, operator arguments, `IF`, quantifiers, `INSTANCE`, pruned successors, `VIEW`, and `Init`/primed scopes), and tests `misguess` wrong hints across 63 baseline cells; it checks raw vs optimized LIR, LIR interpreter vs Cranelift steps, traced-successor replay on non-arena models, counts, reference verdicts and error classes, and exact typed declines and stops (its probes do not emit `Print` effects).
 
 The cases cover states of 1 through 19 words and one state with 513 successors.
 

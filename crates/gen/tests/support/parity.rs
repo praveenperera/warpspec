@@ -25,7 +25,7 @@ use warpspec_gen::pipeline::passes::{analyze, finish, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    DeclineReason, EffectGrant, TrapReason,
+    DeclineReason, EffectGrant, LayoutPlan, TrapReason,
 };
 use warpspec_interp::{
     InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Options, Pruner, Report, RunConfig,
@@ -526,6 +526,15 @@ pub struct Ran {
     pub compiled: Option<Result<Compiled, Decline>>,
 }
 
+/// Result of compiling and verifying a model under `misguess` wrong hints
+#[derive(Debug)]
+pub struct MisguessRun {
+    pub outcome: Outcome,
+    /// Whether the mutated hints produced a different [`LayoutPlan`] (state or `VIEW` schema)
+    /// than the baseline compile
+    pub changed_layout: bool,
+}
+
 /// How a compiled run compares with the reference
 #[derive(Debug)]
 pub enum Outcome {
@@ -750,17 +759,19 @@ impl Compiled {
     }
 
     /// Recompiles this check's frozen startup snapshot with wrong hints `seed` and checks
-    /// raw LIR, optimized LIR, LIR interpreter, Cranelift, counts, and error classes
+    /// raw LIR, optimized LIR, LIR interpreter, Cranelift, counts, and error classes, also
+    /// reporting whether the mutated hints changed the compiled [`LayoutPlan`]
     pub fn misguessed_strict(
         &self,
         reference: &Reference,
         verdict: Option<&Verdict>,
         seed: u64,
-    ) -> Outcome {
+    ) -> MisguessRun {
         misguessed_from_snapshot(
             &self.name,
             &self.snapshot,
             self.options,
+            self.package.plan(),
             reference,
             verdict,
             seed,
@@ -1428,17 +1439,29 @@ fn misguessed_from_snapshot(
     name: &str,
     snapshot: &Arc<StartupSnapshot>,
     options: CompileOptions,
+    baseline_plan: &LayoutPlan,
     reference: &Reference,
     verdict: Option<&Verdict>,
     seed: u64,
-) -> Outcome {
+) -> MisguessRun {
     let input = compiler_input(name, snapshot);
     let facts = analyze(&input, options).expect("an analysis");
     let package = match finish(facts.misguess(seed)) {
         Ok(package) => package,
-        Err(LowerError::Declined(why)) => return Outcome::Declined(Decline::from(&why)),
-        Err(other) => return Outcome::Wrong(format!("{other}")),
+        Err(LowerError::Declined(why)) => {
+            return MisguessRun {
+                outcome: Outcome::Declined(Decline::from(&why)),
+                changed_layout: false,
+            };
+        }
+        Err(other) => {
+            return MisguessRun {
+                outcome: Outcome::Wrong(format!("{other}")),
+                changed_layout: false,
+            };
+        }
     };
+    let changed_layout = package.plan() != baseline_plan;
     let raw = match analyze(&input, options)
         .map_err(|e| format!("analyze: {e}"))
         .and_then(|f| infer_schema(f.misguess(seed)).map_err(|e| format!("infer_schema: {e}")))
@@ -1451,9 +1474,12 @@ fn misguessed_from_snapshot(
         }) {
         Ok(raw) => raw,
         Err(why) => {
-            return Outcome::Wrong(format!(
-                "{name} (seed={seed}): raw compilation failed after finish() succeeded: {why}"
-            ));
+            return MisguessRun {
+                outcome: Outcome::Wrong(format!(
+                    "{name} (seed={seed}): raw compilation failed after finish() succeeded: {why}"
+                )),
+                changed_layout,
+            };
         }
     };
     let model = Compiled {
@@ -1463,7 +1489,10 @@ fn misguessed_from_snapshot(
         snapshot: Arc::clone(snapshot),
         options,
     };
-    model.strict_outcome(reference, verdict)
+    MisguessRun {
+        outcome: model.strict_outcome(reference, verdict),
+        changed_layout,
+    }
 }
 
 /// Records the last expanded state while delegating [`BfsModel`] to a [`CompiledModel`]
