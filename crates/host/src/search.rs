@@ -227,7 +227,14 @@ fn begin<P: Spec>(
                 Ok(recorder) => (Some(recorder), false),
                 Err(e) => return refused(e),
             },
-            Ok(TemporalGraph::FullStates) => (None, true),
+            Ok(TemporalGraph::FullStates) => {
+                if route.is_some_and(Route::lists_rows) {
+                    return refused(
+                        crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history").into(),
+                    );
+                }
+                (None, true)
+            }
         }
     } else {
         (None, false)

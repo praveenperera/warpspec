@@ -251,7 +251,9 @@ impl<P: Spec> Search<'_, P> {
                 *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
                 for state in self.seen.states.range(0..self.seen.states.len()) {
                     let s = state?;
-                    let _ = self.table.admit::<P>(0, &s);
+                    if let Err(stop) = self.table.admit::<P>(0, &s) {
+                        return full(stop);
+                    }
                 }
                 self.table.start_level(cursor.end());
             }
@@ -526,11 +528,10 @@ impl<P: Spec> Search<'_, P> {
                 unreduced::Outcome::Lasso { lasso, stats } => {
                     self.seen.liveness = Some(stats);
                     if self.rows.listed {
-                        return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
-                            history: self.history,
-                            lasso,
-                            status: TemporalStatus::Complete,
-                        })));
+                        return refused(
+                            crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history")
+                                .into(),
+                        );
                     }
                     let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
                     return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {

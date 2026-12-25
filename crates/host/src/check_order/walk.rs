@@ -745,6 +745,8 @@ fn behavior_lean<P: Spec>(
 /// failures stop promptly while long passing runs amortize pool barriers
 const MIN_WALKS: u64 = 64;
 const MAX_WALKS: u64 = 4096;
+/// Walks between progress reports on a single worker so deep runs stay responsive
+const PROGRESS_WALKS: u64 = 256;
 /// Walks one worker claims at a time from the shared batch cursor
 const GRAIN: usize = 32;
 
@@ -790,7 +792,7 @@ pub(crate) fn search<P: Spec>(
                         .checked_add(depth)
                         .ok_or_else(|| eyre!("simulation depth overflow"))?;
                     since_progress += 1;
-                    if since_progress >= MAX_WALKS {
+                    if since_progress >= PROGRESS_WALKS {
                         crate::progress::simulated(stats.generated - before.0, stats.completed_walks - before.1);
                         before = (stats.generated, stats.completed_walks);
                         since_progress = 0;

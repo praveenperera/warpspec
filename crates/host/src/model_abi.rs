@@ -2189,7 +2189,10 @@ impl<const W: usize> Spec for DynamicSpec<W> {
                 w.end = Some(OrderedWalk::Malformed);
                 return 1;
             };
-            if copies == 0 || (slot as usize) >= w.slots || (w.words != 0 && state.is_null()) {
+            if copies == 0
+                || (slot as usize) >= w.slots
+                || (w.words != 0 && (state.is_null() || !state.is_aligned()))
+            {
                 w.end = Some(OrderedWalk::Malformed);
                 return 1;
             }
