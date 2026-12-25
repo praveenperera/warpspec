@@ -1052,11 +1052,15 @@ pub(crate) struct ImageParts {
     pub one_by_one: bool,
     /// What the model's arena starts from, for a model whose code calls one
     pub intern: Option<Intern>,
+    /// Deterministic SHA-256 digest of the unoptimized module's IR contents
+    pub module_digest: String,
 }
 
 impl ImageParts {
     fn compile(m: &Module, runtime: bool) -> Result<Self, Error> {
         check_entry_points(m)?;
+        let module_digest =
+            warpspec_lir::wire::module_digest(m).map_err(|reason| Error::new("module", reason))?;
         let mut exports = vec![
             Export::plain("successors"),
             Export::abi("invariants_hold"),
@@ -1082,6 +1086,7 @@ impl ImageParts {
             meta: m.meta.clone(),
             one_by_one,
             intern: m.intern.clone(),
+            module_digest,
         })
     }
 

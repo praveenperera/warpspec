@@ -108,3 +108,468 @@ fn invalid_handles_leave_jit_pruned_operations_unchanged() {
         );
     }
 }
+
+struct SpecOutcome {
+    traced_before: bool,
+    traced_after: bool,
+    pruned_after: bool,
+    claim: warpspec_abi::wire::claim::ExitClaim,
+    report: Result<warpspec_interp::Report, warpspec_interp::Stop>,
+}
+
+fn run_spec(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    options: warpspec_interp::Options,
+    compile_opts: warpspec_gen::pipeline::CompileOptions,
+    warm_wscode: bool,
+) -> SpecOutcome {
+    use warpspec_cranelift::{LiveImage, ModelImage, wscode::Artifact};
+    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_interp::{
+        CompiledRegisters, CompiledSeenStates, RunConfig, StartupOutcome, startup,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let tla_path = dir.path().join(format!("{name}.tla"));
+    let cfg_path = dir.path().join(format!("{name}.cfg"));
+    std::fs::write(&tla_path, tla).unwrap();
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    startup(
+        &tla_path,
+        &cfg_path,
+        RunConfig::recorded(options, Default::default()),
+        |out| {
+            let StartupOutcome::Ready(ready) = out else {
+                panic!("expected search for {name}");
+            };
+            let snap = ready.snapshot().unwrap().clone();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
+                .unwrap();
+            let package = pipeline::compile(&input, compile_opts).unwrap();
+            let bound = ready.bind_input(&input).unwrap();
+            let request = ready.packed_request(&bound, &package).unwrap();
+
+            let decoded = warm_wscode.then(|| {
+                let m = package.lir().unwrap();
+                let artifact = Artifact {
+                    model: ModelImage::compile(m, m.meta.runtime).unwrap(),
+                    live: LiveImage::compile(m).unwrap(),
+                };
+                let bytes = artifact.encode(b"test-key").unwrap();
+                // SAFETY: bytes were encoded from this build's freshly compiled image
+                let image = unsafe { Artifact::decode(&bytes, b"test-key") }.unwrap();
+                assert!(image.matches_module(m));
+                image
+            });
+            let run = JitRun::with_image(&package, &request, || decoded).unwrap();
+            let traced_before = run.model.traced.get().is_some();
+            let (claim, _, _) = run.search_with(&Default::default()).unwrap().into_parts();
+            let traced_after = run.model.traced.get().is_some();
+            let pruned_after = run.model.pruned.get().is_some();
+
+            let report = ready
+                .bind_packed_claim(
+                    &bound,
+                    &package,
+                    claim.clone(),
+                    CompiledRegisters::Unused(ready.prove_unused().unwrap()),
+                    CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                )
+                .and_then(|bound| ready.accept_claim(bound))
+                .and_then(|(searched, verified)| searched.finish(verified))
+                .map(|final_report| final_report.report);
+
+            Ok(SpecOutcome {
+                traced_before,
+                traced_after,
+                pruned_after,
+                claim,
+                report,
+            })
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn passing_jit_check_never_compiles_traced_model() {
+    let tla = "\
+---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 10
+Inv == x < 10
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for warm in [false, true] {
+        let out = run_spec(
+            "Ring",
+            tla,
+            cfg,
+            Default::default(),
+            Default::default(),
+            warm,
+        );
+        assert!(!out.traced_before, "warm={warm}");
+        assert!(
+            !out.traced_after,
+            "warm={warm}: passing check compiled TracedModel"
+        );
+        assert!(
+            !out.pruned_after,
+            "warm={warm}: passing check built pruned decoder"
+        );
+        let report = out.report.expect("passing report");
+        assert_eq!(report.verdict, warpspec_interp::Verdict::Passed);
+        assert_eq!(report.stats.distinct, 10);
+        assert_eq!(report.stats.generated, 11);
+    }
+}
+
+#[test]
+fn failing_jit_checks_lazily_compile_traced_model_and_match_tlc() {
+    use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop as ClaimStop};
+    use warpspec_interp::Verdict;
+
+    // multi-step invariant violation
+    let inv = run_spec(
+        "InvFail",
+        "\
+---- MODULE InvFail ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 10
+Inv == x < 3
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        Default::default(),
+        Default::default(),
+        false,
+    );
+    assert!(!inv.traced_before);
+    assert!(inv.traced_after);
+    let report = inv.report.expect("inv report");
+    assert_eq!(
+        report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = report.trace.expect("inv trace");
+    let states = trace.json["trace"].as_array().unwrap();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[3]["vars"]["x"], 3);
+
+    // multi-step deadlock
+    let dl = run_spec(
+        "Deadlock",
+        "\
+---- MODULE Deadlock ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1
+====
+",
+        "INIT Init\nNEXT Next\n",
+        Default::default(),
+        Default::default(),
+        false,
+    );
+    assert!(!dl.traced_before);
+    assert!(dl.traced_after);
+    let report = dl.report.expect("deadlock report");
+    assert_eq!(report.verdict, Verdict::Deadlock);
+    let trace = report.trace.expect("deadlock trace");
+    let states = trace.json["trace"].as_array().unwrap();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[3]["vars"]["x"], 3);
+
+    // encoding overflow
+    let ovf = run_spec(
+        "Overflow",
+        "\
+---- MODULE Overflow ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+====
+",
+        "INIT Init\nNEXT Next\n",
+        Default::default(),
+        warpspec_gen::pipeline::CompileOptions {
+            int_bits: Some(4),
+            no_auto_widen: true,
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!ovf.traced_before);
+    assert!(ovf.traced_after);
+    assert!(
+        matches!(
+            ovf.claim.outcome(),
+            SearchExit::Stopped(EngineStop {
+                reason: ClaimStop::Encoding { .. },
+                ..
+            })
+        ),
+        "unexpected overflow outcome: {:?}",
+        ovf.claim.outcome()
+    );
+
+    // pruned check failure (CONSTRAINT prunes a state that fails INVARIANT)
+    let pruned = run_spec(
+        "PrunedFail",
+        "\
+---- MODULE PrunedFail ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Keep == x < 3
+Inv == x < 3
+====
+",
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
+        Default::default(),
+        Default::default(),
+        false,
+    );
+    assert!(!pruned.traced_before);
+    assert!(pruned.traced_after);
+    let report = pruned.report.expect("pruned report");
+    assert_eq!(
+        report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = report.trace.expect("pruned trace");
+    let states = trace.json["trace"].as_array().unwrap();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[3]["vars"]["x"], 3);
+    assert_eq!(states[3]["pruned"], true);
+
+    // --continue mode
+    let cont_opts = warpspec_interp::Options {
+        continue_search: true,
+        ..Default::default()
+    };
+    let cont = run_spec(
+        "ContinueFail",
+        "\
+---- MODULE ContinueFail ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 5
+Inv == x < 2
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        cont_opts,
+        Default::default(),
+        false,
+    );
+    assert!(!cont.traced_before);
+    assert!(cont.traced_after);
+    let report = cont.report.expect("continue report");
+    assert_eq!(report.stats.distinct, 5);
+    assert_eq!(report.stats.generated, 6);
+    let Verdict::Continued(failures) = &report.verdict else {
+        panic!("expected Continued verdict, got {:?}", report.verdict);
+    };
+    assert_eq!(failures.len(), 1);
+    let trace = failures[0].trace.as_ref().expect("continue trace");
+    let states = trace.json["trace"].as_array().unwrap();
+    assert_eq!(states.len(), 3);
+    assert_eq!(states[2]["vars"]["x"], 2);
+
+    // liveness lasso
+    let live = run_spec(
+        "Lasso",
+        "\
+---- MODULE Lasso ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Live == <>(x = 5)
+Spec == Init /\\ [][Next]_x
+====
+",
+        "SPECIFICATION Spec\nPROPERTY Live\n",
+        Default::default(),
+        Default::default(),
+        false,
+    );
+    assert!(!live.traced_before);
+    assert!(live.traced_after);
+    let report = live.report.expect("liveness report");
+    assert!(
+        matches!(
+            &report.verdict,
+            Verdict::LivenessViolated { property, lasso }
+                if property == "Live" && lasso.cycle > 0
+        ),
+        "unexpected liveness verdict: {:?}",
+        report.verdict
+    );
+}
+
+#[test]
+fn lazy_traced_compile_error_never_panics_or_passes_silently() {
+    use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
+    use warpspec_lir::ir::{Int, Pass, Ty as IrTy};
+
+    // build a verified module with entry points but no slot functions, so
+    // `TracedModel::compile_with` returns `Err` when triggered lazily
+    let mut builder = ModuleBuilder::new();
+    builder.set_init(1, vec![0], 1);
+    let word = IrTy::Int(Int::U64);
+    let count_ty = IrTy::Int(Int::U32);
+    let state_ty = IrTy::Array(Box::new(word.clone()), 1);
+    builder
+        .func("successors", count_ty.clone(), true, |f| {
+            let s = f.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = f.body();
+            let x = s.get().index(V::u64(0))?;
+            b.sink_generated()?;
+            b.sink_emit(V::array(word.clone(), vec![x])?)?;
+            b.ret(V::u32(1))
+        })
+        .unwrap();
+    builder
+        .func("invariants_hold", count_ty, false, |f| {
+            let _s = f.param("s", state_ty.clone(), Pass::Ref)?;
+            f.body().ret(V::u32(0))
+        })
+        .unwrap();
+    builder
+        .func("fingerprint", word, false, |f| {
+            let s = f.param("s", state_ty, Pass::Ref)?;
+            f.body()
+                .ret(s.get().index(V::u64(0))?.wrapping_add(V::u64(1))?)
+        })
+        .unwrap();
+    let module = verify(builder.finish().unwrap()).unwrap();
+    assert!(module.shape().is_none());
+
+    let layout = Layout::new(
+        1,
+        vec![Var {
+            name: "x".into(),
+            lay: Lay::Leaf {
+                at: Pos {
+                    word: 0,
+                    off: 0,
+                    width: 1,
+                },
+                ty: Ty::Bool,
+            },
+        }],
+        vec!["Next".into()],
+        vec![],
+    )
+    .unwrap();
+    let meta = ModelMeta::new("no_slots", &module, None);
+    let model = JitModel::compile(&module, &meta, layout, None).unwrap();
+    assert!(model.traced.get().is_none());
+
+    let ctx = std::ptr::from_ref(&model).cast_mut().cast();
+    let st = [0u64];
+
+    unsafe extern "C" fn record_ordered(
+        user: *mut c_void,
+        slot: u32,
+        copies: u32,
+        outcome: u32,
+        _code: u32,
+        _site: u64,
+        _cursor: *const u64,
+        _cursor_len: usize,
+        _state: *const u64,
+    ) -> u32 {
+        // SAFETY: test passes a live mutable tuple
+        unsafe { *user.cast::<(u32, u32, u32)>() = (slot, copies, outcome) };
+        1
+    }
+    let mut seen_ordered = (0u32, 1u32, 0u32);
+    // SAFETY: ctx, st, and seen_ordered are valid for the synchronous call
+    let ordered_ret = unsafe {
+        traced_ordered(
+            ctx,
+            st.as_ptr(),
+            record_ordered,
+            std::ptr::from_mut(&mut seen_ordered).cast(),
+        )
+    };
+    assert_eq!(ordered_ret, u32::MAX);
+    assert_eq!(seen_ordered, (u32::MAX, 0, u32::MAX));
+    assert!(model.traced.get().is_some_and(Result::is_err));
+
+    unsafe extern "C" fn fail_traced(_: *mut c_void, _: u32, _: *const u64) {
+        panic!("traced_successors must not emit states on lazy compile failure");
+    }
+    // SAFETY: ctx and st are valid
+    assert_eq!(
+        unsafe { traced_successors(ctx, st.as_ptr(), fail_traced, std::ptr::null_mut()) },
+        1
+    );
+
+    unsafe extern "C" fn fail_pruned(_: *mut c_void, _: u32, _: u32, _: *const u64, _: usize) {
+        panic!("traced_pruned must not emit states on lazy compile failure");
+    }
+    // SAFETY: ctx and st are valid
+    assert_eq!(
+        unsafe { traced_pruned(ctx, st.as_ptr(), fail_pruned, std::ptr::null_mut()) },
+        1
+    );
+
+    // SAFETY: ctx and st are valid
+    assert_eq!(unsafe { overflow_slot(ctx, st.as_ptr()) }, u32::MAX);
+    assert_eq!(unsafe { overflow_fault(ctx, st.as_ptr()) }, 0);
+    assert_eq!(unsafe { overflow_site(ctx, st.as_ptr()) }, 0);
+
+    let mut slot_out = 0u32;
+    // SAFETY: ctx, st, and slot_out are valid
+    assert_eq!(unsafe { overflow_next(ctx, st.as_ptr(), &mut slot_out) }, 1);
+    assert_eq!(slot_out, u32::MAX);
+
+    let visitor = ValueVisitor {
+        int: item,
+        boolean: item,
+        string: item,
+        model_value: item,
+        open: item,
+        field: item,
+        close: count,
+    };
+    let mut calls = 0usize;
+    // SAFETY: ctx, st, visitor, and calls are valid
+    assert_eq!(
+        unsafe {
+            decode_overflow_var(
+                ctx,
+                st.as_ptr(),
+                0,
+                &visitor,
+                std::ptr::from_mut(&mut calls).cast(),
+            )
+        },
+        1
+    );
+    assert_eq!(calls, 0);
+}
