@@ -13,10 +13,10 @@ use warpspec_abi::wire::claim::{
 use super::Discoveries;
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
-use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, named_check, occurrence, raised_atom};
+use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, check_ordered_walk, named_check, occurrence, raised_atom};
 use super::visited::{IndexStop, Visited};
 use crate::check_order::{AtomOn, AtomRaised};
-use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal};
+use crate::generated::{BuildOutcome, Spec, claim_refusal};
 use crate::liveness::claim::Cycle;
 
 /// The successors `parent` generates after its first `listed`, up to a build that raises, with
@@ -35,8 +35,15 @@ pub(crate) fn later_successors<P: Spec>(
         crate::rt::expand_begin();
     }
     let mut met = 0u64;
+    let mut built = 0u64;
+    let mut bad: Option<&'static str> = None;
     let mut later: Vec<(P::St, bool)> = Vec::new();
-    P::ordered_builds(parent, &mut |b| {
+    let walked = P::ordered_builds(parent, &mut |b| {
+        if b.copies == 0 {
+            bad = Some("malformed original build evidence");
+            return true;
+        }
+        built = built.saturating_add(u64::from(b.copies));
         let kept = match b.outcome {
             BuildOutcome::Kept => true,
             BuildOutcome::Pruned { .. } => false,
@@ -50,6 +57,12 @@ pub(crate) fn later_successors<P: Spec>(
         }
         false
     });
+    if let Some(why) = bad {
+        bail!("checker error: {why}");
+    }
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} collecting later successors");
+    }
     let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
     if !keep_all {
         return later
@@ -115,6 +128,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut emissions = Vec::new();
+    let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
     let walked = lineage::at_replay_level::<P, _>(level, || {
         P::ordered_builds(state, &mut |b| {
@@ -122,6 +136,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
                 bad = Some("malformed original build evidence");
                 return true;
             }
+            built = built.saturating_add(u64::from(b.copies));
             let Some(action) = meta
                 .tlc_action_ids
                 .get(b.slot as usize)
@@ -158,8 +173,8 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
     if let Some(why) = bad {
         bail!("checker error: {why}");
     }
-    if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-        bail!("checker error: missing original build evidence replaying final row");
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} replaying final row");
     }
     Ok(emissions)
 }
@@ -189,6 +204,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut found: Option<Edge> = None;
+    let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
     let walked = lineage::at_replay_level::<P, _>(level, || {
         P::ordered_builds(from, &mut |b| {
@@ -196,6 +212,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
                 bad = Some("malformed original build evidence");
                 return true;
             }
+            built = built.saturating_add(u64::from(b.copies));
             let Some(action) = meta
                 .tlc_action_ids
                 .get(b.slot as usize)
@@ -235,8 +252,8 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
     if let Some(why) = bad {
         bail!("checker error: {why}");
     }
-    if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-        bail!("checker error: missing original build evidence rebuilding temporal edge");
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} rebuilding temporal edge");
     }
     if found.is_some() {
         return Ok(found);
@@ -454,4 +471,240 @@ pub(crate) fn lasso_from_lineage<P: Spec>(
         close_to: cycle.close as u64,
         acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Storage;
+    use crate::generated::{
+        GenSink, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
+        SpecMeta,
+    };
+    use crate::search::visited::Numbering;
+
+    const fn empty_live() -> LiveMeta {
+        LiveMeta {
+            on: false,
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: &[],
+            fair: &[],
+            init: &[],
+            action: &[],
+            checks: &[],
+            tableau: None,
+            solutions: &[],
+            safety_sinks: &[],
+        }
+    }
+
+    /// Minimal spec whose `ordered_builds` ends according to `WALK_MODE`:
+    /// - `0`: valid walk with 2 kept builds (1st listed, 2nd later)
+    /// - `1`: `OrderedWalk::Malformed`
+    /// - `2`: `OrderedWalk::Missing`
+    /// - `3`: saturated `OrderedWalk::Walked(u32::MAX)`
+    /// - `4`: valid early stop on `BuildOutcome::Failed` after a later successor
+    struct LaterModel<const WALK_MODE: u8>;
+
+    impl<const WALK_MODE: u8> Spec for LaterModel<WALK_MODE> {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "later_model",
+                code: ModelCode::Generated(b"later_model"),
+                check_deadlock: true,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: empty_live(),
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
+            0
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned")
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned")
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned")
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned")
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            bail!("no overflow")
+        }
+
+        fn ordered_builds(
+            _: &Self::St,
+            visit: &mut dyn FnMut(crate::generated::OrderedBuild<'_, Self::St>) -> bool,
+        ) -> OrderedWalk {
+            match WALK_MODE {
+                0 => {
+                    let s1 = [1];
+                    let s2 = [2];
+                    let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &s1 });
+                    let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[1], outcome: BuildOutcome::Kept, state: &s2 });
+                    OrderedWalk::Walked(2)
+                }
+                1 => OrderedWalk::Malformed,
+                2 => OrderedWalk::Missing,
+                3 => {
+                    let s1 = [1];
+                    let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &s1 });
+                    OrderedWalk::Walked(u32::MAX)
+                }
+                4 => {
+                    let s1 = [1];
+                    let s2 = [2];
+                    let s3 = [3];
+                    let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &s1 });
+                    let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[1], outcome: BuildOutcome::Kept, state: &s2 });
+                    let stopped = visit(OrderedBuild {
+                        slot: 0,
+                        copies: 1,
+                        cursor: &[2],
+                        outcome: BuildOutcome::Failed { fault: 0, site: 1 },
+                        state: &s3,
+                    });
+                    assert!(stopped);
+                    OrderedWalk::Walked(3)
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn later_successors_rejects_malformed_and_missing_walks() {
+        let storage = Storage::default();
+
+        let states0 = Discovered::<LaterModel<0>>::new(None).unwrap();
+        let table0 = Visited::new::<LaterModel<0>>(&storage, Numbering::KeysAlone).unwrap();
+        let ok = later_successors::<LaterModel<0>>(&states0, &table0, &[0], 1, false).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].state, vec![2]);
+
+        let states4 = Discovered::<LaterModel<4>>::new(None).unwrap();
+        let table4 = Visited::new::<LaterModel<4>>(&storage, Numbering::KeysAlone).unwrap();
+        let stopped = later_successors::<LaterModel<4>>(&states4, &table4, &[0], 1, false).unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].state, vec![2]);
+
+        let states1 = Discovered::<LaterModel<1>>::new(None).unwrap();
+        let table1 = Visited::new::<LaterModel<1>>(&storage, Numbering::KeysAlone).unwrap();
+        let err_malformed = later_successors::<LaterModel<1>>(&states1, &table1, &[0], 1, false).unwrap_err();
+        assert!(format!("{err_malformed:#}").contains("malformed"), "{err_malformed:#}");
+
+        let states2 = Discovered::<LaterModel<2>>::new(None).unwrap();
+        let table2 = Visited::new::<LaterModel<2>>(&storage, Numbering::KeysAlone).unwrap();
+        let err_missing = later_successors::<LaterModel<2>>(&states2, &table2, &[0], 1, false).unwrap_err();
+        assert!(format!("{err_missing:#}").contains("missing"), "{err_missing:#}");
+
+        let states3 = Discovered::<LaterModel<3>>::new(None).unwrap();
+        let table3 = Visited::new::<LaterModel<3>>(&storage, Numbering::KeysAlone).unwrap();
+        let err_sat = later_successors::<LaterModel<3>>(&states3, &table3, &[0], 1, false).unwrap_err();
+        assert!(format!("{err_sat:#}").contains("missing"), "{err_sat:#}");
+    }
 }

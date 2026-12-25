@@ -747,8 +747,14 @@ const MIN_WALKS: u64 = 64;
 const MAX_WALKS: u64 = 4096;
 /// Walks between progress reports on a single worker so deep runs stay responsive
 const PROGRESS_WALKS: u64 = 256;
-/// Walks one worker claims at a time from the shared batch cursor
+/// Maximum walks one worker claims at a time from the shared batch cursor
 const GRAIN: usize = 32;
+
+/// Per-batch chunk size: scales down from [`GRAIN`] on short batches so every worker gets at
+/// least one chunk whenever `batch_len >= workers`
+fn batch_grain(batch_len: usize, workers: usize) -> usize {
+    (batch_len / workers.max(1)).clamp(1, GRAIN)
+}
 
 /// Consume workers' results in behavior order, including only the first failing prefix
 pub(crate) fn search<P: Spec>(
@@ -838,7 +844,8 @@ pub(crate) fn search<P: Spec>(
             let each = workers as u64 * walks_per_worker;
             let limit = end.min(start.saturating_add(each));
             let batch_len = (limit - start) as usize;
-            let n_chunks = batch_len.div_ceil(GRAIN);
+            let grain = batch_grain(batch_len, workers);
+            let n_chunks = batch_len.div_ceil(grain);
             if chunks.len() < n_chunks {
                 chunks.resize_with(n_chunks, ChunkSlot::new);
             }
@@ -858,11 +865,11 @@ pub(crate) fn search<P: Spec>(
                     if c >= n_chunks {
                         return;
                     }
-                    let from = c * GRAIN;
+                    let from = c * grain;
                     if from >= cut.load(Ordering::Relaxed) {
                         return;
                     }
-                    let to = batch_len.min(from + GRAIN);
+                    let to = batch_len.min(from + grain);
                     let mut chunk_gen = 0u64;
                     let mut chunk_comp = 0u64;
                     let mut chunk_max = 0u64;
@@ -934,8 +941,8 @@ pub(crate) fn search<P: Spec>(
                             .ok_or_else(|| eyre!("simulation depth overflow"))?;
                         continue;
                     }
-                    let from = c * GRAIN;
-                    let to = batch_len.min(from + GRAIN);
+                    let from = c * grain;
+                    let to = batch_len.min(from + grain);
                     for i in from..to {
                         let id = start + i as u64;
                         match behavior_lean::<P>(id, w, mode, deadlock, scratch) {
@@ -1229,6 +1236,39 @@ mod tests {
         for workers in [4u32, 8] {
             let par = search::<SimModel<14>>(&walk_req(5000, 40, workers), CheckMode::Simulate, true).unwrap();
             assert_eq!(par, one, "late failure workers={workers}");
+        }
+    }
+
+    #[test]
+    fn short_simulation_batches_split_across_workers_and_match_single_worker() {
+        // 32 walks across 16 workers splits into 16 chunks of 2 walks instead of 1 chunk of 32
+        assert_eq!(batch_grain(32, 16), 2);
+        assert_eq!(32usize.div_ceil(batch_grain(32, 16)), 16);
+        assert_eq!(batch_grain(4, 4), 1);
+        assert_eq!(batch_grain(16, 4), 4);
+        assert_eq!(16usize.div_ceil(batch_grain(16, 4)), 4);
+        assert_eq!(batch_grain(5, 4), 1);
+        assert_eq!(5usize.div_ceil(batch_grain(5, 4)), 5);
+        assert_eq!(batch_grain(3, 8), 1);
+        assert_eq!(batch_grain(1024, 16), GRAIN);
+
+        for requested in [4u64, 5, 16, 32] {
+            let one = search::<SimModel<0>>(&walk_req(requested, 30, 1), CheckMode::Simulate, true).unwrap();
+            for workers in [4u32, 8] {
+                let par = search::<SimModel<0>>(&walk_req(requested, 30, workers), CheckMode::Simulate, true).unwrap();
+                assert_eq!(par, one, "pass requested={requested} workers={workers}");
+            }
+        }
+
+        // Failure inside a short batch (16 walks, 4 workers) must replay identically to 1 worker
+        let one_fail = search::<SimModel<4>>(&walk_req(16, 30, 1), CheckMode::Simulate, true).unwrap();
+        assert!(
+            matches!(one_fail, SearchExit::Simulate(SimulationExit { end: WalkEnd::Failure { .. }, .. })),
+            "expected a failure within 16 walks, got {one_fail:?}"
+        );
+        for workers in [4u32, 8] {
+            let par_fail = search::<SimModel<4>>(&walk_req(16, 30, workers), CheckMode::Simulate, true).unwrap();
+            assert_eq!(par_fail, one_fail, "fail workers={workers}");
         }
     }
 }

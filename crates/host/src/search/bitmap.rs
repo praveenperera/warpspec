@@ -52,10 +52,28 @@ pub(super) fn eligible(
         && storage.spill.is_none()
 }
 
-/// States a worker claims at a time during a wide level
-const CHUNK: usize = 256;
-/// Minimum level width to wake the worker pool; narrower levels run on the calling thread
-const PARALLEL_MIN: usize = 512;
+/// Maximum states a worker claims at a time during a wide level
+const MAX_CHUNK: usize = 256;
+/// Level width at or above which low-fanout levels still parallelize
+const PARALLEL_MIN_ROWS: usize = 512;
+/// Minimum estimated successors (`states * fanout`) to parallelize narrower levels, matching `span.rs`
+const PARALLEL_WORK_MIN: usize = 1 << 11;
+/// Target estimated successors per chunk so dense levels balance cleanly across workers
+const CHUNK_WORK: usize = 1 << 11;
+
+/// Per-chunk row count when a level has enough states or estimated work to parallelize, or
+/// `None` when it should run serially on the calling thread
+fn parallel_chunk_rows(level_len: usize, fanout: usize, workers: usize) -> Option<usize> {
+    let fanout = fanout.max(1);
+    let work = level_len.saturating_mul(fanout);
+    if workers <= 1 || level_len <= 1 || (level_len < PARALLEL_MIN_ROWS && work < PARALLEL_WORK_MIN) {
+        return None;
+    }
+    let by_work = (CHUNK_WORK / fanout).max(1);
+    let by_workers = (level_len / workers.saturating_mul(2).max(1)).max(1);
+    let floor = (level_len / workers.saturating_mul(64).max(1)).clamp(1, MAX_CHUNK);
+    Some(by_work.min(by_workers).max(floor).clamp(1, MAX_CHUNK))
+}
 
 /// Completed totals from a passing fast bitmap BFS
 pub(super) struct FastTotals {
@@ -202,6 +220,7 @@ pub(super) fn run<P: Spec>(
     mut widest: u64,
     remaining_in_level: Vec<P::St>,
     seeded_next_level: Vec<P::St>,
+    mut fanout: usize,
     checks: Checks,
     _: Quiet,
 ) -> Result<Option<FastTotals>> {
@@ -213,6 +232,7 @@ pub(super) fn run<P: Spec>(
         (0..workers).map(|_| Mutex::new(Shard::new(step_words))).collect();
     let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
     let aborted = AtomicBool::new(false);
+    let mut expanded_rows = dequeued.max(1);
 
     // seed level 1 remainder and level 2 states already discovered by row 0
     if !remaining_in_level.is_empty() {
@@ -258,21 +278,12 @@ pub(super) fn run<P: Spec>(
             s.inserted = 0;
         }
 
-        if workers == 1 || level_len < PARALLEL_MIN {
-            let shard = out_shards[0].get_mut().unwrap_or_else(PoisonError::into_inner);
-            for src in &cur_shards {
-                if !src.is_empty()
-                    && !expand_slice::<P>(src, bitmap, shard, checks, has_invariants, &aborted)
-                {
-                    return Ok(None);
-                }
-            }
-        } else {
+        if let Some(chunk_rows) = parallel_chunk_rows(level_len, fanout, workers) {
             chunks.clear();
             for (si, src) in cur_shards.iter().enumerate() {
                 let mut at = 0;
                 while at < src.len() {
-                    let end = (at + CHUNK).min(src.len());
+                    let end = (at + chunk_rows).min(src.len());
                     chunks.push((si, at, end));
                     at = end;
                 }
@@ -306,6 +317,15 @@ pub(super) fn run<P: Spec>(
             });
             if aborted.load(Ordering::Relaxed) {
                 return Ok(None);
+            }
+        } else {
+            let shard = out_shards[0].get_mut().unwrap_or_else(PoisonError::into_inner);
+            for src in &cur_shards {
+                if !src.is_empty()
+                    && !expand_slice::<P>(src, bitmap, shard, checks, has_invariants, &aborted)
+                {
+                    return Ok(None);
+                }
             }
         }
 
@@ -346,6 +366,10 @@ pub(super) fn run<P: Spec>(
         };
         totals = next_totals;
         kept_total = next_kept;
+        expanded_rows = expanded_rows.saturating_add(level_len as u64);
+        fanout = (totals.generated.saturating_sub(prefix.emitted) / expanded_rows)
+            .saturating_add(1)
+            .min(usize::MAX as u64) as usize;
 
         if totals.queue == 0 {
             break;
@@ -405,6 +429,8 @@ mod tests {
     /// - `MODE = 1`: invariant violation at state 700
     /// - `MODE = 2`: deadlock at state 650
     /// - `MODE = 3`: action property violation on transition `600 -> 601`
+    /// - `MODE = 4`: passing dense small-row graph (levels of 100 states < 512, 50 successors each)
+    /// - `MODE = 5`: dense small-row graph with invariant violation at state 275
     struct DenseModel<const MODE: u8>;
 
     impl<const MODE: u8> DenseModel<MODE> {
@@ -415,7 +441,7 @@ mod tests {
                         (1..=600).collect()
                     } else if x <= 600 {
                         let a = 600 + x;
-                        let b = if x + 1 <= 600 { x + 1 } else { 1 };
+                        let b = if x < 600 { x + 1 } else { 1 };
                         vec![a, b]
                     } else if x < 1499 {
                         vec![x + 1]
@@ -432,6 +458,33 @@ mod tests {
                         vec![600 + x]
                     } else {
                         vec![0]
+                    }
+                }
+                4 | 5 => {
+                    if x == 0 {
+                        (1..=100).collect()
+                    } else if x <= 100 {
+                        // 50 successors per row: 1 new state in level 2 (101..=200) plus 49
+                        // cross-edges so level_len = 100 (< 512) has work = 5,000 >= 2,048
+                        let mut out = Vec::with_capacity(50);
+                        out.push(100 + x);
+                        for k in 1..50 {
+                            out.push(((x + k - 1) % 100) + 1);
+                        }
+                        out
+                    } else if x <= 200 {
+                        let mut out = Vec::with_capacity(50);
+                        out.push(100 + x);
+                        for k in 1..50 {
+                            out.push(100 + ((x + k - 1) % 100) + 1);
+                        }
+                        out
+                    } else {
+                        let mut out = Vec::with_capacity(50);
+                        for k in 0..50 {
+                            out.push(((x + k) % 100) + 1);
+                        }
+                        out
                     }
                 }
                 _ => unreachable!(),
@@ -498,11 +551,26 @@ mod tests {
                 },
                 ..PASS
             };
+            static SMALL_PASS: SpecMeta = SpecMeta {
+                name: "dense_small_pass",
+                code: ModelCode::Generated(b"dense_small_pass"),
+                live: empty_live(),
+                ..PASS
+            };
+            static SMALL_INV: SpecMeta = SpecMeta {
+                name: "dense_small_inv",
+                code: ModelCode::Generated(b"dense_small_inv"),
+                invariant_names: &["Safe"],
+                live: empty_live(),
+                ..PASS
+            };
             match MODE {
                 0 => &PASS,
                 1 => &INV,
                 2 => &DEADLOCK,
                 3 => &ACT,
+                4 => &SMALL_PASS,
+                5 => &SMALL_INV,
                 _ => unreachable!(),
             }
         }
@@ -526,7 +594,7 @@ mod tests {
         }
 
         fn invariants_hold(s: &Self::St) -> u32 {
-            u32::from(MODE == 1 && s[0] == 700)
+            u32::from((MODE == 1 && s[0] == 700) || (MODE == 5 && s[0] == 275))
         }
 
         fn fingerprint(s: &Self::St) -> u64 {
@@ -711,5 +779,44 @@ mod tests {
         };
         assert_eq!(run_model::<0>(&spilled), ref_pass, "spilled pass");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dense_small_row_levels_parallelize_and_match_exact_bfs() {
+        // sparse narrow level stays serial; dense small-row level parallelizes across all workers
+        assert_eq!(parallel_chunk_rows(400, 2, 8), None);
+        assert_eq!(parallel_chunk_rows(400, 50, 1), None);
+        let dense_chunk = parallel_chunk_rows(400, 50, 16).expect("dense 400-row level parallelizes");
+        assert!(400usize.div_ceil(dense_chunk) >= 16, "chunk={dense_chunk}");
+        let mid_chunk = parallel_chunk_rows(600, 4, 8).expect("600-row level parallelizes");
+        assert!(600usize.div_ceil(mid_chunk) >= 8, "chunk={mid_chunk}");
+        let mid_low_fanout = parallel_chunk_rows(600, 2, 8).expect("600-row fanout=2 level still parallelizes");
+        assert!(600usize.div_ceil(mid_low_fanout) >= 8, "chunk={mid_low_fanout}");
+        let wide_root_chunk = parallel_chunk_rows(1_000_000, 1_000_001, 16)
+            .expect("wide first-step level stays parallel without collapsing to 1-row chunks");
+        assert_eq!(wide_root_chunk, MAX_CHUNK, "wide root must not collapse to 1-row chunks");
+        assert_eq!(parallel_chunk_rows(100_000, 2, 8), Some(MAX_CHUNK));
+
+        // 100 states per level (< 512) with fanout 50 triggers parallel chunks on workers > 1
+        let small_chunk = parallel_chunk_rows(100, 50, 4).expect("100-row dense level parallelizes");
+        assert!(100usize.div_ceil(small_chunk) >= 4, "chunk={small_chunk}");
+
+        let ref_pass = run_model::<4>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(
+            matches!(ref_pass, SearchExit::Bfs(BfsExit::Finished { totals, .. }) if totals.distinct == 301 && totals.diameter == 4),
+            "unexpected dense small-row pass: {ref_pass:?}"
+        );
+        let ref_inv = run_model::<5>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_inv, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+
+        for workers in [1usize, 2, 4] {
+            let auto = Storage {
+                table: StorageTable::Automatic,
+                workers: NonZeroUsize::new(workers),
+                ..Default::default()
+            };
+            assert_eq!(run_model::<4>(&auto), ref_pass, "dense small pass workers={workers}");
+            assert_eq!(run_model::<5>(&auto), ref_inv, "dense small inv workers={workers}");
+        }
     }
 }

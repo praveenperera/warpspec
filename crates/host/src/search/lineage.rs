@@ -12,10 +12,10 @@ use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{Occurrence, PathStep};
 use warpspec_store::spill::{Config, Pages};
 
-use super::row::{ACTIONS_OUT_OF_ORDER, occurrence};
+use super::row::{ACTIONS_OUT_OF_ORDER, check_ordered_walk, occurrence};
 use super::visited::Visited;
 use crate::checkpoint::{Loaded, Out};
-use crate::generated::{BuildOutcome, OrderedWalk, Spec};
+use crate::generated::{BuildOutcome, Spec};
 
 /// Discoveries per compressed block
 const BLOCK_ENTRIES: u16 = 1024;
@@ -568,8 +568,8 @@ fn replay_step<P: Spec>(
     if let Some(why) = bad {
         bail!("checker error: {why}");
     }
-    if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-        bail!("checker error: missing original build evidence during lineage replay");
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} during lineage replay");
     }
     let (occ, next_state) = found.ok_or_else(|| {
         eyre!("checker error: lineage replay level {level} kept ordinal {target_kept} was not produced")
@@ -682,7 +682,7 @@ fn verify_visited<P: Spec>(visited: &Visited, state: &P::St, expected_id: u64, w
 mod tests {
     use super::*;
     use crate::Storage;
-    use crate::generated::{GenSink, InitReplay, LiveMeta, ModelCode, Narrow, OrderedBuild, OverflowAction, SpecMeta};
+    use crate::generated::{GenSink, InitReplay, LiveMeta, ModelCode, Narrow, OrderedBuild, OrderedWalk, OverflowAction, SpecMeta};
     use crate::search::visited::Numbering;
     use crate::storage::Table;
     use crate::trace::PrunedChecks;

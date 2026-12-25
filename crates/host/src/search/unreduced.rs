@@ -13,10 +13,11 @@ use warpspec_abi::wire::claim::Lasso;
 use super::evidence::lasso_from_lineage;
 use super::frontier::Discovered;
 use super::lineage::Lineage;
+use super::row::check_ordered_walk;
 use super::visited::{Admitted, IndexStop, Numbering, Visited};
 use crate::Storage;
 use crate::check_order::Item;
-use crate::generated::{BuildOutcome, OrderedWalk, Spec};
+use crate::generated::{BuildOutcome, Spec};
 use crate::init_order::{ClaimRoot, claim_roots};
 use crate::liveness::claim::{Generated, Next, Recorder};
 
@@ -118,6 +119,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         kept.clear();
         table.start_row(states.len());
         let mut row_kept = 0u64;
+        let mut built = 0u64;
         let mut build_failed: Option<&'static str> = None;
         let mut storage_stop: Option<IndexStop> = None;
         let mut host_err: Option<color_eyre::eyre::Report> = None;
@@ -127,6 +129,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
                 build_failed = Some("malformed build evidence");
                 return true;
             }
+            built = built.saturating_add(u64::from(b.copies));
             match b.outcome {
                 BuildOutcome::Kept => {
                     for _ in 0..b.copies {
@@ -204,8 +207,8 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         if let Some(why) = build_failed {
             return Err(unreduced_stop(why));
         }
-        if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-            bail!("checker error: missing original build evidence in unreduced liveness");
+        if let Err(why) = check_ordered_walk(walked, built) {
+            bail!("checker error: {why} in unreduced liveness");
         }
 
         let initial = (index as u64) < init_count;
@@ -226,5 +229,205 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
             let lasso = lasso_from_lineage::<P>(&lineage, &table, meta.live.checks[cycle.check].0, &cycle)?;
             Ok(Outcome::Lasso { lasso, stats })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated::{
+        GenSink, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
+        SpecMeta,
+    };
+
+    const fn live_meta() -> LiveMeta {
+        LiveMeta {
+            on: true,
+            state_atoms: 1,
+            step_atoms: 0,
+            atom_names: &["A"],
+            fair: &[],
+            init: &[],
+            action: &[],
+            checks: &[("Live", &[], &[])],
+            tableau: None,
+            solutions: &[],
+            safety_sinks: &[],
+        }
+    }
+
+    /// Minimal spec for testing `unreduced::check` walk validation:
+    /// - `MODE = 0`: truncated walk (emits 1 build, returns `OrderedWalk::Walked(0)`)
+    /// - `MODE = 1`: saturated walk (emits 1 build, returns `OrderedWalk::Walked(u32::MAX)`)
+    struct BadWalkSpec<const MODE: u8>;
+
+    impl<const MODE: u8> Spec for BadWalkSpec<MODE> {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "bad_walk_unreduced",
+                code: ModelCode::Generated(b"bad_walk_unreduced"),
+                check_deadlock: true,
+                symmetry: true,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: live_meta(),
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
+            0
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned")
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned")
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned")
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned")
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            bail!("no overflow")
+        }
+
+        fn ordered_builds(
+            s: &Self::St,
+            visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool,
+        ) -> OrderedWalk {
+            let _ = visit(OrderedBuild {
+                slot: 0,
+                copies: 1,
+                cursor: &[0],
+                outcome: BuildOutcome::Kept,
+                state: s,
+            });
+            match MODE {
+                0 => OrderedWalk::Walked(0),
+                1 => OrderedWalk::Walked(u32::MAX),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn unreduced_check_rejects_truncated_and_saturated_walks() {
+        let storage = Storage::default();
+        let err_trunc = match check::<BadWalkSpec<0>>(&storage) {
+            Err(e) => e,
+            Ok(_) => panic!("expected truncated walk error"),
+        };
+        assert!(format!("{err_trunc:#}").contains("missing original build evidence"), "{err_trunc:#}");
+
+        let err_sat = match check::<BadWalkSpec<1>>(&storage) {
+            Err(e) => e,
+            Ok(_) => panic!("expected saturated walk error"),
+        };
+        assert!(format!("{err_sat:#}").contains("missing original build evidence"), "{err_sat:#}");
+
+        assert_eq!(check_ordered_walk(OrderedWalk::Walked(2), 2), Ok(()));
+        assert!(check_ordered_walk(OrderedWalk::Walked(1), 2).is_err());
+        assert!(check_ordered_walk(OrderedWalk::Walked(u32::MAX), u64::from(u32::MAX)).is_err());
+        assert!(check_ordered_walk(OrderedWalk::Missing, 0).is_err());
+        assert!(check_ordered_walk(OrderedWalk::Malformed, 0).is_err());
     }
 }

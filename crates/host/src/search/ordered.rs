@@ -227,6 +227,7 @@ impl<P: Spec> Search<'_, P> {
                 fast_bitmap_tried = true;
                 let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
                 let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
+                let fanout = ((cursor.totals.generated - prefix.emitted) / expanded as u64 + 1) as usize;
                 if let Some(done) = bitmap::run::<P>(
                     pool,
                     bits,
@@ -239,6 +240,7 @@ impl<P: Spec> Search<'_, P> {
                     self.seen.tally.widest,
                     remaining,
                     seeded,
+                    fanout,
                     checks,
                     quiet,
                 )? {

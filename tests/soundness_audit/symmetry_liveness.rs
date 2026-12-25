@@ -29,20 +29,21 @@ struct Run {
     back_to: Value,
 }
 
-fn check(spec: &str, cfg: &str, backend: &str) -> (Run, Value) {
+fn check_with(spec: &str, cfg: &str, backend: &str, threads: &str, extra: &[&str]) -> (Run, Value) {
     let tla = repo().join(format!("specs/regress/{spec}.tla"));
     let conf = repo().join(format!("specs/regress/{cfg}.cfg"));
-    let args = [
+    let mut args = vec![
         "check",
         arg(&tla),
         arg(&conf),
         "--cpu",
         "--threads",
-        "1",
+        threads,
         "--cpu-backend",
         backend,
         "--json",
     ];
+    args.extend_from_slice(extra);
     let out = run(&args);
     let v = json(&out);
     let end = match (out.status.code(), v["result"].as_str()) {
@@ -64,6 +65,10 @@ fn check(spec: &str, cfg: &str, backend: &str) -> (Run, Value) {
         back_to: v["lasso_trace"]["back_to"]["action"].clone(),
     };
     (r, v)
+}
+
+fn check(spec: &str, cfg: &str, backend: &str) -> (Run, Value) {
+    check_with(spec, cfg, backend, "1", &[])
 }
 
 /// Verdict without symmetry, counts from the reduced safety search
@@ -306,6 +311,78 @@ fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
                 !msg.contains("invalid search claim"),
                 "{mode} {label}: unexpected claim failure: {v}"
             );
+        }
+    }
+}
+
+/// Representative passing and violated SYMMETRY liveness cases reused across JIT storage and
+/// parallelism modes
+const JIT_MATRIX_CASES: [(&str, &str, End); 6] = [
+    ("SymLive", "SymLiveLive", End::Holds((9, 17, 6))),
+    (
+        "SymLive",
+        "SymLiveFail",
+        End::Violated("NeverAllDone", (9, 17, 6)),
+    ),
+    ("SymMutex", "SymMutexWFSome", End::Holds((21, 55, 11))),
+    (
+        "SymMutex",
+        "SymMutexWFStarve",
+        End::Violated("Starve", (21, 55, 11)),
+    ),
+    ("SymEdges", "SymEdges", End::Violated("Prop", (2, 5, 2))),
+    ("SymTwist", "SymTwist", End::Violated("Prop", (3, 5, 3))),
+];
+
+/// Compiled JIT SYMMETRY liveness matches the single-thread reference under multi-threading,
+/// 128-bit fingerprints, and real disk spilling
+#[test]
+fn jit_symmetry_liveness_matches_reference_across_threads_fp128_and_spill() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spill_dir = dir.path().join("spill");
+    std::fs::create_dir_all(&spill_dir).expect("create spill dir");
+    let spill_arg = arg(&spill_dir);
+
+    for (spec, cfg, want) in JIT_MATRIX_CASES {
+        let (reference, ref_v) = check(spec, cfg, "interp");
+        assert_eq!(reference.end, Some(want.parts()), "{cfg} interp: {ref_v}");
+        assert_eq!(
+            reference.lasso.is_empty(),
+            matches!(want, End::Holds(_)),
+            "{cfg} interp: {ref_v}"
+        );
+
+        let configs: [(&str, &str, &[&str], &str); 4] = [
+            ("threads=4", "4", &[], "narrow"),
+            ("fp128", "1", &["--fp128"], "wide"),
+            ("threads=4 fp128", "4", &["--fp128"], "wide"),
+            (
+                "threads=4 spill",
+                "4",
+                &["--spill", spill_arg, "--spill-ram", "0"],
+                "spill",
+            ),
+        ];
+
+        for (label, threads, extra, expected_index_kind) in configs {
+            let (r, v) = check_with(spec, cfg, "jit", threads, extra);
+            assert_eq!(r.end, Some(want.parts()), "{cfg} ({label}): {v}");
+            assert_eq!(r.lasso, reference.lasso, "{cfg} ({label}): {v}");
+            assert_eq!(r.back_to, reference.back_to, "{cfg} ({label}): {v}");
+            assert_eq!(
+                v["runner"]["index"]["kind"], expected_index_kind,
+                "{cfg} ({label}): unexpected index kind in {v}"
+            );
+            if extra.contains(&"--spill") {
+                assert_eq!(
+                    std::fs::read_dir(&spill_dir)
+                        .expect("read spill dir")
+                        .count(),
+                    0,
+                    "{cfg} ({label}): spill files left behind in {}",
+                    spill_dir.display()
+                );
+            }
         }
     }
 }
