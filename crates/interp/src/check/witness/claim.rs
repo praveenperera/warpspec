@@ -922,8 +922,8 @@ impl WireReplay {
         check(
             fault.site == site && actual_raised == Some(fault.raised),
             || WitnessMismatch::ViewFaultMismatch {
-                expected_site: site,
-                actual_site: fault.site,
+                expected_site: fault.site,
+                actual_site: site,
                 expected_raised: fault.raised,
                 actual_raised,
             },

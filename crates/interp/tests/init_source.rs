@@ -126,9 +126,10 @@ fn built_interval_and_string_domain_functions_stay_unsourced() {
 
 #[test]
 fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
-    // Each of the first four cases throws FingerprintException in TLC (counting past the failing
-    // state to 2 generated) because a tuple or set inside the function or operand carries a
-    // source; the last case stays conservatively refused for unbuilt FcnLambdaValue domains
+    // Each case except UnbuiltFcnLambdaEq throws FingerprintException in TLC (counting past the
+    // failing state to 2 generated) because a tuple, set, unsortable function key, or cached
+    // lazy lambda domain carries a source; UnbuiltFcnLambdaEq stays conservatively refused for
+    // unbuilt FcnLambdaValue domains
     let cases = [
         (
             "FunExceptBadRhs",
@@ -153,6 +154,26 @@ fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
         (
             "UnbuiltFcnLambdaEq",
             "---- MODULE UnbuiltFcnLambdaEq ----\nEXTENDS Integers\nVARIABLE f, x\nInit == f = [s \\in SUBSET {1} |-> 0] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f = 1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "UnsortableFunEq",
+            "---- MODULE UnsortableFunEq ----\nEXTENDS Integers, TLC\nVARIABLE f, x\nInit == f = [i \\in {5, 6} |-> 0] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f = (([a |-> x] :> 0) @@ (<<1, 2>> :> 0))\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "UnsortableFunAppKey",
+            "---- MODULE UnsortableFunAppKey ----\nEXTENDS Integers, TLC\nVARIABLE f, x\nInit == f = [i \\in {5, 6} |-> 0] /\\ x \\in {0, 1}\nNext == UNCHANGED <<f, x>>\nInv == f[(([a |-> x] :> 0) @@ (<<1, 2>> :> 0))] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "CachedLazyLetExcept",
+            "---- MODULE CachedLazyLetExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nInv == LET g == [i \\in {0} |-> x] IN g[0] = x /\\ [g EXCEPT ![\"a\"] = 2] = g\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "CachedLazyArgExcept",
+            "---- MODULE CachedLazyArgExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nOp(g) == g[0] = x /\\ [g EXCEPT ![\"a\"] = 2] = g\nInv == Op([i \\in {0} |-> x])\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         ),
     ];

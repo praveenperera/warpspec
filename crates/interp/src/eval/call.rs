@@ -45,6 +45,7 @@ impl<'p> Machine<'p> {
                         env: lenv,
                         state,
                     }) => {
+                        self.note_materialized_lazy_lambda();
                         let v =
                             self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                         memo.put(cx, &v);
@@ -73,6 +74,7 @@ impl<'p> Machine<'p> {
                             env: lenv,
                             state,
                         }) => {
+                            self.note_materialized_lazy_lambda();
                             let v =
                                 self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                             memo.put(cx, &v);

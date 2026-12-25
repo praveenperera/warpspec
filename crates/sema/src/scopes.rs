@@ -536,24 +536,36 @@ pub fn sany_levels(checked: &warpspec_syntax::Checked) -> HashMap<(String, Strin
 }
 
 /// Whether `module` or any module it transitively `EXTENDS` declares a `CONSTANT` or `VARIABLE`
-/// (matching SANY's `!ModuleNode.isParameterFree()`)
-pub fn parameterized(sources: &HashMap<String, Result<Module, String>>, module: &str) -> bool {
+/// (matching SANY's `!ModuleNode.isParameterFree()`), resolving module names through `lookup`
+pub fn parameterized_with<'a>(
+    mut lookup: impl FnMut(&str) -> Option<&'a Module>,
+    module: &str,
+) -> bool {
     fn has_params<'a>(
-        sources: &'a HashMap<String, Result<Module, String>>,
+        lookup: &mut impl FnMut(&str) -> Option<&'a Module>,
         module: &str,
-        seen: &mut HashSet<&'a str>,
+        seen: &mut HashSet<String>,
     ) -> bool {
-        let Some((key, Ok(m))) = sources.get_key_value(module) else {
-            return false;
-        };
-        if !seen.insert(key.as_str()) {
+        if !seen.insert(module.to_string()) {
             return false;
         }
+        let Some(m) = lookup(module) else {
+            return false;
+        };
         !m.constants.is_empty()
             || !m.variables.is_empty()
-            || m.extends.iter().any(|e| has_params(sources, e, seen))
+            || m.extends.iter().any(|e| has_params(lookup, e, seen))
     }
-    has_params(sources, module, &mut HashSet::new())
+    has_params(&mut lookup, module, &mut HashSet::new())
+}
+
+/// Whether `module` or any module it transitively `EXTENDS` declares a `CONSTANT` or `VARIABLE`
+/// (matching SANY's `!ModuleNode.isParameterFree()`)
+pub fn parameterized(sources: &HashMap<String, Result<Module, String>>, module: &str) -> bool {
+    parameterized_with(
+        |name| sources.get(name).and_then(|res| res.as_ref().ok()),
+        module,
+    )
 }
 
 /// The modules whose definitions TLC computes anew at each use rather than once at startup:

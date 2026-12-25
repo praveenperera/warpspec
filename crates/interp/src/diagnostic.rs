@@ -128,6 +128,9 @@ pub(crate) struct CallStack {
     built: RefCell<Vec<ValueSource>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
+    /// Whether this diagnostic pass materialized a cached lazy `Callable::Lambda` into a
+    /// built function value, which TLC holds as a `FcnLambdaValue` whose domain may hold a source
+    materialized_lazy_lambda: Cell<bool>,
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
@@ -139,16 +142,18 @@ fn is_scalar(v: &Value) -> bool {
 }
 
 /// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records,
-/// sets and lazy functions it builds, while scalars and built `FcnRcdValue`s never receive one
-fn holds_no_source(v: &Value) -> bool {
+/// sets and lazy functions it builds, while scalars and built `FcnRcdValue`s never receive one.
+/// When `allow_fcn_rcd` is false (because the pass materialized a cached lazy `Callable::Lambda`
+/// that TLC holds as a `FcnLambdaValue`), `FcnRcd` values are treated as potentially sourced
+fn holds_no_source(v: &Value, allow_fcn_rcd: bool) -> bool {
     match v.runtime_class() {
         RuntimeClass::Bool | RuntimeClass::Int | RuntimeClass::String | RuntimeClass::Model => true,
-        RuntimeClass::FcnRcd => match v {
-            Value::Fun(kv, _) => kv
-                .iter()
-                .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
-            Value::Seq(xs, _) => xs.iter().all(holds_no_source),
-            Value::Rec(fs, _) => fs.iter().all(|(_, x)| holds_no_source(x)),
+        RuntimeClass::FcnRcd if allow_fcn_rcd => match v {
+            Value::Fun(kv, _) => kv.iter().all(|(k, x)| {
+                holds_no_source(k, allow_fcn_rcd) && holds_no_source(x, allow_fcn_rcd)
+            }),
+            Value::Seq(xs, _) => xs.iter().all(|x| holds_no_source(x, allow_fcn_rcd)),
+            Value::Rec(fs, _) => fs.iter().all(|(_, x)| holds_no_source(x, allow_fcn_rcd)),
             _ => false,
         },
         _ => false,
@@ -157,25 +162,36 @@ fn holds_no_source(v: &Value) -> bool {
 
 /// Whether comparing or normalizing `v` as a secondary operand of an operation on an unsourced
 /// receiver cannot raise through any source held inside `v`
-fn compares_without_source(v: &Value) -> bool {
-    if !formats_without_source(v) || v.runtime_class() == RuntimeClass::FcnLambda {
+fn compares_without_source(v: &Value, allow_fcn_rcd: bool) -> bool {
+    if !formats_without_source(v) {
         return false;
+    }
+    match v.runtime_class() {
+        RuntimeClass::FcnLambda => return false,
+        RuntimeClass::FcnRcd if !allow_fcn_rcd => return false,
+        _ => {}
     }
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(compares_without_source),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| compares_without_source(x)),
+        Value::Set(xs) | Value::Seq(xs, _) => {
+            xs.iter().all(|x| compares_without_source(x, allow_fcn_rcd))
+        }
+        Value::Rec(fs, _) => fs
+            .iter()
+            .all(|(_, x)| compares_without_source(x, allow_fcn_rcd)),
         Value::Fun(kv, _) => {
-            (v.insertion_order().is_none() || kv.iter().all(|(k, _)| holds_no_source(k)))
-                && kv
-                    .iter()
-                    .all(|(k, x)| compares_without_source(k) && compares_without_source(x))
+            (v.is_sorted_or_normalized()
+                || kv.iter().all(|(k, _)| holds_no_source(k, allow_fcn_rcd)))
+                && kv.iter().all(|(k, x)| {
+                    compares_without_source(k, allow_fcn_rcd)
+                        && compares_without_source(x, allow_fcn_rcd)
+                })
         }
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
-            Lazy::Seq(s) => compares_without_source(s),
+            Lazy::Seq(s) => compares_without_source(s, allow_fcn_rcd),
             Lazy::Unreduced(xs, _, Origin::Enum) if xs.len() <= 1 => {
-                xs.iter().all(compares_without_source)
+                xs.iter().all(|x| compares_without_source(x, allow_fcn_rcd))
             }
             _ => false,
         },
@@ -225,13 +241,23 @@ impl Machine<'_> {
         self.calls.failure.take();
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
+        self.calls.materialized_lazy_lambda.set(false);
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
         self.calls.pass.set(None);
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
+        self.calls.materialized_lazy_lambda.set(false);
         self.calls.failure.take().map(|f| f.diagnostic)
+    }
+
+    /// Records that this diagnostic pass materialized a cached lazy `Callable::Lambda` into a
+    /// built function, so `FcnRcd` values may stand for a sourced `FcnLambdaValue` in TLC
+    pub(crate) fn note_materialized_lazy_lambda(&self) {
+        if self.calls.pass.get().is_some() {
+            self.calls.materialized_lazy_lambda.set(true);
+        }
     }
 
     /// Records that the walk building the pass's state assigned variable `var` a value from
@@ -325,7 +351,9 @@ impl Machine<'_> {
     /// leaves as it is keeps, so an error is raised where it is only where no part of the
     /// state can hold one
     pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value]) -> Fault {
-        if self.calls.pass.get() == Some(DiagnosticPass::Init) && built.iter().all(holds_no_source)
+        let allow_fcn_rcd = !self.calls.materialized_lazy_lambda.get();
+        if self.calls.pass.get() == Some(DiagnosticPass::Init)
+            && built.iter().all(|v| holds_no_source(v, allow_fcn_rcd))
         {
             self.raised_here(&fault);
         }
@@ -513,8 +541,11 @@ impl Machine<'_> {
             return;
         }
         if let Ok(fault) = CheckError::raised(fault.clone()) {
-            let unknown =
-                !holds_no_source(receiver) || !formatted.iter().all(|v| compares_without_source(v));
+            let allow_fcn_rcd = !self.calls.materialized_lazy_lambda.get();
+            let unknown = !holds_no_source(receiver, allow_fcn_rcd)
+                || !formatted
+                    .iter()
+                    .all(|v| compares_without_source(v, allow_fcn_rcd));
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, None, unknown)));
@@ -529,7 +560,9 @@ impl Machine<'_> {
             return;
         }
         if let Ok(fault) = CheckError::raised(fault.clone()) {
-            let unknown = !holds_no_source(receiver) || !keys.iter().all(holds_no_source);
+            let allow_fcn_rcd = !self.calls.materialized_lazy_lambda.get();
+            let unknown = !holds_no_source(receiver, allow_fcn_rcd)
+                || !keys.iter().all(|k| holds_no_source(k, allow_fcn_rcd));
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, None, unknown)));
@@ -542,7 +575,8 @@ impl Machine<'_> {
         v: Value,
         budget: crate::value::Budget<'_>,
     ) -> R<Value> {
-        let unsourced = !self.in_diagnostic() || holds_no_source(&v);
+        let allow_fcn_rcd = !self.calls.materialized_lazy_lambda.get();
+        let unsourced = !self.in_diagnostic() || holds_no_source(&v, allow_fcn_rcd);
         v.normalized(budget).inspect_err(|f| {
             if self.calls.pass.get().is_some()
                 && self.calls.failure.borrow().is_none()
