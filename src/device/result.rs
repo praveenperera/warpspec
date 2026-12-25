@@ -106,6 +106,8 @@ pub enum DeviceStop {
     Metadata(Metadata),
     /// The supervisor's request does not describe the model the device runs
     Request(Mismatch),
+    /// The cfg's VIEW fails on an initial state, which the GPU cannot report
+    InitView,
     /// The device or its trace lacks or contradicts the evidence a claim needs
     Evidence(Evidence),
     /// A walk ended on evidence the GPU's kernels cannot give
@@ -223,6 +225,7 @@ impl DeviceStop {
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
             Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(cpu_blocker(Kind::Capacity, e)),
             Self::Metadata(Metadata::Checks(checks)) => Some(checks.blocker("GPU")),
+            Self::InitView => Some(cpu_blocker(Kind::UnsupportedConstruct, self)),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no
             // effects, so automatic mode can fall back to the CPU safely
             Self::Evidence(
@@ -297,6 +300,9 @@ impl fmt::Display for DeviceStop {
             Self::Lowering(b) => write!(f, "{b}"),
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
+            Self::InitView => {
+                f.write_str("the cfg's VIEW fails on an initial state, which the GPU cannot report")
+            }
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Walk(w) => write!(f, "{w}"),
             Self::Liveness(why) => f.write_str(why),

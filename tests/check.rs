@@ -4018,9 +4018,8 @@ fn a_view_shared_by_a_violating_state_passes_as_tlc() {
 /// Two distinct frontier states at depth 1 (x = 1 and x = 2) both transition to depth-2
 /// states sharing one view (tests/specs/ViewSharedFrontier.tla): TLC with one worker
 /// expands x = 1 first, keeps (1, 1) for the shared view, and passes with 3 distinct states
-/// of 4 generated at depth 2. On the GPU separate threads expand x = 1 and x = 2 concurrently
-/// and race to insert the shared view: whichever wins either passes as TLC or reports Inv
-/// violated in a real behavior
+/// of 4 generated at depth 2. Every backend, Metal included, selects the earliest parent in
+/// TLC's order and passes with the same counts
 #[test]
 fn two_frontier_states_with_a_shared_view_pass_as_tlc_or_keep_the_violation() {
     let tla = "tests/specs/ViewSharedFrontier.tla";
@@ -4030,39 +4029,16 @@ fn two_frontier_states_with_a_shared_view_pass_as_tlc_or_keep_the_violation() {
         for _ in 0..runs {
             let out = run(&[&["check", tla, cfg, "--json"][..], &flags].concat());
             let v = json(&out);
-            match out.status.code() {
-                Some(0) => assert_eq!(counts(&v), (3, 4, 2), "{backend}: {v}"),
-                Some(12) if backend == "metal" => {
-                    assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-                    match v["trace"].as_array() {
-                        Some(t) => {
-                            let last = &t.last().expect("a step")["vars"];
-                            assert_eq!(
-                                (last["x"].as_u64(), last["y"].as_u64()),
-                                (Some(2), Some(1)),
-                                "{backend}: {v}"
-                            );
-                        }
-                        None => assert!(
-                            v["notes"].as_array().expect("notes").iter().any(|n| n
-                                .as_str()
-                                .is_some_and(
-                                    |n| n.contains("kept another state for one of the cfg's views")
-                                )),
-                            "{backend}: {v}"
-                        ),
-                    }
-                }
-                code => panic!("{backend}: exit {code:?}: {v}"),
-            }
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(counts(&v), (3, 4, 2), "{backend}: {v}");
         }
     }
 }
 
 /// ViewSharedFrontier with Inv turned around (tests/specs/ViewFrontierFail.tla): TLC with
 /// one worker keeps (1, 1), x = 1's successor, for the shared view and reports it violating
-/// Inv (exit 12). The GPU's racing parents may let (2, 1) win the view and pass instead, as
-/// TLC with several workers may, which is why one worker's order is the CPU's
+/// Inv (exit 12). Every backend, Metal included, selects the earliest parent in TLC's order
+/// and reports the same violation and trace
 #[test]
 fn two_frontier_states_with_a_shared_view_fail_as_tlc() {
     let tla = "tests/specs/ViewFrontierFail.tla";
@@ -4072,34 +4048,26 @@ fn two_frontier_states_with_a_shared_view_fail_as_tlc() {
         for _ in 0..runs {
             let out = run(&[&["check", tla, cfg, "--json"][..], &flags].concat());
             let v = json(&out);
-            match out.status.code() {
-                Some(12) => {
-                    assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-                    let steps: Vec<_> = v["trace"]
-                        .as_array()
-                        .expect("a trace")
-                        .iter()
-                        .map(|s| (s["vars"]["x"].as_u64(), s["vars"]["y"].as_u64()))
-                        .collect();
-                    assert_eq!(
-                        steps,
-                        [(Some(1), Some(0)), (Some(1), Some(1))],
-                        "{backend}: {v}"
-                    );
-                }
-                Some(0) if backend == "metal" => {
-                    assert_eq!(counts(&v), (3, 4, 2), "{backend}: {v}")
-                }
-                code => panic!("{backend}: exit {code:?}: {v}"),
-            }
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            let steps: Vec<_> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| (s["vars"]["x"].as_u64(), s["vars"]["y"].as_u64()))
+                .collect();
+            assert_eq!(
+                steps,
+                [(Some(1), Some(0)), (Some(1), Some(1))],
+                "{backend}: {v}"
+            );
         }
     }
 }
 
-/// One worker under the cfg's VIEW is TLC's queue order, which the GPU searches do not keep:
-/// `--threads 1` without a backend checks on one CPU thread and says so, to TLC's verdicts on
-/// ViewSharedFrontier (pass, 3 of 4) and ViewFrontierFail (exit 12), and `--gpu --threads 1`
-/// is refused rather than checked in another order
+/// `--threads 1` without a backend checks on one CPU thread and says so, matching TLC's
+/// verdicts on ViewSharedFrontier (pass, 3 of 4) and ViewFrontierFail (exit 12), and
+/// `--gpu --threads 1` is refused rather than ignoring the explicit thread count
 #[test]
 fn one_worker_under_a_view_checks_on_the_cpu() {
     let cases = [

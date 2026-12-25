@@ -356,6 +356,10 @@ impl<'m> DeviceRequest<'m> {
             }
         }
         check_model_checks(meta).map_err(|r| DeviceStop::Metadata(r.into()))?;
+        // initial VIEW evaluation errors have no fault record the GPU can report
+        if meta.view_init_error {
+            return Err(DeviceStop::InitView);
+        }
         // the ordered trace walk names each build's TLC action through this table
         if meta.tlc_action_ids.is_empty() {
             return Err(DeviceStop::Metadata(Metadata::NoSlots));

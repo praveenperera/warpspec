@@ -217,7 +217,10 @@ fn ring(dir: &Path, cfg: &str) -> std::path::PathBuf {
 }
 
 fn counts(v: &Value) -> Value {
-    let s = &v["stats"];
+    let s = match &v["stats"] {
+        Value::Null => &v["compiled_bfs"],
+        stats => stats,
+    };
     json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
 }
 

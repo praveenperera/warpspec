@@ -593,3 +593,25 @@ fn a_view_is_eligible_for_safety_and_refused_for_liveness_and_walks() {
         "{v}"
     );
 }
+
+/// A spec whose cfg VIEW raises an error on an initial state is ineligible before touching the
+/// device, so `--gpu-report`, `--gpu`, and automatic mode agree without compiling kernels
+#[test]
+fn a_view_error_on_an_initial_state_is_ineligible() {
+    for cfg in [
+        "specs/regress/ViewEvalErrorInit.cfg",
+        "specs/regress/ViewEvalErrorInitInv.cfg",
+    ] {
+        let v = report_json("specs/regress/ViewEvalError.tla", &[cfg]);
+        assert_eq!(v["eligible"], false, "{cfg}: {v}");
+        let blockers = v["blockers"].as_array().expect("blockers");
+        assert!(
+            blockers.iter().any(|b| b["kind"] == "unsupported_construct"
+                && b["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("VIEW fails on an initial state"))),
+            "{cfg}: {v}"
+        );
+        assert_eq!(v["device"], no_device(), "{cfg}: {v}");
+    }
+}
