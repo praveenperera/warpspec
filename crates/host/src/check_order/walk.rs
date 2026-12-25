@@ -176,17 +176,22 @@ fn behavior<P: Spec>(
                     BuildOutcome::Failed { fault, site } => {
                         Some(failed_build(fault, site, c.step.occurrence))
                     }
-                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next)),
+                    BuildOutcome::Fork => {
+                        Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next, None))
+                    }
                 };
                 if let Some(stop) = stop {
                     let end = match stop {
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
                             predicate: Predicate::EncodingOverflow {},
                             ..
-                        }))
-                        | RowStop::Encoding { .. } => {
-                            End::Declined("walk exceeds the compiled encoding")
-                        }
+                        })) => End::Declined("walk exceeds the compiled encoding"),
+                        RowStop::Encoding { reason, .. } => End::Declined(
+                            reason.map_or(
+                                "walk exceeds the compiled encoding",
+                                warpspec_abi::TrapReason::description,
+                            ),
+                        ),
                         // the replay of a walk supplies no class
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Unclassified { .. })) => {
                             End::Declined("missing walk fault evidence")
@@ -203,7 +208,7 @@ fn behavior<P: Spec>(
                                 failure,
                             })
                         }
-                        RowStop::Refusal(why) => End::Declined(why),
+                        RowStop::Refusal(why) | RowStop::Unsettled(why) => End::Declined(why),
                         RowStop::Damaged(why) => bail!(why),
                         RowStop::Storage(_) | RowStop::Unchecked => {
                             bail!("unexpected simulation stop")

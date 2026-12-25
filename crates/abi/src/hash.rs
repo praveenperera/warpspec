@@ -3,8 +3,9 @@
 
 use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FaultCause,
-    FaultStage, RaisedKind, ViolationKind,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
+    FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultStage, RaisedKind,
+    TrapReason, ViolationKind,
 };
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_EDGES_FULL,
@@ -110,6 +111,18 @@ const fn hash_traced_builds(mut h: ConstHasher) -> ConstHasher {
     h.write_u64(TracedBuild::ALL.len() as u64)
 }
 
+const fn hash_traps(mut h: ConstHasher) -> ConstHasher {
+    let mut i = 0;
+    while i < TrapReason::ALL.len() {
+        let trap = TrapReason::ALL[i];
+        h = h
+            .write_u32(trap.to_code())
+            .write_bytes(trap.as_wire().as_bytes());
+        i += 1;
+    }
+    h.write_u64(TrapReason::ALL.len() as u64)
+}
+
 const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
     let mut i = 0;
     while i < widths.len() {
@@ -123,7 +136,7 @@ const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
 /// version in `warpspec-abi`. Any change to any wire constant or tag automatically moves this
 /// hash.
 pub const ABI_SCHEMA_HASH: u64 = hash_widths(
-    hash_traced_builds(hash_violations(ConstHasher::new()))
+    hash_traps(hash_traced_builds(hash_violations(ConstHasher::new())))
         .write_bytes(b"warpspec-abi")
         .write_bytes(b"runner-wire-2")
         .write_u32(ABI_VERSION)
@@ -179,6 +192,9 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_u32(FAULT_MODULE)
 .write_u32(FAULT_UNDEFINED)
 .write_u32(FAULT_UNKNOWN)
+.write_u32(FAULT_TRAP_SHIFT)
+.write_u32(FAULT_TRAP_MASK)
+.write_u32(FAULT_VALID_MASK)
 // Wire string tags for typed stop, fault, invariant, and generator protocols
 .write_bytes(StopKind::Usage.as_wire().as_bytes())
 .write_bytes(StopKind::Spec.as_wire().as_bytes())

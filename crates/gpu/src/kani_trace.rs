@@ -111,6 +111,7 @@ fn first_stop() {
         result: Candidate::Overflow {
             site,
             state: Vec::new(),
+            reason: None,
         },
     };
     let row = [fail(0, a), fail(1, b)];

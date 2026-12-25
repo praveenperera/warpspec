@@ -319,12 +319,13 @@ pub(super) fn full(stop: IndexStop) -> Result<SearchExit> {
 /// The exit a property's evaluation makes that gives no answer of TLC's
 pub(super) fn stopped<P: Spec>(seen: &mut Discoveries<P>, stop: RowStop, progress: Progress) -> Result<SearchExit> {
     match stop {
-        RowStop::Encoding { site, origin } => {
+        RowStop::Encoding { site, origin, reason } => {
             seen.encoding = Some(origin);
-            Ok(SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site }, progress }))
+            Ok(SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site, reason }, progress }))
         }
         RowStop::Damaged(why) => Ok(damaged(why)),
         RowStop::Refusal(why) => Ok(claim_refusal(why, progress)),
+        RowStop::Unsettled(why) => Ok(crate::generated::claim_unsettled(why, progress)),
         RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Unchecked => Err(eyre!("invalid property stop")),
     }
 }

@@ -43,7 +43,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 12 records the image's purpose, verdict or probe, in the header
 /// 13 requires an explicit dropped-check declaration
 /// 14 records the verified module's IR digest in the image body
-pub const FORMAT: u32 = 14;
+/// 15 carries typed `TrapReason` bits in compiled fault codes
+pub const FORMAT: u32 = 15;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

@@ -714,7 +714,7 @@ fn an_encoding_limit_stops_without_an_answer() {
     // x = 277 leaves the 9-bit encoding (0..=276) where TLC keeps advancing without bound
     let run = ordered_claim("ordered_overflow");
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
-    let Stop::Encoding { site } = &stop.reason else { panic!("{stop:?}") };
+    let Stop::Encoding { site, .. } = &stop.reason else { panic!("{stop:?}") };
     assert!(matches!(classify_site(site.get()), SiteRef::Table(_) | SiteRef::None), "{site}");
     assert_eq!(run.claim().unverified_totals(), ClosingTotals::Unavailable);
 }

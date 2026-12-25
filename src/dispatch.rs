@@ -585,6 +585,11 @@ enum Retry {
     Unsupported(String),
     /// The runner's search could not prove TLC's verdict
     Unsettled(String),
+    /// A compiled encoding or trap limit
+    Encoding {
+        message: String,
+        reason: Option<warpspec_abi::TrapReason>,
+    },
     Limit(String),
 }
 
@@ -595,6 +600,9 @@ impl Retry {
             Self::Declined(why) => Ok(report::Completion::declined(why)),
             Self::Unsupported(why) => Err(Stop::Unsupported(why)),
             Self::Unsettled(why) => Err(Stop::MaybeEval(why)),
+            Self::Encoding { message, reason } => {
+                Ok(report::Completion::RunnerEncoding { message, reason })
+            }
             Self::Limit(why) => Err(Stop::Limit(why)),
         }
     }
@@ -644,14 +652,18 @@ impl Policy {
                     why,
                     interpreter: Some(report::Unanswered::Barred(barred.into())),
                 })),
-                Retry::Unsupported(_) | Retry::Unsettled(_) | Retry::Limit(_) => {
-                    reason.into_forced()
-                }
+                Retry::Unsupported(_)
+                | Retry::Unsettled(_)
+                | Retry::Encoding { .. }
+                | Retry::Limit(_) => reason.into_forced(),
             };
         }
         let (why, uncompiled) = match reason {
             Retry::Declined(why) => (why, true),
-            Retry::Unsupported(why) | Retry::Unsettled(why) | Retry::Limit(why) => (why, false),
+            Retry::Unsupported(why)
+            | Retry::Unsettled(why)
+            | Retry::Encoding { message: why, .. }
+            | Retry::Limit(why) => (why, false),
         };
         if let Some(settled) = tier0.fallback(&why, output) {
             return settled;
@@ -671,19 +683,31 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 }
 
 fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
-    let why = format!("the {} runner stopped: {reason:?}", engine.name());
     match reason {
         ClaimStop::Internal { message } => Err(Stop::Fault(message.as_str().into())),
-        ClaimStop::Refusal { .. } => Ok(Retry::Unsupported(why)),
+        ClaimStop::Refusal { reason } => Ok(Retry::Unsupported(format!(
+            "the {} runner stopped: {}",
+            engine.name(),
+            reason.as_str()
+        ))),
         ClaimStop::Unsettled { reason } => Ok(Retry::Unsettled(reason.as_str().into())),
         ClaimStop::Capacity { limit } => Err(Stop::Limit(format!(
             "search capacity exhausted: {}",
             limit.as_wire()
         ))),
-        ClaimStop::Encoding { .. } => Ok(Retry::Limit(format!(
-            "a value left the {} runner's encoding",
-            engine.name()
-        ))),
+        ClaimStop::Encoding {
+            reason: Some(trap), ..
+        } => Ok(Retry::Encoding {
+            message: format!(
+                "a value left the {} runner's encoding ({trap})",
+                engine.name()
+            ),
+            reason: Some(*trap),
+        }),
+        ClaimStop::Encoding { reason: None, .. } => Ok(Retry::Encoding {
+            message: format!("a value left the {} runner's encoding", engine.name()),
+            reason: None,
+        }),
     }
 }
 

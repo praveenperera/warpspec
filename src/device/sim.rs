@@ -34,6 +34,8 @@ pub enum WalkDecline {
     Initial,
     /// A value passed the compiled encoding
     Encoding,
+    /// A compiled trap stopped the walk without an answer
+    Trap(warpspec_abi::TrapReason),
     /// A build raised among several choices, whose random order may never reach it
     ChoiceFault,
     /// `--generate` draws one of a build's several copies, which its emissions cannot name
@@ -51,6 +53,7 @@ impl fmt::Display for WalkDecline {
                 "GPU walks require a nonempty initial vector with no pruned state and no VIEW"
             }
             Self::Encoding => "the GPU walk exceeds the compiled encoding",
+            Self::Trap(reason) => return write!(f, "the GPU walk stopped: {reason}"),
             Self::ChoiceFault => {
                 "an evaluation error among several choices requires per-action evaluation"
             }
@@ -528,8 +531,11 @@ fn take_step(
                     });
                     return Ok(Taken::Ends { attempts, end });
                 }
-                Candidate::Overflow { .. } => {
-                    let end = End::Lost(WalkDecline::Encoding);
+                Candidate::Overflow { reason, .. } => {
+                    let end = End::Lost(match reason {
+                        Some(reason) => WalkDecline::Trap(reason),
+                        None => WalkDecline::Encoding,
+                    });
                     return Ok(Taken::Ends { attempts, end });
                 }
                 Candidate::BeforeInsertion { .. } | Candidate::Incomplete(_) => {

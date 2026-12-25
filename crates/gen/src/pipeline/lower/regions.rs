@@ -826,3 +826,39 @@ fn leaves(sort: &Sort) -> usize {
         Sort::Function { range, .. } => 4 + leaves(range),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::types::{FaultSite, FaultSiteId, SiteCause, TrapReason};
+    use warpspec_abi::FaultStage;
+
+    #[test]
+    fn same_faults_preserves_distinct_trap_reasons_and_stages() {
+        let site = |id, reason, stage| FaultSite {
+            id: FaultSiteId(id),
+            cause: SiteCause::Trap { reason, stage },
+            label: format!("trap-{id}"),
+            expr: None,
+        };
+        let sites = vec![
+            site(0, TrapReason::Unsupported, FaultStage::Next),
+            site(1, TrapReason::SetOrder, FaultStage::Next),
+            site(2, TrapReason::Capacity, FaultStage::Next),
+            site(3, TrapReason::SetOrder, FaultStage::Next),
+            site(4, TrapReason::SetOrder, FaultStage::Constraint),
+            site(5, TrapReason::MixedKinds, FaultStage::Next),
+        ];
+        assert_eq!(
+            same_faults(&sites),
+            vec![
+                FaultSiteId(0),
+                FaultSiteId(1),
+                FaultSiteId(2),
+                FaultSiteId(1),
+                FaultSiteId(4),
+                FaultSiteId(5),
+            ]
+        );
+    }
+}

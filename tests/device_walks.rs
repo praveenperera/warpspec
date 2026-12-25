@@ -437,7 +437,8 @@ impl Expand for Rows<'_> {
                             },
                             Outcome::Pruned { code } => Candidate::Pruned { state, code },
                             Outcome::Failed { fault, site } => {
-                                let raised = FaultKind::from_code(fault).and_then(|k| k.raised());
+                                let kind = FaultKind::from_code(fault);
+                                let raised = kind.and_then(|k| k.raised());
                                 let state = vec![None; state.len()];
                                 match raised {
                                     Some(raised) => Candidate::Fault {
@@ -445,7 +446,11 @@ impl Expand for Rows<'_> {
                                         site,
                                         raised,
                                     },
-                                    None => Candidate::Overflow { state, site },
+                                    None => Candidate::Overflow {
+                                        state,
+                                        site,
+                                        reason: kind.and_then(|k| k.trap_reason()),
+                                    },
                                 }
                             }
                             Outcome::Fork => panic!("no fixture forks"),

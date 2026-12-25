@@ -54,9 +54,10 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
     let (result, halt) = match &stop.cause {
         StopCause::InvariantLevel(_) => ("error", None),
         StopCause::NoEngine => ("stopped", Some(Halt::Unsupported(message))),
-        StopCause::Other | StopCause::Config { .. } | StopCause::Encoding { .. } => {
-            ("stopped", Some(Halt::Other(message)))
-        }
+        StopCause::Other
+        | StopCause::Config { .. }
+        | StopCause::Encoding { .. }
+        | StopCause::RunnerEncoding(_) => ("stopped", Some(Halt::Other(message))),
     };
     let mut out = envelope(output, result, kind.exit_code(), transcript.prints());
     out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":stop.hint});
@@ -77,6 +78,17 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
             };
             out["error"]["invariant"] = Value::Null;
             out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
+        }
+        StopCause::RunnerEncoding(reason) => {
+            out["error"]["invariant"] = Value::Null;
+            out["error"]["cause"] = match reason {
+                Some(trap) => json!({
+                    "kind": "limit",
+                    "at": trap.as_wire(),
+                    "detail": trap.description(),
+                }),
+                None => Value::Null,
+            };
         }
     }
     match &transcript.allowed {

@@ -35,6 +35,8 @@ pub(crate) enum StopCause<'a> {
         name: &'a str,
         limit: EncodingLimit,
     },
+    /// A compiled runner stopped on an encoding limit or encoding-class trap
+    RunnerEncoding(Option<warpspec_abi::TrapReason>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +173,23 @@ pub(super) fn encoding(
     let message = format!("Encoding overflow: {name} {limit}");
     let cause = StopCause::Encoding { name, limit };
     plain(output, tag, &message, None, startup, cause)
+}
+
+pub(super) fn runner_encoding(
+    output: &Output,
+    startup: &[Vec<String>],
+    message: &str,
+    reason: Option<warpspec_abi::TrapReason>,
+) -> ExitCode {
+    let tag = StopTag::Kind(StopKind::EncodingOverflow);
+    plain(
+        output,
+        tag,
+        message,
+        None,
+        startup,
+        StopCause::RunnerEncoding(reason),
+    )
 }
 
 pub(super) fn show(
@@ -369,6 +388,14 @@ mod tests {
                         available: 8,
                     },
                 }),
+                Ok(Completion::RunnerEncoding {
+                    message: "a value left the JIT runner's encoding (capacity)".into(),
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                }),
+                Ok(Completion::RunnerEncoding {
+                    message: "a value left the JIT runner's encoding".into(),
+                    reason: None,
+                }),
                 Ok(Completion::Overflow(Overflow {
                     name: "Inv".into(),
                     stats: Default::default(),
@@ -410,10 +437,17 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
-        assert_eq!(errors.len(), 4, "{json}");
+        assert_eq!(errors.len(), 6, "{json}");
+        assert_eq!(errors[3]["cause"]["kind"], "limit");
+        assert_eq!(errors[3]["cause"]["at"], "capacity");
+        assert_eq!(
+            errors[3]["cause"]["detail"],
+            warpspec_abi::TrapReason::Capacity.description()
+        );
+        assert!(errors[4]["cause"].is_null());
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 4, "{stderr}");
+        assert_eq!(lines.len(), 6, "{stderr}");
         for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
             let tag = if i < 2 {
                 assert_eq!(error["kind"], "runner");

@@ -6,7 +6,8 @@ use core::fmt::{self, Write};
 
 use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_UNDEFINED, FAULT_UNKNOWN,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT, FAULT_UNDEFINED,
+    FAULT_UNKNOWN,
 };
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_ENCODING,
@@ -125,6 +126,14 @@ pub fn emit_rust_model_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(
         out,
         "#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = {FAULT_UNKNOWN};"
+    )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const FAULT_TRAP_SHIFT: u32 = {FAULT_TRAP_SHIFT};"
+    )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const FAULT_TRAP_MASK: u32 = 0xf << {FAULT_TRAP_SHIFT};"
     )?;
     writeln!(out)
 }
@@ -248,6 +257,14 @@ pub fn emit_msl_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(out, "constant uint WS_FAULT_MODULE = {FAULT_MODULE}u;")?;
     writeln!(
         out,
+        "constant uint WS_FAULT_TRAP_SHIFT = {FAULT_TRAP_SHIFT}u;"
+    )?;
+    writeln!(
+        out,
+        "constant uint WS_FAULT_TRAP_MASK = {FAULT_TRAP_MASK:#x}u;"
+    )?;
+    writeln!(
+        out,
         "constant uint WS_INV_EVAL_ERROR = {INV_EVAL_ERROR:#x}u;"
     )?;
     writeln!(out, "constant uint WS_INV_OVERFLOW = {INV_OVERFLOW:#x}u;")?;
@@ -298,6 +315,8 @@ pub fn emit_cuda_consts(out: &mut impl Write) -> fmt::Result {
         "#define WS_FAULT_ACTION_CONSTRAINT {FAULT_ACTION_CONSTRAINT}u"
     )?;
     writeln!(out, "#define WS_FAULT_MODULE {FAULT_MODULE}u")?;
+    writeln!(out, "#define WS_FAULT_TRAP_SHIFT {FAULT_TRAP_SHIFT}u")?;
+    writeln!(out, "#define WS_FAULT_TRAP_MASK {FAULT_TRAP_MASK:#x}u")?;
     writeln!(out, "#define WS_INV_EVAL_ERROR {INV_EVAL_ERROR:#x}u")?;
     writeln!(out, "#define WS_INV_OVERFLOW {INV_OVERFLOW:#x}u")?;
     writeln!(out, "#define WS_PRUNED_PROPERTY {PRUNED_PROPERTY:#x}u")?;
@@ -321,7 +340,7 @@ pub fn emit_ptx_consts(out: &mut impl Write) -> fmt::Result {
     )?;
     writeln!(
         out,
-        "//   faults: OVERFLOW={FAULT_OVERFLOW} EVAL={FAULT_EVAL} ASSERT={FAULT_ASSERT} CONSTRAINT={FAULT_CONSTRAINT} ACTION_CONSTRAINT={FAULT_ACTION_CONSTRAINT} MODULE={FAULT_MODULE}"
+        "//   faults: OVERFLOW={FAULT_OVERFLOW} EVAL={FAULT_EVAL} ASSERT={FAULT_ASSERT} CONSTRAINT={FAULT_CONSTRAINT} ACTION_CONSTRAINT={FAULT_ACTION_CONSTRAINT} MODULE={FAULT_MODULE} TRAP_SHIFT={FAULT_TRAP_SHIFT} TRAP_MASK={FAULT_TRAP_MASK:#x}"
     )?;
     writeln!(
         out,

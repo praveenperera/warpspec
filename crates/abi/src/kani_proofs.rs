@@ -453,3 +453,37 @@ fn pruned_host_bit() {
     kani::cover!(code == (1 << 31) | (1 << 28));
     kani::cover!(code == (1 << 31) | (1 << 27));
 }
+
+#[kani::proof]
+fn fault_kind_trap_round_trip() {
+    use crate::fault::{
+        FAULT_KIND_MASK, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
+        FAULT_VALID_MASK, FaultCause, FaultKind, NextFault, TrapReason,
+    };
+
+    let code: u32 = kani::any();
+    if let Some(kind) = FaultKind::from_code(code) {
+        assert!(code & !FAULT_VALID_MASK == 0);
+        assert!(code & FAULT_PRUNING != FAULT_PRUNING);
+        assert!(kind.to_code() == code);
+        let trap_id = (code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT;
+        if trap_id != 0 {
+            assert!(code & FAULT_KIND_MASK == FAULT_OVERFLOW);
+            let reason = TrapReason::from_code(trap_id).unwrap();
+            assert!(kind.trap_reason() == Some(reason));
+            assert!(kind.cause() == FaultCause::Trap(reason));
+            assert!(kind.is_non_tlc_stop());
+            assert!(kind.raised().is_none());
+        } else {
+            assert!(kind.trap_reason().is_none());
+        }
+        let next = NextFault::Check(kind.cause());
+        assert!(NextFault::decode(next.code()) == Some(next));
+    }
+    assert!(NextFault::decode(NextFault::Fork.code()) == Some(NextFault::Fork));
+    kani::cover!(FaultKind::from_code(code).is_some_and(|k| k.is_trap()));
+    kani::cover!(
+        FaultKind::from_code(code).is_some_and(|k| k.cause() == FaultCause::EncodingLimit)
+    );
+    kani::cover!(FaultKind::from_code(code).is_none() && (code & FAULT_TRAP_MASK) != 0);
+}

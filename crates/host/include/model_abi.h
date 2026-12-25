@@ -68,6 +68,9 @@
 #define WS_FAULT_UNDEFINED 32u
 /* beside an evaluation error (2): core vs standard-module error class is unknown statically */
 #define WS_FAULT_UNKNOWN 64u
+/* beside an overflow (1): 4-bit TrapReason identifier (1..=8; 0 is bare EncodingLimit) */
+#define WS_FAULT_TRAP_SHIFT 7u
+#define WS_FAULT_TRAP_MASK (0xfu << 7)
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)

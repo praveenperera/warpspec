@@ -98,6 +98,7 @@ tags!(
     StopReason,
     crate::CapacityKind,
     crate::TemporalFailureKind,
+    crate::TrapReason,
     ReplayCheck,
     ViolatedCheck
 );
@@ -1573,7 +1574,7 @@ pub mod claim {
     };
     use crate::{
         CapacityKind, ExpandedState, InvariantSite, RaisedKind, SearchContinuation, SiteRef,
-        TemporalFailureKind, TraceFailure, classify_site, continuation_of,
+        TemporalFailureKind, TraceFailure, TrapClass, TrapReason, classify_site, continuation_of,
     };
     use core::{fmt, num::NonZeroU64};
     use serde::de::{
@@ -1586,7 +1587,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 9;
+    pub const VERSION: u64 = 10;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -1805,13 +1806,40 @@ pub mod claim {
             limit: CapacityKind,
         },
         /// A value exceeded the compiled layout
-        Encoding { site: NonZeroU64 },
+        Encoding {
+            site: NonZeroU64,
+            /// Specific encoding-limit trap reason when a typed compiler trap stopped the run
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            reason: Option<TrapReason>,
+        },
         /// The engine failed
         Internal { message: NonEmpty },
         /// The engine cannot establish the result
         Refusal { reason: NonEmpty },
         /// The value core declined an operation during search, leaving no proven verdict
         Unsettled { reason: NonEmpty },
+    }
+
+    impl Stop {
+        /// Classifies a non-TLC build stop (`EncodingLimit` or typed [`TrapReason`]) into its
+        /// corresponding claim stop variant using the single-owner [`TrapReason::class`] rule
+        pub fn from_trap(site: NonZeroU64, reason: Option<TrapReason>) -> Self {
+            match reason {
+                None => Self::Encoding { site, reason: None },
+                Some(trap) => match trap.class() {
+                    TrapClass::Encoding => Self::Encoding {
+                        site,
+                        reason: Some(trap),
+                    },
+                    TrapClass::Unsupported => Self::Refusal {
+                        reason: NonEmpty(String::from(trap.description())),
+                    },
+                    TrapClass::Unsettled => Self::Unsettled {
+                        reason: NonEmpty(String::from(trap.description())),
+                    },
+                },
+            }
+        }
     }
 
     /// A check in its own ordered list, not identified by display name alone
@@ -4378,11 +4406,12 @@ pub mod claim {
                     Ok(ClosingTotals::Unavailable)
                 }
                 SearchExit::Stopped(s) => {
-                    if let Stop::Encoding { site } = s.reason {
+                    if let Stop::Encoding { site, reason } = s.reason {
                         require(matches!(
                             classify_site(site.get()),
                             SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated | SiteRef::None
                         ))?;
+                        require(reason.is_none_or(TrapReason::is_encoding_limit))?;
                     }
                     let bfs = matches!(self.mode, CheckMode::Bfs | CheckMode::Continue);
                     counts(match s.progress {
@@ -4729,6 +4758,68 @@ pub mod claim {
             let decoded = ExitClaim::decode(&encoded, &request).unwrap();
             assert_eq!(decoded.outcome(), &outcome);
             assert_eq!(decoded.unverified_totals(), ClosingTotals::Unavailable);
+        }
+
+        #[test]
+        fn trap_reason_stop_round_trips_and_rejects_non_encoding_reasons() {
+            let request = Request {
+                startup: StartupId::fresh(),
+                execution: ExecutionId::fresh(),
+                encoding: Encoding::Scalar,
+                model: NonEmpty::try_from(String::from("TrapProbe")).unwrap(),
+                words: NonZeroU64::new(1).unwrap(),
+                deadlock: false,
+                liveness: false,
+                seen_states: false,
+                search: Search::Bfs,
+            };
+            let site = NonZeroU64::new(crate::NO_SITE).unwrap();
+            for reason in [None]
+                .into_iter()
+                .chain(TrapReason::ALL.into_iter().map(Some))
+            {
+                let stop = Stop::from_trap(site, reason);
+                match reason.map(TrapReason::class) {
+                    None | Some(TrapClass::Encoding) => {
+                        assert_eq!(stop, Stop::Encoding { site, reason });
+                    }
+                    Some(TrapClass::Unsupported) => {
+                        assert!(matches!(stop, Stop::Refusal { .. }), "{reason:?}: {stop:?}");
+                    }
+                    Some(TrapClass::Unsettled) => {
+                        assert!(
+                            matches!(stop, Stop::Unsettled { .. }),
+                            "{reason:?}: {stop:?}"
+                        );
+                    }
+                }
+                let outcome = SearchExit::Stopped(EngineStop {
+                    reason: stop,
+                    progress: Progress::Unavailable,
+                });
+                let claim = ExitClaim::new(request.clone(), outcome.clone()).unwrap();
+                let encoded = serde_json::to_vec(&claim).unwrap();
+                let decoded = ExitClaim::decode(&encoded, &request).unwrap();
+                assert_eq!(decoded.outcome(), &outcome);
+            }
+            for non_encoding in [
+                TrapReason::Unsupported,
+                TrapReason::SetOrder,
+                TrapReason::SetCharge,
+                TrapReason::MixedKinds,
+            ] {
+                let bad = SearchExit::Stopped(EngineStop {
+                    reason: Stop::Encoding {
+                        site,
+                        reason: Some(non_encoding),
+                    },
+                    progress: Progress::Unavailable,
+                });
+                assert!(matches!(
+                    ExitClaim::new(request.clone(), bad),
+                    Err(ClaimError::Evidence)
+                ));
+            }
         }
     }
 }

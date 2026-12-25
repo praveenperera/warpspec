@@ -2175,6 +2175,7 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                     }
                     let head = match (fault, st) {
                         (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
+                        (Fault::Trap(reason), _) => format!("Error: Compiled stop ({reason}) computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
                         (Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),

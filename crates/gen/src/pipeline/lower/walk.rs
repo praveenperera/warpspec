@@ -1293,9 +1293,9 @@ impl<'m> Ctx<'m> {
     /// Stops the walk with `kind`
     fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
         // the overflow site `build` leaves names no generator site table, which this model
-        // has none of: an encoding check names no site, and a TLC error is told apart only
+        // has none of: a non-TLC stop names no site, and a TLC error is told apart only
         // by whether it was raised before the successor was generated (0) or on it
-        let at = if kind.is_encoding_limit() {
+        let at = if kind.is_non_tlc_stop() {
             warpspec_abi::NO_SITE
         } else if self.generated || kind.stage() != FaultStage::Next {
             warpspec_abi::GENERATED_SITE
@@ -1326,7 +1326,9 @@ impl<'m> Ctx<'m> {
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Atom(code) => Ok(b.ret(StagedVal::u32(code))?),
             Role::Check(code) => {
-                let flag = if kind.is_encoding_limit() {
+                // `invariants_hold` packs a 27-bit 1-based index with bits 27..=30, leaving no
+                // room for trap reason bits; every non-TLC stop in an invariant reports INV_OVERFLOW
+                let flag = if kind.is_non_tlc_stop() {
                     warpspec_abi::INV_OVERFLOW
                 } else {
                     warpspec_abi::INV_EVAL_ERROR

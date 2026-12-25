@@ -42,8 +42,9 @@ pub use effect_gate::{
 };
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK,
-    FaultCause, FaultKind, FaultStage, RaisedKind, ViolationKind,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
+    FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultKind, FaultStage,
+    RaisedKind, TrapClass, TrapReason, ViolationKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
@@ -157,7 +158,7 @@ mod tests {
 
     #[test]
     fn fault_kind_round_trip_exhaustive() {
-        let all_causes = [
+        let mut all_causes = std::vec![
             FaultCause::EncodingLimit,
             FaultCause::EvalError,
             FaultCause::AssertFalse,
@@ -165,6 +166,22 @@ mod tests {
             FaultCause::UndefinedIdent,
             FaultCause::UnknownError,
         ];
+        for reason in TrapReason::ALL {
+            all_causes.push(FaultCause::Trap(reason));
+            assert_eq!(TrapReason::from_code(reason.to_code()), Some(reason));
+            assert_eq!(
+                TrapReason::from_fault_bits(reason.to_fault_bits()),
+                Some(reason)
+            );
+            assert_eq!(TrapReason::from_wire(reason.as_wire()), Some(reason));
+            assert!(!reason.description().is_empty());
+        }
+        assert_eq!(TrapReason::from_code(0), None);
+        for bad in 9u32..16 {
+            assert_eq!(TrapReason::from_code(bad), None);
+        }
+        assert_eq!(TrapReason::from_wire(""), None);
+
         let all_stages = [
             FaultStage::Next,
             FaultStage::Constraint,
@@ -172,28 +189,44 @@ mod tests {
         ];
         let mut valid_codes = std::collections::BTreeSet::new();
         for stage in all_stages {
-            for cause in all_causes {
+            for &cause in &all_causes {
                 let fk = FaultKind::new(cause, stage);
                 let code = fk.to_code();
-                assert_eq!(FaultKind::from_code(code), Some(fk), "code={code}");
+                assert_eq!(FaultKind::from_code(code), Some(fk), "code={code:#x}");
                 assert_eq!(fk.cause(), cause);
                 assert_eq!(fk.stage(), stage);
                 assert_eq!(fk.is_pruning(), stage != FaultStage::Next);
-                assert_eq!(fk.is_encoding_limit(), cause == FaultCause::EncodingLimit);
+                assert_eq!(fk.is_encoding_limit(), cause.is_encoding_limit());
+                assert_eq!(fk.is_non_tlc_stop(), cause.is_non_tlc_stop());
+                assert_eq!(fk.trap_reason(), cause.trap_reason());
+                assert_eq!(fk.is_trap(), cause.is_trap());
+                assert_eq!(
+                    fault::NextFault::decode(fault::NextFault::Check(cause).code()),
+                    Some(fault::NextFault::Check(cause))
+                );
                 valid_codes.insert(code);
             }
         }
-        assert_eq!(valid_codes.len(), 18);
-        for code in 0u32..256 {
+        assert_eq!(valid_codes.len(), 14 * 3);
+        assert_eq!(
+            fault::NextFault::decode(fault::NextFault::Fork.code()),
+            Some(fault::NextFault::Fork)
+        );
+        assert_eq!(
+            fault::NextFault::from_build(FAULT_OVERFLOW, Some(FORK_SITE)),
+            fault::NextFault::Fork
+        );
+        // exhaustively verify every 12-bit combination (including all trap IDs and FORK bit)
+        for code in 0u32..4096 {
             if valid_codes.contains(&code) {
                 assert!(
                     FaultKind::from_code(code).is_some(),
-                    "expected valid {code}"
+                    "expected valid {code:#x}"
                 );
             } else {
                 assert!(
                     FaultKind::from_code(code).is_none(),
-                    "expected invalid {code}"
+                    "expected invalid {code:#x}"
                 );
             }
         }
@@ -374,6 +407,10 @@ mod tests {
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;"));
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;"));
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;"));
+        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_TRAP_SHIFT: u32 = 7;"));
+        assert!(
+            rust_model.contains("#[allow(dead_code)] pub const FAULT_TRAP_MASK: u32 = 0xf << 7;")
+        );
 
         let mut rust_inv = String::new();
         codegen::emit_rust_inv_consts(&mut rust_inv).unwrap();

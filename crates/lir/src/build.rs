@@ -2490,6 +2490,8 @@ impl ModuleBuilder {
             ("FAULT_MODULE", warpspec_abi::FAULT_MODULE),
             ("FAULT_UNDEFINED", warpspec_abi::FAULT_UNDEFINED),
             ("FAULT_UNKNOWN", warpspec_abi::FAULT_UNKNOWN),
+            ("FAULT_TRAP_SHIFT", warpspec_abi::FAULT_TRAP_SHIFT),
+            ("FAULT_TRAP_MASK", warpspec_abi::FAULT_TRAP_MASK),
             ("INV_EVAL_ERROR", warpspec_abi::INV_EVAL_ERROR),
             ("INV_OVERFLOW", warpspec_abi::INV_OVERFLOW),
             ("PRUNED_PROPERTY", warpspec_abi::PRUNED_PROPERTY),

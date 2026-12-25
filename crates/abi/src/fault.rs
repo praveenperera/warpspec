@@ -30,15 +30,187 @@ pub const FAULT_UNDEFINED: u32 = 32;
 /// reaches an evaluation error or which exit code it returns
 pub const FAULT_UNKNOWN: u32 = 64;
 
+/// Bit shift of the 4-bit [`TrapReason`] field inside a wire fault code (valid only beside
+/// [`FAULT_OVERFLOW`] with no evaluation flags set).
+pub const FAULT_TRAP_SHIFT: u32 = 7;
+
+/// 4-bit mask selecting the [`TrapReason`] field (`1..=8`, with `0` reserved for bare
+/// [`FaultCause::EncodingLimit`]).
+pub const FAULT_TRAP_MASK: u32 = 0xF << FAULT_TRAP_SHIFT;
+
 /// Mask of every defined bit in a wire `fault` code.
-pub const FAULT_VALID_MASK: u32 =
-    FAULT_KIND_MASK | FAULT_PRUNING | FAULT_MODULE | FAULT_UNDEFINED | FAULT_UNKNOWN;
+pub const FAULT_VALID_MASK: u32 = FAULT_KIND_MASK
+    | FAULT_PRUNING
+    | FAULT_MODULE
+    | FAULT_UNDEFINED
+    | FAULT_UNKNOWN
+    | FAULT_TRAP_MASK;
+
+/// How a [`TrapReason`] classifies a compiled runner's stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrapClass {
+    /// A compiled storage, universe, interval, or recursion-depth encoding limit.
+    Encoding,
+    /// A construct or mixed-kind comparison the compiled model does not lower.
+    Unsupported,
+    /// An operation whose TLC outcome depends on Java set order or `-maxSetSize`.
+    Unsettled,
+}
+
+/// Why a compiled model stops at a point rather than go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrapReason {
+    /// A construct the compiler does not lower.
+    Unsupported,
+    /// A result that depends on the order TLC lists a set in, which its Java form decides.
+    SetOrder,
+    /// A set TLC may refuse to build under its `-maxSetSize`.
+    SetCharge,
+    /// Values of kinds TLC compares only by their Java class.
+    MixedKinds,
+    /// A value outside the values a stored set can hold.
+    OutsideUniverse,
+    /// More entries than a register or a stored form holds.
+    Capacity,
+    /// An integer interval wider than its register.
+    IntervalRoom,
+    /// Recursion deeper than the compiled levels.
+    RecursionDepth,
+}
+
+impl TrapReason {
+    /// Every defined trap reason in wire-code order (`1..=8`).
+    pub const ALL: [Self; 8] = [
+        Self::Unsupported,
+        Self::SetOrder,
+        Self::SetCharge,
+        Self::MixedKinds,
+        Self::OutsideUniverse,
+        Self::Capacity,
+        Self::IntervalRoom,
+        Self::RecursionDepth,
+    ];
+
+    /// Non-zero 4-bit wire identifier (`1..=8`, reserving `0` for bare `EncodingLimit`).
+    #[inline]
+    pub const fn to_code(self) -> u32 {
+        match self {
+            Self::Unsupported => 1,
+            Self::SetOrder => 2,
+            Self::SetCharge => 3,
+            Self::MixedKinds => 4,
+            Self::OutsideUniverse => 5,
+            Self::Capacity => 6,
+            Self::IntervalRoom => 7,
+            Self::RecursionDepth => 8,
+        }
+    }
+
+    /// Parses a 4-bit trap identifier (`1..=8`), returning `None` for `0` or unknown values.
+    #[inline]
+    pub const fn from_code(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Unsupported),
+            2 => Some(Self::SetOrder),
+            3 => Some(Self::SetCharge),
+            4 => Some(Self::MixedKinds),
+            5 => Some(Self::OutsideUniverse),
+            6 => Some(Self::Capacity),
+            7 => Some(Self::IntervalRoom),
+            8 => Some(Self::RecursionDepth),
+            _ => None,
+        }
+    }
+
+    /// Shifted bit pattern placed inside a wire fault code beside [`FAULT_OVERFLOW`].
+    #[inline]
+    pub const fn to_fault_bits(self) -> u32 {
+        self.to_code() << FAULT_TRAP_SHIFT
+    }
+
+    /// Extracts the [`TrapReason`] encoded in the [`FAULT_TRAP_MASK`] bits of a fault code.
+    #[inline]
+    pub const fn from_fault_bits(code: u32) -> Option<Self> {
+        Self::from_code((code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT)
+    }
+
+    /// Stable wire tag for JSON claims and diagnostics.
+    #[inline]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SetOrder => "set_order",
+            Self::SetCharge => "set_charge",
+            Self::MixedKinds => "mixed_kinds",
+            Self::OutsideUniverse => "outside_universe",
+            Self::Capacity => "capacity",
+            Self::IntervalRoom => "interval_room",
+            Self::RecursionDepth => "recursion_depth",
+        }
+    }
+
+    /// Parses a wire tag produced by [`Self::as_wire`].
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "unsupported" => Some(Self::Unsupported),
+            "set_order" => Some(Self::SetOrder),
+            "set_charge" => Some(Self::SetCharge),
+            "mixed_kinds" => Some(Self::MixedKinds),
+            "outside_universe" => Some(Self::OutsideUniverse),
+            "capacity" => Some(Self::Capacity),
+            "interval_room" => Some(Self::IntervalRoom),
+            "recursion_depth" => Some(Self::RecursionDepth),
+            _ => None,
+        }
+    }
+
+    /// Single-owner stop classification shared by host, device, and dispatch.
+    #[inline]
+    pub const fn class(self) -> TrapClass {
+        match self {
+            Self::OutsideUniverse | Self::Capacity | Self::IntervalRoom | Self::RecursionDepth => {
+                TrapClass::Encoding
+            }
+            Self::Unsupported | Self::MixedKinds => TrapClass::Unsupported,
+            Self::SetOrder | Self::SetCharge => TrapClass::Unsettled,
+        }
+    }
+
+    /// Whether this trap is a compiled encoding or capacity limit rather than a semantic refusal.
+    #[inline]
+    pub const fn is_encoding_limit(self) -> bool {
+        matches!(self.class(), TrapClass::Encoding)
+    }
+
+    /// Human-readable description for diagnostics and claim stop reasons.
+    #[inline]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported construct in compiled model",
+            Self::SetOrder => "result depends on TLC's Java set enumeration order",
+            Self::SetCharge => "set size may exceed TLC's -maxSetSize limit",
+            Self::MixedKinds => "comparison of mixed value kinds depends on TLC's Java class order",
+            Self::OutsideUniverse => "value outside stored set universe",
+            Self::Capacity => "value exceeds compiled register or storage capacity",
+            Self::IntervalRoom => "integer interval wider than compiled register",
+            Self::RecursionDepth => "recursion deeper than compiled limit",
+        }
+    }
+}
+
+impl core::fmt::Display for TrapReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.description())
+    }
+}
 
 /// Underlying cause of a fault, independent of which check stage raised it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaultCause {
     /// A value fell outside warpspec's state encoding (not a TLC error).
     EncodingLimit,
+    /// A compiled model trap with its typed [`TrapReason`] (not a TLC error).
+    Trap(TrapReason),
     /// Core TLC evaluator error (BFS exit 75).
     EvalError,
     /// False `Assert(FALSE, _)` (BFS exit 14).
@@ -58,6 +230,7 @@ impl FaultCause {
     pub const fn to_base_code(self) -> u32 {
         match self {
             Self::EncodingLimit => FAULT_OVERFLOW,
+            Self::Trap(reason) => FAULT_OVERFLOW | reason.to_fault_bits(),
             Self::EvalError => FAULT_EVAL,
             Self::AssertFalse => FAULT_ASSERT,
             Self::ModuleError => FAULT_EVAL | FAULT_MODULE,
@@ -68,33 +241,40 @@ impl FaultCause {
 
     /// Parses the cause from a wire `fault` code, ignoring stage flags but rejecting unknown
     /// bits or invalid bit combinations (such as `FAULT_MODULE`, `FAULT_UNDEFINED`, or
-    /// `FAULT_UNKNOWN` without `FAULT_EVAL`, or more than one set together).
+    /// `FAULT_UNKNOWN` without `FAULT_EVAL`, trap bits without `FAULT_OVERFLOW`, out-of-range
+    /// trap IDs, or conflicting flags set together).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
         if code & !FAULT_VALID_MASK != 0 {
             return None;
         }
+        let trap_id = (code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT;
         match (
             code & FAULT_KIND_MASK,
             code & FAULT_MODULE != 0,
             code & FAULT_UNDEFINED != 0,
             code & FAULT_UNKNOWN != 0,
+            trap_id,
         ) {
-            (FAULT_OVERFLOW, false, false, false) => Some(Self::EncodingLimit),
-            (FAULT_EVAL, false, false, false) => Some(Self::EvalError),
-            (FAULT_EVAL, true, false, false) => Some(Self::ModuleError),
-            (FAULT_EVAL, false, true, false) => Some(Self::UndefinedIdent),
-            (FAULT_EVAL, false, false, true) => Some(Self::UnknownError),
-            (FAULT_ASSERT, false, false, false) => Some(Self::AssertFalse),
+            (FAULT_OVERFLOW, false, false, false, 0) => Some(Self::EncodingLimit),
+            (FAULT_OVERFLOW, false, false, false, id) => match TrapReason::from_code(id) {
+                Some(reason) => Some(Self::Trap(reason)),
+                None => None,
+            },
+            (FAULT_EVAL, false, false, false, 0) => Some(Self::EvalError),
+            (FAULT_EVAL, true, false, false, 0) => Some(Self::ModuleError),
+            (FAULT_EVAL, false, true, false, 0) => Some(Self::UndefinedIdent),
+            (FAULT_EVAL, false, false, true, 0) => Some(Self::UnknownError),
+            (FAULT_ASSERT, false, false, false, 0) => Some(Self::AssertFalse),
             _ => None,
         }
     }
 
-    /// Whether this cause is a TLC-raised error rather than a warpspec encoding limit.
+    /// Whether this cause is a TLC-raised error rather than a warpspec stop.
     #[inline]
     pub const fn raised(self) -> Option<RaisedKind> {
         match self {
-            Self::EncodingLimit => None,
+            Self::EncodingLimit | Self::Trap(_) => None,
             Self::EvalError => Some(RaisedKind::Core),
             Self::AssertFalse => Some(RaisedKind::Assert),
             Self::ModuleError => Some(RaisedKind::Module),
@@ -103,11 +283,53 @@ impl FaultCause {
         }
     }
 
+    /// Typed [`TrapReason`] if this cause is a compiled model trap.
+    #[inline]
+    pub const fn trap_reason(self) -> Option<TrapReason> {
+        match self {
+            Self::Trap(reason) => Some(reason),
+            Self::EncodingLimit
+            | Self::EvalError
+            | Self::AssertFalse
+            | Self::ModuleError
+            | Self::UndefinedIdent
+            | Self::UnknownError => None,
+        }
+    }
+
+    /// Whether this cause is a compiled model trap carrying a [`TrapReason`].
+    #[inline]
+    pub const fn is_trap(self) -> bool {
+        self.trap_reason().is_some()
+    }
+
+    /// Whether this cause stops the compiled run without a TLC error (`EncodingLimit` or any
+    /// `Trap`).
+    #[inline]
+    pub const fn is_non_tlc_stop(self) -> bool {
+        matches!(self, Self::EncodingLimit | Self::Trap(_))
+    }
+
+    /// Whether this cause is an encoding or capacity limit (bare `EncodingLimit` or an
+    /// encoding-class `TrapReason`).
+    #[inline]
+    pub const fn is_encoding_limit(self) -> bool {
+        match self {
+            Self::EncodingLimit => true,
+            Self::Trap(reason) => reason.is_encoding_limit(),
+            Self::EvalError
+            | Self::AssertFalse
+            | Self::ModuleError
+            | Self::UndefinedIdent
+            | Self::UnknownError => false,
+        }
+    }
+
     /// Trace JSON `violation.kind` string.
     #[inline]
     pub const fn violation_kind(self) -> &'static str {
         match self {
-            Self::EncodingLimit => ViolationKind::Encoding.as_wire(),
+            Self::EncodingLimit | Self::Trap(_) => ViolationKind::Encoding.as_wire(),
             Self::EvalError | Self::ModuleError | Self::UndefinedIdent | Self::UnknownError => {
                 ViolationKind::Evaluation.as_wire()
             }
@@ -276,13 +498,15 @@ impl RaisedKind {
     }
 }
 
-/// Complete typed fault classification, explicitly separating encoding limits from core
-/// evaluation errors, false assertions, standard-module errors, state `CONSTRAINT` errors,
-/// and `ACTION_CONSTRAINT` errors.
+/// Complete typed fault classification, explicitly separating encoding limits and typed
+/// traps from core evaluation errors, false assertions, standard-module errors, state
+/// `CONSTRAINT` errors, and `ACTION_CONSTRAINT` errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaultKind {
     /// Value outside warpspec's state encoding while evaluating `Next`.
     EncodingLimit,
+    /// Compiled model trap with its typed [`TrapReason`] while evaluating `Next`.
+    Trap(TrapReason),
     /// Core TLC evaluator error while evaluating `Next`.
     EvalError,
     /// False `Assert` while evaluating `Next`.
@@ -306,6 +530,7 @@ impl FaultKind {
         match stage {
             FaultStage::Next => match cause {
                 FaultCause::EncodingLimit => Self::EncodingLimit,
+                FaultCause::Trap(reason) => Self::Trap(reason),
                 FaultCause::EvalError => Self::EvalError,
                 FaultCause::AssertFalse => Self::AssertFalse,
                 FaultCause::ModuleError => Self::ModuleError,
@@ -319,8 +544,8 @@ impl FaultKind {
 
     /// Decodes a wire `fault` code (`FAULT_*` bitmask) into a typed [`FaultKind`].
     /// Returns `None` for `0`, unknown bits, or contradictory flags (`FAULT_CONSTRAINT` and
-    /// `FAULT_ACTION_CONSTRAINT` set together, or `FAULT_MODULE`/`FAULT_UNDEFINED` without
-    /// `FAULT_EVAL`).
+    /// `FAULT_ACTION_CONSTRAINT` set together, `FAULT_MODULE`/`FAULT_UNDEFINED`/`FAULT_UNKNOWN`
+    /// without `FAULT_EVAL`, or trap bits without `FAULT_OVERFLOW`).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
         if code & FAULT_PRUNING == FAULT_PRUNING {
@@ -343,6 +568,7 @@ impl FaultKind {
     pub const fn cause(self) -> FaultCause {
         match self {
             Self::EncodingLimit => FaultCause::EncodingLimit,
+            Self::Trap(reason) => FaultCause::Trap(reason),
             Self::EvalError => FaultCause::EvalError,
             Self::AssertFalse => FaultCause::AssertFalse,
             Self::ModuleError => FaultCause::ModuleError,
@@ -357,6 +583,7 @@ impl FaultKind {
     pub const fn stage(self) -> FaultStage {
         match self {
             Self::EncodingLimit
+            | Self::Trap(_)
             | Self::EvalError
             | Self::AssertFalse
             | Self::ModuleError
@@ -373,13 +600,33 @@ impl FaultKind {
         self.stage().is_pruning()
     }
 
-    /// Whether this fault is a warpspec encoding limit rather than a TLC error.
+    /// Typed [`TrapReason`] if this fault is a compiled model trap (at any stage).
     #[inline]
-    pub const fn is_encoding_limit(self) -> bool {
-        matches!(self.cause(), FaultCause::EncodingLimit)
+    pub const fn trap_reason(self) -> Option<TrapReason> {
+        self.cause().trap_reason()
     }
 
-    /// TLC exception class if this fault is a TLC error rather than an encoding limit.
+    /// Whether this fault is a compiled model trap carrying a [`TrapReason`].
+    #[inline]
+    pub const fn is_trap(self) -> bool {
+        self.cause().is_trap()
+    }
+
+    /// Whether this fault stops the compiled run without a TLC error (`EncodingLimit` or any
+    /// `Trap`).
+    #[inline]
+    pub const fn is_non_tlc_stop(self) -> bool {
+        self.cause().is_non_tlc_stop()
+    }
+
+    /// Whether this fault is an encoding or capacity limit (bare `EncodingLimit` or an
+    /// encoding-class `TrapReason`).
+    #[inline]
+    pub const fn is_encoding_limit(self) -> bool {
+        self.cause().is_encoding_limit()
+    }
+
+    /// TLC exception class if this fault is a TLC error rather than a warpspec stop.
     #[inline]
     pub const fn raised(self) -> Option<RaisedKind> {
         self.cause().raised()
@@ -396,8 +643,9 @@ pub enum NextFault {
 }
 
 impl NextFault {
-    // retain the low overflow kind for readers that do not know the site flag
-    const FORK: u32 = (1 << 7) | FAULT_OVERFLOW;
+    // retain the low overflow kind for readers that do not know the site flag, above FAULT_VALID_MASK
+    const FORK_BIT: u32 = 1 << 11;
+    const FORK: u32 = Self::FORK_BIT | FAULT_OVERFLOW;
 
     /// Preserve the fork sentinel when converting a traced build to a callback result
     pub const fn from_build(code: u32, site: Option<u64>) -> Self {
@@ -427,3 +675,5 @@ impl NextFault {
         }
     }
 }
+
+const _: () = assert!(FAULT_VALID_MASK & NextFault::FORK_BIT == 0);

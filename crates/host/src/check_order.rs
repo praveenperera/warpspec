@@ -269,9 +269,17 @@ impl ActionFail {
                 let raised = match fault {
                     Some(f @ (Fault::Assert | Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown)) => crate::generated::Raised::of(Some(f)).expect("evaluation fault").kind(),
                     Some(Fault::Overflow) => {
-                        return Err(atom_overflow::<P>(
+                        return Err(atom_trap_stop::<P>(
                             P::meta().live.state_atoms,
                             P::meta().live.action[k].1 + 1,
+                            None,
+                        ));
+                    }
+                    Some(Fault::Trap(reason)) => {
+                        return Err(atom_trap_stop::<P>(
+                            P::meta().live.state_atoms,
+                            P::meta().live.action[k].1 + 1,
+                            Some(reason),
                         ));
                     }
                     None => {
@@ -405,6 +413,25 @@ pub(crate) fn atom_overflow<P: Spec>(base: usize, code: u32) -> Report {
         name,
         format!("checker error: {ATOM_OVERFLOW_PREFIX}{name}"),
     ))
+}
+
+/// The error that stops a run when evaluating liveness atom `code` past `base` hit an encoding
+/// limit or typed compiled trap
+pub(crate) fn atom_trap_stop<P: Spec>(
+    base: usize,
+    code: u32,
+    reason: Option<warpspec_abi::TrapReason>,
+) -> Report {
+    match reason {
+        None => atom_overflow::<P>(base, code),
+        Some(trap) if trap.is_encoding_limit() => atom_overflow::<P>(base, code),
+        Some(trap) => {
+            let name = atom_name::<P>(base, code);
+            Report::new(crate::HostStop::unsupported(format!(
+                "liveness atom {name} stopped: {trap}"
+            )))
+        }
+    }
 }
 
 /// A hash of a state's own words, distinguishing concrete states within one orbit or view.
@@ -3194,7 +3221,7 @@ mod tests {
 
         fn encoding(exit: &SearchExit) -> u64 {
             match exit {
-                SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site }, .. }) => site.get(),
+                SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site, .. }, .. }) => site.get(),
                 other => panic!("{other:?}"),
             }
         }
@@ -3571,6 +3598,63 @@ mod tests {
             };
             let exit = search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
             assert_eq!(damage(&exit), "malformed original build evidence");
+        }
+
+        #[test]
+        fn typed_trap_reasons_preserve_stop_class_and_reason() {
+            use warpspec_abi::{FaultKind, TrapClass, TrapReason};
+
+            let _runtime = crate::rt::test_support::runtime_alone();
+            let bare = settle(vec![(
+                0,
+                1,
+                BuildOutcome::Failed {
+                    fault: FaultKind::EncodingLimit.to_code(),
+                    site: warpspec_abi::NO_SITE,
+                },
+                0,
+            )]);
+            assert!(matches!(
+                bare,
+                SearchExit::Stopped(EngineStop {
+                    reason: Stop::Encoding { site, reason: None },
+                    ..
+                }) if site.get() == warpspec_abi::NO_SITE
+            ));
+            for trap in TrapReason::ALL {
+                let exit = settle(vec![(
+                    0,
+                    1,
+                    BuildOutcome::Failed {
+                        fault: FaultKind::Trap(trap).to_code(),
+                        site: warpspec_abi::NO_SITE,
+                    },
+                    0,
+                )]);
+                match trap.class() {
+                    TrapClass::Encoding => assert!(
+                        matches!(
+                            exit,
+                            SearchExit::Stopped(EngineStop {
+                                reason: Stop::Encoding { site, reason: Some(r) },
+                                ..
+                            }) if site.get() == warpspec_abi::NO_SITE && r == trap
+                        ),
+                        "{trap:?}: {exit:?}"
+                    ),
+                    TrapClass::Unsupported => assert_eq!(refusal(&exit), trap.description(), "{trap:?}"),
+                    TrapClass::Unsettled => assert!(
+                        matches!(
+                            &exit,
+                            SearchExit::Stopped(EngineStop {
+                                reason: Stop::Unsettled { reason },
+                                ..
+                            }) if reason.as_str() == trap.description()
+                        ),
+                        "{trap:?}: {exit:?}"
+                    ),
+                }
+            }
         }
 
     }

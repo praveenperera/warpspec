@@ -43,6 +43,11 @@ pub(crate) enum Completion {
         name: String,
         limit: warpspec_gen::pipeline::types::EncodingLimit,
     },
+    /// A compiled runner stopped on an encoding limit or encoding-class trap
+    RunnerEncoding {
+        message: String,
+        reason: Option<warpspec_abi::TrapReason>,
+    },
     /// The compiler declined the spec and nothing else could answer
     Declined(Declined),
 }
@@ -503,6 +508,9 @@ impl Output {
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
             Ok(Completion::Encoding { name, limit }) => {
                 stop::encoding(&self, &startup, &name, limit)
+            }
+            Ok(Completion::RunnerEncoding { message, reason }) => {
+                stop::runner_encoding(&self, &startup, &message, reason)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
             Err(stop) => stop::show(&self, &stop, &startup, StopExtras::None),

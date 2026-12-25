@@ -796,7 +796,10 @@ mod tests {
     #[test]
     fn encoding_origin_controls_next_vs_property_routing_regardless_of_progress() {
         let unavailable = SearchExit::Stopped(EngineStop {
-            reason: Stop::Encoding { site: NonZeroU64::new(warpspec_abi::FORK_SITE).unwrap() },
+            reason: Stop::Encoding {
+                site: NonZeroU64::new(warpspec_abi::FORK_SITE).unwrap(),
+                reason: None,
+            },
             progress: Progress::Unavailable,
         });
         assert!(matches!(

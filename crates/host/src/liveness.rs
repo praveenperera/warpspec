@@ -40,7 +40,7 @@ use crate::check_order::{
     with_keep_call_stack,
 };
 pub(crate) use crate::check_order::{
-    ActionFail, AtomRaised, InitFailure, StepTo, atom_error, atom_name, atom_overflow,
+    ActionFail, AtomRaised, InitFailure, StepTo, atom_error, atom_name,
     first_next_state_atom_err, raised_name, state_fp, state_fp_hi, state_key,
 };
 use crate::generated::{
@@ -1193,8 +1193,11 @@ fn step_path<P: Spec>(g: &Graph, property: &'static str, from: u32, to: StepTo<P
 fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Totals, start: Instant, text: Option<&mut Option<String>>, mem: &Mem) -> Result<Value> {
     let (base, code) = (raised.base::<P>(), raised.code);
     let fault = raised.fault::<P>();
-    if fault == Some(Fault::Overflow) {
-        return Err(atom_overflow::<P>(base, code));
+    if let Some(Fault::Overflow) = fault {
+        return Err(crate::check_order::atom_trap_stop::<P>(base, code, None));
+    }
+    if let Some(Fault::Trap(reason)) = fault {
+        return Err(crate::check_order::atom_trap_stop::<P>(base, code, Some(reason)));
     }
     let Some(kind) = raised_name(fault) else {
         return atom_error::<P>(base, code, false).map(|()| unreachable!("a nonzero code is an error"));
@@ -1233,9 +1236,12 @@ fn init_atom_overflow<P: Spec>(item: crate::init_order::Item, code: u32) -> Resu
     if let crate::init_order::Item::Kept(i) = item
         && let Some(k) = code.checked_sub(1)
         && let Some(s) = P::init().get(i)
-        && Fault::from_code(P::atom_fault(s, s, k)) == Some(Fault::Overflow)
     {
-        return Err(atom_overflow::<P>(0, code));
+        match Fault::from_code(P::atom_fault(s, s, k)) {
+            Some(Fault::Overflow) => return Err(crate::check_order::atom_trap_stop::<P>(0, code, None)),
+            Some(Fault::Trap(reason)) => return Err(crate::check_order::atom_trap_stop::<P>(0, code, Some(reason))),
+            _ => {}
+        }
     }
     Ok(())
 }

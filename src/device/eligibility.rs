@@ -811,9 +811,12 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
             Kind::Capacity,
             format!("GPU search reached its {} capacity limit", limit.as_wire()),
         )),
-        ClaimStop::Encoding { site } => Attempt::Declined(cpu_blocker(
+        ClaimStop::Encoding { site, reason } => Attempt::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
-            format!("GPU encoding overflow at site {site}"),
+            match reason {
+                Some(trap) => format!("GPU encoding overflow ({trap}) at site {site}"),
+                None => format!("GPU encoding overflow at site {site}"),
+            },
         )),
         ClaimStop::Refusal { reason } | ClaimStop::Unsettled { reason } => {
             Attempt::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
@@ -1033,11 +1036,26 @@ mod tests {
         );
         let Attempt::Declined(enc) = classify_claim_stop::<()>(&ClaimStop::Encoding {
             site: NonZeroU64::new(7).unwrap(),
+            reason: None,
         }) else {
             panic!("expected Declined for Encoding");
         };
         assert_eq!(enc.kind, Kind::UnsupportedConstruct);
         assert_eq!(enc.reason, "GPU encoding overflow at site 7");
+        let Attempt::Declined(enc_trap) = classify_claim_stop::<()>(&ClaimStop::Encoding {
+            site: NonZeroU64::new(9).unwrap(),
+            reason: Some(warpspec_abi::TrapReason::Capacity),
+        }) else {
+            panic!("expected Declined for typed Encoding trap");
+        };
+        assert_eq!(enc_trap.kind, Kind::UnsupportedConstruct);
+        assert_eq!(
+            enc_trap.reason,
+            format!(
+                "GPU encoding overflow ({}) at site 9",
+                warpspec_abi::TrapReason::Capacity.description()
+            )
+        );
         let decline = Decline {
             backend: Platform::Cuda,
             outcome: Outcome::Refused,

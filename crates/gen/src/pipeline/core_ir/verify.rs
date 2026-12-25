@@ -615,7 +615,7 @@ impl Verifier<'_> {
             return Err(CoreVerifyError::UnknownSite(site));
         }
         // every stop without an answer says why
-        if matches!(s.cause, SiteCause::Fault(f) if f.is_encoding_limit()) {
+        if matches!(s.cause, SiteCause::Fault(f) if f.is_non_tlc_stop()) {
             return Err(CoreVerifyError::UnexplainedStop(site));
         }
         let stage = s.fault().stage();
