@@ -535,10 +535,43 @@ pub fn sany_levels(checked: &warpspec_syntax::Checked) -> HashMap<(String, Strin
     out
 }
 
+/// Whether `module` or any module it transitively `EXTENDS` declares a `CONSTANT` or `VARIABLE`
+/// (matching SANY's `!ModuleNode.isParameterFree()`), resolving module names through `lookup`
+pub fn parameterized_with<'a>(
+    mut lookup: impl FnMut(&str) -> Option<&'a Module>,
+    module: &str,
+) -> bool {
+    fn has_params<'a>(
+        lookup: &mut impl FnMut(&str) -> Option<&'a Module>,
+        module: &str,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        if !seen.insert(module.to_string()) {
+            return false;
+        }
+        let Some(m) = lookup(module) else {
+            return false;
+        };
+        !m.constants.is_empty()
+            || !m.variables.is_empty()
+            || m.extends.iter().any(|e| has_params(lookup, e, seen))
+    }
+    has_params(&mut lookup, module, &mut HashSet::new())
+}
+
+/// Whether `module` or any module it transitively `EXTENDS` declares a `CONSTANT` or `VARIABLE`
+/// (matching SANY's `!ModuleNode.isParameterFree()`)
+pub fn parameterized(sources: &HashMap<String, Result<Module, String>>, module: &str) -> bool {
+    parameterized_with(
+        |name| sources.get(name).and_then(|res| res.as_ref().ok()),
+        module,
+    )
+}
+
 /// The modules whose definitions TLC computes anew at each use rather than once at startup:
-/// those an `INSTANCE` instantiates that declare a `CONSTANT` or `VARIABLE`
-/// (`ModuleNode.processConstantDefns`), as a module extending them reads their definitions;
-/// the copies an `INSTANCE` makes of them TLC keeps.
+/// those an `INSTANCE` instantiates that declare or transitively `EXTENDS` a `CONSTANT` or
+/// `VARIABLE` (`ModuleNode.processConstantDefns`), as a module extending them reads their
+/// definitions; the copies an `INSTANCE` makes of them TLC keeps.
 pub fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> HashSet<String> {
     let instantiated: HashSet<&str> = sources
         .values()
@@ -547,12 +580,7 @@ pub fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> Hash
         .collect();
     instantiated
         .into_iter()
-        .filter(|n| {
-            matches!(
-                sources.get(*n),
-                Some(Ok(m)) if !m.constants.is_empty() || !m.variables.is_empty()
-            )
-        })
+        .filter(|n| parameterized(sources, n))
         .map(str::to_string)
         .collect()
 }
@@ -702,5 +730,60 @@ mod tests {
         assert!(resolved.contains(&(Some("Root".into()), "Bar".into())));
         assert!(!resolved.contains(&(Some("Other".into()), "Bar".into())));
         assert!(!resolved.contains(&(None, "Bar".into())));
+    }
+
+    #[test]
+    fn parameterized_and_unkept_walk_direct_extends() {
+        let e = "---- MODULE E ----\nVARIABLE y\nZE == TRUE \\/ TRUE\n====\n";
+        let n = "---- MODULE N ----\nEXTENDS E\nZN == TRUE \\/ TRUE\nAN == ZN /\\ y' = y\n====\n";
+        let ext = "---- MODULE Ext ----\nVARIABLE x\nI == INSTANCE N WITH y <- x\n====\n";
+        let user = load_modules("Ext", ext, &[("E", e), ("N", n)]);
+        assert!(parameterized(&user, "E"));
+        assert!(parameterized(&user, "N"));
+        let unkept = unkept_modules(&user);
+        assert!(unkept.contains("N"));
+        assert!(!unkept.contains("E"));
+
+        let e3 = "---- MODULE E3 ----\nZE == TRUE \\/ TRUE\n====\n";
+        let n3 = "---- MODULE N3 ----\nEXTENDS E3\nZN == TRUE \\/ TRUE\n====\n";
+        let ext3 = "---- MODULE Ext3 ----\nVARIABLE x\nI == INSTANCE N3\n====\n";
+        let user3 = load_modules("Ext3", ext3, &[("E3", e3), ("N3", n3)]);
+        assert!(!parameterized(&user3, "E3"));
+        assert!(!parameterized(&user3, "N3"));
+        assert!(!unkept_modules(&user3).contains("N3"));
+    }
+
+    #[test]
+    fn parameterized_and_unkept_walk_transitive_extends_for_constants_and_variables() {
+        let base_c = "---- MODULE BaseC ----\nCONSTANT C\nFC == C\n====\n";
+        let mid_c = "---- MODULE MidC ----\nEXTENDS BaseC\nMC == FC\n====\n";
+        let leaf_c = "---- MODULE LeafC ----\nEXTENDS MidC\nLC == MC\n====\n";
+        let root_c = "---- MODULE RootC ----\nCONSTANT K\nI == INSTANCE LeafC WITH C <- K\n====\n";
+        let user_c = load_modules(
+            "RootC",
+            root_c,
+            &[("BaseC", base_c), ("MidC", mid_c), ("LeafC", leaf_c)],
+        );
+        assert!(parameterized(&user_c, "BaseC"));
+        assert!(parameterized(&user_c, "MidC"));
+        assert!(parameterized(&user_c, "LeafC"));
+        let unkept_c = unkept_modules(&user_c);
+        assert!(unkept_c.contains("LeafC"));
+        assert!(!unkept_c.contains("MidC"));
+        assert!(!unkept_c.contains("BaseC"));
+
+        let base_v = "---- MODULE BaseV ----\nVARIABLE v\nFV == v\n====\n";
+        let mid_v = "---- MODULE MidV ----\nEXTENDS BaseV\nMV == FV\n====\n";
+        let leaf_v = "---- MODULE LeafV ----\nEXTENDS MidV\nLV == MV\n====\n";
+        let root_v = "---- MODULE RootV ----\nVARIABLE x\nI == INSTANCE LeafV WITH v <- x\n====\n";
+        let user_v = load_modules(
+            "RootV",
+            root_v,
+            &[("BaseV", base_v), ("MidV", mid_v), ("LeafV", leaf_v)],
+        );
+        assert!(parameterized(&user_v, "BaseV"));
+        assert!(parameterized(&user_v, "MidV"));
+        assert!(parameterized(&user_v, "LeafV"));
+        assert!(unkept_modules(&user_v).contains("LeafV"));
     }
 }

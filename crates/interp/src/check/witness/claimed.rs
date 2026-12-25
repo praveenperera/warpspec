@@ -21,7 +21,7 @@ use crate::check::search::{Explored, Search};
 use crate::check::verdict::{NextCause, PropertyKind, Pruner, Raised, Verdict};
 use crate::check::witness::claim::{Terminal, WireReplay};
 use crate::check::witness::{
-    ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, mismatch, require,
+    ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
 };
 
 /// The claim a run confirms, step by step
@@ -57,8 +57,13 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
                 self.witness_expansion(stem)
             }
             Terminal::SafetyTemporal { .. } => self.witness_safety(),
-            Terminal::Init(_) => self.initial_failure(publish, mismatch()),
-            Terminal::Pass(_) | Terminal::Cycle { .. } => Err(mismatch()),
+            Terminal::Init(_) => self.initial_failure(
+                publish,
+                WitnessMismatch::InitialFailureDidNotRepeat.into_fault(),
+            ),
+            Terminal::Pass(_) | Terminal::Cycle { .. } => {
+                Err(WitnessMismatch::UnexpectedTerminalInVerify.into_fault())
+            }
         }
         .map(Explored::from)
     }
@@ -72,10 +77,13 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             status,
         } = w.terminal()?
         else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::ExpectedCycleTerminal.into_fault());
         };
         if w.continued.is_some() {
-            require(w.events()?.is_empty())?;
+            let count = w.events()?.len();
+            check(count == 0, || {
+                WitnessMismatch::ContinuedCycleHasEarlierEvents { count }
+            })?;
         }
         let full_states =
             self.live.is_none() && matches!(self.unrecorded, Some(Unrecorded::Symmetry(_)));
@@ -97,7 +105,7 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
                     .0
                     .cycle(self, plan, source, lasso, status, true)?
             }
-            _ => return Err(mismatch()),
+            _ => return Err(WitnessMismatch::MissingLivenessPlan.into_fault()),
         };
         self.install_counts();
         self.m.set_effects(Effects::Run);
@@ -183,7 +191,7 @@ impl Evidence for Claimed {
         from: &List<Value>,
     ) -> R<Expansion> {
         let Terminal::Expansion { step, .. } = self.0.terminal()? else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::StoppedStepWithoutExpansion.into_fault());
         };
         Ok(match step {
             Some(claim::StoppedStep::Passed) => Expansion::Complete,
@@ -206,9 +214,16 @@ impl Evidence for Claimed {
             ..
         }) = w.terminal()?
         else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::ExpectedInitialAtomFault.into_fault());
         };
-        require(raises(which, *fault, &error.atom, &error.error))?;
+        check(raises(which, *fault, &error.atom, &error.error), || {
+            WitnessMismatch::InitialAtomFaultMismatch {
+                expected_atom: which.name.as_str().to_owned(),
+                actual_atom: error.atom.clone(),
+                expected_raised: fault.raised,
+                actual_raised: Raised::of(&error.error.to_fault()).and_then(Raised::claimed),
+            }
+        })?;
         w.settle(s)
     }
 
@@ -219,13 +234,18 @@ impl Evidence for Claimed {
             ..
         }) = w.terminal()?
         else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::ExpectedInitialIncomplete.into_fault());
         };
-        require(w.partial_matches(vars, state)?)?;
+        check(w.partial_matches(vars, state)?, || {
+            WitnessMismatch::InitialIncompleteStateMismatch
+        })?;
         // the wire counts the incomplete emission, the diagnostic excludes it
         let mut counts = crate::finalize::search_counts(s.m, &s.stats);
         if !s.deepens() {
-            counts.generated = counts.generated.checked_add(1).ok_or_else(mismatch)?;
+            counts.generated = counts
+                .generated
+                .checked_add(1)
+                .ok_or_else(|| WitnessMismatch::InitialIncompleteCountOverflow.into_fault())?;
             counts.initial = counts.generated;
         }
         w.settle_at(s, counts)
@@ -238,21 +258,32 @@ impl Evidence for Claimed {
             ..
         }) = w.terminal()?
         else {
-            return Err(mismatch());
+            return Err(WitnessMismatch::ExpectedInitialGenerationFault.into_fault());
         };
-        require(
-            site.site == 0 && Raised::of(error).and_then(Raised::claimed) == Some(site.raised),
-        )?;
+        let actual_raised = Raised::of(error).and_then(Raised::claimed);
+        check(site.site == 0 && actual_raised == Some(site.raised), || {
+            WitnessMismatch::InitialGenerationFaultMismatch {
+                site: site.site,
+                expected_raised: site.raised,
+                actual_raised,
+            }
+        })?;
         w.settle(s)
     }
 
     fn initial_check(s: &Search<'_, '_, Self>, failure: Option<Failure>) -> R<()> {
         let w = &s.evidence.0;
         if w.view_failure.is_some() {
-            require(failure.is_none())?;
+            check(failure.is_none(), || {
+                WitnessMismatch::UnexpectedFailureAfterViewError
+            })?;
             return w.settle(s);
         }
-        Self::accept(s, failure.ok_or_else(mismatch)?).map(drop)
+        Self::accept(
+            s,
+            failure.ok_or_else(|| WitnessMismatch::MissingInitialCheckFailure.into_fault())?,
+        )
+        .map(drop)
     }
 
     fn accept(s: &Search<'_, '_, Self>, failure: Failure) -> R<VerifiedFailure> {
@@ -265,10 +296,13 @@ impl Evidence for Claimed {
     fn finish(s: &Search<'_, '_, Self>, verdict: &Verdict) -> R<()> {
         let w = &s.evidence.0;
         if w.continued.is_some() && matches!(w.terminal()?, Terminal::Pass(Some(_))) {
-            require(matches!(verdict, Verdict::Passed | Verdict::Continued(_)))?;
+            check(
+                matches!(verdict, Verdict::Passed | Verdict::Continued(_)),
+                || WitnessMismatch::ContinuedPassVerdictMismatch,
+            )?;
             w.settle(s)?;
         }
-        require(w.stands())
+        check(w.stands(), || WitnessMismatch::UnconfirmedClaim)
     }
 }
 
@@ -282,9 +316,21 @@ impl WireReplay {
     /// [`Self::settle`], for a search that counted `c`
     fn settle_at(&self, s: &Search<'_, '_, Claimed>, c: SearchCounts) -> R<()> {
         if let Some(cursor) = &self.continued {
-            require(cursor.events == self.events()?.len())?;
+            let expected_events = self.events()?.len();
+            check(cursor.events == expected_events, || {
+                WitnessMismatch::UnconsumedContinuedEvents {
+                    expected: expected_events,
+                    actual: cursor.events,
+                }
+            })?;
             if !matches!(self.terminal()?, Terminal::Init(_)) {
-                require(cursor.rows == self.history()?.rows.len())?;
+                let expected_rows = self.history()?.rows.len();
+                check(cursor.rows == expected_rows, || {
+                    WitnessMismatch::UnconsumedContinuedRows {
+                        expected: expected_rows,
+                        actual: cursor.rows,
+                    }
+                })?;
             }
         }
         let len = match self.terminal()? {
@@ -294,20 +340,32 @@ impl WireReplay {
                 self.last_row()?.emissions.len()
             }
             Terminal::Pass(None) | Terminal::SafetyTemporal { .. } | Terminal::Cycle { .. } => {
-                return Err(mismatch());
+                return Err(WitnessMismatch::UnexpectedTerminalAtSettle.into_fault());
             }
         };
+        check(self.emitted == len, || {
+            WitnessMismatch::SettleEmissionCount {
+                expected: len,
+                actual: self.emitted,
+            }
+        })?;
         let t = &self.expected;
-        require(
-            self.emitted == len
-                && (
-                    t.init.ok_or_else(mismatch)?.generated,
-                    t.generated,
-                    t.distinct,
-                    t.queue,
-                    t.depth,
-                ) == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
-        )?;
+        let expected_totals = (
+            t.init
+                .ok_or_else(|| WitnessMismatch::MissingInitialTotals.into_fault())?
+                .generated,
+            t.generated,
+            t.distinct,
+            t.queue,
+            t.depth,
+        );
+        let actual_totals = (c.initial, c.generated, c.distinct, c.queue, c.diameter);
+        check(expected_totals == actual_totals, || {
+            WitnessMismatch::SettleTotalsMismatch {
+                expected: expected_totals,
+                actual: actual_totals,
+            }
+        })?;
         self.confirm_lookups(s)?;
         s.m.set_effects(Effects::Run);
         Ok(())
@@ -321,12 +379,25 @@ impl WireReplay {
             Terminal::Expansion { failure, .. } => (None, Some(failure)),
             Terminal::TemporalNext { raised, .. } => {
                 let Failure::Liveness { atom, error, .. } = f else {
-                    return Err(mismatch());
+                    return Err(WitnessMismatch::ExpectedLivenessFailure {
+                        actual: describe_failure(s, f),
+                    }
+                    .into_fault());
                 };
-                return require(raises(&raised.atom, raised.fault, atom, error));
+                return check(raises(&raised.atom, raised.fault, atom, error), || {
+                    WitnessMismatch::LivenessAtomFaultMismatch {
+                        expected_atom: raised.atom.name.as_str().to_owned(),
+                        actual_atom: atom.clone(),
+                        expected_raised: raised.fault.raised,
+                        actual_raised: Raised::of(&error.to_fault()).and_then(Raised::claimed),
+                    }
+                });
             }
             Terminal::Pass(_) | Terminal::SafetyTemporal { .. } | Terminal::Cycle { .. } => {
-                return Err(mismatch());
+                return Err(WitnessMismatch::UnexpectedTerminalForFailure {
+                    actual: describe_failure(s, f),
+                }
+                .into_fault());
             }
         };
         let check = |which: &claim::Check, k: usize, name: &str| {
@@ -458,7 +529,10 @@ impl WireReplay {
             }
             _ => false,
         };
-        require(matches)
+        super::check(matches, || WitnessMismatch::FailureMismatch {
+            expected: describe_claimed_failure(initial, expansion),
+            actual: describe_failure(s, f),
+        })
     }
 
     /// The temporal predicate `step` names, raising again on the claimed step of `from`, the
@@ -478,12 +552,24 @@ impl WireReplay {
                     .emissions
                     .iter()
                     .find(|e| e.occurrence == *occurrence)
-                    .ok_or_else(mismatch)?;
+                    .ok_or_else(|| {
+                        WitnessMismatch::MissingAtomFaultEdge {
+                            action: occurrence.action,
+                            emission: occurrence.emission,
+                        }
+                        .into_fault()
+                    })?;
                 self.decode(&emission.candidate.state)?.into()
             }
         };
         plan.raised(m, step.atom.name.as_str(), step.fault.raised, from, &to)?
-            .ok_or_else(mismatch)
+            .ok_or_else(|| {
+                WitnessMismatch::AtomFaultDidNotRepeat {
+                    atom: step.atom.name.as_str().to_owned(),
+                    expected_raised: step.fault.raised,
+                }
+                .into_fault()
+            })
     }
 }
 
@@ -492,4 +578,164 @@ fn raises(which: &claim::Check, fault: claim::Fault, atom: &str, error: &TlcErro
     which.name.as_str() == atom
         && fault.site == 0
         && Raised::of(&error.to_fault()).and_then(Raised::claimed) == Some(fault.raised)
+}
+
+fn describe_predicate(p: &claim::Predicate) -> String {
+    match p {
+        claim::Predicate::Violated {} => "violated".into(),
+        claim::Predicate::EncodingOverflow {} => "encoding overflow".into(),
+        claim::Predicate::Raised { fault } => {
+            format!("raised {:?} at site {}", fault.raised, fault.site)
+        }
+        claim::Predicate::Unclassified {} => "raised (unclassified)".into(),
+    }
+}
+
+fn describe_claimed_failure(
+    initial: Option<&claim::InitFault>,
+    expansion: Option<&claim::ExpansionFault>,
+) -> String {
+    use claim::{ExpansionFault as X, InitFault, InitialCheck as I, SuccessorCheck as S};
+    match (initial, expansion) {
+        (
+            Some(InitFault::Check(I::Invariant {
+                which, predicate, ..
+            })),
+            _,
+        ) => format!(
+            "initial invariant #{} {} ({})",
+            which.index,
+            which.name.as_str(),
+            describe_predicate(predicate)
+        ),
+        (
+            Some(InitFault::Check(I::Property {
+                which, predicate, ..
+            })),
+            _,
+        ) => format!(
+            "initial property #{} {} ({})",
+            which.index,
+            which.name.as_str(),
+            describe_predicate(predicate)
+        ),
+        (Some(InitFault::Check(I::Atom { which, fault })), _) => format!(
+            "initial atom #{} {} (raised {:?})",
+            which.index,
+            which.name.as_str(),
+            fault.raised
+        ),
+        (Some(InitFault::Check(I::Constraint { which, fault })), _) => format!(
+            "initial constraint #{} {} (raised {:?})",
+            which.index,
+            which.name.as_str(),
+            fault.raised
+        ),
+        (Some(InitFault::Check(I::View { fault })), _) => {
+            format!("initial view (raised {:?})", fault.raised)
+        }
+        (Some(InitFault::Generation(fault)), _) => {
+            format!("initial generation (raised {:?})", fault.raised)
+        }
+        (Some(InitFault::Incomplete(_)), _) => "initial incomplete".into(),
+        (_, Some(X::Deadlock)) => "deadlock".into(),
+        (
+            _,
+            Some(X::Check(S::Invariant {
+                which, predicate, ..
+            })),
+        ) => format!(
+            "invariant #{} {} ({})",
+            which.index,
+            which.name.as_str(),
+            describe_predicate(predicate)
+        ),
+        (_, Some(X::Check(S::Unclassified { which, .. }))) => format!(
+            "invariant #{} {} (raised unclassified)",
+            which.index,
+            which.name.as_str()
+        ),
+        (
+            _,
+            Some(X::Check(S::ActionProperty {
+                which, predicate, ..
+            })),
+        ) => format!(
+            "action property #{} {} ({})",
+            which.index,
+            which.name.as_str(),
+            describe_predicate(predicate)
+        ),
+        (_, Some(X::Check(S::Constraint { which, fault }))) => format!(
+            "successor constraint #{} {} (raised {:?})",
+            which.index,
+            which.name.as_str(),
+            fault.raised
+        ),
+        (_, Some(X::Check(S::ActionConstraint { which, fault }))) => format!(
+            "action constraint #{} {} (raised {:?})",
+            which.index,
+            which.name.as_str(),
+            fault.raised
+        ),
+        (_, Some(X::Check(S::View { fault }))) => {
+            format!("successor view (raised {:?})", fault.raised)
+        }
+        (_, Some(X::SuccessorUnassigned { .. })) => "successor unassigned".into(),
+        (_, Some(X::Next { fault, .. })) => {
+            format!(
+                "next error (raised {:?} at site {})",
+                fault.raised, fault.site
+            )
+        }
+        (
+            _,
+            Some(X::Constraint {
+                constraint, fault, ..
+            }),
+        ) => {
+            format!("constraint {constraint:?} (raised {:?})", fault.raised)
+        }
+        (None, None) => "none".into(),
+    }
+}
+
+fn describe_failure(s: &Search<'_, '_, Claimed>, f: &Failure) -> String {
+    match f {
+        Failure::Deadlock(_) => "deadlock".into(),
+        Failure::Invariant(k, _, Breach::False) => {
+            format!("invariant #{k} {} (violated)", s.props.invariants[*k].name)
+        }
+        Failure::Invariant(k, _, Breach::Error { raised, .. }) => format!(
+            "invariant #{k} {} (raised {:?})",
+            s.props.invariants[*k].name,
+            raised.claimed()
+        ),
+        Failure::Property(PropertyKind::Initial, k, _) => format!(
+            "initial property #{k} {} (violated)",
+            s.props.init_props[*k].name
+        ),
+        Failure::Property(PropertyKind::Action, k, _) => format!(
+            "action property #{k} {} (violated)",
+            s.props.action_props[*k].name
+        ),
+        Failure::Property(PropertyKind::SafetyTemporal, k, _) => {
+            format!("safety-temporal property #{k} (violated)")
+        }
+        Failure::InitPropertyError { k, raised, .. } => format!(
+            "initial property #{k} {} (raised {:?})",
+            s.props.init_props[*k].name,
+            raised.claimed()
+        ),
+        Failure::ActionPropertyError { k, raised, .. } => format!(
+            "action property #{k} {} (raised {:?})",
+            s.props.action_props[*k].name,
+            raised.claimed()
+        ),
+        Failure::Next(b) => format!("next {:?} (raised {:?})", b.cause, b.raised()),
+        Failure::Liveness { atom, error, .. } => format!(
+            "liveness atom {atom} (raised {:?})",
+            Raised::of(&error.to_fault()).and_then(Raised::claimed)
+        ),
+    }
 }

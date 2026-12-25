@@ -7,7 +7,7 @@ use warpspec_abi::wire::claim;
 use crate::error::{Fault, R};
 use crate::value::{self, Atom, Budget, Value};
 
-use crate::check::witness::{mismatch, require};
+use crate::check::witness::{WitnessMismatch, check};
 
 /// How a claim's state words read as the run's values
 pub(crate) enum StateWords {
@@ -23,7 +23,10 @@ impl StateWords {
     pub(super) fn decode(&self, words: &[u64]) -> R<Vec<Value>> {
         match self {
             Self::Scalar(atoms) => words.iter().map(|&w| word_value(atoms, w)).collect(),
-            Self::Packed(table) => table.get(words).cloned().ok_or_else(mismatch),
+            Self::Packed(table) => table
+                .get(words)
+                .cloned()
+                .ok_or_else(|| WitnessMismatch::UnknownPackedState.into_fault()),
         }
     }
 
@@ -70,14 +73,24 @@ impl StateWords {
 
 fn word_value(atoms: &[Atom], word: u64) -> R<Value> {
     let rank = word & u64::from(u32::MAX);
-    let atom = || atoms.get(rank as usize).cloned().ok_or_else(mismatch);
+    let atom = || {
+        atoms.get(rank as usize).cloned().ok_or_else(|| {
+            WitnessMismatch::AtomRankOutOfBounds {
+                rank,
+                len: atoms.len(),
+            }
+            .into_fault()
+        })
+    };
     match word >> 32 {
         1 if rank <= 1 => Ok(Value::Bool(rank != 0)),
         2 => Ok(Value::Str(atom()?)),
         3 => Ok(Value::Model(atom()?)),
         _ => {
             let n = i64::from_ne_bytes(word.to_ne_bytes());
-            require(i32::try_from(n).is_ok())?;
+            check(i32::try_from(n).is_ok(), || {
+                WitnessMismatch::ScalarIntOutOfRange { value: n }
+            })?;
             Ok(Value::Int(n))
         }
     }

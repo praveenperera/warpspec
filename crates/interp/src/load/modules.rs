@@ -10,7 +10,7 @@ use std::sync::Arc;
 use warpspec_sema::binding::{Binding, DeclSource};
 use warpspec_sema::cfg::cfg_names;
 use warpspec_sema::hir::{BuiltinId, JavaNative};
-use warpspec_sema::scopes::{Scopes, local_names, sany_levels, unkept_modules};
+use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
 };
@@ -618,8 +618,14 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                             .map(String::as_str)
                             .or_else(|| origins_in.get(d.name.as_str()).copied())
                             .unwrap_or(&inst.module);
-                        let wraps =
-                            substitutes && module_has_params(scope.sources, scope.standard, owner);
+                        let wraps = substitutes
+                            && parameterized_with(
+                                |name| match (scope.sources.get(name), scope.standard.get(name)) {
+                                    (Some(Ok(m)), _) | (_, Some((m, _))) => Some(m),
+                                    _ => None,
+                                },
+                                owner,
+                            );
                         // expansion also carries private helpers for the copied bodies;
                         // only exports become local declarations of the importing module
                         let local = inst.local
@@ -733,30 +739,4 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
     }
     out.push(m);
     Ok(())
-}
-
-/// Whether `module` or any module it transitively EXTENDS declares a constant or variable,
-/// matching when SANY wraps definitions owned by `module` in a `SubstInNode` on a substituting
-/// bare INSTANCE
-fn module_has_params(
-    sources: &HashMap<String, Result<Module, String>>,
-    standard: &HashMap<String, (Module, bool)>,
-    module: &str,
-) -> bool {
-    let mut todo = vec![module.to_string()];
-    let mut seen = HashSet::new();
-    while let Some(n) = todo.pop() {
-        if !seen.insert(n.clone()) {
-            continue;
-        }
-        let m = match (sources.get(&n), standard.get(&n)) {
-            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
-            _ => continue,
-        };
-        if !m.constants.is_empty() || !m.variables.is_empty() {
-            return true;
-        }
-        todo.extend(m.extends.iter().cloned());
-    }
-    false
 }
