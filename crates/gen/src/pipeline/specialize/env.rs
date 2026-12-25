@@ -3,6 +3,7 @@
 //! definitions share one frame, and each bound of a quantifier, CHOOSE, filter, map or function
 //! constructor, an `@` of an EXCEPT and a LAMBDA's parameters open one more
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use warpspec_abi::FaultStage;
@@ -41,13 +42,20 @@ pub struct Scoped<'a> {
 
 /// One frame of local names
 pub struct Frame<'a> {
-    /// Deterministic identity allocated by [`super::Spec`], or none for synthetic frames built
-    /// purely for read-only shape analysis
-    pub id: Option<FrameId>,
+    /// Deterministic identity allocated by [`super::Spec`], or unset for synthetic frames built
+    /// purely for read-only analysis until promoted by [`track_env`]
+    id: OnceCell<FrameId>,
     pub slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
     pub from: Source<'a>,
     pub next: Env<'a>,
+}
+
+impl Frame<'_> {
+    /// The frame's deterministic specialization identifier, or none if untracked
+    pub(super) fn id(&self) -> Option<FrameId> {
+        self.id.get().copied()
+    }
 }
 
 /// Where the values of a frame come from
@@ -100,7 +108,7 @@ pub(super) fn push_from<'a>(
     from: Source<'a>,
 ) -> Env<'a> {
     Some(Rc::new(Frame {
-        id: Some(ids.next()),
+        id: OnceCell::from(ids.next()),
         slots,
         from,
         next: env.clone(),
@@ -113,6 +121,7 @@ pub(super) fn let_frame<'a>(ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>
 }
 
 /// `env` with an untracked frame for read-only shape analysis (`ShapeFrames`), never cached
+/// unless promoted via [`track_env`]
 pub(super) fn push_untracked<'a>(env: &Env<'a>, slots: Vec<Bound<'a>>) -> Env<'a> {
     push_untracked_from(env, slots, Source::Unknown)
 }
@@ -124,7 +133,7 @@ pub(super) fn push_untracked_from<'a>(
     from: Source<'a>,
 ) -> Env<'a> {
     Some(Rc::new(Frame {
-        id: None,
+        id: OnceCell::new(),
         slots,
         from,
         next: env.clone(),
@@ -134,6 +143,29 @@ pub(super) fn push_untracked_from<'a>(
 /// `env` with an untracked LET frame for read-only shape analysis (`ShapeFrames`)
 pub(super) fn let_frame_untracked<'a>(g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
     push_untracked(env, g.defs.iter().map(Bound::Let).collect())
+}
+
+/// Assigns deterministic [`FrameId`]s to any untracked frames reachable from `env` so
+/// expressions compiled inside a `member_shape` reuse cached local evaluations across sibling
+/// fields and branches that share the same frame
+pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
+    let mut at = env.as_ref();
+    while let Some(frame) = at {
+        if frame.id.get().is_some() {
+            break;
+        }
+        let _ = frame.id.set(ids.next());
+        for slot in &frame.slots {
+            match slot {
+                Bound::Lazy(scoped) => track_env(ids, &scoped.env),
+                Bound::Op(Callable::Lambda(_, lenv)) | Bound::Op(Callable::Let(_, lenv)) => {
+                    track_env(ids, lenv);
+                }
+                Bound::Val(_) | Bound::Let(_) | Bound::Op(Callable::Global(_)) => {}
+            }
+        }
+        at = frame.next.as_ref();
+    }
 }
 
 /// What `slot` names in `env`, with the environment whose innermost frame holds it, or none
@@ -286,6 +318,7 @@ mod tests {
 
     use super::{
         FrameAlloc, FrameId, LookupCtx, Named, NamedKey, PrimedDeps, push, push_untracked,
+        track_env,
     };
     use crate::pipeline::core_ir::{EffectPhase, TempId};
     use crate::pipeline::specialize::value::Demand;
@@ -300,12 +333,19 @@ mod tests {
         let f1 = push(&mut a, &Some(f0.clone()), Vec::new()).unwrap();
         let g0 = push(&mut b, &None, Vec::new()).unwrap();
         let g1 = push(&mut b, &Some(g0.clone()), Vec::new()).unwrap();
-        assert_eq!(f0.id, g0.id);
-        assert_eq!(f1.id, g1.id);
-        assert_ne!(f0.id, f1.id);
-        assert!(f0.id.is_some());
+        assert_eq!(f0.id(), g0.id());
+        assert_eq!(f1.id(), g1.id());
+        assert_ne!(f0.id(), f1.id());
+        assert!(f0.id().is_some());
         let untracked = push_untracked(&None, Vec::new()).unwrap();
-        assert_eq!(untracked.id, None);
+        assert_eq!(untracked.id(), None);
+        let shared = Some(untracked.clone());
+        track_env(&mut a, &shared);
+        let tracked_id = untracked.id();
+        assert!(tracked_id.is_some());
+        // promoting the same shared frame again preserves its FrameId
+        track_env(&mut a, &shared);
+        assert_eq!(untracked.id(), tracked_id);
     }
 
     #[test]

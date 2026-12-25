@@ -32,7 +32,7 @@ use warpspec_value::canon::{
 use super::builtin::holds_set;
 use super::env::{
     Bound, Callable, Env, Scoped, Source, let_frame_untracked, lookup, push_untracked,
-    push_untracked_from,
+    push_untracked_from, track_env,
 };
 use super::value::Demand;
 use super::varying::varies;
@@ -1535,6 +1535,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(s.id());
         let shape = member_shape(self.input, s, env.clone());
+        self.track_shape(&shape);
         let known = !self.tests_subsets(&shape) || self.computed(x, env);
         let xv = self.value(x, env, st)?;
         let sv = match shape {
@@ -1578,12 +1579,37 @@ impl<'a> Spec<'a> {
     /// The set `e` denotes as membership tests it: by the shape a record product gives it
     /// where membership walks one's fields, otherwise by its own form
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
-        match member_shape(self.input, e, env.clone()) {
+        let shape = member_shape(self.input, e, env.clone());
+        self.track_shape(&shape);
+        match shape {
             MemberShape::Whole(..) => self.whole_val(e, env, st),
             shape @ (MemberShape::Records(_)
             | MemberShape::Union(_)
             | MemberShape::Functions(..)
             | MemberShape::Subsets(_)) => self.shape_val(shape, st),
+        }
+    }
+
+    /// Promotes untracked `LET` and argument frames created by `member_shape` to tracked
+    /// [`FrameId`]s before `shape_val` specializes expressions inside them
+    fn track_shape(&mut self, shape: &MemberShape<'a, Env<'a>>) {
+        match shape {
+            MemberShape::Records(fields) => {
+                for (_, s) in fields {
+                    self.track_shape(s);
+                }
+            }
+            MemberShape::Union(parts) => {
+                for p in parts {
+                    self.track_shape(p);
+                }
+            }
+            MemberShape::Functions(d, r) => {
+                self.track_shape(d);
+                self.track_shape(r);
+            }
+            MemberShape::Subsets(base) => self.track_shape(base),
+            MemberShape::Whole(_, env) => track_env(&mut self.frames, env),
         }
     }
 

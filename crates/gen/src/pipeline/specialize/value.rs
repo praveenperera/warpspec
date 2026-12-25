@@ -382,7 +382,7 @@ impl<'a> Spec<'a> {
         if let Bound::Val(v) = b {
             return self.demand(v, d, None);
         }
-        let cache_frame = match (d, at.as_ref().and_then(|f| f.id)) {
+        let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment, _) | (_, None) => None,

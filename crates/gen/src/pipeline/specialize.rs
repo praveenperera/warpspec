@@ -49,7 +49,7 @@ use std::rc::Rc;
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::AfterAssigned;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
 };
@@ -516,6 +516,8 @@ pub(crate) struct Spec<'a> {
     kept_domains: HashMap<ExprId, CanonValue>,
     /// Deterministic allocator of lexical frame identifiers for this specialization run
     frames: env::FrameAlloc,
+    /// Cached primed-read summaries per `(OpId, in_prime)` for global first-order operators
+    op_primed: HashMap<(OpId, bool), guard::OpPrimedSummary>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
     /// The recursive definitions being unfolded, innermost last
@@ -609,6 +611,7 @@ impl<'a> Spec<'a> {
             held: HashMap::new(),
             fixed: HashMap::new(),
             frames: env::FrameAlloc::default(),
+            op_primed: HashMap::new(),
             names: vec![Vec::new()],
             joined: 0,
             kept_domains: kept_domains(input),

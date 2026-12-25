@@ -645,7 +645,37 @@ TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
 fn unprimed_let_reused_across_sixteen_primed_assignments_compiles_compactly() {
     // an expensive unprimed LET referenced across 16 primed assignments (and alongside a
     // sibling primed LET) must stay cached across every assignment instead of recompiling
-    let pkg = Fixture::load(
+    let two_assigns = Fixture::load(
+        "UnprimedLetTwoAssigns",
+        r#"---- MODULE UnprimedLetTwoAssigns ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s1, s2, s3, v0, v1, chk
+Init ==
+    /\ s1 \in SUBSET (1..3)
+    /\ s2 \in SUBSET (1..3)
+    /\ s3 \in SUBSET (1..3)
+    /\ v0 = 0 /\ v1 = 0 /\ chk = 0
+Next ==
+    LET m == Cardinality({k \in s1 : k % 2 = 1})
+           + Cardinality({k \in s2 : k >= 2})
+           + Cardinality({k \in s3 : k \in s1 \/ k \in s2})
+           + Cardinality(s1 \cup s2)
+           + Cardinality(s2 \cap s3)
+        ok == m <= 12
+        next_chk == v0' + 1
+    IN /\ ok
+       /\ s1' = s1 /\ s2' = s2 /\ s3' = s3
+       /\ v0' = IF ok THEN m ELSE 0
+       /\ v1' = m
+       /\ chk' = next_chk
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let sixteen_assigns = Fixture::load(
         "UnprimedLetSixteenAssigns",
         r#"---- MODULE UnprimedLetSixteenAssigns ----
 EXTENDS Naturals, FiniteSets
@@ -682,9 +712,123 @@ Next ==
     .unwrap()
     .compile(VERDICT, Default::default())
     .unwrap();
-    let lir = pkg.lir().unwrap();
+    let lir2 = format!("{:?}", two_assigns.lir().unwrap()).len();
+    let lir16 = format!("{:?}", sixteen_assigns.lir().unwrap()).len();
     assert!(
-        !lir.meta.init.is_empty(),
-        "expected compiled LIR with packed initial states"
+        lir16 < lir2 * 3,
+        "16-assignment unprimed LET should reuse cached m instead of recompiling: lir16={lir16}, lir2={lir2}"
+    );
+}
+
+#[test]
+fn six_operator_chain_and_member_shape_let_stay_compact() {
+    // a 6-level operator DAG with small LETs calling Cardinality across 16 assignments must
+    // summarize global operators in O(arity) rather than hitting the primed-walk step limit
+    let make_chain = |name: &str, vars: &str, init_vars: &str, assign_vars: &str| {
+        format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s1, s2, {vars}
+L0(a, b) == LET c == Cardinality({{k \in a : k % 2 = 1}}) + Cardinality(b) IN c + c
+L1(a, b) == LET x == L0(a, b)
+                y == L0(b, a)
+            IN x + y + x
+L2(a, b) == LET x == L1(a, b)
+                y == L1(b, a)
+            IN x + y + x
+L3(a, b) == LET x == L2(a, b)
+                y == L2(b, a)
+            IN x + y + x
+L4(a, b) == LET x == L3(a, b)
+                y == L3(b, a)
+            IN x + y + x
+L5(a, b) == LET x == L4(a, b)
+                y == L4(b, a)
+            IN x + y + x
+Init == s1 \in SUBSET (1..3) /\ s2 \in SUBSET (1..3) /\ {init_vars}
+Next ==
+    LET m == L5(s1, s2)
+    IN /\ s1' = s1 /\ s2' = s2
+       /\ {assign_vars}
+====
+"#
+        )
+    };
+    let chain2 = Fixture::load(
+        "OpChainTwo",
+        &make_chain(
+            "OpChainTwo",
+            "v0, v1",
+            r"v0 = 0 /\ v1 = 0",
+            r"v0' = m /\ v1' = m",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let chain16 = Fixture::load(
+        "OpChainSixteen",
+        &make_chain(
+            "OpChainSixteen",
+            "v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15",
+            "v0 = 0 /\\ v1 = 0 /\\ v2 = 0 /\\ v3 = 0 /\\ v4 = 0 /\\ v5 = 0 /\\ v6 = 0 /\\ v7 = 0 /\\ v8 = 0 /\\ v9 = 0 /\\ v10 = 0 /\\ v11 = 0 /\\ v12 = 0 /\\ v13 = 0 /\\ v14 = 0 /\\ v15 = 0",
+            "v0' = m /\\ v1' = m /\\ v2' = m /\\ v3' = m /\\ v4' = m /\\ v5' = m /\\ v6' = m /\\ v7' = m /\\ v8' = m /\\ v9' = m /\\ v10' = m /\\ v11' = m /\\ v12' = m /\\ v13' = m /\\ v14' = m /\\ v15' = m",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let chain2_len = format!("{:?}", chain2.lir().unwrap()).len();
+    let chain16_len = format!("{:?}", chain16.lir().unwrap()).len();
+    assert!(
+        chain16_len < chain2_len * 3,
+        "6-operator chain LET must stay cached across 16 assignments: chain16={chain16_len}, chain2={chain2_len}"
+    );
+
+    // a LET inside a record-set membership test (`member_shape`) must receive a tracked
+    // FrameId so sibling fields reuse the evaluated set instead of recomputing it
+    let shared_let = Fixture::load(
+        "MemberShapeSharedLet",
+        r#"---- MODULE MemberShapeSharedLet ----
+EXTENDS Naturals
+VARIABLES s, r
+Init == s \in SUBSET (1..4) /\ r = [a |-> <<1, 2>>, b |-> <<1, 2>>, c |-> <<1, 2>>, d |-> <<1, 2>>]
+Next == s' = s /\ r' = r
+Inv == r \in LET D == {<<k, k + 1>> : k \in s}
+             IN [a : D \cup {<<1, 2>>}, b : D \cup {<<2, 3>>}, c : D \cup {<<3, 4>>}, d : D \cup {<<4, 5>>}]
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let inlined = Fixture::load(
+        "MemberShapeInlined",
+        r#"---- MODULE MemberShapeInlined ----
+EXTENDS Naturals
+VARIABLES s, r
+Init == s \in SUBSET (1..4) /\ r = [a |-> <<1, 2>>, b |-> <<1, 2>>, c |-> <<1, 2>>, d |-> <<1, 2>>]
+Next == s' = s /\ r' = r
+Inv == r \in [
+    a : {<<k, k + 1>> : k \in s} \cup {<<1, 2>>},
+    b : {<<k, k + 1>> : k \in s} \cup {<<2, 3>>},
+    c : {<<k, k + 1>> : k \in s} \cup {<<3, 4>>},
+    d : {<<k, k + 1>> : k \in s} \cup {<<4, 5>>}
+]
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let shared_len = format!("{:?}", shared_let.lir().unwrap()).len();
+    let inlined_len = format!("{:?}", inlined.lir().unwrap()).len();
+    assert!(
+        shared_len < inlined_len,
+        "member_shape LET frame must cache D across record-set fields: shared={shared_len}, inlined={inlined_len}"
     );
 }
