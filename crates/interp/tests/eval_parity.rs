@@ -13,6 +13,7 @@ use warpspec_value::error::TlcError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
     Pass,
+    Violated,
     /// A false `Assert`, which exits 14
     Assert,
     /// An `EvalException` or another error TLC meets as it evaluates, which exits 75
@@ -67,6 +68,7 @@ impl Model {
         let report = self.run().unwrap_or_else(|stop| panic!("{name}: {stop:?}"));
         let got = match &report.verdict {
             Verdict::Passed => End::Pass,
+            Verdict::Violated { .. } => End::Violated,
             Verdict::NextError { message, .. } | Verdict::InvariantError { message, .. } => {
                 match message {
                     CheckError::Raised(TlcError::Module(_)) => End::Module,
@@ -249,4 +251,80 @@ fn a_nested_lazy_filter_over_an_unorderable_union_preserves_union_order_refusal(
         "",
     )
     .ends(End::Pass, 4, 4);
+}
+
+/// A universal quantifier whose body is a guard walks wide domains without growing the Rust
+/// stack for every member
+#[test]
+fn a_wide_universal_guard_is_decided() {
+    Model::new(
+        "wide",
+        "Integers",
+        "VARIABLE x\nInit == x = 0\nNext == (\\A i \\in 1..60000 : x # i) /\\ x' = 0",
+        "",
+    )
+    .ends(End::Pass, 2, 1);
+}
+
+/// `TLCGet("config")` names the search it runs in, and TLC creates `"bfs"` before evaluating
+/// the spec even when the spec never mentions `config` or `mode`
+#[test]
+fn the_search_mode_is_a_string() {
+    Model::new(
+        "mode",
+        "Integers, TLC",
+        "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1 /\\ TLCGet(\"config\").mode = \"bfs\"",
+        "",
+    )
+    .ends(End::Pass, 3, 3);
+    Model::new(
+        "mode_intern_order",
+        "Integers, Sequences",
+        "VARIABLE x\n\
+         Init == x = \"\"\n\
+         Next == x = \"\" /\\ x' = CHOOSE y \\in {\"b\" \\o \"fz\", \"b\" \\o \"fs\"} : TRUE\n\
+         Inv == x # (\"b\" \\o \"fz\")",
+        "INVARIANT Inv",
+    )
+    .ends(End::Pass, 2, 2);
+}
+
+/// A local copy of a module TLC gives Java methods is read as written when it defines none of
+/// the operators those methods replace
+#[test]
+fn a_local_copy_without_java_operators_is_read_as_written() {
+    for (module, defs, inv) in [
+        ("Bags", "Foo(b) == 9", "Foo(1) = 9"),
+        ("Functions", "Range2(f) == 7", "Range2(<<1>>) = 7"),
+        ("Json", "Zed(f) == ToString(f)", r#"Zed(1) = "1""#),
+    ] {
+        let model = |inv: &str| {
+            Model::new(
+                module,
+                &format!("Integers, TLC, {module}"),
+                &format!("VARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ {inv}"),
+                "INVARIANT Inv",
+            )
+            .beside(module, defs)
+        };
+        model(inv).ends(End::Pass, 2, 1);
+        model(&format!("~({inv})")).ends(End::Violated, 1, 1);
+    }
+    // a `.cfg` operator replacement of a pure-TLA+ operator from a source-only local copy of a
+    // Java-backed module applies to internal calls inside a `LET INSTANCE` while direct `H!Op`
+    // calls still read the local copy's own body, matching TLC
+    let let_override = |inv: &str| {
+        Model::new(
+            "bitwise_let_cfg",
+            "Integers, TLC, Bitwise",
+            &format!(
+                "VARIABLE x\nRepl(a) == a + 10\nInit == x = 0\nNext == x' = x\n\
+                 Inv == LET H == INSTANCE Bitwise IN {inv}"
+            ),
+            "INVARIANT Inv\nCONSTANT Op <- Repl",
+        )
+        .beside("Bitwise", "Op(a) == a + 1\nUse(n) == Op(n)")
+    };
+    let_override("H!Op(0) = 1 /\\ H!Use(0) = 10").ends(End::Pass, 2, 1);
+    let_override("H!Use(0) # 10").ends(End::Violated, 1, 1);
 }

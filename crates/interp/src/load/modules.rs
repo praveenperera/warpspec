@@ -13,6 +13,7 @@ use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
+    source_only_copy,
 };
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
 use warpspec_syntax::cfg;
@@ -141,9 +142,10 @@ fn load_inner(
     }
     // TLC binds the Java of Bags and Java-backed CommunityModules by module and operator name,
     // whatever a local copy or its transitive dependencies define, so modified copies of those
-    // modules (or of any non-standard module they extend/instantiate) are refused; pure TLA+
-    // bundled modules (such as `Relation`) not depended on by any loaded Java-backed module are
-    // lowered from their actual local source, matching TLC
+    // modules (or of any non-standard module they extend/instantiate) are refused unless the
+    // local copy defines none of the operators TLC computes in Java (`source_only_copy`); pure
+    // TLA+ bundled modules (such as `Relation`) not depended on by any loaded Java-backed module
+    // are lowered from their actual local source, matching TLC
     if let Some((owner, dep)) =
         modified_java_bundled_in(checked.sources(), bundled::source, JavaNative::overrides)
     {
@@ -397,6 +399,7 @@ fn load_inner(
         library: checked
             .sources()
             .iter()
+            .filter(|f| !source_only_copy(f, bundled::source))
             .map(|f| f.name.to_string())
             .filter(|n| {
                 !STANDARD.contains(&n.as_str())

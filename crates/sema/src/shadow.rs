@@ -229,12 +229,62 @@ pub fn is_java_bundled(name: &str) -> bool {
     JAVA_BUNDLED.contains(&name)
 }
 
+/// Whether the override catalog lists at least one direct Java method for `module`
+fn has_listed_java_methods(module: &str) -> bool {
+    crate::overrides::JavaOverride::ALL
+        .iter()
+        .any(|id| id.direct() && id.operator().module == module)
+}
+
+/// Whether TLC's Java class for `module` may override `name`: true when `module` is a
+/// [`JAVA_BUNDLED`] module whose catalog either lists a direct Java method for `name` or
+/// omits the module's Java methods altogether
+pub fn may_be_java_method(module: &str, name: &str) -> bool {
+    is_java_bundled(module)
+        && (!has_listed_java_methods(module)
+            || crate::overrides::JavaOverride::lookup(module, name).is_some_and(|id| id.direct()))
+}
+
+/// Whether TLC's Java class for `file`'s module has nothing to override in it: the module
+/// defines none of the class's methods and imports only standard definitions
+fn defines_no_java_method(file: &SourceFile) -> bool {
+    let method = |def: &str| {
+        crate::overrides::JavaOverride::lookup(&file.name, def).is_some_and(|id| id.direct())
+    };
+    file.module.instantiated.is_empty()
+        && (file.module.extends.iter()).all(|m| is_java_standard(&m.name))
+        && !(file.module.units.iter())
+            .any(|unit| matches!(unit, Unit::Def(def) if method(&def.name.name)))
+}
+
+/// Whether `file` is a local module that takes the name of a [`JAVA_BUNDLED`] one, differs from
+/// it and defines none of the operators TLC computes in Java, such as a `Bitwise` holding only
+/// `a & b == 42`. TLC evaluates every definition of it as written, so no engine may stand in
+/// for one by its name
+pub fn source_only_copy(
+    file: &SourceFile,
+    bundled_source: impl Fn(&str) -> Option<&'static str>,
+) -> bool {
+    let name = &*file.name;
+    // a module whose class the catalog does not list may hold any method
+    !is_standard_module(name)
+        && is_java_bundled(name)
+        && has_listed_java_methods(name)
+        && ![bundled_source(name), warpspec_syntax::standard_source(name)]
+            .into_iter()
+            .flatten()
+            .any(|b| same_module_text(b, &file.text))
+        && defines_no_java_method(file)
+}
+
 /// Checks whether any loaded non-[`STANDARD`] module in [`JAVA_BUNDLED`] (or any non-standard
 /// module in its transitive `EXTENDS` / `INSTANCE` dependency closure) differs from its built-in
 /// text. Returns `Some((java_module, modified_module))` for the first mismatch found. Pure-TLA+
 /// bundled modules not depended on by any loaded `JAVA_BUNDLED` module (such as a local
 /// `Relation.tla` imported only by user code) are allowed and lowered from their own source,
-/// matching TLC. A standalone module consisting only of native operators needs no TLA+ bodies
+/// matching TLC, as is a copy defining none of the operators TLC computes in Java
+/// ([`source_only_copy`]). A standalone module consisting only of native operators needs no
+/// TLA+ bodies
 pub fn modified_java_bundled_in<'a>(
     files: &'a [SourceFile],
     bundled_source: impl Fn(&str) -> Option<&'static str>,
@@ -248,21 +298,10 @@ pub fn modified_java_bundled_in<'a>(
         if is_standard_module(owner_name) || !is_java_bundled(owner_name) {
             continue;
         }
-        // a Java class can exist without any bundled TLA+ module. It has nothing
-        // to override when the local module declares none of its methods and
-        // imports only standard definitions
-        if bundled_source(owner_name).is_none()
-            && warpspec_syntax::standard_source(owner_name).is_none()
-            && owner.module.instantiated.is_empty()
-            && owner
-                .module
-                .extends
-                .iter()
-                .all(|m| is_java_standard(&m.name))
-            && !owner.module.units.iter().any(|unit| {
-                matches!(unit, Unit::Def(def)
-                    if crate::overrides::JavaOverride::lookup(owner_name, &def.name.name).is_some())
-            })
+        // a Java class can exist without any bundled TLA+ module
+        let class_only = bundled_source(owner_name).is_none()
+            && warpspec_syntax::standard_source(owner_name).is_none();
+        if (class_only || source_only_copy(owner, &bundled_source)) && defines_no_java_method(owner)
         {
             continue;
         }
@@ -611,6 +650,38 @@ mod tests {
             None
         );
 
+        // a Bitwise defining only an infix TLC has no method for is read as written, and one
+        // defining the method `And` is refused
+        for (name, body, want) in [
+            ("infix", "a & b == 42", None),
+            (
+                "method",
+                "And(a, b, n, m) == 42",
+                Some(("Bitwise", "Bitwise")),
+            ),
+        ] {
+            let bit_dir = dir.join(name);
+            let _ = std::fs::create_dir_all(&bit_dir);
+            std::fs::write(
+                bit_dir.join("Bitwise.tla"),
+                format!("---- MODULE Bitwise ----\n{body}\n====\n"),
+            )
+            .unwrap();
+            let user = bit_dir.join("BitUser.tla");
+            std::fs::write(
+                &user,
+                "---- MODULE BitUser ----\nEXTENDS Bitwise\nOk == TRUE\n====\n",
+            )
+            .unwrap();
+            let checked = check_file(&user, &lib);
+            assert!(checked.accepted(), "{:?}", checked.errors());
+            assert_eq!(
+                modified_java_bundled_in(checked.sources(), warpspec_modules::source, |_, _| false),
+                want,
+                "{name}"
+            );
+        }
+
         // modified Folds.tla depended on by bundled Functions.tla (JAVA_BUNDLED) is refused
         let fold_dir = dir.join("fold");
         let _ = std::fs::create_dir_all(&fold_dir);
@@ -662,5 +733,20 @@ mod tests {
         let expected: HashSet<&str> = TLC_TRACE_MODULES.iter().copied().collect();
         assert_eq!(loaded, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn may_be_java_method_distinguishes_overrides_from_pure_ops() {
+        // non-bundled modules never have bundled Java overrides
+        assert!(!may_be_java_method("UserModule", "Op"));
+        // direct Java methods in listed bundled modules return true
+        assert!(may_be_java_method("BagsExt", "FoldBag"));
+        assert!(may_be_java_method("Bitwise", "And"));
+        // pure-TLA+ operators and wrapper-only symbols in listed bundled modules return false
+        assert!(!may_be_java_method("Bitwise", "Op"));
+        assert!(!may_be_java_method("Bitwise", "&"));
+        assert!(!may_be_java_method("SequencesExt", "Last"));
+        // unlisted bundled modules conservatively return true for any operator
+        assert!(may_be_java_method("CommunityModules", "Anything"));
     }
 }

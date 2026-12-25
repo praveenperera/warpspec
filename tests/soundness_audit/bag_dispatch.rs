@@ -270,12 +270,7 @@ fn local_bitwise_infix_is_not_a_java_override() {
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
-        let expected = if backend == "interp" {
-            Tlc::Refused
-        } else {
-            Tlc::Passed((1, 2, 1))
-        };
-        assert_report(backend, code, report, &expected);
+        assert_report(backend, code, report, &Tlc::Passed((1, 2, 1)));
     }
 }
 
