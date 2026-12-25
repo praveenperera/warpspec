@@ -6,12 +6,14 @@
 //! with no effects: a print, a register write, a read of the host, a random draw, a file write
 //! or a process each costs it its answer. The check has one effect gate ([`CheckEffects`]),
 //! which issues the probe's ledger and grants the check's own machine its effects. The check
-//! adopts an answer only through it, while the machine has made no effect, once the compiled
-//! pipeline found no image of the model in the cache:
+//! adopts an answer only through it, while the machine has made no effect:
 //!
-//! - cold, after the probe's head start from the check's beginning
-//! - before the compiled search, once the native code is built
-//! - where the compiled pipeline declines the spec, after waiting for the probe
+//! - during GPU or CPU compilation via [`CompileWatch`], before the cache lookup
+//! - cold, after the probe's head start from the check's beginning once compilation found no
+//!   cached image
+//! - before GPU kernel build/launch or compiled CPU search starts
+//! - where the compiled pipeline declines the spec or hits the automatic compile ceiling,
+//!   after waiting for the probe
 //!
 //! The probe and the check's own run each load the spec, so the probe's finding stands only
 //! where every source the loader reads (the spec, the cfg and each module they reach) still
@@ -19,18 +21,19 @@
 //! raise later or not at all ([`Stop::MaybeEval`]) stops the check, which never accepts a
 //! compiled pass in its place
 //!
-//! A warm check, whose cache holds the model's image, gives the probe up and searches
-//! compiled, as do `--cpu-backend jit` and `rustc`, which start no probe;
-//! `--cpu-backend interp` runs the interpreter alone. Only a plain breadth-first check starts
-//! one: `--continue`, `--dfid`, random walks, checkpoints, dumps, coverage and the storage only
-//! a compiled search has (`--compact`, `--spill`, `--frontier`) do not. A probe that stopped
-//! otherwise, was given up or refused an effect leaves no part of an answer, so a stopped
-//! report never carries one
+//! A warm check whose cache holds the model's image gives the probe up once compilation
+//! finishes (if the probe did not already answer during compilation) and searches compiled, as
+//! do `--cpu-backend jit` and `rustc`, which start no probe; `--cpu-backend interp` runs the
+//! interpreter alone. Only a plain breadth-first check starts one: `--continue`, `--dfid`,
+//! random walks, checkpoints, dumps, coverage, user-requested compile budgets (`--max-temps`,
+//! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`,
+//! `--frontier`) do not. A probe that stopped otherwise, was given up or refused an effect
+//! leaves no part of an answer, so a stopped report never carries one
 //!
-//! Both `--cpu` and default automatic mode race the probe beside the native build with no
+//! Both `--cpu` and default automatic mode race the probe beside model compilation with no
 //! state or time limit unless `WARPSPEC_TIER0_RACE=off`, `WARPSPEC_TIER0_MAX_STATES` or
-//! `WARPSPEC_TIER0_MAX_MS` asks for a bounded cold check. The probe is given up as a compiled
-//! CPU or GPU search starts
+//! `WARPSPEC_TIER0_MAX_MS` asks for a bounded cold check. The probe is given up as GPU kernel
+//! build and launch or a compiled CPU search starts
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -456,6 +459,21 @@ impl Race {
                 None
             }
             Err(RecvTimeoutError::Disconnected) => self.lost(output),
+        }
+    }
+
+    /// Automatic compilation exceeded its time ceiling for `why` while the probe was still
+    /// running: let the probe run to completion rather than cancelling it at the first progress
+    /// report, returning its settled answer or `None` if it ended without one
+    pub(crate) fn wait_after_deadline(
+        &mut self,
+        why: &str,
+        output: &mut report::Output,
+    ) -> Option<Settled> {
+        let running = self.running()?;
+        match running.answer.recv() {
+            Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
+            Err(_) => self.lost(output),
         }
     }
 
@@ -1101,5 +1119,36 @@ mod tests {
         assert!(watch.into_settled().is_none());
         // probe stays running so deadline fallback can still wait on it
         assert!(race.is_running());
+    }
+
+    #[test]
+    fn wait_after_deadline_lets_probe_finish_instead_of_giving_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_simple_spec(
+            dir.path(),
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        );
+        let effects = CheckEffects::new().unwrap();
+        let (mut race, tx) = race_with_channel(&effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        let ledger = effects.probe_ledger();
+        let (spec_bg, cfg_bg) = (spec.clone(), cfg.clone());
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let config = RunConfig {
+                grant: NoEffects,
+                limits: Limits::default(),
+                options: Options::default(),
+            };
+            let _ = tx.send(Probe::run(ledger, &spec_bg, &cfg_bg, config));
+        });
+
+        let settled = race
+            .wait_after_deadline("ceiling", &mut output)
+            .expect("probe settled after deadline");
+        handle.join().unwrap();
+        assert!(matches!(settled, Ok(Completion::Answer(_))));
+        assert_eq!(race.ended(), Some(Ended::Answered));
+        assert!(!race.is_running());
     }
 }

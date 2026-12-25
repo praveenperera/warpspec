@@ -1986,3 +1986,100 @@ Next == x < 3 /\ x' = x + 1
     assert_eq!(r["prints"], json!(["\"hello\""]), "{r}");
     assert_eq!(r["stats"]["distinct"], 4, "{r}");
 }
+
+#[test]
+fn compile_deadline_retries_cpu_compile_when_probe_stops_without_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("RetryCompile.tla"),
+        r#"---- MODULE RetryCompile ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("RetryCompile.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // 5,000-state probe limit keeps the probe running past 1 ms so Halt::Deadline fires, then
+    // the probe stops without a model answer (OutOfReach) and CPU compilation retries with no
+    // deadline so the check completes on JIT instead of stopping or restarting on the interpreter
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "RetryCompile.tla", "--no-cache", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env("WARPSPEC_TIER0_MAX_STATES", "5000")
+            .env("WARPSPEC_TIER0_MAX_MS", "60000")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE"),
+        0,
+    );
+    assert_eq!(r["result"], "ok", "{r}");
+    assert_eq!(r["cpu_backend"], "jit", "{r}");
+    assert_eq!(r["stats"]["distinct"], 20_001, "{r}");
+    assert_eq!(r["stats"]["generated"], 20_001, "{r}");
+    assert!(r["error"].is_null(), "{r}");
+}
+
+#[test]
+fn compile_deadline_text_mode_lets_running_probe_finish_past_first_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("TextDeadline.tla"),
+        r#"---- MODULE TextDeadline ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("TextDeadline.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // normal text output (no --json) with a tiny progress interval (5 ms): hitting
+    // WARPSPEC_COMPILE_MAX_MS=1 must let the already-running probe finish instead of cancelling
+    // it at the first progress report and restarting interpret() from scratch
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "TextDeadline.tla", "--no-cache"])
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_COMPILE_MAX_MS", "1")
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.005")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_TIER0_RACE")
+        .env_remove("WARPSPEC_TIER0_MAX_STATES")
+        .env_remove("WARPSPEC_TIER0_MAX_MS")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("No error has been found.")
+            && stdout.contains("20001 states generated, 20001 distinct states found"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("[interpreter]"),
+        "probe should finish without restarting the live interpreter:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

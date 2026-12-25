@@ -529,6 +529,18 @@ pub(super) fn dispatch(
         Attempt::Declined(cpu_only(flag))
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(live_spill())
+    } else if !forced && ready.prove_unused::<warpspec_interp::Registers>().is_none() {
+        Attempt::Uncompiled(finalizer_registers())
+    } else if !forced
+        && ready
+            .prove_unused::<warpspec_interp::SeenStates>()
+            .is_none()
+    {
+        Attempt::Uncompiled(finalizer_seen_states())
+    } else if !forced && let Some(why) = no_gpu_env() {
+        Attempt::Declined(why)
+    } else if !forced && let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
+        Attempt::Answered(settled)
     } else if !forced && let Err(why) = probe_device(backend) {
         Attempt::Declined(why)
     } else {
@@ -548,7 +560,7 @@ pub(super) fn dispatch(
                 "forced GPU compilation stopped on a deadline".into(),
             ))
         } else {
-            deadline_fallback(ready, plan, engines.tier0, output)
+            deadline_fallback(ready, plan, opts, engines, output)
         };
     }
     settle_attempt(
@@ -718,7 +730,7 @@ fn attempt<'a>(
     if let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
         return Attempt::Answered(settled);
     }
-    // the GPU takes the check from here, so tier 0's probe stops searching beside it
+    // GPU kernel build and search take the check from here, so tier 0's probe stops beside it
     let starts = |output: &mut report::Output| engines.tier0.promote(output);
     let cache = engines.cache;
     let claim = match on_device(

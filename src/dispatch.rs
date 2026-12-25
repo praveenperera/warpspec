@@ -658,19 +658,32 @@ fn initial_only(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
-/// Falls back to the running tier-0 probe (or interpreter) when automatic compilation hits its
-/// time ceiling
+/// Handles `Halt::Deadline`: lets the already-running tier-0 probe finish without cutting it
+/// short at the first progress report, and if the probe ends without a model answer (such as
+/// effects, changed sources, a state/time limit, a memory cap or an unsupported construct),
+/// retries CPU compilation with no time ceiling so a slow-compile large-state spec still
+/// completes instead of stopping
 fn deadline_fallback(
     ready: ReadyRun<'_, LiveEffects>,
     plan: &Plan,
-    tier0: &mut tier0::Race,
+    opts: CompileOptions,
+    engines: Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    Policy::PreferJit.decline(
+    let Engines { cache, tier0, .. } = engines;
+    if let Some(settled) = tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
+        return settled;
+    }
+    execute(
         ready,
+        Cpu::Auto,
         plan,
-        Retry::Limit(COMPILE_DEADLINE_REASON.into()),
-        tier0,
+        opts,
+        Engines {
+            cache,
+            tier0,
+            compile_deadline: None,
+        },
         output,
     )
 }
@@ -747,11 +760,15 @@ fn execute(
             ));
         }
         Err(ControlledError::Halted(Halt::Deadline)) => {
-            return policy.decline(
+            return deadline_fallback(
                 ready,
                 plan,
-                Retry::Limit(COMPILE_DEADLINE_REASON.into()),
-                tier0,
+                opts,
+                Engines {
+                    cache,
+                    tier0,
+                    compile_deadline: None,
+                },
                 output,
             );
         }
