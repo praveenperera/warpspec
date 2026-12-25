@@ -6,8 +6,8 @@
 //! - [`shadow`]: module ownership and built-in identity checks (`same_module_text`, `STANDARD`,
 //!   `PROOF`, `Loaded`).
 //! - [`cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
-//! - [`scopes`]: SANY `(ModuleId, DeclId)` lexical scope resolution across `EXTENDS`, `LOCAL`,
-//!   and bare `INSTANCE` copies.
+//! - [`scopes`]: SANY lexical scope resolution across `EXTENDS`, `LOCAL`, and bare `INSTANCE`
+//!   copies.
 //! - [`liveness`]: TLC property classification, specification assumptions and setup order.
 //! - [`messages`]: TLC's wording for the errors more than one engine raises.
 //! - [`level`]: the level of an expression under SANY's rules or TLC's bound
@@ -58,7 +58,7 @@ pub use jvm::{
 };
 pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
 pub use order::{Atom, Interner, MadeAt, NameRanks, TlcNameOrder, model_type};
-pub use scopes::{DeclId, ModuleId, Node, Scopes, Sym, SymKind};
+pub use scopes::{DeclId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
     JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_te_spec_file,
     same_module_text, shadowed_tlc_trace, user_module_override,

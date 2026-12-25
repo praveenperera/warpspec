@@ -5,7 +5,7 @@
 //! which no engine follows. [`ViewProjection::order_independent`] says when the VIEW cannot
 //! tell which of the orbit's images it was, so every order gives the same partition
 
-use crate::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpDef};
+use crate::hir::{Expr, ExprKind, OpDef};
 
 /// A derived read takes precedence even if another coordinate retains the variable
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,18 +48,11 @@ impl ViewProjection {
             Coordinate,
             Expression,
         }
-        #[derive(Clone, Copy, Default)]
-        enum Visit {
-            #[default]
-            New,
-            Active,
-            Done,
-        }
         fn walk(
             e: &Expr,
             pos: Position,
             ops: &[OpDef],
-            visits: &mut [[Visit; 2]],
+            visited: &mut [[bool; 2]],
             out: &mut ViewProjection,
         ) {
             use ExprKind::*;
@@ -88,25 +81,13 @@ impl ViewProjection {
                     };
                     // a shared definition may occur both as a coordinate and inside a test
                     let slot = role as usize;
-                    match visits[id.index()][slot] {
-                        Visit::Active | Visit::Done => {}
-                        Visit::New => {
-                            visits[id.index()][slot] = Visit::Active;
-                            walk(&op.body, role, ops, visits, out);
-                            visits[id.index()][slot] = Visit::Done;
-                        }
+                    if !visited[id.index()][slot] {
+                        visited[id.index()][slot] = true;
+                        walk(&op.body, role, ops, visited, out);
                     }
                 }
                 Primed(_) | Prime(_) | Unchanged(_) | Enabled(_) => out.uses_ctx = true,
-                Builtin(bi, _) => {
-                    out.uses_ctx |= bi.impure()
-                        || matches!(
-                            bi,
-                            BuiltinId::TlcGet
-                                | BuiltinId::TlcSet
-                                | BuiltinId::Java(JavaNative::Trace | JavaNative::TlcFp)
-                        );
-                }
+                Builtin(bi, _) => out.uses_ctx |= bi.impure(),
                 Lit(..) | Const(..) | EvalError(..) | Unsupported(..) | Local(..) | Fresh(..)
                 | CallLocal(..) | Lambda(..) | And(..) | Or(..) | Not(..) | Implies(..)
                 | Equiv(..) | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..)
@@ -114,7 +95,7 @@ impl ViewProjection {
                 | FuncCons(..) | FuncSet(..) | RecordSet(..) | Except(..) | App(..) | Field(..)
                 | Product(..) | SquareAct(..) | AngleAct(..) | Compose(..) | Temporal(..) => {}
             }
-            e.each_child(&mut |child| walk(child, children, ops, visits, out));
+            e.each_child(&mut |child| walk(child, children, ops, visited, out));
         }
         let mut out = Self {
             reads: vec![ViewRead::Omitted; vars],
@@ -124,7 +105,7 @@ impl ViewProjection {
             view,
             Position::Coordinate,
             ops,
-            &mut vec![[Visit::New; 2]; ops.len()],
+            &mut vec![[false; 2]; ops.len()],
             &mut out,
         );
         out

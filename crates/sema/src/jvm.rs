@@ -98,6 +98,33 @@ pub struct JvmProperties {
 }
 
 impl JvmProperties {
+    /// Properties for a `warpspec java` invocation (no implicit `cdot=true`)
+    pub fn java() -> Self {
+        Self {
+            profile: JvmProfile::Java,
+            given: BTreeMap::new(),
+        }
+    }
+
+    /// Sets `name` to `value`, replacing any value given before; ignores JVM-owned properties
+    /// whose effective value the JVM sets or overrides itself
+    pub fn set(&mut self, name: &str, value: &str) {
+        if is_jvm_owned_property(name) {
+            return;
+        }
+        self.given.insert(name.to_string(), value.to_string());
+    }
+
+    /// The value of property `name`, if one was given
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.given.get(name).map(String::as_str)
+    }
+
+    /// The properties in name order
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
     /// Properties with explicit `profile` and map of given `name -> value` pairs.
     pub fn from_parts(profile: JvmProfile, given: BTreeMap<String, String>) -> Self {
         Self { profile, given }
@@ -204,5 +231,32 @@ impl EnumerableRandom {
 impl Default for EnumerableRandom {
     fn default() -> Self {
         Self::new(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_profile_and_set_ignore_jvm_owned_properties() {
+        let mut props = JvmProperties::java();
+        assert!(props.cdot_disabled().is_some());
+        assert!(JvmProperties::default().cdot_disabled().is_none());
+
+        props.set("java.version", "17");
+        props.set("os.name", "fake");
+        props.set("custom.key", "first");
+        props.set("custom.key", "second");
+        props.set(CDOT_PROPERTY, "true");
+
+        assert_eq!(props.get("java.version"), None);
+        assert_eq!(props.get("os.name"), None);
+        assert_eq!(props.get("custom.key"), Some("second"));
+        assert_eq!(props.cdot_disabled(), None);
+        assert_eq!(
+            props.iter().collect::<Vec<_>>(),
+            vec![("custom.key", "second"), (CDOT_PROPERTY, "true")]
+        );
     }
 }
