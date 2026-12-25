@@ -16,7 +16,7 @@ use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
 
 use super::parts::{Part, Parts};
-use super::rep::{Kind, Rep, Universes, may_stop};
+use super::rep::{Kind, Rep, Universes, may_stop, rep_may_narrow};
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
 use super::words_ty;
@@ -486,12 +486,17 @@ impl Finder<'_> {
             stmts: vec![s.clone()],
             end: End::Yield(CoreVal::Dynamic(dst, sort.clone())),
         };
+        let result = Rep::of(&sort, self.u).ok()?;
+        let narrows = rep_may_narrow(&result)
+            || params
+                .iter()
+                .any(|(_, p)| p.held.as_ref().is_some_and(rep_may_narrow));
         let region = Region {
             stmt: s.clone(),
             params,
-            result: Rep::of(&sort, self.u).ok()?,
+            result,
             states,
-            stops: may_stop(&alone, self.u) || builds_set(s),
+            stops: may_stop(&alone, self.u) || builds_set(s) || narrows,
             faults: OnceCell::new(),
         };
         Some((dst, key, region))

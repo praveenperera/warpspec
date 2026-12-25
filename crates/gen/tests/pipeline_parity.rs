@@ -1871,3 +1871,67 @@ Inv == \A p \in 1..3 : flag[p] = (clock[p] > 5 /\ clock[1] <= 5)"#,
     )
     .compiles(End::Pass, (1400, 4681, 29));
 }
+
+/// Testing membership of a sequence in a set of fixed-length tuples or of a set in a set of
+/// smaller-capacity sets answers FALSE on length/capacity mismatch instead of overflowing
+#[test]
+fn membership_and_comparison_across_seq_tuple_and_set_capacities_match_tlc() {
+    case(
+        "SeqInSetOfTuples",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES q, x, hits
+Init == q = <<>> /\ x \in 1..2 /\ hits = 0
+Next == /\ x' = x
+        /\ \/ /\ Len(q) < 3
+              /\ \E v \in 1..2 : q' = Append(q, v)
+              /\ hits' = IF q' \in {<<x, 1>>, <<x, 2>>} /\ hits < 2 THEN hits + 1 ELSE hits
+           \/ /\ Len(q) = 3
+              /\ q' = <<>>
+              /\ hits' = hits
+Inv == (q \in {<<x, 1>>, <<x, 2>>} \/ Len(q) <= 3) /\ hits <= 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (78, 118, 12));
+    case(
+        "SetInSetOfSmallerSets",
+        r#"EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES s, seen
+All == {<<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}
+Small == {{<<1>>}, {<<1, 1>>, <<1, 2>>}}
+Init == s = {} /\ seen = FALSE
+Next == /\ \E x \in All : s' = s \cup {x}
+        /\ seen' = (seen \/ s' \in Small)
+Inv == (s \in Small => Cardinality(s) <= 2) /\ (s = {<<1>>, <<1, 2>>} => FALSE)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (19, 77, 5));
+    case(
+        "NarrowingIfYieldInNext",
+        r#"EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES t, x, c, n
+Small(k) == {<<k, 1>>, <<k, 2>>}
+Big(k) == {<<k, 1>>, <<k, 2>>, <<k + 1, 1>>, <<k + 1, 2>>}
+Pick(flag, sm) == IF flag THEN sm ELSE t
+Init == x \in 1..2 /\ t = {<<x>>, <<x, 2>>} /\ c \in BOOLEAN /\ n = 0
+Next == LET sm == Small(x) IN
+        \/ /\ n = 0 /\ n' = 1
+           /\ c' = ~c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ Cardinality(Big(x)) = 4
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 1 /\ n' = 0
+           /\ c' = ~c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 0 /\ n' = 0
+           /\ c' = c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 1 /\ n' = 1
+           /\ c' = c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (8, 20, 2));
+}

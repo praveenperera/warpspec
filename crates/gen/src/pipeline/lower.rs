@@ -1778,3 +1778,110 @@ fn rt_start(out: &mut ModuleBuilder, plan: &RuntimePlan) -> BuildResult<()> {
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    use crate::pipeline::control::{PollState, Unbounded};
+    use crate::pipeline::types::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+    use crate::pipeline::{analysis, core_ir, schema, specialize};
+
+    #[test]
+    fn called_regions_handle_narrowing_coercion_without_arena() {
+        let tla = r#"---- MODULE CalledNarrowing ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES t, x, c, n
+Small(k) == {<<k, 1>>, <<k, 2>>}
+Big(k) == {<<k, 1>>, <<k, 2>>, <<k + 1, 1>>, <<k + 1, 2>>}
+Pick(flag, sm) == IF flag THEN sm ELSE t
+Init == x \in 1..2 /\ t = {<<x>>, <<x, 2>>} /\ c \in BOOLEAN /\ n = 0
+Next == LET sm == Small(x) IN
+        \/ /\ n = 0 /\ n' = 1
+           /\ c' = ~c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ Cardinality(Big(x)) = 4
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 1 /\ n' = 0
+           /\ c' = ~c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 0 /\ n' = 0
+           /\ c' = c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 1 /\ n' = 1
+           /\ c' = c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+====
+"#;
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("CalledNarrowing.tla");
+        let config = dir.path().join("CalledNarrowing.cfg");
+        fs::write(&spec, tla).unwrap();
+        fs::write(&config, cfg).unwrap();
+        let snapshot = startup(
+            &spec,
+            &config,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
+            },
+        )
+        .unwrap();
+        let input = snapshot
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                EffectGrant::Denied,
+            )))
+            .unwrap();
+        let state = PollState::default();
+        let control = Polling::new(&Unbounded, &state);
+        let facts = analysis::analyze_under(&input, CompileOptions::default(), control).unwrap();
+        let layout = Rc::new(schema::infer_schema(facts).unwrap());
+        let specialized = specialize::specialize_under(layout.clone(), 0, control).unwrap();
+        let core = core_ir::verify_core(specialized).unwrap();
+        assert!(
+            !layout.plan().schema.uses_intern
+                && !core
+                    .program()
+                    .temps
+                    .iter()
+                    .any(crate::pipeline::specialize::sorts::has_dynamic),
+            "test must exercise non-arena lowering: uses_intern={} vars={:?} dyn_temps={:?}",
+            layout.plan().schema.uses_intern,
+            layout
+                .plan()
+                .schema
+                .vars
+                .iter()
+                .map(|v| (&v.name, &v.sort, &v.repr))
+                .collect::<Vec<_>>(),
+            core.program()
+                .temps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| crate::pipeline::specialize::sorts::has_dynamic(s))
+                .collect::<Vec<_>>(),
+        );
+        let (module, _decoder, _weight) = optimized(&core, Repeats::Called, control)
+            .expect("Repeats::Called must lower narrowing coercion without internal defect");
+        assert!(module.intern.is_none(), "expected no intern arena");
+        assert!(
+            module.funcs.iter().any(|f| {
+                f.name.contains("part_")
+                    && matches!(&f.ret, Ty::Tuple(ts) if matches!(ts.first(), Some(Ty::Int(Int::U32))))
+            }),
+            "expected Repeats::Called to outline a stopping shared region function; funcs: {:?}",
+            module
+                .funcs
+                .iter()
+                .map(|f| (&f.name, &f.ret))
+                .collect::<Vec<_>>()
+        );
+    }
+}

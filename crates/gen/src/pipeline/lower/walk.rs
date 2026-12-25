@@ -50,7 +50,7 @@ use super::compare::eq;
 use super::mask::{self, Bits, UniverseId};
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
-use super::rep::{Keys, Kind, Rep, SetRep, Universes, ints};
+use super::rep::{Keys, Kind, Rep, SetRep, Universes, ints, meet_rep, rep_may_narrow};
 use super::state::{Field, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use super::{symmetry, words_ty};
@@ -1441,6 +1441,7 @@ impl<'m> Ctx<'m> {
                 let src = b.share("set_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
                 if *fcap > *tcap {
+                    debug_assert!(rep_may_narrow(from));
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
                 let esort = if let Sort::Set(e) = sort {
@@ -1463,6 +1464,7 @@ impl<'m> Ctx<'m> {
                 let src = b.share("seq_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
                 if *fcap > *tcap {
+                    debug_assert!(rep_may_narrow(from));
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
                 let esort = if let Sort::Seq(e) = sort {
@@ -1482,6 +1484,7 @@ impl<'m> Ctx<'m> {
                 Ok(out.get())
             }
             (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
+                debug_assert!(rep_may_narrow(from));
                 let src = b.share("seq_src", val)?;
                 self.guard_fail(b, src.clone().field(0)?.eq(u64v(ts.len() as u64))?, None)?;
                 let esort = if let Sort::Seq(e) = sort {
@@ -1758,51 +1761,15 @@ impl<'m> Ctx<'m> {
     /// two computed at run time, a record and the alternatives it is one of meet as the
     /// alternatives, whichever side holds them
     fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
-        let meet = |ra: Rep, rb: Rep| match (ra, rb) {
-            (Rep::Record(_), rb @ Rep::Variants(_))
-            | (Rep::Members(..), rb @ Rep::Mask(_))
-            | (Rep::Tuple(_), rb @ Rep::Seq(..))
-            | (_, rb @ Rep::Handle) => rb,
-            (Rep::Members(re, rc), Rep::Members(le, lc)) => {
-                let elem = match (&*re, &*le) {
-                    (Rep::Tuple(_), Rep::Seq(..)) => le,
-                    _ => re,
-                };
-                Rep::Members(elem, rc.max(lc))
-            }
-            (ra, _) => ra,
-        };
         match (a, b) {
             (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
-                Ok(meet(self.rep_of(a)?, self.rep_of(b)?))
+                Ok(meet_rep(self.rep_of(a)?, self.rep_of(b)?, true))
             }
             (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
-                let (ra, rb) = (self.rep_of(a)?, self.rep_of(b)?);
-                match (&ra, &rb) {
-                    (Rep::Tuple(_), Rep::Seq(..))
-                    | (Rep::Record(_), Rep::Variants(_))
-                    | (Rep::Members(..), Rep::Mask(_)) => Ok(rb),
-                    (Rep::Members(re, rc), Rep::Members(le, lc))
-                        if matches!((&**re, &**le), (Rep::Tuple(_), Rep::Seq(..))) =>
-                    {
-                        Ok(Rep::Members(le.clone(), (*rc).max(*lc)))
-                    }
-                    _ => Ok(ra),
-                }
+                Ok(meet_rep(self.rep_of(a)?, self.rep_of(b)?, false))
             }
             (CoreVal::Static(_), CoreVal::Dynamic(..)) => {
-                let (ra, rb) = (self.rep_of(b)?, self.rep_of(a)?);
-                match (&ra, &rb) {
-                    (Rep::Tuple(_), Rep::Seq(..))
-                    | (Rep::Record(_), Rep::Variants(_))
-                    | (Rep::Members(..), Rep::Mask(_)) => Ok(rb),
-                    (Rep::Members(re, rc), Rep::Members(le, lc))
-                        if matches!((&**re, &**le), (Rep::Tuple(_), Rep::Seq(..))) =>
-                    {
-                        Ok(Rep::Members(le.clone(), (*rc).max(*lc)))
-                    }
-                    _ => Ok(ra),
-                }
+                Ok(meet_rep(self.rep_of(b)?, self.rep_of(a)?, false))
             }
             _ => self.rep_of(a),
         }
@@ -2898,10 +2865,46 @@ impl<'m> Ctx<'m> {
                     return Ok(mask::has(&r, self.operand(y, &r)?, &at)?);
                 }
                 if let Rep::Members(e, _) = &r {
-                    let item = self.operand_in(b, x, e)?;
+                    let rx = self.rep_of(x)?;
+                    let cmp = match (x, y) {
+                        (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
+                            meet_rep(rx, (**e).clone(), true)
+                        }
+                        (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
+                            meet_rep(rx, (**e).clone(), false)
+                        }
+                        (CoreVal::Static(_), CoreVal::Dynamic(..)) => {
+                            meet_rep((**e).clone(), rx, false)
+                        }
+                        (CoreVal::Static(_), CoreVal::Static(_)) => {
+                            meet_rep(rx, (**e).clone(), false)
+                        }
+                    };
+                    let item = self.operand_in(b, x, &cmp)?;
                     let sv = self.operand_in(b, y, &r)?;
                     let set = b.let_val("haystack", sv)?;
-                    return self.contains(b, &set, &item, e);
+                    if cmp == **e {
+                        return self.contains(b, &set, &item, e);
+                    }
+                    let elem_sort = if let Sort::Set(es) = sorts::of(y) {
+                        *es
+                    } else {
+                        Sort::Dynamic
+                    };
+                    let found = b.let_val("found", StagedVal::bool(false))?;
+                    carry(|held| {
+                        b.for_range_val("j", u64v(0), set.get().field(0)?, |b, j| {
+                            let current = set.get().field(1)?.index(j)?;
+                            let current =
+                                held.hold(self.coerce_in(b, current, e, &elem_sort, &cmp))?;
+                            let same = eq(b, &cmp, &current, &item, self.u())?;
+                            b.if_then(same, |b| {
+                                b.assign_local(&found, StagedVal::bool(true))?;
+                                b.break_loop()
+                            })
+                        })
+                    })?;
+                    return Ok(found.get());
                 }
                 if !matches!(r, Rep::Set(_) | Rep::Mask(_)) {
                     return self
