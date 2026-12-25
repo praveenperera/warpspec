@@ -229,6 +229,22 @@ pub fn is_java_bundled(name: &str) -> bool {
     JAVA_BUNDLED.contains(&name)
 }
 
+/// Whether the override catalog lists at least one direct Java method for `module`
+fn has_listed_java_methods(module: &str) -> bool {
+    crate::overrides::JavaOverride::ALL
+        .iter()
+        .any(|id| id.direct() && id.operator().module == module)
+}
+
+/// Whether TLC's Java class for `module` may override `name`: true when `module` is a
+/// [`JAVA_BUNDLED`] module whose catalog either lists a direct Java method for `name` or
+/// omits the module's Java methods altogether
+pub fn may_be_java_method(module: &str, name: &str) -> bool {
+    is_java_bundled(module)
+        && (!has_listed_java_methods(module)
+            || crate::overrides::JavaOverride::lookup(module, name).is_some_and(|id| id.direct()))
+}
+
 /// Whether TLC's Java class for `file`'s module has nothing to override in it: the module
 /// defines none of the class's methods and imports only standard definitions
 fn defines_no_java_method(file: &SourceFile) -> bool {
@@ -251,13 +267,9 @@ pub fn source_only_copy(
 ) -> bool {
     let name = &*file.name;
     // a module whose class the catalog does not list may hold any method
-    let listed = || {
-        (crate::overrides::JavaOverride::ALL.iter())
-            .any(|id| id.direct() && id.operator().module == name)
-    };
     !is_standard_module(name)
         && is_java_bundled(name)
-        && listed()
+        && has_listed_java_methods(name)
         && ![bundled_source(name), warpspec_syntax::standard_source(name)]
             .into_iter()
             .flatten()
@@ -721,5 +733,20 @@ mod tests {
         let expected: HashSet<&str> = TLC_TRACE_MODULES.iter().copied().collect();
         assert_eq!(loaded, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn may_be_java_method_distinguishes_overrides_from_pure_ops() {
+        // non-bundled modules never have bundled Java overrides
+        assert!(!may_be_java_method("UserModule", "Op"));
+        // direct Java methods in listed bundled modules return true
+        assert!(may_be_java_method("BagsExt", "FoldBag"));
+        assert!(may_be_java_method("Bitwise", "And"));
+        // pure-TLA+ operators and wrapper-only symbols in listed bundled modules return false
+        assert!(!may_be_java_method("Bitwise", "Op"));
+        assert!(!may_be_java_method("Bitwise", "&"));
+        assert!(!may_be_java_method("SequencesExt", "Last"));
+        // unlisted bundled modules conservatively return true for any operator
+        assert!(may_be_java_method("CommunityModules", "Anything"));
     }
 }

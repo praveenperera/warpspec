@@ -6073,7 +6073,25 @@ fn union_walk(
     }
     let sorted = walks_sorted(sets);
     let (mut held, mut fault) = (false, None);
-    let ms = union_outer_members(sets, budget)?;
+    let ms = match sets {
+        // `SetOfTuplesValue`, `SetOfRcdsValue`, and `SetOfFcnsValue` walk elements lazily
+        // rather than listing every factor first; check enumerator construction (non-enumerable
+        // factors and first elements), then refuse if full listing hits a later factor error
+        // that an early-stopping walk may never reach
+        Value::Lazy(l) if matches!(&**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..)) => {
+            check_enumerator_init(sets, budget)?;
+            match union_outer_members(sets, budget) {
+                Ok(ms) => ms,
+                Err(f) if TlcError::of(&f).is_some() => {
+                    return Err(Fault::maybe_eval(format!(
+                        "{what} over {sets}, which TLC answers by walking it"
+                    )));
+                }
+                Err(f) => return Err(f),
+            }
+        }
+        _ => union_outer_members(sets, budget)?,
+    };
     for m in ms.iter() {
         budget.tick()?;
         match hit(m) {
@@ -7380,5 +7398,138 @@ mod tests {
         assert!(!tlc_is_empty(&nested_cap, B).unwrap());
         assert!(!tlc_is_empty(&nested_diff_cap, B).unwrap());
         assert!(!tlc_is_empty(&nested_cap_diff, B).unwrap());
+    }
+
+    #[test]
+    fn product_rec_fun_subseteq_and_empty_refuse_later_factor_errors() {
+        let interner = Interner::default();
+        let zero = Value::set(vec![Value::Int(0)], B, false).unwrap();
+        let one = Value::set(vec![Value::Int(1)], B, false).unwrap();
+        let zero_one = Value::set(vec![Value::Int(0), Value::Int(1)], B, false).unwrap();
+        let str_a = Value::set(vec![Value::Str(interner.atom("a"))], B, false).unwrap();
+        let sub_zero = Value::Lazy(LazySet::new(Lazy::Subset(zero.clone())));
+        let sub_a = Value::Lazy(LazySet::new(Lazy::Subset(str_a.clone())));
+        let set_of_str_a = Value::set(vec![str_a], B, false).unwrap();
+        let nat = Value::Lazy(LazySet::new(Lazy::Nat));
+        let empty = Value::empty_set();
+
+        let cap = Value::Lazy(LazySet::new(Lazy::Cap(sub_zero.clone(), sub_a)));
+        let diff = Value::Lazy(LazySet::new(Lazy::Diff(sub_zero, set_of_str_a)));
+        let prod_cap = Value::Lazy(LazySet::new(Lazy::Product(vec![
+            cap.clone(),
+            zero_one.clone(),
+        ])));
+        let prod_diff = Value::Lazy(LazySet::new(Lazy::Product(vec![diff, zero_one.clone()])));
+        let field_a = interner.atom("a");
+        let field_b = interner.atom("b");
+        let rec_cap = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (field_a.clone(), cap.clone()),
+            (field_b.clone(), zero_one),
+        ])));
+        let fun_cap = Value::Lazy(LazySet::new(Lazy::FunSet(zero.clone(), cap.clone())));
+
+        let tup_miss = Value::set(
+            vec![Value::tuple(
+                B.items(vec![one.clone(), Value::Int(0)]).unwrap(),
+            )],
+            B,
+            false,
+        )
+        .unwrap();
+        let tup_hit = Value::set(
+            vec![Value::tuple(
+                B.items(vec![empty.clone(), Value::Int(0)]).unwrap(),
+            )],
+            B,
+            false,
+        )
+        .unwrap();
+        let rec_miss = Value::set(
+            vec![
+                Value::rec(
+                    vec![
+                        (field_a.clone(), one.clone()),
+                        (field_b.clone(), Value::Int(0)),
+                    ],
+                    B,
+                )
+                .unwrap(),
+            ],
+            B,
+            false,
+        )
+        .unwrap();
+        let rec_hit = Value::set(
+            vec![
+                Value::rec(
+                    vec![
+                        (field_a.clone(), empty.clone()),
+                        (field_b.clone(), Value::Int(0)),
+                    ],
+                    B,
+                )
+                .unwrap(),
+            ],
+            B,
+            false,
+        )
+        .unwrap();
+        let fun_miss = Value::set(
+            vec![Value::fun(vec![(Value::Int(0), one)], Dom::Listed, B).unwrap()],
+            B,
+            false,
+        )
+        .unwrap();
+
+        // early-stopping walks refuse rather than reporting a full-listing TLC error
+        assert!(matches!(
+            subseteq(&prod_cap, &tup_miss, B),
+            Err(Fault::MaybeEval(_))
+        ));
+        assert!(matches!(
+            subseteq(&prod_diff, &tup_miss, B),
+            Err(Fault::MaybeEval(_))
+        ));
+        assert!(matches!(
+            subseteq(&rec_cap, &rec_miss, B),
+            Err(Fault::MaybeEval(_))
+        ));
+        assert!(matches!(
+            subseteq(&fun_cap, &fun_miss, B),
+            Err(Fault::MaybeEval(_))
+        ));
+
+        // emptiness checks on \cap / \ wrapping lazy products and record sets refuse safely
+        let cap_over_prod = Value::Lazy(LazySet::new(Lazy::Cap(prod_cap.clone(), tup_hit)));
+        let diff_over_prod = Value::Lazy(LazySet::new(Lazy::Diff(prod_cap, tup_miss)));
+        let cap_over_rec = Value::Lazy(LazySet::new(Lazy::Cap(rec_cap, rec_hit)));
+        assert!(matches!(
+            tlc_is_empty(&cap_over_prod, B),
+            Err(Fault::MaybeEval(_))
+        ));
+        assert!(matches!(
+            tlc_is_empty(&diff_over_prod, B),
+            Err(Fault::MaybeEval(_))
+        ));
+        assert!(matches!(
+            tlc_is_empty(&cap_over_rec, B),
+            Err(Fault::MaybeEval(_))
+        ));
+
+        // enumerator-init non-enumerable factors still raise TLC evaluation errors
+        let prod_non_enum =
+            Value::Lazy(LazySet::new(Lazy::Product(vec![nat.clone(), cap.clone()])));
+        let rec_non_enum = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (field_a, nat.clone()),
+            (field_b, cap.clone()),
+        ])));
+        let fun_non_enum = Value::Lazy(LazySet::new(Lazy::FunSet(zero, nat)));
+        assert!(TlcError::of(&subseteq(&prod_non_enum, &empty, B).unwrap_err()).is_some());
+        assert!(TlcError::of(&subseteq(&rec_non_enum, &empty, B).unwrap_err()).is_some());
+        assert!(TlcError::of(&subseteq(&fun_non_enum, &empty, B).unwrap_err()).is_some());
+
+        // empty leading factor short-circuits before reaching a later failing factor
+        let empty_prod = Value::Lazy(LazySet::new(Lazy::Product(vec![empty.clone(), cap])));
+        assert!(subseteq(&empty_prod, &empty, B).unwrap());
     }
 }

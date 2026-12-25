@@ -26,7 +26,7 @@ impl Scopes<'_> {
             // copies the declaring module under substitutions
             && (sym.arity > 0 || self.substitutes(module))
             && !sym.standard
-            && !shadow::is_java_bundled(module))
+            && !shadow::may_be_java_method(module, name))
         .then(|| self.root_node(name))?
     }
 

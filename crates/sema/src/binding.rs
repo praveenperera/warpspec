@@ -779,7 +779,9 @@ fn lowered(name: &str) -> &str {
 
 /// Whether TLC has a Java class for module `m`, whose methods it binds by module and name
 /// whatever copy of the module the spec loads: a modified copy is refused before any plan
-/// (`shadow`), so a module of that name here is the built-in text or the same text
+/// (`shadow`) unless it is a [`crate::shadow::source_only_copy`] defining none of the module's
+/// Java overrides, so every matching override here belongs to the built-in text or an identical
+/// copy
 fn java_module(m: &str) -> bool {
     crate::shadow::is_standard_module(m) || crate::shadow::is_java_bundled(m)
 }

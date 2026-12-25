@@ -102,6 +102,22 @@ impl Model {
             "{name}: expected Stop::Unsupported, got {stop:?}"
         );
     }
+
+    #[track_caller]
+    fn refuses_maybe_eval(self) {
+        let name = self.dir.display().to_string();
+        let stop = self
+            .run()
+            .expect_err(&format!("{name}: expected Stop::MaybeEval"));
+        let inner = match &stop {
+            Stop::Startup { stop, .. } => stop.as_ref(),
+            other => other,
+        };
+        assert!(
+            matches!(inner, Stop::MaybeEval(_)),
+            "{name}: expected Stop::MaybeEval, got {stop:?}"
+        );
+    }
 }
 
 /// An entry of a recursive function reads the parameters of the INSTANCE it belongs to, each
@@ -437,6 +453,23 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
         model(inv).ends(End::Pass, 2, 1);
         model(&format!("~({inv})")).ends(End::Violated, 1, 1);
     }
+    // a `.cfg` operator replacement of a pure-TLA+ operator from a source-only local copy of a
+    // Java-backed module applies to internal calls inside a `LET INSTANCE` while direct `H!Op`
+    // calls still read the local copy's own body, matching TLC
+    let let_override = |inv: &str| {
+        Model::new(
+            "bitwise_let_cfg",
+            "Integers, TLC, Bitwise",
+            &format!(
+                "VARIABLE x\nRepl(a) == a + 10\nInit == x = 0\nNext == x' = x\n\
+                 Inv == LET H == INSTANCE Bitwise IN {inv}"
+            ),
+            "INVARIANT Inv\nCONSTANT Op <- Repl",
+        )
+        .beside("Bitwise", "Op(a) == a + 1\nUse(n) == Op(n)")
+    };
+    let_override("H!Op(0) = 1 /\\ H!Use(0) = 10").ends(End::Pass, 2, 1);
+    let_override("H!Use(0) # 10").ends(End::Violated, 1, 1);
 }
 
 /// A kept lazy `\cap` or `\` walks one member at a time in assignments, filters, emptiness
@@ -539,6 +572,82 @@ fn lazy_cap_and_diff_walk_prefixes_and_stop_early() {
     ] {
         Model::new(
             &format!("norm_{name}"),
+            ALL,
+            &format!("VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"),
+            inv,
+        )
+        .ends(End::Eval, 1, 1);
+    }
+    // early-stopping `\subseteq` over products, record sets, and function sets with a lazy `\cap`
+    // or `\` factor refuses safely instead of raising a full-listing error
+    for (name, expr) in [
+        (
+            "subseteq_prod_cap",
+            format!(r"~(({cap} \X {{0, 1}}) \subseteq {{<<{{1}}, 0>>}})"),
+        ),
+        (
+            "subseteq_prod_diff",
+            format!(r"~(({diff} \X {{0, 1}}) \subseteq {{<<{{1}}, 0>>}})"),
+        ),
+        (
+            "subseteq_rec_cap",
+            format!(r"~(([a : {cap}, b : {{0, 1}}]) \subseteq {{[a |-> {{1}}, b |-> 0]}})"),
+        ),
+        (
+            "subseteq_fun_cap",
+            format!(r"~(([{{0}} -> {cap}]) \subseteq {{[i \in {{0}} |-> {{1}}]}})"),
+        ),
+    ] {
+        Model::new(
+            name,
+            ALL,
+            &format!("VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"),
+            inv,
+        )
+        .refuses_maybe_eval();
+    }
+    // emptiness checks over `\cap` / `\` wrapping lazy products and record sets also refuse safely
+    for (name, expr) in [
+        (
+            "empty_cap_prod",
+            format!(r"((({cap} \X {{0, 1}}) \cap ((SUBSET {{1}}) \X {{0}})) \X {{}}) = {{}}"),
+        ),
+        (
+            "empty_diff_prod",
+            format!(r"((({cap} \X {{0, 1}}) \ {{<<{{1}}, 0>>}}) \X {{}}) = {{}}"),
+        ),
+        (
+            "empty_cap_rec",
+            format!(
+                r"((([a : {cap}, b : {{0, 1}}]) \cap [a : SUBSET {{1}}, b : {{0}}]) \X {{}}) = {{}}"
+            ),
+        ),
+    ] {
+        Model::new(
+            name,
+            ALL,
+            &format!("VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"),
+            inv,
+        )
+        .refuses();
+    }
+    // non-enumerable factors still fail at enumerator construction, matching TLC
+    for (name, expr) in [
+        (
+            "subseteq_prod_non_enum",
+            format!(r"(Nat \X {cap}) \subseteq {{}}"),
+        ),
+        (
+            "subseteq_rec_non_enum",
+            format!(r"[a : Nat, b : {cap}] \subseteq {{}}"),
+        ),
+        (
+            "subseteq_fun_non_enum",
+            r"[{0} -> Nat] \subseteq {}".to_string(),
+        ),
+    ] {
+        Model::new(
+            name,
             ALL,
             &format!("VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"),
             inv,
