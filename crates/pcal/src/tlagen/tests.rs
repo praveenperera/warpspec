@@ -83,7 +83,7 @@ fn wf_termination() -> Params {
         check_termination: true,
         ..Params::default()
     };
-    params.finish_fairness(false);
+    params.finish_fairness();
     params
 }
 

@@ -14,7 +14,7 @@
 //!   (`FaultClass`, `TlcException`), and the split of a failure by who owns the answer
 //!   (`Failure`): a TLC error (`TlcError`), a refusal (`Refusal`) or a stop (`ResourceStop`),
 //!   so code that catches TLC's errors cannot take a refusal or a stop for one
-//!   (`Failure::catch`), with the transitional string markers (`EVAL_ERROR`, `MODULE_MARK`)
+//!   (`Failure::catch`)
 //! - [`integer`]: TLC's checked integer arithmetic
 //! - [`kind`]: TLC value-kind clash table (`Top`, `Clash`, `clash`), set representation lattice
 //!   (`SetRep`), and canonical enumeration limits
@@ -28,9 +28,8 @@ pub mod kind;
 pub mod text;
 
 pub use error::{
-    ArithmeticFault, EVAL_ERROR, EvalErrorKind, Failure, Fault, FaultClass, MODULE_MARK,
-    MessageProvenance, NoAnswer, R, Refusal, ResourceStop, TlcError, TlcException, eval_error,
-    eval_message, module_error, undefined_identifier, unmarked,
+    ArithmeticFault, Failure, Fault, FaultClass, MessageProvenance, NoAnswer, R, Refusal,
+    ResourceStop, TlcError, TlcException, undefined_identifier,
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,

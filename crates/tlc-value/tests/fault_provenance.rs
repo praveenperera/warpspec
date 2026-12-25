@@ -1,10 +1,7 @@
 //! Typed fault provenance: every `Fault` variant's TLC exception class, the TLC-error /
-//! refusal partition, `TlcError` round trips, and the lossless legacy string bridge.
+//! refusal partition, and `TlcError` round trips.
 
-use warpspec_value::{
-    EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, Refusal, TlcError, TlcException,
-    eval_error, module_error, undefined_identifier,
-};
+use warpspec_value::{Fault, FaultClass, Refusal, TlcError, TlcException, undefined_identifier};
 
 /// One fault of each class, with a message naming it.
 fn every_fault() -> Vec<Fault> {
@@ -23,49 +20,25 @@ fn every_fault() -> Vec<Fault> {
 
 #[test]
 fn every_variant_maps_to_its_tlc_exception_class() {
-    let table: Vec<(FaultClass, Option<TlcException>, Option<EvalErrorKind>)> = every_fault()
+    let table: Vec<(FaultClass, Option<TlcException>)> = every_fault()
         .iter()
         .map(|f| {
             let c = f.class();
-            (c, c.tlc_exception(), c.eval_error_kind())
+            (c, c.tlc_exception())
         })
         .collect();
     assert_eq!(
         table,
         vec![
-            (
-                FaultClass::Core,
-                Some(TlcException::Runtime),
-                Some(EvalErrorKind::Core)
-            ),
-            (
-                FaultClass::Sourced,
-                Some(TlcException::Fingerprint),
-                Some(EvalErrorKind::Core)
-            ),
-            (
-                FaultClass::Undefined,
-                Some(TlcException::Runtime),
-                Some(EvalErrorKind::Core)
-            ),
-            (
-                FaultClass::Module,
-                Some(TlcException::Eval),
-                Some(EvalErrorKind::Module)
-            ),
-            (
-                FaultClass::Overflow,
-                Some(TlcException::Eval),
-                Some(EvalErrorKind::Module)
-            ),
-            (
-                FaultClass::Assert,
-                Some(TlcException::Eval),
-                Some(EvalErrorKind::Assert)
-            ),
-            (FaultClass::MaybeEval, None, None),
-            (FaultClass::Unsupported, None, None),
-            (FaultClass::Internal, None, None),
+            (FaultClass::Core, Some(TlcException::Runtime)),
+            (FaultClass::Sourced, Some(TlcException::Fingerprint)),
+            (FaultClass::Undefined, Some(TlcException::Runtime)),
+            (FaultClass::Module, Some(TlcException::Eval)),
+            (FaultClass::Overflow, Some(TlcException::Eval)),
+            (FaultClass::Assert, Some(TlcException::Eval)),
+            (FaultClass::MaybeEval, None),
+            (FaultClass::Unsupported, None),
+            (FaultClass::Internal, None),
         ]
     );
     // the fixture covers each class exactly once, in declaration order
@@ -132,8 +105,7 @@ fn deferred_faults_round_trip_and_refusals_keep_their_message() {
                 assert_eq!(d.message(), message);
                 assert_eq!(TlcError::of(&f).as_ref(), Some(&d));
                 assert_eq!(d.to_fault(), f);
-                assert_eq!(d.clone().into_fault(), f);
-                assert_eq!(Fault::from_deferred(d), f);
+                assert_eq!(d.into_fault(), f);
             }
             Err(r) => {
                 assert_eq!(r.class(), class);
@@ -230,88 +202,13 @@ fn undefined_identifier_uses_tlc_message() {
 }
 
 #[test]
-fn legacy_marked_strings_parse_once_into_classes() {
+fn integer_overflow_uses_tlc_message_and_overflow_class() {
+    let f = Fault::integer_overflow("2^40");
+    assert_eq!(f, Fault::Overflow("Overflow when computing 2^40".into()));
+    assert_eq!(f.class(), FaultClass::Overflow);
+    assert_eq!(f.class().tlc_exception(), Some(TlcException::Eval));
     assert_eq!(
-        Fault::from_marked(eval_error("f applied outside its domain".into())),
-        Fault::eval("f applied outside its domain")
+        TlcError::of(&f),
+        Some(TlcError::Overflow("Overflow when computing 2^40".into()))
     );
-    assert_eq!(
-        Fault::from_marked(module_error("division by zero".into())),
-        Fault::module("division by zero")
-    );
-    assert_eq!(
-        Fault::from_marked(eval_error(
-            "In evaluation, the identifier y' is either undefined or not an operator.".into()
-        )),
-        Fault::undefined_identifier("y'")
-    );
-    // the code generator writes an integer overflow as a module error
-    assert_eq!(
-        Fault::from_marked(module_error("Overflow when computing 2^40".into())),
-        Fault::integer_overflow("2^40")
-    );
-    assert_eq!(
-        Fault::integer_overflow("2^40").class(),
-        FaultClass::Overflow
-    );
-    assert_eq!(
-        Fault::from_marked(eval_error(
-            "evaluating set membership: Overflow when computing 2^40".into()
-        )),
-        Fault::eval("evaluating set membership: Overflow when computing 2^40")
-    );
-    assert_eq!(
-        Fault::from_marked("RECURSIVE over a runtime value".into()),
-        Fault::unsupported("RECURSIVE over a runtime value")
-    );
-    // the module mark only counts right after the prefix
-    assert_eq!(
-        Fault::from_marked(format!("{EVAL_ERROR}a{MODULE_MARK}b")),
-        Fault::eval(format!("a{MODULE_MARK}b"))
-    );
-}
-
-#[test]
-fn into_marked_is_lossless_or_refuses() {
-    for f in every_fault() {
-        match f.clone().into_marked() {
-            Ok(s) => assert_eq!(Fault::from_marked(s), f),
-            Err(back) => assert_eq!(back, f),
-        }
-    }
-    let encoded: Vec<bool> = every_fault()
-        .into_iter()
-        .map(|f| f.into_marked().is_ok())
-        .collect();
-    // `undefined` and `overflow` are no TLC undefined-identifier or overflow message, so
-    // they would parse back as core and module errors
-    assert_eq!(
-        encoded,
-        [true, false, false, true, false, false, false, true, false]
-    );
-    assert_eq!(
-        Fault::integer_overflow("x * y").into_marked(),
-        Ok(module_error("Overflow when computing x * y".into()))
-    );
-    assert_eq!(
-        Fault::undefined_identifier("x'").into_marked(),
-        Ok(eval_error(
-            "In evaluation, the identifier x' is either undefined or not an operator.".into()
-        ))
-    );
-    assert_eq!(
-        Fault::module("Head(<<>>)").into_marked(),
-        Ok(module_error("Head(<<>>)".into()))
-    );
-    // messages the encoding would read as another class stay typed
-    let ambiguous = [
-        Fault::eval(format!("{MODULE_MARK}looks like a module error")),
-        Fault::eval("In evaluation, the identifier z is either undefined or not an operator."),
-        Fault::unsupported(eval_error("looks like a TLC error".into())),
-        Fault::module("Overflow when computing 1 + 1"),
-        Fault::overflow("TLCFP: interval too large"),
-    ];
-    for f in ambiguous {
-        assert_eq!(f.clone().into_marked(), Err(f));
-    }
 }

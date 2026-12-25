@@ -4,7 +4,7 @@ use warpspec_tlc_value::{
     Budget, Dom, Interner, Items, Lazy, Normalization, Origin, RuntimeClass as Class, SetSource,
     Value, Value::Int, bags, cmp, eq, formats, member, module_argument, stdlib, tlc_ext,
 };
-use warpspec_value::Fault;
+use warpspec_value::{Fault, FaultClass};
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 const B: Budget<'static> = Budget::TLC32_TEST;
 fn lazy(l: Lazy) -> Value {
@@ -582,7 +582,8 @@ fn module_errors_preserve_printing_faults_and_overflow() {
         bags::bag_cup(&tuple(vec![max]), &tuple(vec![Int(1)]), B).unwrap_err(),
     ] {
         assert!(matches!(f, Fault::Overflow(_)));
-        assert_eq!(Fault::from_marked(f.clone().into_marked().unwrap()), f);
+        assert_eq!(f.class(), FaultClass::Overflow);
+        assert!(f.message().starts_with("Overflow when computing "));
     }
 }
 

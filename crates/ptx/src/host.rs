@@ -5,7 +5,7 @@
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::{GpuModule, VerdictReady};
 
-use crate::{BACKEND, Target, isa, live, test_support};
+use crate::{Target, isa, test_support};
 
 pub use crate::test_support::Stop;
 
@@ -15,10 +15,7 @@ pub struct Program(isa::Module);
 impl Program {
     /// The liveness kernels of `m`, as [`crate::emit_live`] writes them
     pub fn live(m: &GpuModule<VerdictReady>, target: Target) -> Result<Self, Blocker> {
-        crate::emit_live(m, target)?;
-        live::module(m, target)
-            .map(Program)
-            .map_err(|why| Blocker::construct(BACKEND, why))
+        crate::build_live(m, target).map(Program)
     }
 
     /// A machine running this program, its memory empty

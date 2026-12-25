@@ -124,7 +124,6 @@ impl Params {
     pub fn apply_file_options(&mut self, options: &[String]) -> PcalResult<()> {
         self.options_in_file = true;
         let mut first_fairness = true;
-        let mut explicit_nof = false;
         let mut i = 0;
         while i < options.len() {
             let option = options[i].as_str();
@@ -140,7 +139,7 @@ impl Params {
                         self.fairness_option = FairnessOption::None;
                         first_fairness = false;
                     }
-                    self.set_fairness(dashless, &mut explicit_nof)?;
+                    self.set_fairness(dashless)?;
                 }
                 (_, "label") => self.label_flag = true,
                 (_, "labelRoot") => {
@@ -188,12 +187,12 @@ impl Params {
             }
             i += 1;
         }
-        self.finish_fairness(explicit_nof);
+        self.finish_fairness();
         Ok(())
     }
 
     /// Sets the fairness option, which may be given only once (`-wf`, `-sf`, `-wfNext`, `-nof`)
-    pub fn set_fairness(&mut self, name: &str, explicit_nof: &mut bool) -> PcalResult<()> {
+    pub fn set_fairness(&mut self, name: &str) -> PcalResult<()> {
         if self.fairness_option != FairnessOption::None {
             return Err(command_line_error(
                 "Can only have one of -wf, -sf, -wfNext, and -nof options",
@@ -203,10 +202,7 @@ impl Params {
             "wf" => FairnessOption::Wf,
             "sf" => FairnessOption::Sf,
             "wfNext" => FairnessOption::WfNext,
-            "nof" => {
-                *explicit_nof = true;
-                FairnessOption::Nof
-            }
+            "nof" => FairnessOption::Nof,
             other => {
                 return Err(command_line_error(&format!(
                     "Unknown fairness option {other}"
@@ -244,8 +240,8 @@ impl Params {
 
     /// What pcal.trans does after reading a set of options: `-termination` with no fairness
     /// option means weak fairness
-    pub fn finish_fairness(&mut self, explicit_nof: bool) {
-        if self.check_termination && self.fairness_option == FairnessOption::None && !explicit_nof {
+    pub fn finish_fairness(&mut self) {
+        if self.check_termination && self.fairness_option == FairnessOption::None {
             self.fairness_option = FairnessOption::Wf;
         }
     }
@@ -270,4 +266,59 @@ pub struct ParseFlags {
     /// Some variable is declared without an initial value, so the translation uses the
     /// constant `defaultInitValue` (`hasDefaultInitialization`)
     pub has_default_initialization: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn termination_and_fairness_combinations_match_pcal_trans() {
+        // `-termination` alone defaults to weak fairness
+        let mut p = Params::default();
+        p.apply_file_options(&opts(&["termination"])).unwrap();
+        assert_eq!(p.fairness_option, FairnessOption::Wf);
+
+        // `-termination` with `-nof` keeps `FairnessOption::Nof` in either order
+        for order in [&["termination", "nof"][..], &["-nof", "-termination"][..]] {
+            let mut p = Params::default();
+            p.apply_file_options(&opts(order)).unwrap();
+            assert_eq!(p.fairness_option, FairnessOption::Nof);
+        }
+
+        // CLI `-nof` survives in-file `termination` when the file specifies no fairness option
+        let mut p = Params {
+            fairness_option: FairnessOption::Nof,
+            ..Params::default()
+        };
+        p.apply_file_options(&opts(&["termination"])).unwrap();
+        assert_eq!(p.fairness_option, FairnessOption::Nof);
+
+        // in-file `nof` overrides CLI `-wf` even with `termination`
+        let mut p = Params {
+            fairness_option: FairnessOption::Wf,
+            ..Params::default()
+        };
+        p.apply_file_options(&opts(&["termination", "nof"]))
+            .unwrap();
+        assert_eq!(p.fairness_option, FairnessOption::Nof);
+
+        // combining `-nof` with `-wf` or `-sf` in the same option set is rejected
+        for combo in [
+            &["nof", "wf"][..],
+            &["wf", "nof"][..],
+            &["nof", "sf"][..],
+            &["sf", "nof"][..],
+            &["nof", "nof"][..],
+        ] {
+            let mut p = Params::default();
+            let err = p.apply_file_options(&opts(combo)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Options);
+            assert!(err.message.contains("Can only have one of"));
+        }
+    }
 }

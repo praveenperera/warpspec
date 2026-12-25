@@ -3178,7 +3178,7 @@ fn step_error_first(name: &str, tla: &str, cfg: &str) {
         };
         let r = check_temp(name, tla, cfg, &opts, Limits::default()).unwrap();
         assert!(
-            matches!(&r.verdict, Verdict::LivenessError { atom, error, .. } if atom.starts_with("StepProp") && error.eval_error_kind() == warpspec_value::EvalErrorKind::Module && error.message() == r"The second argument of \div is 0."),
+            matches!(&r.verdict, Verdict::LivenessError { atom, error, .. } if atom.starts_with("StepProp") && error.class() == warpspec_value::FaultClass::Module && error.message() == r"The second argument of \div is 0."),
             "{name}: {:?}",
             r.verdict
         );

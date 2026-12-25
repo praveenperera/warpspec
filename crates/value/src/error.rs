@@ -3,78 +3,6 @@
 
 use std::fmt;
 
-/// The start of a message for an error TLC's evaluation reports too, such as applying a
-/// function outside its domain, as opposed to something an engine cannot lower.
-///
-/// Transitional: engines that still carry errors as strings mark them with this prefix. Parse
-/// such a string once with [`Fault::from_marked`] and classify it with [`Fault::class`]
-/// instead of testing the prefix again downstream.
-pub const EVAL_ERROR: &str = "evaluation error: ";
-
-/// Follows [`EVAL_ERROR`] in the message of an error a standard module's operator raised,
-/// such as `\div` by zero or `Head(<<>>)`, which TLC exits 255 on where its core evaluator's
-/// errors exit 75; [`eval_message`] leaves it out of every message shown.
-///
-/// Transitional, like [`EVAL_ERROR`]: [`FaultClass::Module`] carries the same fact as a type.
-pub const MODULE_MARK: char = '\u{1f}';
-
-/// Which TLC exception class an evaluation error corresponds to: TLC's call-stack replay
-/// catches `EvalException` separately from `FingerprintException`/`Throwable`, giving exit 14
-/// for a false `Assert`, exit 255 for module `EvalException`s (such as `\div`, integer
-/// overflow, `Head`/`Tail`), and exit 75 for core `Tool`/`Value` errors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvalErrorKind {
-    /// Core `Tool`/`Value` error (`FingerprintException` / `TLCRuntimeException`, exit 75).
-    Core,
-    /// Java module override `EvalException` (`Integers`, `Sequences`, `FiniteSets`, etc., exit 255).
-    Module,
-    /// `TLC!Assert(FALSE, _)` (`EvalException(2132)`, exit 14).
-    Assert,
-}
-
-impl EvalErrorKind {
-    /// The kind's name, as reports and tests spell it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Core => "core",
-            Self::Module => "module",
-            Self::Assert => "assert",
-        }
-    }
-
-    /// The class of the error message `m` reports, which is never a false `Assert`'s.
-    pub fn of(m: &str) -> Self {
-        match m.strip_prefix(EVAL_ERROR) {
-            Some(rest) if rest.starts_with(MODULE_MARK) => Self::Module,
-            _ => Self::Core,
-        }
-    }
-}
-
-/// Formats an error TLC's core evaluator raises, such as a function applied outside its domain.
-///
-/// Transitional string encoding; [`Fault::into_marked`] produces it without losing a class.
-pub fn eval_error(m: String) -> String {
-    format!("{EVAL_ERROR}{m}")
-}
-
-/// Formats an error an operator of a standard module raises, such as `\div` by zero.
-pub fn module_error(m: String) -> String {
-    format!("{EVAL_ERROR}{MODULE_MARK}{m}")
-}
-
-/// The words of an error TLC raises, without the marks that tell its kind, or `None` for a
-/// message that is no such error.
-pub fn eval_message(m: &str) -> Option<&str> {
-    m.strip_prefix(EVAL_ERROR)
-        .map(|m| m.strip_prefix(MODULE_MARK).unwrap_or(m))
-}
-
-/// The message `m` as shown, without the mark that tells a standard module's error apart.
-pub fn unmarked(m: &str) -> String {
-    m.replace(MODULE_MARK, "")
-}
-
 /// TLC's message for an identifier evaluation reaches with no value, such as a primed variable
 /// Next reads before it assigns it (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, code 2280), up
 /// to the identifier.
@@ -84,7 +12,7 @@ const UNDEFINED_IDENT: &str = "In evaluation, the identifier ";
 const UNDEFINED_IDENT_END: &str = " is either undefined or not an operator.";
 
 /// The identifier TLC's undefined-identifier message `m` names, or `None` when `m` is no such
-/// message. `m` is the message without the [`EVAL_ERROR`] prefix.
+/// message.
 pub fn undefined_identifier(m: &str) -> Option<&str> {
     m.strip_prefix(UNDEFINED_IDENT)
         .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
@@ -122,7 +50,7 @@ impl TlcException {
 }
 
 /// The class of a [`Fault`] without its operation or message: what callers match on to
-/// pick TLC's exit code, cause or report, in place of testing marker characters in a string.
+/// pick TLC's exit code, cause or report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FaultClass {
     /// [`Fault::Eval`]: TLC's core evaluator raises it.
@@ -195,16 +123,6 @@ impl FaultClass {
             // `TLC.Assert` throws `EvalException(2132)`; `Integers` throws its overflow as
             // `EvalException(2178)`
             Self::Module | Self::Overflow | Self::Assert => Some(TlcException::Eval),
-            Self::MaybeEval | Self::Unsupported | Self::Internal => None,
-        }
-    }
-
-    /// The legacy [`EvalErrorKind`] of this class, or `None` for a refusal.
-    pub fn eval_error_kind(self) -> Option<EvalErrorKind> {
-        match self {
-            Self::Core | Self::Sourced | Self::Undefined => Some(EvalErrorKind::Core),
-            Self::Module | Self::Overflow => Some(EvalErrorKind::Module),
-            Self::Assert => Some(EvalErrorKind::Assert),
             Self::MaybeEval | Self::Unsupported | Self::Internal => None,
         }
     }
@@ -337,19 +255,6 @@ impl TlcError {
             Self::EmptySequence(m) => Fault::EmptySequence(m),
             Self::Overflow(m) => Fault::Overflow(m),
             Self::Assert(m) => Fault::Assert(m),
-        }
-    }
-
-    /// The check kind retained by a deferred evaluation error
-    pub fn eval_error_kind(&self) -> EvalErrorKind {
-        match self {
-            Self::Eval(_) | Self::Method(_) | Self::Undefined(_) | Self::Sourced(_) => {
-                EvalErrorKind::Core
-            }
-            Self::Module(_) | Self::Arithmetic(..) | Self::EmptySequence(_) | Self::Overflow(_) => {
-                EvalErrorKind::Module
-            }
-            Self::Assert(_) => EvalErrorKind::Assert,
         }
     }
 
@@ -576,56 +481,6 @@ impl Fault {
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
             Fault::EffectRequired => Err(Refusal::EffectRequired),
             Fault::Unsupported(m) => Err(Refusal::Unsupported(m)),
-        }
-    }
-
-    /// The fault a lazy value held, raised now that TLC forces the value.
-    pub fn from_deferred(f: TlcError) -> Self {
-        f.into_fault()
-    }
-
-    /// Parses an engine's legacy string error once at its boundary: a message marked with
-    /// [`EVAL_ERROR`] (and [`MODULE_MARK`]) becomes the TLC error it encodes, recognizing
-    /// TLC's undefined-identifier and integer-overflow messages, and any other message is a
-    /// refusal ([`Fault::Unsupported`]). The string encoding cannot tell `Sourced`, `Assert`
-    /// or `MaybeEval` apart, so it never yields them.
-    pub fn from_marked(m: String) -> Self {
-        let Some(rest) = m.strip_prefix(EVAL_ERROR) else {
-            return Fault::Unsupported(m);
-        };
-        if let Some(rest) = rest.strip_prefix(MODULE_MARK) {
-            if rest.starts_with(OVERFLOW_PREFIX) {
-                return Fault::Overflow(rest.to_string());
-            }
-            return Fault::Module(rest.to_string());
-        }
-        if undefined_identifier(rest).is_some() {
-            return Fault::Undefined(rest.to_string());
-        }
-        Fault::Eval(rest.to_string())
-    }
-
-    /// The legacy string encoding of the fault, for an engine that still carries errors as
-    /// strings, or the fault itself back when that encoding would lose its class or message:
-    /// `Ok(s)` holds exactly when [`Fault::from_marked`] gives `self` back from `s`.
-    pub fn into_marked(self) -> Result<String, Self> {
-        let s = match &self {
-            Fault::Eval(m) | Fault::Method(m) | Fault::Undefined(m) => eval_error(m.clone()),
-            Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
-            Fault::Internal(_) | Fault::EffectRequired => return Err(self),
-            Fault::Unsupported(m) => m.clone(),
-            Fault::Arithmetic(..)
-            | Fault::EmptySequence(_)
-            | Fault::Sourced(_)
-            | Fault::Assert(_)
-            | Fault::MaybeEval(_) => {
-                return Err(self);
-            }
-        };
-        if Fault::from_marked(s.clone()) == self {
-            Ok(s)
-        } else {
-            Err(self)
         }
     }
 

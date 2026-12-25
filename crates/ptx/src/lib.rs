@@ -158,12 +158,19 @@ pub fn emit_simulation(
     Ok(ptx.print())
 }
 
+/// Validates and builds the liveness PTX module of `m` for `target`
+pub(crate) fn build_live(
+    m: &GpuModule<VerdictReady>,
+    target: Target,
+) -> Result<isa::Module, Blocker> {
+    warpspec_lir::meta::check_liveness_module(m).map_err(|e| e.into_blocker(BACKEND))?;
+    live::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))
+}
+
 /// The liveness module of the model `m` for `target`: the kernels [`live`] describes, which
 /// record the state graph and check each of the cfg's temporal PROPERTIES on it, as Metal's
 /// liveness pass does. A model whose liveness atoms did not lower, that has a SYMMETRY, or
 /// that checks pruned states is refused, as is a tableau too large to unroll
 pub fn emit_live(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
-    warpspec_lir::meta::check_liveness_module(m).map_err(|e| e.into_blocker(BACKEND))?;
-    let ptx = live::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
-    Ok(ptx.print())
+    Ok(build_live(m, target)?.print())
 }
