@@ -711,6 +711,8 @@ pub struct CoreProgram {
     pub view: Option<Block>,
     /// What the PROPERTIES need, none where the check has none
     pub live: Option<LiveProgram>,
+    /// Whether any action emits a synthetic pruned ghost to count an intermediate `\cdot` state
+    pub has_compose_ghost: bool,
     pub sites: Vec<FaultSite>,
     /// The sort of each temporary, by id
     pub temps: Vec<Sort>,
@@ -1005,6 +1007,7 @@ impl CoreBuilder {
             invariants: parts.invariants,
             view: parts.view,
             live: parts.live,
+            has_compose_ghost: parts.has_compose_ghost,
             sites: self.sites,
             temps: self.temps,
         }
@@ -1019,6 +1022,7 @@ pub struct CoreParts {
     pub invariants: Vec<Invariant>,
     pub view: Option<Block>,
     pub live: Option<LiveProgram>,
+    pub has_compose_ghost: bool,
 }
 
 /// Calls `f` on each operand of `expr`, in order

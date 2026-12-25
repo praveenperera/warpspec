@@ -737,6 +737,18 @@ fn execute(
             output,
         );
     }
+    if package.has_compose_ghost()
+        && (plan.depth.is_some()
+            || plan.graph.is_some()
+            || plan.cpu_only.contains(&CpuOnly::Continue))
+    {
+        return fallback(
+            ready,
+            "action composition with depth-first, continued, or graph-recording search".into(),
+            tier0,
+            output,
+        );
+    }
     if model.meta.unkeyed_init.is_empty()
         && (model.meta.init.is_empty()
             || !model.meta.init_pruned.is_empty()

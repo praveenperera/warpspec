@@ -337,7 +337,7 @@ Second == x' = 1 \div x
 Next == First \cdot Second",
         "",
     )
-    .compiles(End::NextError, (1, 2, 1));
+    .declines(End::NextError, (1, 2, 1), Decline::Feature);
     case(
         "Composed",
         r"EXTENDS Naturals
@@ -1938,7 +1938,7 @@ B == x' = x + y /\ y' = 0
 Next == A \cdot B",
         "",
     )
-    .compiles(End::NextError, (1, 2, 1));
+    .declines(End::NextError, (1, 2, 1), Decline::Feature);
     case(
         "BigUnionFilteredCupClash",
         r#"EXTENDS Integers
@@ -1973,13 +1973,13 @@ Inv == UNION {y \in (SUBSET {1}) \cup {{TRUE}} : y = {1}} = {1}",
         "OutlinedComposeFault",
         r"EXTENDS Integers
 VARIABLE x
-Init == x \in {0, 1}
-A == x' = x + 1
-B == {k \in 1..3 : (1 \div (k - x)) >= 0} # {} /\ x' = x
+Init == x \in {1, 2}
+A == {k \in 1..3 : (1 \div (k - x)) >= 0} # {} /\ x' = x + 1
+B == x' = x
 Next == A \cdot B",
         "",
     )
-    .compiles(End::NextError, (2, 3, 1));
+    .compiles(End::NextError, (2, 2, 1));
     let traced = warpspec_cranelift::TracedModel::compile(outlined.lir()).expect("traced model");
     let words = outlined.lir().meta.words as usize;
     let first_init = &outlined.lir().meta.init[..words];
@@ -1994,4 +1994,104 @@ Next == A \cdot B",
         "outlined fault inside A \\cdot B must preserve COMPOSED_SITE: {:?}",
         traced.first_failure(first_init, None)
     );
+    case(
+        "PrunedDeferredLazyWithInv",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = {} /\ y = 0
+Next == y = 0 /\ y' = 1 /\ x' = (SUBSET {1}) \cup {TRUE}
+C == y # 1
+Inv == x = {}",
+        "CONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .stops(End::Refused, None, Some(TrapReason::Unsupported));
+    case(
+        "PrunedDeferredLazyTrueMember",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = {} /\ y = 0
+Next == y = 0 /\ y' = 1 /\ x' = (SUBSET {1}) \cup {TRUE}
+C == y # 1
+Inv == y = 0 \/ TRUE \in x",
+        "CONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .stops(End::Pass, Some((1, 2, 1)), Some(TrapReason::Unsupported));
+    case(
+        "FilterReducibleCupPruned",
+        r#"EXTENDS Integers
+VARIABLES x, y
+Init == x = {} /\ y = 0
+Next == y = 0 /\ y' = 1 /\ x' = {v \in {1} : TRUE} \cup {"a"}
+C == y # 1"#,
+        "CONSTRAINT C\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (1, 1, 1));
+    let copies_mod = case(
+        "CopiesInNonIntNext",
+        r#"EXTENDS Integers, Bags
+VARIABLE x
+Init == x = 0
+Next == x' = CopiesIn(1, <<"a">>)"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (1, 1, 1));
+    let copies_traced =
+        warpspec_cranelift::TracedModel::compile(copies_mod.lir()).expect("traced model");
+    let copies_w = copies_mod.lir().meta.words as usize;
+    assert!(
+        matches!(
+            copies_traced.first_failure(&copies_mod.lir().meta.init[..copies_w], None),
+            Some(warpspec_cranelift::FirstFailure::Overflow {
+                fault: warpspec_abi::FaultKind::ModuleError,
+                ..
+            })
+        ),
+        "CopiesIn non-integer count must raise ModuleError (exit 255): {:?}",
+        copies_traced.first_failure(&copies_mod.lir().meta.init[..copies_w], None)
+    );
+    let bag_inf = case(
+        "BagCardZeroInfNext",
+        r"EXTENDS Integers, Bags
+VARIABLE x
+Init == x = 0
+Next == x' = BagCardinality(<<0, UNION {Nat}>>)",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (1, 1, 1));
+    let bag_traced = warpspec_cranelift::TracedModel::compile(bag_inf.lir()).expect("traced model");
+    let bag_w = bag_inf.lir().meta.words as usize;
+    assert!(
+        matches!(
+            bag_traced.first_failure(&bag_inf.lir().meta.init[..bag_w], None),
+            Some(warpspec_cranelift::FirstFailure::Overflow {
+                fault: warpspec_abi::FaultKind::EvalError,
+                ..
+            })
+        ),
+        "BagCardinality with unprintable infinite set must raise EvalError (exit 75): {:?}",
+        bag_traced.first_failure(&bag_inf.lir().meta.init[..bag_w], None)
+    );
+    case(
+        "MatrixDiagConstraint",
+        r"EXTENDS Integers
+VARIABLE m
+Init == m = [p \in 1..3 |-> [q \in 1..3 |-> 0]]
+Next == \E p \in {1, 2} : m[p][3] < 3 /\ m' = [m EXCEPT ![p][3] = @ + 1]
+C == (/\ \A p \in 1..3 : m[p][p] = 0
+      /\ \A p, q \in 1..3 : m[p][q] <= 3)",
+        "CONSTRAINT C\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (16, 25, 7));
+    let cdot_unch = case(
+        "CdotUnchFalse",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+A == x' = 1
+B == UNCHANGED y /\ FALSE
+Next == A \cdot B",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compile_only();
+    assert_eq!(cdot_unch.err(), Some(Decline::Feature), "CdotUnchFalse");
 }

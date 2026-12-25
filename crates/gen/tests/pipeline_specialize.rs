@@ -2953,6 +2953,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         invariants: vec![],
         view: None,
         live: None,
+        has_compose_ghost: false,
         sites: vec![site.clone()],
         temps,
     };

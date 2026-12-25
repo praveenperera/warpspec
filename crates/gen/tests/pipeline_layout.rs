@@ -407,3 +407,39 @@ TypeOK == clock \in [1..3 -> 0..255]
         clock.repr
     );
 }
+
+#[test]
+fn open_next_preserves_initial_integer_bounds() {
+    // initial values near i32::MAX must still fit the layout even when Next opens the upper
+    // bound on the first exact round (either by overflowing i32 or via an unbounded set)
+    for (name, body) in [
+        (
+            "OverflowRound",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 2147483647}
+Next == x' = IF x > 2147483647 THEN x ELSE IF x = 0 THEN 0 ELSE x + 1"#,
+        ),
+        (
+            "OpenNatRound",
+            r#"EXTENDS Naturals
+VARIABLE r
+Init == r = [a |-> 1000]
+Next == \E v \in {0, 1} : r' = IF v = 0 THEN r ELSE [a |-> r.a + 2147483647]"#,
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let pkg = Fixture::load(name, &tla, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n")
+            .unwrap()
+            .compile(VERDICT, Default::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let m = pkg.lir().unwrap();
+        let w = pkg.plan().schema.state_words as usize;
+        assert!(
+            !m.meta.init.is_empty() && m.meta.init.len().is_multiple_of(w),
+            "{name}: expected initial states to pack"
+        );
+        let first = pkg.layout().try_decode(&m.meta.init[..w]).unwrap();
+        assert!(!first.is_empty(), "{name}: expected decoded initial state");
+    }
+}

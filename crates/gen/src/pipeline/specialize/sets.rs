@@ -1232,7 +1232,7 @@ impl<'a> Spec<'a> {
             let Some(rmembers) = super::members(&rc) else {
                 return Ok(None);
             };
-            if !rmembers.iter().all(|m| matches!(m.node(), Node::Seq(_))) {
+            if rmembers.len() > 64 || !rmembers.iter().all(|m| matches!(m.node(), Node::Seq(_))) {
                 return Ok(None);
             }
             let res = self.sorted_tuple_subset(&vs, &rmembers, elem_sorts.len(), id)?;

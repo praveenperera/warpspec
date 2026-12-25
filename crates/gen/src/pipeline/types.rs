@@ -822,6 +822,7 @@ pub struct CompiledPackage {
     plan: LayoutPlan,
     decoder: Layout,
     traps: Vec<Trap>,
+    has_compose_ghost: bool,
     arena: Option<std::sync::Arc<RunArena>>,
 }
 
@@ -847,6 +848,7 @@ impl CompiledPackage {
         plan: LayoutPlan,
         decoder: Layout,
         traps: Vec<Trap>,
+        has_compose_ghost: bool,
     ) -> Result<Self, LowerError> {
         let (module, purpose) = match &artifact {
             CompiledArtifact::Verdict(m) => (m.module(), ModelPurpose::VerdictReady),
@@ -894,11 +896,17 @@ impl CompiledPackage {
             artifact_id,
             decoder,
             traps,
+            has_compose_ghost,
             arena: None,
             artifact,
             request,
             plan,
         })
+    }
+
+    /// Whether the compiled model emits synthetic pruned ghosts for intermediate `\cdot` states
+    pub fn has_compose_ghost(&self) -> bool {
+        self.has_compose_ghost
     }
 
     /// Every point at which a run of the model stops without an answer because the compiler
@@ -1093,6 +1101,7 @@ mod tests {
                 plan.clone(),
                 decoder.clone(),
                 Vec::new(),
+                false,
             )
         };
         for target in [
@@ -1129,6 +1138,7 @@ mod tests {
                 plan.clone(),
                 decoder.clone(),
                 Vec::new(),
+                false,
             ),
             CompiledPackage::new(
                 super::StartupIdentity {
@@ -1140,6 +1150,7 @@ mod tests {
                 plan.clone(),
                 decoder.clone(),
                 Vec::new(),
+                false,
             ),
         ];
         let whys: Vec<String> = mismatched

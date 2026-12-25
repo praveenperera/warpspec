@@ -150,6 +150,7 @@ pub(super) fn lower_under(
         core.layout().plan().clone(),
         decoder,
         core.program().traps(),
+        core.program().has_compose_ghost,
     )?;
     Ok((package, weight))
 }
@@ -1804,8 +1805,8 @@ mod tests {
 EXTENDS Integers
 VARIABLE x
 Init == x \in {0, 1}
-A == x' = x + 1
-B == {k \in 1..3 : (1 \div (k - x)) >= 0} # {} /\ x' = x
+A == {k \in 1..3 : (1 \div (k - (x + 1))) >= 0} # {} /\ x' = x + 1
+B == x' = x
 Next == A \cdot B
 ====
 ",

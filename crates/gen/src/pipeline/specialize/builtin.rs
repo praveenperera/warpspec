@@ -182,7 +182,10 @@ impl<'a> Spec<'a> {
         // order. An interval and a product stay unlisted: TLC tests each member by its bounds
         // and by its components
         if let (B::Subseteq, [left, right]) = (b, args) {
-            if let ExprKind::SetEnum(xs) = &left.kind
+            if !matches!(
+                right.kind,
+                ExprKind::Builtin(B::Range, _) | ExprKind::Product(_)
+            ) && let ExprKind::SetEnum(xs) = &left.kind
                 && (1..=3).contains(&xs.len())
                 && let Some(res) = self.try_listed_tuple_subset(xs, right, env, st, id)?
             {
@@ -617,8 +620,8 @@ impl<'a> Spec<'a> {
         };
         // TLC only keeps `A \cup B` lazy when at least one side is non-reducible; two
         // reducible sets merge eagerly before the filter predicate runs
-        if !self.is_non_reducible_set_expr(left, env, 0)
-            && !self.is_non_reducible_set_expr(right, env, 0)
+        if self.form(left, env).reduces() != Some(false)
+            && self.form(right, env).reduces() != Some(false)
         {
             return Ok(None);
         }
@@ -976,6 +979,33 @@ impl<'a> Spec<'a> {
                     evaluated.push(Elem::Val(self.value(elem, &env, st)?));
                 }
             }
+            // TLC formats the whole bag in its error message before throwing; if any element
+            // is an unprintable infinite set, printing fails with EvalError (exit 75) instead
+            // of ModuleError (exit 255)
+            enum PrintKind {
+                Unprintable,
+                Printable,
+                Unknown,
+            }
+            let print_kind = if evaluated.iter().any(|e| matches!(e, Elem::LazyInfinite)) {
+                PrintKind::Unprintable
+            } else if evaluated.iter().any(|e| {
+                matches!(
+                    e,
+                    Elem::Val(CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom))
+                )
+            }) {
+                PrintKind::Unknown
+            } else {
+                PrintKind::Printable
+            };
+            let invalid_cause = || match print_kind {
+                PrintKind::Unprintable => Ok(FaultCause::EvalError),
+                PrintKind::Printable => Ok(FaultCause::ModuleError),
+                PrintKind::Unknown => {
+                    unsupported("Bags!BagCardinality, a Java method without a proven operand plan")
+                }
+            };
             let mut total = CoreVal::Static(self.tree.int(0));
             for elem in evaluated {
                 let Elem::Val(v) = elem else {
@@ -988,46 +1018,62 @@ impl<'a> Spec<'a> {
                 match &v {
                     CoreVal::Static(_) => {
                         let Some(n) = static_int(&v) else {
+                            let cause = invalid_cause()?;
                             return self.fail(
-                                FaultCause::ModuleError,
+                                cause,
                                 "BagCardinality expected positive integer counts".into(),
                                 id,
                             );
                         };
                         if n <= 0 {
+                            let cause = invalid_cause()?;
                             return self.fail(
-                                FaultCause::ModuleError,
+                                cause,
                                 "BagCardinality expected positive integer counts".into(),
                                 id,
                             );
                         }
                         if let Some(cur) = static_int(&total) {
                             let Some(next) = cur.checked_add(n) else {
-                                return self.fail(
-                                    FaultCause::ModuleError,
-                                    "BagCardinality overflowed 32-bit integer range".into(),
-                                    id,
-                                );
+                                return match self.input.config.integers {
+                                    warpspec_sema::IntegerPolicy::Tlc32 => self.fail(
+                                        FaultCause::ModuleError,
+                                        "BagCardinality overflowed 32-bit integer range".into(),
+                                        id,
+                                    ),
+                                    warpspec_sema::IntegerPolicy::Math => unsupported(
+                                        "BagCardinality exceeds 32-bit range in mathematical integer mode",
+                                    ),
+                                };
                             };
                             total = CoreVal::Static(self.tree.int(next));
                         } else {
                             let room = CoreVal::Static(self.tree.int(i32::MAX - n));
                             let fits = self.compare(CoreBinOp::Le, total.clone(), room, id)?;
-                            self.check(
-                                fits,
-                                FaultCause::ModuleError,
-                                "BagCardinality overflowed 32-bit integer range".into(),
-                                id,
-                            )?;
+                            match self.input.config.integers {
+                                warpspec_sema::IntegerPolicy::Tlc32 => self.check(
+                                    fits,
+                                    FaultCause::ModuleError,
+                                    "BagCardinality overflowed 32-bit integer range".into(),
+                                    id,
+                                )?,
+                                warpspec_sema::IntegerPolicy::Math => self.trap_unless(
+                                    fits,
+                                    TrapReason::Capacity,
+                                    "BagCardinality exceeds the canonical width",
+                                    id,
+                                )?,
+                            }
                             total = self.arith(CoreBinOp::Add, total, v, id)?;
                         }
                     }
                     CoreVal::Dynamic(_, Sort::Int) => {
                         let zero = CoreVal::Static(self.tree.int(0));
                         let pos = self.compare(CoreBinOp::Gt, v.clone(), zero, id)?;
+                        let cause = invalid_cause()?;
                         self.check(
                             pos,
-                            FaultCause::ModuleError,
+                            cause,
                             "BagCardinality expected positive integer counts".into(),
                             id,
                         )?;
@@ -1037,12 +1083,20 @@ impl<'a> Spec<'a> {
                             let max = CoreVal::Static(self.tree.int(i32::MAX));
                             let room = self.arith(CoreBinOp::Sub, max, total.clone(), id)?;
                             let fits = self.compare(CoreBinOp::Le, v.clone(), room, id)?;
-                            self.check(
-                                fits,
-                                FaultCause::ModuleError,
-                                "BagCardinality overflowed 32-bit integer range".into(),
-                                id,
-                            )?;
+                            match self.input.config.integers {
+                                warpspec_sema::IntegerPolicy::Tlc32 => self.check(
+                                    fits,
+                                    FaultCause::ModuleError,
+                                    "BagCardinality overflowed 32-bit integer range".into(),
+                                    id,
+                                )?,
+                                warpspec_sema::IntegerPolicy::Math => self.trap_unless(
+                                    fits,
+                                    TrapReason::Capacity,
+                                    "BagCardinality exceeds the canonical width",
+                                    id,
+                                )?,
+                            }
                             total = self.arith(CoreBinOp::Add, total, v, id)?;
                         }
                     }
@@ -1063,8 +1117,9 @@ impl<'a> Spec<'a> {
                         | Sort::Variants(_)
                         | Sort::Function { .. },
                     ) => {
+                        let cause = invalid_cause()?;
                         return self.fail(
-                            FaultCause::ModuleError,
+                            cause,
                             "BagCardinality expected positive integer counts".into(),
                             id,
                         );
@@ -1106,11 +1161,16 @@ impl<'a> Spec<'a> {
                 );
             }
             let Some(next) = total.checked_add(n) else {
-                return self.fail(
-                    FaultCause::ModuleError,
-                    "BagCardinality overflowed 32-bit integer range".into(),
-                    id,
-                );
+                return match self.input.config.integers {
+                    warpspec_sema::IntegerPolicy::Tlc32 => self.fail(
+                        FaultCause::ModuleError,
+                        "BagCardinality overflowed 32-bit integer range".into(),
+                        id,
+                    ),
+                    warpspec_sema::IntegerPolicy::Math => unsupported(
+                        "BagCardinality exceeds 32-bit range in mathematical integer mode",
+                    ),
+                };
             };
             total = next;
         }
@@ -1195,7 +1255,7 @@ impl<'a> Spec<'a> {
                         Ok(CoreVal::Static(self.tree.int(n)))
                     } else {
                         self.fail(
-                            FaultCause::EvalError,
+                            FaultCause::ModuleError,
                             "CopiesIn expected an integer count".into(),
                             id,
                         )
@@ -1649,6 +1709,27 @@ impl<'a> Spec<'a> {
     }
 
     fn tlc_get(&mut self, key: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        if let CoreVal::Static(k) = &key
+            && let Some(name) = static_str(k)
+            && name.starts_with("-D")
+        {
+            return match self.input.config.jvm.get_tlc(&name) {
+                Ok(val) => {
+                    let atom = self.tree.names().name(&val);
+                    let str_val = self.op(self.tree.str(atom), FaultCause::EvalError, id)?;
+                    Ok(CoreVal::Static(str_val))
+                }
+                Err(warpspec_sema::JvmPropertyError::EmptyKey) => {
+                    self.fail(FaultCause::EvalError, "key can't be empty".into(), id)
+                }
+                Err(warpspec_sema::JvmPropertyError::Unsupported(why)) => {
+                    Err(Halt::Decline(super::Doubt::new(
+                        crate::pipeline::types::TrapReason::Unsupported,
+                        DeclineReason::UnsupportedEffect { op: None, why },
+                    )))
+                }
+            };
+        }
         let reg = self.register(&key)?;
         if let Some(regs) = &self.regs {
             self.init_reads = true;

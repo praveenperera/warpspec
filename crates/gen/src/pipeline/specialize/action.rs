@@ -33,11 +33,11 @@ use super::{
     members, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
-    Generated, IterPlan, Judge, MANY, Seek, Sort, Stmt, action_needs_runtime, action_raises,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, EffectPhase, FoldSource,
+    Generated, IterPlan, Judge, MANY, Seek, Slot, Sort, Stmt, action_needs_runtime, action_raises,
     each_action_stmt,
 };
-use crate::pipeline::types::TrapReason;
+use crate::pipeline::types::{DeclineReason, TrapReason};
 
 /// Members of an initial assignment from which one region for all of them is tried first
 const LOOPED: usize = 256;
@@ -440,7 +440,7 @@ impl<'a> Spec<'a> {
             ExprKind::AngleAct(a, v) => {
                 self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
             }
-            ExprKind::Compose(a, b) => self.start_compose(a, b, env, k, st),
+            ExprKind::Compose(a, b) => self.start_compose(e, a, b, env, k, st),
             ExprKind::Temporal(..) | ExprKind::Enabled(_) => {
                 unsupported("a temporal or ENABLED form in an action")
             }
@@ -1027,12 +1027,17 @@ impl<'a> Spec<'a> {
             let (slot, now) = match part {
                 Same::Var(v) => {
                     if let Some(cur) = &st.current {
-                        if st.primed[v.index()].is_none()
-                            && let Some(val) = &cur.values[v.index()]
-                        {
-                            st.primed[v.index()] = Some(val.clone());
-                            st.deferred[v.index()] = cur.deferred[v.index()].clone();
-                            continue;
+                        if st.primed[v.index()].is_none() {
+                            if let Some(val) = &cur.values[v.index()] {
+                                st.primed[v.index()] = Some(val.clone());
+                                st.deferred[v.index()] = cur.deferred[v.index()].clone();
+                                continue;
+                            }
+                            if cur.deferred[v.index()].is_none() {
+                                return unsupported(
+                                    "UNCHANGED on a variable unassigned before \\cdot",
+                                );
+                            }
                         }
                         (*v, self.read_mid(cur, *v, Some(e.id()))?)
                     } else {
@@ -1150,78 +1155,6 @@ impl<'a> Spec<'a> {
         ))
     }
 
-    /// Whether `e` is guaranteed to evaluate to a non-`Reducible` TLC set value (such as
-    /// `SUBSET`, `\X`, `[S -> T]`, `[a : S]`, `{x \in S : P}`, `UNION`, lazy `\`, lazy `\cap`,
-    /// lazy `\cup`, or an infinite set), rather than an eager `SetEnumValue` or `IntervalValue`
-    pub(super) fn is_non_reducible_set_expr(&self, e: &'a Expr, env: &Env<'a>, depth: u32) -> bool {
-        if depth > 16 || self.facts.effects.at(e.id()).any() {
-            return false;
-        }
-        if let ExprKind::Label(x) = &e.kind {
-            return self.is_non_reducible_set_expr(x, env, depth + 1);
-        }
-        if let ExprKind::Let(g, body) = &e.kind {
-            let env = let_frame(g, env);
-            return self.is_non_reducible_set_expr(body, &env, depth + 1);
-        }
-        if let ExprKind::Call(op, args) = &e.kind
-            && args.is_empty()
-            && !self.input.program.ops[*op].rec_fn
-        {
-            return self.is_non_reducible_set_expr(
-                &self.input.program.ops[*op].body,
-                &None,
-                depth + 1,
-            );
-        }
-        if let ExprKind::Local(slot) = &e.kind {
-            return match lookup(env, *slot) {
-                Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.is_non_reducible_set_expr(&def.body, &at, depth + 1)
-                }
-                Some((Bound::Lazy(x, xenv), _)) => {
-                    self.is_non_reducible_set_expr(x, &xenv, depth + 1)
-                }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => false,
-            };
-        }
-        if matches!(
-            &e.kind,
-            ExprKind::Product(_)
-                | ExprKind::FuncSet(..)
-                | ExprKind::RecordSet(_)
-                | ExprKind::SetFilter(..)
-        ) {
-            return true;
-        }
-        if let ExprKind::Builtin(b, args) = &e.kind {
-            if matches!(
-                b,
-                BuiltinId::Subset
-                    | BuiltinId::BigUnion
-                    | BuiltinId::Nat
-                    | BuiltinId::IntSet
-                    | BuiltinId::Real
-                    | BuiltinId::Strings
-                    | BuiltinId::Seq
-            ) {
-                return true;
-            }
-            if *b == BuiltinId::SetMinus && args.len() == 2 {
-                return self.is_non_reducible_set_expr(&args[0], env, depth + 1);
-            }
-            if *b == BuiltinId::Intersect && args.len() == 2 {
-                return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
-                    && self.is_non_reducible_set_expr(&args[1], env, depth + 1);
-            }
-            if *b == BuiltinId::Union && args.len() == 2 {
-                return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
-                    || self.is_non_reducible_set_expr(&args[1], env, depth + 1);
-            }
-        }
-        false
-    }
-
     /// Whether `e` is a side-effect-free lazy set intersection (both sides non-reducible) or
     /// lazy set union (at least one side non-reducible) whose element-comparison fault TLC
     /// defers until the assigned variable is read or fingerprinted
@@ -1239,14 +1172,14 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(BuiltinId::Intersect, args) = &e.kind
             && args.len() == 2
         {
-            return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
-                && self.is_non_reducible_set_expr(&args[1], env, depth + 1);
+            return self.form(&args[0], env).reduces() == Some(false)
+                && self.form(&args[1], env).reduces() == Some(false);
         }
         if let ExprKind::Builtin(BuiltinId::Union, args) = &e.kind
             && args.len() == 2
         {
-            return self.is_non_reducible_set_expr(&args[0], env, depth + 1)
-                || self.is_non_reducible_set_expr(&args[1], env, depth + 1);
+            return self.form(&args[0], env).reduces() == Some(false)
+                || self.form(&args[1], env).reduces() == Some(false);
         }
         if let ExprKind::Call(op, args) = &e.kind
             && args.is_empty()
@@ -1309,11 +1242,11 @@ impl<'a> Spec<'a> {
             && args.len() == 2
         {
             let lazy_here = if *b == BuiltinId::Intersect {
-                self.is_non_reducible_set_expr(&args[0], env, 0)
-                    && self.is_non_reducible_set_expr(&args[1], env, 0)
+                self.form(&args[0], env).reduces() == Some(false)
+                    && self.form(&args[1], env).reduces() == Some(false)
             } else {
-                self.is_non_reducible_set_expr(&args[0], env, 0)
-                    || self.is_non_reducible_set_expr(&args[1], env, 0)
+                self.form(&args[0], env).reduces() == Some(false)
+                    || self.form(&args[1], env).reduces() == Some(false)
             };
             if !lazy_here {
                 return self.value(e, env, st).map(|v| (v, None));
@@ -1418,11 +1351,21 @@ impl<'a> Spec<'a> {
         self.stage = before;
         let check_stmts = self.close();
         let guarded = stmts_may_raise(&check_stmts);
+        let pruned_checked = !self.input.checks.invariants.is_empty()
+            || !self.input.checks.init.is_empty()
+            || !self.input.checks.action.is_empty();
+        let has_deferred = deferred.iter().any(Option::is_some);
         let j = match r {
             Ok(v) => match static_bool(&v) {
                 Some(true) if guarded => self.conditional(|s| s.judge(rest, state, deferred)),
                 Some(true) => self.judge(rest, state, deferred),
+                Some(false) if has_deferred && pruned_checked => {
+                    unsupported("deferred lazy set on a pruned state with checks")
+                }
                 Some(false) => Ok(Judge::Prune),
+                None if has_deferred && pruned_checked => {
+                    unsupported("deferred lazy set on a pruned state with checks")
+                }
                 None => {
                     self.open();
                     let then = self.conditional(|s| s.judge(rest, state, deferred));
@@ -1443,20 +1386,45 @@ impl<'a> Spec<'a> {
     #[inline(never)]
     fn start_compose(
         &mut self,
+        expr: &'a Expr,
         a: &'a Expr,
         b: &'a Expr,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
         st: St,
     ) -> R<Action> {
+        if let Some(why) = self.input.config.jvm.cdot_disabled() {
+            let site = self.site(
+                FaultCause::EvalError,
+                format!(
+                    "The current version of TLC does not support action composition ({why}). \
+                     An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
+                ),
+                Some(expr.id()),
+            );
+            return Ok(Action::Raise(site));
+        }
         if st.mode != Mode::Next
             || self.composed
             || !matches!(k.as_ref(), Cont::Done)
             || st.primed.iter().any(Option::is_some)
-            || !self.input.checks.invariants.is_empty()
+            || !self.input.checks.constraints.is_empty()
+            || !self.input.checks.action_constraints.is_empty()
+            || self.input.plan.view.is_some()
             || crate::pipeline::analysis::has_properties(self.input)
         {
-            return unsupported("an unsupported action composition");
+            return Err(Halt::Decline(super::Doubt::whole(
+                DeclineReason::UnsupportedFeature {
+                    why: "an unsupported action composition".into(),
+                },
+            )));
+        }
+        if self.expr_has_compose(a, env, 0) || self.expr_has_compose(b, env, 0) {
+            return Err(Halt::Decline(super::Doubt::whole(
+                DeclineReason::UnsupportedFeature {
+                    why: "nested action composition".into(),
+                },
+            )));
         }
         let outer_composed = self.composed;
         let mid_st = St {
@@ -1475,7 +1443,11 @@ impl<'a> Spec<'a> {
             Ok(act) if one_path(&act) => {}
             Ok(_) => {
                 self.composed = outer_composed;
-                return unsupported("multi-successor action composition");
+                return Err(Halt::Decline(super::Doubt::whole(
+                    DeclineReason::UnsupportedFeature {
+                        why: "multi-successor action composition".into(),
+                    },
+                )));
             }
             Err(h) => {
                 self.composed = outer_composed;
@@ -1527,8 +1499,206 @@ impl<'a> Spec<'a> {
             judge: Judge::Prune,
         });
         let b_act = self.region(|s| s.act(comp.second, &comp.env, end_k, b_st))?;
+        if action_may_fail(&b_act) {
+            return Err(Halt::Decline(super::Doubt::whole(
+                DeclineReason::UnsupportedFeature {
+                    why: "an action composition whose second action may fail".into(),
+                },
+            )));
+        }
+        self.used_compose = true;
         Ok(Action::Choose(vec![ghost, b_act]))
     }
+
+    /// Whether `e` (unfolding calls and local bindings up to a fixed depth) reaches a nested
+    /// `\cdot` expression
+    fn expr_has_compose(&self, e: &'a Expr, env: &Env<'a>, depth: u32) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let next = depth + 1;
+        if matches!(&e.kind, ExprKind::Compose(..)) {
+            return true;
+        }
+        if let ExprKind::Call(op, args) = &e.kind {
+            let def = &self.input.program.ops[*op];
+            return args.iter().any(|a| self.expr_has_compose(a, env, next))
+                || self.expr_has_compose(&def.body, &None, next);
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match lookup(env, *slot) {
+                Some((Bound::Lazy(x, xenv), _)) => self.expr_has_compose(x, &xenv, next),
+                Some((Bound::Let(def), at)) => self.expr_has_compose(&def.body, &at, next),
+                Some((Bound::Val(_) | Bound::Op(_), _)) | None => false,
+            };
+        }
+        if let ExprKind::CallLocal(slot, args) = &e.kind {
+            return args.iter().any(|a| self.expr_has_compose(a, env, next))
+                || match lookup(env, *slot) {
+                    Some((Bound::Let(def), at)) => self.expr_has_compose(&def.body, &at, next),
+                    Some((Bound::Op(Callable::Global(op)), _)) => {
+                        self.expr_has_compose(&self.input.program.ops[op].body, &None, next)
+                    }
+                    Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
+                        self.expr_has_compose(&l.body, &lenv, next)
+                    }
+                    Some((Bound::Op(Callable::Let(def, denv)), _)) => {
+                        self.expr_has_compose(&def.body, &denv, next)
+                    }
+                    Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => false,
+                };
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            let lenv = let_frame(g, env);
+            return g
+                .defs
+                .iter()
+                .any(|d| self.expr_has_compose(&d.body, &lenv, next))
+                || self.expr_has_compose(body, &lenv, next);
+        }
+        let mut found = false;
+        e.each_child(&mut |c| {
+            if !found && self.expr_has_compose(c, env, next) {
+                found = true;
+            }
+        });
+        found
+    }
+}
+
+/// Whether `a` may raise a fault or emit an incomplete successor on some path
+fn action_may_fail(a: &Action) -> bool {
+    if action_raises(a) {
+        return true;
+    }
+    match a {
+        Action::Disabled | Action::Found => false,
+        Action::Raise(_) => true,
+        Action::Generate(Generated::Incomplete { .. }) => true,
+        Action::Generate(Generated::Complete { judge, .. }) => judge_may_fail(judge),
+        Action::Do(_, body) | Action::ForEach { body, .. } | Action::Repeat { body, .. } => {
+            action_may_fail(body)
+        }
+        Action::If { then, els, .. } => action_may_fail(then) || action_may_fail(els),
+        Action::Choose(xs) => xs.iter().any(action_may_fail),
+    }
+}
+
+fn judge_may_fail(j: &Judge) -> bool {
+    match j {
+        Judge::Keep | Judge::Prune => false,
+        Judge::Raise(_) => true,
+        Judge::Do(stmts, rest) => stmts_may_raise(stmts) || judge_may_fail(rest),
+        Judge::If { then, els, .. } => judge_may_fail(then) || judge_may_fail(els),
+    }
+}
+
+/// Leading `ReadVar(v) == Static(c)` guard on a guarded action `If { cond, then, els: Disabled }`
+fn leading_var_eq(a: &Action) -> Option<(VarId, &CanonValue)> {
+    let Action::Do(stmts, rest) = a else {
+        return None;
+    };
+    if stmts_may_raise(stmts) {
+        return None;
+    }
+    let Action::If {
+        cond: CoreVal::Dynamic(cond_tmp, _),
+        els,
+        ..
+    } = rest.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(els.as_ref(), Action::Disabled) {
+        return None;
+    }
+    let mut eq_def = None;
+    for s in stmts {
+        if let Stmt::Let {
+            dst,
+            def: Def::Expr(CoreExpr::Binary(CoreBinOp::Eq, lhs, rhs)),
+            ..
+        } = s
+            && *dst == *cond_tmp
+        {
+            eq_def = Some((lhs, rhs));
+        }
+    }
+    let (lhs, rhs) = eq_def?;
+    let (var_tmp, lit) = match (lhs, rhs) {
+        (CoreVal::Dynamic(t, _), CoreVal::Static(c))
+        | (CoreVal::Static(c), CoreVal::Dynamic(t, _)) => (*t, c),
+        (CoreVal::Static(_), CoreVal::Static(_)) | (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
+            return None;
+        }
+    };
+    for s in stmts {
+        if let Stmt::Let {
+            dst,
+            def: Def::Expr(CoreExpr::ReadVar(v)),
+            ..
+        } = s
+            && *dst == var_tmp
+        {
+            return Some((*v, lit));
+        }
+    }
+    None
+}
+
+/// Whether every synthetic compose-ghost (`Judge::Prune`) in `next` cannot precede a failing
+/// action on the same state, keeping compiled claim emissions aligned with the interpreter
+pub(super) fn compose_ghost_safe(next: &[Slot]) -> bool {
+    fn contradicts(a: Option<(VarId, &CanonValue)>, b: Option<(VarId, &CanonValue)>) -> bool {
+        matches!((a, b), (Some((v1, c1)), Some((v2, c2))) if v1 == v2 && c1 != c2)
+    }
+
+    fn check(a: &Action, may_fail_after: bool) -> bool {
+        match a {
+            Action::Disabled | Action::Found | Action::Raise(_) => true,
+            Action::Generate(Generated::Complete {
+                judge: Judge::Prune,
+                ..
+            }) => !may_fail_after,
+            Action::Generate(
+                Generated::Complete {
+                    judge: Judge::Keep | Judge::Raise(_) | Judge::Do(..) | Judge::If { .. },
+                    ..
+                }
+                | Generated::Incomplete { .. },
+            ) => true,
+            Action::Do(_, body) => check(body, may_fail_after),
+            Action::If { then, els, .. } => {
+                check(then, may_fail_after) && check(els, may_fail_after)
+            }
+            Action::ForEach { body, .. } | Action::Repeat { body, .. } => {
+                check(body, may_fail_after || action_may_fail(body))
+            }
+            Action::Choose(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    let guard_i = leading_var_eq(x);
+                    let later_fails = xs[i + 1..]
+                        .iter()
+                        .any(|y| action_may_fail(y) && !contradicts(guard_i, leading_var_eq(y)));
+                    if !check(x, may_fail_after || later_fails) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    for (i, slot) in next.iter().enumerate() {
+        let guard_i = leading_var_eq(&slot.body);
+        let later_fails = next[i + 1..].iter().any(|other| {
+            action_may_fail(&other.body) && !contradicts(guard_i, leading_var_eq(&other.body))
+        });
+        if !check(&slot.body, later_fails) {
+            return false;
+        }
+    }
+    true
 }
 
 /// If `ms` is a non-empty contiguous ascending sequence of integers `lo..=hi`, returns `(lo, hi)`

@@ -1533,7 +1533,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         act: &Act,
     ) -> R<bool> {
         if let Some(why) = self.m.prog.jvm.cdot_disabled() {
-            return Err(Fault::unsupported(format!(
+            return Err(Fault::eval(format!(
                 "The current version of TLC does not support action composition ({why}). \
                  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
             )));

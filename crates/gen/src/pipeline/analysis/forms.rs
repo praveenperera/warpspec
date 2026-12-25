@@ -348,6 +348,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 },
                 // UNION is computed at once only over an enumeration of enumerations
                 (B::BigUnion, [x]) if self.enumerates_sets(x, frames, next) => SetClass::Enumerated,
+                (B::BigUnion, [x]) if self.big_union_is_lazy(x, frames, next) => {
+                    lazy(LazyForm::Union)
+                }
+                (B::BigUnion, [_]) => SetClass::Unknown,
                 (B::TlcEval, [x]) => of(x),
                 _ => self.held(e, frames, next),
             },
@@ -361,6 +365,24 @@ impl<'a, 'v> Forms<'a, 'v> {
             true => SetClass::Reduced,
             false => SetClass::Unknown,
         }
+    }
+
+    fn big_union_is_lazy<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        if let Some((e, frames)) = self.follow(e, frames) {
+            return self.big_union_is_lazy(e, &frames, next);
+        }
+        if self.class(e, frames, next).reduces() == Some(false) {
+            return true;
+        }
+        matches!(
+            &e.kind,
+            ExprKind::SetEnum(xs) if xs
+                .iter()
+                .any(|x| self.class(x, frames, next).reduces() == Some(false))
+        )
     }
 
     fn enumerates_sets<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {

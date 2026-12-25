@@ -592,7 +592,8 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         (8, FaultKind::ModuleError),
         (9, FaultKind::EvalError),
         (10, FaultKind::EvalError),
-        (11, FaultKind::ModuleError),
+        // mathematical-integer mode hits the 32-bit canonical limit before ModuleError
+        (11, FaultKind::EncodingLimit),
         // comparing the singleton's nested set forces the mixed literal at x = 12
         (12, FaultKind::EvalError),
         (13, FaultKind::EvalError),

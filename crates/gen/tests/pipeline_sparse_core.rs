@@ -214,6 +214,7 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
         next: vec![],
         invariants: vec![],
         live: None,
+        has_compose_ghost: false,
         sites: vec![],
         temps: vec![sort.clone()],
         view: Some(Block {

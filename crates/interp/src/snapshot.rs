@@ -585,6 +585,7 @@ impl StartupSnapshot {
                 seed: prog.seed,
                 check_deadlock: prog.check_deadlock,
                 max_set_size: prog.max_set_size,
+                jvm: prog.jvm.clone(),
             },
             output,
             inputs: m.authority.captured_inputs(),

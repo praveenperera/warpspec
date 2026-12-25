@@ -231,7 +231,7 @@ impl<'a> Infer<'a, '_> {
             let made = self.round(&actions, kept, none);
             all = self.join_states(all, made);
             if round < EXACT_ROUNDS {
-                exact = self.join_states(exact, made);
+                exact = self.cover_states(exact, made);
             }
             let reached = self.kept(made, kept);
             let grown = self.widened(kept, reached, round);
@@ -353,6 +353,19 @@ impl<'a> Infer<'a, '_> {
         }
         let (xs, ys) = (self.parts(a), self.parts(b));
         let parts = xs.iter().zip(ys).map(|(x, y)| self.s.join(*x, y)).collect();
+        self.state(parts)
+    }
+
+    fn cover_states(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+        if a == b {
+            return a;
+        }
+        let (xs, ys) = (self.parts(a), self.parts(b));
+        let parts = xs
+            .iter()
+            .zip(ys)
+            .map(|(x, y)| self.s.cover(*x, y))
+            .collect();
         self.state(parts)
     }
 
@@ -1542,6 +1555,133 @@ impl<'a> Infer<'a, '_> {
         self.univ.iter().any(|u| u.may_be_empty)
     }
 
+    fn slot_mentions_local(
+        &self,
+        slot: LocalSlot,
+        env: EnvId,
+        extra: u32,
+        target_env: EnvId,
+        target_idx: u32,
+        next: u32,
+    ) -> bool {
+        let Some(rel) = slot.depth.checked_sub(extra) else {
+            return false;
+        };
+        let Some((bound, at)) = self.lookup(
+            env,
+            LocalSlot {
+                depth: rel,
+                idx: slot.idx,
+            },
+        ) else {
+            return false;
+        };
+        if at == target_env && slot.idx == target_idx {
+            return true;
+        }
+        match bound {
+            Slot::Lazy(x, xenv) => {
+                self.expr_mentions_local(x, xenv, 0, target_env, target_idx, next)
+            }
+            Slot::Let(def) => {
+                let def_extra = u32::from(!def.params.is_empty());
+                self.expr_mentions_local(&def.body, at, def_extra, target_env, target_idx, next)
+            }
+            Slot::Op(Callee::Lambda(l, lenv)) => {
+                self.expr_mentions_local(&l.body, lenv, 1, target_env, target_idx, next)
+            }
+            Slot::Op(Callee::Let(def, denv)) => {
+                let def_extra = u32::from(!def.params.is_empty());
+                self.expr_mentions_local(&def.body, denv, def_extra, target_env, target_idx, next)
+            }
+            Slot::Shape(_) | Slot::Op(Callee::Global(_)) => false,
+        }
+    }
+
+    /// Whether `e` (evaluated in `env` plus `extra` inner binder frames) references the
+    /// local slot `(target_env, target_idx)`
+    fn expr_mentions_local(
+        &self,
+        e: &'a Expr,
+        env: EnvId,
+        extra: u32,
+        target_env: EnvId,
+        target_idx: u32,
+        fuel: u32,
+    ) -> bool {
+        if fuel == 0 {
+            // conservatively assume mention if recursion fuel runs out
+            return true;
+        }
+        let next = fuel - 1;
+        match &e.kind {
+            ExprKind::Local(slot) => {
+                self.slot_mentions_local(*slot, env, extra, target_env, target_idx, next)
+            }
+            ExprKind::CallLocal(slot, args) => {
+                self.slot_mentions_local(*slot, env, extra, target_env, target_idx, next)
+                    || args.iter().any(|a| {
+                        self.expr_mentions_local(a, env, extra, target_env, target_idx, next)
+                    })
+            }
+            ExprKind::Let(g, body) => {
+                g.defs.iter().any(|d| {
+                    let def_extra = extra + 1 + u32::from(!d.params.is_empty());
+                    self.expr_mentions_local(&d.body, env, def_extra, target_env, target_idx, next)
+                }) || self.expr_mentions_local(body, env, extra + 1, target_env, target_idx, next)
+            }
+            ExprKind::Quant(_, binds, body)
+            | ExprKind::FuncCons(binds, body)
+            | ExprKind::SetMap(body, binds) => {
+                binds.iter().any(|b| {
+                    self.expr_mentions_local(&b.set, env, extra, target_env, target_idx, next)
+                }) || self.expr_mentions_local(
+                    body,
+                    env,
+                    extra + binds.len() as u32,
+                    target_env,
+                    target_idx,
+                    next,
+                )
+            }
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                self.expr_mentions_local(&b.set, env, extra, target_env, target_idx, next)
+                    || self.expr_mentions_local(body, env, extra + 1, target_env, target_idx, next)
+            }
+            ExprKind::Lambda(l) => {
+                self.expr_mentions_local(&l.body, env, extra + 1, target_env, target_idx, next)
+            }
+            ExprKind::Except(base, ups) => {
+                self.expr_mentions_local(base, env, extra, target_env, target_idx, next)
+                    || ups.iter().any(|(path, val)| {
+                        path.iter().any(|step| match step {
+                            warpspec_sema::hir::PathEl::Idx(args) => args.iter().any(|a| {
+                                self.expr_mentions_local(
+                                    a, env, extra, target_env, target_idx, next,
+                                )
+                            }),
+                            warpspec_sema::hir::PathEl::Field(_) => false,
+                        }) || self.expr_mentions_local(
+                            val,
+                            env,
+                            extra + 1,
+                            target_env,
+                            target_idx,
+                            next,
+                        )
+                    })
+            }
+            _ => {
+                let mut found = false;
+                e.each_child(&mut |c| {
+                    found = found
+                        || self.expr_mentions_local(c, env, extra, target_env, target_idx, next);
+                });
+                found
+            }
+        }
+    }
+
     fn arg_domain_of(&self, args: &'a [Expr], f: &'a Expr, cx: Cx) -> Option<usize> {
         let [arg] = args else {
             return None;
@@ -1550,6 +1690,9 @@ impl<'a> Infer<'a, '_> {
             return None;
         };
         let (_, at) = self.lookup(cx.env, slot)?;
+        if self.expr_mentions_local(f, cx.env, 0, at, slot.idx, 32) {
+            return None;
+        }
         self.univ.iter().position(|u| {
             u.env == at
                 && u.idx == slot.idx
@@ -1561,6 +1704,7 @@ impl<'a> Infer<'a, '_> {
         let arg = strip_label(arg);
         if let ExprKind::Local(slot) = arg.kind
             && let Some((_, at)) = self.lookup(cx.env, slot)
+            && !self.expr_mentions_local(f, cx.env, 0, at, slot.idx, 32)
             && let Some(u) = self.univ.iter().find(|u| u.env == at && u.idx == slot.idx)
             && let Some(domain) = &u.domain
         {
@@ -1583,11 +1727,25 @@ impl<'a> Infer<'a, '_> {
                 let Node::Seq(ks) = key.node() else {
                     return false;
                 };
-                ks.len() == args.len()
-                    && args
-                        .iter()
-                        .zip(ks.iter())
-                        .all(|(a, k)| self.single_arg_covers(a, k, f, cx))
+                if ks.len() != args.len() {
+                    return false;
+                }
+                // a quantified variable may cover at most one coordinate (reject `m[p, p]`)
+                let mut seen: Vec<(EnvId, u32)> = Vec::new();
+                for arg in args {
+                    if let ExprKind::Local(slot) = strip_label(arg).kind
+                        && let Some((_, at)) = self.lookup(cx.env, slot)
+                        && self.univ.iter().any(|u| u.env == at && u.idx == slot.idx)
+                    {
+                        if seen.contains(&(at, slot.idx)) {
+                            return false;
+                        }
+                        seen.push((at, slot.idx));
+                    }
+                }
+                args.iter()
+                    .zip(ks.iter())
+                    .all(|(a, k)| self.single_arg_covers(a, k, f, cx))
             }
         }
     }

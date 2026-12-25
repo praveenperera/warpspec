@@ -160,7 +160,7 @@ fn warpspec_java_reads_the_command_lines_system_properties() {
             let bare = java(dir.path(), backend, jvm, "Bare.tla");
             assert_eq!(
                 bare.status.code(),
-                Some(1),
+                Some(75),
                 "{backend} {jvm:?}: {}",
                 text(&bare)
             );

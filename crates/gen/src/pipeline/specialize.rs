@@ -215,6 +215,26 @@ pub(crate) fn specialize_under<'i, 's>(
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
     let next = s.next(search, can_expand)?;
     let invariants = s.invariants(search)?;
+    if s.used_compose {
+        if invariants.iter().any(|inv| {
+            !inv.body.stmts.is_empty()
+                || !matches!(
+                    inv.body.end,
+                    End::Yield(ref v) if static_bool(v) == Some(true)
+                )
+        }) {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "action composition with runtime invariants".into(),
+            }
+            .into());
+        }
+        if !action::compose_ghost_safe(&next) {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "action composition beside a failing action".into(),
+            }
+            .into());
+        }
+    }
     let view = if !can_expand && super::core_ir::all_pruned(&init)? {
         None
     } else {
@@ -222,6 +242,7 @@ pub(crate) fn specialize_under<'i, 's>(
     };
     let live = s.live(search)?;
     let init_reads = s.init_reads;
+    let has_compose_ghost = s.used_compose;
     let budget = s.budget;
     let unrolled = s.unrolled;
     let (builder, stored) = s.into_stored(&input.startup.tree);
@@ -232,6 +253,7 @@ pub(crate) fn specialize_under<'i, 's>(
         invariants,
         view,
         live,
+        has_compose_ghost,
     });
     // a run replays Init's effects, and recovering a trace replays them again from the
     // registers startup left, which an Init that reads one would see differently
@@ -369,6 +391,10 @@ impl Doubt {
             trap: Some(trap),
             reason,
         }
+    }
+
+    pub fn whole(reason: DeclineReason) -> Self {
+        Doubt { trap: None, reason }
     }
 }
 
@@ -539,6 +565,8 @@ pub(crate) struct Spec<'a> {
     stage: FaultStage,
     /// True while specializing inside action composition `A \cdot B`
     composed: bool,
+    /// True once `finish_compose` emitted a synthetic pruned intermediate-state ghost
+    used_compose: bool,
     /// How TLC reports an error raised now
     raising: Raising,
     /// The phase of the effects written now
@@ -627,6 +655,7 @@ impl<'a> Spec<'a> {
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
             composed: false,
+            used_compose: false,
             raising: Raising::Own,
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
@@ -707,12 +736,18 @@ impl<'a> Spec<'a> {
     /// Runs `f` and takes back everything it wrote
     fn trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let mark = self.b.mark();
-        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
+        let (names, levels, entries, used_compose) = (
+            self.names.len(),
+            self.levels.len(),
+            self.entries,
+            self.used_compose,
+        );
         self.open();
         let r = f(self);
         self.names.truncate(names);
         self.levels.truncate(levels);
         self.entries = entries;
+        self.used_compose = used_compose;
         self.forget(mark);
         r
     }

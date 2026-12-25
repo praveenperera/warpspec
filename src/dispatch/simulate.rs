@@ -204,7 +204,10 @@ fn execute(
         let checks_properties = !matches!(lir.live, warpspec_lir::ir::Liveness::Off);
         (
             lir.meta.init_generated,
-            package.checks_liveness() || checks_properties || !lir.meta.walkable_init(),
+            package.checks_liveness()
+                || checks_properties
+                || package.has_compose_ghost()
+                || !lir.meta.walkable_init(),
         )
     };
     if unsupported_walk {

@@ -175,6 +175,8 @@ pub struct CheckerOptions {
     pub check_deadlock: bool,
     /// TLC's `-maxSetSize`
     pub max_set_size: u64,
+    /// Effective Java system properties for `TLCGet("-D...")` and `\cdot`
+    pub jvm: crate::jvm::JvmProperties,
 }
 
 /// One immutable projection of a single startup. Only a shared view is exposed: even the
