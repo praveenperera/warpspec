@@ -348,7 +348,6 @@ impl Splitter {
     /// the index after its closing `}`
     fn parameter_expansion(&mut self, chars: &[char], start: usize, in_double: bool) -> usize {
         self.push_str("${");
-        let mut depth = 1usize;
         let mut quoted = false;
         let mut i = start;
         while i < chars.len() {
@@ -383,25 +382,20 @@ impl Splitter {
                     continue;
                 }
                 '$' if next == Some('{') => {
-                    depth += 1;
-                    self.push_str("${");
-                    i += 2;
+                    i = self.parameter_expansion(chars, i + 2, in_double || quoted);
                     continue;
                 }
                 '"' => quoted = !quoted,
                 '}' if !quoted => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.push(c);
-                        return i + 1;
-                    }
+                    self.push(c);
+                    return i + 1;
                 }
                 _ => {}
             }
             self.push(c);
             i += 1;
         }
-        i
+        i.min(chars.len())
     }
 
     /// Reads the bodies of the pending heredocs, the lines from `start` on, and returns the
@@ -733,108 +727,189 @@ enum CaseState {
 }
 
 /// The index of the `)` that closes a `$(` opened before `start`, or the end of the text.
-/// Quoted text, comments, nested substitutions inside double quotes and backticks, and the
-/// patterns of a `case` are skipped
+/// Quoted text, comments, parameter expansions, nested substitutions inside double quotes and
+/// backticks, and the patterns of a `case` are skipped
 fn paren_end(chars: &[char], start: usize) -> usize {
     let mut depth = 1usize;
     let mut cases: Vec<CaseState> = Vec::new();
     // whether the next word is in command position, where `case` and `esac` are keywords
     let mut command_start = true;
+    let mut word: Option<String> = None;
+    let mut word_quoted = false;
+    let finish_word = |word: &mut Option<String>,
+                       word_quoted: &mut bool,
+                       cases: &mut Vec<CaseState>,
+                       command_start: &mut bool| {
+        let quoted = std::mem::take(word_quoted);
+        let Some(w) = word.take() else {
+            return;
+        };
+        match cases.last_mut() {
+            Some(s @ CaseState::Subject) => {
+                *s = CaseState::In;
+                return;
+            }
+            Some(s @ CaseState::In) => {
+                if !quoted && w == "in" {
+                    *s = CaseState::Pattern;
+                }
+                return;
+            }
+            Some(CaseState::Pattern) => {
+                if !quoted && w == "esac" {
+                    cases.pop();
+                }
+                return;
+            }
+            Some(CaseState::Body) if !quoted && w == "esac" && *command_start => {
+                cases.pop();
+                return;
+            }
+            _ => {}
+        }
+        if !quoted && w == "case" && *command_start {
+            cases.push(CaseState::Subject);
+            return;
+        }
+        *command_start = !quoted
+            && matches!(
+                w.as_str(),
+                "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "time" | "{"
+            );
+    };
+
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
-        let boundary = i == start || chars[i - 1].is_whitespace() || ";&|()".contains(chars[i - 1]);
         match c {
             '\\' => {
+                if next != Some('\n') {
+                    word_quoted = true;
+                    word.get_or_insert_with(String::new);
+                }
                 i += 2;
-                command_start = false;
                 continue;
             }
             '\'' => {
+                word_quoted = true;
+                word.get_or_insert_with(String::new);
                 i = find(chars, i + 1, '\'') + 1;
-                command_start = false;
                 continue;
             }
             '"' => {
+                word_quoted = true;
+                word.get_or_insert_with(String::new);
                 i = double_quote_end(chars, i + 1);
-                command_start = false;
+                continue;
+            }
+            '`' => {
+                word_quoted = true;
+                word.get_or_insert_with(String::new);
+                i = backtick_end(chars, i + 1) + 1;
+                continue;
+            }
+            '$' if next == Some('(') => {
+                word_quoted = true;
+                word.get_or_insert_with(String::new);
+                i = paren_end(chars, i + 2) + 1;
+                continue;
+            }
+            '$' if next == Some('{') => {
+                word_quoted = true;
+                word.get_or_insert_with(String::new);
+                i = parameter_expansion_end(chars, i + 2, false);
+                continue;
+            }
+            '#' if word.is_none() => {
+                i = find(chars, i, '\n');
+                continue;
+            }
+            '(' => {
+                finish_word(&mut word, &mut word_quoted, &mut cases, &mut command_start);
+                if cases.last() != Some(&CaseState::Pattern) {
+                    depth += 1;
+                    command_start = true;
+                }
+            }
+            ')' => {
+                finish_word(&mut word, &mut word_quoted, &mut cases, &mut command_start);
+                if let Some(last @ CaseState::Pattern) = cases.last_mut() {
+                    *last = CaseState::Body;
+                    command_start = true;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                    command_start = false;
+                }
+            }
+            ';' => {
+                finish_word(&mut word, &mut word_quoted, &mut cases, &mut command_start);
+                if matches!(next, Some(';' | '&'))
+                    && let Some(last @ CaseState::Body) = cases.last_mut()
+                {
+                    *last = CaseState::Pattern;
+                    i += 2;
+                    if chars.get(i) == Some(&'&') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if cases.last() != Some(&CaseState::Pattern) {
+                    command_start = true;
+                }
+            }
+            '&' | '|' | '\n' => {
+                finish_word(&mut word, &mut word_quoted, &mut cases, &mut command_start);
+                if cases.last() != Some(&CaseState::Pattern) {
+                    command_start = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                finish_word(&mut word, &mut word_quoted, &mut cases, &mut command_start);
+            }
+            c => {
+                word.get_or_insert_with(String::new).push(c);
+            }
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// The index after the `}` that closes a `${...}` parameter expansion starting at `start`,
+/// skipping nested expansions, quotes and command substitutions, or the end of the text
+fn parameter_expansion_end(chars: &[char], start: usize, in_double: bool) -> usize {
+    let mut quoted = false;
+    let mut i = start;
+    while i < chars.len() {
+        let next = chars.get(i + 1).copied();
+        match chars[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '\'' if !in_double && !quoted => {
+                i = find(chars, i + 1, '\'') + 1;
                 continue;
             }
             '`' => {
                 i = backtick_end(chars, i + 1) + 1;
-                command_start = false;
                 continue;
             }
             '$' if next == Some('(') => {
                 i = paren_end(chars, i + 2) + 1;
-                command_start = false;
                 continue;
             }
-            '#' if boundary => {
-                i = find(chars, i, '\n');
+            '$' if next == Some('{') => {
+                i = parameter_expansion_end(chars, i + 2, in_double || quoted);
                 continue;
             }
-            '(' if cases.last() == Some(&CaseState::Pattern) => {}
-            '(' => {
-                depth += 1;
-                command_start = true;
-            }
-            ')' if cases.last() == Some(&CaseState::Pattern) => {
-                if let Some(last) = cases.last_mut() {
-                    *last = CaseState::Body;
-                }
-                command_start = true;
-            }
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i;
-                }
-                command_start = false;
-            }
-            ';' if matches!(next, Some(';' | '&')) && cases.last() == Some(&CaseState::Body) => {
-                if let Some(last) = cases.last_mut() {
-                    *last = CaseState::Pattern;
-                }
-                i += 2;
-                if chars.get(i) == Some(&'&') {
-                    i += 1;
-                }
-                continue;
-            }
-            ';' | '&' | '|' | '\n' => command_start = true,
-            c if c.is_whitespace() => {}
-            c if c.is_ascii_alphanumeric() || c == '_' => {
-                let end = chars[i..]
-                    .iter()
-                    .position(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
-                    .map_or(chars.len(), |p| i + p);
-                let word: String = chars[i..end].iter().collect();
-                match (cases.last().copied(), word.as_str()) {
-                    (Some(CaseState::Pattern), "esac") => {
-                        cases.pop();
-                    }
-                    (Some(CaseState::Subject), "in") => {
-                        if let Some(last) = cases.last_mut() {
-                            *last = CaseState::Pattern;
-                        }
-                    }
-                    (Some(CaseState::Body), "esac") if command_start => {
-                        cases.pop();
-                    }
-                    (Some(CaseState::Pattern | CaseState::Subject), _) => {}
-                    (_, "case") if command_start => cases.push(CaseState::Subject),
-                    _ => {}
-                }
-                command_start = matches!(
-                    word.as_str(),
-                    "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time"
-                );
-                i = end;
-                continue;
-            }
-            _ => command_start = false,
+            '"' => quoted = !quoted,
+            '}' if !quoted => return i + 1,
+            _ => {}
         }
         i += 1;
     }
@@ -842,7 +917,7 @@ fn paren_end(chars: &[char], start: usize) -> usize {
 }
 
 /// The index after the `"` that closes a double-quoted string starting at `start`, skipping
-/// the command substitutions inside it, or the end of the text
+/// command substitutions and parameter expansions inside it, or the end of the text
 fn double_quote_end(chars: &[char], start: usize) -> usize {
     let mut i = start;
     while i < chars.len() {
@@ -851,6 +926,9 @@ fn double_quote_end(chars: &[char], start: usize) -> usize {
             '\\' => i += 2,
             '`' => i = backtick_end(chars, i + 1) + 1,
             '$' if chars.get(i + 1) == Some(&'(') => i = paren_end(chars, i + 2) + 1,
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                i = parameter_expansion_end(chars, i + 2, true);
+            }
             _ => i += 1,
         }
     }
@@ -1681,6 +1759,8 @@ jobs:
             "x=${A:-`cargo --version`}",
             r#"x="${A:-"$(cargo --version)"}""#,
             r#"x="${A:-'$(cargo --version)'}""#,
+            r#"echo ${A:-"${B}"}; cargo test"#,
+            "echo \"${A:-\"${B}\"}\"\ncargo test",
         ];
         for script in runs {
             assert_eq!(cargo_steps(&[script]).len(), 1, "{script}");
@@ -1795,6 +1875,11 @@ jobs:
             "x=$(case $OS in linux) echo ;;& *) cargo test\nesac)",
             "x=$(case a in a) case b in b) echo ;; esac ;; esac; cargo test)",
             "x=$(echo `echo )` ; cargo test)",
+            "x=$(case-tool in foo); cargo test",
+            "x=$(case a in a) echo ;; esac); cargo test",
+            r#"x=$(echo "${A:-"a)b"}"; cargo test)"#,
+            r#"x=$(echo ${A:-"${B}"}); cargo test"#,
+            "x=$(echo \"${A:-\"${B}\"}\")\ncargo test",
         ];
         for script in runs {
             assert_eq!(cargo_steps(&[script]).len(), 1, "{script:?}");
@@ -1804,6 +1889,7 @@ jobs:
             r#"echo "$(case "$OS" in linux) echo ;; esac)" cargo test"#,
             "echo \"$( # )\necho\n)\" cargo test",
             "x=$(echo case in a) echo cargo",
+            r#"echo "$(echo "${A:-"a)b"}")" cargo test"#,
         ];
         for script in quiet {
             assert_eq!(cargo_steps(&[script]), vec![], "{script:?}");

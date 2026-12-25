@@ -1019,6 +1019,27 @@ fn incomplete_or_corrupted_metadata_is_refused() {
             progress: Progress::Unavailable,
         })
     ));
+    let view_refused = settle(
+        &admitted,
+        Err(SearchError::Checks(ChecksRefusal::ViewLiveness)),
+        &mut DisplayOnly,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        view_refused,
+        DeviceStop::Metadata(Metadata::Checks(ChecksRefusal::ViewLiveness))
+    ));
+    assert_eq!(
+        view_refused.decline_blocker().map(|b| b.kind),
+        Some(warpspec_lir::gpu::Kind::Liveness)
+    );
+    assert!(matches!(
+        view_refused.claim(&admitted).unwrap().outcome(),
+        SearchExit::Stopped(EngineStop {
+            reason: ClaimStop::Refusal { .. },
+            progress: Progress::Unavailable,
+        })
+    ));
     let driver = settle(
         &admitted,
         Err(SearchError::Device("no GPU".into())),

@@ -637,6 +637,9 @@ impl Policy {
         if !self.permits_fallback() {
             return reason.into_forced();
         }
+        if matches!(reason, Retry::Unsettled(_)) && plan.needs_compiled().is_some() {
+            return reason.into_forced();
+        }
         let (why, uncompiled) = match reason {
             Retry::Declined(why) => (why, true),
             Retry::Unsupported(why) | Retry::Unsettled(why) | Retry::Limit(why) => (why, false),
@@ -1148,22 +1151,10 @@ fn run(
                 output.cached(Some(held.code.clone()));
                 return Ok(exit);
             }
-            // a runner nothing keeps runs from a directory of its own, which no other check
-            // building the same code can remove or replace while it runs
-            let work = crate::cache::RunnerDir::open(cache).map_err(failed)?;
-            let scratch = tempfile::tempdir().map_err(|e| failed(e.into()))?;
             let building = Instant::now();
-            let runner = source
-                .build_into(work.path(), |built, _| {
-                    let exe = scratch
-                        .path()
-                        .join(format!("runner{}", std::env::consts::EXE_SUFFIX));
-                    std::fs::copy(built, &exe)?;
-                    Ok(exe)
-                })
-                .map_err(failed)?;
+            let scratch = crate::cache::RunnerDir::build_scratch(cache, &source).map_err(failed)?;
             output.spent_building(building.elapsed());
-            run(&runner, &cwd).map_err(failed)
+            run(&scratch.runner, &cwd).map_err(failed)
         }
     }
 }

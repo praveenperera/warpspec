@@ -841,13 +841,10 @@ fn plain_bfs_view_refuses_lowered_liveness() {
     };
     let err = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap_err();
     match err {
-        SearchError::Checks(refusal) => assert_eq!(
-            refusal,
-            warpspec_lir::meta::ChecksRefusal::MissingLiveness(
-                "the GPU liveness pass does not support PROPERTIES under VIEW".into()
-            )
-        ),
-        other => panic!("expected MissingLiveness refusal, got {other:?}"),
+        SearchError::Checks(refusal) => {
+            assert_eq!(refusal, warpspec_lir::meta::ChecksRefusal::ViewLiveness)
+        }
+        other => panic!("expected ViewLiveness refusal, got {other:?}"),
     }
 }
 

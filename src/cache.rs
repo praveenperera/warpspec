@@ -695,6 +695,33 @@ impl RunnerDir {
             Self::Temporary(dir) => dir.path(),
         }
     }
+
+    /// Builds `source` in a runner directory for `store` and copies the executable into a
+    /// private scratch directory so no concurrent build can remove or replace it while it runs
+    pub(crate) fn build_scratch(
+        store: Option<&Store>,
+        source: &rustc::Source,
+    ) -> Result<ScratchRunner> {
+        let work = Self::open(store)?;
+        let scratch = tempfile::tempdir()?;
+        let runner = source.build_into(work.path(), |built, _| {
+            let exe = scratch
+                .path()
+                .join(format!("runner{}", std::env::consts::EXE_SUFFIX));
+            std::fs::copy(built, &exe)?;
+            Ok(exe)
+        })?;
+        Ok(ScratchRunner {
+            runner,
+            _scratch: scratch,
+        })
+    }
+}
+
+/// An uncached rustc runner kept in a private temporary directory until dropped
+pub(crate) struct ScratchRunner {
+    pub(crate) runner: rustc::Runner,
+    _scratch: tempfile::TempDir,
 }
 
 #[cfg(test)]

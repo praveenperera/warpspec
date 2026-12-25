@@ -589,7 +589,7 @@ fn a_view_is_eligible_for_safety_and_refused_for_liveness_and_walks() {
     let blockers = v["blockers"].as_array().expect("blockers");
     assert!(
         blockers.iter().any(|b| b["kind"] == "liveness"
-            && b["reason"] == "the GPU liveness pass does not support PROPERTIES under VIEW"),
+            && b["reason"] == warpspec_lir::meta::ChecksRefusal::ViewLiveness.to_string()),
         "{v}"
     );
 }

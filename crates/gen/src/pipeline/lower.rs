@@ -272,6 +272,7 @@ fn gpu_checks<P: warpspec_lir::Purpose>(
             ChecksRefusal::MissingLiveness(_)
             | ChecksRefusal::PrunedLiveness
             | ChecksRefusal::SymmetryLiveness
+            | ChecksRefusal::ViewLiveness
             | ChecksRefusal::SafetyTemporal => DeclineReason::DeviceLiveness(refusal),
             ChecksRefusal::Init(_)
             | ChecksRefusal::SkippedPruned

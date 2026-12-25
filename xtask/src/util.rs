@@ -49,6 +49,28 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 
+/// The shared git common directory for `root`, resolving linked worktrees
+pub fn git_common_dir(root: &Path) -> Result<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(root)
+        .output()
+        .wrap_err("run git rev-parse --git-common-dir")?;
+    if !out.status.success() {
+        bail!(
+            "git rev-parse --git-common-dir failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// The main checkout root for `root` (parent of its git common directory), when `root` is
+/// inside a git worktree
+pub fn main_worktree_root(root: &Path) -> Option<PathBuf> {
+    git_common_dir(root).ok()?.parent().map(Path::to_path_buf)
+}
+
 /// The user's home directory
 pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")

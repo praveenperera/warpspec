@@ -743,8 +743,8 @@ impl Sink for BfsSink {
     }
 }
 
-/// Sink for deterministic SYMMETRY span expansion (`ws_expand_sym`): probes the read-only
-/// visited set (FpTable or CSet) and writes non-visited candidates with `(parent << 32) | ord`.
+/// Sink for deterministic SYMMETRY/VIEW span expansion (`ws_expand_sym`): probes the read-only
+/// visited set (FpTable or CSet) and writes non-visited candidates with `(parent << 32) | ord`
 struct SymSink {
     visited: Reg,
     cap_or_nb: Reg,
@@ -1075,8 +1075,8 @@ impl Kernels<'_, '_> {
         entry("ws_seed", &Self::LEVEL, b)
     }
 
-    /// `ws_seed` under SYMMETRY: inserts the initial states on one thread, in Init's order, as
-    /// TLC keeps the first state Init lists for an orbit
+    /// `ws_seed` under SYMMETRY or VIEW: inserts the initial states on one thread, in Init's
+    /// order, as TLC keeps the first state Init lists for each orbit or view key
     fn ordered_seed(&self) -> Function {
         let mut b = Body::default();
         let (cur, n, sink, stats, _, _) = self.level_prologue(&mut b);
@@ -1139,8 +1139,8 @@ impl Kernels<'_, '_> {
         Ok(entry("ws_expand", &Self::LEVEL, b))
     }
 
-    /// `ws_expand_sym`: expands `cur[base_in..base_in + n]` in parallel under SYMMETRY against
-    /// the read-only visited set, tagging non-visited candidates with `(local_parent << 32) | ord`
+    /// `ws_expand_sym`: expands `cur[base_in..base_in + n]` in parallel under SYMMETRY or VIEW
+    /// against the read-only visited set, tagging non-visited candidates with `(local_parent << 32) | ord`
     fn expand_sym(&self, data: &mut DataSet) -> R<Function> {
         const P: [&str; 12] = [
             "p_cur",
@@ -1245,9 +1245,9 @@ impl Kernels<'_, '_> {
         Ok(entry("ws_expand_sym", &P, b))
     }
 
-    /// `ws_sym_commit`: commits deduplicated, parent-ordered SYMMETRY winners `winners[0..n_win]`
-    /// into `table` (when `cap != 0`), checks invariants unless `FLAG_DEFER_INV`, and stores them
-    /// directly at `next[base_out + tid]`
+    /// `ws_sym_commit`: commits deduplicated, parent-ordered SYMMETRY/VIEW winners
+    /// `winners[0..n_win]` into `table` (when `cap != 0`), checks invariants unless
+    /// `FLAG_DEFER_INV`, and stores them directly at `next[base_out + tid]`
     fn sym_commit(&self) -> Function {
         const P: [&str; 11] = [
             "p_cand",

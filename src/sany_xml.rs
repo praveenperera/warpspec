@@ -541,37 +541,12 @@ fn builtin_arity(name: &str) -> i32 {
     }
 }
 
-/// Small RAII temporary directory so standard/built-in modules can be dumped via `check_file`
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Option<Self> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("warpspec-sany-xml-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Checks a dependency module (on-disk or standard/built-in) to obtain its full dump entries
 fn check_dependency(
     name: &str,
     path: Option<&Path>,
     library: &Library,
-    scratch: &mut Option<ScratchDir>,
+    scratch: &mut Option<tempfile::TempDir>,
 ) -> Option<Vec<SExpr>> {
     if let Some(p) = path {
         let dep = check_file(p, library);
@@ -586,7 +561,12 @@ fn check_dependency(
     let src = warpspec_syntax::standard_source(name).or_else(|| warpspec_modules::source(name))?;
     let dir = match scratch {
         Some(d) => d,
-        None => scratch.insert(ScratchDir::new()?),
+        None => scratch.insert(
+            tempfile::Builder::new()
+                .prefix("warpspec-sany-xml-")
+                .tempdir()
+                .ok()?,
+        ),
     };
     let tmp = dir.path().join(format!("{name}.tla"));
     std::fs::write(&tmp, src).ok()?;
@@ -622,7 +602,7 @@ pub fn export_xml(
         module_entries.push((root.to_string(), parsed));
     }
 
-    let mut scratch: Option<ScratchDir> = None;
+    let mut scratch: Option<tempfile::TempDir> = None;
     for src in checked.sources() {
         if &*src.name == root {
             continue;

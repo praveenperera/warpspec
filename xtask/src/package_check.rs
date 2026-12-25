@@ -256,6 +256,32 @@ fn manifest_dep_version(
     }
 }
 
+/// Strips ASCII whitespace outside double-quoted string literals so target `cfg(...)`
+/// expressions from `Cargo.toml` and `cargo metadata` compare canonically
+fn normalize_cfg(cfg: &str) -> String {
+    let mut out = String::with_capacity(cfg.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for c in cfg.chars() {
+        if in_quotes {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else if c == '"' {
+            in_quotes = true;
+            out.push(c);
+        } else if !c.is_ascii_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn find_dep_entry<'a>(
     manifest: &'a toml::Value,
     section: &str,
@@ -272,8 +298,11 @@ fn find_dep_entry<'a>(
             return Some(entry);
         }
         // cfg strings in Cargo.toml may differ in whitespace from cargo metadata's form
-        for tbl in targets.values() {
-            if let Some(entry) = tbl.get(section).and_then(|s| s.get(key)) {
+        let normalized = normalize_cfg(cfg);
+        for (target, tbl) in targets {
+            if normalize_cfg(target) == normalized
+                && let Some(entry) = tbl.get(section).and_then(|s| s.get(key))
+            {
                 return Some(entry);
             }
         }
@@ -2902,5 +2931,50 @@ warpspec-ptx = { path = "ptx" }
         )
         .expect("packed size");
         assert!(incompressible > CRATES_IO_LIMIT, "{incompressible}");
+    }
+
+    #[test]
+    fn find_dep_entry_matches_normalized_target_cfg() {
+        let manifest: toml::Value = toml::from_str(
+            r#"
+[target.'cfg(target_os = "linux")'.dependencies]
+foo = { path = "../foo-linux", version = "1.0.0" }
+
+[target.'cfg( target_os = "macos" )'.dependencies]
+foo = { path = "../foo-macos", version = "2.0.0" }
+"#,
+        )
+        .expect("manifest toml");
+        let mac = find_dep_entry(
+            &manifest,
+            "dependencies",
+            Some(r#"cfg(target_os="macos")"#),
+            "foo",
+        )
+        .expect("normalized macos entry");
+        assert_eq!(
+            mac.get("version").and_then(toml::Value::as_str),
+            Some("2.0.0")
+        );
+        let linux = find_dep_entry(
+            &manifest,
+            "dependencies",
+            Some(r#"cfg( target_os = "linux" )"#),
+            "foo",
+        )
+        .expect("normalized linux entry");
+        assert_eq!(
+            linux.get("version").and_then(toml::Value::as_str),
+            Some("1.0.0")
+        );
+        assert!(
+            find_dep_entry(
+                &manifest,
+                "dependencies",
+                Some(r#"cfg(target_os = "windows")"#),
+                "foo",
+            )
+            .is_none()
+        );
     }
 }

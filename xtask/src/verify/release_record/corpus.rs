@@ -411,11 +411,8 @@ impl Evidence {
 // a checksum supplied by the JSON itself could be replaced along with the
 // answers. Keep a local receipt for each capture, shared by Git worktrees
 fn receipt(root: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let common = git(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    Ok(Path::new(&common)
+    let common = crate::util::git_common_dir(root)?;
+    Ok(common
         .join("warpspec/corpus")
         .join(format!("{:x}", Sha256::digest(bytes))))
 }

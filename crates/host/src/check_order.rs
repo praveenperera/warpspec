@@ -2959,9 +2959,9 @@ mod tests {
             static SCRIPT: RefCell<Script> = const { RefCell::new(Script { builds: Vec::new(), count: Count::Exact, malformed: false }) };
         }
 
-        struct Scripted<const DENSE: bool = false>;
+        struct Scripted<const DENSE: bool = false, const PRUNED: bool = true>;
 
-        impl<const DENSE: bool> Spec for Scripted<DENSE> {
+        impl<const DENSE: bool, const PRUNED: bool> Spec for Scripted<DENSE, PRUNED> {
             const W: usize = 1;
             type St = [u64; 1];
 
@@ -3002,7 +3002,15 @@ mod tests {
                     labels_each_copy: true,
                 };
                 static DENSE_META: SpecMeta = SpecMeta { dense_key_bits: 8, ..META };
-                if DENSE { &DENSE_META } else { &META }
+                static UNPRUNED_META: SpecMeta = SpecMeta { pruned_checks: false, ..META };
+                static DENSE_UNPRUNED_META: SpecMeta =
+                    SpecMeta { dense_key_bits: 8, pruned_checks: false, ..META };
+                match (DENSE, PRUNED) {
+                    (false, true) => &META,
+                    (true, true) => &DENSE_META,
+                    (false, false) => &UNPRUNED_META,
+                    (true, false) => &DENSE_UNPRUNED_META,
+                }
             }
 
             fn init() -> &'static [Self::St] {
@@ -3143,7 +3151,7 @@ mod tests {
         }
 
         /// The claim search's exit over `builds` from x = 0, its count as `count` says
-        fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
+        fn settle_for<P: Spec>(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
             SCRIPT.with_borrow_mut(|s| *s = Script { builds, count, malformed: false });
             let request = Request {
                 startup: warpspec_abi::wire::claim::StartupId::fresh(),
@@ -3156,7 +3164,11 @@ mod tests {
                 seen_states: false,
                 search,
             };
-            search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
+            search::run::<P>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
+        }
+
+        fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
+            settle_for::<Scripted>(builds, count, search, deadlock)
         }
 
         fn settle(builds: Vec<(u32, u32, BuildOutcome, u64)>) -> SearchExit {
@@ -3465,6 +3477,73 @@ mod tests {
             assert!(matches!(expansion(&exit).failure, ExpansionFault::Next { .. }));
             let exit = settle_with(vec![], Count::Exact, Search::Bfs, true);
             assert_eq!(expansion(&exit).failure, ExpansionFault::Deadlock);
+        }
+
+        #[test]
+        fn a_wide_fork_violating_an_invariant_reports_the_violation() {
+            let _runtime = crate::rt::test_support::runtime_alone();
+            type Unpruned = Scripted<false, false>;
+            // copy 0 of a wide fork violating Inv (`x = 9`) stops BFS with the violation
+            let exit = settle_for::<Unpruned>(vec![(0, 1, BuildOutcome::Fork, 9)], Count::Exact, Search::Bfs, false);
+            let e = expansion(&exit);
+            assert_eq!(
+                e.failure,
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which: Check { index: 0, name: "Inv".to_owned().try_into().unwrap() },
+                    fate: Fate::Kept,
+                    predicate: Predicate::Violated {},
+                })
+            );
+            assert_eq!(
+                e.path.last.emissions,
+                vec![Emission {
+                    occurrence: at(0, 0),
+                    candidate: Candidate { state: vec![9], admission: Admission::New },
+                }]
+            );
+            // a wide fork after a kept successor preserves the earlier emission and occurrence index
+            let exit = settle_for::<Unpruned>(
+                vec![(0, 1, KEPT, 1), (1, 1, BuildOutcome::Fork, 9)],
+                Count::Exact,
+                Search::Bfs,
+                false,
+            );
+            let e = expansion(&exit);
+            assert!(matches!(
+                e.failure,
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    fate: Fate::Kept,
+                    predicate: Predicate::Violated {},
+                    ..
+                })
+            ));
+            assert_eq!(e.path.last.emissions.len(), 2);
+            assert_eq!(e.path.last.emissions[1].occurrence, at(1, 0));
+            assert_eq!(
+                e.path.last.emissions[1].candidate,
+                Candidate { state: vec![9], admission: Admission::New }
+            );
+            // a wide fork whose copy 0 passes invariants stops at FORK_SITE without mutating counts
+            let exit = settle_for::<Unpruned>(vec![(0, 1, BuildOutcome::Fork, 1)], Count::Exact, Search::Bfs, false);
+            assert_eq!(encoding(&exit), warpspec_abi::FORK_SITE);
+            let SearchExit::Stopped(EngineStop { progress, .. }) = &exit else { panic!() };
+            assert_eq!(
+                *progress,
+                warpspec_abi::search_counts::Progress::WorkerStop(warpspec_abi::search_counts::WorkerStop {
+                    initial: 1,
+                    generated: 1,
+                    distinct: 1,
+                    queue: 0,
+                    diameter: 1,
+                })
+            );
+            // continued search cannot stop on copy 0 or count past MULT_MAX
+            let exit =
+                settle_for::<Unpruned>(vec![(0, 1, BuildOutcome::Fork, 9)], Count::Exact, Search::Continue, false);
+            assert_eq!(encoding(&exit), warpspec_abi::FORK_SITE);
+            // when constraints may prune states, Fork does not distinguish kept from pruned
+            let exit = settle(vec![(0, 1, BuildOutcome::Fork, 9)]);
+            assert_eq!(encoding(&exit), warpspec_abi::FORK_SITE);
         }
 
         #[test]

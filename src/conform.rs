@@ -680,21 +680,9 @@ impl Execution {
                 self.build_s = build.elapsed().as_secs_f64();
                 return finish(&held.runner);
             }
-            // a runner nothing keeps runs from a directory of its own, which no other check
-            // building the same code can remove or replace while it runs
-            let work = RunnerDir::open(store).map_err(Failure::runner)?;
-            let scratch = tempfile::tempdir().map_err(Failure::runner)?;
-            let runner = source
-                .build_into(work.path(), |built, _| {
-                    let exe = scratch
-                        .path()
-                        .join(format!("runner{}", std::env::consts::EXE_SUFFIX));
-                    std::fs::copy(built, &exe)?;
-                    Ok(exe)
-                })
-                .map_err(built)?;
+            let scratch = RunnerDir::build_scratch(store, &source).map_err(built)?;
             self.build_s = build.elapsed().as_secs_f64();
-            finish(&runner)
+            finish(&scratch.runner)
         } else {
             let jit = JitRun::with_image(&package, &request, || {
                 keyed.as_ref()?.image().map(|(artifact, _)| artifact)

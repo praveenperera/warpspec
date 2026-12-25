@@ -593,19 +593,10 @@ pub fn tools_dir(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     if own.join("tla2tools.jar").is_file() {
         return Ok(own);
     }
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(root)
-        .output();
-    if let Ok(out) = out
-        && out.status.success()
-    {
-        let common = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-        if let Some(main) = common.parent() {
-            let tools = main.join("tools");
-            if tools.join("tla2tools.jar").is_file() {
-                return Ok(tools);
-            }
+    if let Some(main) = util::main_worktree_root(root) {
+        let tools = main.join("tools");
+        if tools.join("tla2tools.jar").is_file() {
+            return Ok(tools);
         }
     }
     Ok(own)

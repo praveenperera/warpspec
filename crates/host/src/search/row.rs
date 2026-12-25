@@ -634,6 +634,122 @@ pub(super) fn ordered_row<P: Spec>(
                 true
             }
             BuildOutcome::Fork => {
+                // a multiplicity past `MULT_MAX` emits copy 0 with `b.state` holding the
+                // successor; when the model has no pruned checks, copy 0 is kept, so a
+                // violating invariant or action property settles in BFS before copy 1 runs
+                if mode == CheckMode::Bfs && !meta.pruned_checks {
+                    let is_new = match table.contains::<P>(table.key::<P>(b.state)) {
+                        Ok(seen_before) => !seen_before,
+                        Err(e) => {
+                            stop = Some(RowStop::Storage(e.into()));
+                            return true;
+                        }
+                    };
+                    let inv_fail = if is_new {
+                        match violations::<P>(mode, false, b.state) {
+                            Ok(checks) => match checks.into_iter().next() {
+                                Some((
+                                    which,
+                                    predicate @ (Predicate::Violated {}
+                                    | Predicate::EncodingOverflow {}),
+                                )) => Some((which, predicate)),
+                                Some(_) => {
+                                    // `Unclassified` needs `later_successors` for replay, which a
+                                    // wide fork cannot enumerate past copy 0
+                                    stop = Some(RowStop::encoding(
+                                        warpspec_abi::FORK_SITE,
+                                        EncodingOrigin::Next,
+                                    ));
+                                    return true;
+                                }
+                                None => None,
+                            },
+                            Err(_) => {
+                                stop =
+                                    Some(RowStop::Damaged("invalid successor invariant evidence"));
+                                return true;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let action_fail = if inv_fail.is_none() && !rows.properties.action.is_empty() {
+                        eval_action_props::<P>(state, b.state, &mut rows.bits)
+                    } else {
+                        None
+                    };
+                    if inv_fail.is_some() || action_fail.is_some() {
+                        let Some(number) = replay.number(action) else {
+                            stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
+                            return true;
+                        };
+                        let kept_ord = log.kept;
+                        let admitted = match seen.admit(table, mode, *b.state) {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                stop = Some(RowStop::Storage(error));
+                                return true;
+                            }
+                        };
+                        let new = admitted == Admitted::New;
+                        if new
+                            && let Some(lineage) = lineage.as_deref_mut()
+                            && let Err(e) = lineage.push(index as u64, kept_ord)
+                        {
+                            stop = Some(RowStop::Storage(e.into()));
+                            return true;
+                        }
+                        let candidate = if rows.listed {
+                            match kept_candidate::<P>(b.state, admitted) {
+                                Ok(candidate) => candidate,
+                                Err(e) => {
+                                    stop = Some(RowStop::Storage(e.into()));
+                                    return true;
+                                }
+                            }
+                        } else {
+                            stop_candidate::<P>(b.state, admitted)
+                        };
+                        log.push(
+                            true,
+                            Emission {
+                                occurrence: occurrence(action, number, &b, 0),
+                                candidate,
+                            },
+                        );
+                        if rows.liveness {
+                            let discovery = match admitted {
+                                Admitted::New => Some(seen.states.len() as u64 - 1),
+                                Admitted::Repeat(discovery) => discovery,
+                            };
+                            let Some(id) = discovery.and_then(|id| u32::try_from(id).ok()) else {
+                                stop = Some(RowStop::Refusal(
+                                    "a liveness graph of over 2^32 states",
+                                ));
+                                return true;
+                            };
+                            kept.push((id, *b.state));
+                            if new {
+                                found.push(*b.state);
+                            }
+                        }
+                        stop = Some(if let Some((which, predicate)) = inv_fail {
+                            RowStop::Fault(ExpansionFault::Check(invariant_check(
+                                which,
+                                Fate::Kept,
+                                predicate,
+                            )))
+                        } else {
+                            let fail = action_fail.expect("checked above");
+                            failed_step::<P>(
+                                fail,
+                                if new { Fate::Kept } else { Fate::Seen },
+                                || Fault::from_code(P::step_fault(state, b.state)),
+                            )
+                        });
+                        return true;
+                    }
+                }
                 stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next));
                 true
             }
