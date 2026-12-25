@@ -165,33 +165,7 @@ impl Run {
         }
         match &self.at {
             Place::Ram(entries) => {
-                let first = entries[0].0;
-                let last = entries[entries.len() - 1].0;
-                let mut at = 0usize;
-                let mut kept = 0usize;
-                for pos in 0..left.len() {
-                    let i = left[pos];
-                    let key = keys[i];
-                    if key < first {
-                        left[kept] = i;
-                        kept += 1;
-                        continue;
-                    }
-                    if key > last {
-                        let rem = left.len() - pos;
-                        left.copy_within(pos.., kept);
-                        kept += rem;
-                        break;
-                    }
-                    at = gallop_entries(entries, at, key);
-                    if entries.get(at).is_some_and(|e| e.0 == key) {
-                        each(i, entries[at].1);
-                    } else {
-                        left[kept] = i;
-                        kept += 1;
-                    }
-                }
-                left.truncate(kept);
+                find_sorted_slice(entries, keys, left, each);
                 Ok(())
             }
             Place::File { file, fence, bloom } => {
@@ -274,6 +248,46 @@ impl Run {
             }
         }
     }
+}
+
+/// Looks up ascending `keys[left[..]]` in a sorted in-memory slice, invoking `each` for
+/// hits and compacting misses in place in `left`
+fn find_sorted_slice(
+    entries: &[Entry],
+    keys: &[Fp128],
+    left: &mut Vec<usize>,
+    each: &mut impl FnMut(usize, u64),
+) {
+    if entries.is_empty() || left.is_empty() {
+        return;
+    }
+    let first = entries[0].0;
+    let last = entries[entries.len() - 1].0;
+    let mut at = 0usize;
+    let mut kept = 0usize;
+    for pos in 0..left.len() {
+        let i = left[pos];
+        let key = keys[i];
+        if key < first {
+            left[kept] = i;
+            kept += 1;
+            continue;
+        }
+        if key > last {
+            let rem = left.len() - pos;
+            left.copy_within(pos.., kept);
+            kept += rem;
+            break;
+        }
+        at = gallop_entries(entries, at, key);
+        if entries.get(at).is_some_and(|e| e.0 == key) {
+            each(i, entries[at].1);
+        } else {
+            left[kept] = i;
+            kept += 1;
+        }
+    }
+    left.truncate(kept);
 }
 
 /// First index at or after `from` with entry key >= `target`
@@ -395,8 +409,10 @@ pub struct DiscoveryRuns {
     store: Store,
     /// Single-key inserts waiting to be flushed
     pending: BTreeMap<Fp128, u64>,
-    /// Pre-sorted batches waiting to be flushed without B-tree node overhead
-    pending_sorted: Vec<Entry>,
+    /// Size-tiered sorted batches waiting to be flushed without B-tree node overhead
+    pending_runs: Vec<Vec<Entry>>,
+    /// Total entries held across `pending_runs`
+    pending_sorted_len: usize,
     /// Entries buffered in memory before becoming a run
     buffered: usize,
     /// Runs made so far
@@ -413,7 +429,8 @@ impl DiscoveryRuns {
             runs: Vec::new(),
             store: Store::new(&runs, 1)?,
             pending: BTreeMap::new(),
-            pending_sorted: Vec::new(),
+            pending_runs: Vec::new(),
+            pending_sorted_len: 0,
             buffered: buffered as usize,
             serial: 0,
         })
@@ -431,7 +448,8 @@ impl DiscoveryRuns {
             runs: Vec::new(),
             store: Store::new(&runs, 1)?,
             pending: BTreeMap::new(),
-            pending_sorted: Vec::new(),
+            pending_runs: Vec::new(),
+            pending_sorted_len: 0,
             buffered: buffered as usize,
             serial: 0,
         })
@@ -446,7 +464,7 @@ impl DiscoveryRuns {
     }
 
     fn pending_len(&self) -> usize {
-        self.pending.len() + self.pending_sorted.len()
+        self.pending.len() + self.pending_sorted_len
     }
 
     /// Flushes any buffered entries into a sorted run immediately
@@ -467,8 +485,10 @@ impl DiscoveryRuns {
         for (&key, &id) in &self.pending {
             f((key, id))?;
         }
-        for &entry in &self.pending_sorted {
-            f(entry)?;
+        for run in &self.pending_runs {
+            for &entry in run {
+                f(entry)?;
+            }
         }
         for run in &self.runs {
             let mut reader = Reader::new(run);
@@ -485,8 +505,10 @@ impl DiscoveryRuns {
         if let Some(&id) = self.pending.get(&key) {
             return Ok(Some(id));
         }
-        if let Ok(i) = self.pending_sorted.binary_search_by_key(&key, |e| e.0) {
-            return Ok(Some(self.pending_sorted[i].1));
+        for run in self.pending_runs.iter().rev() {
+            if let Ok(i) = run.binary_search_by_key(&key, |e| e.0) {
+                return Ok(Some(run[i].1));
+            }
         }
         for run in self.runs.iter().rev() {
             if let Some(id) = run.find(key, scratch)? {
@@ -505,23 +527,21 @@ impl DiscoveryRuns {
             return Ok(());
         }
         let mut left: Vec<usize> = Vec::with_capacity(keys.len());
-        if self.pending.is_empty() && self.pending_sorted.is_empty() {
+        if self.pending.is_empty() {
             left.extend(0..keys.len());
         } else {
-            let mut at = 0usize;
             for (i, &key) in keys.iter().enumerate() {
                 if let Some(&id) = self.pending.get(&key) {
                     each(i, id);
-                    continue;
+                } else {
+                    left.push(i);
                 }
-                if !self.pending_sorted.is_empty() {
-                    at = gallop_entries(&self.pending_sorted, at, key);
-                    if self.pending_sorted.get(at).is_some_and(|e| e.0 == key) {
-                        each(i, self.pending_sorted[at].1);
-                        continue;
-                    }
-                }
-                left.push(i);
+            }
+        }
+        for run in self.pending_runs.iter().rev() {
+            find_sorted_slice(run, keys, &mut left, &mut each);
+            if left.is_empty() {
+                return Ok(());
             }
         }
         // check in-memory runs newest-first (zero I/O, catches recent BFS levels), then file runs newest-first
@@ -549,6 +569,19 @@ impl DiscoveryRuns {
         Ok(())
     }
 
+    /// Folds the geometrically sized `pending_runs` from smallest to largest in linear total work
+    fn collapse_pending_runs(&mut self) -> Vec<Entry> {
+        self.pending_sorted_len = 0;
+        let mut runs = std::mem::take(&mut self.pending_runs);
+        let Some(mut acc) = runs.pop() else {
+            return Vec::new();
+        };
+        while let Some(prev) = runs.pop() {
+            acc = merge_sorted_vecs(prev, acc);
+        }
+        acc
+    }
+
     /// Add `entries`, which ascend by key and none of which the index holds. They become one
     /// run with those buffered where the buffer has no room for them
     pub fn add_run(&mut self, entries: Vec<Entry>) -> Result<()> {
@@ -557,23 +590,26 @@ impl DiscoveryRuns {
             return Ok(());
         }
         if self.pending_len() + entries.len() <= self.buffered {
-            if self.pending_sorted.is_empty() {
-                self.pending_sorted = entries;
-            } else {
-                let prev = std::mem::take(&mut self.pending_sorted);
-                self.pending_sorted = merge_sorted_vecs(prev, entries);
+            self.pending_sorted_len += entries.len();
+            self.pending_runs.push(entries);
+            // maintain geometric size tiers (prev > 2 * last) for O(log N) runs and copies
+            while self.pending_runs.len() >= 2 {
+                let n = self.pending_runs.len();
+                if self.pending_runs[n - 2].len() <= self.pending_runs[n - 1].len().saturating_mul(2) {
+                    let last = self.pending_runs.pop().unwrap();
+                    let prev = self.pending_runs.pop().unwrap();
+                    self.pending_runs.push(merge_sorted_vecs(prev, last));
+                } else {
+                    break;
+                }
             }
             return Ok(());
         }
-        if self.pending.is_empty() && self.pending_sorted.is_empty() {
+        if self.pending.is_empty() && self.pending_sorted_len == 0 {
             return self.write_vec_run(entries);
         }
-        let sorted = if self.pending_sorted.is_empty() {
-            entries
-        } else {
-            let prev = std::mem::take(&mut self.pending_sorted);
-            merge_sorted_vecs(prev, entries)
-        };
+        let merged = self.collapse_pending_runs();
+        let sorted = if merged.is_empty() { entries } else { merge_sorted_vecs(merged, entries) };
         if self.pending.is_empty() {
             return self.write_vec_run(sorted);
         }
@@ -589,15 +625,18 @@ impl DiscoveryRuns {
 
     fn flush(&mut self) -> Result<()> {
         if self.pending.is_empty() {
-            let sorted = std::mem::take(&mut self.pending_sorted);
+            let sorted = self.collapse_pending_runs();
+            if sorted.is_empty() {
+                return Ok(());
+            }
             return self.write_vec_run(sorted);
         }
-        if self.pending_sorted.is_empty() {
+        if self.pending_sorted_len == 0 {
             let entries = std::mem::take(&mut self.pending);
             return self.write_run(entries.len(), entries);
         }
         let mut map = std::mem::take(&mut self.pending).into_iter().peekable();
-        let mut sorted = std::mem::take(&mut self.pending_sorted).into_iter().peekable();
+        let mut sorted = self.collapse_pending_runs().into_iter().peekable();
         let len = map.len() + sorted.len();
         self.write_run(len, std::iter::from_fn(|| match (map.peek(), sorted.peek()) {
             (Some(a), Some(b)) if a.0 < b.0 => map.next(),
@@ -957,6 +996,77 @@ mod tests {
             .unwrap();
             for ((_, expected), got) in probe.into_iter().zip(found) {
                 assert_eq!(got, expected, "ram={ram}");
+            }
+            drop(runs);
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn narrow_add_run_batches_stay_tiered_and_keep_lookup_parity() {
+        let key = |id: u64| Fp128 {
+            lo: mix64(id.wrapping_mul(2) ^ 0xa076_1d64_78bd_642f),
+            hi: mix64(id.wrapping_mul(3) ^ 0xe703_7ed1_a0b4_28db),
+        };
+        const BATCHES: u64 = 600;
+        const PER_BATCH: u64 = 64;
+        const TOTAL: u64 = BATCHES * PER_BATCH;
+        // both a large budget (hundreds of narrow batches stay in pending_runs) and a tight budget
+        for ram in [64u64 << 20, 1u64 << 20] {
+            let dir = std::env::temp_dir().join(format!(
+                "warpspec-discoveries-narrow-{ram}-{}",
+                std::process::id()
+            ));
+            let mut runs = DiscoveryRuns::new(&Config { dir: dir.clone(), ram }).unwrap();
+            let mut max_pending_runs = 0usize;
+            for b in 0..BATCHES {
+                let mut entries: Vec<_> = (0..PER_BATCH)
+                    .map(|j| {
+                        let id = b * PER_BATCH + j;
+                        (key(id * 2), id)
+                    })
+                    .collect();
+                entries.sort_unstable();
+                runs.add_run(entries).unwrap();
+                max_pending_runs = max_pending_runs.max(runs.pending_runs.len());
+                let counted: usize = runs.pending_runs.iter().map(Vec::len).sum();
+                assert_eq!(runs.pending_sorted_len, counted);
+                // geometric tier invariant: each run strictly exceeds twice its successor
+                for pair in runs.pending_runs.windows(2) {
+                    assert!(pair[0].len() > pair[1].len() * 2);
+                }
+            }
+            assert!(max_pending_runs <= 16, "ram={ram} max_pending_runs={max_pending_runs}");
+            // verify find, find_sorted, and for_each while entries still sit in pending_runs
+            let mut scratch = FindScratch::default();
+            for id in (0..TOTAL).step_by(7) {
+                assert_eq!(runs.find(key(id * 2), &mut scratch).unwrap(), Some(id));
+                assert_eq!(runs.find(key(id * 2 + 1), &mut scratch).unwrap(), None);
+            }
+            let mut probe: Vec<(Fp128, Option<u64>)> = (0..TOTAL)
+                .flat_map(|id| [(key(id * 2), Some(id)), (key(id * 2 + 1), None)])
+                .collect();
+            probe.sort_unstable_by_key(|&(k, _)| k);
+            let keys: Vec<_> = probe.iter().map(|&(k, _)| k).collect();
+            let mut found = vec![None; keys.len()];
+            runs.find_sorted(&keys, &mut scratch, |i, id| {
+                assert_eq!(found[i].replace(id), None);
+            })
+            .unwrap();
+            for ((_, expected), got) in probe.into_iter().zip(found) {
+                assert_eq!(got, expected, "ram={ram}");
+            }
+            let mut visited = Vec::with_capacity(TOTAL as usize);
+            runs.for_each(|e| {
+                visited.push(e);
+                Ok(())
+            })
+            .unwrap();
+            visited.sort_unstable_by_key(|&(_, id)| id);
+            assert_eq!(visited.len(), TOTAL as usize);
+            for (expected, (got_key, got_id)) in (0..TOTAL).zip(visited) {
+                assert_eq!(got_id, expected);
+                assert_eq!(got_key, key(expected * 2));
             }
             drop(runs);
             std::fs::remove_dir(dir).unwrap();

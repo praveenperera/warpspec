@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect};
-use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
+use warpspec_gen::pipeline::core_ir::{
+    Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
+};
 use warpspec_gen::pipeline::lower::init::{
     InitEmission, InitEnd, InitEntry, InitStage, InitStates,
 };
@@ -18,8 +20,8 @@ use warpspec_gen::pipeline::lower::{LowerError, init_states};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
-    compile,
+    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, CoreVal, DeclineReason,
+    EffectGrant, VarRepr, compile,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
 use warpspec_lir::ModelMeta;
@@ -603,20 +605,153 @@ V == x",
     ));
 }
 
+fn collect_set_sources_in_block(block: &Block, out: &mut Vec<SetSource>) {
+    for stmt in &block.stmts {
+        collect_set_sources_in_stmt(stmt, out);
+    }
+}
+
+fn collect_set_sources_in_stmt(stmt: &Stmt, out: &mut Vec<SetSource>) {
+    match stmt {
+        Stmt::Let {
+            def: Def::Expr(CoreExpr::Set(set)),
+            ..
+        } => {
+            out.push(set.source.clone());
+            if let SetSource::Comprehension { body, .. } = &set.source {
+                collect_set_sources_in_block(body, out);
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            collect_set_sources_in_block(then, out);
+            collect_set_sources_in_block(els, out);
+        }
+        Stmt::Fold { body, .. } => collect_set_sources_in_block(body, out),
+        _ => {}
+    }
+}
+
+fn collect_set_sources_in_action(action: &Action, out: &mut Vec<SetSource>) {
+    match action {
+        Action::Do(stmts, rest) => {
+            for stmt in stmts {
+                collect_set_sources_in_stmt(stmt, out);
+            }
+            collect_set_sources_in_action(rest, out);
+        }
+        Action::Choose(branches) => {
+            for branch in branches {
+                collect_set_sources_in_action(branch, out);
+            }
+        }
+        Action::If { then, els, .. } => {
+            collect_set_sources_in_action(then, out);
+            collect_set_sources_in_action(els, out);
+        }
+        Action::ForEach { body, .. } => collect_set_sources_in_action(body, out),
+        Action::Disabled | Action::Raise(_) | Action::Generate { .. } | Action::Found => {}
+    }
+}
+
 #[test]
 fn bitmask_filter_and_subset_folding_preserve_semantics_and_faults() {
-    // multi-word bitmask set (70 elements) with constant filter and SUBSET check
+    // 2-word record bitmask set (70 elements) with constant filter and SUBSET check
     let folded = Case {
         name: "MaskFold",
         body: r"VARIABLE s
-U == 0..69
-Init == s = {0, 65}
-Next == \E x \in {m \in s : m >= 64} :
-            \/ s' = s \cup {x - 64}
-            \/ s' = s \cup {66}
-Inv == s \in SUBSET U",
+M == [id: 0..69]
+Init == s = {[id |-> 0], [id |-> 65]}
+Next == \E x \in {m \in s : m.id >= 64} :
+            \/ s' = s \cup {[id |-> x.id - 64]}
+            \/ s' = s \cup {[id |-> 66]}
+Inv == s \in SUBSET M",
         cfg: "INIT Init\nNEXT Next\nINVARIANT Inv",
     };
+    // assert directly on the specialized CoreProgram that both folds fired
+    {
+        let snap = frozen(&folded);
+        let input = snap
+            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
+            .unwrap();
+        let solved = analyze(&input, CompileOptions::default()).unwrap();
+        let layout = infer_schema(solved).unwrap();
+        assert!(
+            matches!(
+                &layout.plan().schema.vars[0].repr,
+                VarRepr::BitSet { universe, .. } if universe.len() > 64
+            ),
+            "expected multi-word BitSet for s, got {:?}",
+            layout.plan().schema.vars[0].repr
+        );
+        let spec = specialize(layout).unwrap();
+        let mut sources = Vec::new();
+        for slot in &spec.program().next {
+            collect_set_sources_in_action(&slot.body, &mut sources);
+        }
+        assert!(
+            sources.iter().any(|src| matches!(
+                src,
+                SetSource::Combine(SetOp::Intersect, _, CoreVal::Static(_))
+            )),
+            "expected constant Intersect mask in Next, got {sources:?}"
+        );
+        assert!(
+            !sources
+                .iter()
+                .any(|src| matches!(src, SetSource::Comprehension { .. })),
+            "filter comprehension should have folded away: {sources:?}"
+        );
+        let inv = &spec.program().invariants[0].body;
+        assert!(
+            matches!(&inv.end, CoreEnd::Yield(CoreVal::Static(_)))
+                && !inv
+                    .stmts
+                    .iter()
+                    .any(|s| matches!(s, Stmt::Fold { .. } | Stmt::Check { .. })),
+            "s \\in SUBSET M should fold to a static Boolean with no loop or check, got {inv:?}"
+        );
+    }
+    // mixed BitSet + SparseSet integer variables: SparseSet filter must NOT fold to a static
+    // Intersect mask because lower/rep.rs does not give Sort::Int a bitmask universe here
+    let mixed_sparse = Case {
+        name: "MaskMixedSparse",
+        body: r"VARIABLES b, sparse
+Init == b = {0, 1} /\ sparse = {10, 150}
+Next == /\ b' = b \cup {2}
+        /\ \E x \in {m \in sparse : m < 100} :
+               sparse' = IF x < 12 THEN sparse \cup {x + 1} ELSE sparse",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    {
+        let snap = frozen(&mixed_sparse);
+        let input = snap
+            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
+            .unwrap();
+        let solved = analyze(&input, CompileOptions::default()).unwrap();
+        let layout = infer_schema(solved).unwrap();
+        assert!(
+            matches!(layout.plan().schema.vars[0].repr, VarRepr::BitSet { .. }),
+            "expected BitSet for b, got {:?}",
+            layout.plan().schema.vars[0].repr
+        );
+        assert!(
+            matches!(layout.plan().schema.vars[1].repr, VarRepr::SparseSet { .. }),
+            "expected SparseSet for sparse, got {:?}",
+            layout.plan().schema.vars[1].repr
+        );
+        let spec = specialize(layout).unwrap();
+        let mut sources = Vec::new();
+        for slot in &spec.program().next {
+            collect_set_sources_in_action(&slot.body, &mut sources);
+        }
+        assert!(
+            !sources.iter().any(|src| matches!(
+                src,
+                SetSource::Combine(SetOp::Intersect, _, CoreVal::Static(_))
+            )),
+            "SparseSet integer filter must not fold to a static Intersect mask: {sources:?}"
+        );
+    }
     // fault-raising filter predicate: member 0 faults at runtime and must NOT be folded away
     let fault_hit = Case {
         name: "MaskFaultHit",
@@ -633,7 +768,12 @@ Init == s = {1, 2} \/ s = {1}
 Next == s' = {m \in s : 10 \div m > 0}",
         cfg: "INIT Init\nNEXT Next",
     };
-    for (case, expected_exit) in [(&folded, 0), (&fault_hit, 255), (&fault_avoided, 0)] {
+    for (case, expected_exit) in [
+        (&folded, 0),
+        (&mixed_sparse, 0),
+        (&fault_hit, 255),
+        (&fault_avoided, 0),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let spec = write(case, dir.path());
         let mut results = Vec::new();
@@ -714,6 +854,30 @@ Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]
 V == f",
         cfg: "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next",
     };
+    // verify the sorting network fired for `orbits` (no SYMMETRY_IMAGES table) and fell back to
+    // the TLC-ordered inverse-permutation path for `with_view` (emits SYMMETRY_IMAGES)
+    let orbits_pkg = package(&orbits, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    assert!(
+        !orbits_pkg
+            .lir()
+            .unwrap()
+            .module()
+            .consts
+            .iter()
+            .any(|c| c.name == "SYMMETRY_IMAGES"),
+        "expected S_3 sorting network without SYMMETRY_IMAGES table"
+    );
+    let view_pkg = package(&with_view, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    assert!(
+        view_pkg
+            .lir()
+            .unwrap()
+            .module()
+            .consts
+            .iter()
+            .any(|c| c.name == "SYMMETRY_IMAGES"),
+        "expected VIEW + SYMMETRY to use TLC-ordered group loop"
+    );
     for (case, expected_exit, expected_distinct) in [
         (&orbits, 0, Some(10)),
         (&asym_hit, 12, None),

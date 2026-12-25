@@ -44,6 +44,7 @@ use crate::pipeline::core_ir::{
     FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, stmts_need_runtime,
 };
 use crate::pipeline::types::{DeclineReason, VarRepr};
+use warpspec_lir::budget::{NODE_LIMIT, NodeBudget};
 
 /// Most members a register has room for of a set no stored form bounds
 const UNSIZED_ROOM: u32 = 64;
@@ -51,6 +52,10 @@ const UNSIZED_ROOM: u32 = 64;
 /// Largest finite element universe probed to precompute a constant bitmask for a filter or
 /// subset test
 const MASK_UNIVERSE_LIMIT: usize = 512;
+
+/// Isolated node budget for one speculative constant-mask probe so a complex or failing
+/// predicate never burns the enclosing compilation's `NODE_LIMIT`
+const FOLD_TRIAL_LIMIT: u64 = 8_192;
 
 /// The members `x' \in S` assigns, in TLC's order
 pub(super) enum Stream {
@@ -1108,6 +1113,27 @@ impl<'a> Spec<'a> {
         r
     }
 
+    /// Runs a speculative constant-mask probe under an isolated node budget so a declined or
+    /// over-budget probe never consumes the enclosing compilation's `NODE_LIMIT` or inflates its
+    /// unroll counter
+    fn fold_trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        self.charge(1)?;
+        let saved_budget = self.budget;
+        let saved_unrolled = self.unrolled;
+        let mut local = NodeBudget::default();
+        let precharge = NODE_LIMIT.get().saturating_sub(FOLD_TRIAL_LIMIT);
+        let _ = local.charge(precharge);
+        self.budget = local;
+        let res = self.trial(f);
+        self.budget = saved_budget;
+        self.unrolled = saved_unrolled;
+        match res {
+            Ok(v) => Ok(v),
+            Err(Halt::Halted(h)) => Err(Halt::Halted(h)),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+        }
+    }
+
     /// Precomputes a constant intersection mask for `{x \in base : body}` when `base` lowers to a
     /// bitmask over a small finite universe and `body` evaluates purely to a static Boolean for
     /// every possible member of `base`
@@ -1131,7 +1157,7 @@ impl<'a> Spec<'a> {
         let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
             return Ok(None);
         };
-        let kept = self.trial(|s| {
+        let kept = self.fold_trial(|s| {
             let mut kept = Vec::with_capacity(universe.len());
             for x in &universe {
                 s.open();
@@ -1198,8 +1224,13 @@ impl<'a> Spec<'a> {
         let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
             return Ok(None);
         };
-        let decision = self.trial(|s| {
-            let mut kept = Vec::with_capacity(universe.len());
+        let bitmask = self.is_bitmask_set(&sorts::of(left), elem_shape);
+        let decision = self.fold_trial(|s| {
+            let mut kept = if bitmask {
+                Vec::with_capacity(universe.len())
+            } else {
+                Vec::new()
+            };
             let mut all_in = true;
             for x in &universe {
                 s.open();
@@ -1210,8 +1241,17 @@ impl<'a> Spec<'a> {
                 }
                 match res {
                     Ok(v) => match static_bool(&v) {
-                        Some(true) => kept.push(x.clone()),
-                        Some(false) => all_in = false,
+                        Some(true) => {
+                            if bitmask {
+                                kept.push(x.clone());
+                            }
+                        }
+                        Some(false) => {
+                            if !bitmask {
+                                return Ok(None);
+                            }
+                            all_in = false;
+                        }
                         None => return Ok(None),
                     },
                     Err(Halt::Halted(h)) => return Err(Halt::Halted(h)),
@@ -1226,9 +1266,6 @@ impl<'a> Spec<'a> {
         if all_in {
             return Ok(Some(self.bool(true)));
         }
-        if !self.is_bitmask_set(&sorts::of(left), elem_shape) {
-            return Ok(None);
-        }
         let allowed = self.op(self.tree.set(kept), FaultCause::EvalError, id)?;
         let allowed = CoreVal::Static(allowed);
         let unlisted = self.unlisted;
@@ -1237,11 +1274,14 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether a set of `sort` with element shape `elem_shape` lowers to a bitmask (`Rep::Set`
-    /// or `Rep::Mask`) rather than a capacity-bounded member array
+    /// or `Rep::Mask`) rather than a capacity-bounded member array, matching `lower/rep.rs`
     fn is_bitmask_set(&self, sort: &Sort, elem_shape: ShapeId) -> bool {
         let Sort::Set(elem) = sort else {
             return false;
         };
+        if sorts::has_dynamic(elem) {
+            return false;
+        }
         if matches!(**elem, Sort::Bool) {
             return true;
         }
@@ -1250,10 +1290,22 @@ impl<'a> Spec<'a> {
         {
             return true;
         }
+        if matches!(**elem, Sort::Int)
+            && (self.layout.view.is_some()
+                || self
+                    .layout
+                    .schema
+                    .vars
+                    .iter()
+                    .any(|v| repr_lists_integers(&v.sort, &v.repr)))
+        {
+            return false;
+        }
         self.layout
             .schema
             .vars
             .iter()
+            .chain(self.layout.view.iter().flat_map(|v| &v.vars))
             .any(|v| repr_has_bitset(&v.repr, &v.sort, sort))
     }
 
@@ -2304,6 +2356,28 @@ fn ranked_set<'a>(fields: Vec<(warpspec_value::canon::Name, SetVal<'a>)>) -> R<S
         Err(e) => unsupported(format!(
             "a record product whose fields TLC cannot rank: {e:?}"
         )),
+    }
+}
+
+/// Whether `repr` stores any set of integers as a `VarRepr::SparseSet`, mirroring
+/// `lists_integers` in `lower/rep.rs`
+fn repr_lists_integers(sort: &Sort, repr: &VarRepr) -> bool {
+    match (sort, repr) {
+        (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
+            **e == Sort::Int || repr_lists_integers(e, elem)
+        }
+        (Sort::Seq(e), VarRepr::Seq { elem, .. })
+        | (
+            Sort::Function { range: e, .. },
+            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+        ) => repr_lists_integers(e, elem),
+        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+            xs.iter().zip(rs).any(|(s, r)| repr_lists_integers(s, r))
+        }
+        (Sort::Record(fs), VarRepr::Record(rs)) => rs
+            .iter()
+            .any(|(n, r)| fs.get(n).is_some_and(|s| repr_lists_integers(s, r))),
+        _ => false,
     }
 }
 
