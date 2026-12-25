@@ -352,22 +352,27 @@ fn jit_symmetry_liveness_matches_reference_across_threads_fp128_and_spill() {
             "{cfg} interp: {ref_v}"
         );
 
-        let configs: [(&str, &str, &[&str]); 4] = [
-            ("threads=4", "4", &[]),
-            ("fp128", "1", &["--fp128"]),
-            ("threads=4 fp128", "4", &["--fp128"]),
+        let configs: [(&str, &str, &[&str], &str); 4] = [
+            ("threads=4", "4", &[], "narrow"),
+            ("fp128", "1", &["--fp128"], "wide"),
+            ("threads=4 fp128", "4", &["--fp128"], "wide"),
             (
                 "threads=4 spill",
                 "4",
                 &["--spill", spill_arg, "--spill-ram", "0"],
+                "spill",
             ),
         ];
 
-        for (label, threads, extra) in configs {
+        for (label, threads, extra, expected_index_kind) in configs {
             let (r, v) = check_with(spec, cfg, "jit", threads, extra);
             assert_eq!(r.end, Some(want.parts()), "{cfg} ({label}): {v}");
             assert_eq!(r.lasso, reference.lasso, "{cfg} ({label}): {v}");
             assert_eq!(r.back_to, reference.back_to, "{cfg} ({label}): {v}");
+            assert_eq!(
+                v["runner"]["index"]["kind"], expected_index_kind,
+                "{cfg} ({label}): unexpected index kind in {v}"
+            );
             if extra.contains(&"--spill") {
                 assert_eq!(
                     std::fs::read_dir(&spill_dir)

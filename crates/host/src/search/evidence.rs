@@ -13,10 +13,10 @@ use warpspec_abi::wire::claim::{
 use super::Discoveries;
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
-use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, named_check, occurrence, raised_atom};
+use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, check_ordered_walk, named_check, occurrence, raised_atom};
 use super::visited::{IndexStop, Visited};
 use crate::check_order::{AtomOn, AtomRaised};
-use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal};
+use crate::generated::{BuildOutcome, Spec, claim_refusal};
 use crate::liveness::claim::Cycle;
 
 /// The successors `parent` generates after its first `listed`, up to a build that raises, with
@@ -60,14 +60,8 @@ pub(crate) fn later_successors<P: Spec>(
     if let Some(why) = bad {
         bail!("checker error: {why}");
     }
-    match walked {
-        OrderedWalk::Walked(count) if count != u32::MAX && u64::from(count) == built => {}
-        OrderedWalk::Walked(_) | OrderedWalk::Missing => {
-            bail!("checker error: missing original build evidence collecting later successors");
-        }
-        OrderedWalk::Malformed => {
-            bail!("checker error: malformed original build evidence collecting later successors");
-        }
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} collecting later successors");
     }
     let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
     if !keep_all {
@@ -134,6 +128,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut emissions = Vec::new();
+    let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
     let walked = lineage::at_replay_level::<P, _>(level, || {
         P::ordered_builds(state, &mut |b| {
@@ -141,6 +136,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
                 bad = Some("malformed original build evidence");
                 return true;
             }
+            built = built.saturating_add(u64::from(b.copies));
             let Some(action) = meta
                 .tlc_action_ids
                 .get(b.slot as usize)
@@ -177,8 +173,8 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
     if let Some(why) = bad {
         bail!("checker error: {why}");
     }
-    if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-        bail!("checker error: missing original build evidence replaying final row");
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} replaying final row");
     }
     Ok(emissions)
 }
@@ -208,6 +204,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut found: Option<Edge> = None;
+    let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
     let walked = lineage::at_replay_level::<P, _>(level, || {
         P::ordered_builds(from, &mut |b| {
@@ -215,6 +212,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
                 bad = Some("malformed original build evidence");
                 return true;
             }
+            built = built.saturating_add(u64::from(b.copies));
             let Some(action) = meta
                 .tlc_action_ids
                 .get(b.slot as usize)
@@ -254,8 +252,8 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
     if let Some(why) = bad {
         bail!("checker error: {why}");
     }
-    if matches!(walked, OrderedWalk::Missing | OrderedWalk::Malformed) {
-        bail!("checker error: missing original build evidence rebuilding temporal edge");
+    if let Err(why) = check_ordered_walk(walked, built) {
+        bail!("checker error: {why} rebuilding temporal edge");
     }
     if found.is_some() {
         return Ok(found);
@@ -480,7 +478,8 @@ mod tests {
     use super::*;
     use crate::Storage;
     use crate::generated::{
-        GenSink, InitReplay, LiveMeta, ModelCode, OrderedBuild, OverflowAction, SpecMeta,
+        GenSink, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
+        SpecMeta,
     };
     use crate::search::visited::Numbering;
 

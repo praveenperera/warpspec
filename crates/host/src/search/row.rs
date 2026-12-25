@@ -639,13 +639,7 @@ pub(super) fn ordered_row<P: Spec>(
             }
         }
     });
-    let bad = match walked {
-        OrderedWalk::Missing => Some("missing original build evidence"),
-        OrderedWalk::Malformed => Some("malformed original build evidence"),
-        // a saturated count can hide builds the walk never reported
-        OrderedWalk::Walked(count) => (count == u32::MAX || u64::from(count) != built).then_some("missing original build evidence"),
-    };
-    if let Some(why) = bad {
+    if let Err(why) = check_ordered_walk(walked, built) {
         stop = Some(RowStop::Damaged(why));
     }
     // pruned successors count as generated, so only a row with no emission deadlocks
@@ -653,4 +647,18 @@ pub(super) fn ordered_row<P: Spec>(
         stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
     }
     Row { log, visit, inserted: (seen.states.len() - before) as u64, kept, found, stop }
+}
+
+/// Validates the [`OrderedWalk`] returned by `ordered_builds` against `built`, the total copies
+/// passed to the visitor, rejecting missing, malformed, saturated (`u32::MAX`), or truncated walks
+pub(super) fn check_ordered_walk(walked: OrderedWalk, built: u64) -> std::result::Result<(), &'static str> {
+    match walked {
+        OrderedWalk::Missing => Err("missing original build evidence"),
+        OrderedWalk::Malformed => Err("malformed original build evidence"),
+        // a saturated count can hide builds the walk never reported
+        OrderedWalk::Walked(count) if count == u32::MAX || u64::from(count) != built => {
+            Err("missing original build evidence")
+        }
+        OrderedWalk::Walked(_) => Ok(()),
+    }
 }

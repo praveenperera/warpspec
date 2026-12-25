@@ -54,22 +54,25 @@ pub(super) fn eligible(
 
 /// Maximum states a worker claims at a time during a wide level
 const MAX_CHUNK: usize = 256;
-/// Minimum estimated successors (`states * fanout`) to wake the worker pool, matching `span.rs`
+/// Level width at or above which low-fanout levels still parallelize
+const PARALLEL_MIN_ROWS: usize = 512;
+/// Minimum estimated successors (`states * fanout`) to parallelize narrower levels, matching `span.rs`
 const PARALLEL_WORK_MIN: usize = 1 << 11;
 /// Target estimated successors per chunk so dense levels balance cleanly across workers
 const CHUNK_WORK: usize = 1 << 11;
 
-/// Per-chunk row count when a level has enough estimated work to parallelize, or `None` when it
-/// should run serially on the calling thread
+/// Per-chunk row count when a level has enough states or estimated work to parallelize, or
+/// `None` when it should run serially on the calling thread
 fn parallel_chunk_rows(level_len: usize, fanout: usize, workers: usize) -> Option<usize> {
     let fanout = fanout.max(1);
     let work = level_len.saturating_mul(fanout);
-    if workers <= 1 || level_len <= 1 || work < PARALLEL_WORK_MIN {
+    if workers <= 1 || level_len <= 1 || (level_len < PARALLEL_MIN_ROWS && work < PARALLEL_WORK_MIN) {
         return None;
     }
     let by_work = (CHUNK_WORK / fanout).max(1);
     let by_workers = (level_len / workers.saturating_mul(2).max(1)).max(1);
-    Some(by_work.min(by_workers).clamp(1, MAX_CHUNK))
+    let floor = (level_len / workers.saturating_mul(64).max(1)).clamp(1, MAX_CHUNK);
+    Some(by_work.min(by_workers).max(floor).clamp(1, MAX_CHUNK))
 }
 
 /// Completed totals from a passing fast bitmap BFS
@@ -787,6 +790,11 @@ mod tests {
         assert!(400usize.div_ceil(dense_chunk) >= 16, "chunk={dense_chunk}");
         let mid_chunk = parallel_chunk_rows(600, 4, 8).expect("600-row level parallelizes");
         assert!(600usize.div_ceil(mid_chunk) >= 8, "chunk={mid_chunk}");
+        let mid_low_fanout = parallel_chunk_rows(600, 2, 8).expect("600-row fanout=2 level still parallelizes");
+        assert!(600usize.div_ceil(mid_low_fanout) >= 8, "chunk={mid_low_fanout}");
+        let wide_root_chunk = parallel_chunk_rows(1_000_000, 1_000_001, 16)
+            .expect("wide first-step level stays parallel without collapsing to 1-row chunks");
+        assert_eq!(wide_root_chunk, MAX_CHUNK, "wide root must not collapse to 1-row chunks");
         assert_eq!(parallel_chunk_rows(100_000, 2, 8), Some(MAX_CHUNK));
 
         // 100 states per level (< 512) with fanout 50 triggers parallel chunks on workers > 1
