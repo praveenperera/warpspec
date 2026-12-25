@@ -113,6 +113,7 @@ struct SpecOutcome {
     traced_before: bool,
     traced_after: bool,
     pruned_after: bool,
+    arena_unanswered: Option<String>,
     claim: warpspec_abi::wire::claim::ExitClaim,
     report: Result<warpspec_interp::Report, warpspec_interp::Stop>,
 }
@@ -124,6 +125,26 @@ fn run_spec(
     options: warpspec_interp::Options,
     compile_opts: warpspec_gen::pipeline::CompileOptions,
     warm_wscode: bool,
+) -> SpecOutcome {
+    run_spec_with_storage(
+        name,
+        tla,
+        cfg,
+        options,
+        compile_opts,
+        warm_wscode,
+        Default::default(),
+    )
+}
+
+fn run_spec_with_storage(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    options: warpspec_interp::Options,
+    compile_opts: warpspec_gen::pipeline::CompileOptions,
+    warm_wscode: bool,
+    storage: warpspec_host::Storage,
 ) -> SpecOutcome {
     use warpspec_cranelift::{LiveImage, ModelImage, wscode::Artifact};
     use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
@@ -151,7 +172,7 @@ fn run_spec(
                     EffectGrant::Denied,
                 )))
                 .unwrap();
-            let package = pipeline::compile(&input, compile_opts).unwrap();
+            let mut package = pipeline::compile(&input, compile_opts).unwrap();
             let bound = ready.bind_input(&input).unwrap();
             let request = ready.packed_request(&bound, &package).unwrap();
 
@@ -169,9 +190,23 @@ fn run_spec(
             });
             let run = JitRun::with_image(&package, &request, || decoded).unwrap();
             let traced_before = run.model.traced.get().is_some();
-            let (claim, _, _) = run.search_with(&Default::default()).unwrap().into_parts();
+            let mut exit = run.search_with(&storage).unwrap();
             let traced_after = run.model.traced.get().is_some();
             let pruned_after = run.model.pruned.get().is_some();
+            let arena_unanswered = run
+                .model
+                .arena()
+                .and_then(|a| a.unanswered())
+                .map(ToString::to_string);
+            if !matches!(
+                exit.claim().outcome(),
+                warpspec_abi::wire::claim::SearchExit::Stopped(_)
+            ) {
+                package
+                    .install_arena(exit.take_arena().as_deref())
+                    .expect("install run arena");
+            }
+            let (claim, _, _) = exit.into_parts();
 
             let report = ready
                 .bind_packed_claim(
@@ -189,6 +224,7 @@ fn run_spec(
                 traced_before,
                 traced_after,
                 pruned_after,
+                arena_unanswered,
                 claim,
                 report,
             })
@@ -427,6 +463,140 @@ Spec == Init /\\ [][Next]_x
         "unexpected liveness verdict: {:?}",
         report.verdict
     );
+}
+
+#[test]
+fn row_zero_arena_violation_stops_before_later_unanswerable_branch() {
+    use warpspec_interp::Verdict;
+
+    let out = run_spec(
+        "ArenaBranchOrder",
+        "\
+---- MODULE ArenaBranchOrder ----
+EXTENDS Naturals
+VARIABLES s, x
+Init == s = 0..21 /\\ x = {}
+BranchA == x' = {{1}} /\\ s' = s
+BranchB == x' = SUBSET s /\\ s' = s
+BranchC == s' = \"other\" /\\ x' = {}
+Next == BranchA \\/ BranchB \\/ BranchC
+Inv == x # {{1}}
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        Default::default(),
+        Default::default(),
+        false,
+    );
+    assert_eq!(out.arena_unanswered, None);
+    assert!(out.traced_after);
+    let report = out
+        .report
+        .expect("invariant violation must not be lost to later arena branch");
+    assert_eq!(
+        report.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = report.trace.expect("violation trace");
+    let states = trace.json["trace"].as_array().unwrap();
+    assert_eq!(states.len(), 2);
+}
+
+#[test]
+fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
+    use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+    use warpspec_abi::wire::claim::{Search, SearchExit, WalkEnd, WalkRequest};
+    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_interp::{RunConfig, StartupOutcome, Verdict, startup};
+
+    let guard: String = (1..=1500)
+        .map(|k| format!("        /\\ (x * {k} + y) % {} # {}\n", k + 7, k + 5))
+        .collect();
+    let tla = format!(
+        "---- MODULE DeepWorker ----\nEXTENDS Naturals\nVARIABLES x, y\n\
+         Init == x \\in 0..2 /\\ y = 0\nNext ==\n{guard}        \
+         /\\ x' = (x + 1) % 3\n        /\\ y' = (y + x) % 5\n\
+         Small == x + y < 3\n====\n"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n";
+
+    // multi-worker --continue dispatches ordered_builds onto 2 MiB search-N pool threads
+    let cont_opts = warpspec_interp::Options {
+        continue_search: true,
+        workers: 4,
+        ..Default::default()
+    };
+    let storage = warpspec_host::Storage {
+        workers: NonZeroUsize::new(4),
+        ..Default::default()
+    };
+    let cont = run_spec_with_storage(
+        "DeepWorker",
+        &tla,
+        cfg,
+        cont_opts,
+        Default::default(),
+        false,
+        storage.clone(),
+    );
+    assert!(!cont.traced_before);
+    assert!(cont.traced_after);
+    let report = cont.report.expect("deep multi-worker continue report");
+    assert!(
+        matches!(&report.verdict, Verdict::Continued(failures) if !failures.is_empty()),
+        "expected Continued violation, got {:?}",
+        report.verdict
+    );
+
+    // multi-worker --simulate triggers ordered_builds directly from worker threads
+    let dir = tempfile::tempdir().unwrap();
+    let tla_path = dir.path().join("DeepWorker.tla");
+    let cfg_path = dir.path().join("DeepWorker.cfg");
+    std::fs::write(&tla_path, &tla).unwrap();
+    std::fs::write(&cfg_path, cfg).unwrap();
+    startup(
+        &tla_path,
+        &cfg_path,
+        RunConfig::recorded(Default::default(), Default::default()),
+        |out| {
+            let StartupOutcome::Ready(ready) = out else {
+                panic!("expected ready startup");
+            };
+            let snap = ready.snapshot().unwrap().clone();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
+                .unwrap();
+            let package = pipeline::compile(&input, Default::default()).unwrap();
+            let bound = ready.bind_input(&input).unwrap();
+            let mut request = ready.packed_request(&bound, &package).unwrap();
+            request.search = Search::Simulate(WalkRequest {
+                seed: 1,
+                depth: NonZeroU64::new(10).unwrap(),
+                workers: NonZeroU32::new(4).unwrap(),
+                requested: NonZeroU64::new(16).unwrap(),
+                selected_walk: None,
+                actions: 1,
+            });
+            let run = JitRun::new(&package, &request).unwrap();
+            assert!(run.model.traced.get().is_none());
+            let (claim, _, _) = run.search_with(&storage).unwrap().into_parts();
+            assert!(run.model.traced.get().is_some());
+            assert!(
+                matches!(
+                    claim.outcome(),
+                    SearchExit::Simulate(sim) if matches!(sim.end, WalkEnd::Failure { .. })
+                ),
+                "unexpected simulate outcome: {:?}",
+                claim.outcome()
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
 }
 
 #[test]

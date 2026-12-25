@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::Request;
@@ -243,6 +243,43 @@ struct JitModel {
     pruned: OnceLock<Result<Decoder, String>>,
 }
 
+/// Runs `work` on a scoped thread with a large stack so recursive IR walks and Cranelift
+/// compilation never overflow a search worker's default 2 MiB stack, falling back to smaller
+/// stacks or inline execution if virtual address space limits prevent spawning
+fn on_big_stack<T: Send>(name: &str, work: impl FnOnce() -> T + Send) -> T {
+    const STACKS: [usize; 3] = [256 << 20, 64 << 20, 16 << 20];
+    let work = Mutex::new(Some(work));
+    for bytes in STACKS {
+        let spawned = std::thread::scope(|scope| {
+            let work = &work;
+            std::thread::Builder::new()
+                .name(name.into())
+                .stack_size(bytes)
+                .spawn_scoped(scope, move || {
+                    let f = work
+                        .lock()
+                        .expect("on_big_stack lock poisoned")
+                        .take()
+                        .expect("work runs once");
+                    f()
+                })
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                })
+        });
+        if let Ok(result) = spawned {
+            return result;
+        }
+    }
+    let f = work
+        .into_inner()
+        .expect("on_big_stack lock poisoned")
+        .expect("work was never spawned");
+    f()
+}
+
 impl JitModel {
     fn compile(
         m: &VerifiedModule,
@@ -300,13 +337,17 @@ impl JitModel {
 
     fn traced(&self) -> Result<&TracedModel, &warpspec_cranelift::Error> {
         self.traced
-            .get_or_init(|| TracedModel::compile_with(&self.module, &self.hosts))
+            .get_or_init(|| {
+                on_big_stack("traced-compile", || {
+                    TracedModel::compile_with(&self.module, &self.hosts)
+                })
+            })
             .as_ref()
     }
 
     fn pruned(&self) -> Result<&Decoder, &String> {
         self.pruned
-            .get_or_init(|| Decoder::new(self.module.module()))
+            .get_or_init(|| on_big_stack("pruned-decoder", || Decoder::new(self.module.module())))
             .as_ref()
     }
 
@@ -314,10 +355,12 @@ impl JitModel {
         self.hosts.arena.as_deref()
     }
 
-    /// Runs `TraceWalk::Ordered` once through the LIR interpreter for a pure, bounded row so a
-    /// passing parallel BFS check never compiles `TracedModel`. Buffers builds before calling
-    /// `emit` and omits runtime hooks so any effectful, large, or failing evaluation returns
-    /// `None` without side effects and falls back to compiled `TracedModel`
+    /// Runs `TraceWalk::Ordered` once through the LIR interpreter for a pure, bounded,
+    /// non-arena row so a passing parallel BFS check never compiles `TracedModel`. Skips models
+    /// with an interned-value arena or runtime effects (buffering builds past TLC's stopping
+    /// point could permanently taint `arena.unanswered()` or run extra runtime effects), buffers
+    /// builds before calling `emit`, and falls back to compiled `TracedModel` on any limit or
+    /// failure
     ///
     /// # Safety
     /// `emit` and `user` must follow the model ABI's `traced_ordered` contract
@@ -330,6 +373,10 @@ impl JitModel {
         const MAX_INTERP_BUILDS: usize = 1024;
         const INTERP_ORDERED_FUEL: u64 = 1_000_000;
 
+        if self.arena().is_some() || self.module.meta.runtime {
+            return None;
+        }
+
         struct BufferedBuild {
             slot: u32,
             copies: u32,
@@ -338,14 +385,13 @@ impl JitModel {
             state: Vec<u64>,
         }
 
-        struct OrderedSink<'a> {
-            arena: Option<&'a warpspec_cranelift::Arena>,
+        struct OrderedSink {
             builds: Vec<BufferedBuild>,
             overflowed: bool,
             malformed: bool,
         }
 
-        impl interp::Sink for OrderedSink<'_> {
+        impl interp::Sink for OrderedSink {
             fn generated(&mut self) {
                 self.malformed = true;
             }
@@ -361,15 +407,12 @@ impl JitModel {
             fn arena(
                 &mut self,
                 f: ArenaFn,
-                args: &[interp::Value],
+                _: &[interp::Value],
             ) -> Result<interp::Value, interp::Error> {
-                let Some(arena) = self.arena else {
-                    return Err(interp::Error::Malformed(format!(
-                        "gm::{}: the sink keeps no interned-value arena",
-                        f.name()
-                    )));
-                };
-                arena.eval(f, args).map_err(interp::Error::Malformed)
+                Err(interp::Error::Malformed(format!(
+                    "gm::{}: buffered ordered walk declines interned-value arena calls",
+                    f.name()
+                )))
             }
             fn trace(&mut self, ev: WalkEvent<'_>) -> Result<bool, interp::Error> {
                 let WalkEvent::Build {
@@ -398,32 +441,35 @@ impl JitModel {
             }
         }
 
-        let interpreter = interp::Interp::new(self.module.module())
-            .ok()?
-            .with_fuel(INTERP_ORDERED_FUEL);
-        let mut args = [interp::Value::Array(
-            st.iter()
-                .map(|&w| interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
-                .collect(),
-        )];
-        let mut sink = OrderedSink {
-            arena: self.arena(),
-            builds: Vec::new(),
-            overflowed: false,
-            malformed: false,
-        };
-        let ret = interpreter
-            .call(TraceWalk::Ordered.name(), &mut args, Some(&mut sink))
-            .ok()?;
-        if sink.overflowed || sink.malformed {
-            return None;
-        }
-        let interp::Value::Int(warpspec_lir::ir::Int::U32, total) = ret else {
-            return None;
-        };
-        let total = u32::try_from(total).ok()?;
+        let module = self.module.module();
+        let (builds, total) = on_big_stack("ordered-interp", || {
+            let interpreter = interp::Interp::new(module)
+                .ok()?
+                .with_fuel(INTERP_ORDERED_FUEL);
+            let mut args = [interp::Value::Array(
+                st.iter()
+                    .map(|&w| interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
+                    .collect(),
+            )];
+            let mut sink = OrderedSink {
+                builds: Vec::new(),
+                overflowed: false,
+                malformed: false,
+            };
+            let ret = interpreter
+                .call(TraceWalk::Ordered.name(), &mut args, Some(&mut sink))
+                .ok()?;
+            if sink.overflowed || sink.malformed {
+                return None;
+            }
+            let interp::Value::Int(warpspec_lir::ir::Int::U32, total) = ret else {
+                return None;
+            };
+            let total = u32::try_from(total).ok()?;
+            Some((sink.builds, total))
+        })?;
         let mut counted = 0u32;
-        for build in &sink.builds {
+        for build in &builds {
             counted = counted.saturating_add(build.copies);
             let (outcome, code, site) = build.outcome.operands();
             // SAFETY: the ABI's emit contract: cursor and state outlive the call
