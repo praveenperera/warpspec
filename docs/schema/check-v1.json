@@ -127,6 +127,10 @@
           "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither supports the spec, and the check stopped"
         },
         "reason": { "type": "string", "description": "Why it was not checked" },
+        "compile_deadline": {
+          "enum": ["fallback", "retry"],
+          "description": "Present when automatic compilation hit an explicit WARPSPEC_COMPILE_MAX_MS ceiling while tier 0 was running: fallback when tier 0 settled or the live interpreter took over, retry when tier 0 stopped out of reach and CPU compilation retried without a deadline"
+        },
         "seconds": { "$ref": "#/$defs/seconds" }
       }
     },

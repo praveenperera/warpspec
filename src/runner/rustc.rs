@@ -242,7 +242,7 @@ impl Source {
         // deeply nested generated successor code overflows rustc's default stack
         .env("RUST_MIN_STACK", (256u64 << 20).to_string())
         .env("TLA_SWEEP_MODELS", &list);
-        let out = cmd.output().wrap_err("run cargo")?;
+        let out = super::proc::output(&mut cmd).wrap_err("run cargo")?;
         if !out.status.success() {
             bail!(
                 "building the runner failed ({}):\n{}",

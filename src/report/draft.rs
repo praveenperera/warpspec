@@ -272,4 +272,59 @@ mod tests {
         assert_eq!(answered["cpu_backend"], "interp");
         assert!(answered["cache"].is_null(), "{answered}");
     }
+
+    #[test]
+    fn compile_deadline_records_typed_tier0_field_and_gpu_fallback_decline() {
+        use crate::dispatch::eligibility;
+        use crate::report::{CompileDeadline, Outrun};
+
+        let mut output = Output {
+            json: true,
+            request: Some(Invocation {
+                spec: "S.tla".into(),
+                cfg: "S.cfg".into(),
+                mode: "exhaustive",
+                workers: 1,
+                requested: "auto".into(),
+                started: Instant::now(),
+            }),
+            ..Default::default()
+        };
+        output.outrun(
+            Outrun::Promoted("tier-0 limit reached".into()),
+            Instant::now(),
+        );
+        output.compile_deadline(CompileDeadline::Retry);
+        output.decline = Some(eligibility::compile_deadline(eligibility::Platform::Metal));
+        output.start(Path::Compiled(Engine::Jit));
+
+        let report = super::answered(&output, &AnswerKind::Passed, 0, []);
+        assert_eq!(report["tier0"]["outcome"], "promoted", "{report}");
+        assert_eq!(report["tier0"]["compile_deadline"], "retry", "{report}");
+        assert_eq!(report["gpu_ineligible"]["backend"], "metal", "{report}");
+        assert_eq!(
+            report["gpu_ineligible"]["outcome"], "cpu_fallback",
+            "{report}"
+        );
+        assert_eq!(
+            report["gpu_ineligible"]["blockers"][0]["kind"], "mode",
+            "{report}"
+        );
+        assert_eq!(
+            report["gpu_ineligible"]["blockers"][0]["subject"],
+            json!({"kind": "env", "name": "WARPSPEC_COMPILE_MAX_MS"}),
+            "{report}"
+        );
+
+        output.compile_deadline(CompileDeadline::Fallback);
+        output.start(Path::Fallback(
+            "compilation exceeded the automatic time ceiling".into(),
+        ));
+        let fallback = super::answered(&output, &AnswerKind::Passed, 0, []);
+        assert_eq!(fallback["tier0"]["outcome"], "fallback", "{fallback}");
+        assert_eq!(
+            fallback["tier0"]["compile_deadline"], "fallback",
+            "{fallback}"
+        );
+    }
 }

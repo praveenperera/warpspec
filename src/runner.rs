@@ -1,6 +1,6 @@
 //! Admit search evidence. Only the supervisor can turn it into a report.
 use std::fmt;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::marker::PhantomData;
 use std::process::{Child, Command, Output, Stdio};
 
@@ -19,6 +19,8 @@ pub mod jit;
 pub mod native;
 #[path = "runner/pause.rs"]
 mod pause;
+#[path = "proc.rs"]
+pub mod proc;
 #[path = "runner/storage.rs"]
 pub mod storage;
 
@@ -165,6 +167,40 @@ fn finished(mut child: Child, take: Option<TakeLine>) -> std::io::Result<Output>
     })
 }
 
+/// What `group` wrote once it exits, without the stderr lines `take` took; dropping early kills
+/// and reaps the tracked process group
+fn finished_group(mut group: proc::Group, take: Option<TakeLine>) -> std::io::Result<Output> {
+    let Some(take) = take else {
+        return group.wait_with_output();
+    };
+    let stderr = group.take_stderr();
+    // drain stderr on an unscoped thread so an error reading stdout drops `group` immediately
+    // and kills the child instead of waiting for stderr EOF
+    let log = std::thread::spawn(move || {
+        let mut log = Vec::new();
+        let mut lines = BufReader::new(stderr?);
+        let mut line = Vec::new();
+        while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if !take(&String::from_utf8_lossy(&line)) {
+                log.extend_from_slice(&line);
+            }
+            line.clear();
+        }
+        Some(log)
+    });
+    let mut stdout = Vec::new();
+    if let Some(mut out) = group.take_stdout() {
+        out.read_to_end(&mut stdout)?;
+    }
+    let status = group.wait()?;
+    let stderr = log.join().ok().flatten().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Takes a line of a child's stderr as it is written, or leaves it for the child's log
 pub type TakeLine = fn(&str) -> bool;
 
@@ -189,7 +225,7 @@ pub fn child_pausable(
         guard.forward_to(spawned.id());
         finished(spawned, take)?
     } else {
-        finished(command.spawn()?, take)?
+        finished_group(proc::Group::spawn(command)?, take)?
     };
     ensure!(
         output.status.success(),
@@ -265,7 +301,7 @@ pub fn conform_child<T: serde::de::DeserializeOwned>(
             command.arg(flag);
         }
     }
-    let out = command.output()?;
+    let out = proc::output(&mut command)?;
     let report = serde_json::from_slice::<Conformance<T>>(&out.stdout).map_err(|e| {
         color_eyre::eyre::eyre!(
             "invalid conformance report ({e}): {}",

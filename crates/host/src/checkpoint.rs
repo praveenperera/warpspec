@@ -435,6 +435,37 @@ pub(crate) struct Session {
     committed: Option<String>,
     /// `dir/lock`, and `--recover`'s when it is another directory, held for the whole run
     _locks: Vec<File>,
+    /// Restores the caller's SIGINT and SIGTERM handlers when the session ends
+    _signals: SignalHandlers,
+}
+
+/// Previous SIGINT and SIGTERM dispositions saved while a checkpointing session runs,
+/// restored on drop so later in-process work keeps the caller's signal handling
+struct SignalHandlers {
+    #[cfg(unix)]
+    saved: [(libc::c_int, Option<libc::sigaction>); 2],
+}
+
+impl Drop for SignalHandlers {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (sig, old) in &self.saved {
+            if let Some(old) = old {
+                // SAFETY: `old` is a disposition returned by `sigaction`
+                unsafe {
+                    libc::sigaction(*sig, old, std::ptr::null_mut());
+                }
+            }
+        }
+        #[cfg(windows)]
+        // SAFETY: removes the handler installed by `install_handlers`
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 0);
+        }
+        // clear PAUSE after restoring handlers so a signal delivered during restore cannot
+        // leave PAUSE set for a later session
+        PAUSE.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Set by SIGINT or SIGTERM: pause at the next level boundary
@@ -458,18 +489,20 @@ extern "C" fn on_signal(sig: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn install_handlers() {
+fn install_handlers() -> SignalHandlers {
     PAUSE.store(false, Ordering::SeqCst);
-    for sig in [libc::SIGINT, libc::SIGTERM] {
+    let saved = [libc::SIGINT, libc::SIGTERM].map(|sig| {
         // SAFETY: the handler only touches an atomic and calls write/_exit, all async-signal-safe
         unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
             let mut act: libc::sigaction = std::mem::zeroed();
             act.sa_sigaction = on_signal as *const () as libc::sighandler_t;
             act.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut act.sa_mask);
-            libc::sigaction(sig, &act, std::ptr::null_mut());
+            let prev = (libc::sigaction(sig, &act, &mut old) == 0).then_some(old);
+            (sig, prev)
         }
-    }
+    });
     // unblock signals the parent held across exec so a startup pause delivers to on_signal now
     // SAFETY: sigemptyset, sigaddset and sigprocmask only touch the stack-local sigset_t
     unsafe {
@@ -479,6 +512,7 @@ fn install_handlers() {
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     }
+    SignalHandlers { saved }
 }
 
 #[cfg(windows)]
@@ -497,14 +531,18 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
 }
 
 #[cfg(windows)]
-fn install_handlers() {
+fn install_handlers() -> SignalHandlers {
     PAUSE.store(false, Ordering::SeqCst);
     // SAFETY: the handler only touches an atomic or exits the process
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    SignalHandlers {}
 }
 
 #[cfg(not(any(unix, windows)))]
-fn install_handlers() {}
+fn install_handlers() -> SignalHandlers {
+    PAUSE.store(false, Ordering::SeqCst);
+    SignalHandlers {}
+}
 
 /// Syncs a directory's entries to disk, so a rename or a new entry in it outlives a crash; on
 /// Windows `rename` writes through instead
@@ -807,8 +845,9 @@ impl Session {
         let report_dir = path(&dir)?;
         let recovered_from = args.recover.as_deref().map(path).transpose()?;
 
-        // a signal from here on pauses at the first level boundary rather than ending the run
-        install_handlers();
+        // a signal from here on pauses at the first level boundary rather than ending the run;
+        // dropping the guard restores the caller's handlers on early error or when the session ends
+        let signals = install_handlers();
         let flag = if args.checkpoint.is_some() { "--checkpoint" } else { "--recover" };
         // the locks come first, so no other run saves into a checkpoint while this one reads it
         let mut locks = vec![lock(&dir, flag)?];
@@ -864,6 +903,7 @@ impl Session {
             resume,
             committed,
             _locks: locks,
+            _signals: signals,
         }))
     }
 
@@ -1332,5 +1372,80 @@ mod tests {
         assert!(format!("{err:#}").contains("resume with --fp128"), "{err:#}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping the checkpoint signal guard restores the prior SIGINT and SIGTERM handlers and
+    /// clears `PAUSE`, including when `Session::open` fails before returning a session
+    #[cfg(unix)]
+    #[test]
+    fn dropping_signal_handlers_restores_prior_dispositions_and_clears_pause() {
+        extern "C" fn sentinel(_: libc::c_int) {}
+
+        struct Restore([(libc::c_int, libc::sigaction); 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (sig, old) in &self.0 {
+                    // SAFETY: `old` is a disposition returned by `sigaction`
+                    unsafe {
+                        libc::sigaction(*sig, old, std::ptr::null_mut());
+                    }
+                }
+                PAUSE.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let current_handler = |sig: libc::c_int| -> libc::sighandler_t {
+            // SAFETY: querying sigaction with a null new action reads the current disposition
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
+                cur.sa_sigaction
+            }
+        };
+
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let sentinel_addr = sentinel as *const () as libc::sighandler_t;
+        let on_signal_addr = on_signal as *const () as libc::sighandler_t;
+        let saved = [libc::SIGINT, libc::SIGTERM].map(|sig| {
+            // SAFETY: installs an empty async-signal-safe sentinel handler and saves the old one
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = sentinel_addr;
+                act.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut act.sa_mask);
+                assert_eq!(libc::sigaction(sig, &act, &mut old), 0);
+                (sig, old)
+            }
+        });
+        let _restore = Restore(saved);
+
+        let guard = install_handlers();
+        assert_eq!(current_handler(libc::SIGINT), on_signal_addr);
+        assert_eq!(current_handler(libc::SIGTERM), on_signal_addr);
+        assert!(!PAUSE.load(Ordering::SeqCst));
+        // SAFETY: SIGTERM is handled by `on_signal`, which only sets `PAUSE` and returns
+        unsafe {
+            assert_eq!(libc::raise(libc::SIGTERM), 0);
+        }
+        assert!(PAUSE.load(Ordering::SeqCst));
+
+        drop(guard);
+        assert!(!PAUSE.load(Ordering::SeqCst));
+        assert_eq!(current_handler(libc::SIGINT), sentinel_addr);
+        assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
+
+        #[cfg(warpspec_repo_models)]
+        {
+            type P = crate::generated::trace_diehard::Params;
+            let dir = std::env::temp_dir().join(format!("warpspec-ck-sig-err-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let args = CheckpointArgs { recover: Some(dir.clone()), ..Default::default() };
+            assert!(Session::open::<P>(&args, true, false).is_err());
+            assert!(!PAUSE.load(Ordering::SeqCst));
+            assert_eq!(current_handler(libc::SIGINT), sentinel_addr);
+            assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

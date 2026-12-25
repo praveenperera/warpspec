@@ -743,3 +743,61 @@ fn lazy_traced_compile_error_never_panics_or_passes_silently() {
     );
     assert_eq!(calls, 0);
 }
+
+#[test]
+fn lazy_trace_compile_error_surfaces_from_search_with() {
+    use warpspec_gen::pipeline::{
+        self, CompileOptions, CompileRequest, CompileTarget, EffectGrant,
+    };
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
+
+    assert!(stack_budget_for(Some(16 << 20)) > interp::STACK_BUDGET);
+    assert_eq!(stack_budget_for(None), interp::STACK_BUDGET);
+
+    let dir = tempfile::tempdir().unwrap();
+    let tla_path = dir.path().join("FailTrace.tla");
+    let cfg_path = dir.path().join("FailTrace.cfg");
+    std::fs::write(
+        &tla_path,
+        "---- MODULE FailTrace ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 2\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_path, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+    startup(
+        &tla_path,
+        &cfg_path,
+        RunConfig::recorded(Options::default(), Default::default()),
+        |out| {
+            let StartupOutcome::Ready(ready) = out else {
+                panic!("expected ready run");
+            };
+            let snap = ready.snapshot().unwrap().clone();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
+                .unwrap();
+            let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+            let bound = ready.bind_input(&input).unwrap();
+            let request = ready.packed_request(&bound, &package).unwrap();
+            let run = JitRun::new(&package, &request).unwrap();
+            let _ = run.model.traced.set(Err(warpspec_cranelift::Error {
+                item: "traced_ordered".into(),
+                reason: "synthetic trace compile failure".into(),
+            }));
+            let err = run
+                .search_with(&Default::default())
+                .expect_err("lazy trace compile error must surface from search_with");
+            match err {
+                JitError::Compile(compile_err) => {
+                    assert_eq!(compile_err.item, "traced_ordered");
+                    assert_eq!(compile_err.reason, "synthetic trace compile failure");
+                }
+                other => panic!("expected JitError::Compile, got {other:?}"),
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}

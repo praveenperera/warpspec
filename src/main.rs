@@ -12,11 +12,11 @@ mod install;
 mod java;
 mod jvm;
 mod pcal;
-mod proc;
 mod progress;
 mod report;
 mod request;
 pub mod runner;
+pub(crate) use runner::proc;
 mod sany;
 mod sany_xml;
 mod tlc;
@@ -26,6 +26,7 @@ use request::Cmd;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    proc::install_signal_handlers();
     let cmd = match request::parse() {
         Ok(cmd) => cmd,
         Err(code) => return code,

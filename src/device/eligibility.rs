@@ -30,7 +30,7 @@ use warpspec_lir::{
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Platform {
+pub(crate) enum Platform {
     Metal,
     Cuda,
 }
@@ -465,6 +465,16 @@ pub(super) fn live_spill() -> Blocker {
         .about(SubjectKind::Env, "WARPSPEC_LIVE_SPILL_RAM")
 }
 
+pub(crate) fn compile_deadline(backend: Platform) -> Decline {
+    Decline {
+        backend,
+        outcome: Outcome::CpuFallback,
+        blockers: [cpu_blocker(Kind::Mode, super::COMPILE_DEADLINE_REASON)
+            .about(SubjectKind::Env, "WARPSPEC_COMPILE_MAX_MS")],
+        stage: Stage::Run,
+    }
+}
+
 fn compiled<T>(
     input: &CompilerInput<'_>,
     opts: CompileOptions,
@@ -598,7 +608,7 @@ pub(super) fn dispatch(
                     "forced GPU compilation stopped on a deadline".into(),
                 ));
             }
-            deadline_from_gpu(ready, plan, opts, engines, output)
+            deadline_from_gpu(ready, backend, plan, opts, engines, output)
         }
         other => settle_attempt(
             other,

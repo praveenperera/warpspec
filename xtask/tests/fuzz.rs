@@ -250,7 +250,8 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(refused.exit_code(), adapter::EXIT_REFUSED);
     assert!(!refused.render().contains("states found"));
 
-    // every backend packs this sequence, whose successor is built through a 102-element one
+    // the compiled backend caps function domains at 64 keys, so automatic selection answers
+    // on the interpreter while an explicit compiler request refuses cleanly
     let encoding = check("specs", "Encoding");
     assert_eq!(
         encoding,
@@ -273,29 +274,26 @@ fn adapter_gives_tlc_verdicts() {
             .unwrap();
         Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code())
     };
-    assert_eq!(forced("Encoding"), encoding);
-
-    // the compiled search checks no action property. Automatic selection answers with the
-    // interpreter, but an explicit compiler request must refuse rather than quietly interpret
-    assert_eq!(
-        check("specs", "Forced"),
-        Outcome::Passed {
-            generated: 4,
-            distinct: 4
-        }
-    );
-    let stopped = forced("Forced");
+    let encoding_forced = forced("Encoding");
     assert!(
         matches!(
-            stopped,
+            encoding_forced,
             Outcome::Refused {
                 reason: Refusal::Unsupported,
                 ref message
-            } if message.contains("action property Rises")
+            } if message.contains("more than 64 values of one kind")
         ),
-        "{stopped:?}"
+        "{encoding_forced:?}"
     );
-    assert_eq!(stopped.exit_code(), adapter::EXIT_REFUSED);
+    assert_eq!(encoding_forced.exit_code(), adapter::EXIT_REFUSED);
+
+    // action properties now compile on JIT as well as running on automatic selection
+    let forced_prop = Outcome::Passed {
+        generated: 4,
+        distinct: 4,
+    };
+    assert_eq!(check("specs", "Forced"), forced_prop);
+    assert_eq!(forced("Forced"), forced_prop);
 
     // TLC finds Inv violated in the initial state; warpspec once tightened x's range to Inv's
     // bound and stopped on Init's own value, which the adapter files as an encoding stop

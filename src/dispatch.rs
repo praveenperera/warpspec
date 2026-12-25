@@ -376,7 +376,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         r.options.workers = 1;
     }
     // snapshot the pre-startup source digest at most once and share it between the cache and
-    // tier 0's probe; --cpu-backend interp and disabled caches never parse sources up front
+    // tier 0's probe; paths that neither probe nor key cached code skip parsing sources up front
     let cache_wants_digest = crate::cache::Store::wants_digest(&r);
     let probed = !matches!(r.mode, Mode::Walk(_)) && plan.probed(&r);
     let probe_wants_digest = tier0::Race::wants_probe(&r, probed);
@@ -694,6 +694,7 @@ fn initial_only(
 /// and retries CPU compilation with no deadline when the probe stopped out of reach
 fn deadline_from_gpu(
     ready: ReadyRun<'_, LiveEffects>,
+    backend: eligibility::Platform,
     plan: &Plan,
     opts: CompileOptions,
     mut engines: Engines<'_>,
@@ -703,11 +704,18 @@ fn deadline_from_gpu(
         .tier0
         .wait_after_deadline(COMPILE_DEADLINE_REASON, output)
     {
-        tier0::DeadlineOutcome::Settled(settled) => settled,
+        tier0::DeadlineOutcome::Settled(settled) => {
+            output.compile_deadline(report::CompileDeadline::Fallback);
+            settled
+        }
         tier0::DeadlineOutcome::FallbackToInterp => {
+            output.compile_deadline(report::CompileDeadline::Fallback);
+            output.decline = Some(eligibility::compile_deadline(backend));
             interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output)
         }
         tier0::DeadlineOutcome::RetryCompiled => {
+            output.compile_deadline(report::CompileDeadline::Retry);
+            output.decline = Some(eligibility::compile_deadline(backend));
             engines.compile_deadline = None;
             execute(ready, Cpu::Auto, plan, opts, engines, output)
         }
@@ -805,11 +813,16 @@ fn execute(
     }
     if matches!(compiled, Err(ControlledError::Halted(Halt::Deadline))) {
         match tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
-            tier0::DeadlineOutcome::Settled(settled) => return settled,
+            tier0::DeadlineOutcome::Settled(settled) => {
+                output.compile_deadline(report::CompileDeadline::Fallback);
+                return settled;
+            }
             tier0::DeadlineOutcome::FallbackToInterp => {
+                output.compile_deadline(report::CompileDeadline::Fallback);
                 return interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output);
             }
             tier0::DeadlineOutcome::RetryCompiled => {
+                output.compile_deadline(report::CompileDeadline::Retry);
                 generating = Instant::now();
                 compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
             }

@@ -137,3 +137,126 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         Run::Failed(_)
     ));
 }
+
+#[test]
+fn gpu_compile_deadline_fallback_to_interp_records_decline_and_deadline() {
+    use clap::Parser;
+
+    const CHILD: &str = "WARPSPEC_TEST_GPU_DEADLINE_FALLBACK";
+    if std::env::var_os(CHILD).is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("PrintNext.tla");
+        let config = spec.with_extension("cfg");
+        fs::write(
+            &spec,
+            r#"
+---- MODULE PrintNext ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ PrintT("step") /\ x' = x + 1
+====
+"#,
+        )
+        .unwrap();
+        fs::write(&config, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+        let cli = crate::request::Cli::try_parse_from([
+            "warpspec",
+            "check",
+            spec.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let crate::request::Cmd::Check(args) = cli.cmd else {
+            panic!("expected check command")
+        };
+        let req = args.try_into_request().unwrap();
+        let initial_digest =
+            crate::cache::key::Sources::read_rereadable(&req.spec, &req.cfg, &req.options)
+                .ok()
+                .map(|sources| sources.digest());
+        let effects = CheckEffects::new().unwrap();
+        let mut race = tier0::Race::begin(&req, true, initial_digest, &effects);
+        let mut output = report::Output::new(&req);
+        let mut startup_prints = Vec::new();
+        let run = interp::startup(
+            &req.spec,
+            &req.cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: tier0::search_limits(),
+                options: req.options,
+            },
+            |out| {
+                let StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search")
+                };
+                startup_prints = ready.startup_prints().into_values();
+                let engines = Engines {
+                    cache: None,
+                    tier0: &mut race,
+                    compile_deadline: None,
+                    cpu_key: CacheKey::Uncomputed,
+                };
+                deadline_from_gpu(
+                    ready,
+                    eligibility::Platform::Metal,
+                    &Plan::default(),
+                    CompileOptions::default(),
+                    engines,
+                    &mut output,
+                )
+            },
+        );
+        let code = output.show(run, startup_prints, &effects);
+        assert_eq!(code, ExitCode::SUCCESS);
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dispatch::tests::gpu_compile_deadline_fallback_to_interp_records_decline_and_deadline",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env_remove(tier0::ENV)
+        .env_remove(tier0::ENV_RACE)
+        .env_remove(tier0::ENV_MAX_MS)
+        .env_remove(tier0::ENV_MAX_STATES)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let start = text.find('{').expect("a JSON report");
+    let report: serde_json::Value = serde_json::Deserializer::from_str(&text[start..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["result"], "ok", "{report}");
+    assert_eq!(report["backend"], "cpu", "{report}");
+    assert_eq!(report["cpu_backend"], "interp", "{report}");
+    assert_eq!(report["gpu_ineligible"]["backend"], "metal", "{report}");
+    assert_eq!(
+        report["gpu_ineligible"]["outcome"], "cpu_fallback",
+        "{report}"
+    );
+    assert_eq!(
+        report["gpu_ineligible"]["blockers"][0]["reason"], COMPILE_DEADLINE_REASON,
+        "{report}"
+    );
+    assert_eq!(report["tier0"]["outcome"], "fallback", "{report}");
+    assert_eq!(report["tier0"]["compile_deadline"], "fallback", "{report}");
+    assert_eq!(
+        report["prints"],
+        serde_json::json!(["\"step\""]),
+        "{report}"
+    );
+}

@@ -212,7 +212,6 @@ const RULES: &[(&str, &[&str])] = &[
             "successor_order",
         ],
     ),
-    ("crates/gen/src/pipeline/analysis/transfer", &["cbor"]),
     (
         "crates/gen/src/pipeline/analysis/callgraph",
         &[
@@ -252,7 +251,7 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "crates/gen/src/pipeline/analysis/rules",
+        "crates/gen/src/pipeline/analysis/shape",
         &[
             "fresh_constants",
             "argument_order",
@@ -286,7 +285,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["fingerprint", "lazy_fingerprint", "view"],
     ),
     (
-        "crates/gen/src/pipeline/analysis/solve",
+        "crates/gen/src/pipeline/analysis/infer",
         &["level_bounds", "possible_dump"],
     ),
     ("crates/gen/src/lib", &["let_effects"]),
@@ -978,17 +977,16 @@ mod tests {
             ("crates/sema/src/overrides.rs", "overrides"),
             ("crates/sema/src/let_instance.rs", "let_instance_params"),
             ("crates/sema/src/liveness.rs", "temporal_shape"),
-            ("crates/gen/src/pipeline/analysis/transfer.rs", "cbor"),
             ("crates/tlc-value/src/cbor.rs", "cbor"),
             ("crates/tlc-value/src/cbor/runtime.rs", "cbor"),
             ("crates/tableau/src/product.rs", "liveness_atoms"),
             ("crates/gen/src/pipeline/mod.rs", "let_effects"),
             (
-                "crates/gen/src/pipeline/analysis/rules.rs",
+                "crates/gen/src/pipeline/analysis/shape.rs",
                 "lazy_filter_errors",
             ),
-            ("crates/gen/src/pipeline/analysis/rules.rs", "lazy_apply"),
-            ("crates/gen/src/pipeline/analysis/rules.rs", "hostile_text"),
+            ("crates/gen/src/pipeline/analysis/shape.rs", "lazy_apply"),
+            ("crates/gen/src/pipeline/analysis/shape.rs", "hostile_text"),
             ("crates/sema/src/order.rs", "hostile_text"),
             ("crates/gen/src/lib.rs", "let_effects"),
             (
@@ -1325,7 +1323,7 @@ mod tests {
         assert!(binding.contains("overrides"), "{binding:?}");
 
         let analysis = inventory
-            .select([Change::Present("crates/gen/src/pipeline/analysis/solve.rs")])
+            .select([Change::Present("crates/gen/src/pipeline/analysis/infer.rs")])
             .unwrap();
         assert!(analysis.contains("pruned_invariant"), "{analysis:?}");
         assert!(analysis.contains("runtime_effects"), "{analysis:?}");

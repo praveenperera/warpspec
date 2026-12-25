@@ -101,6 +101,7 @@ fn select(current: usize, next: usize) {
 }
 
 extern "C" fn stopped(signal: libc::c_int) {
+    crate::proc::kill_running_groups();
     write();
     // SAFETY: raise is async-signal-safe. SA_RESETHAND restored the default disposition, and
     // the signal it raises is delivered once this handler returns
