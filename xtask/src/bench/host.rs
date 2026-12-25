@@ -308,11 +308,6 @@ impl IdleGate {
         Ok(self.evaluate(LoadAvg::read()?))
     }
 
-    /// Whether the box is idle now
-    pub fn is_idle(&self) -> Result<bool> {
-        Ok(self.sample()?.idle)
-    }
-
     /// Checks immediately, then sleeps `poll` up to `attempts` times while the box is busy,
     /// returning the final load reading
     pub fn wait_until_idle(&self, attempts: u32, poll: Duration) -> Result<LoadSample> {

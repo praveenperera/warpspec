@@ -1677,6 +1677,75 @@ pub fn check_host_idle(
     }
 }
 
+/// Tracks post-stage host load readings against each stage's `2 + threads` threshold, keeping
+/// the reading with the worst margin (`load.one - max_load`) across the run
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunLoadTracker {
+    worst: Option<LoadSample>,
+}
+
+impl RunLoadTracker {
+    /// Creates an empty load tracker
+    pub fn new() -> Self {
+        Self { worst: None }
+    }
+
+    /// Records a stage reading, keeping whichever has the higher margin `load.one - max_load`
+    pub fn observe(&mut self, sample: LoadSample) {
+        let replace = match &self.worst {
+            None => true,
+            Some(cur) => (sample.load.one - sample.max_load) > (cur.load.one - cur.max_load),
+        };
+        if replace {
+            self.worst = Some(sample);
+        }
+    }
+
+    /// The worst stage reading recorded so far
+    pub fn worst(&self) -> Option<&LoadSample> {
+        self.worst.as_ref()
+    }
+}
+
+/// Completes a run after all cases finished, reporting both case failures and busy-host refusals
+pub fn finish_after_run(
+    failed: usize,
+    gate: bool,
+    before: &LoadSample,
+    after: &LoadSample,
+    after_decision: HostIdleDecision,
+) -> Result<()> {
+    match after_decision {
+        HostIdleDecision::Idle => finish(failed, gate),
+        HostIdleDecision::BusyAllowed {
+            load_one, max_load, ..
+        } => {
+            println!(
+                "warning: host load spiked during the run: 1-minute load {load_one:.2} >= {max_load:.2} (worst post-stage load: {})",
+                after.load.three_text()
+            );
+            finish(failed, gate)
+        }
+        HostIdleDecision::RefuseGate {
+            load_one, max_load, ..
+        } => {
+            if failed > 0 {
+                bail!(
+                    "refusing --gate verdict: {failed} case failure(s) occurred and host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                    before.load.three_text(),
+                    after.load.three_text()
+                );
+            }
+
+            bail!(
+                "refusing --gate verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                before.load.three_text(),
+                after.load.three_text()
+            );
+        }
+    }
+}
+
 /// A resolved comparison, ready to run
 struct CliBench {
     baseline: PinnedRelease,
@@ -1690,8 +1759,13 @@ struct CliBench {
     work: PathBuf,
 }
 
-/// Compares the candidate with the baseline on each case
+/// Compares the candidate with the baseline on each case using [`IdleGate::LOAD_UNDER_2`]
 pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
+    run_with_idle_gate(root, args, IdleGate::LOAD_UNDER_2)
+}
+
+/// Compares the candidate with the baseline on each case against `pre_gate`
+pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGate) -> Result<()> {
     let file = args.cases_file.unwrap_or_else(|| root.join(CASES));
     let cases = CaseSet::load(root.path(), &file)?.select(&args.cases, args.quick)?;
     let out = root.join("target/bench-cli");
@@ -1711,15 +1785,43 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
         work: scratch.path().to_path_buf(),
     };
 
-    let max_threads = *bench
-        .threads
-        .last()
-        .ok_or_else(|| eyre!("no thread counts"))?;
+    let candidate_sha256 = Digest::of_file(&bench.candidate)?;
     let poll = Duration::from_secs(10);
     let attempts = u32::try_from(args.idle_wait.div_ceil(poll.as_secs()))?;
-    let pre_gate = IdleGate::LOAD_UNDER_2;
-    let post_gate = pre_gate.allowing_threads(max_threads);
     let before = pre_gate.wait_until_idle(attempts, poll)?;
+    let write_report = |after: Option<&LoadSample>,
+                        busy_host_refused: bool,
+                        failed: usize,
+                        rows: &[serde_json::Value]|
+     -> Result<()> {
+        let host_idle = before.idle && after.is_none_or(|a| a.idle);
+        let report = json!({
+            "schema_version": 1,
+            "date": host::chicago_date("%F %I:%M %p CT")?,
+            "host": host::hostname()?,
+            "baseline": {"tag": bench.baseline.tag.to_string(), "sha256": bench.baseline.sha256},
+            "candidate": {"path": bench.candidate, "sha256": candidate_sha256},
+            "idle": host_idle,
+            "idle_before": before.idle,
+            "idle_after": after.map(|a| a.idle),
+            "load": before.load.three_text(),
+            "load_before": before.load.three_text(),
+            "load_after": after.map(|a| a.load.three_text()),
+            "max_load_before": before.max_load,
+            "max_load_after": after.map(|a| a.max_load),
+            "busy_host_refused": busy_host_refused,
+            "threads": bench.threads,
+            "rounds": bench.rounds,
+            "cold_rounds": bench.cold_rounds,
+            "limits": args.limits,
+            "gate_passed": failed == 0 && !busy_host_refused,
+            "cases": rows,
+        });
+        write_json(&json_out, &report)?;
+        println!("measurements: {}", json_out.display());
+        Ok(())
+    };
+
     match check_host_idle(BusyPhase::BeforeRun, &before, args.gate, args.allow_busy) {
         HostIdleDecision::Idle => {
             println!(
@@ -1747,6 +1849,7 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
         HostIdleDecision::RefuseGate {
             load_one, max_load, ..
         } => {
+            write_report(None, true, 0, &[])?;
             bail!(
                 "refusing --gate on a busy host before starting: 1-minute load {load_one:.2} >= {max_load:.2} (load {}; waited up to {} s); re-run on an idle host or pass --allow-busy for debugging",
                 before.load.three_text(),
@@ -1757,9 +1860,10 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
 
     let mut rows = Vec::new();
     let mut failed = 0;
+    let mut run_load = RunLoadTracker::new();
     for case in &cases {
         let outcome = bench
-            .compare(case)
+            .compare(case, pre_gate, &mut run_load)
             .wrap_err_with(|| format!("case {}", case.name))?;
         let failures = judge(case, &outcome, &args.limits);
         print_case(case, &outcome, &failures);
@@ -1767,56 +1871,14 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
         rows.push(json!({"case": case.name.as_str(), "outcome": outcome, "failures": failures}));
     }
 
-    let after = post_gate.sample()?;
+    let after = run_load
+        .worst()
+        .cloned()
+        .ok_or_else(|| eyre!("no post-stage load samples were recorded"))?;
     let after_decision = check_host_idle(BusyPhase::AfterRun, &after, args.gate, args.allow_busy);
     let busy_host_refused = matches!(after_decision, HostIdleDecision::RefuseGate { .. });
-    let host_idle = before.idle && after.idle;
-
-    let report = json!({
-        "schema_version": 1,
-        "date": host::chicago_date("%F %I:%M %p CT")?,
-        "host": host::hostname()?,
-        "baseline": {"tag": bench.baseline.tag.to_string(), "sha256": bench.baseline.sha256},
-        "candidate": {"path": bench.candidate, "sha256": Digest::of_file(&bench.candidate)?},
-        "idle": host_idle,
-        "idle_before": before.idle,
-        "idle_after": after.idle,
-        "load": before.load.three_text(),
-        "load_before": before.load.three_text(),
-        "load_after": after.load.three_text(),
-        "idle_threshold_before": pre_gate.max_load,
-        "idle_threshold_after": post_gate.max_load,
-        "busy_host_refused": busy_host_refused,
-        "threads": bench.threads,
-        "rounds": bench.rounds,
-        "cold_rounds": bench.cold_rounds,
-        "limits": args.limits,
-        "gate_passed": failed == 0 && !busy_host_refused,
-        "cases": rows,
-    });
-    write_json(&json_out, &report)?;
-    println!("measurements: {}", json_out.display());
-    match after_decision {
-        HostIdleDecision::Idle => finish(failed, args.gate),
-        HostIdleDecision::BusyAllowed {
-            load_one, max_load, ..
-        } => {
-            println!(
-                "warning: host load spiked during the run: 1-minute load {load_one:.2} >= {max_load:.2} (load after: {})",
-                after.load.three_text()
-            );
-            finish(failed, args.gate)
-        }
-        HostIdleDecision::RefuseGate {
-            load_one, max_load, ..
-        } => {
-            bail!(
-                "refusing --gate verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
-                before.load.three_text(),
-                after.load.three_text()
-            );
-        }
-    }
+    write_report(Some(&after), busy_host_refused, failed, &rows)?;
+    finish_after_run(failed, args.gate, &before, &after, after_decision)
 }
 
 fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
@@ -1839,7 +1901,12 @@ fn finish(failed: usize, gate: bool) -> Result<()> {
 }
 
 impl CliBench {
-    fn compare(&self, case: &Case) -> Result<Comparison> {
+    fn compare(
+        &self,
+        case: &Case,
+        pre_gate: IdleGate,
+        run_load: &mut RunLoadTracker,
+    ) -> Result<Comparison> {
         let dir = self.work.join(case.name.as_str());
         fs::create_dir_all(&dir)?;
         let most = *self
@@ -1857,7 +1924,10 @@ impl CliBench {
                 candidate: dir.join(format!("candidate-{round}")),
             };
             match self.round(case, round, most, &caches)? {
-                ControlFlow::Break(outcome) => return Ok(outcome),
+                ControlFlow::Break(outcome) => {
+                    run_load.observe(pre_gate.allowing_threads(most).sample()?);
+                    return Ok(outcome);
+                }
                 ControlFlow::Continue(runs) => {
                     for run in [&runs.baseline, &runs.candidate] {
                         ensure!(
@@ -1870,6 +1940,7 @@ impl CliBench {
                 }
             }
         }
+        run_load.observe(pre_gate.allowing_threads(most).sample()?);
 
         // the last cold round left each binary's cache warm
         let mut warm = Vec::new();
@@ -1877,11 +1948,15 @@ impl CliBench {
             let mut runs = Vec::new();
             for round in 0..self.rounds.get() {
                 match self.round(case, round, threads, &caches)? {
-                    ControlFlow::Break(outcome) => return Ok(outcome),
+                    ControlFlow::Break(outcome) => {
+                        run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+                        return Ok(outcome);
+                    }
                     ControlFlow::Continue(pair) => runs.push(pair),
                 }
             }
 
+            run_load.observe(pre_gate.allowing_threads(threads).sample()?);
             warm.push(WarmRuns {
                 threads,
                 search: spreads(&runs, |r| r.search)?,
@@ -2089,6 +2164,14 @@ pub enum Coverage {
         candidate_engine: EngineOutcome,
         candidate: Box<AnswerSummary>,
     },
+    /// The baseline answered off-JIT and the candidate stopped, timed out or faulted
+    AnswerLost {
+        baseline_engine: EngineOutcome,
+        baseline: Box<AnswerSummary>,
+        now: EngineOutcome,
+    },
+    /// The baseline stopped cleanly, but the candidate timed out or faulted
+    Faulted { was: Stop, now: EngineOutcome },
     /// The baseline ran on the JIT and the candidate no longer does
     Lost(EngineOutcome),
     /// It left the JIT for a written reason (and any answer still agreed)
@@ -2121,13 +2204,27 @@ pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
                 _ => Coverage::Lost(now),
             }
         }
-        (Observed::Stopped(stop), cand) => match cand.answer() {
-            Some(answer) => Coverage::NewlyAnswered {
+        (Observed::Stopped(stop), cand) => match cand {
+            Observed::Jit(run) => Coverage::NewlyAnswered {
                 was: stop.clone(),
-                engine: cand.engine(),
+                engine: EngineOutcome::Ran(CpuEngine::Jit),
+                answer: Box::new(run.answer.summary()),
+            },
+            Observed::OtherEngine { engine, answer } => Coverage::NewlyAnswered {
+                was: stop.clone(),
+                engine: EngineOutcome::Ran(*engine),
                 answer: Box::new(answer.summary()),
             },
-            None => Coverage::Never,
+            Observed::Settled(answer) => Coverage::NewlyAnswered {
+                was: stop.clone(),
+                engine: EngineOutcome::Settled,
+                answer: Box::new(answer.summary()),
+            },
+            Observed::Stopped(_) => Coverage::Never,
+            Observed::TimedOut | Observed::Faulted(_) => Coverage::Faulted {
+                was: stop.clone(),
+                now: cand.engine(),
+            },
         },
         (
             Observed::OtherEngine { .. }
@@ -2140,12 +2237,21 @@ pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
         (Observed::Faulted(why), _) => Coverage::Unknown(EngineOutcome::Faulted(why.clone())),
         (
             Observed::OtherEngine { .. } | Observed::Settled(_),
-            Observed::OtherEngine { .. }
-            | Observed::Settled(_)
-            | Observed::Stopped(_)
-            | Observed::TimedOut
-            | Observed::Faulted(_),
+            Observed::OtherEngine { .. } | Observed::Settled(_),
         ) => Coverage::Never,
+        (
+            base @ (Observed::OtherEngine { .. } | Observed::Settled(_)),
+            cand @ (Observed::Stopped(_) | Observed::TimedOut | Observed::Faulted(_)),
+        ) => {
+            let answer = base
+                .answer()
+                .expect("OtherEngine and Settled always carry an answer");
+            Coverage::AnswerLost {
+                baseline_engine: base.engine(),
+                baseline: Box::new(answer.summary()),
+                now: cand.engine(),
+            }
+        }
     }
 }
 
@@ -2217,10 +2323,12 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         mut never,
         mut excused,
         mut mismatched,
+        mut answer_lost,
+        mut faulted,
         mut lost,
         mut unknown,
     ) = (
-        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
     );
     for (cfg, now, cov) in &found {
         match cov {
@@ -2250,6 +2358,20 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
                     "DIFF {cfg}: baseline ({baseline_engine}) gave {baseline}; candidate ({candidate_engine}) gave {candidate}"
                 );
             }
+            Coverage::AnswerLost {
+                baseline_engine,
+                baseline,
+                now,
+            } => {
+                answer_lost += 1;
+                println!(
+                    "ANSWER_LOST {cfg}: baseline ({baseline_engine}) answered {baseline}; candidate gave {now}"
+                );
+            }
+            Coverage::Faulted { was, now } => {
+                faulted += 1;
+                println!("FAULTED {cfg}: candidate gave {now} (baseline stopped: {was})");
+            }
             Coverage::Lost(now) => {
                 lost += 1;
                 println!("LOST {cfg}: {now}");
@@ -2262,6 +2384,8 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     }
 
     let failed = mismatched
+        + answer_lost
+        + faulted
         + lost
         + unknown
         + if args.fail_on_newly_answered {
@@ -2270,7 +2394,7 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
             0
         };
     println!(
-        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {never} never had it, {excused} allowed off it, {mismatched} mismatched, {lost} lost, {unknown} unknown",
+        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {never} never had it, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown",
         found.len()
     );
     finish(failed, args.gate)

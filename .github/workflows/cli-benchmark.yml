@@ -73,14 +73,14 @@ jobs:
         run: |
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
             --baseline "$RUNNER_TEMP/v0.4.0/warpspec" \
-            --quick --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 60 --gate
+            --quick --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate
 
       - name: Compare every case
         if: github.event_name == 'workflow_dispatch'
         run: |
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
             --baseline "$RUNNER_TEMP/v0.4.0/warpspec" \
-            --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 60 --gate
+            --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate
 
       - name: List the models that left the JIT
         if: github.event_name == 'workflow_dispatch'

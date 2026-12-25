@@ -34,7 +34,7 @@ Run these commands from the checkout root.
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
 | `cargo xtask bench cli --baseline PATH [--gate]` | Time `warpspec check` against the pinned v0.4.0 binary on the cases in `specs/bench/cases.toml`; refuses `--gate` on a busy host unless `--allow-busy` is passed. See [Benchmarks](../docs/benchmarks.md#the-cli-against-v040). |
-| `cargo xtask bench jit-coverage --baseline PATH [--gate]` | Compare JIT coverage and answers on the regression manifest against a baseline, flagging answer mismatches (`DIFF`), newly answered models (`NEWLY_ANSWERED`) and JIT losses (`LOST`). |
+| `cargo xtask bench jit-coverage --baseline PATH [--gate]` | Compare JIT coverage and answers on the regression manifest against a baseline, flagging answer mismatches (`DIFF`), lost answers (`ANSWER_LOST`), candidate faults (`FAULTED`), newly answered models (`NEWLY_ANSWERED`) and JIT losses (`LOST`). |
 
 For a failure in `Next` or `Init`, add the observed TLC exit to the model in `specs/regress/manifest.json`. For example, `"evaluation": {"kind": "next_evaluation", "exit": 255}` records a general error in `Next`. The sweep reports a mismatch if the entry is absent or the kind or exit differs.
 
