@@ -26,7 +26,7 @@
 //! ends the search even under continuation. Parent checks run only after all
 //! successors were processed, and a deadlock stops before temporal evaluation.
 
-use crate::fault::{FaultCause, RaisedKind};
+use crate::fault::{FaultCause, RaisedKind, TrapReason};
 use crate::packed::{
     DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_inv_code,
     decode_pruned_code,
@@ -1079,8 +1079,8 @@ pub enum PrunedRaise {
     Eval,
     /// A false `Assert` (`INV_EVAL_ERROR | INV_OVERFLOW`)
     Assert,
-    /// A value outside the state encoding, no error of TLC's (`INV_OVERFLOW` alone)
-    Overflow,
+    /// A value outside the state encoding, or a typed compiled trap (`INV_OVERFLOW` alone)
+    Overflow(Option<TrapReason>),
 }
 
 impl PrunedRaise {
@@ -1089,7 +1089,8 @@ impl PrunedRaise {
         match self {
             Self::Eval => FaultCause::EvalError,
             Self::Assert => FaultCause::AssertFalse,
-            Self::Overflow => FaultCause::EncodingLimit,
+            Self::Overflow(None) => FaultCause::EncodingLimit,
+            Self::Overflow(Some(reason)) => FaultCause::Trap(reason),
         }
     }
 }
@@ -1127,12 +1128,13 @@ impl PrunedCheck {
                 index,
                 eval_error,
                 overflow,
+                trap,
             }) => Some(Self::Property {
                 index,
                 error: match (eval_error, overflow) {
                     (true, true) => Some(PrunedRaise::Assert),
                     (true, false) => Some(PrunedRaise::Eval),
-                    (false, true) => Some(PrunedRaise::Overflow),
+                    (false, true) => Some(PrunedRaise::Overflow(trap)),
                     (false, false) => None,
                 },
             }),
@@ -1764,7 +1766,16 @@ mod tests {
             PrunedCheck::parse(PRUNED_PROPERTY | INV_OVERFLOW | 1),
             PrunedCheck::Property {
                 index: 0,
-                error: Some(PrunedRaise::Overflow)
+                error: Some(PrunedRaise::Overflow(None))
+            }
+        );
+        assert_eq!(
+            PrunedCheck::parse(
+                PRUNED_PROPERTY | INV_OVERFLOW | TrapReason::SetCharge.to_inv_bits() | 1
+            ),
+            PrunedCheck::Property {
+                index: 0,
+                error: Some(PrunedRaise::Overflow(Some(TrapReason::SetCharge)))
             }
         );
         assert_eq!(PrunedCheck::parse(PRUNED_TRUNCATED), PrunedCheck::Truncated);

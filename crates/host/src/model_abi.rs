@@ -1123,7 +1123,11 @@ unsafe fn parse_checked(
     ensure!(ids.is_sorted(), "TLC actions are out of order");
     let tlc_action_ids = Vec::leak(ids.to_vec());
     let invariant_names = unsafe { names(m.invariant_names, m.n_invariants, "invariant_names")? };
-    ensure!(m.n_invariants < INV_OVERFLOW as usize, "{} invariants overlap the invariant code's flags", m.n_invariants);
+    ensure!(
+        m.n_invariants < (1usize << warpspec_abi::INV_TRAP_SHIFT),
+        "{} invariants overlap the invariant code's flags",
+        m.n_invariants
+    );
     let (live, live_fns) = if m.liveness.is_null() {
         (LiveMeta { on: false, state_atoms: 0, step_atoms: 0, atom_names: &[], fair: &[], init: &[], action: &[], checks: &[], tableau: Some(&[]), solutions: &[], safety_sinks: &[] }, None)
     } else {
@@ -2717,7 +2721,7 @@ mod tests {
             enter();
             let mut out = 0;
             P::invariant_failures(&Self::state(s), &mut |c| {
-                if c & warpspec_abi::INV_CODE_MASK == k {
+                if warpspec_abi::decode_inv_code(c).is_some_and(|d| d.index + 1 == k as usize) {
                     out = c;
                 }
             });

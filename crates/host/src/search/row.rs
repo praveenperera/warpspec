@@ -78,7 +78,7 @@ pub(crate) fn violations<P: Spec>(
     mode: CheckMode,
     initial: bool,
     state: &P::St,
-) -> Result<Vec<(Check, Predicate)>> {
+) -> std::result::Result<Vec<(Check, Predicate)>, RowStop> {
     let mut codes = Vec::new();
     scan_invariants::<P>(state, mode.invariant_scan(initial), |code, _| {
         codes.push(code)
@@ -86,25 +86,34 @@ pub(crate) fn violations<P: Spec>(
     codes
         .into_iter()
         .map(|code| {
-            let decoded = decode_inv_code(code)
-                .ok_or_else(|| color_eyre::eyre::eyre!("invalid invariant code"))?;
+            let decoded =
+                decode_inv_code(code).ok_or(RowStop::Damaged("invalid invariant code"))?;
             let predicate = match decoded.kind {
                 InvFailureKind::Violated => Predicate::Violated {},
-                // a value past the compiled encoding is no verdict of TLC's: the run stops on it
-                InvFailureKind::Overflow => Predicate::EncodingOverflow {},
+                // a value past the compiled encoding is no verdict of TLC's: the run stops on it,
+                // while non-encoding traps report their typed refusal or unsettled stop
+                InvFailureKind::Overflow => match decoded.trap {
+                    None => Predicate::EncodingOverflow {},
+                    Some(trap) => match trap.class() {
+                        TrapClass::Encoding => Predicate::EncodingOverflow {},
+                        TrapClass::Unsupported => return Err(RowStop::Refusal(trap.description())),
+                        TrapClass::Unsettled => return Err(RowStop::Unsettled(trap.description())),
+                    },
+                },
                 // the code of a raised invariant keeps no exception class
                 InvFailureKind::EvalError => Predicate::Unclassified {},
             };
             let name = P::meta()
                 .invariant_names
                 .get(decoded.index)
-                .ok_or_else(|| color_eyre::eyre::eyre!("missing invariant"))?;
+                .ok_or(RowStop::Damaged("missing invariant"))?;
             let which = Check {
-                index: u32::try_from(decoded.index)?,
+                index: u32::try_from(decoded.index)
+                    .map_err(|_| RowStop::Damaged("invalid invariant index"))?,
                 name: (*name)
                     .to_owned()
                     .try_into()
-                    .map_err(|e: &'static str| color_eyre::eyre::eyre!(e))?,
+                    .map_err(|_| RowStop::Damaged("empty invariant name"))?,
             };
             Ok((which, predicate))
         })
@@ -304,12 +313,21 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         return RowStop::Damaged("invalid pruned check code");
     };
     let predicate = match decoded.kind {
-        InvFailureKind::Overflow if mode == CheckMode::Continue => {
-            return RowStop::Refusal("missing continued pruned invariant evidence");
-        }
+        InvFailureKind::Overflow => match decoded.trap {
+            Some(trap) => match trap.class() {
+                TrapClass::Unsupported => return RowStop::Refusal(trap.description()),
+                TrapClass::Unsettled => return RowStop::Unsettled(trap.description()),
+                TrapClass::Encoding if mode == CheckMode::Continue => {
+                    return RowStop::Refusal("missing continued pruned invariant evidence");
+                }
+                TrapClass::Encoding => Predicate::EncodingOverflow {},
+            },
+            None if mode == CheckMode::Continue => {
+                return RowStop::Refusal("missing continued pruned invariant evidence");
+            }
+            None => Predicate::EncodingOverflow {},
+        },
         InvFailureKind::Violated => Predicate::Violated {},
-        // a value past the compiled encoding is no verdict of TLC's: the run stops on it
-        InvFailureKind::Overflow => Predicate::EncodingOverflow {},
         InvFailureKind::EvalError => Predicate::Unclassified {},
     };
     let Some(which) = P::meta().invariant_names.get(decoded.index).and_then(|name| named_check(decoded.index, name)) else {
@@ -545,10 +563,16 @@ pub(super) fn ordered_row<P: Spec>(
                         kept.push((id, *b.state));
                         if new { found.push(*b.state); }
                     }
-                    let checks = if new { violations::<P>(mode, false, b.state) } else { Ok(vec![]) };
-                    let Ok(checks) = checks else {
-                        stop = Some(RowStop::Damaged("invalid successor invariant evidence"));
-                        return true;
+                    let checks = if new {
+                        match violations::<P>(mode, false, b.state) {
+                            Ok(checks) => checks,
+                            Err(err) => {
+                                stop = Some(err);
+                                return true;
+                            }
+                        }
+                    } else {
+                        vec![]
                     };
                     for (which, predicate) in checks {
                         let overflow = predicate == (Predicate::EncodingOverflow {});
@@ -707,9 +731,8 @@ pub(super) fn ordered_row<P: Spec>(
                                 }
                                 None => None,
                             },
-                            Err(_) => {
-                                stop =
-                                    Some(RowStop::Damaged("invalid successor invariant evidence"));
+                            Err(err) => {
+                                stop = Some(err);
                                 return true;
                             }
                         }

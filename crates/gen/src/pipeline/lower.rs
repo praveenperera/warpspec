@@ -1381,6 +1381,7 @@ fn invariants_fn(
         let Some(code) = u32::try_from(i + 1).ok().filter(|c| {
             c & (warpspec_abi::INV_EVAL_ERROR
                 | warpspec_abi::INV_OVERFLOW
+                | warpspec_abi::INV_TRAP_MASK
                 | warpspec_abi::PRUNED_PROPERTY
                 | warpspec_abi::PRUNED_TRUNCATED)
                 == 0

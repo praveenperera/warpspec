@@ -31,8 +31,8 @@ pub const FAULT_UNDEFINED: u32 = 32;
 pub const FAULT_UNKNOWN: u32 = 64;
 
 /// Bit shift of the 4-bit [`TrapReason`] field inside a wire fault code (valid only beside
-/// [`FAULT_OVERFLOW`] with no evaluation flags set).
-pub const FAULT_TRAP_SHIFT: u32 = 7;
+/// [`FAULT_OVERFLOW`] with no evaluation flags set). Bit 7 is reserved for [`NextFault::Fork`].
+pub const FAULT_TRAP_SHIFT: u32 = 8;
 
 /// 4-bit mask selecting the [`TrapReason`] field (`1..=8`, with `0` reserved for bare
 /// [`FaultCause::EncodingLimit`]).
@@ -132,6 +132,20 @@ impl TrapReason {
     #[inline]
     pub const fn from_fault_bits(code: u32) -> Option<Self> {
         Self::from_code((code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT)
+    }
+
+    /// Shifted bit pattern placed inside an `invariants_hold` or pruned-property code beside
+    /// [`crate::INV_OVERFLOW`].
+    #[inline]
+    pub const fn to_inv_bits(self) -> u32 {
+        self.to_code() << crate::INV_TRAP_SHIFT
+    }
+
+    /// Extracts the [`TrapReason`] encoded in the [`crate::INV_TRAP_MASK`] bits of an invariant
+    /// or pruned-property code.
+    #[inline]
+    pub const fn from_inv_bits(code: u32) -> Option<Self> {
+        Self::from_code((code & crate::INV_TRAP_MASK) >> crate::INV_TRAP_SHIFT)
     }
 
     /// Stable wire tag for JSON claims and diagnostics.
@@ -643,8 +657,8 @@ pub enum NextFault {
 }
 
 impl NextFault {
-    // retain the low overflow kind for readers that do not know the site flag, above FAULT_VALID_MASK
-    const FORK_BIT: u32 = 1 << 11;
+    // retain the low overflow kind and bit 7 (code 129) for ABI v21 compatibility
+    const FORK_BIT: u32 = 1 << 7;
     const FORK: u32 = Self::FORK_BIT | FAULT_OVERFLOW;
 
     /// Preserve the fork sentinel when converting a traced build to a callback result
@@ -677,3 +691,4 @@ impl NextFault {
 }
 
 const _: () = assert!(FAULT_VALID_MASK & NextFault::FORK_BIT == 0);
+const _: () = assert!(NextFault::FORK == 129);

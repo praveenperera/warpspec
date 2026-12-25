@@ -2494,6 +2494,8 @@ impl ModuleBuilder {
             ("FAULT_TRAP_MASK", warpspec_abi::FAULT_TRAP_MASK),
             ("INV_EVAL_ERROR", warpspec_abi::INV_EVAL_ERROR),
             ("INV_OVERFLOW", warpspec_abi::INV_OVERFLOW),
+            ("INV_TRAP_SHIFT", warpspec_abi::INV_TRAP_SHIFT),
+            ("INV_TRAP_MASK", warpspec_abi::INV_TRAP_MASK),
             ("PRUNED_PROPERTY", warpspec_abi::PRUNED_PROPERTY),
             ("PRUNED_TRUNCATED", warpspec_abi::PRUNED_TRUNCATED),
         ] {

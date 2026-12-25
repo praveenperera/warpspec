@@ -1326,12 +1326,14 @@ impl<'m> Ctx<'m> {
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Atom(code) => Ok(b.ret(StagedVal::u32(code))?),
             Role::Check(code) => {
-                // `invariants_hold` packs a 27-bit 1-based index with bits 27..=30, leaving no
-                // room for trap reason bits; every non-TLC stop in an invariant reports INV_OVERFLOW
-                let flag = if kind.is_non_tlc_stop() {
-                    warpspec_abi::INV_OVERFLOW
-                } else {
-                    warpspec_abi::INV_EVAL_ERROR
+                let flag = match kind.cause() {
+                    FaultCause::EncodingLimit => warpspec_abi::INV_OVERFLOW,
+                    FaultCause::Trap(reason) => warpspec_abi::INV_OVERFLOW | reason.to_inv_bits(),
+                    FaultCause::EvalError
+                    | FaultCause::AssertFalse
+                    | FaultCause::ModuleError
+                    | FaultCause::UndefinedIdent
+                    | FaultCause::UnknownError => warpspec_abi::INV_EVAL_ERROR,
                 };
                 Ok(b.ret(StagedVal::u32(code | flag))?)
             }

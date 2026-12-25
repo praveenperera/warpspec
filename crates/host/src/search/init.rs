@@ -150,8 +150,16 @@ pub(super) fn admit<P: Spec>(
                 });
             }
         }
-        let Ok(checks) = violations::<P>(mode, true, &state) else {
-            return Ok(Some(damaged("invalid initial invariant evidence")));
+        let checks = match violations::<P>(mode, true, &state) {
+            Ok(checks) => checks,
+            Err(stop) => {
+                let progress = if walk {
+                    Progress::Unavailable
+                } else {
+                    claim_progress::<P>(mode, ordinal + 1, seen.states.len())
+                };
+                return exits(stopped(seen, stop, progress));
+            }
         };
         for (which, predicate) in checks {
             let failure = InitialCheck::Invariant {

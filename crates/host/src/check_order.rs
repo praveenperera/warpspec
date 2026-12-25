@@ -112,7 +112,8 @@ pub(crate) const fn pruned_fault(raise: PrunedRaise) -> Fault {
     match raise {
         PrunedRaise::Eval => Fault::Eval,
         PrunedRaise::Assert => Fault::Assert,
-        PrunedRaise::Overflow => Fault::Overflow,
+        PrunedRaise::Overflow(None) => Fault::Overflow,
+        PrunedRaise::Overflow(Some(reason)) => Fault::Trap(reason),
     }
 }
 
@@ -424,13 +425,21 @@ pub(crate) fn atom_trap_stop<P: Spec>(
 ) -> Report {
     match reason {
         None => atom_overflow::<P>(base, code),
-        Some(trap) if trap.is_encoding_limit() => atom_overflow::<P>(base, code),
-        Some(trap) => {
-            let name = atom_name::<P>(base, code);
-            Report::new(crate::HostStop::unsupported(format!(
-                "liveness atom {name} stopped: {trap}"
-            )))
-        }
+        Some(trap) => match trap.class() {
+            warpspec_abi::TrapClass::Encoding => atom_overflow::<P>(base, code),
+            warpspec_abi::TrapClass::Unsupported => {
+                let name = atom_name::<P>(base, code);
+                Report::new(crate::HostStop::unsupported(format!(
+                    "liveness atom {name} stopped: {trap}"
+                )))
+            }
+            warpspec_abi::TrapClass::Unsettled => {
+                let name = atom_name::<P>(base, code);
+                Report::new(crate::HostStop::unsettled(format!(
+                    "liveness atom {name} stopped: {trap}"
+                )))
+            }
+        },
     }
 }
 
@@ -595,9 +604,14 @@ pub(crate) fn keep_call_stack_after<P: Spec>(
     let Some(raised) = first_next_state_atom_err::<P>(s0, s0_init, next_states) else {
         return Ok(KeepCallStack::Kept);
     };
-    match Raised::of(raised.fault::<P>()) {
+    let fault = raised.fault::<P>();
+    match Raised::of(fault) {
         Some(_) => Ok(KeepCallStack::Cleared),
-        None => Err(atom_overflow::<P>(raised.base::<P>(), raised.code)),
+        None => Err(atom_trap_stop::<P>(
+            raised.base::<P>(),
+            raised.code,
+            fault.and_then(Fault::trap_reason),
+        )),
     }
 }
 
@@ -1879,8 +1893,8 @@ where
             return Some(ReplaySeen::Unknown(NEXT_AFTER_END));
         }
         let inv_name = |code: u32| {
-            let index = (code & warpspec_abi::INV_CODE_MASK).checked_sub(1)? as usize;
-            P::meta().invariant_names.get(index).copied()
+            let decoded = warpspec_abi::decode_inv_code(code)?;
+            P::meta().invariant_names.get(decoded.index).copied()
         };
         Some(match by {
             ReplayEnd::False(check) => ReplaySeen::Violated(check),
@@ -2164,7 +2178,7 @@ where
                         index,
                         fault: match raise {
                             PrunedRaise::Eval => None,
-                            PrunedRaise::Assert | PrunedRaise::Overflow => Some(pruned_fault(raise)),
+                            PrunedRaise::Assert | PrunedRaise::Overflow(_) => Some(pruned_fault(raise)),
                         },
                     }),
                     (true, None) => {
@@ -2576,7 +2590,11 @@ mod tests {
         );
         assert_eq!(pruned_fault(PrunedRaise::Eval), Fault::Eval);
         assert_eq!(pruned_fault(PrunedRaise::Assert), Fault::Assert);
-        assert_eq!(pruned_fault(PrunedRaise::Overflow), Fault::Overflow);
+        assert_eq!(pruned_fault(PrunedRaise::Overflow(None)), Fault::Overflow);
+        assert_eq!(
+            pruned_fault(PrunedRaise::Overflow(Some(warpspec_abi::TrapReason::SetCharge))),
+            Fault::Trap(warpspec_abi::TrapReason::SetCharge)
+        );
         let (fail, to) = ActionFail::pruned::<MockModel>(PRUNED_PROP | INV_EVAL | INV_OVF | 1)
             .expect("a PROPERTY conjunct's failure");
         assert_eq!(fail, ActionFail::Error(0));

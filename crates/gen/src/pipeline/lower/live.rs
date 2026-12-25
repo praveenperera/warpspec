@@ -722,7 +722,11 @@ pub fn pruned_properties<'a>(
             };
             let mut b = f.body();
             for (i, body) in bodies.enumerate() {
-                let code = warpspec_abi::PRUNED_PROPERTY | held.hold(code(i))?;
+                let raw = held.hold(code(i))?;
+                if raw & !warpspec_abi::PRUNED_PROPERTY_INDEX_MASK != 0 {
+                    return held.hold(l.no("more properties than a pruned property code holds"));
+                }
+                let code = warpspec_abi::PRUNED_PROPERTY | raw;
                 b.block(|b| held.hold(Ctx::check(l, s.clone(), t.clone(), b, body, code)))?;
             }
             b.ret(StagedVal::u32(0))

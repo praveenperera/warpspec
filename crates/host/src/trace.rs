@@ -565,7 +565,9 @@ fn path_overflow<P: Spec>(p: &Path<P::St>, checks: PrunedChecks) -> Option<Overf
 /// An encoding limit has a diagnostic path, not a counterexample TLC rebuilds
 pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, checks: PrunedChecks, stop: &mut crate::generated::Stopped, storage: tr::StorageMode, limited: bool) -> tr::TraceEmission {
     let overflow = path_overflow::<P>(p, checks);
-    if matches!(overflow, Some(OverflowAction::Slot { fault: Fault::Overflow, .. })) || matches!(inv, Some(InvFailure::Overflow(_))) {
+    if matches!(overflow, Some(OverflowAction::Slot { fault, .. }) if fault.is_non_tlc_stop())
+        || matches!(inv, Some(InvFailure::Overflow(_)))
+    {
         // a packed trace ends at the source of an incomplete successor. It
         // cannot reproduce the prints TLC repeats rebuilding the missing state
         if matches!(overflow, Some(OverflowAction::Slot { site: Some(warpspec_abi::INCOMPLETE_SITE), .. }))

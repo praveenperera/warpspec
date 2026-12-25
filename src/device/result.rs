@@ -1056,7 +1056,7 @@ pub(super) fn invariant(
         InvFailureKind::EvalError => Err(Evidence::UnraisedInvariant(decoded.index).into()),
         InvFailureKind::Overflow => Ok(Failure::Encoding {
             site: NO_SITE,
-            reason: None,
+            reason: decoded.trap,
             bits: ERR_INVARIANT,
         }),
     }

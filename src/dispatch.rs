@@ -1208,9 +1208,13 @@ fn execute(
             return policy.decline(ready, plan, why, tier0, output);
         }
         if matches!(claim.outcome(), SearchExit::Dfid(_)) {
-            return Err(Stop::Limit(
-                "invariant encoding overflow during DFID".into(),
-            ));
+            return Ok(report::Completion::RunnerEncoding {
+                message: format!(
+                    "Encoding overflow evaluating invariant {}",
+                    which.name.as_str()
+                ),
+                reason: None,
+            });
         }
         let package = match exec_model {
             ExecModel::Compiled(package) => package,
