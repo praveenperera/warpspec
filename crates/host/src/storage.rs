@@ -107,9 +107,19 @@ impl Storage {
         self.spill.as_ref().map(|(dir, ram)| warpspec_store::spill::Config { dir: dir.clone(), ram: ram / 2 })
     }
 
-    /// Where the discovered states go past a quarter of the spill budget, and that quarter
+    /// Where the discovered states go past their half of the quarter spill budget
     pub(crate) fn state_spill(&self) -> Option<warpspec_store::spill::Config> {
-        self.spill.as_ref().map(|(dir, ram)| warpspec_store::spill::Config { dir: dir.clone(), ram: ram / 4 })
+        self.spill.as_ref().map(|(dir, ram)| {
+            let quarter = ram / 4;
+            warpspec_store::spill::Config { dir: dir.clone(), ram: quarter - quarter / 2 }
+        })
+    }
+
+    /// Where the lineage log goes past its half of the quarter spill budget
+    pub(crate) fn lineage_spill(&self) -> Option<warpspec_store::spill::Config> {
+        self.spill.as_ref().map(|(dir, ram)| {
+            warpspec_store::spill::Config { dir: dir.clone(), ram: (ram / 4) / 2 }
+        })
     }
 
     /// Where and within how much memory the search records the liveness graph: the spill
@@ -185,6 +195,20 @@ mod tests {
         for (text, valid) in [("0", false), ("15", false), ("16", true), ("4294967296", true), ("4294967297", false)] {
             let parsed = Storage::child(["runner", "--compact", text].map(Into::into));
             assert_eq!(parsed.is_ok(), valid, "{text}");
+        }
+    }
+
+    #[test]
+    fn spill_budget_sub_allocations_stay_within_total_ram() {
+        for ram in [0u64, 1, 3, 4, 7, 1024, 8 * 1024 * 1024, 1 << 32] {
+            let storage = Storage { spill: Some((PathBuf::from("spill"), ram)), ..Default::default() };
+            let index = storage.index_spill().unwrap().ram;
+            let state = storage.state_spill().unwrap().ram;
+            let lineage = storage.lineage_spill().unwrap().ram;
+            let live = storage.live_spill().unwrap().ram;
+            let total = index + state + lineage + live;
+            assert!(total <= ram, "ram={ram}: index={index} state={state} lineage={lineage} live={live} sum={total}");
+            assert!(state + lineage <= ram / 4 + 1, "ram={ram}: state={state} lineage={lineage}");
         }
     }
 }

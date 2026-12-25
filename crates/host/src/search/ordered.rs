@@ -14,6 +14,7 @@ use warpspec_abi::wire::claim::{
     TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
 };
 
+use super::bitmap;
 use super::evidence::{
     damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
     later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
@@ -24,6 +25,7 @@ use super::pool::Pool;
 use super::route::{Quiet, Route};
 use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
+use super::unreduced;
 use super::visited::{Numbering, Visited};
 use super::{Discoveries, Tally};
 use crate::checkpoint::Loaded;
@@ -166,6 +168,8 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) storage: &'a Storage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
+    /// Run a second concrete-state temporal pass after the reduced safety search passes
+    pub(super) full_states: bool,
     pub(super) history: History,
     pub(super) lineage: Lineage,
     pub(super) prefix: InitPrefix,
@@ -194,12 +198,65 @@ impl<P: Spec> Search<'_, P> {
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let can_fast_bitmap = bitmap::eligible(
+            matches!(route, Route::Parallel(_)),
+            self.table.bitmap().is_some(),
+            checks.plain,
+            self.live.is_none(),
+            self.full_states,
+            keep_all,
+            self.seen.checkpoint.is_some(),
+            dfid.is_some(),
+            sizes.is_some(),
+            self.storage,
+        );
+        let mut fast_bitmap_tried = false;
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
         let mut last_before: Option<Passed> = None;
         let mut last_row: u64 = 0;
         let mut boundary = true;
         loop {
+            if can_fast_bitmap
+                && !fast_bitmap_tried
+                && expanded == start_expanded + 1
+                && let Route::Parallel(quiet) = route
+                && let Some(cursor) = cursor.as_mut()
+                && let Some(bits) = self.table.bitmap()
+            {
+                fast_bitmap_tried = true;
+                let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
+                let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
+                if let Some(done) = bitmap::run::<P>(
+                    pool,
+                    bits,
+                    prefix,
+                    cursor.level,
+                    cursor.dequeued,
+                    cursor.change,
+                    cursor.totals,
+                    self.seen.tally.kept,
+                    self.seen.tally.widest,
+                    remaining,
+                    seeded,
+                    checks,
+                    quiet,
+                )? {
+                    self.seen.tally.kept = done.kept;
+                    self.seen.tally.widest = done.widest;
+                    return Ok(SearchExit::Bfs(BfsExit::Finished { totals: done.totals, roots: prefix.inserted }));
+                }
+                // suspect encountered: reset bitmap to the exact post-row-0 states and finish
+                // through the ordered engine
+                *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
+                for state in self.seen.states.range(0..self.seen.states.len()) {
+                    let s = state?;
+                    if let Err(stop) = self.table.admit::<P>(0, &s) {
+                        return full(stop);
+                    }
+                }
+                self.table.start_level(cursor.end());
+            }
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
                 let Some(next) = iterations.next() else { break };
                 self.table.start_level(iterations.level_start());
@@ -435,6 +492,56 @@ impl<P: Spec> Search<'_, P> {
                 })));
             }
         }
+        if self.full_states && totals.distinct > 0 {
+            // pre-build Pass 1's small StopPath so Pass 1's visited table, lineage, and frontier
+            // can be released before Pass 2 allocates its own spill budget
+            let prebuilt_stop = if !self.rows.listed
+                && let Some(before) = last_before
+            {
+                let lpath = self.lineage.path(last_row)?;
+                let stem = lineage::replay::<P>(&lpath, self.table, None)?;
+                let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                Some(StopPath {
+                    root: stem.root,
+                    root_state: stem.root_state,
+                    steps: stem.steps,
+                    last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
+                    before,
+                })
+            } else {
+                None
+            };
+            self.table.release();
+            self.lineage.release();
+            if !keep_all {
+                self.seen.states.release();
+            }
+            let outcome = match unreduced::check::<P>(self.storage) {
+                Ok(outcome) => outcome,
+                Err(e) => return refused(e),
+            };
+            match outcome {
+                unreduced::Outcome::Full(stop) => return full(stop),
+                unreduced::Outcome::Passed { stats } => {
+                    self.seen.liveness = Some(stats);
+                }
+                unreduced::Outcome::Lasso { lasso, stats } => {
+                    self.seen.liveness = Some(stats);
+                    if self.rows.listed {
+                        return refused(
+                            crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history")
+                                .into(),
+                        );
+                    }
+                    let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
+                    return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
+                        stop,
+                        lasso,
+                        status: TemporalStatus::Complete,
+                    })));
+                }
+            }
+        }
         Ok(if let Some(iterations) = dfid {
             SearchExit::Dfid(iterations.finish())
         } else if self.rows.mode == CheckMode::Continue {
@@ -622,8 +729,8 @@ impl<P: Spec> Search<'_, P> {
         }
 
         // restore lineage and verify its roots match Init
-        let spill = self.storage.state_spill();
-        let lineage = Lineage::load(saved, spill.as_ref())?;
+        let lineage_spill = self.storage.lineage_spill();
+        let lineage = Lineage::load(saved, lineage_spill.as_ref())?;
         ensure!(
             lineage.len() == saved.tot.distinct && lineage.roots() == saved.tot.init,
             "checkpoint lineage differs from totals"
@@ -641,7 +748,8 @@ impl<P: Spec> Search<'_, P> {
         self.lineage = lineage;
 
         // restore the current frontier level at `level_start..saved.tot.distinct`
-        self.seen.states = Discovered::from_offset(level_start, spill.as_ref())?;
+        let state_spill = self.storage.state_spill();
+        self.seen.states = Discovered::from_offset(level_start, state_spill.as_ref())?;
         saved.read_frontier(P::W, |words| {
             for state_words in words.chunks_exact(P::W) {
                 let state = P::load(state_words);

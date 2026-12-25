@@ -182,6 +182,11 @@ pub trait Spec: 'static {
     fn ordered_builds(_: &Self::St, _: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
         OrderedWalk::Missing
     }
+    /// Faster non-panicking ordered walk that omits build cursors for callers that only need
+    /// slot, copy count, outcome, and state
+    fn lean_builds<F: FnMut(u32, u32, BuildOutcome, &Self::St) -> bool>(s: &Self::St, visit: &mut F) -> OrderedWalk {
+        Self::ordered_builds(s, &mut |b| visit(b.slot, b.copies, b.outcome, b.state))
+    }
     /// Calls `f` with the slot, failure code and starting cursor of each successor of `s` that
     /// CONSTRAINT or ACTION_CONSTRAINT prunes and that fails a check TLC still makes on it
     fn traced_pruned(s: &Self::St, f: &mut dyn FnMut(u32, u32, &[u64]));

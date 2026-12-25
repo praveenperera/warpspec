@@ -61,6 +61,9 @@ enum Keying {
     Dense(DenseKey),
     Narrow,
     Wide,
+    /// Concrete raw-word hash (no SYMMETRY canonicalization), for full-state liveness
+    ConcreteNarrow,
+    ConcreteWide,
 }
 
 /// Keys in a table at most three quarters full, each beside its discovery where it is numbered
@@ -169,6 +172,8 @@ enum Store {
     Compact { set: CSet, numbers: Option<Hashed<u64>> },
     /// Keys beside their discoveries in sorted runs, past a memory budget in files
     Runs(Box<DiscoveryRuns>),
+    /// Backing storage released after Pass 1 of a two-pass search; retains only the closing summary
+    Released(VisitedIndex),
 }
 
 /// The most states a search may find: a run's `--slots` and `--frontier`
@@ -275,6 +280,56 @@ impl Visited {
         Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
     }
 
+    /// A visited set keyed on raw concrete state words (without SYMMETRY canonicalization),
+    /// for full-state temporal checks under SYMMETRY
+    pub(crate) fn new_concrete(policy: &Storage, numbering: Numbering) -> Result<Self> {
+        let spill = policy.index_spill();
+        let numbers = || match numbering {
+            Numbering::Numbered => Hashed::new(START, numbering).map(Some),
+            Numbering::KeysAlone => Ok(None),
+        };
+        let slots = policy.slots.map_or(START, |n| n.get().max(4));
+        let runs = |cfg: &Config| DiscoveryRuns::new(cfg).map(|runs| Store::Runs(Box::new(runs)));
+        let fits = |slot: u64| spill.as_ref().filter(|cfg| slots.saturating_mul(slot) >= cfg.ram);
+        let narrow = || match fits(16) {
+            Some(cfg) => runs(cfg),
+            None => Hashed::new(slots, numbering).map(Store::Narrow),
+        };
+        let (keying, store) = match policy.table {
+            Policy::Automatic | Policy::Exact => (Keying::ConcreteNarrow, narrow()?),
+            Policy::Wide => {
+                let store = match fits(24) {
+                    Some(cfg) => runs(cfg)?,
+                    None => Store::Wide(Hashed::new(slots, numbering)?),
+                };
+                (Keying::ConcreteWide, store)
+            }
+            Policy::Compact(n) => {
+                let store = match &spill {
+                    Some(cfg) if crate::cset::Geo::new(n.get()).bytes() >= cfg.ram => runs(cfg)?,
+                    _ => Store::Compact { set: CSet::from_buckets(n)?, numbers: numbers()? },
+                };
+                (Keying::ConcreteNarrow, store)
+            }
+        };
+        let limit = policy.slots.map(|n| n.get());
+        let limits = Limits { frontier: policy.frontier.map(|n| n.get()), ..Limits::default() };
+        let limits = match (policy.table, &spill) {
+            (Policy::Automatic | Policy::Exact | Policy::Wide, _) => Limits { total: limit, ..limits },
+            (Policy::Compact(_), None) => Limits { level: limit, ..limits },
+            (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
+        };
+        Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
+    }
+
+    /// The lock-free atomic bitmap when this visited set is an unnumbered dense bitmap
+    pub(crate) fn bitmap(&self) -> Option<&AtomicBitmap> {
+        match &self.store {
+            Store::Bitmap { bits, numbers: None } => Some(bits),
+            _ => None,
+        }
+    }
+
     pub(crate) fn summary(&self) -> VisitedIndex {
         match &self.store {
             Store::Bitmap { .. } => VisitedIndex::Bitmap,
@@ -285,7 +340,14 @@ impl Visited {
                 let (flushes, file_runs) = runs.run_counts();
                 VisitedIndex::Spill { flushes, file_runs }
             }
+            Store::Released(summary) => *summary,
         }
+    }
+
+    /// Drops the backing visited storage while keeping its closing summary
+    pub(crate) fn release(&mut self) {
+        let summary = self.summary();
+        self.store = Store::Released(summary);
     }
 
     pub(crate) fn start_level(&mut self, start: usize) {
@@ -298,7 +360,7 @@ impl Visited {
 
     /// Whether keys are 128 bits wide
     pub(crate) fn wide(&self) -> bool {
-        self.keying == Keying::Wide
+        matches!(self.keying, Keying::Wide | Keying::ConcreteWide)
     }
 
     /// The key that tells `state` apart from the others
@@ -309,6 +371,10 @@ impl Visited {
             Keying::Dense(_) => Fp128 { lo: DenseKey::fingerprint(state.as_ref()[0]), hi: state.as_ref()[0] },
             Keying::Narrow => Fp128 { lo: P::fp(state).lo(), hi: 0 },
             Keying::Wide => Wide::<P>::fp(state),
+            Keying::ConcreteNarrow => {
+                Fp128 { lo: crate::check_order::state_key::<u64>(&state.as_ref()[..P::words()]), hi: 0 }
+            }
+            Keying::ConcreteWide => crate::check_order::state_key::<Fp128>(&state.as_ref()[..P::words()]),
         }
     }
 
@@ -319,7 +385,7 @@ impl Visited {
             Store::Bitmap { bits, .. } => bits.words().get((key.hi >> 6) as usize),
             Store::Narrow(table) => table.keys.first_word::<P>(key.lo),
             Store::Wide(table) => table.keys.first_word::<P>(key),
-            Store::Compact { .. } | Store::Runs(_) => None,
+            Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => None,
         };
         if let Some(word) = word {
             fetch(word);
@@ -358,6 +424,7 @@ impl Visited {
                     each(i, runs.find(*key, scratch)?.map(|id| numbered.then_some(id)));
                 }
             }
+            Store::Released(_) => return Err(eyre!("visited set was already released")),
         }
         Ok(())
     }
@@ -397,6 +464,7 @@ impl Visited {
                 Ok(())
             }
             Store::Runs(_) => unreachable!("checker error: a worker added a key to a store of runs"),
+            Store::Released(_) => unreachable!("checker error: insert into a released visited set"),
         }
     }
 
@@ -502,6 +570,7 @@ impl Visited {
                     flush(&mut buf)?;
                 }
             }
+            Store::Released(_) => return Err(eyre!("visited set was already released")),
         }
         Ok(())
     }
@@ -602,8 +671,8 @@ impl Visited {
                             ensure!(dense.holds(w), "corrupt checkpoint dense key");
                             Fp128 { lo: chunk[0], hi: w }
                         }
-                        Keying::Narrow => Fp128 { lo: chunk[0], hi: 0 },
-                        Keying::Wide => unreachable!("wide handled above"),
+                        Keying::Narrow | Keying::ConcreteNarrow => Fp128 { lo: chunk[0], hi: 0 },
+                        Keying::Wide | Keying::ConcreteWide => unreachable!("wide handled above"),
                     }
                 };
                 if !self.files() {
@@ -649,6 +718,7 @@ impl Visited {
                             }
                         }
                         Store::Runs(_) => unreachable!("checked !files"),
+                        Store::Released(_) => return Err(eyre!("visited set was already released")),
                     };
                     ensure!(!dup, "duplicate key in checkpoint visited set");
                     self.added(1);
@@ -679,7 +749,7 @@ impl Visited {
             Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
             Store::Narrow(table) => table.peak(more),
             Store::Wide(table) => table.peak(more),
-            Store::Runs(_) => return false,
+            Store::Runs(_) | Store::Released(_) => return false,
         };
         if self.spill.as_ref().is_some_and(|cfg| peak >= cfg.ram) {
             return true;
@@ -689,7 +759,7 @@ impl Visited {
                 table.grown(more).is_some()
             }
             Store::Wide(table) => table.grown(more).is_some(),
-            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) => false,
+            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => false,
         }
     }
 
@@ -705,6 +775,7 @@ impl Visited {
             Store::Narrow(table) => table.peak(more),
             Store::Wide(table) => table.peak(more),
             Store::Runs(_) => return Ok(()),
+            Store::Released(_) => return Err(eyre!("visited set was already released").into()),
         };
         if self.spill.as_ref().is_some_and(|cfg| peak >= cfg.ram) {
             return self.move_to_files();
@@ -712,7 +783,7 @@ impl Visited {
         match &mut self.store {
             Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.make_room::<P>(more, pool)?,
             Store::Wide(table) => table.make_room::<P>(more, pool)?,
-            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) => {}
+            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => {}
         }
         Ok(())
     }
@@ -731,13 +802,16 @@ impl Visited {
         if matches!(self.store, Store::Runs(_)) {
             return Ok(());
         }
+        if matches!(self.store, Store::Released(_)) {
+            return Err(eyre!("visited set was already released").into());
+        }
         let cfg = self.spill.as_ref().ok_or_else(|| eyre!("a store with no directory moved to files"))?.clone();
         let old_bytes = match &self.store {
             Store::Bitmap { bits, numbers } => bits.bytes() + numbers.as_ref().map_or(0, |n| n.slots().saturating_mul(n.slot_bytes())),
             Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.slots().saturating_mul(n.slot_bytes())),
             Store::Narrow(table) => table.slots().saturating_mul(table.slot_bytes()),
             Store::Wide(table) => table.slots().saturating_mul(table.slot_bytes()),
-            Store::Runs(_) => 0,
+            Store::Runs(_) | Store::Released(_) => 0,
         };
         let transfer_ram = cfg.ram.saturating_sub(old_bytes);
         let mut runs = DiscoveryRuns::new_for_transfer(&cfg.dir, transfer_ram)?;
@@ -789,7 +863,7 @@ impl Visited {
                     err?;
                 }
             }
-            Store::Runs(_) => unreachable!("checked above"),
+            Store::Runs(_) | Store::Released(_) => unreachable!("checked above"),
         }
         if transfer_ram == 0 {
             runs.flush_pending()?;
@@ -868,7 +942,7 @@ impl Visited {
         match &mut self.store {
             Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.len += n,
             Store::Wide(table) => table.len += n,
-            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) => {}
+            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => {}
         }
     }
 
@@ -908,7 +982,7 @@ impl Visited {
             }
             Store::Narrow(table) => hashed::<P, _>(table, P::fp(state).lo()),
             Store::Wide(table) => hashed::<P, _>(table, Wide::<P>::fp(state)),
-            Store::Compact { .. } | Store::Runs(_) => Entered::NoRoom,
+            Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => Entered::NoRoom,
         }
     }
 
@@ -928,7 +1002,7 @@ impl Visited {
                     table.keys.clear(at as usize);
                     table.len -= 1;
                 }
-                Store::Compact { .. } | Store::Runs(_) => unreachable!("checker error: a store that takes no key back"),
+                Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => unreachable!("checker error: a store that takes no key back"),
             }
         }
     }
@@ -1010,6 +1084,36 @@ mod tests {
             }
             assert!(visited.contains::<Params>(visited.key::<Params>(&[count + 63])).unwrap(), "{name} post last");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_preserves_summary_and_drops_spill_backing() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let dir = std::env::temp_dir().join(format!("warpspec-visited-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = Storage {
+            table: Policy::Exact,
+            spill: Some((dir.clone(), 140 << 10)),
+            ..Default::default()
+        };
+        let mut visited = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
+        for id in 0..3000u64 {
+            assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);
+        }
+        visited.move_to_files().unwrap();
+        let before = visited.summary();
+        assert!(matches!(before, VisitedIndex::Spill { flushes, file_runs } if flushes > 0 && file_runs > 0));
+        assert!(visited.files());
+
+        visited.release();
+        assert_eq!(visited.summary(), before);
+        assert!(!visited.files());
+        assert!(visited.bitmap().is_none());
+        let remaining = std::fs::read_dir(&dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(remaining, 0, "released spilled visited set should leave no spill files behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

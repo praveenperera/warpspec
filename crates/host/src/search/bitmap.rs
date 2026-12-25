@@ -1,0 +1,715 @@
+//! Direct parallel atomic-bitmap BFS fast path for plain passing searches
+//!
+//! When a quiet model runs plain BFS with a dense 1-word bitmap (`!SYMMETRY`, `!VIEW`, no
+//! liveness, no checkpoints, no full graph / seen-states capture, and no frontier limit),
+//! intra-level discovery order cannot affect passing totals (`generated`, `distinct`, `depth`,
+//! `widest`). Workers expand chunks of the current level directly against the lock-free
+//! `AtomicBitmap` using test-and-test-and-set, storing newly discovered 1-word states in
+//! worker-local `Vec<P::St>` shards swapped in O(1) between levels. On any suspect condition
+//! (deadlock, invariant/action-property failure, overflow, pruned failure, or key outside the
+//! bitmap), the fast path aborts cleanly without mutating the caller's frontier or lineage so
+//! the caller resets the bitmap and finishes through the exact one-worker-order engine
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use color_eyre::eyre::Result;
+use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, VisitEnd, WorkerStop};
+use warpspec_store::dense::{AtomicBitmap, Insert};
+
+use super::pool::Pool;
+use super::route::Quiet;
+use super::span::Checks;
+use crate::Storage;
+use crate::check_order::eval_action_props;
+use crate::generated::{GenSink, Spec};
+
+/// Whether a search may take the lock-free bitmap fast path. Requires plain in-memory bitmap
+/// storage without spilling, frontiers, checkpoints, liveness, or full discovery retention
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eligible(
+    parallel: bool,
+    has_bitmap: bool,
+    plain: bool,
+    no_live: bool,
+    full_states: bool,
+    keep_all: bool,
+    checkpoint: bool,
+    dfid: bool,
+    custom_sizes: bool,
+    storage: &Storage,
+) -> bool {
+    parallel
+        && has_bitmap
+        && plain
+        && no_live
+        && !full_states
+        && !keep_all
+        && !checkpoint
+        && !dfid
+        && !custom_sizes
+        && storage.frontier.is_none()
+        && storage.spill.is_none()
+}
+
+/// States a worker claims at a time during a wide level
+const CHUNK: usize = 256;
+/// Minimum level width to wake the worker pool; narrower levels run on the calling thread
+const PARALLEL_MIN: usize = 512;
+
+/// Completed totals from a passing fast bitmap BFS
+pub(super) struct FastTotals {
+    pub(super) totals: WorkerStop,
+    pub(super) kept: u64,
+    pub(super) widest: u64,
+}
+
+/// Padded per-worker output buffer to avoid false sharing across threads
+#[repr(align(128))]
+struct Shard<St> {
+    next: Vec<St>,
+    bits: Vec<u64>,
+    generated: u64,
+    kept: u64,
+    inserted: u64,
+}
+
+impl<St> Shard<St> {
+    fn new(step_words: usize) -> Self {
+        Self {
+            next: Vec::new(),
+            bits: vec![0; step_words],
+            generated: 0,
+            kept: 0,
+            inserted: 0,
+        }
+    }
+}
+
+struct Sink<'a, P: Spec> {
+    bits: &'a AtomicBitmap,
+    parent: &'a P::St,
+    next: &'a mut Vec<P::St>,
+    step_bits: &'a mut [u64],
+    has_invariants: bool,
+    check_actions: bool,
+    generated: u64,
+    kept: u64,
+    inserted: u64,
+    suspect: bool,
+}
+
+impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
+    #[inline(always)]
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, s: &P::St) {
+        self.kept += 1;
+        if self.suspect {
+            return;
+        }
+        if self.check_actions && eval_action_props::<P>(self.parent, s, self.step_bits).is_some() {
+            self.suspect = true;
+            return;
+        }
+        let word = s.as_ref()[0];
+        // test-and-test-and-set avoids atomic write invalidations on already-visited states
+        if self.bits.contains(word) {
+            return;
+        }
+        match self.bits.insert(word) {
+            Insert::Present => {}
+            Insert::Added => {
+                if self.has_invariants && P::invariants_hold(s) != 0 {
+                    self.suspect = true;
+                    return;
+                }
+                self.next.push(*s);
+                self.inserted += 1;
+            }
+            Insert::Outside => {
+                self.suspect = true;
+            }
+        }
+    }
+
+    fn overflow(&mut self) {
+        self.suspect = true;
+    }
+
+    fn pruned(&mut self, _: u32) {
+        self.suspect = true;
+    }
+}
+
+fn expand_slice<P: Spec>(
+    parents: &[P::St],
+    bitmap: &AtomicBitmap,
+    shard: &mut Shard<P::St>,
+    checks: Checks,
+    has_invariants: bool,
+    aborted: &AtomicBool,
+) -> bool {
+    let mut gen_total = 0u64;
+    let mut kept_total = 0u64;
+    let mut ins_total = 0u64;
+    for parent in parents {
+        if aborted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut sink = Sink::<P> {
+            bits: bitmap,
+            parent,
+            next: &mut shard.next,
+            step_bits: &mut shard.bits,
+            has_invariants,
+            check_actions: checks.actions,
+            generated: 0,
+            kept: 0,
+            inserted: 0,
+            suspect: false,
+        };
+        let n = P::successors(parent, true, &mut sink);
+        if sink.suspect || (checks.deadlock && (n == 0 || sink.generated == 0)) {
+            aborted.store(true, Ordering::Relaxed);
+            return false;
+        }
+        gen_total += sink.generated;
+        kept_total += sink.kept;
+        ins_total += sink.inserted;
+    }
+    shard.generated += gen_total;
+    shard.kept += kept_total;
+    shard.inserted += ins_total;
+    true
+}
+
+/// Finishes a plain bitmap BFS starting right after row 0 was expanded in order.
+/// Returns `Ok(None)` if any suspect condition requires falling back to exact ordered search.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run<P: Spec>(
+    pool: &mut Pool<'_>,
+    bitmap: &AtomicBitmap,
+    prefix: InitPrefix,
+    mut level: BfsFrontier,
+    mut dequeued: u64,
+    mut change: ExpansionDelta,
+    mut totals: WorkerStop,
+    mut kept_total: u64,
+    mut widest: u64,
+    remaining_in_level: Vec<P::St>,
+    seeded_next_level: Vec<P::St>,
+    checks: Checks,
+    _: Quiet,
+) -> Result<Option<FastTotals>> {
+    let workers = pool.workers().get();
+    let has_invariants = !P::meta().invariant_names.is_empty();
+    let step_words = P::meta().live.step_atoms.div_ceil(64).max(1);
+    let mut cur_shards: Vec<Vec<P::St>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut out_shards: Vec<Mutex<Shard<P::St>>> =
+        (0..workers).map(|_| Mutex::new(Shard::new(step_words))).collect();
+    let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+    let aborted = AtomicBool::new(false);
+
+    // seed level 1 remainder and level 2 states already discovered by row 0
+    if !remaining_in_level.is_empty() {
+        cur_shards[0] = remaining_in_level;
+        out_shards[0].get_mut().unwrap_or_else(PoisonError::into_inner).next = seeded_next_level;
+    } else {
+        // level 1 had only row 0; advance directly into level 2
+        if totals.queue == 0 {
+            return Ok(Some(FastTotals { totals, kept: kept_total, widest }));
+        }
+        level = BfsFrontier {
+            initial: totals.initial,
+            generated: totals.generated,
+            distinct: totals.distinct,
+            width: totals.queue.try_into()?,
+            level: totals.diameter.try_into()?,
+        };
+        dequeued = 0;
+        change = ExpansionDelta::default();
+        widest = widest.max(level.width.get());
+        cur_shards[0] = seeded_next_level;
+    }
+
+    loop {
+        let level_len: usize = cur_shards.iter().map(Vec::len).sum();
+        if level_len == 0 {
+            break;
+        }
+        if dequeued == 0 {
+            crate::progress::publish(crate::progress::Snapshot::Bfs {
+                depth: level.level.get(),
+                generated: totals.generated,
+                distinct: totals.distinct,
+                queue: totals.queue,
+                init: Some(prefix.inserted),
+                init_generated: Some(prefix.emitted),
+            });
+        }
+        for slot in &mut out_shards {
+            let s = slot.get_mut().unwrap_or_else(PoisonError::into_inner);
+            s.generated = 0;
+            s.kept = 0;
+            s.inserted = 0;
+        }
+
+        if workers == 1 || level_len < PARALLEL_MIN {
+            let shard = out_shards[0].get_mut().unwrap_or_else(PoisonError::into_inner);
+            for src in &cur_shards {
+                if !src.is_empty()
+                    && !expand_slice::<P>(src, bitmap, shard, checks, has_invariants, &aborted)
+                {
+                    return Ok(None);
+                }
+            }
+        } else {
+            chunks.clear();
+            for (si, src) in cur_shards.iter().enumerate() {
+                let mut at = 0;
+                while at < src.len() {
+                    let end = (at + CHUNK).min(src.len());
+                    chunks.push((si, at, end));
+                    at = end;
+                }
+            }
+            let next_chunk = AtomicUsize::new(0);
+            let cur_ref = &cur_shards;
+            let out_ref = &out_shards;
+            let chunks_ref = &chunks;
+            let aborted_ref = &aborted;
+            pool.run(workers.min(chunks.len()), &|id| {
+                let mut guard = out_ref[id.index()].lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if aborted_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(si, start, end)) = chunks_ref.get(idx) else {
+                        return;
+                    };
+                    if !expand_slice::<P>(
+                        &cur_ref[si][start..end],
+                        bitmap,
+                        &mut guard,
+                        checks,
+                        has_invariants,
+                        aborted_ref,
+                    ) {
+                        return;
+                    }
+                }
+            });
+            if aborted.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
+
+        let mut lvl_gen = 0u64;
+        let mut lvl_kept = 0u64;
+        let mut lvl_ins = 0u64;
+        for (cur, out) in cur_shards.iter_mut().zip(out_shards.iter_mut()) {
+            let shard = out.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let (Some(g), Some(k), Some(i)) = (
+                lvl_gen.checked_add(shard.generated),
+                lvl_kept.checked_add(shard.kept),
+                lvl_ins.checked_add(shard.inserted),
+            ) else {
+                return Ok(None);
+            };
+            lvl_gen = g;
+            lvl_kept = k;
+            lvl_ins = i;
+            cur.clear();
+            std::mem::swap(cur, &mut shard.next);
+        }
+
+        let Some(delta) = ExpansionDelta::from_visit(lvl_gen, 0, lvl_ins, VisitEnd::Settled) else {
+            return Ok(None);
+        };
+        let (Some(next_gen), Some(next_ins), Some(next_enq), Some(next_deq), Some(next_kept)) = (
+            change.generated.checked_add(delta.generated),
+            change.inserted.checked_add(delta.inserted),
+            change.enqueued.checked_add(delta.enqueued),
+            dequeued.checked_add(level_len as u64),
+            kept_total.checked_add(lvl_kept),
+        ) else {
+            return Ok(None);
+        };
+        let next_change = ExpansionDelta { generated: next_gen, inserted: next_ins, enqueued: next_enq };
+        let Some(next_totals) = level.at_stop(next_deq, next_change) else {
+            return Ok(None);
+        };
+        totals = next_totals;
+        kept_total = next_kept;
+
+        if totals.queue == 0 {
+            break;
+        }
+        level = BfsFrontier {
+            initial: totals.initial,
+            generated: totals.generated,
+            distinct: totals.distinct,
+            width: totals.queue.try_into()?,
+            level: totals.diameter.try_into()?,
+        };
+        dequeued = 0;
+        change = ExpansionDelta::default();
+        widest = widest.max(level.width.get());
+    }
+
+    Ok(Some(FastTotals { totals, kept: kept_total, widest }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+
+    use color_eyre::eyre::bail;
+    use warpspec_abi::wire::claim::{
+        BfsExit, Encoding, ExecutionId, Request, Search, SearchExit, StartupId,
+    };
+    use warpspec_store::dense::DenseKey;
+
+    use crate::StorageTable;
+    use crate::generated::{
+        BuildOutcome, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
+        SpecMeta,
+    };
+    use crate::search::{Discoveries, InitEvidence, Properties, run_sized};
+
+    const fn empty_live() -> LiveMeta {
+        LiveMeta {
+            on: false,
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: &[],
+            fair: &[],
+            init: &[],
+            action: &[],
+            checks: &[],
+            tableau: None,
+            solutions: &[],
+            safety_sinks: &[],
+        }
+    }
+
+    /// Dense 1-word fan-out graph parameterized by behavior:
+    /// - `MODE = 0`: passing graph of 1,500 states (levels wide enough to exercise parallel chunks)
+    /// - `MODE = 1`: invariant violation at state 700
+    /// - `MODE = 2`: deadlock at state 650
+    /// - `MODE = 3`: action property violation on transition `600 -> 601`
+    struct DenseModel<const MODE: u8>;
+
+    impl<const MODE: u8> DenseModel<MODE> {
+        fn next_states(x: u64) -> Vec<u64> {
+            match MODE {
+                0 | 1 | 3 => {
+                    if x == 0 {
+                        (1..=600).collect()
+                    } else if x <= 600 {
+                        let a = 600 + x;
+                        let b = if x + 1 <= 600 { x + 1 } else { 1 };
+                        vec![a, b]
+                    } else if x < 1499 {
+                        vec![x + 1]
+                    } else {
+                        vec![0]
+                    }
+                }
+                2 => {
+                    if x == 0 {
+                        (1..=600).collect()
+                    } else if x == 650 {
+                        Vec::new()
+                    } else if x <= 600 {
+                        vec![600 + x]
+                    } else {
+                        vec![0]
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    impl<const MODE: u8> Spec for DenseModel<MODE> {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static PASS: SpecMeta = SpecMeta {
+                name: "dense_pass",
+                code: ModelCode::Generated(b"dense_pass"),
+                check_deadlock: true,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 12,
+                live: empty_live(),
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            static INV: SpecMeta = SpecMeta {
+                name: "dense_inv",
+                code: ModelCode::Generated(b"dense_inv"),
+                invariant_names: &["Safe"],
+                live: empty_live(),
+                ..PASS
+            };
+            static DEADLOCK: SpecMeta = SpecMeta {
+                name: "dense_deadlock",
+                code: ModelCode::Generated(b"dense_deadlock"),
+                live: empty_live(),
+                ..PASS
+            };
+            static ACT: SpecMeta = SpecMeta {
+                name: "dense_act",
+                code: ModelCode::Generated(b"dense_act"),
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 1,
+                    atom_names: &["OkStep"],
+                    fair: &[],
+                    init: &[],
+                    action: &[("ActProp", 0)],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                ..PASS
+            };
+            match MODE {
+                0 => &PASS,
+                1 => &INV,
+                2 => &DEADLOCK,
+                3 => &ACT,
+                _ => unreachable!(),
+            }
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            let nexts = Self::next_states(s[0]);
+            for &x in &nexts {
+                sink.generated();
+                sink.emit(&[x]);
+            }
+            nexts.len() as u32
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(MODE == 1 && s[0] == 700)
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            DenseKey::fingerprint(s[0])
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(s: &Self::St, t: &Self::St, _: bool, bits: &mut [u64]) -> u32 {
+            if MODE == 3 {
+                // bit 0 is OkStep: false when stepping 600 -> 1200
+                if !(s[0] == 600 && t[0] == 1200) {
+                    bits[0] |= 1;
+                }
+            }
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned successors")
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned initial states")
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned successors")
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned initial states")
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            bail!("no overflow successors")
+        }
+
+        fn ordered_builds(
+            s: &Self::St,
+            visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool,
+        ) -> OrderedWalk {
+            let nexts = Self::next_states(s[0]);
+            for (i, &x) in nexts.iter().enumerate() {
+                let cursor = [i as u64];
+                let st = [x];
+                if visit(OrderedBuild {
+                    slot: 0,
+                    cursor: &cursor,
+                    copies: 1,
+                    outcome: BuildOutcome::Kept,
+                    state: &st,
+                }) {
+                    return OrderedWalk::Walked(i as u32 + 1);
+                }
+            }
+            OrderedWalk::Walked(nexts.len() as u32)
+        }
+    }
+
+    fn run_model<const MODE: u8>(storage: &Storage) -> SearchExit {
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: DenseModel::<MODE>::meta().name.to_owned().try_into().unwrap(),
+            words: 1u64.try_into().unwrap(),
+            deadlock: true,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let mut seen = Discoveries::<DenseModel<MODE>>::new(storage).unwrap();
+        let exit = run_sized(
+            &mut seen,
+            &request,
+            storage,
+            Properties::Checked,
+            InitEvidence::Strict,
+            None,
+        )
+        .unwrap();
+        if storage.table == StorageTable::Automatic && storage.spill.is_none() {
+            assert_eq!(seen.index, Some(warpspec_abi::wire::VisitedIndex::Bitmap));
+        }
+        exit
+    }
+
+    #[test]
+    fn bitmap_fast_path_matches_ordered_search_across_workers_and_respects_spill() {
+        let dir = std::env::temp_dir().join(format!("warpspec-bitmap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // --spill must disable the bitmap fast path even when the bitmap fits in RAM
+        let plain_storage = Storage::default();
+        assert!(eligible(true, true, true, true, false, false, false, false, false, &plain_storage));
+        let spill_storage = Storage {
+            spill: Some((PathBuf::from(&dir), 64 << 20)),
+            ..Default::default()
+        };
+        assert!(!eligible(true, true, true, true, false, false, false, false, false, &spill_storage));
+
+        // 0: passing wide graph (> 512 states per level), 1: invariant, 2: deadlock, 3: action property
+        let ref_pass = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_pass, SearchExit::Bfs(BfsExit::Finished { totals, .. }) if totals.distinct == 1500));
+        let ref_inv = run_model::<1>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_inv, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+        let ref_dead = run_model::<2>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_dead, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+        let ref_act = run_model::<3>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        assert!(matches!(ref_act, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
+
+        for workers in [1usize, 2, 4] {
+            let auto = Storage {
+                table: StorageTable::Automatic,
+                workers: NonZeroUsize::new(workers),
+                ..Default::default()
+            };
+            assert_eq!(run_model::<0>(&auto), ref_pass, "pass workers={workers}");
+            assert_eq!(run_model::<1>(&auto), ref_inv, "inv workers={workers}");
+            assert_eq!(run_model::<2>(&auto), ref_dead, "deadlock workers={workers}");
+            assert_eq!(run_model::<3>(&auto), ref_act, "act workers={workers}");
+        }
+
+        // spilled run on the passing dense model also matches exactly without using bitmap::run
+        let spilled = Storage {
+            table: StorageTable::Automatic,
+            workers: NonZeroUsize::new(4),
+            spill: Some((dir.clone(), 64 << 20)),
+            ..Default::default()
+        };
+        assert_eq!(run_model::<0>(&spilled), ref_pass, "spilled pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

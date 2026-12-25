@@ -240,6 +240,16 @@ impl Lineage {
         self.roots.len() as u64 + self.non_roots
     }
 
+    /// Drops all stored roots, blocks, and spill files when the lineage log is no longer needed
+    pub(crate) fn release(&mut self) {
+        self.roots = Vec::new();
+        self.blocks = Vec::new();
+        self.bytes = Bytes::Ram(Vec::new());
+        self.cur = Vec::new();
+        self.cur_count = 0;
+        self.non_roots = 0;
+    }
+
     /// Distinct initial-state roots recorded
     pub(crate) fn roots(&self) -> u64 {
         self.roots.len() as u64

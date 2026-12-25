@@ -145,15 +145,12 @@ impl DiscoveryRuns {
     }
 
     /// An empty index configured for streaming keys out of an in-memory store without exceeding
-    /// the remaining host-memory headroom `transfer_ram`: caps the staging buffer at 4,096
-    /// entries (~192 KiB) and sends runs beyond `transfer_ram` straight to disk. Call
-    /// [`Self::set_budget`] once the old store has been dropped
+    /// the remaining host-memory headroom `transfer_ram`: sizes the staging buffer to a quarter
+    /// of `transfer_ram` clamped to `FENCE..=4096` entries (~6 KiB..192 KiB) and sends runs
+    /// beyond `transfer_ram` straight to disk. Call [`Self::set_budget`] once the old store has
+    /// been dropped
     pub fn new_for_transfer(dir: &std::path::Path, transfer_ram: u64) -> Result<Self> {
-        let buffered = if transfer_ram == 0 {
-            4096
-        } else {
-            (transfer_ram / 4 / BUFFERED).clamp(FENCE as u64, 4096)
-        };
+        let buffered = (transfer_ram / 4 / BUFFERED).clamp(FENCE as u64, 4096);
         let runs = Config { dir: dir.to_path_buf(), ram: transfer_ram.saturating_sub(buffered * BUFFERED) };
         Ok(Self {
             runs: Vec::new(),
@@ -460,5 +457,21 @@ mod tests {
         assert!(runs.find_sorted(&[key(2), key(1)], &mut FindScratch::default(), |_, _| ()).is_err());
         drop(runs);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn transfer_staging_floor_is_monotonic_at_tiny_headroom() {
+        let dir = std::env::temp_dir().join(format!("warpspec-discoveries-transfer-{}", std::process::id()));
+        let mut prev = 0usize;
+        for headroom in [0u64, 1024, 4096, 65536, 1 << 20, 1 << 30] {
+            let runs = DiscoveryRuns::new_for_transfer(&dir, headroom).unwrap();
+            assert!(runs.buffered >= FENCE, "headroom={headroom} buffered={}", runs.buffered);
+            assert!(runs.buffered <= 4096, "headroom={headroom} buffered={}", runs.buffered);
+            assert!(runs.buffered >= prev, "non-monotonic at headroom={headroom}: {} < {prev}", runs.buffered);
+            prev = runs.buffered;
+            drop(runs);
+        }
+        assert_eq!(DiscoveryRuns::new_for_transfer(&dir, 0).unwrap().buffered, FENCE);
+        let _ = std::fs::remove_dir(dir);
     }
 }

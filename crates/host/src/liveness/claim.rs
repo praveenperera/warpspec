@@ -29,6 +29,9 @@ pub(crate) struct Recorder<P: Spec> {
     reached: bool,
     /// Whether each edge keeps the hash of the state its step reached (VIEW)
     hashes: bool,
+    /// Whether this recorder runs the unreduced concrete-state pass under SYMMETRY (skipping
+    /// initial-only PROPERTY atoms that belong to the reduced orbit search)
+    full_states: bool,
     /// The states whose atoms raised where TLC evaluates them only later, as it expands the
     /// state or one that steps to it
     raised: HashSet<u32>,
@@ -167,22 +170,38 @@ impl<P: Spec> Recorder<P> {
     pub(crate) fn new(spill: &LiveSpill) -> Result<Self> {
         use warpspec_abi::check_order::TemporalGraph;
         let m = P::meta();
-        // a cycle of orbits can satisfy fairness without a behavior, and the claimed search
-        // keeps no other graph
         if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
             return Err(crate::HostStop::unsupported(
                 "temporal PROPERTIES under SYMMETRY, which need the graph of every state rather than of orbits",
             )
             .into());
         }
-        if m.view && m.live.has_safety_temporal() {
+        Self::build(spill, m.view, false)
+    }
+
+    /// An empty full-state graph kept within `spill`, for temporal checks under SYMMETRY
+    pub(crate) fn new_full_states(spill: &LiveSpill) -> Result<Self> {
+        use warpspec_abi::check_order::TemporalGraph;
+        let m = P::meta();
+        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
+            return Err(crate::HostStop::unsupported(
+                "full-state liveness graph requires SYMMETRY without VIEW",
+            )
+            .into());
+        }
+        Self::build(spill, false, true)
+    }
+
+    fn build(spill: &LiveSpill, track_view: bool, full_states: bool) -> Result<Self> {
+        let m = P::meta();
+        if track_view && m.live.has_safety_temporal() {
             return Err(crate::HostStop::unsupported(
                 "liveness under the cfg's VIEW: safety-temporal PROPERTIES are checked on concrete successors in TLC's tableau and may disagree under aliased views",
             )
             .into());
         }
         let bytes = |atoms: usize| atoms.div_ceil(8).max(1);
-        let reached = reaches::<P>();
+        let reached = track_view && reaches::<P>();
         let sbw = bytes(m.live.state_atoms);
         let mem = Mem::new(spill);
         let mut graph = Rec::new(P::W, P::Fp::WORDS, sbw, bytes(m.live.step_atoms), if reached { sbw } else { 0 });
@@ -196,7 +215,8 @@ impl<P: Spec> Recorder<P> {
             trackers: SafetyCheckers::empty(),
             agreement: ViewAgreement::default(),
             reached,
-            hashes: m.view,
+            hashes: track_view,
+            full_states,
             raised: HashSet::new(),
             steps: Steps::default(),
             found: Found::default(),
@@ -209,7 +229,7 @@ impl<P: Spec> Recorder<P> {
     pub(crate) fn admit(&mut self, s: &P::St, initial: bool) -> Result<Option<AtomRaised<P::St>>> {
         let mut found = std::mem::take(&mut self.found);
         found.clear();
-        found.push::<P>(s, initial);
+        found.push::<P>(s, initial && !self.full_states);
         let raised = self.admit_with(s, initial, &found, 0);
         self.found = found;
         raised
@@ -223,7 +243,7 @@ impl<P: Spec> Recorder<P> {
             .ok_or_else(|| eyre!("checker error: the liveness graph has over 2^32 states"))?;
         let (code, width) = (found.codes[n], words(P::meta().live.state_atoms));
         let bits = &found.atoms[n * width..(n + 1) * width];
-        let at = P::meta().live.atom_at(code, initial, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1);
+        let at = P::meta().live.atom_at(code, initial && !self.full_states, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1);
         self.graph.states.extend_from_slice(s.as_ref());
         pack(bits, self.graph.sbw, &mut self.graph.sb);
         if initial {
