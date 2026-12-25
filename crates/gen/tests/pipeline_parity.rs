@@ -1841,3 +1841,33 @@ Inv ==
     )
     .compiles(End::Pass, (2, 3, 2));
 }
+
+/// Comma-separated universal quantifier domains and nested `eval` expressions under `\A` keep
+/// sound bounds and match TLC on compiled execution without encoding overflow
+#[test]
+fn universal_quantifier_domains_and_eval_isolation_match_tlc() {
+    case(
+        "LetQuantDomainComma",
+        r#"EXTENDS Naturals
+VARIABLES n, f
+Init == n \in 1..3 /\ f = [i \in 1..3 |-> 0]
+Next == n' \in 1..3 /\ \E p \in 1..3 : f' = [f EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+Keep == LET k == n IN \A b \in {3}, i \in 1..k : f[i] <= 5
+TypeOK == f \in [1..3 -> 0..9]"#,
+        "CONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1176, 10587, 24));
+    case(
+        "EvalUnivIsolation",
+        r#"EXTENDS Naturals
+VARIABLES clock, flag, y
+Init == clock = [p \in 1..3 |-> 0] /\ flag = [p \in 1..3 |-> FALSE] /\ y = 0
+Next == \/ /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE @]
+           /\ flag' = [p \in 1..3 |-> clock'[p] > 5 /\ clock'[1] <= 5]
+           /\ y' = y
+        \/ flag[2] /\ y' = 100 /\ UNCHANGED <<clock, flag>>
+Inv == \A p \in 1..3 : flag[p] = (clock[p] > 5 /\ clock[1] <= 5)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1400, 4681, 29));
+}

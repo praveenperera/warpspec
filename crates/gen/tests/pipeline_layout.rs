@@ -435,6 +435,68 @@ TypeOK == f \in [1..3 -> 0..9]
         "f must keep 0..9, not narrow to 0..5 via shifted LET scope: {:?}",
         f_var.repr
     );
+
+    let let_quant_comma = Fixture::load(
+        "LetQuantDomainComma",
+        r#"---- MODULE LetQuantDomainComma ----
+EXTENDS Naturals
+VARIABLES n, f
+Init == n \in 1..3 /\ f = [i \in 1..3 |-> 0]
+Next == n' \in 1..3 /\ \E p \in 1..3 : f' = [f EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+Keep == LET k == n IN \A b \in {3}, i \in 1..k : f[i] <= 5
+TypeOK == f \in [1..3 -> 0..9]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_comma = let_quant_comma
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    assert!(
+        f_comma.bit_width.bits() >= 10,
+        "f must keep 0..9, not narrow to 0..5 via shifted comma-quantifier LET scope: {:?}",
+        f_comma.repr
+    );
+
+    // evaluating a nested conjunction inside `\A p` must not inherit the outer universal
+    // binder into its local `assume` calls, or `flag[2]` would look unreachable and drop `y = 100`
+    let eval_univ = Fixture::load(
+        "EvalUnivIsolation",
+        r#"---- MODULE EvalUnivIsolation ----
+EXTENDS Naturals
+VARIABLES clock, flag, y
+Init == clock = [p \in 1..3 |-> 0] /\ flag = [p \in 1..3 |-> FALSE] /\ y = 0
+Next == \/ /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE @]
+           /\ flag' = [p \in 1..3 |-> clock'[p] > 5 /\ clock'[1] <= 5]
+           /\ y' = y
+        \/ flag[2] /\ y' = 100 /\ UNCHANGED <<clock, flag>>
+Inv == \A p \in 1..3 : flag[p] = (clock[p] > 5 /\ clock[1] <= 5)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let y_var = eval_univ
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "y")
+        .unwrap();
+    assert!(
+        y_var.bit_width.bits() > 0,
+        "y = 100 must remain reachable in layout: {:?}",
+        y_var.repr
+    );
 }
 
 #[test]

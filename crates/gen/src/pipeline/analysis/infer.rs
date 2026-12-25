@@ -560,7 +560,11 @@ impl<'a> Infer<'a, '_> {
         if let Some(id) = self.memo.get(&key) {
             return *id;
         }
+        // outer universal bindings apply only to top-level asserted facts under `\A`,
+        // never to local `assume` calls made while evaluating an expression
+        let saved = std::mem::take(&mut self.univ);
         let out = self.eval_kind(e, cx);
+        self.univ = saved;
         self.memo.insert(key, out);
         self.log.push(key);
         out
@@ -1228,20 +1232,21 @@ impl<'a> Infer<'a, '_> {
             }
             (ExprKind::Quant(forall, binds, body), _) if *forall == holds => {
                 let mut env = cx.env;
-                let mut prev: Option<(ShapeId, &'a Expr, EnvId)> = None;
+                let mut prev: Option<(ShapeId, &'a Expr)> = None;
                 let mut non_empty = true;
                 let saved = self.univ.len();
                 for b in binds {
-                    let (set, set_expr, set_env) = match prev {
+                    // SANY resolves every quantifier domain in the outer scope before any
+                    // binder of the same quantifier is pushed
+                    let (set, set_expr) = match prev {
                         Some(p) if b.shares_set => p,
-                        _ => (self.eval(&b.set, Cx { env, ..cx }), &b.set, env),
+                        _ => (self.eval(&b.set, cx), &b.set),
                     };
-                    prev = Some((set, set_expr, set_env));
-                    let set_cx = Cx { env: set_env, ..cx };
-                    let bind_non_empty = self.is_non_empty(set, set_expr, set_cx);
+                    prev = Some((set, set_expr));
+                    let bind_non_empty = self.is_non_empty(set, set_expr, cx);
                     non_empty &= bind_non_empty;
                     let domain = (!b.tuple)
-                        .then(|| self.univ_domain(set, set_expr, set_cx))
+                        .then(|| self.univ_domain(set, set_expr, cx))
                         .flatten();
                     let x = self.s.elem(set);
                     // tag quantifier frames with the quantifier expression id so an operator
