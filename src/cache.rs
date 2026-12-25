@@ -302,10 +302,13 @@ impl<'s> InputKey<'s> {
         if package.startup() != input.identity {
             return None;
         }
+        let module = package.lir()?;
+        let runner_key = key::package_key(&self.key, package);
         Some(Keyed {
             store: self.store,
-            key: self.key,
-            module: package.lir()?,
+            code_key: self.key,
+            runner_key,
+            module,
         })
     }
 }
@@ -320,11 +323,14 @@ pub(crate) struct CodeUse {
     pub(crate) dir: PathBuf,
 }
 
-/// One check's compiled package under its cache key
+/// One check's compiled package under its cache keys
 pub(crate) struct Keyed<'s> {
     module: &'s VerifiedModule,
     store: &'s Store,
-    key: Key,
+    /// Pre-compile key for JIT `.wscode` images (verified against `module` on decode)
+    code_key: Key,
+    /// Package-bound key for cached rustc runners
+    runner_key: Key,
 }
 
 /// The area cached rustc runners live in, one directory per key
@@ -344,13 +350,13 @@ impl Keyed<'_> {
         if !store.limits.keeps_images() {
             return None;
         }
-        let artifact = hit(&store.root, &self.key, self.module).ok()??;
+        let artifact = hit(&store.root, &self.code_key, self.module).ok()??;
         Some((artifact, self.image_use(true)))
     }
 
     fn image_use(&self, hit: bool) -> CodeUse {
         CodeUse {
-            key: self.key.clone(),
+            key: self.code_key.clone(),
             hit,
             dir: CacheDir::under(&self.store.root, "v1/code").path(),
         }
@@ -364,7 +370,7 @@ impl Keyed<'_> {
             return None;
         }
         let (artifact, hit) =
-            cached_image(&store.root, &self.key, self.module, store.limits).ok()?;
+            cached_image(&store.root, &self.code_key, self.module, store.limits).ok()?;
         Some((artifact, self.image_use(hit)))
     }
 
@@ -379,12 +385,12 @@ impl Keyed<'_> {
     pub(crate) fn runner(&self, source: &rustc::Source) -> Result<HeldRunner<'_>> {
         let store = self.store;
         let guard = lock(&store.root, false)?;
-        let name = self.key.to_string();
+        let name = self.runner_key.to_string();
         let dir = CacheDir::under(&store.root, Path::new(MODELS).join(&name));
         let exe = format!("runner{}", std::env::consts::EXE_SUFFIX);
         let marker = format!("warpspec-model\n{name}\n");
         let code = |hit| CodeUse {
-            key: self.key.clone(),
+            key: self.runner_key.clone(),
             hit,
             dir: dir.path(),
         };
@@ -399,8 +405,9 @@ impl Keyed<'_> {
         let stamped = || {
             read_text(&dir, MODEL_MARKER).is_some_and(|m| m == marker)
                 && read_bytes(&dir, &exe).is_some_and(|bytes| {
-                    read_text(&dir, RUNNER_STAMP)
-                        .is_some_and(|s| s == runner_stamp(&self.key, source.label(), &bytes))
+                    read_text(&dir, RUNNER_STAMP).is_some_and(|s| {
+                        s == runner_stamp(&self.runner_key, source.label(), &bytes)
+                    })
                 })
         };
         if stamped() {
@@ -432,7 +439,7 @@ impl Keyed<'_> {
                     read_bytes(&dir, &exe).ok_or_else(|| eyre!("read the cached runner"))?;
                 dir.write_atomic(
                     RUNNER_STAMP,
-                    runner_stamp(&self.key, source.label(), &bytes).as_bytes(),
+                    runner_stamp(&self.runner_key, source.label(), &bytes).as_bytes(),
                     Replace::Any,
                 )?;
                 Ok(path.clone())

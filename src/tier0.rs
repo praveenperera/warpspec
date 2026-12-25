@@ -8,7 +8,7 @@
 //! which issues the probe's ledger and grants the check's own machine its effects. The check
 //! adopts an answer only through it, while the machine has made no effect:
 //!
-//! - during GPU or CPU compilation via [`CompileWatch`], before the cache lookup
+//! - during GPU or cold CPU compilation via [`CompileWatch`]
 //! - cold, after the probe's head start from the check's beginning once compilation found no
 //!   cached image
 //! - before GPU kernel build/launch or compiled CPU search starts
