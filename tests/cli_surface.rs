@@ -1845,12 +1845,7 @@ Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
         "{auto}"
     );
     if auto["tier0"]["outcome"] == "fallback" {
-        assert!(
-            auto["notes"].as_array().unwrap().iter().any(|n| n
-                .as_str()
-                .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
-            "{auto}"
-        );
+        assert_eq!(auto["tier0"]["compile_deadline"], "fallback", "{auto}");
     }
 
     // hitting the ceiling must never cache a decline, and unset WARPSPEC_COMPILE_MAX_MS defaults
@@ -2034,6 +2029,7 @@ Next == (x < 40000 /\ x' = x + 1) \/ (\E k \in 1..300 : x = 500000 + k /\ x' = k
     assert_eq!(r["stats"]["distinct"], 40_001, "{r}");
     assert_eq!(r["stats"]["generated"], 40_001, "{r}");
     assert_eq!(r["tier0"]["outcome"], "promoted", "{r}");
+    assert_eq!(r["tier0"]["compile_deadline"], "retry", "{r}");
     assert!(r["error"].is_null(), "{r}");
 }
 
@@ -2080,12 +2076,8 @@ Next ==
     assert_eq!(r["stats"]["distinct"], 20_001, "{r}");
     assert_eq!(r["prints"], json!(["\"mid\""]), "{r}");
     assert!(r["error"].is_null(), "{r}");
-    assert!(
-        r["notes"].as_array().unwrap().iter().any(|n| n
-            .as_str()
-            .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
-        "expected deadline fallback note: {r}"
-    );
+    assert_eq!(r["tier0"]["outcome"], "fallback", "{r}");
+    assert_eq!(r["tier0"]["compile_deadline"], "fallback", "{r}");
 }
 
 #[cfg(unix)]

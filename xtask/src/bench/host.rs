@@ -224,8 +224,23 @@ pub struct LoadAvg {
 impl LoadAvg {
     /// Reads the current load averages
     pub fn read() -> Result<Self> {
-        let text = fs::read_to_string("/proc/loadavg").wrap_err("could not read /proc/loadavg")?;
-        text.parse()
+        #[cfg(target_os = "macos")]
+        {
+            let mut loads = [0.0f64; 3];
+            // SAFETY: `loads` holds 3 writable `f64` elements matching the passed count
+            let count = unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) };
+            color_eyre::eyre::ensure!(count == 3, "getloadavg returned {count}");
+            Ok(Self {
+                one: loads[0],
+                fields: loads.map(|v| format!("{v:.2}")),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let text =
+                fs::read_to_string("/proc/loadavg").wrap_err("could not read /proc/loadavg")?;
+            text.parse()
+        }
     }
 
     /// The 1-minute average as `/proc/loadavg` prints it

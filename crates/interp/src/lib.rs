@@ -94,6 +94,7 @@ pub use finalize::{
     AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
     PostconditionHeld, PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
 };
+pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
 pub use load::{

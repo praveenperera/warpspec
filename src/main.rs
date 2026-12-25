@@ -26,6 +26,7 @@ use request::Cmd;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    proc::install_signal_handlers();
     let cmd = match request::parse() {
         Ok(cmd) => cmd,
         Err(code) => return code,

@@ -180,7 +180,11 @@ impl JitRun {
             )
         }
         .map_err(JitError::Refused)?;
-        Ok(admitted.search_with(storage)?)
+        let result = admitted.search_with(storage);
+        if let Some(err) = self.model.traced_error() {
+            return Err(JitError::Compile(err));
+        }
+        Ok(result?)
     }
 
     /// Match a log on this admitted model while the host owns its table
@@ -191,7 +195,7 @@ impl JitRun {
         use warpspec_host::model_abi::{Width, conform_alone};
         let width = Width::of(self.model.words).map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
         // SAFETY: self owns the table and all callbacks for the scoped installation
-        unsafe {
+        let result = unsafe {
             conform_alone(
                 &self.tables.vt,
                 width,
@@ -199,7 +203,11 @@ impl JitRun {
                 self.extras(),
                 log,
             )
+        };
+        if let Some(err) = self.model.traced_error() {
+            return Err(JitError::Compile(err).into());
         }
+        result
     }
 
     /// What the host knows of the model beside its table
@@ -245,8 +253,9 @@ struct JitModel {
 
 /// Runs `work` on a scoped thread with a large stack so recursive IR walks and Cranelift
 /// compilation never overflow a search worker's default 2 MiB stack, falling back to smaller
-/// stacks or inline execution if virtual address space limits prevent spawning
-fn on_big_stack<T: Send>(name: &str, work: impl FnOnce() -> T + Send) -> T {
+/// stacks or inline execution if virtual address space limits prevent spawning. Passes the
+/// obtained stack size in bytes (`None` when running inline) to `work`
+fn on_big_stack_sized<T: Send>(name: &str, work: impl FnOnce(Option<usize>) -> T + Send) -> T {
     const STACKS: [usize; 3] = [256 << 20, 64 << 20, 16 << 20];
     let work = Mutex::new(Some(work));
     for bytes in STACKS {
@@ -261,7 +270,7 @@ fn on_big_stack<T: Send>(name: &str, work: impl FnOnce() -> T + Send) -> T {
                         .expect("on_big_stack lock poisoned")
                         .take()
                         .expect("work runs once");
-                    f()
+                    f(Some(bytes))
                 })
                 .map(|handle| {
                     handle
@@ -277,7 +286,21 @@ fn on_big_stack<T: Send>(name: &str, work: impl FnOnce() -> T + Send) -> T {
         .into_inner()
         .expect("on_big_stack lock poisoned")
         .expect("work was never spawned");
-    f()
+    f(None)
+}
+
+/// Runs `work` on a scoped thread with a large stack
+fn on_big_stack<T: Send>(name: &str, work: impl FnOnce() -> T + Send) -> T {
+    on_big_stack_sized(name, |_| work())
+}
+
+/// Safe LIR interpreter stack budget derived from the actual thread stack obtained, keeping a
+/// quarter of the stack as headroom for caller and OS frames and falling back to the default
+/// budget when running inline
+fn stack_budget_for(stack_bytes: Option<usize>) -> usize {
+    stack_bytes.map_or(interp::STACK_BUDGET, |bytes| {
+        (bytes / 4 * 3).max(interp::STACK_BUDGET)
+    })
 }
 
 impl JitModel {
@@ -343,6 +366,16 @@ impl JitModel {
                 })
             })
             .as_ref()
+    }
+
+    fn traced_error(&self) -> Option<warpspec_cranelift::Error> {
+        let Err(err) = self.traced.get()? else {
+            return None;
+        };
+        Some(warpspec_cranelift::Error {
+            item: err.item.clone(),
+            reason: err.reason.clone(),
+        })
     }
 
     fn pruned(&self) -> Result<&Decoder, &String> {
@@ -442,10 +475,11 @@ impl JitModel {
         }
 
         let module = self.module.module();
-        let (builds, total) = on_big_stack("ordered-interp", || {
+        let (builds, total) = on_big_stack_sized("ordered-interp", |stack_bytes| {
             let interpreter = interp::Interp::new(module)
                 .ok()?
-                .with_fuel(INTERP_ORDERED_FUEL);
+                .with_fuel(INTERP_ORDERED_FUEL)
+                .with_stack_budget(stack_budget_for(stack_bytes));
             let mut args = [interp::Value::Array(
                 st.iter()
                     .map(|&w| interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))

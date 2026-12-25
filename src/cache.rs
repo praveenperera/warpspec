@@ -224,19 +224,10 @@ impl Store {
     /// Whether `request` may read or write any cached code or runner artifact, so a pre-startup
     /// source digest is needed before startup runs
     pub(crate) fn wants_digest(request: &Request) -> bool {
-        if matches!(
-            request.backend,
-            crate::request::Backend::Cpu(crate::request::Cpu::Interp)
-        ) {
+        let Some((_, limits)) = cache_policy_parts(&request.effects.cache) else {
             return false;
-        }
-        let limit = match &request.effects.cache.policy {
-            CachePolicy::Bypass => return false,
-            CachePolicy::Default => None,
-            CachePolicy::Directory { limit, .. } => limit.map(|v| v.0),
-            CachePolicy::Limit { limit, .. } => Some(*limit),
         };
-        Limits::new(limit, request.effects.cache.code_limit).enabled()
+        needs_code_key(request.backend, limits)
     }
 
     /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
@@ -246,13 +237,10 @@ impl Store {
         digest: SourceDigest,
         pinned: &Pinned,
     ) -> Result<Option<Self>> {
-        let digest = if matches!(
-            request.backend,
-            crate::request::Backend::Cpu(crate::request::Cpu::Interp)
-        ) {
-            SourceDigest::Known(None)
-        } else {
+        let digest = if Self::wants_digest(request) {
             digest
+        } else {
+            SourceDigest::Known(None)
         };
         Self::for_model_with_digest(
             &request.spec,
@@ -285,13 +273,9 @@ impl Store {
         digest: SourceDigest,
         _pinned: &Pinned,
     ) -> Result<Option<Self>> {
-        let (dir, limit) = match &cache.policy {
-            CachePolicy::Bypass => return Ok(None),
-            CachePolicy::Default => (None, None),
-            CachePolicy::Directory { dir, limit, .. } => (Some(dir.clone()), limit.map(|v| v.0)),
-            CachePolicy::Limit { limit, .. } => (None, Some(*limit)),
+        let Some((dir, limits)) = cache_policy_parts(cache) else {
+            return Ok(None);
         };
-        let limits = Limits::new(limit, cache.code_limit);
         let initial_digest = if !limits.enabled() {
             None
         } else {
@@ -338,6 +322,39 @@ impl Store {
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
         self.input_key(input, flags)?.bind(input, package)
+    }
+}
+
+/// Directory and limits configured by `cache`, none when caching is bypassed
+fn cache_policy_parts(cache: &crate::request::Cache) -> Option<(Option<PathBuf>, Limits)> {
+    let (dir, limit) = match &cache.policy {
+        CachePolicy::Bypass => return None,
+        CachePolicy::Default => (None, None),
+        CachePolicy::Directory { dir, limit, .. } => (Some(dir.clone()), limit.map(|v| v.0)),
+        CachePolicy::Limit { limit, .. } => (None, Some(*limit)),
+    };
+    Some((dir, Limits::new(limit, cache.code_limit)))
+}
+
+/// Whether `backend` may read or write a code or runner cache entry under `limits`, so a
+/// pre-startup source digest is needed before startup runs
+fn needs_code_key(backend: crate::request::Backend, limits: Limits) -> bool {
+    use crate::request::{Backend, Cpu};
+    match backend {
+        Backend::Cpu(Cpu::Interp)
+        | Backend::Automatic {
+            cpu: Cpu::Interp, ..
+        }
+        | Backend::Gpu { .. } => false,
+        Backend::Cpu(Cpu::Auto | Cpu::Jit)
+        | Backend::Automatic {
+            cpu: Cpu::Auto | Cpu::Jit,
+            ..
+        } => limits.keeps_images(),
+        Backend::Cpu(Cpu::Rustc)
+        | Backend::Automatic {
+            cpu: Cpu::Rustc, ..
+        } => limits.enabled(),
     }
 }
 
@@ -941,5 +958,114 @@ mod tests {
         .unwrap()
         .expect("store constructed");
         assert!(store.initial_digest.is_none());
+    }
+
+    #[test]
+    fn wants_digest_and_for_check_skip_backends_and_limits_without_code_keys() {
+        use crate::request::{Backend, CacheOrigin, Cpu};
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pinned = crate::install::Pinned::acquire().unwrap();
+        let make_request = |args: &[&str], vars: &[(&str, &str)]| {
+            let cli = crate::request::Cli::try_parse_from(
+                ["warpspec", "check", "Missing.tla"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let crate::request::Cmd::Check(c) = cli.cmd else {
+                panic!("expected check");
+            };
+            let mut req = c
+                .try_into_request_with(|key| {
+                    vars.iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| std::ffi::OsString::from(*v))
+                })
+                .unwrap();
+            req.spec = root.join("Missing.tla");
+            req.cfg = root.join("Missing.cfg");
+            req.effects.cache.policy = match req.effects.cache.policy {
+                CachePolicy::Bypass => CachePolicy::Bypass,
+                CachePolicy::Default => CachePolicy::Directory {
+                    dir: root.join("cache"),
+                    dir_origin: CacheOrigin::Flag,
+                    limit: None,
+                },
+                CachePolicy::Limit { limit, origin } => CachePolicy::Directory {
+                    dir: root.join("cache"),
+                    dir_origin: CacheOrigin::Flag,
+                    limit: Some((limit, origin)),
+                },
+                other => other,
+            };
+            req
+        };
+
+        // Backend::Cpu(Cpu::Interp) and Backend::Automatic { cpu: Cpu::Interp, .. }
+        for req in [
+            make_request(&["--cpu", "--cpu-backend", "interp"], &[]),
+            make_request(&["--cpu-backend", "interp"], &[]),
+            make_request(&[], &[("WARPSPEC_CPU_BACKEND", "interp")]),
+        ] {
+            assert!(!Store::wants_digest(&req), "{:?}", req.backend);
+            let store = Store::for_check(&req, SourceDigest::ReadNow, &pinned)
+                .unwrap()
+                .expect("store constructed");
+            assert!(store.initial_digest.is_none());
+        }
+
+        // forced Backend::Gpu never calls Store::input_key, though it still builds a Store for
+        // cuda_session
+        let gpu_req = make_request(&["--gpu"], &[]);
+        assert!(matches!(gpu_req.backend, Backend::Gpu { .. }));
+        assert!(!Store::wants_digest(&gpu_req));
+        let gpu_store = Store::for_check(&gpu_req, SourceDigest::ReadNow, &pinned)
+            .unwrap()
+            .expect("gpu store constructed");
+        assert!(gpu_store.initial_digest.is_none());
+
+        // JIT and Automatic(Auto/Jit) with WARPSPEC_CODE_CACHE_MAX=0 skip code keys
+        for args in [
+            &["--cpu", "--cpu-backend", "jit"][..],
+            &["--cpu-backend", "jit"][..],
+            &["--cpu"][..],
+            &[][..],
+        ] {
+            let req = make_request(args, &[("WARPSPEC_CODE_CACHE_MAX", "0")]);
+            assert!(!Store::wants_digest(&req), "{args:?}");
+            let store = Store::for_check(&req, SourceDigest::ReadNow, &pinned)
+                .unwrap()
+                .expect("store constructed");
+            assert!(store.initial_digest.is_none());
+        }
+
+        // rustc still needs a code key when only WARPSPEC_CODE_CACHE_MAX=0 disables JIT images
+        let rustc_req = make_request(
+            &["--cpu", "--cpu-backend", "rustc"],
+            &[("WARPSPEC_CODE_CACHE_MAX", "0")],
+        );
+        assert!(matches!(rustc_req.backend, Backend::Cpu(Cpu::Rustc)));
+        assert!(Store::wants_digest(&rustc_req));
+
+        // disabled caches and zero cache limits never want a digest
+        let bypass = make_request(&["--no-cache"], &[]);
+        assert!(!Store::wants_digest(&bypass));
+        assert!(
+            Store::for_check(&bypass, SourceDigest::ReadNow, &pinned)
+                .unwrap()
+                .is_none()
+        );
+        let zero_limit = make_request(
+            &["--cpu", "--cpu-backend", "rustc", "--cache-max", "0"],
+            &[],
+        );
+        assert!(!Store::wants_digest(&zero_limit));
+
+        // default JIT / Automatic(Auto) with cache enabled wants a digest
+        let default_req = make_request(&[], &[]);
+        assert!(Store::wants_digest(&default_req));
     }
 }

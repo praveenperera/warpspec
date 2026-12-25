@@ -3877,7 +3877,7 @@ fn a_view_shared_by_a_violating_state_passes_as_tlc() {
 /// of 4 generated at depth 2. Every backend, Metal included, selects the earliest parent in
 /// TLC's order and passes with the same counts
 #[test]
-fn two_frontier_states_with_a_shared_view_pass_as_tlc_or_keep_the_violation() {
+fn two_frontier_states_with_a_shared_view_match_tlc() {
     let tla = "tests/specs/ViewSharedFrontier.tla";
     let cfg = "tests/specs/ViewSharedFrontier.cfg";
     for (backend, flags) in view_backends() {

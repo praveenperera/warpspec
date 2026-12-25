@@ -124,15 +124,11 @@ fn only_searches_that_answer_count_on_the_feature_spec() {
     assert_eq!(interp.stats, tlc.stats);
     for check in Template::Random.default_checks() {
         let result = session.check(check).unwrap();
-        if check == Check::ColdAuto {
-            assert!(declined_auto_agrees(&mut session, &result), "{result:?}");
-            continue;
-        }
-        let expected = match check {
-            Check::Interp => Terminal::Matched,
-            _ => Terminal::Unsupported,
-        };
-        assert_eq!(result.terminal(), expected, "{check:?}: {result:?}");
+        assert_eq!(
+            result.terminal(),
+            Terminal::Matched,
+            "{check:?}: {result:?}"
+        );
     }
 }
 
@@ -472,14 +468,11 @@ fn coverage_counts_matches_invalid_inputs_and_unsupported_backends_separately() 
     tally.record(session.check(Check::Interp).unwrap().terminal());
     drop(session);
 
-    // the changing function domain still requires the interpreter
-    let (case, _) = Case::generate(Template::Override, 0);
+    // this Subseq case remains unsupported on compiled backends
+    let (case, _) = Case::generate(Template::Subseq, 0);
     case.write(dir).unwrap();
     let mut session = Session::for_spec(&oracles, dir, 3);
-    assert_eq!(
-        session.tlc(TlcMode::Bfs).unwrap().outcome,
-        Outcome::Invariant("Inv1".into())
-    );
+    assert!(session.tlc(TlcMode::Bfs).unwrap().outcome.answered());
     for check in [Check::Bfs, Check::Jit] {
         tally.record(session.check(check).unwrap().terminal());
     }
@@ -699,10 +692,7 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
         }
         if seed == 39 {
             assert_eq!(s.check(Check::Interp).unwrap(), CheckResult::Agree);
-            assert_eq!(
-                s.check(Check::Bfs).unwrap().terminal(),
-                Terminal::Unsupported
-            );
+            assert_eq!(s.check(Check::Bfs).unwrap(), CheckResult::Agree);
         }
         match tlc.outcome {
             Outcome::Pass => saw_pass = true,

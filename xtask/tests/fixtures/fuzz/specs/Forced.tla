@@ -1,5 +1,5 @@
 ---- MODULE Forced ----
-\* An action property, which the interpreter checks and the compiled search does not: TLC
+\* An action property checked by both automatic selection and compiled CPU backends: TLC
 \* passes with 4 states generated and 4 distinct
 EXTENDS Naturals
 VARIABLE x

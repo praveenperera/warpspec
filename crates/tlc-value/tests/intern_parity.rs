@@ -276,6 +276,7 @@ fn canonical_values_print_and_compare_as_the_arena_does() {
         assert_eq!(c.to_string(), arena.rt_fmt_tlc(h));
     }
     let mut compared = 0;
+    let mut declined = 0;
     for ((x, _), &hx) in vals.iter().zip(&hs) {
         for ((y, _), &hy) in vals.iter().zip(&hs) {
             match (tree.cmp(x, y), arena.rt_cmp(hx, hy)) {
@@ -286,13 +287,31 @@ fn canonical_values_print_and_compare_as_the_arena_does() {
                 }
                 (Err(CheckError::Decline(_)), Err(RtError::Decline(_))) => {
                     assert!(tree.eq(x, y).is_err(), "{x} = {y}");
+                    declined += 1;
                 }
                 (Err(CheckError::Tlc(a)), Err(RtError::Tlc(b))) => assert_eq!(a, b, "{x} vs {y}"),
                 (a, b) => panic!("{x} vs {y}: canonical {a:?}, arena {b:?}"),
             }
         }
     }
-    assert!(compared > vals.len() * 5, "only {compared} pairs compared");
+    // same-sized integer-keyed and mixed int/model-keyed functions are soundly declined in both
+    // orders on both stores rather than joined across incompatible domain kinds
+    let int_fcn = vals
+        .iter()
+        .zip(&hs)
+        .find(|((c, _), _)| c.to_string() == "(0 :> 1 @@ 1 :> 2)")
+        .expect("size-2 int function");
+    let mixed_fcn = vals
+        .iter()
+        .zip(&hs)
+        .find(|((c, _), _)| c.to_string() == "(m1 :> 1 @@ 1 :> 2)")
+        .expect("size-2 mixed function");
+    for (((ax, _), &ah), ((by, _), &bh)) in [(int_fcn, mixed_fcn), (mixed_fcn, int_fcn)] {
+        assert!(matches!(tree.cmp(ax, by), Err(CheckError::Decline(_))));
+        assert!(matches!(arena.rt_cmp(ah, bh), Err(RtError::Decline(_))));
+    }
+    assert!(compared >= vals.len() * 4, "only {compared} pairs compared");
+    assert!(declined >= 4, "only {declined} pairs declined");
 }
 
 #[test]

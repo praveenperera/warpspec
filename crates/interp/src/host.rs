@@ -26,6 +26,9 @@ warpspec_abi::effect_io!();
 
 pub(crate) use effect_io::WriteMode;
 
+/// Launches one authorized host command and collects its output
+pub type CommandRunner = fn(&mut std::process::Command) -> std::io::Result<std::process::Output>;
+
 /// The host a live run reaches, through the owner of its effect gate
 #[derive(Debug)]
 pub(crate) struct HostServices {
@@ -223,15 +226,16 @@ impl HostServices {
         self.owner
             .process(grant, &mut |permit: ProcessPermit<'_>| {
                 granted();
-                result = Some(effect_io::process(
-                    permit,
-                    effect_io::Process {
-                        program,
-                        args,
-                        env,
-                        cwd: None,
-                    },
-                ));
+                let data = effect_io::Process {
+                    program,
+                    args,
+                    env,
+                    cwd: None,
+                };
+                result = Some(match self.owner.command_runner() {
+                    Some(run) => effect_io::process_with(permit, data, run),
+                    None => effect_io::process(permit, data),
+                });
             })?;
         let out = result.ok_or_else(|| "missing process permit".to_string())?;
         Ok(out.map(|o| ProcessOutput {

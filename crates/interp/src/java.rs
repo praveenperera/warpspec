@@ -33,7 +33,7 @@ use crate::eval::{
     let_frame, lookup, push,
 };
 use crate::execution::{Behavior, Context, Counterexample, Final, TraceBinding};
-use crate::host::{GrantedWrite, HostReads, HostServices, WriteMode};
+use crate::host::{CommandRunner, GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
 use crate::{cbor, formats};
@@ -82,6 +82,12 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
     /// Lets the checker create its own output file `path`, a `-dump` or a simulated trace
     /// that no spec evaluation writes, or refuses it with why
     fn permit_output(&self, path: &Path) -> Result<(), String>;
+
+    /// Custom runner for authorized child commands (such as process-group tracking); `None`
+    /// runs commands directly
+    fn command_runner(&self) -> Option<CommandRunner> {
+        None
+    }
 }
 
 pub use warpspec_sema::overrides::OverrideEffect as Reach;

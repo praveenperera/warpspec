@@ -21,8 +21,8 @@ use warpspec_abi::effect_gate::{
     StartupHandle, StartupOutcome, WorldWritePermit,
 };
 use warpspec_interp::{
-    EffectObserver, HeldUpdate, HeldWrite, LiveEffects, PendingWrites, ProbeAnswer, ProcessGrant,
-    StartupWrite,
+    CommandRunner, EffectObserver, HeldUpdate, HeldWrite, LiveEffects, PendingWrites, ProbeAnswer,
+    ProcessGrant, StartupWrite,
 };
 
 use crate::atomic::{AtomicFile, Installed};
@@ -311,5 +311,9 @@ impl EffectObserver for CheckEffects {
     fn permit_output(&self, _: &Path) -> Result<(), String> {
         // the check's own output files are the command's to create
         Ok(())
+    }
+
+    fn command_runner(&self) -> Option<CommandRunner> {
+        Some(crate::proc::output)
     }
 }

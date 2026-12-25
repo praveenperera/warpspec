@@ -114,7 +114,7 @@ fn counts(v: &Value) -> (u64, u64, u64) {
 fn single_binary_without_cargo_or_path_checks_all_modes() {
     let iso = Isolated::new();
 
-    // 0. doctor reports ready with built-in generator and no Rust toolchain
+    // 0. doctor reports ready with built-in JIT/runtime and no Rust toolchain
     let doc_out = iso
         .cmd(&["doctor", "--json"])
         .output()
@@ -122,10 +122,11 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(doc_out.status.code(), Some(0), "{doc_out:?}");
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
-    assert_eq!(doc["generator"]["ok"], true, "{doc}");
-    assert_eq!(doc["generator"]["builtin"], true, "{doc}");
+    assert_eq!(doc["jit"]["available"], true, "{doc}");
+    assert_eq!(doc["runtime"]["available"], true, "{doc}");
     assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
     assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
+    assert_eq!(doc["rust"]["available"], false, "{doc}");
 
     // 1. JIT basic safety violation + trace
     let basic = iso.write_spec(
@@ -152,17 +153,41 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (3, 4, 3), "{v}");
 
-    // 3. >64-word state under JIT (300 entries x 16 bits = 75 words > 64)
+    // 3. >64-word state under JIT (5 functions x 60 entries x 16 bits > 64 words)
     let wide = iso.write_spec(
         "WideState",
-        "---- MODULE WideState ----\nEXTENDS Naturals\nVARIABLE f\nTypeOK == f \\in [1..300 -> 0..65535]\nInit == f = [i \\in 1..300 |-> 0]\nNext == f' = [f EXCEPT ![1] = (@ + 1) % 3]\n====\n",
-        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        "---- MODULE WideState ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES f1, f2, f3, f4, f5, k\n\
+         Init == /\\ k = 0\n\
+                 /\\ f1 = [i \\in 1..60 |-> i * 1000]\n\
+                 /\\ f2 = [i \\in 1..60 |-> i * 1000]\n\
+                 /\\ f3 = [i \\in 1..60 |-> i * 1000]\n\
+                 /\\ f4 = [i \\in 1..60 |-> i * 1000]\n\
+                 /\\ f5 = [i \\in 1..60 |-> i * 1000]\n\
+         Next == /\\ k' = (k + 1) % 3\n\
+                 /\\ f1' = [f1 EXCEPT ![1] = (k + 1) * 1000]\n\
+                 /\\ f2' = [f2 EXCEPT ![1] = (k + 1) * 1000]\n\
+                 /\\ f3' = [f3 EXCEPT ![1] = (k + 1) * 1000]\n\
+                 /\\ f4' = [f4 EXCEPT ![1] = (k + 1) * 1000]\n\
+                 /\\ f5' = [f5 EXCEPT ![1] = (k + 1) * 1000]\n\
+         ====\n",
+        "INIT Init\nNEXT Next\n",
     );
     let (out, v) = iso.check_jit(&wide);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["result"], "ok", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert_eq!(counts(&v), (3, 4, 3), "{v}");
+    let words: u64 = v["model"]
+        .as_str()
+        .expect("model summary")
+        .split_whitespace()
+        .next()
+        .expect("word count")
+        .parse()
+        .expect("numeric word count");
+    assert!(words > 64, "expected >64-word state: {v}");
+    assert_eq!(counts(&v), (4, 5, 4), "{v}");
 
     // 4. Interned values (Ty::Dyn arena) under JIT: heterogeneous records force arena handles
     let interned = iso.write_spec(
@@ -222,9 +247,9 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(counts(&v), (4, 5, 4), "{v}");
 }
 
-/// Sending `SIGTERM` to `warpspec` while an in-process `IOExec` command (or `warpspec __gen`)
-/// is running must kill the spawned `IOExec` child and its grandchildren cleanly without
-/// leaving an orphaned `sleep` process alive
+/// Sending `SIGTERM` to `warpspec` while an in-process `IOExec` command is running must kill
+/// the spawned `IOExec` child and its grandchildren cleanly without leaving an orphaned `sleep`
+/// process alive
 #[cfg(unix)]
 #[test]
 fn sigterm_during_ioexec_kills_child_process() {
@@ -245,9 +270,9 @@ fn sigterm_during_ioexec_kills_child_process() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let cache = dir.path().join("cache");
 
-    for mode in ["check", "__gen"] {
-        let pid_file = dir.path().join(format!("sleep-{mode}.pid"));
-        let mod_name = format!("SigtermIoExec_{mode}");
+    for backend in ["jit", "interp"] {
+        let pid_file = dir.path().join(format!("sleep-{backend}.pid"));
+        let mod_name = format!("SigtermIoExec_{backend}");
         let spec = dir.path().join(format!("{mod_name}.tla"));
         let cfg = dir.path().join(format!("{mod_name}.cfg"));
         std::fs::write(
@@ -267,28 +292,18 @@ fn sigterm_during_ioexec_kills_child_process() {
         std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        if mode == "check" {
-            cmd.args([
-                "check",
-                spec.to_str().expect("utf-8"),
-                "--cpu",
-                "--cpu-backend",
-                "jit",
-                "--json",
-                "--cache-dir",
-                cache.to_str().expect("utf-8"),
-            ])
-            .env("WARPSPEC_TIER0", "off")
-            .env("WARPSPEC_NO_GPU", "1");
-        } else {
-            let out_rs = dir.path().join("out.rs");
-            cmd.args([
-                "__gen",
-                spec.to_str().expect("utf-8"),
-                cfg.to_str().expect("utf-8"),
-                out_rs.to_str().expect("utf-8"),
-            ]);
-        }
+        cmd.args([
+            "check",
+            spec.to_str().expect("utf-8"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+            "--cache-dir",
+            cache.to_str().expect("utf-8"),
+        ])
+        .env("WARPSPEC_TIER0", "off")
+        .env("WARPSPEC_NO_GPU", "1");
         let mut child = {
             let _guard = COPY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             cmd.stdout(std::process::Stdio::piped())
@@ -306,25 +321,25 @@ fn sigterm_during_ioexec_kills_child_process() {
             }
             assert!(
                 child.try_wait().expect("poll warpspec").is_none(),
-                "{mode}: warpspec exited before IOExec wrote pidfile"
+                "{backend}: warpspec exited before IOExec wrote pidfile"
             );
             assert!(
                 Instant::now() < deadline,
-                "{mode}: timed out waiting for IOExec pidfile"
+                "{backend}: timed out waiting for IOExec pidfile"
             );
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert!(alive(sleep_pid), "{mode}: sleep {sleep_pid} not alive");
+        assert!(alive(sleep_pid), "{backend}: sleep {sleep_pid} not alive");
 
         // SAFETY: sending SIGTERM to our direct child process
         let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        assert_eq!(rc, 0, "{mode}: kill(SIGTERM) failed");
+        assert_eq!(rc, 0, "{backend}: kill(SIGTERM) failed");
 
         let out = child.wait_with_output().expect("wait for warpspec");
         assert_eq!(
             out.status.signal(),
             Some(libc::SIGTERM),
-            "{mode}: expected SIGTERM exit, got {:?}\nstderr: {}",
+            "{backend}: expected SIGTERM exit, got {:?}\nstderr: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
@@ -334,7 +349,7 @@ fn sigterm_during_ioexec_kills_child_process() {
             if Instant::now() >= kill_deadline {
                 // SAFETY: clean up leaked sleeper before panicking
                 unsafe { libc::kill(sleep_pid, libc::SIGKILL) };
-                panic!("{mode}: IOExec sleep pid {sleep_pid} outlived warpspec after SIGTERM");
+                panic!("{backend}: IOExec sleep pid {sleep_pid} outlived warpspec after SIGTERM");
             }
             std::thread::sleep(Duration::from_millis(20));
         }

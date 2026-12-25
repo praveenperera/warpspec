@@ -80,6 +80,17 @@ pub(crate) enum Outrun {
     Declined(String),
 }
 
+/// How a check proceeded after automatic compilation hit an explicit `WARPSPEC_COMPILE_MAX_MS`
+/// ceiling while tier 0 was running
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompileDeadline {
+    /// Tier 0 settled or the live interpreter took over after hitting the ceiling
+    Fallback,
+    /// Tier 0 stopped out of reach, so CPU compilation retried without a deadline
+    Retry,
+}
+
 struct Invocation {
     spec: String,
     cfg: String,
@@ -119,6 +130,8 @@ pub(crate) struct Output {
     path: Option<Started>,
     /// What came of a probe the check did not adopt, and the seconds it ran
     outrun: Option<(Outrun, f64)>,
+    /// How the check handled hitting an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling
+    compile_deadline: Option<CompileDeadline>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
@@ -220,6 +233,11 @@ impl Output {
         self.outrun = Some((how, started.elapsed().as_secs_f64()));
     }
 
+    /// Records that automatic compilation hit its explicit time ceiling and took `outcome`
+    pub(crate) fn compile_deadline(&mut self, outcome: CompileDeadline) {
+        self.compile_deadline = Some(outcome);
+    }
+
     /// What the tier-0 interpreter did in this check, none where it did not run. `stopped` says
     /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
     /// a refusal or the probe before that run is named
@@ -299,6 +317,9 @@ impl Output {
         let mut tier0 = json!({"outcome":outcome,"seconds":seconds});
         if let Some(reason) = reason {
             tier0["reason"] = json!(reason);
+        }
+        if let Some(deadline) = self.compile_deadline {
+            tier0["compile_deadline"] = json!(deadline);
         }
         Some(tier0)
     }
@@ -411,6 +432,7 @@ impl Output {
             stage: Stage::Options,
             path: None,
             outrun: None,
+            compile_deadline: None,
             handles: false,
             checkpoint: None,
             cache: None,

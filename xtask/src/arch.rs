@@ -555,7 +555,7 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
             Pattern::Macro("println"),
         ],
         why: "every read or change of the host goes through the host adapter, which only a \
-              live authority reaches, so a machine with no host cannot reach one; load.rs \
+              live authority reaches, so a machine with no host cannot reach one; load/modules.rs \
               reads the spec and cfg before any evaluation, and diag.rs writes the dump its \
               caller asks for",
     },

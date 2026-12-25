@@ -12,9 +12,9 @@ use warpspec_interp::{Options, WorkerChoice};
 
 #[derive(Parser)]
 #[command(version)]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    pub(crate) cmd: Cmd,
 }
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
@@ -827,13 +827,13 @@ mod tests {
         );
         assert_eq!(request(&["--max-temps", "0"]).compile.max_temps, None);
 
-        // exercise the same boundary with a six-temporary model instead of allocating millions
+        // exercise the same boundary with a three-temporary model instead of allocating millions
         for (flags, exit) in [
             (&["--cpu"][..], 0),
-            (&["--cpu", "--max-temps", "5"], 1),
+            (&["--cpu", "--max-temps", "2"], 1),
             (&["--cpu", "--cpu-backend", "jit"], 1),
         ] {
-            let v = with_five_temporaries(flags);
+            let v = with_two_temporaries(flags);
             assert_eq!(v["exit_code"], exit, "{flags:?}: {v}");
             if exit == 0 {
                 assert_eq!(v["result"], "ok", "{flags:?}: {v}");
@@ -848,16 +848,16 @@ mod tests {
         }
     }
 
-    /// The flags [`checks_with_five_temporaries`] checks under, separated by spaces
-    const FIVE_TEMPORARIES: &str = "WARPSPEC_TEST_FIVE_TEMPORARIES";
+    /// The flags [`checks_with_two_temporaries`] checks under, separated by spaces
+    const TWO_TEMPORARIES: &str = "WARPSPEC_TEST_TWO_TEMPORARIES";
 
-    /// The report of WidenCount checked under `flags`, by a child that may lower only five
+    /// The report of WidenCount checked under `flags`, by a child that may lower only two
     /// temporaries where the limit is automatic
-    fn with_five_temporaries(flags: &[&str]) -> serde_json::Value {
+    fn with_two_temporaries(flags: &[&str]) -> serde_json::Value {
         let out = std::process::Command::new(env::current_exe().unwrap())
             .args(["--exact", "--nocapture"])
-            .arg("request::tests::checks_with_five_temporaries")
-            .env(FIVE_TEMPORARIES, flags.join(" "))
+            .arg("request::tests::checks_with_two_temporaries")
+            .env(TWO_TEMPORARIES, flags.join(" "))
             .output()
             .unwrap();
         assert!(out.status.success(), "{flags:?}: {out:?}");
@@ -870,21 +870,21 @@ mod tests {
         report.unwrap_or_else(|| panic!("{flags:?} printed no report: {stdout}"))
     }
 
-    /// Prints a report only as the child of [`with_five_temporaries`], as a check writes its
+    /// Prints a report only as the child of [`with_two_temporaries`], as a check writes its
     /// answer to the process's own stdout
     #[test]
-    fn checks_with_five_temporaries() {
+    fn checks_with_two_temporaries() {
         use std::num::NonZeroU64;
         use warpspec_gen::pipeline::types::GenerationLimit;
 
-        let Ok(flags) = env::var(FIVE_TEMPORARIES) else {
+        let Ok(flags) = env::var(TWO_TEMPORARIES) else {
             return;
         };
         let mut r = request(&flags.split(' ').chain(["--json"]).collect::<Vec<_>>());
         r.spec = "tests/specs/WidenCount.tla".into();
         r.cfg = r.spec.with_extension("cfg");
         if let Some(GenerationLimit::Automatic(n)) = &mut r.compile.max_temps {
-            *n = NonZeroU64::new(5).unwrap();
+            *n = NonZeroU64::new(2).unwrap();
         }
         let _ = crate::dispatch::check(r);
     }
