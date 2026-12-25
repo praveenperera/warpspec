@@ -192,8 +192,14 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Compile the named source with both check policies
-pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
+/// Verdict and probe artifacts compiled independently from one recorded startup
+pub struct CompiledPolicies {
+    pub verdict: Result<VerifiedModule, Refusal>,
+    pub probe: Result<ProbeModule, Refusal>,
+}
+
+/// Compile the named source with both check policies independently
+pub fn recorded_policies(name: &str) -> Result<CompiledPolicies, Refusal> {
     let (_staged, spec, cfg) = stage_source(name);
     let options = CompileOptions {
         int_bits: match name {
@@ -230,22 +236,18 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
                     LowerError::Internal(why) => panic!("{name}: {why}"),
                 })
             };
-            let v = match build(VERDICT) {
-                Ok(v) => v,
-                Err(err) => return Ok(Err(err)),
-            };
-            let p = match build(PROBE) {
-                Ok(p) => p,
-                Err(err) => return Ok(Err(err)),
-            };
-            let CompiledArtifact::Probe(m) = p.artifact() else {
-                panic!("expected probe")
-            };
-            Ok(Ok((v.lir().unwrap().clone(), m.clone())))
+            let verdict = build(VERDICT).map(|v| v.lir().unwrap().clone());
+            let probe = build(PROBE).map(|p| {
+                let CompiledArtifact::Probe(m) = p.artifact() else {
+                    panic!("expected probe")
+                };
+                m.clone()
+            });
+            Ok(CompiledPolicies { verdict, probe })
         },
     );
     match out {
-        Ok(res) => res,
+        Ok(res) => Ok(res),
         // LiveReviewMixed intentionally asserts FALSE in its constant liveness property at startup
         Err(Stop::Unsupported(why))
             if name == "live_review_mixed"
@@ -258,16 +260,29 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
     }
 }
 
+/// Compile the named source with both check policies
+pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
+    let compiled = recorded_policies(name)?;
+    Ok((compiled.verdict?, compiled.probe?))
+}
+
 type Model = (String, VerifiedModule, ProbeModule);
+type ProbeEntry = (String, ProbeModule);
 
 struct Catalog {
     models: Vec<Model>,
+    probe_only: Vec<ProbeEntry>,
+    probes: Vec<ProbeEntry>,
+    verdict_declined: Vec<String>,
+    probe_declined: Vec<String>,
+    startup_stopped: Vec<String>,
+    gpu_ineligible: Vec<String>,
     missing: Vec<&'static str>,
 }
 
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
-// `wide_fork` is omitted from the simulator sweep because without fork-count collapsing its
-// 2^30 copies exceed the LIR interpreter's fuel budget; `trace_sim` still loads it directly
+// `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
+// simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
 const FIXTURES: [&str; 23] = [
     "abi_faults",
     "cdot_sites",
@@ -297,6 +312,12 @@ const FIXTURES: [&str; 23] = [
 fn catalog() -> &'static Catalog {
     static MODELS: LazyLock<Catalog> = LazyLock::new(|| {
         let mut models = Vec::new();
+        let mut probe_only = Vec::new();
+        let mut probes = Vec::new();
+        let mut verdict_declined = Vec::new();
+        let mut probe_declined = Vec::new();
+        let mut startup_stopped = Vec::new();
+        let mut gpu_ineligible = Vec::new();
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut checked: Vec<String> = std::fs::read_dir(here.join("../../model/gen"))
             .unwrap()
@@ -309,17 +330,56 @@ fn catalog() -> &'static Catalog {
         checked.sort();
         checked.dedup();
         for name in checked {
-            match recorded(&name) {
-                Ok((v, p)) => {
-                    if let Err(err) =
-                        GpuModule::try_from(v.clone()).and_then(|_| GpuModule::try_from(p.clone()))
-                    {
-                        eprintln!("{name}: not GPU eligible: {err}");
-                        continue;
+            match recorded_policies(&name) {
+                Ok(CompiledPolicies { verdict, probe }) => {
+                    let v = match verdict {
+                        Ok(v) => match GpuModule::try_from(v.clone()) {
+                            Ok(_) => Some(v),
+                            Err(err) => {
+                                gpu_ineligible.push(format!("{name} (verdict): {err}"));
+                                None
+                            }
+                        },
+                        Err(reason) => {
+                            eprintln!("{name}: verdict declined: {reason}");
+                            verdict_declined.push(name.clone());
+                            None
+                        }
+                    };
+                    let p = match probe {
+                        Ok(p) => match GpuModule::try_from(p.clone()) {
+                            Ok(_) => Some(p),
+                            Err(err) => {
+                                gpu_ineligible.push(format!("{name} (probe): {err}"));
+                                None
+                            }
+                        },
+                        Err(reason) => {
+                            eprintln!("{name}: probe declined: {reason}");
+                            probe_declined.push(name.clone());
+                            None
+                        }
+                    };
+                    match (v, p) {
+                        (Some(v), Some(p)) => {
+                            probes.push((name.clone(), p.clone()));
+                            models.push((name, v, p));
+                        }
+                        (None, Some(p)) => {
+                            probes.push((name.clone(), p.clone()));
+                            probe_only.push((name, p));
+                        }
+                        (Some(_), None) => {
+                            gpu_ineligible
+                                .push(format!("{name}: verdict compiled on GPU but probe did not"));
+                        }
+                        (None, None) => {}
                     }
-                    models.push((name, v, p));
                 }
-                Err(reason) => eprintln!("{name}: declined: {reason}"),
+                Err(reason) => {
+                    eprintln!("{name}: startup stopped: {reason}");
+                    startup_stopped.push(name);
+                }
             }
         }
         // a regression in a checked-in model must not go unnoticed
@@ -369,19 +429,91 @@ fn catalog() -> &'static Catalog {
                     let path = entry.unwrap().path();
                     if path.extension().is_some_and(|x| x == "rs") {
                         let m = warpspec_lir::wire::read_gpu(&path).expect("external GPU module");
-                        models.push((
-                            path.file_stem().unwrap().to_string_lossy().into_owned(),
-                            m.clone(),
-                            m.into(),
-                        ));
+                        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                        let p: ProbeModule = m.clone().into();
+                        probes.push((name.clone(), p.clone()));
+                        models.push((name, m, p));
                     }
                 }
             }
         }
         models.sort_by(|a, b| a.0.cmp(&b.0));
-        Catalog { models, missing }
+        probe_only.sort_by(|a, b| a.0.cmp(&b.0));
+        probes.sort_by(|a, b| a.0.cmp(&b.0));
+        verdict_declined.sort();
+        probe_declined.sort();
+        startup_stopped.sort();
+        Catalog {
+            models,
+            probe_only,
+            probes,
+            verdict_declined,
+            probe_declined,
+            startup_stopped,
+            gpu_ineligible,
+            missing,
+        }
     });
     &MODELS
+}
+
+const EXPECTED_VERDICT_DECLINED: [&str; 16] = [
+    "init_prop_error_pruned",
+    "live_ewd998_atd",
+    "live_init_prune_div",
+    "lm_n4c3",
+    "lm_n4c4",
+    "lm_n4c5",
+    "membership_guards",
+    "normalized_fn",
+    "pc_a4",
+    "pc_r2",
+    "pc_r3",
+    "pruned_seq_guard_elem",
+    "pruned_seq_guard_fold",
+    "pruned_seq_guard_fork",
+    "pruned_seq_prop",
+    "variant_msgs",
+];
+
+const EXPECTED_PROBE_DECLINED: [&str; 9] = [
+    "lm_n4c3",
+    "lm_n4c4",
+    "lm_n4c5",
+    "membership_guards",
+    "normalized_fn",
+    "pc_a4",
+    "pc_r2",
+    "pc_r3",
+    "variant_msgs",
+];
+
+const EXPECTED_PROBE_ONLY: [&str; 7] = [
+    "init_prop_error_pruned",
+    "live_ewd998_atd",
+    "live_init_prune_div",
+    "pruned_seq_guard_elem",
+    "pruned_seq_guard_fold",
+    "pruned_seq_guard_fork",
+    "pruned_seq_prop",
+];
+
+fn assert_catalog(c: &Catalog) {
+    assert!(c.missing.is_empty(), "missing {:?}", c.missing);
+    assert!(
+        c.gpu_ineligible.is_empty(),
+        "GPU-compiled modules failed GpuModule::try_from: {:?}",
+        c.gpu_ineligible
+    );
+    assert!(
+        c.startup_stopped.is_empty(),
+        "unexpected startup stops: {:?}",
+        c.startup_stopped
+    );
+    assert_eq!(c.verdict_declined, EXPECTED_VERDICT_DECLINED);
+    assert_eq!(c.probe_declined, EXPECTED_PROBE_DECLINED);
+    let probe_only_names: Vec<&str> = c.probe_only.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(probe_only_names, EXPECTED_PROBE_ONLY);
 }
 
 /// Both policies for trace comparisons, including external verified models
@@ -389,9 +521,21 @@ pub fn compiled_models() -> &'static [Model] {
     &catalog().models
 }
 
+/// GPU probes whose verdict declined (e.g. liveness + pruned-state models)
+pub fn probe_only_models() -> &'static [ProbeEntry] {
+    &catalog().probe_only
+}
+
 /// Require every mandatory fixture independently of the external models
 pub fn corpus() -> &'static [Model] {
-    let Catalog { models, missing } = catalog();
-    assert!(missing.is_empty(), "missing {missing:?}");
-    models
+    let c = catalog();
+    assert_catalog(c);
+    &c.models
+}
+
+/// All GPU probes (full verdict+probe models plus probe-only models), asserting catalog coverage
+pub fn corpus_probes() -> &'static [ProbeEntry] {
+    let c = catalog();
+    assert_catalog(c);
+    &c.probes
 }

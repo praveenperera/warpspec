@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use warpspec_abi::walk::StepRule;
-use warpspec_lir::{GpuModule, VerifiedModule, verify};
-use warpspec_ptx::{Target, emit, emit_simulation};
+use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule, verify};
+use warpspec_ptx::{Target, emit, emit_simulation, emit_skipping_pruned_checks};
 
 #[path = "support/packed.rs"]
 mod packed;
@@ -97,6 +97,39 @@ fn assemble(ptxas: &Path, dir: &Path, name: &str, m: &VerifiedModule) -> Result<
     Ok(())
 }
 
+/// Assembles a probe-only model's search and counterexample kernels for every arch in [`ARCHS`]
+fn assemble_probe(ptxas: &Path, dir: &Path, name: &str, m: &ProbeModule) -> Result<(), String> {
+    let m = &GpuModule::try_from(m.clone()).map_err(|b| b.to_string())?;
+    for arch in ARCHS {
+        let target = Target::parse(arch).expect("a known arch");
+        let search = emit_skipping_pruned_checks(m, target).map_err(|b| format!("{arch}: {b}"))?;
+        for k in SEARCH {
+            if !search.contains(&format!(".entry {k}(")) {
+                return Err(format!("{arch}: the probe search module has no {k}"));
+            }
+        }
+        let path = dir.join(format!("{name}_probe_{arch}.ptx"));
+        std::fs::write(&path, &search).expect("write the PTX");
+        let out = Command::new(ptxas)
+            .args(["--gpu-name", arch, "-o"])
+            .arg(dir.join(format!("{name}_probe_{arch}.cubin")))
+            .arg(&path)
+            .output()
+            .expect("run ptxas");
+        if !out.status.success() {
+            return Err(format!(
+                "{arch} probe: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
@@ -111,7 +144,7 @@ fn every_model_assembles() {
     };
     let dir = scratch("ptxas-models");
     let models = packed::compiled_models();
-    let failed: Vec<String> = models
+    let mut failed: Vec<String> = models
         .iter()
         .filter_map(|(name, m, _)| {
             assemble(&ptxas, &dir, name, m)
@@ -119,6 +152,11 @@ fn every_model_assembles() {
                 .map(|e| format!("{name}: {e}"))
         })
         .collect();
+    failed.extend(packed::probe_only_models().iter().filter_map(|(name, p)| {
+        assemble_probe(&ptxas, &dir, name, p)
+            .err()
+            .map(|e| format!("{name} (probe): {e}"))
+    }));
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     let required = packed::corpus();
     assert!(required.len() >= 30, "{} models", required.len());

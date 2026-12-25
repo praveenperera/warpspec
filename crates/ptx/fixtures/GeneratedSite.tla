@@ -1,7 +1,9 @@
 ---- MODULE GeneratedSite ----
-\* Each action's error comes once TLC has generated its successor (GENERATED_SITE): from x = 0,
-\* A's y is a lazy \cap TLC fails to fingerprint; from x = 1, the CONSTRAINT indexes <<1>> at
-\* 3; from x = 2, the ACTION_CONSTRAINT indexes it at 4
+\* In TLC, each action's error occurs after generating its successor: from x = 0, A's y' is a
+\* heterogeneous lazy \cap that fails to fingerprint; from x = 1, CONSTRAINT Keep indexes <<1>>
+\* at 3; from x = 2, Keep indexes <<1>> at 4 before ACTION_CONSTRAINT Act runs.
+\* In compiled LIR/PTX, A lowers as Trap(MixedKinds) with NO_SITE for interpreter handoff, while
+\* B (x = 1) and C (x = 2) generate their successor and fail CONSTRAINT Keep with GENERATED_SITE.
 EXTENDS Integers
 VARIABLES x, y
 Init == x \in 0..2 /\ y = {}

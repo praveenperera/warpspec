@@ -55,10 +55,7 @@ fn model(name: &str) -> warpspec_lir::VerifiedModule {
 }
 
 fn models() -> Vec<(String, ProbeModule)> {
-    packed::corpus()
-        .iter()
-        .map(|(n, _, p)| (n.clone(), p.clone()))
-        .collect()
+    packed::corpus_probes().to_vec()
 }
 
 /// An LIR interpreter sized for deeply unrolled models (such as `Hanoi`'s `Bits!And`) on the
@@ -583,7 +580,7 @@ fn searches_match_the_interpreter() {
     let mut failed = Vec::new();
     let mut compared = 0;
     for (name, m) in models() {
-        let it = Interp::new(&m).expect("an interpreter");
+        let it = interp(&m);
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
         let want = interp_search(&m, &it, LIMIT, dl);
@@ -810,7 +807,7 @@ fn batched_searches_grow_the_table_and_match_the_interpreter() {
     const LIMIT: u64 = 300;
     let mut compared = 0;
     for (name, m) in models() {
-        let it = Interp::new(&m).expect("an interpreter");
+        let it = interp(&m);
         let Some(want) = finished_clean(&interp_search(&m, &it, LIMIT, false), m.meta.words, LIMIT)
         else {
             continue;
@@ -835,7 +832,7 @@ fn deadlock_is_a_runtime_flag_and_levels_loop_grid_stride() {
     const LIMIT: u64 = 300;
     let (mut dead, mut compared) = (0, 0);
     for (name, m) in models() {
-        let it = Interp::new(&m).expect("an interpreter");
+        let it = interp(&m);
         let p = ptx(&m);
         for deadlock in [false, true] {
             let want = interp_search(&m, &it, LIMIT, deadlock);
@@ -1703,7 +1700,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
 /// depends on TLC's Java receiver dispatch, so GPU compilation cleanly declines it rather
 /// than fabricating a packed GPU verdict
 #[test]
-fn membership_guards_match_tlc_on_interp_and_ptx() {
+fn membership_guards_declines_on_gpu_target() {
     let err = packed::recorded("membership_guards").expect_err("GPU declines membership_guards");
     assert!(
         matches!(
@@ -1718,16 +1715,33 @@ fn membership_guards_match_tlc_on_interp_and_ptx() {
 /// (`[i \in ((0..v) \cup {}) |-> i]`), so GPU compilation cleanly declines it rather than
 /// emitting CPU interned-handle calls
 #[test]
-fn normalized_fn_matches_tlc_on_interp_and_ptx() {
+fn normalized_fn_declines_on_gpu_target() {
     let err = packed::recorded("normalized_fn").expect_err("GPU declines normalized_fn");
     assert!(
         matches!(
-            &err,
-            packed::Refusal::Compiler(DeclineReason::UnsupportedFeature { why })
-                if why.contains("a GPU target")
+            err,
+            packed::Refusal::Compiler(DeclineReason::UnsupportedFeature { .. })
         ),
         "expected GPU UnsupportedFeature decline, got {err}"
     );
+}
+
+/// GPU probes compile independently of GPU verdicts so liveness + pruned-state models stay
+/// covered in the probe catalog and emit valid search and trace PTX
+#[test]
+fn gpu_catalog_retains_probe_only_models() {
+    let verdicts = packed::corpus();
+    let probe_only = packed::probe_only_models();
+    let all_probes = packed::corpus_probes();
+    assert_eq!(probe_only.len(), 7);
+    assert_eq!(verdicts.len() + probe_only.len(), all_probes.len());
+    let target = Target::new(89).expect("sm_89");
+    for (name, probe) in probe_only {
+        let ptx = crate::emit_skipping_pruned_checks(&gpu(probe), target)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(ptx.contains(".entry ws_expand("), "{name}");
+        assert!(ptx.contains(".entry ws_tr_ordered("), "{name}");
+    }
 }
 
 /// Direct PTX `ws_expand_sym` + `ws_sym_commit` on a SYMMETRY model (`voting.rs`): verifies

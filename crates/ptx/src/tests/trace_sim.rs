@@ -178,12 +178,13 @@ fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<
             || (dec.fork_overflow && !representative_failed);
         // the pipeline's search returns at the first failure, but trace kernels
         // enumerate the entire state, including the build that failed before generation.
-        // non-TLC stops (`NO_SITE`) can happen either before generation (packing/guard)
-        // or after generation (such as `VIEW` checks on a completed successor)
+        // on a `VIEW` model, a non-TLC `NO_SITE` stop can happen either before generation
+        // (packing/guard) or after generation (`view_checks` on a completed successor)
         if stopped.is_none() && (sink_overflow || pruned_stopped) {
             let mut prefix = out.clone();
             let this_site = dec.overflow_site(built[0]);
-            let non_tlc_stop = dec.outcome == warpspec_abi::BuildOutcome::Overflow
+            let view_stop = m.meta.view
+                && dec.outcome == warpspec_abi::BuildOutcome::Overflow
                 && this_site == warpspec_abi::NO_SITE;
             if dec.outcome == warpspec_abi::BuildOutcome::Overflow
                 && this_site != warpspec_abi::GENERATED_SITE
@@ -191,14 +192,14 @@ fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<
             {
                 prefix.generated = before;
             }
-            stopped = Some((prefix, sink_overflow, non_tlc_stop));
+            stopped = Some((prefix, sink_overflow, view_stop));
         }
     }
     assert_eq!(out.generated, generated);
-    let (search, overflow, non_tlc_stop) = stopped
+    let (search, overflow, view_stop) = stopped
         .as_ref()
-        .map_or((&out, sink_overflow, false), |(t, o, n)| (t, *o, *n));
-    agrees_with_successors(m, it, s, search, overflow, non_tlc_stop)
+        .map_or((&out, sink_overflow, false), |(t, o, v)| (t, *o, *v));
+    agrees_with_successors(m, it, s, search, overflow, view_stop)
         .unwrap_or_else(|e| panic!("{s:x?}: {e}"));
     Some(out)
 }
@@ -290,16 +291,17 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
 
 /// The oracle's builds give what `successors` gives: the same successors in the same order,
 /// its count, an overflow where it overflows and each pruned failure once per copy.
-/// When `non_tlc_stop` is true (`NO_SITE`), `walk.rs` writes `NO_SITE` for non-TLC stops both
-/// before and after `count_generated` (such as `VIEW` checks), so `successors` may count
-/// either `t.generated` or `t.generated + 1`
+/// When `view_stop` is true (`m.meta.view` with `NO_SITE`), `walk.rs` writes `NO_SITE` for
+/// non-TLC stops both before and after `count_generated` (`view_checks`), and `FaultStage`
+/// reports `FaultStage::Next` for both, so `successors` may count either `t.generated` or
+/// `t.generated + 1`
 fn agrees_with_successors(
     m: &Module,
     it: &Interp,
     s: &[u64],
     t: &Traced,
     sink_overflow: bool,
-    non_tlc_stop: bool,
+    view_stop: bool,
 ) -> Result<(), String> {
     let mut rec = Rec::default();
     let Some(n) = interp_call(it, "successors", s, Some(&mut rec)) else {
@@ -317,7 +319,7 @@ fn agrees_with_successors(
         ));
     }
     let want_gen = u64::from(t.generated);
-    let gen_ok = got_gen == want_gen || (non_tlc_stop && got_gen == want_gen + 1);
+    let gen_ok = got_gen == want_gen || (view_stop && got_gen == want_gen + 1);
     if !gen_ok {
         return Err(format!("generated {want_gen} vs {got_gen}"));
     }
@@ -503,6 +505,9 @@ fn trace_kernels_match_the_slot_functions() {
     for (name, verdict, probe) in trace_models() {
         check(&name, &verdict, &mut stats);
         check(&name, &probe, &mut stats);
+    }
+    for (name, probe) in packed::probe_only_models() {
+        check(name, probe, &mut stats);
     }
     let Coverage {
         checked,
@@ -2123,6 +2128,9 @@ fn ordered_trace_kernel_matches_the_interpreter() {
     for (name, m, probe) in trace_models() {
         compare_ordered(&name, &m, &mut seen);
         compare_ordered(&name, &probe, &mut seen);
+    }
+    for (name, probe) in packed::probe_only_models() {
+        compare_ordered(name, probe, &mut seen);
     }
     assert!(seen.states > 1500, "{seen:?}");
     assert!(
