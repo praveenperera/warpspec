@@ -14,6 +14,7 @@ use warpspec_abi::wire::claim::{
     TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
 };
 
+use super::bitmap;
 use super::evidence::{
     damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
     later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
@@ -197,12 +198,61 @@ impl<P: Spec> Search<'_, P> {
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let can_fast_bitmap = matches!(route, Route::Parallel(_))
+            && self.table.bitmap().is_some()
+            && checks.plain
+            && self.live.is_none()
+            && !self.full_states
+            && !keep_all
+            && self.seen.checkpoint.is_none()
+            && dfid.is_none()
+            && sizes.is_none()
+            && self.storage.frontier.is_none();
+        let mut fast_bitmap_tried = false;
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
         let mut last_before: Option<Passed> = None;
         let mut last_row: u64 = 0;
         let mut boundary = true;
         loop {
+            if can_fast_bitmap
+                && !fast_bitmap_tried
+                && expanded == start_expanded + 1
+                && let Route::Parallel(quiet) = route
+                && let Some(cursor) = cursor.as_mut()
+                && let Some(bits) = self.table.bitmap()
+            {
+                fast_bitmap_tried = true;
+                let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
+                let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
+                if let Some(done) = bitmap::run::<P>(
+                    pool,
+                    bits,
+                    prefix,
+                    cursor.level,
+                    cursor.dequeued,
+                    cursor.change,
+                    cursor.totals,
+                    self.seen.tally.kept,
+                    self.seen.tally.widest,
+                    remaining,
+                    seeded,
+                    checks,
+                    quiet,
+                )? {
+                    self.seen.tally.kept = done.kept;
+                    self.seen.tally.widest = done.widest;
+                    return Ok(SearchExit::Bfs(BfsExit::Finished { totals: done.totals, roots: prefix.inserted }));
+                }
+                // suspect encountered: reset bitmap to the exact post-row-0 states and finish
+                // through the ordered engine
+                *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
+                for state in self.seen.states.range(0..self.seen.states.len()) {
+                    let s = state?;
+                    let _ = self.table.admit::<P>(0, &s);
+                }
+                self.table.start_level(cursor.end());
+            }
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
                 let Some(next) = iterations.next() else { break };
                 self.table.start_level(iterations.level_start());

@@ -351,7 +351,14 @@ impl<P: Spec> Spans<P> {
         let mut pieces = Vec::new();
         let mut at = rows.start;
         while at < rows.end {
-            let end = states.piece(at).min(rows.end);
+            let mut end = states.piece(at).min(rows.end);
+            while end < rows.end && end - at < BLOCK {
+                let next = states.piece(end).min(rows.end);
+                if next <= end {
+                    break;
+                }
+                end = next;
+            }
             pieces.push(at..end);
             at = end;
         }

@@ -136,7 +136,7 @@ impl Packed {
         raw.start.max(self.dropped)..raw.end
     }
 
-    /// Reads states `ids`, which one block holds, into `out`
+    /// Reads states `ids` into `out` across one or more blocks
     pub(crate) fn read<P: Spec>(&self, ids: Range<usize>, out: &mut Vec<P::St>) -> Result<()> {
         out.clear();
         ensure!(
@@ -148,32 +148,44 @@ impl Packed {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut buf = vec![0; P::W];
-        let mut at;
-        match self.block_of(ids.start) {
-            Some(b) => {
-                let whole = self.raw_block(b);
-                at = whole.start;
-                self.blocks[b].each(P::W, &mut buf, |w| {
-                    if ids.contains(&at) {
-                        out.push(P::load(w));
-                    }
-                    at += 1;
-                });
-                ensure!(out.len() == ids.len(), "states {ids:?} are not of the block {whole:?}");
-            }
-            None => {
-                let whole = self.ended..self.len;
-                at = whole.start;
-                self.pending.each_from((self.pending.blocks.len(), 0), &mut buf, |w| {
-                    if ids.contains(&at) {
-                        out.push(P::load(w));
-                    }
-                    at += 1;
-                });
-                ensure!(out.len() == ids.len(), "states {ids:?} are not of the block {whole:?}");
+        let mut stack = [0u64; 16];
+        let mut heap = Vec::new();
+        let buf: &mut [u64] = if P::W <= stack.len() {
+            &mut stack[..P::W]
+        } else {
+            heap.resize(P::W, 0);
+            &mut heap
+        };
+        let mut cur = ids.start;
+        while cur < ids.end {
+            match self.block_of(cur) {
+                Some(b) => {
+                    let whole = self.raw_block(b);
+                    let sub = cur..whole.end.min(ids.end);
+                    let mut at = whole.start;
+                    self.blocks[b].each(P::W, buf, |w| {
+                        if sub.contains(&at) {
+                            out.push(P::load(w));
+                        }
+                        at += 1;
+                    });
+                    cur = sub.end;
+                }
+                None => {
+                    let whole = self.ended..self.len;
+                    let sub = cur..whole.end.min(ids.end);
+                    let mut at = whole.start;
+                    self.pending.each_from((self.pending.blocks.len(), 0), buf, |w| {
+                        if sub.contains(&at) {
+                            out.push(P::load(w));
+                        }
+                        at += 1;
+                    });
+                    cur = sub.end;
+                }
             }
         }
+        ensure!(out.len() == ids.len(), "states {ids:?} read {} states", out.len());
         Ok(())
     }
 

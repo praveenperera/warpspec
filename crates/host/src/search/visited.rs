@@ -320,6 +320,14 @@ impl Visited {
         Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
     }
 
+    /// The lock-free atomic bitmap when this visited set is an unnumbered dense bitmap
+    pub(crate) fn bitmap(&self) -> Option<&AtomicBitmap> {
+        match &self.store {
+            Store::Bitmap { bits, numbers: None } => Some(bits),
+            _ => None,
+        }
+    }
+
     pub(crate) fn summary(&self) -> VisitedIndex {
         match &self.store {
             Store::Bitmap { .. } => VisitedIndex::Bitmap,
