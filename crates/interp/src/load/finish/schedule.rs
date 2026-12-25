@@ -45,6 +45,7 @@ enum StartupTarget {
 /// Output of stage 4 (`schedule`), consumed by stage 5 (`finalize`)
 pub(super) struct Scheduled<'a> {
     pub(super) loader: Loader<'a>,
+    pub(super) orig_index: HashMap<String, OpId>,
     pub(super) const_names: Vec<String>,
     pub(super) fresh_names: Vec<String>,
     pub(super) applied: AppliedParameters,
@@ -229,6 +230,7 @@ impl<'a> Checked<'a> {
 
         Ok(Scheduled {
             loader,
+            orig_index,
             const_names,
             fresh_names,
             applied,
