@@ -218,7 +218,10 @@ fn ring(dir: &Path, cfg: &str) -> std::path::PathBuf {
 
 fn counts(v: &Value) -> Value {
     let s = match &v["stats"] {
-        Value::Null => &v["compiled_bfs"],
+        Value::Null => match &v["compiled_bfs"] {
+            Value::Null => &v["stopped_bfs"],
+            bfs => bfs,
+        },
         stats => stats,
     };
     json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
@@ -543,6 +546,169 @@ Ends == <>(x = 2)
     assert!(v["stats"].is_null(), "{v}");
 }
 
+/// Asymmetric `VIEW` + `SYMMETRY` combined: two distinct depth-1 frontier states collide into
+/// one view/symmetry equivalence class at depth 2, so CUDA (Direct PTX & NVRTC) must pick the
+/// earliest representative deterministically, matching 1-worker TLC
+fn view_symmetry_asym(backend: &str) {
+    const VIEW_SYM_ASYM_A: &str = "---- MODULE ViewSymAsymA ----
+EXTENDS Naturals, TLC
+CONSTANTS P1, P2
+VARIABLES f, h
+Proc == {P1, P2}
+Swap == Permutations(Proc)
+Init == f = [p \\in Proc |-> 0] /\\ h = 0
+Next ==
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 1] /\\ h' = 0)
+  \\/ (f[P1] = 2 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 2] /\\ h' = 1)
+  \\/ (f[P1] = 2 /\\ f[P2] = 1 /\\ h = 0 /\\ f' = [p \\in Proc |-> 2] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 2 /\\ h = 1 /\\ f' = f /\\ h' = h)
+View == f
+Inv == f[P1] >= f[P2] /\\ h = 0
+====
+";
+    const VIEW_SYM_ASYM_B: &str = "---- MODULE ViewSymAsymB ----
+EXTENDS Naturals, TLC
+CONSTANTS P1, P2
+VARIABLES f, h
+Proc == {P1, P2}
+Swap == Permutations(Proc)
+Init == f = [p \\in Proc |-> 0] /\\ h = 0
+Next ==
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 1] /\\ h' = 0)
+  \\/ (f[P1] = 2 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 2] /\\ h' = 1)
+  \\/ (f[P1] = 2 /\\ f[P2] = 1 /\\ h = 0 /\\ f' = [p \\in Proc |-> 2] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 2 /\\ h = 1 /\\ f' = f /\\ h' = h)
+View == f
+Inv == ~(f[P1] = 2 /\\ f[P2] = 2)
+====
+";
+    const VIEW_SYM_CFG: &str = "CONSTANTS P1 = P1 P2 = P2
+INIT Init
+NEXT Next
+SYMMETRY Swap
+VIEW View
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case A: TLC exit=0, 6 generated, 5 distinct, depth 4
+    let spec_a = write_spec(dir.path(), "ViewSymAsymA", VIEW_SYM_ASYM_A, VIEW_SYM_CFG);
+    let v = report(&mut cli(&spec_a, dir.path(), Some(backend)), 0);
+    assert!(v["violation"].is_null(), "{v}");
+    assert_eq!(counts(&v), json!([6, 5, 4, 0]), "{v}");
+
+    // Case B: TLC exit=12, 6 generated, 5 distinct, depth 4, exact 4-state trace
+    let spec_b = write_spec(dir.path(), "ViewSymAsymB", VIEW_SYM_ASYM_B, VIEW_SYM_CFG);
+    let v = report(&mut cli(&spec_b, dir.path(), Some(backend)), 12);
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(counts(&v), json!([6, 5, 4, 0]), "{v}");
+    let trace_b: Vec<Value> = v["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect();
+    assert_eq!(
+        trace_b,
+        [
+            json!({"f": {"P1": 0, "P2": 0}, "h": 0}),
+            json!({"f": {"P1": 1, "P2": 0}, "h": 0}),
+            json!({"f": {"P1": 2, "P2": 1}, "h": 0}),
+            json!({"f": {"P1": 2, "P2": 2}, "h": 0}),
+        ],
+        "{v}"
+    );
+}
+
+/// Successor `ViewEvalError`: `VIEW` succeeds on `Init` and depths 1..3, then raises on
+/// successor `x = 4`. CUDA stops at the erroring level with `ERR_ENCODING`, declines cleanly
+/// under forced `--gpu` without a wrong verdict, and automatic GPU-enabled checking falls
+/// back cleanly to match TLC's exit 75, counts, and trace
+fn view_successor_eval_error(compiler: CudaCompiler, backend: &str) {
+    const VIEW_EVAL_ERROR_SUCC: &str = "---- MODULE ViewEvalErrorSucc ----
+EXTENDS Naturals
+VARIABLES x, steps
+Init == x = 0 /\\ steps = 0
+Next == x < 5 /\\ x' = x + 1 /\\ steps' = steps + 1
+Weight == [i \\in 0..3 |-> i * 10]
+View == Weight[x]
+====
+";
+    const VIEW_EVAL_ERROR_SUCC_CFG: &str =
+        "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n";
+
+    let pkg = package(
+        "ViewEvalErrorSucc",
+        VIEW_EVAL_ERROR_SUCC,
+        VIEW_EVAL_ERROR_SUCC_CFG,
+    );
+    let model = cuda::model(&pkg).unwrap();
+    assert!(model.meta().view && !model.meta().view_init_error);
+    let kernels = compile(&device(), compiler, &model, Program::Search, None).unwrap();
+    let searched = search::verdict(&kernels, &options(&model)).unwrap();
+    assert_eq!(searched.stop.map(|s| s.err), Some(search::ERR_ENCODING));
+    assert_eq!(searched.totals.distinct, 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(
+        dir.path(),
+        "ViewEvalErrorSucc",
+        VIEW_EVAL_ERROR_SUCC,
+        VIEW_EVAL_ERROR_SUCC_CFG,
+    );
+    // Forced --gpu declines cleanly with no wrong verdict
+    let forced = report(&mut cli(&spec, dir.path(), Some(backend)), 1);
+    assert_eq!(forced["result"], "stopped", "{forced}");
+    assert!(forced["violation"].is_null(), "{forced}");
+    assert!(forced["stats"].is_null(), "{forced}");
+    assert!(forced["trace"].is_null(), "{forced}");
+    assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
+    assert_eq!(
+        forced["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+        "{forced}"
+    );
+
+    // Auto mode (with GPU enabled) falls back cleanly and matches TLC's exit 75, counts, and trace
+    let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    auto.arg("check")
+        .arg(&spec)
+        .args(["--json", "--cache-dir"])
+        .arg(dir.path())
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_ARCH")
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env("WARPSPEC_CUDA_BACKEND", backend);
+    let out = auto.output().unwrap();
+    assert_eq!(out.status.code(), Some(75), "{auto:?}: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["exit_code"], 75, "{v}");
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+    assert_eq!(v["error"]["action"], "Next", "{v}");
+    assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
+    let trace: Vec<Value> = v["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect();
+    assert_eq!(
+        trace,
+        [
+            json!({"steps": 0, "x": 0}),
+            json!({"steps": 1, "x": 1}),
+            json!({"steps": 2, "x": 2}),
+            json!({"steps": 3, "x": 3}),
+        ],
+        "{v}"
+    );
+}
+
 macro_rules! matrix {
     ($name:ident, $backend:expr) => {
         mod $name {
@@ -598,6 +764,16 @@ macro_rules! matrix {
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn view_asym_matches_tlc() {
                 view_asym(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn view_symmetry_asym_matches_tlc() {
+                view_symmetry_asym(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn view_successor_eval_error_matches_tlc() {
+                view_successor_eval_error($backend, stringify!($name));
             }
         }
     };

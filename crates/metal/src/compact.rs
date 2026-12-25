@@ -17,7 +17,7 @@ pub use warpspec_gpu::{Full, Limit};
 
 use crate::bfs::{
     Args, CTL_N, CTL_WORDS, ERR_FRONTIER_FULL, ERR_TABLE_FULL, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2,
-    STATS_WORDS, Totals, bytes_of, checks_pruned, eval_init_states, read_stats, state_bytes,
+    STATS_WORDS, Totals, bytes_of, eval_init_states, read_stats, state_bytes,
 };
 use crate::runtime::{Arg, Buffer, Gpu, Kernel, Library};
 use crate::{Model, Stop, cset};
@@ -487,9 +487,7 @@ impl SpillDevice for Metal<'_> {
             Arg::Bytes(args.bytes()),
             Arg::Buf(&self.ctl),
         ];
-        if seed && self.ordered {
-            b.dispatch(&self.seed_ordered, &level_args[..6], 1, NonZeroUsize::MIN);
-        } else if seed {
+        if seed {
             b.dispatch(&self.seed, &level_args[..6], n, self.group);
         } else {
             b.dispatch(&self.expand, &level_args, n, self.group);
@@ -686,7 +684,7 @@ impl SpillDevice for Metal<'_> {
 
 /// Compiles `model` with the compact kernels and searches it
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    checks_pruned(model.meta())?;
+    warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
     model
         .meta()
         .refuse_under_view(ViewMode::Compact)

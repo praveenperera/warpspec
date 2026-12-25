@@ -100,12 +100,12 @@ mod metal {
     use warpspec_abi::wire::claim::{
         BfsExit, EngineStop, ExitClaim, SearchExit, Stop as ClaimStop,
     };
-    use warpspec_abi::{CapacityKind, InvFailure};
+    use warpspec_abi::{CapacityKind, InvFailure, SiteRef};
     use warpspec_gpu::LevelStop;
     use warpspec_lir::{Dialect, RunnableGpu, meta::InitCutoff};
     use warpspec_metal::{
         CacheDir, Model,
-        bfs::{self, ERR_INVARIANT, ERR_TABLE_FULL},
+        bfs::{self, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL},
         compact,
         runtime::ArchiveUse,
         sim::Simulator,
@@ -156,6 +156,70 @@ Pos == <<x, y>>
 ";
     const STEPS_CFG: &str = "INIT Init\nNEXT Next\nVIEW Pos\nCHECK_DEADLOCK FALSE\n";
 
+    /// Two distinct depth-1 frontier states `(1,0), h=0` and `(2,0), h=0` both transition to
+    /// depth-2 states in the same `VIEW` + `SYMMETRY` equivalence class (`(2,1), h=0` vs
+    /// `(1,2), h=1`). Single-worker TLC keeps `(2,1), h=0`, so `Inv` holds in A (exit 0) and
+    /// fails at `(2,2), h=0` in B (exit 12), both with 6 generated, 5 distinct, depth 4
+    const VIEW_SYM_ASYM_A: &str = "---- MODULE ViewSymAsymA ----
+EXTENDS Naturals, TLC
+CONSTANTS P1, P2
+VARIABLES f, h
+Proc == {P1, P2}
+Swap == Permutations(Proc)
+Init == f = [p \\in Proc |-> 0] /\\ h = 0
+Next ==
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 1] /\\ h' = 0)
+  \\/ (f[P1] = 2 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 2] /\\ h' = 1)
+  \\/ (f[P1] = 2 /\\ f[P2] = 1 /\\ h = 0 /\\ f' = [p \\in Proc |-> 2] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 2 /\\ h = 1 /\\ f' = f /\\ h' = h)
+View == f
+Inv == f[P1] >= f[P2] /\\ h = 0
+====
+";
+    const VIEW_SYM_ASYM_B: &str = "---- MODULE ViewSymAsymB ----
+EXTENDS Naturals, TLC
+CONSTANTS P1, P2
+VARIABLES f, h
+Proc == {P1, P2}
+Swap == Permutations(Proc)
+Init == f = [p \\in Proc |-> 0] /\\ h = 0
+Next ==
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 0 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 0] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 2 ELSE 1] /\\ h' = 0)
+  \\/ (f[P1] = 2 /\\ f[P2] = 0 /\\ f' = [p \\in Proc |-> IF p = P1 THEN 1 ELSE 2] /\\ h' = 1)
+  \\/ (f[P1] = 2 /\\ f[P2] = 1 /\\ h = 0 /\\ f' = [p \\in Proc |-> 2] /\\ h' = 0)
+  \\/ (f[P1] = 1 /\\ f[P2] = 2 /\\ h = 1 /\\ f' = f /\\ h' = h)
+View == f
+Inv == ~(f[P1] = 2 /\\ f[P2] = 2)
+====
+";
+    const VIEW_SYM_CFG: &str = "CONSTANTS P1 = P1 P2 = P2
+INIT Init
+NEXT Next
+SYMMETRY Swap
+VIEW View
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+
+    /// VIEW succeeds on Init (`x = 0`) and on successors `x = 1..3`, then raises an evaluation
+    /// error applying `Weight[4]`. Single-worker TLC: exit 75, 5 generated, 4 distinct, depth 4,
+    /// trace `(x, steps) = (0,0), (1,1), (2,2), (3,3)`
+    const VIEW_EVAL_ERROR_SUCC: &str = "---- MODULE ViewEvalErrorSucc ----
+EXTENDS Naturals
+VARIABLES x, steps
+Init == x = 0 /\\ steps = 0
+Next == x < 5 /\\ x' = x + 1 /\\ steps' = steps + 1
+Weight == [i \\in 0..3 |-> i * 10]
+View == Weight[x]
+====
+";
+    const VIEW_EVAL_ERROR_SUCC_CFG: &str =
+        "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n";
+
     fn runnable(name: &str, tla: &str, cfg: &str, int_bits: Option<u32>) -> RunnableGpu {
         package(name, tla, cfg, int_bits)
             .runnable_gpu(Dialect::Msl)
@@ -198,10 +262,13 @@ Pos == <<x, y>>
         v
     }
 
-    /// The totals of a finished search, or those where a failure stopped the compiled one
+    /// The totals of a finished search, or those where a failure stopped it
     fn counts(v: &Value) -> Value {
         let s = match &v["stats"] {
-            Value::Null => &v["compiled_bfs"],
+            Value::Null => match &v["compiled_bfs"] {
+                Value::Null => &v["stopped_bfs"],
+                bfs => bfs,
+            },
             stats => stats,
         };
         json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
@@ -234,6 +301,32 @@ Pos == <<x, y>>
             shape(&runnable("Steps", STEPS, STEPS_CFG, None)),
             (1, false, true, 1)
         );
+        assert_eq!(
+            shape(&runnable(
+                "ViewSymAsymA",
+                VIEW_SYM_ASYM_A,
+                VIEW_SYM_CFG,
+                None
+            )),
+            (1, true, true, 1)
+        );
+        assert_eq!(
+            shape(&runnable(
+                "ViewSymAsymB",
+                VIEW_SYM_ASYM_B,
+                VIEW_SYM_CFG,
+                None
+            )),
+            (1, true, true, 1)
+        );
+        let view_err = runnable(
+            "ViewEvalErrorSucc",
+            VIEW_EVAL_ERROR_SUCC,
+            VIEW_EVAL_ERROR_SUCC_CFG,
+            None,
+        );
+        assert_eq!(shape(&view_err), (1, false, true, 1));
+        assert!(!view_err.meta().view_init_error);
         for check in [OrbitCheck::Lead, OrbitCheck::Low] {
             let art = fixture::orbit(check);
             assert_eq!(shape(&art), (1, true, false, 1));
@@ -710,6 +803,133 @@ Inv == h = 0
         assert_eq!(counts(&v), json!([26, 11, 4, 0]), "{v}");
     }
 
+    /// Asymmetric `VIEW` + `SYMMETRY` combined: two distinct depth-1 frontier states collide
+    /// into one view/symmetry class at depth 2, so Metal must pick the earliest representative
+    /// deterministically, matching 1-worker TLC
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn view_symmetry_asym_matches_tlc() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: earliest winner `(2,1), h=0` satisfies `f[P1] >= f[P2] /\ h = 0`; colliding
+        // `(1,2), h=1` from the second depth-1 frontier state would fail both conjuncts.
+        // TLC: exit=0, 6 generated, 5 distinct, depth 4.
+        let spec_a = write(dir.path(), "ViewSymAsymA", VIEW_SYM_ASYM_A, VIEW_SYM_CFG);
+        let v = report(&mut cli(&spec_a, dir.path()), 0);
+        assert!(v["violation"].is_null(), "{v}");
+        assert_eq!(counts(&v), json!([6, 5, 4, 0]), "{v}");
+
+        // Case B: only earliest winner `(2,1), h=0` steps to `(2,2), h=0` and violates Inv;
+        // colliding `(1,2), h=1` stutters and would falsely pass.
+        // TLC: exit=12, 6 generated, 5 distinct, depth 4, exact 4-state trace.
+        let spec_b = write(dir.path(), "ViewSymAsymB", VIEW_SYM_ASYM_B, VIEW_SYM_CFG);
+        let v = report(&mut cli(&spec_b, dir.path()), 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(counts(&v), json!([6, 5, 4, 0]), "{v}");
+        let trace_b: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            trace_b,
+            [
+                json!({"f": {"P1": 0, "P2": 0}, "h": 0}),
+                json!({"f": {"P1": 1, "P2": 0}, "h": 0}),
+                json!({"f": {"P1": 2, "P2": 1}, "h": 0}),
+                json!({"f": {"P1": 2, "P2": 2}, "h": 0}),
+            ],
+            "{v}"
+        );
+    }
+
+    /// Successor `ViewEvalError`: `VIEW` succeeds on `Init` and depths 1..3, then raises on
+    /// successor `x = 4`. Metal's search stops at the erroring level, its ordered trace walk
+    /// declines cleanly (`SiteRef::Generated`) under forced `--gpu` without a wrong verdict,
+    /// and automatic GPU-enabled checking falls back cleanly to match TLC's exit 75, counts,
+    /// and trace
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn view_successor_eval_error_matches_tlc() {
+        let art = runnable(
+            "ViewEvalErrorSucc",
+            VIEW_EVAL_ERROR_SUCC,
+            VIEW_EVAL_ERROR_SUCC_CFG,
+            None,
+        );
+        let model = fixture::model(&art);
+        let searched = bfs::search(&model, &growing(64)).unwrap().plain;
+        assert_eq!(searched.stop.map(|s| s.err), Some(ERR_ENCODING));
+        assert_eq!(searched.totals.distinct, 4);
+
+        let stop = settle(&art, &[], &growing(64)).unwrap_err();
+        assert!(
+            matches!(
+                stop,
+                device::DeviceStop::Evidence(device::Evidence::OrderedRecord(
+                    warpspec_gpu::trace::OrderedRecordError::Site {
+                        site: SiteRef::Generated,
+                        ..
+                    }
+                ))
+            ),
+            "{stop:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(
+            dir.path(),
+            "ViewEvalErrorSucc",
+            VIEW_EVAL_ERROR_SUCC,
+            VIEW_EVAL_ERROR_SUCC_CFG,
+        );
+        // Forced --gpu stops cleanly with no bogus answer
+        let forced = json_of(&mut cli(&spec, dir.path()), 1);
+        assert_eq!(forced["result"], "stopped", "{forced}");
+        assert!(forced["violation"].is_null(), "{forced}");
+        assert!(forced["stats"].is_null(), "{forced}");
+        assert!(forced["trace"].is_null(), "{forced}");
+        assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
+        assert_eq!(
+            forced["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            "{forced}"
+        );
+
+        // Auto mode (with GPU enabled) falls back cleanly and matches TLC's exit 75, counts,
+        // and trace
+        let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        auto.arg("check")
+            .arg(&spec)
+            .args(["--json", "--cache-dir"])
+            .arg(dir.path())
+            .env_remove("WARPSPEC_NO_GPU")
+            .env_remove("WARPSPEC_ARCH")
+            .env_remove("WARPSPEC_CUDA_BACKEND")
+            .env_remove("WARPSPEC_CACHE_MAX");
+        let v = json_of(&mut auto, 75);
+        assert_eq!(v["result"], "error", "{v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+        assert_eq!(v["error"]["action"], "Next", "{v}");
+        assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
+        let trace: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            trace,
+            [
+                json!({"steps": 0, "x": 0}),
+                json!({"steps": 1, "x": 1}),
+                json!({"steps": 2, "x": 2}),
+                json!({"steps": 3, "x": 3}),
+            ],
+            "{v}"
+        );
+    }
+
     /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps
     /// the first one it meets, and so must the exact, compact and spilled Metal searches
     #[test]
@@ -739,10 +959,16 @@ Inv == h = 0
         );
         assert_eq!(
             first_failure(&model),
-            // two bits a counter, P1's lowest
+            // 31 bits a counter, P1 in the low field and P2 in the upper field
             (
                 1,
-                vec![vec![0], vec![1], vec![2], vec![0b0110], vec![0b1010]]
+                vec![
+                    vec![0],
+                    vec![1],
+                    vec![2],
+                    vec![(1u64 << 31) | 2],
+                    vec![(2u64 << 31) | 2],
+                ]
             )
         );
         for spill in [None, Some((dir.path(), 1))] {

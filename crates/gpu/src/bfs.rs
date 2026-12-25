@@ -19,9 +19,9 @@ use crate::{LevelStop, Progress, Totals, level_stop};
 /// Levels queued per batch by default.
 pub const BATCH: u32 = 16;
 
-/// Minimum capacity (in candidates) of the `SYMMETRY` candidate staging buffers on GPU so a
-/// single parent producing multiple copies of the same new orbit fits even under a tiny fixed
-/// `--frontier` (e.g. `--frontier 1`).
+/// Minimum capacity (in candidates) of the ordered-representative (`SYMMETRY` / `VIEW`)
+/// candidate staging buffers on GPU so a single parent producing multiple copies of the same
+/// equivalence class fits even under a tiny fixed `--frontier` (e.g. `--frontier 1`).
 pub const MIN_SYM_CANDS: u64 = 4096;
 
 /// Most slots a table holds: the slot of a key is `((fp >> 32) * slots) >> 32`.
@@ -135,7 +135,7 @@ pub struct BfsStats {
     pub inv: u32,
 }
 
-/// Result of expanding one parent span in deterministic `SYMMETRY` mode.
+/// Result of expanding one parent span in deterministic ordered (`SYMMETRY` or `VIEW`) mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SymExpandResult {
     /// Non-visited candidates emitted into the staging buffer (may exceed `sym_cand_cap`).
@@ -152,7 +152,8 @@ pub struct SymExpandResult {
     pub gpu_s_nanos: u64,
 }
 
-/// Result of committing winning `SYMMETRY` candidates into the visited table and next frontier.
+/// Result of committing winning ordered (`SYMMETRY` or `VIEW`) candidates into the visited
+/// table and next frontier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SymCommitResult {
     /// Fingerprints newly inserted into the visited table during this commit.
@@ -259,7 +260,7 @@ pub struct PlainOutcome {
 pub enum PlainEnd {
     /// The queue drained with no error: the search's closing totals, Init's generated states
     /// included, and the states its seed level held (every kept initial state with repeats,
-    /// or one per orbit under `SYMMETRY`)
+    /// or one per equivalence class under `SYMMETRY` or `VIEW`)
     Finished { totals: WorkerStop, seeded: u64 },
     /// Init generated no state, so the search checked nothing
     EmptyInit,
@@ -1116,8 +1117,8 @@ fn run_plain_ordered<D: BfsDevice>(
                         continue;
                     }
                     // Single state overflowed the candidate staging buffer.
-                    // Under SYMMETRY, never check invariants on dropped copies and never let a
-                    // spec error from this incomplete expansion mask the capacity overflow
+                    // Under SYMMETRY or VIEW, never check invariants on dropped copies and never
+                    // let a spec error from this incomplete expansion mask the capacity overflow
                     // (earlier completed spans' errors in `level_err` still precede it).
                     gen_all = gen_all.saturating_add(exp.gen_all);
                     gen_in = gen_in.saturating_add(exp.gen_in);
@@ -1205,10 +1206,11 @@ fn run_plain_ordered<D: BfsDevice>(
                         }
 
                         next_offset += n_win;
-                        // On a fixed table that filled under SYMMETRY, stop before checking any
-                        // later span that might contain a copy of a dropped orbit. If this span
-                        // also had expansion-phase faults (e.g. a deadlock), we cannot order
-                        // them against the partial commit's invariants, so report capacity alone.
+                        // On a fixed table that filled under SYMMETRY or VIEW, stop before
+                        // checking any later span that might contain a copy of a dropped
+                        // equivalence class. If this span also had expansion-phase faults (e.g. a
+                        // deadlock), we cannot order them against the partial commit's invariants,
+                        // so report capacity alone.
                         if commit_err & ERR_TABLE_FULL != 0 {
                             if exp.err == 0 {
                                 level_err |= commit_err;

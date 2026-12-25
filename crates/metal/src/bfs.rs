@@ -239,11 +239,6 @@ pub(crate) fn eval_init_states(
     Ok(unsafe { (fp.slice::<u64>(n).to_vec(), code.slice::<u32>(n).to_vec()) })
 }
 
-/// The models whose kernels check what TLC checks
-pub(crate) fn checks_pruned(m: &ModelMeta) -> Result<()> {
-    warpspec_gpu::checks_pruned(m).map_err(|e| eyre!("{e}"))
-}
-
 /// Checked byte size of `n` states of `words` words
 pub(crate) fn state_bytes(n: u64, words: usize) -> Result<usize> {
     usize::try_from(n)
@@ -270,6 +265,8 @@ struct MetalBfs<'g> {
     deadlock: bool,
     /// Whether the table is a dense bitmap keyed by the state's one word
     dense: bool,
+    /// Maximum visited-set buffer size in bytes (the GPU's `max_buffer()` in production)
+    max_table_bytes: usize,
 }
 
 struct MetalSymBufs {
@@ -295,19 +292,32 @@ struct MetalBfsState {
 }
 
 impl MetalBfs<'_> {
-    fn new_table(&self, b: &mut Batch, k: u32) -> Result<Buffer> {
-        let t = self
-            .gpu
-            .buffer(usize::try_from(8u64 << k)?, "visited set")?;
+    fn alloc_table(&self, bytes: usize) -> Result<Buffer> {
+        if bytes > self.max_table_bytes {
+            return Err(AllocError(format!(
+                "visited set: {bytes} bytes exceeds Metal's {}-byte table limit",
+                self.max_table_bytes
+            ))
+            .into());
+        }
+        self.gpu.buffer(bytes, "visited set")
+    }
+
+    fn zero_table(&self, b: &mut Batch, t: &Buffer) {
         let blocks = (t.bytes / 16) as u64;
         b.dispatch(
             &self.zero,
-            &[Arg::Buf(&t), Arg::Bytes(bytes_of(&blocks))],
+            &[Arg::Buf(t), Arg::Bytes(bytes_of(&blocks))],
             blocks,
             self.zero
                 .max_threads()
                 .min(NonZeroUsize::new(1024).unwrap()),
         );
+    }
+
+    fn new_table(&self, b: &mut Batch, k: u32) -> Result<Buffer> {
+        let t = self.alloc_table(usize::try_from(8u64 << k)?)?;
+        self.zero_table(b, &t);
         Ok(t)
     }
 }
@@ -492,11 +502,40 @@ impl BfsDevice for MetalBfs<'_> {
         to: u64,
         added: u64,
     ) -> Result<Option<(u64, f64)>> {
-        let nk = to.trailing_zeros();
-        let moved = self.gpu.buffer(4, "rehash count")?;
-        let bad = self.gpu.buffer(4, "rehash error")?;
+        let from = 1u64 << state.k;
+        let fit = |res: Result<Buffer>| match res {
+            Ok(buf) => Ok(Some(buf)),
+            Err(e) if Self::is_capacity_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let try_size = |s: u64| -> Result<Option<(u32, Buffer, Buffer, Buffer)>> {
+            if !s.is_power_of_two() {
+                return Ok(None);
+            }
+            let nk = s.trailing_zeros();
+            if nk > MAX_SLOTS_LOG2 {
+                return Ok(None);
+            }
+            let Some(bytes) = s.checked_mul(8).and_then(|b| usize::try_from(b).ok()) else {
+                return Ok(None);
+            };
+            let Some(grown) = fit(self.alloc_table(bytes))? else {
+                return Ok(None);
+            };
+            let Some(moved) = fit(self.gpu.buffer(4, "rehash count"))? else {
+                return Ok(None);
+            };
+            let Some(bad) = fit(self.gpu.buffer(4, "rehash error"))? else {
+                return Ok(None);
+            };
+            Ok(Some((nk, grown, moved, bad)))
+        };
+        let Some((to, (nk, grown, moved, bad))) = first_fit(growth_sizes(from, to), try_size)?
+        else {
+            return Ok(None);
+        };
         let mut b = self.gpu.batch()?;
-        let grown = self.new_table(&mut b, nk)?;
+        self.zero_table(&mut b, &grown);
         let ks = [state.k, nk];
         b.dispatch(
             &self.rehash,
@@ -507,7 +546,7 @@ impl BfsDevice for MetalBfs<'_> {
                 Arg::Buf(&bad),
                 Arg::Bytes(bytes_of(&ks)),
             ],
-            1u64 << state.k,
+            from,
             self.group,
         );
         let gpu_s = b.finish()?.gpu_s;
@@ -518,7 +557,7 @@ impl BfsDevice for MetalBfs<'_> {
         }
         state.table = grown;
         state.k = nk;
-        Ok(Some((1u64 << nk, gpu_s)))
+        Ok(Some((to, gpu_s)))
     }
 
     fn grow_frontier(
@@ -841,6 +880,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
         group_u32,
         deadlock: model.meta().check_deadlock,
         dense: dense.is_some(),
+        max_table_bytes: gpu.max_buffer(),
     };
     let cfg = PlainConfig {
         slots: 1u64 << slots_log2,
@@ -1217,5 +1257,170 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
         assert_eq!(st.err, ERR_TABLE_FULL | ERR_DEADLOCK);
         assert_eq!((st.gen_all, st.gen_in, st.added), (1, 1, 0));
         assert_eq!((len, used), (0, 0));
+    }
+
+    /// Finite 16-state counter `0 -> 1 -> ... -> 15 -> 0` for table-growth fallback tests
+    const RING16: &str = "
+constant uint PRUNED_PROPERTY = 0u;
+constant uint PRUNED_TRUNCATED = 0u;
+
+template <typename S>
+uint successors(thread const State& st, thread S& sink) {
+    sink.generated();
+    State t;
+    t[0] = (st[0] + 1) % 16;
+    sink.emit(t);
+    return 1;
+}
+
+uint invariants_hold(thread const State& st) { return 0; }
+
+ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7c15ul; }
+";
+
+    fn ring16() -> Model {
+        let mut meta = stepper().meta().clone();
+        meta.name = "ring16".into();
+        meta.init = vec![0];
+        meta.check_deadlock = false;
+        Model::raw_for_test(meta, RING16.to_string())
+    }
+
+    fn make_metal_bfs<'g>(
+        gpu: &'g Gpu,
+        lib: &'g Library,
+        meta: &ModelMeta,
+        max_table_bytes: usize,
+    ) -> MetalBfs<'g> {
+        let kernel = |name: &str| gpu.kernel(lib, name).expect(name);
+        let seed = kernel("ws_seed");
+        let expand = kernel("ws_expand");
+        let group = crate::DEFAULT_GROUP
+            .min(expand.max_threads())
+            .min(seed.max_threads());
+        MetalBfs {
+            gpu,
+            lib,
+            seed,
+            seed_ordered: kernel("ws_seed_ordered"),
+            expand,
+            expand_sym: kernel("ws_expand_sym"),
+            sym_commit: kernel("ws_sym_commit"),
+            step: kernel("ws_step"),
+            zero: kernel("ws_zero"),
+            rehash: kernel("ws_rehash"),
+            words: meta.words,
+            group,
+            group_u32: NonZeroU32::try_from(group).unwrap(),
+            deadlock: meta.check_deadlock,
+            dense: false,
+            max_table_bytes,
+        }
+    }
+
+    /// When no larger table fits, `grow_table` returns `Ok(None)` without failing or corrupting
+    /// the existing table; when 4x exceeds capacity and 2x fits, it steps down cleanly to 2x;
+    /// and `run_plain` caps `max_slots` and finishes with exact counts in both cases
+    #[test]
+    fn grow_table_falls_back_on_capacity_and_steps_down_from_4x_to_2x() {
+        let gpu = Gpu::new().expect("a Metal device");
+        let model = ring16();
+        let meta = model.meta();
+        let lib = gpu.compile(&model.source()).expect("compile");
+        let k0 = MIN_SLOTS_LOG2;
+        let slots0 = 1u64 << k0;
+        let bytes0 = usize::try_from(8u64 << k0).unwrap();
+
+        // 1. Direct grow_table: no larger size fits -> Ok(None), table stays bit-for-bit intact
+        let mut dev = make_metal_bfs(&gpu, &lib, meta, bytes0);
+        let mut state = dev.init_state(slots0, 64, meta).unwrap();
+        let cb = dev
+            .submit_batch(&state, 0, 4, 1, false, u64::MAX, u64::MAX)
+            .unwrap();
+        dev.wait_batch(cb).unwrap();
+        let st = dev.read_stats(&state).unwrap();
+        assert_eq!(st.added, 4);
+        // SAFETY: batch completed and no commands are queued on `state.table`
+        let before = unsafe { state.table.slice::<u32>(2 << k0).to_vec() };
+        assert!(before.iter().any(|&w| w != 0));
+
+        assert!(
+            dev.grow_table(&mut state, slots0 * 4, st.added)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state.k, k0);
+        // SAFETY: grow_table did not touch `state.table` and nothing is queued
+        let after = unsafe { state.table.slice::<u32>(2 << k0).to_vec() };
+        assert_eq!(after, before);
+
+        // 2. Direct grow_table: 4x exceeds capacity, 2x fits -> steps down to 2x and moves all keys
+        dev.max_table_bytes = bytes0 * 2;
+        let grown = dev
+            .grow_table(&mut state, slots0 * 4, st.added)
+            .unwrap()
+            .expect("2x table should fit after 4x exceeds capacity");
+        assert_eq!(grown.0, slots0 * 2);
+        assert_eq!(state.k, k0 + 1);
+        // SAFETY: rehash completed and nothing is queued on the grown table
+        let nonempty = unsafe {
+            state
+                .table
+                .slice::<u32>(2 << (k0 + 1))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|pair| pair[0] != 0)
+                .count()
+        };
+        assert_eq!(nonempty as u64, st.added);
+
+        // 3. End-to-end run_plain: proactive growth hits capacity -> caps max_slots and finishes
+        let base_cfg = PlainConfig {
+            slots: slots0,
+            max_slots: slots0 * 4,
+            frontier: 64,
+            max_frontier: 64,
+            batch: 1,
+            // force proactive table growth as soon as at least 1 state is added
+            grow_load: 1e-9,
+            fourfold_below: 1 << 25,
+            max_in_flight: 2,
+            progress_every: PROGRESS_EVERY,
+            levels: false,
+            progress: None,
+            log2_grows: true,
+            log_post_level: true,
+        };
+        dev.max_table_bytes = bytes0;
+        let capped = run_plain(&dev, meta, &base_cfg, Instant::now()).unwrap();
+        assert_eq!(capped.stop, None);
+        assert_eq!(
+            (
+                capped.totals.gen_all,
+                capped.totals.distinct,
+                capped.totals.depth
+            ),
+            (17, 16, 16)
+        );
+        assert_eq!(capped.slots, slots0);
+        assert!(capped.table_grows.is_empty(), "{:?}", capped.table_grows);
+
+        // 4. End-to-end run_plain: 4x exceeds capacity, 2x fits -> grows once to 2x and finishes
+        dev.max_table_bytes = bytes0 * 2;
+        let stepped = run_plain(&dev, meta, &base_cfg, Instant::now()).unwrap();
+        assert_eq!(stepped.stop, None);
+        assert_eq!(
+            (
+                stepped.totals.gen_all,
+                stepped.totals.distinct,
+                stepped.totals.depth
+            ),
+            (17, 16, 16)
+        );
+        assert_eq!(stepped.slots, slots0 * 2);
+        assert_eq!(stepped.table_grows.len(), 1, "{:?}", stepped.table_grows);
+        assert_eq!(stepped.table_grows[0][0], serde_json::json!(k0));
+        assert_eq!(stepped.table_grows[0][1], serde_json::json!(k0 + 1));
     }
 }

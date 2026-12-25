@@ -740,12 +740,6 @@ fn record<D: LiveDevice>(
     if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
-    if let Some(e) = (0..n_init as usize)
-        .map(|id| init_err[3 * id])
-        .find(|&e| e != 0)
-    {
-        return Ok(Some(atom(0, u64::from(e), AtomPhase::Initial)));
-    }
 
     let (mut lo, mut hi) = (0u64, c.states);
     let mut edges = 0u64;
