@@ -1288,39 +1288,146 @@ fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
 #[test]
 fn arena_singleton_shape_preserves_runtime_invariant_errors() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let apply_trace = [json!({"s": "<<5>>"})];
+    let head_trace = [json!({"s": "<<5>>"}), json!({"s": "<<>>"})];
+    let first_trace = [json!({"s": "{5}"}), json!({"s": "{}"})];
     let cases = [
         (
             "ArenaBindApply",
             "---- MODULE M ----\nVARIABLE s\nInit == s = <<5>>\nNext == s' = <<>>\nInv == s[\"a\"] = 5\n====\n",
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &apply_trace),
         ),
         (
             "ArenaBindHead",
             "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE s\nInit == s = <<5>>\nNext == s' = <<>>\nInv == Head(s) = 5\n====\n",
+            Answer::invariant_error(76, "Inv", (2, 2, 2), &head_trace),
         ),
         (
             "ArenaBindFirst",
             "---- MODULE M ----\nVARIABLE s\nInit == s = {5}\nNext == s' = {}\nInv == (CHOOSE x \\in s : TRUE) = 5\n====\n",
+            Answer::invariant_error(76, "Inv", (2, 2, 2), &first_trace),
         ),
     ];
-    for (name, tla) in cases {
-        let interp = check_modes(tla, cfg, &[], "interp");
-        let (interp_code, interp_v) = &interp[0].1;
-        assert_eq!(interp_v["result"], "error", "{name} interp: {interp_v}");
-        assert_eq!(interp_v["error"]["invariant"], "Inv", "{name}: {interp_v}");
-        for backend in BACKENDS {
+    for (name, tla, want) in cases {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
             for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
-                assert_eq!(code, *interp_code, "{name} {mode}: {v}");
-                assert_eq!(v["result"], "error", "{name} {mode}: {v}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{name} {mode}: {v}");
+                assert_answer(&format!("{name} {mode}"), code, &v, &want);
             }
         }
     }
-    // multi-initial-state form: compiled backends must never falsely report ok (exit 0)
+    // multi-initial-state form (TLC exits 75 with 2 generated / 1 distinct on s = <<>>):
+    // warpspec intentionally refuses when an earlier initial state faults on an untracked value
+    // source, so every backend must match interp's exact refusal rather than falsely passing
     let two_init = "---- MODULE M ----\nVARIABLE s\nInit == s \\in {<<>>, <<5>>}\nNext == s' = s\nInv == s[\"a\"] = 5\n====\n";
+    let interp = check_modes(two_init, cfg, &[], "interp");
+    let (interp_code, interp_v) = &interp[0].1;
+    assert_eq!(*interp_code, Some(1), "two-init interp: {interp_v}");
+    assert_eq!(interp_v["result"], "stopped", "two-init interp: {interp_v}");
+    assert_eq!(
+        interp_v["error"]["kind"], "runner",
+        "two-init interp: {interp_v}"
+    );
+    assert_eq!(
+        interp_v["error"]["reason"], "unsupported",
+        "two-init interp: {interp_v}"
+    );
     for backend in BACKENDS {
         for (mode, (code, v)) in check_modes(two_init, cfg, &[], backend) {
-            assert_ne!(code, Some(0), "two-init {mode} falsely passed: {v}");
-            assert_ne!(v["result"], "ok", "two-init {mode} falsely passed: {v}");
+            assert_eq!(code, *interp_code, "two-init {mode}: {v}");
+            assert_eq!(v["result"], interp_v["result"], "two-init {mode}: {v}");
+            assert_eq!(
+                v["error"]["kind"], interp_v["error"]["kind"],
+                "two-init {mode}: {v}"
+            );
+            assert_eq!(
+                v["error"]["reason"], interp_v["error"]["reason"],
+                "two-init {mode}: {v}"
+            );
+            for answer in ["stats", "violation", "trace"] {
+                assert!(
+                    v[answer].is_null(),
+                    "{answer} is part of an answer: two-init {mode}: {v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn negative_divisor_div_and_mod_match_tlc() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let neg_trace = [json!({"y": "-2"})];
+    // TLC: -7 \div -2 = 3 (floor division, not Euclidean 4), violating Inv at y = -2 (exit 12)
+    let neg_div = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE y\nInit == y \\in {-2, -1, 0}\nNext == UNCHANGED y\nInv == y = 0 \\/ (0 - 7) \\div y >= 4\n====\n";
+    let want_div = Answer::violated_initially("Inv", &neg_trace);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(neg_div, cfg, &[], backend) {
+            assert_answer(&format!("NegDiv {mode}"), code, &v, &want_div);
+        }
+    }
+    // TLC: second argument of % must be positive, raising EvalError at y = -2 (exit 75, 1/1/1)
+    let neg_mod = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE y\nInit == y \\in {-2, -1, 0}\nNext == UNCHANGED y\nInv == y = 0 \\/ (0 - 7) % y >= 0\n====\n";
+    let want_mod = Answer::invariant_error(75, "Inv", (1, 1, 1), &neg_trace);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(neg_mod, cfg, &[], backend) {
+            assert_answer(&format!("NegMod {mode}"), code, &v, &want_mod);
+        }
+    }
+}
+
+#[test]
+fn subseteq_on_non_set_raises_eval_error() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    // TLC: 0 \subseteq 0 raises EvalError ('S was not enumerable', exit 75, 1/1/1);
+    // auto and interp report exit 75 while forced compiled backends decline the
+    // unconditionally-raising invariant cleanly (never folding to ok)
+    let static_non_set = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == x \\subseteq x\n====\n";
+    let static_trace = [json!({"x": "0"})];
+    let want_static = Answer::invariant_error(75, "Inv", (1, 1, 1), &static_trace);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(static_non_set, cfg, &[], backend) {
+            if forces_compiled(backend) {
+                assert_eq!(code, Some(1), "NonSetSubset {mode}: {v}");
+                assert_eq!(v["result"], "stopped", "NonSetSubset {mode}: {v}");
+                assert_eq!(
+                    v["error"]["reason"], "unsupported",
+                    "NonSetSubset {mode}: {v}"
+                );
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("always raises an evaluation error"),
+                    "NonSetSubset {mode}: {v}"
+                );
+                for answer in ["stats", "violation", "trace"] {
+                    assert!(
+                        v[answer].is_null(),
+                        "{answer} is part of an answer: NonSetSubset {mode}: {v}"
+                    );
+                }
+            } else {
+                assert_answer(&format!("NonSetSubset {mode}"), code, &v, &want_static);
+            }
+        }
+    }
+    // TLC: guarded non-set x \subseteq x raises on successor x = 1 (exit 76, 2/2/2) across
+    // every compiled and interpreter backend
+    let later_non_set = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == x = 0 \\/ x \\subseteq x\n====\n";
+    let later_trace = [json!({"x": "0"}), json!({"x": "1"})];
+    let want_later = Answer::invariant_error(76, "Inv", (2, 2, 2), &later_trace);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(later_non_set, cfg, &[], backend) {
+            assert_answer(&format!("NonSetSubsetLater {mode}"), code, &v, &want_later);
+        }
+    }
+    // TLC: dynamic x transitions from {1} (valid) to 0 (non-set -> exit 76, 2/2/2)
+    let dyn_non_set = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {1}\nNext == x' = 0\nInv == x \\subseteq x\n====\n";
+    let dyn_trace = [json!({"x": "{1}"}), json!({"x": "0"})];
+    let want_dyn = Answer::invariant_error(76, "Inv", (2, 2, 2), &dyn_trace);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(dyn_non_set, cfg, &[], backend) {
+            assert_answer(&format!("DynamicNonSetSubset {mode}"), code, &v, &want_dyn);
         }
     }
 }

@@ -26,6 +26,9 @@ impl Shapes<'_> {
             (B::Range, [lo, hi]) => {
                 let lo = self.span(*lo).and_then(|s| s.lo);
                 let hi = self.span(*hi).and_then(|s| s.hi);
+                if lo.zip(hi).is_some_and(|(l, h)| l > h) {
+                    return self.set(Shapes::BOTTOM, Some(0));
+                }
                 let elem = self.int(Span { lo, hi });
                 self.set(elem, None)
             }
@@ -71,6 +74,9 @@ impl Shapes<'_> {
                         .take(xs.len())
                         .map(|i| Some(self.tree.int(i)))
                         .collect(),
+                    Shape::Seq { len: Some(0), .. } => {
+                        return self.set(Shapes::BOTTOM, Some(0));
+                    }
                     Shape::Seq { len, .. } => {
                         let elem = self.int(Span {
                             lo: Some(1),
@@ -362,27 +368,84 @@ fn arithmetic(b: BuiltinId, xs: &[Span]) -> Span {
             }
         }
         (B::Times, [x, y]) => corners(*x, *y, i64::checked_mul),
-        (B::Div, [x, y]) if y.lo.is_some_and(|l| l > 0) => corners(*x, *y, i64::checked_div_euclid),
+        (B::Div, [x, y]) if y.lo.is_some_and(|l| l > 0) => corners(*x, *y, checked_div_floor),
         (B::Div, [x, y]) if y.lo == Some(0) && y.hi.is_some_and(|h| h > 0) => corners(
             *x,
             Span {
                 lo: Some(1),
                 hi: y.hi,
             },
-            i64::checked_div_euclid,
+            checked_div_floor,
         ),
+        (B::Div, [x, y]) if y.hi.is_some_and(|h| h < 0) => corners(*x, *y, checked_div_floor),
         (B::Div, [x, y]) if y.hi == Some(0) && y.lo.is_some_and(|l| l < 0) => corners(
             *x,
             Span {
                 lo: y.lo,
                 hi: Some(-1),
             },
-            i64::checked_div_euclid,
+            checked_div_floor,
         ),
-        (B::Mod, [_, y]) => Span {
+        (B::Mod, [_, y]) if y.hi.is_some_and(|h| h > 0) => Span {
             lo: Some(0),
             hi: y.hi.and_then(|h| h.checked_sub(1)),
         },
         _ => Span::OPEN,
+    }
+}
+
+/// Floor division matching TLA+ / TLC `\div` for all signs of dividend and divisor
+fn checked_div_floor(a: i64, b: i64) -> Option<i64> {
+    let q = a.checked_div(b)?;
+    let r = a.checked_rem(b)?;
+    if r != 0 && (a ^ b) < 0 {
+        q.checked_sub(1)
+    } else {
+        Some(q)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_div_floor_matches_tlc_all_signs_and_edges() {
+        assert_eq!(checked_div_floor(7, 2), Some(3));
+        assert_eq!(checked_div_floor(-7, 2), Some(-4));
+        assert_eq!(checked_div_floor(7, -2), Some(-4));
+        assert_eq!(checked_div_floor(-7, -2), Some(3));
+        assert_eq!(checked_div_floor(6, -2), Some(-3));
+        assert_eq!(checked_div_floor(-6, 2), Some(-3));
+        assert_eq!(checked_div_floor(7, 0), None);
+        assert_eq!(checked_div_floor(i64::MIN, -1), None);
+    }
+
+    #[test]
+    fn div_and_mod_spans_handle_negative_and_non_positive_divisors() {
+        // -7 \div y for y \in {-2, -1, 0} gives {3, 7}, never [4, 7]
+        assert_eq!(
+            arithmetic(BuiltinId::Div, &[Span::new(-7, -7), Span::new(-2, 0)]),
+            Span::new(3, 7)
+        );
+        // strictly negative divisor range [-3, -2]
+        assert_eq!(
+            arithmetic(BuiltinId::Div, &[Span::new(-7, -7), Span::new(-3, -2)]),
+            Span::new(2, 3)
+        );
+        // non-positive divisor for % must not produce an inverted span (lo > hi)
+        assert_eq!(
+            arithmetic(BuiltinId::Mod, &[Span::new(-7, -7), Span::new(-2, 0)]),
+            Span::OPEN
+        );
+        assert_eq!(
+            arithmetic(BuiltinId::Mod, &[Span::new(-7, -7), Span::new(-5, -1)]),
+            Span::OPEN
+        );
+        // positive upper bound for % yields [0, hi - 1]
+        assert_eq!(
+            arithmetic(BuiltinId::Mod, &[Span::new(-7, 7), Span::new(-2, 3)]),
+            Span::new(0, 2)
+        );
     }
 }

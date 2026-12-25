@@ -1059,15 +1059,29 @@ impl<'a> Spec<'a> {
             let r = self.op(r, FaultCause::EvalError, id)?;
             return Ok(self.bool(r));
         }
-        // TLC finds each member of a set equal to itself
-        if a == b || self.within(&a, &b) {
+        let (sa, sb) = (sorts::of(&a), sorts::of(&b));
+        if !matches!(sa, Sort::Set(_) | Sort::Dynamic | Sort::Bottom) {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to evaluate an expression of form S \\subseteq T, but S was not \
+                 enumerable."
+                    .into(),
+                id,
+            );
+        }
+        // TLC finds each member of a set equal to itself; only skip runtime checks when both
+        // sides are statically known sets
+        if matches!(sa, Sort::Set(_))
+            && matches!(sb, Sort::Set(_))
+            && (a == b || self.within(&a, &b))
+        {
             return Ok(self.bool(true));
         }
-        let (sa, sb) = (sorts::of(&a), sorts::of(&b));
-        let sets = [&sa, &sb].map(|s| matches!(s, Sort::Set(_) | Sort::Dynamic));
-        if sets == [true, true]
-            && self.has_arena()
-            && !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
+        if self.has_arena()
+            && (sa == Sort::Dynamic
+                || sb == Sort::Dynamic
+                || !matches!(sb, Sort::Set(_))
+                || !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types))
         {
             return self.on_arena(ArenaOp::SubsetEq, [a, b], FaultCause::EvalError, id);
         }

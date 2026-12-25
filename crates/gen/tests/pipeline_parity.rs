@@ -1693,3 +1693,63 @@ Next == (x = 0 /\ SetViaLet(1) /\ x' = 1) \/ (x = 1 /\ x' = TLCGet(1))",
     )
     .declines(End::Pass, (2, 3, 2), Decline::Effect);
 }
+
+/// Negative divisors use floor division for `\div` and never form inverted spans for `%`
+#[test]
+fn negative_divisor_div_and_mod_match_tlc() {
+    case(
+        "NegDivStep",
+        r"EXTENDS Integers
+VARIABLE y
+Init == y = 0
+Next == y' \in {-2, -1, 0}
+Inv == y = 0 \/ (0 - 7) \div y >= 4",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(violated("Inv"), (2, 2, 2));
+    case(
+        "NegModStep",
+        r"EXTENDS Integers
+VARIABLE y
+Init == y = 0
+Next == y > -2 /\ y' = y - 1
+Inv == y = 0 \/ (0 - 7) % y >= 0",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+}
+
+/// Reflexive `\subseteq` never folds to TRUE on non-set or dynamic operands
+#[test]
+fn subseteq_on_non_set_raises_eval_error() {
+    case(
+        "NonSetSubset",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x \subseteq x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    case(
+        "NonSetSubsetLater",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x = 0 \/ x \subseteq x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+    case(
+        "DynamicNonSetSubset",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = {1}
+Next == x' = 0
+Inv == x \subseteq x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+}

@@ -527,9 +527,6 @@ impl<'a> Spec<'a> {
         self.whole_stream(e, env, st)
     }
 
-    /// `a \cup b`: TLC evaluates the left operand before the right, then asks the first side
-    /// that reduces to take the other: two that reduce make one normalized set; one that
-    /// reduces goes first in a lazy union (duplicates included); neither keeps written order
     /// A static `UNION inner` whose outer set lists canonically, whose component sets each
     /// enumerate distinct members without repeats, and whose non-empty components are strictly
     /// separated in TLC's order: lazy enumeration then matches canonical order with zero repeats
@@ -567,8 +564,10 @@ impl<'a> Spec<'a> {
         self.open();
         let evaluated = self.value(inner, env, st);
         let stmts = self.close();
-        let Ok(CoreVal::Static(outer)) = evaluated else {
-            return Ok(None);
+        let outer = match evaluated {
+            Ok(CoreVal::Static(outer)) => outer,
+            Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(None),
+            Err(halt @ Halt::Halted(_)) => return Err(halt),
         };
         if !stmts.is_empty() {
             return Ok(None);
@@ -592,6 +591,9 @@ impl<'a> Spec<'a> {
         Ok(Some(Stream::Static(out)))
     }
 
+    /// `a \cup b`: TLC evaluates the left operand before the right, then asks the first side
+    /// that reduces to take the other: two that reduce make one normalized set; one that
+    /// reduces goes first in a lazy union (duplicates included); neither keeps written order
     fn union_stream(
         &mut self,
         e: &'a Expr,
