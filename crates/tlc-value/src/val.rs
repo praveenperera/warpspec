@@ -1952,6 +1952,36 @@ const H_SEQ: u64 = 0x510e_527f_ade6_82d1;
 const H_FUN: u64 = 0x1f83_d9ab_fb41_bd6b;
 const H_LAZY_FUN: u64 = 0x369d_ea0f_31a5_3f85;
 const H_LAZY: u64 = 0x5be0_cd19_137e_2179;
+const H_INTERVAL: u64 = 0x9b05_688c_2b3e_6c1f;
+
+/// Structural hash of a non-empty integer interval `a..b` (`a <= b`), computed in O(1)
+#[inline]
+fn interval_hash(a: i64, b: i64) -> u64 {
+    debug_assert!(a <= b);
+    mix(H_INTERVAL ^ mix(a as u64) ^ mix(b as u64).rotate_left(31))
+}
+
+/// Returns `Some((a, b))` in O(1) when a sorted, deduplicated set lists the non-empty integer
+/// interval `a..b` (all `Value::Int` values sit in one contiguous block in both TLC order and
+/// `Ord`)
+#[inline]
+fn listed_interval(xs: &Items<Value>) -> Option<(i64, i64)> {
+    let (Some(&Value::Int(a)), Some(&Value::Int(b))) = (xs.first(), xs.last()) else {
+        return None;
+    };
+    (a <= b && b.abs_diff(a) == (xs.len() - 1) as u64).then_some((a, b))
+}
+
+/// Structural hash of a listed set, matching [`Lazy::Interval`] in O(1) when the set lists a
+/// contiguous integer interval
+#[inline]
+fn set_hash(xs: &Items<Value>) -> u64 {
+    if let Some((a, b)) = listed_interval(xs) {
+        interval_hash(a, b)
+    } else {
+        mix(H_SET ^ xs.content_hash())
+    }
+}
 
 impl Value {
     /// The structural hash, equal for equal values: an interval and a held set hash as the
@@ -1963,7 +1993,7 @@ impl Value {
             Value::Int(i) => mix(H_INT ^ *i as u64),
             Value::Str(a) => mix(H_STR ^ a.rank() as u64),
             Value::Model(a) => mix(H_MODEL ^ a.rank() as u64),
-            Value::Set(xs) => mix(H_SET ^ xs.content_hash()),
+            Value::Set(xs) => set_hash(xs),
             Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
             Value::Rec(fs, _) if fs.is_empty() => mix(H_SEQ ^ no_values().content_hash()),
             // (Atom, Value) hashes exactly like (Value::Str, Value)
@@ -1971,13 +2001,15 @@ impl Value {
             Value::Fun(kv, _) => mix(H_FUN ^ kv.content_hash()),
             Value::LazyFun(id) => mix(H_LAZY_FUN ^ u64::from(id.0)),
             Value::Lazy(l) => match &**l {
-                // as the set it lists, which equals it
+                // empty intervals equal `{}`; non-empty ones hash identically to their listed set
                 &Lazy::Interval(a, b) => {
-                    let n = interval_len(a, b);
-                    let ints = (a..=b).map(|i| Value::Int(i).hash64());
-                    mix(H_SET ^ crate::list::hash_part_hashes(n, ints))
+                    if b < a {
+                        mix(H_SET ^ no_values().content_hash())
+                    } else {
+                        interval_hash(a, b)
+                    }
                 }
-                Lazy::Held(xs, _) => mix(H_SET ^ xs.content_hash()),
+                Lazy::Held(xs, _) => set_hash(xs),
                 _ => {
                     let mut h = crate::list::Prehashed::default();
                     l.hash(&mut h);
@@ -2155,7 +2187,12 @@ pub(crate) fn interval_len(a: i64, b: i64) -> u64 {
 fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
     match v.listed() {
         Some(xs) => {
-            xs.len() as u64 == interval_len(a, b)
+            let len = if b < a {
+                0u128
+            } else {
+                u128::from(b.abs_diff(a)) + 1
+            };
+            xs.len() as u128 == len
                 && xs
                     .iter()
                     .zip(a..=b)
@@ -5900,14 +5937,6 @@ fn union_walk(
     }
 }
 
-/// The entries TLC's `elements()` of `sets` meets, in its order, repeats included: a union's
-/// operands one after the other, an intersection's, difference's or filter's walked operand
-/// with each entry it keeps, and any other set's listing. A union TLC built in place walks
-/// its listing, each member once
-pub fn raw_elements(sets: &Value, budget: Budget<'_>) -> R<Items<Value>> {
-    union_outer_members(sets, budget)
-}
-
 fn union_outer_members(sets: &Value, budget: Budget<'_>) -> R<Items<Value>> {
     walk(sets, Parts::Listed, budget)
 }
@@ -7067,5 +7096,91 @@ mod tests {
             eq(&seq_one, &empty, B).unwrap_err().message(),
             "Attempted to compare overridden value Seq({1}) with non-overridden value:\n{}"
         );
+    }
+
+    #[test]
+    fn interval_hash64_is_o1_and_agrees_with_listed_and_held_sets() {
+        let interner = Interner::default();
+        let interval = |a: i64, b: i64| Value::Lazy(LazySet::new(Lazy::Interval(a, b)));
+        let set_of = |xs: Vec<Value>| Value::set(xs, B, true).unwrap();
+        let held_of = |a: i64, b: i64| {
+            let mut v = interval(a, b);
+            let listed = materialize(&Lazy::Interval(a, b), B).unwrap();
+            let Value::Set(xs) = listed else {
+                unreachable!()
+            };
+            v = Value::Lazy(LazySet::new(Lazy::Held(xs, v)));
+            v
+        };
+
+        // small interval matches listed and held sets top-level and inside containers
+        let i13 = interval(1, 3);
+        let s13 = set_of(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let h13 = held_of(1, 3);
+        assert_eq!(i13, s13);
+        assert_eq!(i13, h13);
+        assert_eq!(i13.hash64(), s13.hash64());
+        assert_eq!(i13.hash64(), h13.hash64());
+
+        // nested inside set, sequence, function, and record
+        let wrap_set_i = set_of(vec![i13.clone()]);
+        let wrap_set_s = set_of(vec![s13.clone()]);
+        assert_eq!(wrap_set_i, wrap_set_s);
+        assert_eq!(wrap_set_i.hash64(), wrap_set_s.hash64());
+
+        let wrap_seq_i = Value::seq(vec![i13.clone()], B).unwrap();
+        let wrap_seq_s = Value::seq(vec![s13.clone()], B).unwrap();
+        assert_eq!(wrap_seq_i, wrap_seq_s);
+        assert_eq!(wrap_seq_i.hash64(), wrap_seq_s.hash64());
+
+        let wrap_fun_i = Value::fun(vec![(i13.clone(), Value::Int(9))], Dom::Listed, B).unwrap();
+        let wrap_fun_s = Value::fun(vec![(s13.clone(), Value::Int(9))], Dom::Listed, B).unwrap();
+        assert_eq!(wrap_fun_i, wrap_fun_s);
+        assert_eq!(wrap_fun_i.hash64(), wrap_fun_s.hash64());
+
+        let wrap_rec_i = Value::rec(vec![(interner.atom("k"), i13.clone())], B).unwrap();
+        let wrap_rec_s = Value::rec(vec![(interner.atom("k"), s13.clone())], B).unwrap();
+        assert_eq!(wrap_rec_i, wrap_rec_s);
+        assert_eq!(wrap_rec_i.hash64(), wrap_rec_s.hash64());
+
+        // empty intervals match `{}` and empty held set
+        let empty = Value::empty_set();
+        let empty_held = held_of(5, 1);
+        for (a, b) in [(5, 1), (0, -1), (i64::MAX, i64::MIN)] {
+            let e = interval(a, b);
+            assert_eq!(e, empty);
+            assert_eq!(e.hash64(), empty.hash64());
+            assert_eq!(e.hash64(), empty_held.hash64());
+        }
+
+        // singleton interval matches singleton listed and held sets
+        let i7 = interval(7, 7);
+        let s7 = set_of(vec![Value::Int(7)]);
+        let h7 = held_of(7, 7);
+        assert_eq!(i7, s7);
+        assert_eq!(i7.hash64(), s7.hash64());
+        assert_eq!(i7.hash64(), h7.hash64());
+
+        // non-contiguous sets do not match intervals
+        let gappy = set_of(vec![Value::Int(1), Value::Int(3)]);
+        assert_ne!(gappy, i13);
+        assert_ne!(gappy.hash64(), i13.hash64());
+
+        let mixed = Value::enumeration(
+            vec![Value::Int(1), Value::Str(interner.atom("a")), Value::Int(3)],
+            B,
+        )
+        .unwrap();
+        assert_ne!(mixed, i13);
+        assert_ne!(mixed.hash64(), i13.hash64());
+
+        // huge intervals hash in O(1) without hanging and stay distinct
+        let huge_i32 = interval(0, i64::from(i32::MAX));
+        let full_i64 = interval(i64::MIN, i64::MAX);
+        let almost_full = interval(i64::MIN + 1, i64::MAX);
+        assert_ne!(huge_i32.hash64(), full_i64.hash64());
+        assert_ne!(full_i64.hash64(), almost_full.hash64());
+        assert_ne!(full_i64, empty);
+        assert_ne!(full_i64, s13);
     }
 }

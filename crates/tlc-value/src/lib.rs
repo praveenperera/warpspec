@@ -23,7 +23,7 @@
 //! - [`list`]: thin-pointer reference-counted immutable slice with cached structural hash and
 //!   model-value flag
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
-//!   (`BudgetedVec`, `BudgetedString`)
+//!   (`BudgetedVec`, `BudgetedDeque`)
 
 pub mod bags;
 pub mod canon;
@@ -45,14 +45,12 @@ pub mod val;
 
 pub use function::{
     DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy, SelectMiss,
-    layout_sort_stops, tlc_order,
+    tlc_order,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
-pub use memory::{
-    ADMIT_FROM, BudgetedDeque, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held,
-};
+pub use memory::{ADMIT_FROM, BudgetedDeque, BudgetedVec, Gate, Held, MemoryLimit, held};
 pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, Unmet};
-pub use runtime::{Normalization, RuntimeClass, SetSource, flat_comparable, module_argument};
+pub use runtime::{Normalization, RuntimeClass, SetSource, module_argument};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,
     Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic,

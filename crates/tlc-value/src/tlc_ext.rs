@@ -162,11 +162,6 @@ pub fn to_trace(states: &Value, b: Budget<'_>) -> R<Value> {
     )?))
 }
 
-/// TLCNoOp returns its evaluated argument unchanged
-pub fn no_op(v: Value) -> Value {
-    v
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -639,7 +639,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn quant_bounds(&mut self) -> PResult<Vec<QuantBound>> {
+    pub(super) fn quant_bounds(&mut self) -> PResult<Vec<QuantBound>> {
         let mut bounds = vec![self.quant_bound()?];
         while self.eat(Tk::Comma).is_some() {
             bounds.push(self.quant_bound()?);

@@ -204,7 +204,6 @@ fn op_def(kind: OpDefKind, name: &str, params: Vec<NodeId>, body: Option<NodeId>
         recursive_section: -1,
         is_defined: true,
         labels: None,
-        compound_id: None,
         levels: Default::default(),
     }
 }

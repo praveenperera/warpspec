@@ -990,21 +990,6 @@ impl Exploder<'_> {
     }
 }
 
-/// `PcalTLAGen.SortSass`: the assignments sorted by variable, keeping the order of
-/// assignments to the same variable
-pub(crate) fn sort_sass(ass: &mut Vec<SingleAssign>) {
-    let mut v = std::mem::take(ass);
-    while !v.is_empty() {
-        let mut index_c = 0;
-        for i in 1..v.len() {
-            if v[index_c].lhs.var > v[i].lhs.var {
-                index_c = i;
-            }
-        }
-        ass.push(v.remove(index_c));
-    }
-}
-
 /// Sorts the assignments of every `Assign` node that the exploded AST shares with `ast`, as
 /// `PcalTLAGen.GenAssign` does when it translates them. Every statement the exploded AST
 /// shares with the original is translated, except in the two places where `Explode` drops a
@@ -1062,7 +1047,7 @@ impl Sorter {
             match s {
                 Stmt::Assign(a) => {
                     if unlab_kept {
-                        sort_sass(&mut a.ass);
+                        crate::tlagen::sort_sass_in_place(&mut a.ass);
                     }
                 }
                 Stmt::If(s) => {

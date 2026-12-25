@@ -305,8 +305,6 @@ pub struct OpDef {
     pub is_defined: bool,
     /// `labels`: the labels in the body by name
     pub labels: Option<BTreeMap<Rc<str>, NodeId>>,
-    /// `compoundID`
-    pub compound_id: Option<Vec<Rc<str>>>,
     /// The level-checking results
     pub levels: DefLevels,
 }
@@ -363,9 +361,6 @@ pub struct Module {
     /// their sections, including LET definitions), in creation order, so that each section's
     /// nodes are contiguous; `ModuleNode.levelCheck` checks these sections first
     pub op_defs_in_recursive_section: Vec<NodeId>,
-    /// The `OpDefNode`s in the module's top-level context that are definitions
-    /// (`UserDefinedOpKind`, `ModuleInstanceKind`) in context order, for `levelCheck`
-    pub context_defs: Vec<NodeId>,
     /// Every non-built-in symbol the module's body can name, as SANY's symbol table resolves it
     /// once the module is generated: its own context first, then each enclosing module's,
     /// with the module whose context holds the symbol

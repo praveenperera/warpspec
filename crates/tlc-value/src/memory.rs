@@ -1,4 +1,4 @@
-//! Memory admission gate and budgeted heap containers (`BudgetedVec`, `BudgetedString`).
+//! Memory admission gate and budgeted heap containers (`BudgetedVec`, `BudgetedDeque`).
 //!
 //! [`Gate`] bounds process memory (address space and resident-set growth on Linux, plus an
 //! optional explicit byte cap for deterministic budgeted-container accounting) so that a search
@@ -853,80 +853,6 @@ impl<T> BudgetedDeque<T> {
     }
 }
 
-/// A `String` wrapper whose capacity growths go through a memory [`Gate`] and fallible
-/// `try_reserve_exact`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BudgetedString {
-    inner: String,
-}
-
-impl BudgetedString {
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            inner: String::new(),
-        }
-    }
-
-    /// Reserves room for `n` more bytes, admitting any capacity growth through `gate`.
-    pub fn reserve(
-        &mut self,
-        n: usize,
-        gate: Option<&Gate>,
-        label: impl FnOnce() -> String,
-    ) -> R<()> {
-        if self.inner.capacity() - self.inner.len() >= n {
-            return Ok(());
-        }
-        let old_cap = self.inner.capacity();
-        let want = old_cap
-            .saturating_mul(2)
-            .max(self.inner.len().saturating_add(n));
-        if let Some(g) = gate {
-            g.admit_value_growth(want as u64, label)?;
-        }
-        self.inner
-            .try_reserve_exact(want - self.inner.len())
-            .map_err(|_| {
-                let why = format!("allocating {} MiB for a string failed", (want as u64) >> 20);
-                match gate {
-                    Some(g) => g.refuse(why),
-                    None => Fault::Unsupported(why),
-                }
-            })?;
-        if let Some(g) = gate {
-            let new_cap = self.inner.capacity();
-            g.record_growth(new_cap.saturating_sub(old_cap) as u64);
-        }
-        Ok(())
-    }
-
-    pub fn push_str(
-        &mut self,
-        s: &str,
-        gate: Option<&Gate>,
-        label: impl FnOnce() -> String,
-    ) -> R<()> {
-        self.reserve(s.len(), gate, label)?;
-        self.inner.push_str(s);
-        Ok(())
-    }
-
-    #[inline]
-    pub fn into_inner(self) -> String {
-        self.inner
-    }
-}
-
-impl Deref for BudgetedString {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        &self.inner
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,18 +869,6 @@ mod tests {
             }
         }
         assert!(stopped, "BudgetedVec must stop once growth passes byte_cap");
-        assert!(gate.stopped().is_some());
-    }
-
-    #[test]
-    fn budgeted_string_stops_cleanly_at_byte_cap() {
-        let gate = Gate::with_byte_cap(MemoryLimit::default(), 64);
-        let mut s = BudgetedString::new();
-        assert!(s.push_str("hello", Some(&gate), || "str".into()).is_ok());
-        assert!(
-            s.push_str(&"x".repeat(128), Some(&gate), || "str".into())
-                .is_err()
-        );
         assert!(gate.stopped().is_some());
     }
 

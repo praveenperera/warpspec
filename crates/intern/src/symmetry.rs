@@ -100,18 +100,7 @@ impl<'a> Permuter<'a> {
             return Ok(img);
         }
         let img = match &node.val {
-            ArenaVal::Model(m) => {
-                let img = self.perm.apply(*m);
-                if a.try_model(img).is_none() {
-                    return Err(OpFault::TypeMismatch {
-                        op: "a symmetry permutation",
-                        expected: "model values of this arena",
-                        got: format!("model value #{}", img.0),
-                    }
-                    .into());
-                }
-                a.intern_model(img)?
-            }
+            ArenaVal::Model(m) => a.intern_model(self.perm.apply(*m))?,
             ArenaVal::Set(xs) => {
                 let xs = xs
                     .iter()
@@ -151,5 +140,63 @@ impl InternArena {
     /// The image of `h` under a permutation of model values, in canonical form
     pub fn rt_permute_handle(&self, h: Handle, perm: &Perm) -> Rt<Handle> {
         Permuter::new(self, perm).permute(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Decline;
+    use crate::error::RtError;
+    use crate::value::DynVal;
+
+    #[test]
+    fn unregistered_model_image_declines_layout_for_orbit_ok() {
+        let a = InternArena::new();
+        let m0 = a.model_id("m0").unwrap();
+        let missing = ModelId(m0.0 + 99);
+        let perm = Perm::new(&[(m0, missing), (missing, m0)]).unwrap();
+
+        let model_h = a.intern_model(m0).unwrap();
+        let set_h = a
+            .intern(&DynVal::Set(vec![DynVal::Model("m0".into())]))
+            .unwrap();
+        let func_h = a
+            .intern(&DynVal::Func(vec![(
+                DynVal::Model("m0".into()),
+                DynVal::Int(1),
+            )]))
+            .unwrap();
+
+        for h in [model_h, set_h, func_h] {
+            assert!(matches!(
+                a.rt_permute_handle(h, &perm),
+                Err(RtError::Decline(Decline::Layout(_)))
+            ));
+        }
+
+        for h in [set_h, func_h] {
+            let arena = InternArena::new();
+            let m0 = arena.model_id("m0").unwrap();
+            let missing = ModelId(m0.0 + 99);
+            let perm = Perm::new(&[(m0, missing), (missing, m0)]).unwrap();
+            let target = if h == set_h {
+                arena
+                    .intern(&DynVal::Set(vec![DynVal::Model("m0".into())]))
+                    .unwrap()
+            } else {
+                arena
+                    .intern(&DynVal::Func(vec![(
+                        DynVal::Model("m0".into()),
+                        DynVal::Int(1),
+                    )]))
+                    .unwrap()
+            };
+            assert_eq!(
+                crate::gm::orbit_ok(&arena, target.raw(), &[perm]),
+                (false, false)
+            );
+            assert!(arena.unanswered().is_some());
+        }
     }
 }

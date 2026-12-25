@@ -566,6 +566,15 @@ pub fn free_external_names(group: &[Module]) -> HashSet<String> {
                 walk(body, own_defs, declared, bound, out);
                 bound.truncate(n);
             }
+            Ast::LetInstance(inst, body) => {
+                let n = bound.len();
+                bound.extend(inst.params.iter().map(|(name, _)| name.clone()));
+                for (_, e) in &inst.subs {
+                    walk(e, own_defs, declared, bound, out);
+                }
+                bound.truncate(n);
+                walk(body, own_defs, declared, bound, out);
+            }
             Ast::Quant(_, bs, body) | Ast::SetMap(body, bs) | Ast::FuncCons(bs, body) => {
                 for b in bs {
                     walk(&b.set, own_defs, declared, bound, out);
@@ -924,4 +933,46 @@ pub fn alpha_rename_let_instance_shadows_ast(
     let mut renames = Vec::new();
     let mut next_id = 0usize;
     rename_ast_for_let_instances(expr, shadows, inst_declared, &mut renames, &mut next_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::parse_module;
+
+    #[test]
+    fn free_external_names_binds_let_instance_params_and_skips_spurious_rename() {
+        let m = parse_module(
+            "M",
+            "\
+---- MODULE M ----
+Op == LET I(p) == INSTANCE Inner WITH c <- p, d <- Ext IN I(1)!Val
+====
+",
+        )
+        .unwrap();
+
+        let free = free_external_names(std::slice::from_ref(&m));
+        assert!(
+            !free.contains("p"),
+            "LetInstance parameter p must be bound, got {free:?}"
+        );
+        assert!(free.contains("Ext"));
+
+        // caller local `p` enclosing a LET INSTANCE M must not be spuriously alpha-renamed,
+        // while a caller local `Ext` that shadows M's free external name is alpha-renamed
+        let caller_mod = parse_module(
+            "CallerMod",
+            "\
+---- MODULE CallerMod ----
+Caller(p, Ext) == LET J == INSTANCE M IN p + Ext + J!Op
+====
+",
+        )
+        .unwrap();
+        let caller = &caller_mod.defs[0];
+        let renamed = alpha_rename_let_instance_shadows(caller, &free, &HashMap::new());
+        assert_eq!(renamed.params[0], "p");
+        assert_ne!(renamed.params[1], "Ext");
+    }
 }
