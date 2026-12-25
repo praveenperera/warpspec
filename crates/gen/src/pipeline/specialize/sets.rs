@@ -30,7 +30,10 @@ use warpspec_value::canon::{
 };
 
 use super::builtin::holds_set;
-use super::env::{Bound, Callable, Env, Source, let_frame, lookup, push, push_from};
+use super::env::{
+    Bound, Callable, Env, Scoped, Source, let_frame_untracked, lookup, push_untracked,
+    push_untracked_from,
+};
 use super::value::Demand;
 use super::varying::varies;
 use super::{
@@ -81,30 +84,49 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
     }
 
     fn let_group(&self, g: &'a LetGroup) -> Self {
-        let_frame(g, self)
+        let_frame_untracked(g, self)
     }
 
     fn arguments(&self, args: &'a [Expr], caller: &Self) -> Self {
-        let args = args.iter().map(|a| Bound::Lazy(a, caller.clone()));
-        push(self, args.collect())
+        let args = args.iter().map(|a| {
+            Bound::Lazy(Scoped {
+                expr: a,
+                env: caller.clone(),
+            })
+        });
+        push_untracked(self, args.collect())
     }
 
     // a name past the slots of its frame stands for nothing known but where it is from
     fn members(&self, b: &'a Bind, at: &Self) -> Self {
-        push_from(self, Vec::new(), Source::MemberOf(&b.set, at.clone()))
+        push_untracked_from(
+            self,
+            Vec::new(),
+            Source::MemberOf(Scoped {
+                expr: &b.set,
+                env: at.clone(),
+            }),
+        )
     }
 
     fn values(&self) -> Self {
-        push(self, Vec::new())
+        push_untracked(self, Vec::new())
     }
 
     fn updated(&self, e: &'a Expr, at: &Self) -> Self {
-        push_from(self, Vec::new(), Source::PartOf(e, at.clone()))
+        push_untracked_from(
+            self,
+            Vec::new(),
+            Source::PartOf(Scoped {
+                expr: e,
+                env: at.clone(),
+            }),
+        )
     }
 
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
         match lookup(self, slot)? {
-            (Bound::Lazy(x, xenv), _) => Some((x, xenv)),
+            (Bound::Lazy(scoped), _) => Some((scoped.expr, scoped.env)),
             (Bound::Let(def), at) => {
                 (def.params.is_empty() && !def.recursive).then_some((&def.body, at))
             }
@@ -125,8 +147,8 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
         match at.as_ref().map(|f| &f.from) {
             Some(Source::Startup) => Origin::Settled,
-            Some(Source::MemberOf(set, env)) => Origin::MemberOf(set, env.clone()),
-            Some(Source::PartOf(x, env)) => Origin::PartOf(x, env.clone()),
+            Some(Source::MemberOf(scoped)) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Some(Source::PartOf(scoped)) => Origin::PartOf(scoped.expr, scoped.env.clone()),
             Some(Source::Unknown) | None => Origin::Unknown,
         }
     }
@@ -344,7 +366,14 @@ impl<'a> Spec<'a> {
         let mut inner = env.clone();
         for (b, x) in binds.iter().zip(ctx) {
             let slots = self.bind_slots(b, x, id)?;
-            inner = push_from(&inner, slots, Source::MemberOf(&b.set, env.clone()));
+            inner = self.push_env_from(
+                &inner,
+                slots,
+                Source::MemberOf(Scoped {
+                    expr: &b.set,
+                    env: env.clone(),
+                }),
+            );
         }
         Ok(inner)
     }
@@ -395,7 +424,14 @@ impl<'a> Spec<'a> {
         let mut inner = env.clone();
         for (b, x) in binds.iter().zip(members) {
             let slots = self.bind_member(b, x, id)?;
-            inner = push_from(&inner, slots, Source::MemberOf(&b.set, env.clone()));
+            inner = self.push_env_from(
+                &inner,
+                slots,
+                Source::MemberOf(Scoped {
+                    expr: &b.set,
+                    env: env.clone(),
+                }),
+            );
         }
         Ok(inner)
     }
@@ -853,11 +889,14 @@ impl<'a> Spec<'a> {
             return self.shared_repeats(x, env, next);
         }
         if let ExprKind::Let(g, body) = &e.kind {
-            return self.shared_repeats(body, &let_frame(g, env), next);
+            let inner = self.let_env(g, env);
+            return self.shared_repeats(body, &inner, next);
         }
         if let ExprKind::Local(slot) = &e.kind {
             return match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.shared_repeats(x, &xenv, next),
+                Some((Bound::Lazy(scoped), _)) => {
+                    self.shared_repeats(scoped.expr, &scoped.env, next)
+                }
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.shared_repeats(&def.body, &at, next)
                 }
@@ -893,9 +932,12 @@ impl<'a> Spec<'a> {
         self.charge(1)?;
         match &e.kind {
             ExprKind::Label(x) => self.set_source(x, env, next),
-            ExprKind::Let(g, body) => self.set_source(body, &let_frame(g, env), next),
+            ExprKind::Let(g, body) => {
+                let inner = self.let_env(g, env);
+                self.set_source(body, &inner, next)
+            }
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.set_source(x, &xenv, next),
+                Some((Bound::Lazy(scoped), _)) => self.set_source(scoped.expr, &scoped.env, next),
                 Some((Bound::Let(def), at))
                     if def.params.is_empty()
                         && !def.recursive
@@ -2065,7 +2107,7 @@ impl<'a> Spec<'a> {
             SetVal::Filter { base, pred, env } => {
                 let inside = self.member(x.clone(), base, st, id)?;
                 self.short(true, inside, |s| {
-                    let benv = push(env, vec![Bound::Val(x)]);
+                    let benv = s.push_env(env, vec![Bound::Val(x)]);
                     s.truth(pred, &benv, st, "a set filter's predicate")
                 })
             }

@@ -89,7 +89,7 @@ enum Name<'a> {
 
 fn name<'a>(env: &Env<'a>, slot: LocalSlot) -> Name<'a> {
     match lookup(env, slot) {
-        Some((Bound::Lazy(x, at), _)) => return Name::Alias(x, at),
+        Some((Bound::Lazy(scoped), _)) => return Name::Alias(scoped.expr, scoped.env),
         Some((Bound::Let(def), at)) if def.params.is_empty() => return Name::Alias(&def.body, at),
         Some((Bound::Let(_) | Bound::Op(_), _)) => return Name::Operator,
         // the frames of an entry no key was given hold no values
@@ -97,8 +97,8 @@ fn name<'a>(env: &Env<'a>, slot: LocalSlot) -> Name<'a> {
     }
     let frame = (0..slot.depth).try_fold(env, |at, _| at.as_ref().map(|frame| &frame.next));
     match frame.and_then(Option::as_ref).map(|frame| &frame.from) {
-        Some(Source::MemberOf(set, at)) => Name::Member(set, at.clone()),
-        Some(Source::Startup | Source::PartOf(..) | Source::Unknown) | None => Name::Value,
+        Some(Source::MemberOf(scoped)) => Name::Member(scoped.expr, scoped.env.clone()),
+        Some(Source::Startup | Source::PartOf(_) | Source::Unknown) | None => Name::Value,
     }
 }
 
@@ -207,7 +207,7 @@ impl<'a> Paths<'_, 'a> {
                         .called(&def.body, args, |p| {
                             p.once(&def.body, &at.arguments(args, env))
                         }),
-                    Some((Bound::Lazy(x, at), _)) => self.once(x, &at),
+                    Some((Bound::Lazy(scoped), _)) => self.once(scoped.expr, &scoped.env),
                     Some((Bound::Val(_), _)) => true,
                     Some((Bound::Op(_), _)) | None => false,
                 };

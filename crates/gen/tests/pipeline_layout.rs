@@ -534,3 +534,72 @@ Next == \E v \in {0, 1} : r' = IF v = 0 THEN r ELSE [a |-> r.a + 2147483647]"#,
         assert!(!first.is_empty(), "{name}: expected decoded initial state");
     }
 }
+
+#[test]
+fn nested_and_comma_quantifiers_with_operator_calls_preserve_binder_identity() {
+    // an inner quantifier over a different variable `q` must not alias `DOMAIN f[p]` from an
+    // outer quantifier even when both binders have identical slot shapes (1..2)
+    let shadowed_domain = Fixture::load(
+        "ShadowedDomainOf",
+        r#"---- MODULE ShadowedDomainOf ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == \E p \in 1..2, i \in 1..2 :
+            f' = [f EXCEPT ![p][i] = IF @ < 9 THEN @ + 1 ELSE 0]
+Inv == \A p \in 1..2 : \A i \in DOMAIN f[p] : \A q \in {1} : f[q][i] <= 5
+TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Inv\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_shadow = shadowed_domain
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    // 4 entries of 0..9 need 4 * 4 = 16 bits; wrongly narrowing f[2] to 0..5 would drop below 14
+    assert!(
+        f_shadow.bit_width.bits() >= 14,
+        "f[2] must keep 0..9, not narrow through shadowed q in DOMAIN f[p]: {:?}",
+        f_shadow.repr
+    );
+
+    // comma-separated quantifiers interleaved with operator calls of identical slot shape must
+    // keep distinct binder frames so an operator parameter cannot alias a quantified variable
+    let interleaved = Fixture::load(
+        "CommaQuantOpCall",
+        r#"---- MODULE CommaQuantOpCall ----
+EXTENDS Naturals
+VARIABLE clock
+Init == clock = [p \in 1..3 |-> 0]
+Next == \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+CheckOne(k) == clock[k] <= 5
+Keep == \A a \in 1..3, b \in 1..3 : (a = 1 => CheckOne(a)) /\ (b = 1 => CheckOne(b))
+TypeOK == clock \in [1..3 -> 0..9]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let clock_var = interleaved
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "clock")
+        .unwrap();
+    // clock[2] and clock[3] still reach 9 (4 bits each), plus clock[1] <= 5 (3 bits) => >= 11
+    assert!(
+        clock_var.bit_width.bits() >= 11,
+        "clock[2..3] must keep 0..9 across comma quantifiers and operator calls: {:?}",
+        clock_var.repr
+    );
+}

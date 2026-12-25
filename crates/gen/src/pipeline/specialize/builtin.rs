@@ -18,7 +18,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops, to_tlc_string};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::env::{Bound, Env, push};
+use super::env::{Bound, Env};
 use super::value::{SEQ_ROOM, all_static};
 use crate::pipeline::analysis::{
     FoldMethod, MAX_SET_BITS, ShapeId, Shapes, Span, member_shape, over_interval,
@@ -594,7 +594,7 @@ impl<'a> Spec<'a> {
         acc: CoreVal,
         item: CoreVal,
     ) -> R<CoreVal> {
-        let inner = push(
+        let inner = self.push_env(
             &step.outer,
             step.method.arguments(Bound::Val(acc), Bound::Val(item)),
         );

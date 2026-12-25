@@ -10,7 +10,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Expr, ExprKind, OpId};
 
 use super::action::{Cont, one_path};
-use super::env::{Bound, Callable, Env, Frame};
+use super::env::{Bound, Callable, Env, FrameId};
 use super::{Halt, Mode, R, Spec, St};
 use crate::pipeline::core_ir::{Action, CoreVal, Seek, action_needs_runtime, action_raises};
 
@@ -74,8 +74,8 @@ impl<'a> Spec<'a> {
         self.unprimed(e, &mut seen) && self.unprimed_names(env, &mut seen)
     }
 
-    fn unprimed(&self, e: &'a Expr, seen: &mut Seen<'a>) -> bool {
-        let op = |op: OpId, seen: &mut Seen<'a>| {
+    fn unprimed(&self, e: &'a Expr, seen: &mut Seen) -> bool {
+        let op = |op: OpId, seen: &mut Seen| {
             !seen.ops.insert(op)
                 || (self.input.program.ops.get(op)).is_some_and(|op| self.unprimed(&op.body, seen))
         };
@@ -99,18 +99,20 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether no name `env` holds stands for a part of a successor
-    fn unprimed_names(&self, env: &Env<'a>, seen: &mut Seen<'a>) -> bool {
+    fn unprimed_names(&self, env: &Env<'a>, seen: &mut Seen) -> bool {
         let mut at = env.as_ref();
         while let Some(frame) = at {
-            if !seen.frames.insert(Rc::as_ptr(frame)) {
+            if let Some(id) = frame.id
+                && !seen.frames.insert(id)
+            {
                 return true;
             }
             for slot in &frame.slots {
                 let plain = match slot {
                     // a value was read before, by the conjunct that bound the name
                     Bound::Val(_) => true,
-                    Bound::Lazy(x, xenv) => {
-                        self.unprimed(x, seen) && self.unprimed_names(xenv, seen)
+                    Bound::Lazy(scoped) => {
+                        self.unprimed(scoped.expr, seen) && self.unprimed_names(&scoped.env, seen)
                     }
                     Bound::Let(def) => self.unprimed(&def.body, seen),
                     Bound::Op(Callable::Global(id)) => {
@@ -137,9 +139,9 @@ impl<'a> Spec<'a> {
 
 /// The operators and frames one walk has followed
 #[derive(Default)]
-struct Seen<'a> {
+struct Seen {
     ops: HashSet<OpId>,
-    frames: HashSet<*const Frame<'a>>,
+    frames: HashSet<FrameId>,
 }
 
 /// How many places of `a` go on with the rest of the path

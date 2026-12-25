@@ -13,7 +13,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
-use super::env::{Bound, Callable, Env, let_frame, lookup, push};
+use super::env::{Bound, Callable, Env, lookup};
 use super::sets::SetVal;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
 use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
@@ -59,12 +59,12 @@ enum Argument {
 
 impl<'a> Spec<'a> {
     /// The constructor `f` stands for, where it is one TLC holds unbuilt
-    pub(super) fn constructor(&self, f: &'a Expr, env: &Env<'a>) -> Option<Constructor<'a>> {
+    pub(super) fn constructor(&mut self, f: &'a Expr, env: &Env<'a>) -> Option<Constructor<'a>> {
         self.constructor_at(f, env, None, 32)
     }
 
     fn constructor_at(
-        &self,
+        &mut self,
         f: &'a Expr,
         env: &Env<'a>,
         plan: Option<RecursionPlan>,
@@ -84,11 +84,14 @@ impl<'a> Spec<'a> {
             return self.constructor_at(x, env, plan, next);
         }
         if let ExprKind::Let(g, body) = &f.kind {
-            return self.constructor_at(body, &let_frame(g, env), plan, next);
+            let inner = self.let_env(g, env);
+            return self.constructor_at(body, &inner, plan, next);
         }
         if let ExprKind::Local(slot) = &f.kind {
             let shared = match lookup(env, *slot)? {
-                (Bound::Lazy(x, xenv), _) => self.constructor_at(x, &xenv, None, next),
+                (Bound::Lazy(scoped), _) => {
+                    self.constructor_at(scoped.expr, &scoped.env, None, next)
+                }
                 (Bound::Let(def), at)
                     if def.params.is_empty() && !self.facts.effects.at(def.body.id()).any() =>
                 {
@@ -151,7 +154,7 @@ impl<'a> Spec<'a> {
             let domain = domains.pop().flatten().expect("one bound has one domain");
             self.in_domain(key.clone(), &domain, st, id)?;
             let slots = self.bind_member(b, key, id)?;
-            inner = push(&inner, slots);
+            inner = self.push_env(&inner, slots);
         } else {
             let mut parts = Vec::with_capacity(c.binds.len());
             for (i, domain) in domains.into_iter().enumerate() {
@@ -163,7 +166,7 @@ impl<'a> Spec<'a> {
             }
             for (b, part) in c.binds.iter().zip(parts) {
                 let slots = self.bind_member(b, part, id)?;
-                inner = push(&inner, slots);
+                inner = self.push_env(&inner, slots);
             }
         }
         Ok(Entry {
@@ -207,7 +210,7 @@ impl<'a> Spec<'a> {
         self.in_domain(key.clone(), &domain, st, id)?;
         Ok(Entry {
             body,
-            env: push(&None, vec![Bound::Val(key)]),
+            env: self.push_env(&None, vec![Bound::Val(key)]),
             plan: self.facts.recursion.op(op),
         })
     }
@@ -390,8 +393,8 @@ impl<'a> Spec<'a> {
         match slot {
             Bound::Val(v) => Ok(of(self, &v)),
             Bound::Op(_) | Bound::Let(_) => Ok(Argument::Stops),
-            Bound::Lazy(x, xenv) => {
-                match self.trial(|s| s.value(x, &xenv, st).map(|v| of(s, &v))) {
+            Bound::Lazy(scoped) => {
+                match self.trial(|s| s.value(scoped.expr, &scoped.env, st).map(|v| of(s, &v))) {
                     Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Argument::Stops),
                     r @ (Ok(_) | Err(Halt::Halted(_))) => r,
                 }

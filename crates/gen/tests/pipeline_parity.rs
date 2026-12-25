@@ -1935,3 +1935,86 @@ Next == LET sm == Small(x) IN
     )
     .compiles(End::Pass, (8, 20, 2));
 }
+
+/// LET and lazy operator arguments must not reuse cached evaluations across Demand, Raising,
+/// Mode, or primed-assignment boundaries
+#[test]
+fn local_name_cache_respects_demand_raising_mode_and_primed_boundaries() {
+    // Demand::Value (yielding a variant Bool|Int) must not be reused as Demand::Truth
+    case(
+        "LetDemandValueThenTruth",
+        r#"EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x \in {0, 1}
+Next == x' = 1 - x
+Inv ==
+    LET p == IF x = 0 THEN TRUE ELSE 1
+    IN Len(<<p>>) = 1 /\ (x = 0 => p)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 4, 1));
+
+    // LET evaluated across Raising::Own and Raising::Entry and Mode::Next / Mode::Primed
+    case(
+        "LetAcrossRaisingAndMode",
+        r#"EXTENDS Integers
+VARIABLES x, y
+Init == x = 1 /\ y = 0
+Next ==
+    LET cur == x
+    IN /\ x' = 0
+       /\ y' = IF cur = 1 /\ cur' = 0 THEN 1 ELSE 2
+Inv ==
+    LET q == 1 \div x
+        f == [i \in {1} |-> q]
+    IN q = 1 /\ f = [i \in {1} |-> 1]"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (2, 2, 2));
+
+    // Raising::Entry before Raising::Own on the same LET in one scope
+    case(
+        "LetEntryBeforeOwnRaising",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = 1 - x
+Inv ==
+    LET q == 4 \div (x + 1)
+        f == [i \in {1} |-> q]
+    IN f = [i \in {1} |-> q] /\ q > 0"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+
+    // Lazy operator argument reused across primed variable assignments
+    case(
+        "LazyArgAcrossPrimedAssignments",
+        r#"EXTENDS Naturals
+VARIABLES x, y, z
+Step(e) ==
+    /\ x' = IF x = 0 THEN 1 ELSE 0
+    /\ (x = 0 => e = 1)
+    /\ y' = x' + 1
+    /\ z' = e + y'
+Init == x = 0 /\ y = 0 /\ z = 0
+Next == Step(IF x' = 1 THEN 1 ELSE y')"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+
+    // Nested quantifier with shadowed binder over DOMAIN f[p] and interleaved operator calls
+    case(
+        "ShadowedDomainOfParity",
+        r#"EXTENDS Naturals
+VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == \E p \in 1..2, i \in 1..2 :
+            f' = [f EXCEPT ![p][i] = IF @ < 2 THEN @ + 1 ELSE 0]
+Check(k, v) == k = 1 => v <= 1
+Keep == \A p \in 1..2 : \A i \in DOMAIN f[p] : \A q \in {1} : Check(q, f[q][i])
+TypeOK == f \in [1..2 -> [1..2 -> 0..2]]"#,
+        "CONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (36, 145, 7));
+}
