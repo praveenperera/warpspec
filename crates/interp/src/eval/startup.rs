@@ -53,6 +53,21 @@ impl<'p> Machine<'p> {
             .is_none_or(|at| self.prog.plan.startup.storage.keeps(id, at))
     }
 
+    /// Whether the call `e` of a constant definition computes its body again rather than reading
+    /// the value kept for it. TLC does so at every call that reads the definition as written
+    /// ([`warpspec_sema::plan::WrittenReads`]), which shows where the body has effects or where
+    /// an action applies a function it leaves unbuilt
+    pub(super) fn computes_body(&self, e: &Expr) -> bool {
+        let written = &self.prog.hir.as_written;
+        written.repeats_effects(e.id()) || (self.lazy.unbuilt.get() && written.holds(e.id()))
+    }
+
+    /// Whether the call `e` of `id` stands for a value TLC computed at startup, so an action
+    /// tests that value and never walks the body
+    pub(crate) fn reads_kept(&self, e: &Expr, id: OpId) -> R<bool> {
+        Ok(self.kept(id)? && !self.prog.hir.as_written.holds(e.id()))
+    }
+
     /// Whether a use of `id` may read a value TLC computed at startup rather than the body.
     /// It settles a definition that reads the state ([`Self::settle`]) first, as its body
     /// means something else at each use

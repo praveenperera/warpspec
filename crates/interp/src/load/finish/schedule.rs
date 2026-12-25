@@ -10,7 +10,7 @@ use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, OpDef, OpId};
 use warpspec_sema::plan::{
     CfgOp, ConstantSubstitution, DefinitionSite, Destination, ModuleWalk, StartupError,
-    StartupPlan, StartupStep, SubstituteFailure,
+    StartupPlan, StartupStep, SubstituteFailure, WrittenReads,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::AppliedParameters;
@@ -50,6 +50,7 @@ pub(super) struct Scheduled<'a> {
     pub(super) applied: AppliedParameters,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
+    pub(super) as_written: RefCell<WrittenReads>,
     pub(super) ops: Vec<OpDef>,
     pub(super) cache_plan: Vec<CachePlan>,
     pub(super) startup: StartupPlan,
@@ -94,6 +95,7 @@ impl<'a> Checked<'a> {
             applied,
             java_operators,
             locations,
+            as_written,
             mut ops,
             cache_plan,
             fields,
@@ -234,6 +236,7 @@ impl<'a> Checked<'a> {
             applied,
             java_operators,
             locations,
+            as_written,
             ops,
             cache_plan,
             startup,

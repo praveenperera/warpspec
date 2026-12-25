@@ -10,7 +10,7 @@ use std::sync::Arc;
 use warpspec_sema::binding::{Binding, DeclSource};
 use warpspec_sema::cfg::cfg_names;
 use warpspec_sema::hir::{BuiltinId, JavaNative};
-use warpspec_sema::scopes::{Scopes, local_names, sany_levels, unkept_modules};
+use warpspec_sema::scopes::{Scopes, Unkept, local_names, sany_levels};
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
     source_only_copy,
@@ -393,7 +393,7 @@ fn load_inner(
             "{n}, which the spec defines beside an INSTANCE of a standard module that TLC computes {n} for in Java"
         )));
     }
-    let fresh = unkept_modules(&sources);
+    let fresh = Unkept::new(&sources);
     let standard = StandardScope {
         library: checked
             .sources()

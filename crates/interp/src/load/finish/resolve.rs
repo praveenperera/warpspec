@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
 use warpspec_sema::level::{Level, LevelSemantics};
+use warpspec_sema::plan::WrittenReads;
 use warpspec_sema::resolve::{
     AppliedParameters, FreshScopes, Globals, References, Resolver, Scope,
 };
+use warpspec_sema::scopes::Unkept;
 use warpspec_sema::shadow::STANDARD;
 use warpspec_syntax::lower::{self, Def};
 
@@ -35,6 +37,7 @@ pub(super) struct Resolved<'a> {
     pub(super) applied: AppliedParameters,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
+    pub(super) as_written: RefCell<WrittenReads>,
     pub(super) ops: Vec<OpDef>,
     pub(super) levels: Vec<Level>,
     pub(super) effectful: Vec<bool>,
@@ -62,7 +65,7 @@ impl Resolved<'_> {
 }
 
 impl<'a> Indexed<'a> {
-    pub(super) fn resolve(self, fresh: &HashSet<String>) -> L<Resolved<'a>> {
+    pub(super) fn resolve(self, fresh: &Unkept<'_>) -> L<Resolved<'a>> {
         let Indexed {
             loader,
             orig_index,
@@ -267,7 +270,9 @@ impl<'a> Indexed<'a> {
                 && !loader.statement(i)
                 && !copy_ids.contains(&OpId::from_index(i))
                 && !java_clean_ids.contains(&OpId::from_index(i))
-                && (loader.copied[i] || !fresh.contains(&loader.origins[i].0));
+                && (loader.copied[i] || !fresh.contains(&loader.origins[i].0))
+                // no definition holds what an instance substitutes, so its effects wait for a use
+                && !(effectful[i] && loader.substitutions.contains(&op.name));
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
             op.startup_reads_state = (op.startup.keeps_value() || op.startup.keeps_domain())
                 && sany_levels[i] > Level::Constant;
@@ -306,6 +311,15 @@ impl<'a> Indexed<'a> {
         for op in &mut ops {
             refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
+        // where TLC reads a definition it keeps a value for as written all the same
+        let mut as_written = WrittenReads::default();
+        for (i, op) in ops.iter().enumerate() {
+            let source = match i.checked_sub(loader.defs.len()) {
+                Some(copy) => specials[copy].0.index(),
+                None => i,
+            };
+            loader.written_reads(source, &op.body, &ops, &effectful, fresh, &mut as_written);
+        }
         Ok(Resolved {
             loader,
             orig_index,
@@ -318,6 +332,7 @@ impl<'a> Indexed<'a> {
             applied,
             java_operators,
             locations: RefCell::new(locations),
+            as_written: RefCell::new(as_written),
             ops,
             levels,
             effectful,
@@ -327,6 +342,50 @@ impl<'a> Indexed<'a> {
 }
 
 impl Loader<'_> {
+    /// Records in `out` the calls `e`, a part of the definition `site`, makes of definitions
+    /// startup keeps values for that TLC reads as written there
+    pub(super) fn written_reads(
+        &self,
+        site: usize,
+        e: &Expr,
+        ops: &[OpDef],
+        effectful: &[bool],
+        unkept: &Unkept<'_>,
+        out: &mut WrittenReads,
+    ) {
+        if let ExprKind::Call(id, args) = &e.kind
+            && args.is_empty()
+            && ops[id.index()].startup.keeps_value()
+            && self.reads_as_written(site, id.index(), unkept)
+        {
+            out.add(e.id(), *id, effectful[id.index()]);
+        }
+        e.each_child(&mut |c| self.written_reads(site, c, ops, effectful, unkept, out));
+    }
+
+    /// Whether the definition `site` reads the definition `callee` as written: what an instance
+    /// substitutes, and what the module that wrote `site` reads so by the name it has there
+    fn reads_as_written(&self, site: usize, callee: usize, unkept: &Unkept<'_>) -> bool {
+        let Some(name) = self.defs.get(callee).map(|d| &d.name) else {
+            return false;
+        };
+        if self.substitutions.contains(name) {
+            return true;
+        }
+        if !self.copied[site] {
+            return false;
+        }
+        let (home, written) = &self.origins[site];
+        let (module, original) = &self.origins[callee];
+        // a copy names what its module names by one prefix; a definition of that module itself
+        // keeps its name even where the copy was renamed apart
+        let local = match module == home {
+            true => Some(original.as_str()),
+            false => (self.defs[site].name.strip_suffix(written.as_str()))
+                .and_then(|prefix| name.strip_prefix(prefix)),
+        };
+        local.is_some_and(|local| unkept.reads_as_written(home, local))
+    }
     /// Refuses a spec whose startup would show a definition of `dropped`: TLC computes each
     /// without parameters at startup whether the spec uses it or not, and one that prints,
     /// draws, makes a string or reaches what the interpreter does not evaluate does more there

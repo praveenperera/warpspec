@@ -9,10 +9,11 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpDef, OpId};
 use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
     BehaviorSelection, CfgOp, ConfigReference, ConfigSteps, GeneratedModule, StartupError,
-    StartupStep,
+    StartupStep, WrittenReads,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AppliedParameters, Resolver};
+use warpspec_sema::scopes::Unkept;
 use warpspec_syntax::cfg::{self, Config};
 use warpspec_syntax::lower::{self, Ast};
 
@@ -118,6 +119,7 @@ pub(super) struct Checked<'a> {
     pub(super) applied: AppliedParameters,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
+    pub(super) as_written: RefCell<WrittenReads>,
     pub(super) ops: Vec<OpDef>,
     pub(super) cache_plan: Vec<CachePlan>,
     pub(super) fields: ConfigSteps,
@@ -152,7 +154,13 @@ pub(super) struct Checked<'a> {
 }
 
 impl<'a> Resolved<'a> {
-    pub(super) fn check(self, cfg: &Config, opts: &Options, mode: LoadMode) -> L<Checked<'a>> {
+    pub(super) fn check(
+        self,
+        cfg: &Config,
+        opts: &Options,
+        mode: LoadMode,
+        fresh: &Unkept<'_>,
+    ) -> L<Checked<'a>> {
         let mut fields = ConfigSteps::default();
         let mut check_locations = HashMap::new();
         let mut invariants = Vec::new();
@@ -190,6 +198,7 @@ impl<'a> Resolved<'a> {
             let levels = &self.levels;
             let effectful = &self.effectful;
             let locations = &self.locations;
+            let as_written = &self.as_written;
 
             let resolve = |a: &Ast| -> L<Expr> {
                 let mut e = Resolver::new(&g).top(a).map_err(refused_reference)?;
@@ -198,13 +207,14 @@ impl<'a> Resolved<'a> {
             };
             // records where `a`, a part of a definition's body, wrote what `e` evaluates
             let record = |a: &Ast, e: &Expr| {
-                if let Some(((module, original), mut path)) = loader
-                    .defs
-                    .iter()
-                    .zip(&loader.origins)
-                    .find_map(|(d, origin)| Some((origin, lower::ast_path(&d.body, a)?)))
-                    && let Some(parsed) = loader.parsed.get(module)
-                {
+                let Some((i, mut path)) = (loader.defs.iter().enumerate())
+                    .find_map(|(i, d)| Some((i, lower::ast_path(&d.body, a)?)))
+                else {
+                    return;
+                };
+                loader.written_reads(i, e, ops, effectful, fresh, &mut as_written.borrow_mut());
+                let (module, original) = &loader.origins[i];
+                if let Some(parsed) = loader.parsed.get(module) {
                     locations::record(
                         parsed,
                         original,
@@ -871,6 +881,7 @@ impl<'a> Resolved<'a> {
             applied,
             java_operators,
             locations,
+            as_written,
             ops,
             cache_plan,
             ..
@@ -885,6 +896,7 @@ impl<'a> Resolved<'a> {
             applied,
             java_operators,
             locations,
+            as_written,
             ops,
             cache_plan,
             fields,

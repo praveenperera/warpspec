@@ -658,7 +658,8 @@ impl<'a> Spec<'a> {
             && args.is_empty()
             && let def = &self.input.program.ops[*op]
             && !def.rec_fn
-            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+            && (self.input.program.as_written.holds(x.id())
+                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
         {
             return self.unfold(|s| s.tuple_parts(&def.body, &None, out));
         }

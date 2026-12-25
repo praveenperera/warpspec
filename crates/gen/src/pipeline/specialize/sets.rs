@@ -894,7 +894,8 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Call(op, args) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
-                let kept = matches!(self.input.startup.memos.get(op.index()), Some(Some(Ok(_))));
+                let kept = !self.input.program.as_written.holds(e.id())
+                    && matches!(self.input.startup.memos.get(op.index()), Some(Some(Ok(_))));
                 if !kept
                     && def.params.is_empty()
                     && !def.rec_fn

@@ -131,7 +131,7 @@ pub(super) fn constant(input: &CompilerInput<'_>, e: &Expr) -> Option<CanonValue
     match &e.kind {
         ExprKind::Label(x) => constant(input, x),
         ExprKind::Const(c) => input.startup.cfg.get(c.index())?.as_ref().ok().cloned(),
-        ExprKind::Call(op, args) if args.is_empty() => {
+        ExprKind::Call(op, args) if args.is_empty() && !input.program.as_written.holds(e.id()) => {
             let kept = input.startup.memos.get(op.index())?.as_ref()?;
             kept.as_ref().ok().cloned()
         }

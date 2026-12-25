@@ -685,23 +685,80 @@ pub fn sany_levels(checked: &warpspec_syntax::Checked) -> HashMap<(String, Strin
 /// The modules whose definitions TLC computes anew at each use rather than once at startup:
 /// those an `INSTANCE` instantiates that declare a `CONSTANT` or `VARIABLE`
 /// (`ModuleNode.processConstantDefns`), as a module extending them reads their definitions;
-/// the copies an `INSTANCE` makes of them TLC keeps.
-pub fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> HashSet<String> {
-    let instantiated: HashSet<&str> = sources
-        .values()
-        .filter_map(|m| m.as_ref().ok())
-        .flat_map(|m| m.instantiated_modules())
-        .collect();
-    instantiated
-        .into_iter()
-        .filter(|n| {
-            matches!(
-                sources.get(*n),
-                Some(Ok(m)) if !m.constants.is_empty() || !m.variables.is_empty()
-            )
-        })
-        .map(str::to_string)
-        .collect()
+/// the copies an `INSTANCE` makes of them TLC keeps
+pub struct Unkept<'s> {
+    sources: &'s HashMap<String, Result<Module, String>>,
+    modules: HashSet<&'s str>,
+}
+
+impl<'s> Unkept<'s> {
+    /// Those among the loaded `sources`
+    pub fn new(sources: &'s HashMap<String, Result<Module, String>>) -> Self {
+        let modules = sources
+            .values()
+            .filter_map(|m| m.as_ref().ok())
+            .flat_map(|m| m.instantiated_modules())
+            .filter(|n| parameterized(sources, n))
+            .collect();
+        Unkept { sources, modules }
+    }
+
+    /// Whether TLC computes the definitions of `module` anew at each use
+    pub fn contains(&self, module: &str) -> bool {
+        self.modules.contains(module)
+    }
+
+    /// Whether what `module` writes reads the definition it knows as `name` as written, not by
+    /// a value TLC computed at startup. A copy of `module` still reads `module`'s own
+    /// definition, so this holds inside a copy whose namesakes TLC keeps
+    pub fn reads_as_written(&self, module: &str, name: &str) -> bool {
+        self.owner(module, name, &mut HashSet::new())
+            .is_some_and(|m| self.contains(m))
+    }
+
+    /// The module that holds the definition `module` knows as `name`: it, where it writes the
+    /// definition or makes it with an `INSTANCE`, or a module it extends. A bare `INSTANCE` of a
+    /// module that declares no parameter shares that module's definitions as `EXTENDS` does
+    fn owner(&self, module: &str, name: &str, seen: &mut HashSet<&'s str>) -> Option<&'s str> {
+        let (key, m) = self.sources.get_key_value(module)?;
+        let m = m.as_ref().ok()?;
+        if !seen.insert(key) {
+            return None;
+        }
+        for d in &m.decls {
+            match d {
+                Decl::Sym { name: n, .. } if n == name => return Some(key),
+                Decl::Instance { name: i, .. }
+                    if !i.is_empty()
+                        && name
+                            .strip_prefix(i.as_str())
+                            .is_some_and(|rest| rest.starts_with('!')) =>
+                {
+                    return Some(key);
+                }
+                Decl::Instance {
+                    name: i, module, ..
+                } if i.is_empty() => {
+                    if let Some(owner) = self.owner(module, name, seen) {
+                        return Some(match parameterized(self.sources, module) {
+                            true => key,
+                            false => owner,
+                        });
+                    }
+                }
+                Decl::Sym { .. } | Decl::Instance { .. } => {}
+            }
+        }
+        m.extends.iter().find_map(|e| self.owner(e, name, seen))
+    }
+}
+
+/// Whether `module` declares a `CONSTANT` or `VARIABLE`
+fn parameterized(sources: &HashMap<String, Result<Module, String>>, module: &str) -> bool {
+    matches!(
+        sources.get(module),
+        Some(Ok(m)) if !m.constants.is_empty() || !m.variables.is_empty()
+    )
 }
 
 /// The definitions the root module `root` sees: its own (LOCAL ones too), and what each

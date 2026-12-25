@@ -176,6 +176,9 @@ impl<'p> Machine<'p> {
                 let target = self.eval_target(f, env, cx)?;
                 self.apply_callable(target, args, env, cx, Some(mode))
             }
+            ExprKind::Call(id, _) if self.computes_body(e) => {
+                self.eval_lazy_mode(&self.prog.hir.ops[*id].body, &None, cx, mode)
+            }
             ExprKind::Call(id, args) => self.call_global_lazy(*id, args, env, cx, mode),
             ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);

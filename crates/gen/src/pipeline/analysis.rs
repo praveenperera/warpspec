@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use warpspec_sema::evaluation::Entry;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, OpId, VarId};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
 use warpspec_value::canon::CanonValue;
@@ -218,7 +218,8 @@ fn shape_at<'a, F: ShapeFrames<'a>>(
         },
         ExprKind::Call(op, args) if args.is_empty() => {
             let def = &input.program.ops[*op];
-            let kept = matches!(input.startup.memos.get(op.index()), Some(Some(_)));
+            let kept = !input.program.as_written.holds(e.id())
+                && matches!(input.startup.memos.get(op.index()), Some(Some(_)));
             if def.rec_fn || !def.params.is_empty() || (kept && input.startup.had_effects) {
                 return whole(frames);
             }
@@ -332,6 +333,176 @@ fn unplanned(java: JavaOverride) -> String {
     )
 }
 
+/// Whether TLC's startup (`SpecProcessor`) is sure to have built the parameterless constant `id`
+/// into a concrete value (never leaving an unbuilt `FcnLambdaValue` or dropping an error).
+/// Startup admits canonical values for eager definitions; pure constants evaluated lazily on first
+/// use are built eagerly whenever their body is a fault-free function over finite reducible sets
+pub(crate) fn built_at_startup(input: &CompilerInput<'_>, effects: &EffectFacts, id: OpId) -> bool {
+    if matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_)))) {
+        return true;
+    }
+    let op = &input.program.ops[id];
+    if !op.params.is_empty()
+        || !op.startup.keeps_value()
+        || op.startup_reads_state
+        || op.rec_fn
+        || effects.op(id).any()
+    {
+        return false;
+    }
+    is_startup_built_value(input, effects, &op.body, 32)
+}
+
+/// Whether `e` is guaranteed to evaluate at startup to a concrete, built value with no fault
+fn is_startup_built_value(
+    input: &CompilerInput<'_>,
+    effects: &EffectFacts,
+    e: &Expr,
+    depth: u32,
+) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    match &e.kind {
+        ExprKind::Label(x) => is_startup_built_value(input, effects, x, next),
+        ExprKind::FuncCons(binds, body) => {
+            binds
+                .iter()
+                .all(|b| b.shares_set || is_reducible_const_set(&b.set, next))
+                && is_fault_free_const(input, effects, body, next)
+        }
+        ExprKind::Tuple(xs) => xs
+            .iter()
+            .all(|x| is_startup_built_value(input, effects, x, next)),
+        ExprKind::Record(fs) => fs
+            .iter()
+            .all(|(_, x)| is_startup_built_value(input, effects, x, next)),
+        ExprKind::Lit(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `e` is a finite, comparable set expression that TLC reduces on construction
+fn is_reducible_const_set(e: &Expr, depth: u32) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    match &e.kind {
+        ExprKind::Label(x) => is_reducible_const_set(x, next),
+        ExprKind::SetEnum(xs) => xs.len() <= 256
+            && (xs.iter().all(
+                |x| matches!(x.kind, ExprKind::Lit(Literal::Int(i)) if i32::try_from(i).is_ok()),
+            ) || xs
+                .iter()
+                .all(|x| matches!(x.kind, ExprKind::Lit(Literal::Bool(_))))
+                || xs
+                    .iter()
+                    .all(|x| matches!(x.kind, ExprKind::Lit(Literal::Str(_))))),
+        ExprKind::Builtin(BuiltinId::Range, args) => {
+            matches!(
+                args.as_slice(),
+                [lo, hi]
+                    if matches!(lo.kind, ExprKind::Lit(Literal::Int(a)) if i32::try_from(a).is_ok())
+                    && matches!(hi.kind, ExprKind::Lit(Literal::Int(b)) if i32::try_from(b).is_ok())
+                    && match (&lo.kind, &hi.kind) {
+                        (ExprKind::Lit(Literal::Int(a)), ExprKind::Lit(Literal::Int(b))) => {
+                            b.saturating_sub(*a) <= 256
+                        }
+                        _ => false,
+                    }
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a pure constant expression guaranteed not to fault when evaluated as a value
+fn is_fault_free_const(
+    input: &CompilerInput<'_>,
+    effects: &EffectFacts,
+    e: &Expr,
+    depth: u32,
+) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    match &e.kind {
+        ExprKind::Label(x) => is_fault_free_const(input, effects, x, next),
+        ExprKind::Lit(Literal::Bool(_)) => true,
+        ExprKind::Lit(Literal::Int(i)) => i32::try_from(*i).is_ok(),
+        ExprKind::Lit(Literal::Str(_)) => true,
+        ExprKind::And(xs) | ExprKind::Or(xs) => xs
+            .iter()
+            .all(|x| is_fault_free_bool(input, effects, x, next)),
+        ExprKind::Not(x) => is_fault_free_bool(input, effects, x, next),
+        ExprKind::Implies(a, b) | ExprKind::Equiv(a, b) => {
+            is_fault_free_bool(input, effects, a, next)
+                && is_fault_free_bool(input, effects, b, next)
+        }
+        ExprKind::If(c, a, b) => {
+            is_fault_free_bool(input, effects, c, next)
+                && is_fault_free_const(input, effects, a, next)
+                && is_fault_free_const(input, effects, b, next)
+        }
+        ExprKind::Tuple(xs) => xs
+            .iter()
+            .all(|x| is_fault_free_const(input, effects, x, next)),
+        ExprKind::Record(fs) => fs
+            .iter()
+            .all(|(_, x)| is_fault_free_const(input, effects, x, next)),
+        ExprKind::Call(id, args) if args.is_empty() => {
+            if matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_)))) {
+                return true;
+            }
+            let op = &input.program.ops[*id];
+            op.params.is_empty()
+                && !op.startup_reads_state
+                && !op.rec_fn
+                && !effects.op(*id).any()
+                && is_fault_free_const(input, effects, &op.body, next)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a pure constant expression guaranteed to evaluate to a Boolean with no fault
+fn is_fault_free_bool(
+    input: &CompilerInput<'_>,
+    effects: &EffectFacts,
+    e: &Expr,
+    depth: u32,
+) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    match &e.kind {
+        ExprKind::Label(x) => is_fault_free_bool(input, effects, x, next),
+        ExprKind::Lit(Literal::Bool(_)) => true,
+        ExprKind::And(xs) | ExprKind::Or(xs) => xs
+            .iter()
+            .all(|x| is_fault_free_bool(input, effects, x, next)),
+        ExprKind::Not(x) => is_fault_free_bool(input, effects, x, next),
+        ExprKind::Implies(a, b) | ExprKind::Equiv(a, b) => {
+            is_fault_free_bool(input, effects, a, next)
+                && is_fault_free_bool(input, effects, b, next)
+        }
+        ExprKind::If(c, a, b) => {
+            is_fault_free_bool(input, effects, c, next)
+                && is_fault_free_bool(input, effects, a, next)
+                && is_fault_free_bool(input, effects, b, next)
+        }
+        ExprKind::Call(id, args) if args.is_empty() => {
+            let op = &input.program.ops[*id];
+            op.params.is_empty()
+                && !op.startup_reads_state
+                && !op.rec_fn
+                && !effects.op(*id).any()
+                && is_fault_free_bool(input, effects, &op.body, next)
+        }
+        _ => false,
+    }
+}
+
 /// How `e` is entered at `entry`, from its syntax and what startup kept
 pub(crate) fn application<'p>(
     input: &'p CompilerInput<'p>,
@@ -346,11 +517,21 @@ pub(crate) fn application<'p>(
     match &e.kind {
         ExprKind::Call(id, args) => {
             let op = &ops[*id];
-            if args.is_empty() {
+            let as_written = &input.program.as_written;
+            if as_written.repeats_effects(e.id()) {
+                return gap("a definition whose effects TLC repeats at each use");
+            }
+            if args.is_empty() && (entry.evaluates_value() || !as_written.holds(e.id())) {
                 match input.startup.memos.get(id.index()) {
                     Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
                     Some(Some(Err(_))) => return gap("a definition startup did not admit"),
                     Some(None) | None => {}
+                }
+                if !entry.evaluates_value() && op.startup.keeps_value() {
+                    if op.startup_reads_state {
+                        return gap("a startup-evaluated definition that reads the state");
+                    }
+                    return Ok(Application::Predicate);
                 }
             }
             if let Some(owner) = ops.saved_domain_owner(*id) {

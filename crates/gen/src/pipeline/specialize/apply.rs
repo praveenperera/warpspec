@@ -16,7 +16,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::sets::SetVal;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
-use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
+use crate::pipeline::analysis::{LoopShape, RecursionPlan, built_at_startup, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -105,7 +105,9 @@ impl<'a> Spec<'a> {
         }
         if let ExprKind::Call(op, args) = &f.kind
             && args.is_empty()
-            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+            && (self.input.program.as_written.holds(f.id())
+                || (!matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+                    && !built_at_startup(self.input, &self.facts.effects, *op)))
             && !self.facts.effects.op(*op).any()
         {
             let def = &self.input.program.ops[*op];
@@ -114,8 +116,10 @@ impl<'a> Spec<'a> {
                 return None;
             }
             let c = self.constructor_at(&def.body, &None, plan, next)?;
-            // TLC evaluates a constant once, at startup
-            let anew = c.anew && !def.constant && !def.startup_reads_state;
+            // TLC evaluates a constant once, at startup, except where read as written
+            let anew = c.anew
+                && (self.input.program.as_written.holds(f.id())
+                    || (!def.constant && !def.startup_reads_state));
             return Some(Constructor { anew, ..c });
         }
         None

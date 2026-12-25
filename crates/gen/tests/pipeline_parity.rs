@@ -1753,3 +1753,64 @@ Inv == x \subseteq x",
     )
     .compiles(invariant_error("Inv"), (2, 2, 2));
 }
+
+/// A module an `INSTANCE` instantiates reads its own definitions, and what the instance
+/// substitutes, as written, where the root reads the values TLC computed at startup
+#[test]
+fn an_instance_walks_its_definitions_as_written() {
+    let instance = |name: &str, root: &str| {
+        let root = format!("EXTENDS Naturals\nVARIABLE x\nInit == x = 0\n{root}");
+        let module = r"CONSTANT C
+VARIABLE y
+Z == TRUE \/ TRUE
+F == [i \in {1} |-> Z]
+R == [a |-> F]
+Own == Z /\ y' = y
+Entry == F[1] /\ y' = y
+Nested == R.a[1] /\ y' = y
+Substituted == C /\ y' = y";
+        Case::with_modules(
+            name,
+            &[(name, &root), ("Reads", module)],
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+    };
+    let written = r"I == INSTANCE Reads WITH C <- TRUE \/ TRUE, y <- x";
+    for (name, next, generated) in [
+        ("ReadsOwn", "I!Own", 3),
+        ("ReadsEntry", "I!Entry", 3),
+        ("ReadsSubstituted", "I!Substituted", 3),
+        ("ReadsCopy", r"I!Z /\ x' = x", 2),
+        ("ReadsCopyEntry", r"I!F[1] /\ x' = x", 2),
+    ] {
+        instance(name, &format!("{written}\nNext == {next}"))
+            .compiles(End::Pass, (1, generated, 1));
+    }
+    instance(
+        "ReadsDefinition",
+        "W == TRUE \\/ TRUE\nI == INSTANCE Reads WITH C <- W, y <- x\nNext == I!Substituted",
+    )
+    .compiles(End::Pass, (1, 2, 1));
+    // a function another value holds may be unbuilt still, so its entry is walked or tested
+    instance("ReadsNested", &format!("{written}\nNext == I!Nested")).declines(
+        End::Pass,
+        (1, 3, 1),
+        Decline::Identity,
+    );
+    // a definition whose effects TLC repeats at each use declines rather than dropping prints
+    Case::with_modules(
+        "ReadsRepeatedEffects",
+        &[
+            (
+                "ReadsRepeatedEffects",
+                "EXTENDS Naturals, TLC\nVARIABLE x\nINSTANCE E WITH y <- x\nInit == x = 0\nNext == A",
+            ),
+            (
+                "E",
+                "EXTENDS TLC\nVARIABLE y\nZ == PrintT(\"hi\")\nA == Z /\\ y' = y",
+            ),
+        ],
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+}

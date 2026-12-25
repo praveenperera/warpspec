@@ -140,6 +140,9 @@ impl<'p> Machine<'p> {
                 let pcx = cx.primed();
                 self.eval(x, env, &pcx)
             }
+            ExprKind::Call(id, _) if self.computes_body(e) => {
+                self.eval(&self.prog.hir.ops[*id].body, &None, cx)
+            }
             ExprKind::Call(id, args) => self.call_global(*id, args, env, cx),
             ExprKind::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);

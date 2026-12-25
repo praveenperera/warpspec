@@ -52,6 +52,7 @@ impl Scheduled<'_> {
             applied,
             java_operators,
             locations,
+            as_written,
             ops,
             cache_plan,
             startup,
@@ -364,6 +365,7 @@ impl Scheduled<'_> {
                 ops: Ops::new(ops),
                 consts: const_names,
                 names,
+                as_written: as_written.into_inner(),
             },
             plan: CheckPlan {
                 init,

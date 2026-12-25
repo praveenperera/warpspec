@@ -13,7 +13,9 @@ use super::apply::Constructor;
 use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::member_frames;
 use super::{Halt, Mode, R, Spec, St};
-use crate::pipeline::analysis::{Application, OperatorCall, ShapeFrames, application};
+use crate::pipeline::analysis::{
+    Application, OperatorCall, ShapeFrames, application, built_at_startup,
+};
 use crate::pipeline::types::DeclineReason;
 
 /// How many expressions one answer may visit
@@ -140,6 +142,13 @@ impl<'a> Paths<'_, 'a> {
             ExprKind::Except(g, _) => depth == 0 && self.built(g, env),
             ExprKind::Const(_) => true,
             ExprKind::Call(op, args) => {
+                // a constant startup built eagerly is already a concrete function value
+                if args.is_empty()
+                    && !self.spec.input.program.as_written.holds(f.id())
+                    && built_at_startup(self.spec.input, &self.spec.facts.effects, *op)
+                {
+                    return true;
+                }
                 let def = &self.spec.input.program.ops[*op];
                 self.called(&def.body, args, |p| {
                     p.applied(&def.body, &Env::global().arguments(args, env), depth)
