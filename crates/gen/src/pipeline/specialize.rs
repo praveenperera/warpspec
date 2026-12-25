@@ -455,6 +455,7 @@ pub(crate) struct DeferredFault {
 /// and deferred lazy-set faults until `B` actually reads them
 #[derive(Clone, Debug)]
 pub(crate) struct MidState {
+    pub id: u64,
     pub values: Rc<[Option<CoreVal>]>,
     pub deferred: Rc<[Option<DeferredFault>]>,
 }
@@ -505,6 +506,10 @@ impl St {
             primed: vec![None; vars],
             deferred: vec![None; vars],
         }
+    }
+
+    pub(crate) fn state_id(&self) -> u64 {
+        self.current.as_ref().map_or(0, |m| m.id)
     }
 
     /// Where `e'` is evaluated from here
@@ -567,6 +572,8 @@ pub(crate) struct Spec<'a> {
     composed: bool,
     /// True once `finish_compose` emitted a synthetic pruned intermediate-state ghost
     used_compose: bool,
+    /// Monotonic non-zero identifier for each intermediate state created by `finish_compose`
+    next_mid: u64,
     /// How TLC reports an error raised now
     raising: Raising,
     /// The phase of the effects written now
@@ -656,6 +663,7 @@ impl<'a> Spec<'a> {
             stage: FaultStage::Next,
             composed: false,
             used_compose: false,
+            next_mid: 0,
             raising: Raising::Own,
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,

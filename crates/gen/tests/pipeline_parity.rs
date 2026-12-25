@@ -2094,4 +2094,41 @@ Next == A \cdot B",
     )
     .compile_only();
     assert_eq!(cdot_unch.err(), Some(Decline::Feature), "CdotUnchFalse");
+    // A \cdot B must re-evaluate shared LET bindings and lazy operator arguments in the
+    // intermediate state instead of reusing values cached while specializing A
+    case(
+        "CdotSharedLet",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == LET v == IF x = 0 THEN 1 ELSE IF x = 1 THEN 2 ELSE IF x = 2 THEN 3 ELSE 0
+        IN (x' = v) \cdot (x' = v)",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 5, 2));
+    case(
+        "CdotSharedArg",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Step(v) == (x' = v) \cdot (x' = v)
+Next == Step(IF x = 0 THEN 1 ELSE IF x = 1 THEN 2 ELSE IF x = 2 THEN 3 ELSE 0)",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 5, 2));
+    // Len({PrintT("a")}) must evaluate its set literal element only once before raising
+    let len_print = case(
+        "LenSetPrintT",
+        r#"EXTENDS Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = Len({PrintT("a")})"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::NextError, (1, 1, 1));
+    assert_eq!(
+        len_print.prints().concat(),
+        ["\"a\""],
+        "Len({{PrintT(\"a\")}}) must print once"
+    );
 }

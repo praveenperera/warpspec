@@ -1470,7 +1470,9 @@ impl<'a> Spec<'a> {
 
     #[inline(never)]
     fn finish_compose(&mut self, comp: &ComposeCont<'a>, st: St) -> R<Action> {
+        self.next_mid += 1;
         let mid = MidState {
+            id: self.next_mid,
             values: st.primed.into(),
             deferred: st.deferred.into(),
         };

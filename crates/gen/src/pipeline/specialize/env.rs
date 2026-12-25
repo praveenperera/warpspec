@@ -94,5 +94,7 @@ pub(super) struct Named<'a> {
     pub frame: Rc<Frame<'a>>,
     pub idx: u32,
     pub mode: Mode,
+    /// Identifies the state (`0` for the root state, or `MidState::id` inside `A \cdot B`)
+    pub state_id: u64,
     pub value: CoreVal,
 }

@@ -406,6 +406,34 @@ TypeOK == clock \in [1..3 -> 0..255]
         "clock must not narrow to 0..5 through operator argument turn: {:?}",
         clock.repr
     );
+    let let_quant = Fixture::load(
+        "LetQuantDomain",
+        r#"---- MODULE LetQuantDomain ----
+EXTENDS Naturals
+VARIABLES n, f
+Init == n \in 1..3 /\ f = [i \in 1..3 |-> 0]
+Next == n' \in 1..3 /\ \E p \in 1..3 : f' = [f EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+Keep == LET k == n IN \A b \in {3} : \A i \in 1..k : f[i] <= 5
+TypeOK == f \in [1..3 -> 0..9]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_var = let_quant
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    assert!(
+        f_var.bit_width.bits() >= 10,
+        "f must keep 0..9, not narrow to 0..5 via shifted LET scope: {:?}",
+        f_var.repr
+    );
 }
 
 #[test]

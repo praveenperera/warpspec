@@ -356,9 +356,14 @@ impl<'a> Spec<'a> {
             (Demand::Assignment, _) | (_, None) => None,
             (Demand::Value | Demand::Truth(_), Some(frame)) => Some((frame, slot.idx)),
         };
+        let state_id = st.state_id();
         if let Some((frame, idx)) = &name {
-            let named = (self.names.iter().rev().flatten())
-                .find(|n| n.idx == *idx && n.mode == st.mode && Rc::ptr_eq(&n.frame, frame));
+            let named = (self.names.iter().rev().flatten()).find(|n| {
+                n.idx == *idx
+                    && n.mode == st.mode
+                    && n.state_id == state_id
+                    && Rc::ptr_eq(&n.frame, frame)
+            });
             if let Some(v) = named.map(|n| n.value.clone()) {
                 return self.demand(v, d, None);
             }
@@ -378,6 +383,7 @@ impl<'a> Spec<'a> {
                 frame,
                 idx,
                 mode: st.mode,
+                state_id,
                 value: v.clone(),
             });
         }

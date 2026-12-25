@@ -85,7 +85,9 @@ impl<'a> Spec<'a> {
         if let (B::Cardinality, [arg0]) = (b, args) {
             return self.eval_cardinality(arg0, env, st, id);
         }
-        if let (B::Permutations, [arg0]) = (b, args) {
+        if let (B::Permutations, [arg0]) = (b, args)
+            && !self.facts.effects.at(arg0.id()).any()
+        {
             let inner = if let ExprKind::Builtin(B::Subset, sargs) = &arg0.kind
                 && sargs.len() == 1
             {
@@ -112,7 +114,11 @@ impl<'a> Spec<'a> {
         {
             return Ok(res);
         }
-        if let (B::SubSeq, [seq_arg, lo_arg, hi_arg]) = (b, args) {
+        if let (B::SubSeq, [seq_arg, lo_arg, hi_arg]) = (b, args)
+            && !self.facts.effects.at(seq_arg.id()).any()
+            && !self.facts.effects.at(lo_arg.id()).any()
+            && !self.facts.effects.at(hi_arg.id()).any()
+        {
             let (seq_expr, seq_env) = unwrap_lazy(seq_arg, env);
             if let ExprKind::Tuple(elems) = &seq_expr.kind
                 && elems
@@ -138,7 +144,9 @@ impl<'a> Spec<'a> {
                 }
             }
         }
-        if let (B::Len, [arg0]) = (b, args) {
+        if let (B::Len, [arg0]) = (b, args)
+            && !self.facts.effects.at(arg0.id()).any()
+        {
             if let ExprKind::SetEnum(xs) = &arg0.kind {
                 let mut vs = Vec::with_capacity(xs.len());
                 for x in xs {
