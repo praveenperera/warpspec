@@ -975,7 +975,7 @@ fn expr_may_stop(e: &CoreExpr) -> bool {
             | SetSource::Comprehension { .. } => true,
         },
         CoreExpr::Binary(op, ..) => match op {
-            CoreBinOp::Append | CoreBinOp::Concat => true,
+            CoreBinOp::Append | CoreBinOp::Concat | CoreBinOp::Single => true,
             CoreBinOp::Eq
             | CoreBinOp::Ne
             | CoreBinOp::Lt
@@ -993,6 +993,7 @@ fn expr_may_stop(e: &CoreExpr) -> bool {
             | CoreBinOp::And
             | CoreBinOp::Or
             | CoreBinOp::Apply
+            | CoreBinOp::Merge
             | CoreBinOp::Range => false,
         },
         // interned values stop where the arena is full, which `may_stop` asks of the module
@@ -1147,7 +1148,13 @@ fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
         CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(Seen::Val(v, false)),
         CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
         CoreExpr::Binary(op, a, b) => {
-            f(Seen::Val(a, *op == CoreBinOp::In));
+            if *op == CoreBinOp::Single
+                && let CoreVal::Static(c) = a
+            {
+                f(Seen::Key(c));
+            } else {
+                f(Seen::Val(a, *op == CoreBinOp::In));
+            }
             f(Seen::Val(b, *op == CoreBinOp::Apply));
         }
         CoreExpr::Select {

@@ -1290,7 +1290,7 @@ fn regression_specs() {
         ),
         (
             "InitPrunedInvError",
-            Answer::Declines(invariant_error("Inv"), (0, 2, 1), Decline::Feature),
+            Answer::Compiles(invariant_error("Inv"), (0, 2, 1)),
         ),
         (
             "SpillAllPruned",
@@ -1313,7 +1313,7 @@ fn regression_specs() {
         ),
         (
             "SparseInts",
-            Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Feature),
+            Answer::Compiles(End::Pass, (11396, 15976, 15)),
         ),
         ("SparseNested", Answer::Compiles(End::Pass, (350, 1163, 15))),
         ("SparseMem", Answer::Compiles(End::Pass, (2292, 7727, 5))),
@@ -1731,7 +1731,7 @@ Next == x' = 1 - x
 Inv == x \subseteq x",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    .compiles(invariant_error("Inv"), (1, 1, 1));
     case(
         "NonSetSubsetLater",
         r"EXTENDS Integers

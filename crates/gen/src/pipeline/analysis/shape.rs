@@ -1197,11 +1197,11 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Records(rows) => {
+                if !rows.iter().all(|row| row.same_names(&rows[0])) {
+                    return dynamic;
+                }
                 let mut fields: BTreeMap<String, ShapeId> = BTreeMap::new();
                 for row in rows.iter() {
-                    if !row.same_names(&rows[0]) {
-                        return dynamic;
-                    }
                     for (n, s) in row.0.iter() {
                         let old = fields.get(&**n).copied().unwrap_or(Self::BOTTOM);
                         let joined = self.join(old, *s);

@@ -758,6 +758,8 @@ impl Size<'_> {
                 CoreBinOp::In | CoreBinOp::SubsetEq => 8 + 4 * of(x).min(8) + scanned(y, x),
                 CoreBinOp::Apply => 6 + scanned(x, y),
                 CoreBinOp::Append | CoreBinOp::Concat => 24 + 4 * of(y),
+                CoreBinOp::Single => 12 + 2 * of(x) + of(y),
+                CoreBinOp::Merge => 24 + 4 * leaves(sort).min(16),
                 CoreBinOp::Lt
                 | CoreBinOp::Le
                 | CoreBinOp::Gt

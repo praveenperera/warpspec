@@ -538,6 +538,14 @@ impl FaultSite {
             SiteCause::Trap { stage, .. } => FaultKind::new(FaultCause::EncodingLimit, stage),
         }
     }
+
+    /// The typed reason when this site traps a compiled run without an answer
+    pub fn trap_reason(&self) -> Option<TrapReason> {
+        match self.cause {
+            SiteCause::Fault(_) => None,
+            SiteCause::Trap { reason, .. } => Some(reason),
+        }
+    }
 }
 
 /// Why a compiled model stops at a point rather than go on
@@ -562,6 +570,20 @@ pub enum TrapReason {
 }
 
 impl TrapReason {
+    /// Stable snake-case name for this trap reason
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SetOrder => "set_order",
+            Self::SetCharge => "set_charge",
+            Self::MixedKinds => "mixed_kinds",
+            Self::OutsideUniverse => "outside_universe",
+            Self::Capacity => "capacity",
+            Self::IntervalRoom => "interval_room",
+            Self::RecursionDepth => "recursion_depth",
+        }
+    }
+
     /// The reason a path the compiler declines for `reason` stops a run that takes it, none
     /// for a decline that is about the whole check
     pub fn of(reason: &DeclineReason) -> Option<Self> {
@@ -631,6 +653,8 @@ pub enum CoreBinOp {
     Append,
     Concat,
     Apply,
+    Single,
+    Merge,
     And,
     Or,
 }
@@ -1161,5 +1185,33 @@ mod tests {
         assert!(joined.any());
         assert!(joined.reads_registers);
         assert!(!joined.prints);
+    }
+
+    #[test]
+    fn fault_site_preserves_typed_trap_reason() {
+        use super::{FaultSite, FaultSiteId, SiteCause, TrapReason};
+        use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+
+        let trap = FaultSite {
+            id: FaultSiteId(0),
+            cause: SiteCause::Trap {
+                reason: TrapReason::SetCharge,
+                stage: FaultStage::Next,
+            },
+            label: "set larger than cap".into(),
+            expr: None,
+        };
+        assert!(trap.fault().is_encoding_limit());
+        assert_eq!(trap.trap_reason(), Some(TrapReason::SetCharge));
+        assert_eq!(TrapReason::SetCharge.as_str(), "set_charge");
+
+        let fault = FaultSite {
+            id: FaultSiteId(1),
+            cause: SiteCause::Fault(FaultKind::new(FaultCause::EvalError, FaultStage::Next)),
+            label: "eval error".into(),
+            expr: None,
+        };
+        assert!(!fault.fault().is_encoding_limit());
+        assert_eq!(fault.trap_reason(), None);
     }
 }

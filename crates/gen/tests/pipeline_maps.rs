@@ -75,19 +75,20 @@ fn a_function_of_bags_packs_presence_bits_then_values() {
         panic!("{range:?}");
     };
     let w = bits.bits();
+    let bag = 2 + 2 * w;
     assert_eq!(
         slots(&p, 0),
         [
             (0, 0, 2),
             (0, 2, w),
             (0, 2 + w, w),
-            (1, 0, 2),
-            (1, 2, w),
-            (1, 2 + w, w),
+            (0, bag, 2),
+            (0, bag + 2, w),
+            (0, bag + 2 + w, w),
         ]
     );
     // every bag is empty, so every slot is zero
-    assert_eq!(p.lir().unwrap().meta.init, [0, 0]);
+    assert_eq!(p.lir().unwrap().meta.init, [0]);
 }
 
 /// Adding and removing a key gives back the very words of the state before, and a word that
@@ -344,6 +345,6 @@ fn bag_operators_without_a_plan_stop_by_name() {
         assert!(traps.contains(op), "{e}: {traps}");
     }
     let traps = trapped(&next("(IF SubBag(b) # {} THEN b ELSE b)"));
-    assert!(traps.contains("set of functions"), "{traps}");
+    assert!(traps.contains("unbounded recursion"), "{traps}");
     compile(&next("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
 }

@@ -88,7 +88,27 @@ impl Shapes<'_> {
                         [row] => (row.0.iter())
                             .map(|(n, _)| self.tree.str(self.tree.names().get(n)?).ok())
                             .collect(),
-                        _ => None,
+                        _ => {
+                            let mut names = Vec::new();
+                            for (n, _) in rows.iter().flat_map(|r| r.0.iter()) {
+                                let Some(id) = self.tree.names().get(n) else {
+                                    return self.set(Shapes::DYNAMIC, None);
+                                };
+                                let Ok(k) = self.tree.str(id) else {
+                                    return self.set(Shapes::DYNAMIC, None);
+                                };
+                                if !names.contains(&k) {
+                                    names.push(k);
+                                }
+                            }
+                            let card = rows
+                                .iter()
+                                .map(|r| r.0.len())
+                                .max()
+                                .and_then(|n| u32::try_from(n).ok());
+                            let elem = self.join_values(&names);
+                            return self.set(elem, card);
+                        }
                     },
                     _ => None,
                 };

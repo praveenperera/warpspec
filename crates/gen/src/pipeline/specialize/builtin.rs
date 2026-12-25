@@ -218,13 +218,8 @@ impl<'a> Spec<'a> {
             }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
-            B::ColonGt | B::AtAt if all_static(&vals).is_none() => {
-                let op = match b == B::AtAt {
-                    true => ArenaOp::Merge,
-                    false => ArenaOp::Single,
-                };
-                self.on_arena(op, [arg(0), arg(1)], FaultCause::ModuleError, id)
-            }
+            B::ColonGt if all_static(&vals).is_none() => self.single_fun(arg(0), arg(1), id),
+            B::AtAt if all_static(&vals).is_none() => self.merge_fun(arg(0), arg(1), id),
             B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
             }),
@@ -1201,6 +1196,51 @@ impl<'a> Spec<'a> {
         Ok(r)
     }
 
+    /// `k :> v`: a single-entry function in a register when both key and value have fixed
+    /// comparable sorts, avoiding the arena on GPU-eligible specs
+    fn single_fun(&mut self, k: CoreVal, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let dk = sorts::of(&k);
+        let vr = sorts::of(&v);
+        if !sorts::has_dynamic(&dk)
+            && !sorts::has_dynamic(&vr)
+            && super::value::comparable(&dk, &dk, self.types)
+        {
+            return Ok(self.bind(
+                CoreExpr::Binary(CoreBinOp::Single, k, v),
+                sorts::function(dk, vr),
+            ));
+        }
+        self.on_arena(ArenaOp::Single, [k, v], FaultCause::ModuleError, id)
+    }
+
+    /// `f @@ g`: merge two functions in registers when both have compatible non-dynamic
+    /// function shapes (`f` takes precedence on overlapping keys)
+    fn merge_fun(&mut self, f: CoreVal, g: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        fn native_dom(s: &Sort) -> Option<Sort> {
+            match s {
+                Sort::Function { dom, .. } => Some((**dom).clone()),
+                Sort::Record(_) => Some(Sort::Str),
+                Sort::Tuple(_) => Some(Sort::Int),
+                Sort::Seq(e) if **e == Sort::Bottom => Some(Sort::Bottom),
+                _ => None,
+            }
+        }
+        let (sf, sg) = (sorts::of(&f), sorts::of(&g));
+        if let (Some(df), Some(dg)) = (native_dom(&sf), native_dom(&sg)) {
+            let dom = sorts::join(&df, &dg);
+            let range = sorts::join(&sorts::apply(&sf), &sorts::apply(&sg));
+            if dom != Sort::Bottom
+                && !sorts::has_dynamic(&dom)
+                && !sorts::has_dynamic(&range)
+                && super::value::comparable(&dom, &dom, self.types)
+            {
+                let out = sorts::function(dom, range);
+                return Ok(self.bind(CoreExpr::Binary(CoreBinOp::Merge, f, g), out));
+            }
+        }
+        self.on_arena(ArenaOp::Merge, [f, g], FaultCause::ModuleError, id)
+    }
+
     /// Fold with the startup policy, or guard the wide result before its next use
     pub(super) fn arith(
         &mut self,
@@ -1233,6 +1273,8 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Append
                 | CoreBinOp::Concat
                 | CoreBinOp::Apply
+                | CoreBinOp::Single
+                | CoreBinOp::Merge
                 | CoreBinOp::And
                 | CoreBinOp::Or => return unsupported("arithmetic of another operator"),
             };

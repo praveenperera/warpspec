@@ -244,13 +244,10 @@ fn missing_next_drops_constant_true_invariants_as_tlc_does() {
 }
 
 const NO_ACTIONS: &str = "startup could not split Next into its actions";
-pub(crate) const DEFERRED_ERROR: Answer<'static> = Answer::ForcedDecline(
-    "unsupported feature: invariant Inv always raises an evaluation error the compiled search cannot classify",
-    &Answer::Error {
-        exit: 75,
-        trace: &["0"],
-    },
-);
+pub(crate) const DEFERRED_ERROR: Answer<'static> = Answer::Error {
+    exit: 75,
+    trace: &["0"],
+};
 pub(crate) const NO_VALUES: Answer<'static> = Answer::ForcedDecline(
     "unsupported feature: no state the search generates gives variable x a value",
     &Answer::Ok(0, 0),

@@ -545,6 +545,8 @@ impl Spec<'_> {
                     CoreBinOp::Range => B::Range,
                     CoreBinOp::Append => B::Append,
                     CoreBinOp::Concat => B::Concat,
+                    CoreBinOp::Single => B::ColonGt,
+                    CoreBinOp::Merge => B::AtAt,
                     CoreBinOp::Apply => {
                         let (f, k) = (self.shape(x), self.shape(y));
                         return self.shapes.apply(f, k);

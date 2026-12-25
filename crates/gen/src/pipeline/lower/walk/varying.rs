@@ -54,7 +54,7 @@ impl Ctx<'_> {
         site: FaultSiteId,
     ) -> LR<StagedVal> {
         let xs = (args.iter().zip(op.sorts().0))
-            .map(|(v, sort)| self.operand(v, &Rep::of(sort, self.u())?))
+            .map(|(v, sort)| self.operand_in(b, v, &Rep::of(sort, self.u())?))
             .collect::<LR<Vec<_>>>()?;
         let site = Some(site);
         let f = match op {
@@ -153,7 +153,12 @@ impl Ctx<'_> {
     }
 
     /// The handle of the register value `x` of form `rep`
-    fn interned(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: StagedVal) -> LR<StagedVal> {
+    pub(super) fn interned(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: StagedVal,
+    ) -> LR<StagedVal> {
         self.needs_arena()?;
         let u = self.u();
         let push = |b: &mut BlockBuilder<'_, '_>, out: &StagedLocal, r: &Rep, x: StagedVal| {
@@ -246,7 +251,7 @@ impl Ctx<'_> {
     }
 
     /// The value with the handle `x` in the form `rep`, stopping at `site` where it has none
-    fn typed(
+    pub(super) fn typed(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: StagedVal,

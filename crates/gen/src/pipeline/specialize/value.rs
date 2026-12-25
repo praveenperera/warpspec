@@ -31,7 +31,7 @@ use super::{
     Doubt, Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members, sorts,
     static_bool, static_int, static_str, unsupported,
 };
-use crate::pipeline::analysis::{Application, OperatorCall, ShapeId, application};
+use crate::pipeline::analysis::{Application, OperatorCall, ShapeId, application, over_interval};
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
     End, FoldSource, IterPlan, Seek, SetSource, Sort, Stmt,
@@ -731,7 +731,13 @@ impl<'a> Spec<'a> {
 
     /// `v` as a Boolean, TLC's error for a value of another kind
     pub(super) fn boolean(&mut self, v: CoreVal, what: &str, id: Option<ExprId>) -> R<CoreVal> {
+        // the packed invariant claim carries no non-boolean class for replay verification, so
+        // decline/trap a non-boolean invariant rather than emitting an unverifiable eval error
+        let inv_non_bool = what == "an invariant";
         let non_boolean = |s: &mut Self, shown: String| {
+            if inv_non_bool {
+                return unsupported("an invariant that evaluates to a non-boolean value");
+            }
             s.fail(
                 FaultCause::EvalError,
                 format!("A non-boolean expression ({shown}) was used as {what}"),
@@ -748,6 +754,9 @@ impl<'a> Spec<'a> {
             },
             CoreVal::Dynamic(_, Sort::Bool) => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                if inv_non_bool {
+                    return Ok(self.convert(v, &Sort::Bool, id));
+                }
                 let label = format!("A non-boolean expression was used as {what}");
                 Ok(self.of_kind(v, Sort::Bool, (FaultCause::EvalError, label), id))
             }
@@ -1002,6 +1011,18 @@ impl<'a> Spec<'a> {
             Compared::Sometimes => {}
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
+                if let (Some(ca), Some(cb)) =
+                    (disjoint_value_class(&sa), disjoint_value_class(&sb))
+                    && ca != cb
+                {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        format!(
+                            "Attempted to check equality of incompatible values ({sa:?} and {sb:?})"
+                        ),
+                        id,
+                    );
+                }
                 if !comparable(&sa, &sb, self.types) {
                     if self.has_arena() {
                         return self.on_arena(ArenaOp::Eq, [a, b], FaultCause::EvalError, id);
@@ -1017,6 +1038,45 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(self.bind(CoreExpr::Binary(CoreBinOp::Eq, a, b), Sort::Bool))
+    }
+
+    /// TLC's element-wise equality between a fixed-length tuple `a` and a tuple or sequence `b`,
+    /// checking length first and short-circuiting on the first unequal element
+    pub(super) fn tuple_eq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let len_a = match (&a, sorts::of(&a)) {
+            (_, Sort::Tuple(xs)) => xs.len(),
+            (CoreVal::Static(c), _) if matches!(c.node(), Node::Seq(_)) => match c.node() {
+                Node::Seq(xs) => xs.len(),
+                _ => unreachable!(),
+            },
+            _ => return self.eq(a, b, id),
+        };
+        if let Sort::Tuple(ys) = sorts::of(&b)
+            && ys.len() != len_a
+        {
+            return Ok(self.bool(false));
+        }
+        let same_len = match sorts::of(&b) {
+            Sort::Tuple(_) => self.bool(true),
+            Sort::Seq(_) => {
+                let lb = self.length(&b, id)?;
+                let la = self.int(len_a)?;
+                self.eq(lb, la, id)?
+            }
+            _ => return self.eq(a, b, id),
+        };
+        self.short(true, same_len, |s| {
+            let mut acc = s.bool(true);
+            for i in 1..=len_a {
+                acc = s.short(true, acc, |s| {
+                    let idx = s.int(i)?;
+                    let ea = s.apply(a.clone(), idx.clone(), id)?;
+                    let eb = s.apply(b.clone(), idx, id)?;
+                    s.eq(ea, eb, id)
+                })?;
+            }
+            Ok(acc)
+        })
     }
 
     /// `x \in set` for an evaluated set
@@ -1127,6 +1187,8 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Append
                 | CoreBinOp::Concat
                 | CoreBinOp::Apply
+                | CoreBinOp::Single
+                | CoreBinOp::Merge
                 | CoreBinOp::And
                 | CoreBinOp::Or => return unsupported("an integer comparison of another operator"),
             };
@@ -1475,6 +1537,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
+        let non_interval = self.non_interval_fcn(f, env);
         let mut fv = self.value(f, env, st)?;
         for (path, x) in ups {
             // TLC evaluates every key of the path before it selects along it
@@ -1485,18 +1548,41 @@ impl<'a> Spec<'a> {
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
             }
-            fv = self.except_at(fv, &keys, x, env, st, e)?;
+            fv = self.except_at(fv, &keys, x, non_interval, env, st, e)?;
         }
         Ok(fv)
     }
 
+    /// Whether `e` builds a function whose TLC domain is definitely not an `IntervalValue`,
+    /// so an untyped model value key compares unequal rather than raising an interval error
+    fn non_interval_fcn(&self, mut e: &'a Expr, env: &Env<'a>) -> bool {
+        let mut env = env.clone();
+        for _ in 0..16 {
+            match &e.kind {
+                ExprKind::Label(x) => e = x,
+                ExprKind::Fresh(f) => e = &f.sub,
+                ExprKind::Let(g, body) => {
+                    env = let_frame(g, &env);
+                    e = body;
+                }
+                ExprKind::FuncCons(..) => {
+                    return !over_interval(self.input, &self.facts.forms, e, &env);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
     /// domain TLC evaluates no new value and keeps the function as it is
+    #[allow(clippy::too_many_arguments)]
     fn except_at(
         &mut self,
         f: CoreVal,
         keys: &[CoreVal],
         x: &'a Expr,
+        non_interval: bool,
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
@@ -1515,7 +1601,7 @@ impl<'a> Spec<'a> {
                 let xenv = push_from(env, vec![Bound::Val(at)], Source::PartOf(e, env.clone()));
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(at, rest, x, env, st, e)?
+                s.except_at(at, rest, x, false, env, st, e)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };
@@ -1536,7 +1622,7 @@ impl<'a> Spec<'a> {
             let new = self.value(x, env, st)?;
             return self.except_one(f, k.clone(), new, id);
         }
-        let has = self.has_key(&f, k, id)?;
+        let has = self.has_key(&f, k, non_interval, id)?;
         self.cond(
             has,
             |s| {
@@ -1548,12 +1634,55 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether a dynamic EXCEPT reaches its update
-    fn has_key(&mut self, f: &CoreVal, k: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    fn has_key(
+        &mut self,
+        f: &CoreVal,
+        k: &CoreVal,
+        non_interval: bool,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         // a tuple or record fails on a key of another kind where a function with the same
         // graph compares it, and the sort does not say which form TLC holds
         let fs = sorts::of(f);
+        if let Sort::Function { dom, .. } = &fs
+            && non_interval
+            && !matches!(**dom, Sort::Model | Sort::Dynamic)
+            && matches!(
+                k,
+                CoreVal::Static(c) if matches!(c.node(), Node::Model(m) if m.model_type().is_none())
+            )
+        {
+            // an untyped model value compares unequal to every key of a non-interval domain
+            return Ok(self.bool(false));
+        }
         let same_kind = match &fs {
             Sort::Function { dom, .. } if !self.has_arena() || self.keyed_alike(k, dom) => true,
+            Sort::Function { dom, .. }
+                if (matches!(sorts::of(k), Sort::Tuple(_))
+                    || matches!(k, CoreVal::Static(c) if matches!(c.node(), Node::Seq(_))))
+                    && matches!(**dom, Sort::Seq(_) | Sort::Tuple(_)) =>
+            {
+                // compare tuple key against each domain element by length then elements in TLC order
+                let dom_set = self.domain(f.clone(), id)?;
+                let (bound, elem) = self.bound(Domain::Set(dom_set));
+                let body = self.looped(|s| s.block(|s| s.tuple_eq(k.clone(), elem, id)))?;
+                let acc = self.b.fresh_temp(Sort::Bool);
+                self.b.push(Stmt::quantifier(
+                    acc,
+                    false,
+                    IterPlan {
+                        bounds: vec![bound],
+                    },
+                    body,
+                ));
+                return Ok(CoreVal::Dynamic(acc, Sort::Bool));
+            }
+            Sort::Function { .. }
+                if self.has_arena() && !matches!(sorts::of(k), Sort::Model | Sort::Dynamic) =>
+            {
+                let dom = self.domain(f.clone(), id)?;
+                return self.on_arena(ArenaOp::In, [k.clone(), dom], FaultCause::EvalError, id);
+            }
             Sort::Function { .. } | Sort::Dynamic if self.has_arena() => {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
@@ -1643,7 +1772,12 @@ impl<'a> Spec<'a> {
                     sort,
                 )
             }
-            (Some(sort), _) if !sorts::has_dynamic(&sort) => (f, v, sort),
+            (Some(sort), _)
+                if !sorts::has_dynamic(&sort)
+                    && !matches!(&fs, Sort::Function { dom, .. } if !self.keyed_alike(&k, dom)) =>
+            {
+                (f, v, sort)
+            }
             (Some(_), _) | (None, Sort::Dynamic | Sort::Variants(_)) if self.has_arena() => {
                 return self.on_arena(ArenaOp::Except, [f, k, v], FaultCause::EvalError, id);
             }
@@ -2445,6 +2579,23 @@ fn replaced(old: &Sort, new: &Sort) -> Sort {
     match sorts::join(old, new) {
         joined if sorts::has_dynamic(&joined) => new.clone(),
         joined => joined,
+    }
+}
+
+/// Disjoint TLC value classes whose equality always raises `EvalError` regardless of receiver
+/// order (excluding `Model`, `Dynamic`, and `Bottom`)
+fn disjoint_value_class(s: &Sort) -> Option<u8> {
+    match s {
+        Sort::Bool => Some(0),
+        Sort::Int => Some(1),
+        Sort::Str => Some(2),
+        Sort::Set(_) => Some(3),
+        Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => Some(4),
+        Sort::Bottom | Sort::Model | Sort::Dynamic => None,
     }
 }
 

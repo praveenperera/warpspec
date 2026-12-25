@@ -535,7 +535,7 @@ impl<'m> Ctx<'m> {
                 // arm that assigned it, as one that raises leaves the function
                 let local = b.let_val(&format!("v{}", join.0), rep.zero(self.u())?)?;
                 let assign = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-                    let x = cx.operand(v, &rep)?;
+                    let x = cx.operand_in(b, v, &rep)?;
                     Ok(b.assign_local(&local, x)?)
                 };
                 let (mut x, mut y) = (self.clone(), self.clone());
@@ -553,7 +553,7 @@ impl<'m> Ctx<'m> {
                     FoldPlan::Quantifier { forall, .. } => (Rep::Bool, StagedVal::bool(*forall)),
                     FoldPlan::Value { sort, seed, .. } => {
                         let rep = Rep::of(sort, self.u())?;
-                        let init = self.operand(seed, &rep)?;
+                        let init = self.operand_in(b, seed, &rep)?;
                         (rep, init)
                     }
                 };
@@ -600,7 +600,8 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
     ) -> LR<()> {
         self.clone().block_then(b, body, &|cx, b, v| {
-            Ok(b.assign_local(local, cx.operand(v, rep)?)?)
+            let x = cx.operand_in(b, v, rep)?;
+            Ok(b.assign_local(local, x)?)
         })
     }
 
@@ -958,7 +959,8 @@ impl<'m> Ctx<'m> {
         part: (&Field, &Rep),
         v: &CoreVal,
     ) -> LR<()> {
-        let x = b.let_val(&format!("x{}", at.0.index()), self.operand(v, part.1)?)?;
+        let val = self.operand_in(b, v, part.1)?;
+        let x = b.let_val(&format!("x{}", at.0.index()), val)?;
         let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_fail(b, fits, None);
         (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
     }
@@ -1390,6 +1392,207 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// `v` in the register form `rep`, allowing coercions that emit loop or arena statements
+    pub(super) fn operand_in(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        v: &CoreVal,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        match v {
+            CoreVal::Dynamic(t, sort) => match self.temps.get(t) {
+                Some(l) => self.coerce_in(b, l.get(), &l.rep, sort, rep),
+                None => bug("a temporary read before it is bound"),
+            },
+            CoreVal::Static(c) => match rep.konst(c, self.u())? {
+                Some(x) => Ok(x),
+                None => self.l.no(format!("the constant {c} in its use's form")),
+            },
+        }
+    }
+
+    /// Converts a register value `val` of form `from` (and sort `sort`) into `rep`, emitting
+    /// statements into `b` for loop-based or handle-based conversions
+    fn coerce_in(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        val: StagedVal,
+        from: &Rep,
+        sort: &Sort,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        if from == rep {
+            return Ok(val);
+        }
+        if *sort == Sort::Bottom {
+            return Ok(rep.zero(self.u())?);
+        }
+        let u = self.u();
+        match (from, rep) {
+            (_, Rep::Handle) => self.interned(b, from, val),
+            (Rep::Handle, _) => self.typed(b, val, rep, None),
+            (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..))
+                if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) =>
+            {
+                Ok(rep.zero(u)?)
+            }
+            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..))
+                if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) =>
+            {
+                Ok(rep.zero(u)?)
+            }
+            (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
+                let src = b.share("set_src", val)?;
+                let len = b.share("len", src.clone().field(0)?)?;
+                if *fcap > *tcap {
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                }
+                let esort = match sort {
+                    Sort::Set(e) => e.as_ref(),
+                    _ => &Sort::Dynamic,
+                };
+                let out = b.let_val("set_dst", rep.zero(u)?)?;
+                b.assign(out.place().field(0)?, len.clone())?;
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), len, |b, i| {
+                        let item = src.clone().field(1)?.index(i.clone())?;
+                        let item = held.hold(self.coerce_in(b, item, fr, esort, tr))?;
+                        b.assign(out.place().field(1)?.index(i)?, item)
+                    })
+                })?;
+                Ok(out.get())
+            }
+            (Rep::Seq(fe, fcap), Rep::Seq(te, tcap)) => {
+                let src = b.share("seq_src", val)?;
+                let len = b.share("len", src.clone().field(0)?)?;
+                if *fcap > *tcap {
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                }
+                let esort = match sort {
+                    Sort::Seq(e) => e.as_ref(),
+                    _ => &Sort::Dynamic,
+                };
+                let out = b.let_val("seq_dst", rep.zero(u)?)?;
+                b.assign(out.place().field(0)?, len.clone())?;
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), len, |b, i| {
+                        let item = src.clone().field(1)?.index(i.clone())?;
+                        let item = held.hold(self.coerce_in(b, item, fe, esort, te))?;
+                        b.assign(out.place().field(1)?.index(i)?, item)
+                    })
+                })?;
+                Ok(out.get())
+            }
+            (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
+                let src = b.share("seq_src", val)?;
+                self.guard_fail(b, src.clone().field(0)?.eq(u64v(ts.len() as u64))?, None)?;
+                let esort = match sort {
+                    Sort::Seq(e) => e.as_ref(),
+                    _ => &Sort::Dynamic,
+                };
+                let mut parts = Vec::with_capacity(ts.len());
+                for (i, tr) in ts.iter().enumerate() {
+                    let item = src.clone().field(1)?.index(u64v(i as u64))?;
+                    parts.push(self.coerce_in(b, item, fe, esort, tr)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Record(fs), Rep::Record(gs))
+                if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b) =>
+            {
+                let field_sorts = if let Sort::Record(map) = sort {
+                    Some(map)
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(fs.len());
+                for (i, ((name, fr), (_, gr))) in fs.iter().zip(gs).enumerate() {
+                    let fsort = field_sorts
+                        .and_then(|m| m.get(name))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, fr, fsort, gr)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
+                let elem_sorts = if let Sort::Tuple(xs) = sort {
+                    Some(xs.as_slice())
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, (fr, tr)) in rs.iter().zip(ts).enumerate() {
+                    let esort = elem_sorts
+                        .and_then(|xs| xs.get(i))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, fr, esort, tr)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Record(fs), Rep::Variants(rows)) => {
+                if let Some(i) = rows.iter().position(|row| row == from) {
+                    return Ok(Rep::variant(rows, i, val, u)?);
+                }
+                let Some(i) = rows.iter().position(|row| {
+                    matches!(row, Rep::Record(gs) if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b))
+                }) else {
+                    return self.l.no("unknown record shape");
+                };
+                let coerced = self.coerce_in(b, val, from, sort, &rows[i])?;
+                Ok(Rep::variant(rows, i, coerced, u)?)
+            }
+            (Rep::Tuple(rs), Rep::Seq(e, cap)) if rs.len() <= *cap as usize => {
+                let elem_sorts = if let Sort::Tuple(xs) = sort {
+                    Some(xs.as_slice())
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, r) in rs.iter().enumerate() {
+                    let esort = elem_sorts
+                        .and_then(|xs| xs.get(i))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, esort, e)?);
+                }
+                Ok(Rep::seq(e, *cap, parts, u)?)
+            }
+            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
+                let elem_sorts = if let Sort::Tuple(xs) = sort {
+                    Some(xs.as_slice())
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, r) in rs.iter().enumerate() {
+                    let esort = elem_sorts
+                        .and_then(|xs| xs.get(i))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, esort, e)?);
+                }
+                let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
+                self.graph_vals(parts, keys, *k, e)
+            }
+            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e)) => {
+                let field_sorts = if let Sort::Record(map) = sort {
+                    Some(map)
+                } else {
+                    None
+                };
+                let mut parts = Vec::with_capacity(fs.len());
+                for (i, (name, r)) in fs.iter().enumerate() {
+                    let fsort = field_sorts
+                        .and_then(|m| m.get(name))
+                        .unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, fsort, e)?);
+                }
+                let names = self.l.tree.names();
+                let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
+                self.graph_vals(parts, keys, *k, e)
+            }
+            _ => self.coerce(val, from, sort, rep),
+        }
+    }
+
     /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
     fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         match v {
@@ -1556,16 +1759,50 @@ impl<'m> Ctx<'m> {
     /// two computed at run time, a record and the alternatives it is one of meet as the
     /// alternatives, whichever side holds them
     fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
+        let meet = |ra: Rep, rb: Rep| match (ra, rb) {
+            (Rep::Record(_), rb @ Rep::Variants(_))
+            | (Rep::Members(..), rb @ Rep::Mask(_))
+            | (Rep::Tuple(_), rb @ Rep::Seq(..))
+            | (_, rb @ Rep::Handle) => rb,
+            (Rep::Members(re, rc), Rep::Members(le, lc)) => {
+                let elem = match (&*re, &*le) {
+                    (Rep::Tuple(_), Rep::Seq(..)) => le,
+                    _ => re,
+                };
+                Rep::Members(elem, rc.max(lc))
+            }
+            (ra, _) => ra,
+        };
         match (a, b) {
-            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
-                match (self.rep_of(a)?, self.rep_of(b)?) {
-                    (Rep::Record(_), rb @ Rep::Variants(_))
-                    | (Rep::Members(..), rb @ Rep::Mask(_)) => Ok(rb),
-                    (ra, _) => Ok(ra),
+            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => Ok(meet(self.rep_of(a)?, self.rep_of(b)?)),
+            (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
+                let (ra, rb) = (self.rep_of(a)?, self.rep_of(b)?);
+                match (&ra, &rb) {
+                    (Rep::Tuple(_), Rep::Seq(..))
+                    | (Rep::Record(_), Rep::Variants(_))
+                    | (Rep::Members(..), Rep::Mask(_)) => Ok(rb),
+                    (Rep::Members(re, rc), Rep::Members(le, lc))
+                        if matches!((&**re, &**le), (Rep::Tuple(_), Rep::Seq(..))) =>
+                    {
+                        Ok(Rep::Members(le.clone(), (*rc).max(*lc)))
+                    }
+                    _ => Ok(ra),
                 }
             }
-            (CoreVal::Dynamic(..), _) => self.rep_of(a),
-            (_, CoreVal::Dynamic(..)) => self.rep_of(b),
+            (CoreVal::Static(_), CoreVal::Dynamic(..)) => {
+                let (ra, rb) = (self.rep_of(b)?, self.rep_of(a)?);
+                match (&ra, &rb) {
+                    (Rep::Tuple(_), Rep::Seq(..))
+                    | (Rep::Record(_), Rep::Variants(_))
+                    | (Rep::Members(..), Rep::Mask(_)) => Ok(rb),
+                    (Rep::Members(re, rc), Rep::Members(le, lc))
+                        if matches!((&**re, &**le), (Rep::Tuple(_), Rep::Seq(..))) =>
+                    {
+                        Ok(Rep::Members(le.clone(), (*rc).max(*lc)))
+                    }
+                    _ => Ok(ra),
+                }
+            }
             _ => self.rep_of(a),
         }
     }
@@ -1780,7 +2017,7 @@ impl<'m> Ctx<'m> {
     fn expr(&self, b: &mut BlockBuilder<'_, '_>, e: &CoreExpr, rep: &Rep) -> LR<StagedVal> {
         let u = self.u();
         match e {
-            CoreExpr::Val(v) => self.operand(v, rep),
+            CoreExpr::Val(v) => self.operand_in(b, v, rep),
             CoreExpr::ReadVar(x) | CoreExpr::ReadPrime(x) => {
                 let state = match (e, &self.t) {
                     (CoreExpr::ReadPrime(_), Some(t)) => t,
@@ -1988,6 +2225,8 @@ impl<'m> Ctx<'m> {
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Apply, x, y) => self.apply(b, x, y, rep),
+            CoreExpr::Binary(CoreBinOp::Single, x, y) => self.single_fun(b, x, y, rep),
+            CoreExpr::Binary(CoreBinOp::Merge, x, y) => self.merge_fun(b, x, y, rep),
             CoreExpr::Binary(op, x, y) => self.binary(b, *op, x, y),
             CoreExpr::Select {
                 cond,
@@ -1995,8 +2234,8 @@ impl<'m> Ctx<'m> {
                 else_val,
             } => Ok(StagedVal::select(
                 self.boolean(cond)?,
-                self.operand(then_val, rep)?,
-                self.operand(else_val, rep)?,
+                self.operand_in(b, then_val, rep)?,
+                self.operand_in(b, else_val, rep)?,
             )?),
             CoreExpr::Set(s) => self.set(b, &s.source, rep),
             CoreExpr::First(domain) => {
@@ -2034,11 +2273,14 @@ impl<'m> Ctx<'m> {
                 Rep::Tuple(rs) if rs.len() == vs.len() => Ok(StagedVal::tuple(
                     vs.iter()
                         .zip(rs)
-                        .map(|(v, r)| self.operand(v, r))
+                        .map(|(v, r)| self.operand_in(b, v, r))
                         .collect::<LR<_>>()?,
                 )),
                 Rep::Seq(e, cap) if vs.len() <= *cap as usize => {
-                    let parts = vs.iter().map(|v| self.operand(v, e)).collect::<LR<_>>()?;
+                    let parts = vs
+                        .iter()
+                        .map(|v| self.operand_in(b, v, e))
+                        .collect::<LR<_>>()?;
                     Ok(Rep::seq(e, *cap, parts, u)?)
                 }
                 Rep::Handle
@@ -2061,7 +2303,7 @@ impl<'m> Ctx<'m> {
                         let Some((_, v)) = fs.iter().find(|(m, _)| m == n) else {
                             return self.l.no("a record built with other fields");
                         };
-                        parts.push(self.operand(v, r)?);
+                        parts.push(self.operand_in(b, v, r)?);
                     }
                     Ok(StagedVal::tuple(parts))
                 }
@@ -2087,9 +2329,11 @@ impl<'m> Ctx<'m> {
                     return bug("a key put into a function whose registers have no slot for it");
                 };
                 let j = j as u64;
-                let f = b.let_val("put", self.operand(base, rep)?)?;
+                let base_val = self.operand_in(b, base, rep)?;
+                let f = b.let_val("put", base_val)?;
                 let keys = f.get().field(0)?.bit_or(u64v(1 << j))?;
-                b.assign(f.place().field(1)?.index(u64v(j))?, self.operand(value, r)?)?;
+                let val = self.operand_in(b, value, r)?;
+                b.assign(f.place().field(1)?.index(u64v(j))?, val)?;
                 b.assign(f.place().field(0)?, keys)?;
                 Ok(f.get())
             }
@@ -2300,10 +2544,13 @@ impl<'m> Ctx<'m> {
         x: &CoreVal,
     ) -> LR<()> {
         match rep {
-            Rep::Members(e, _) => return self.insert(b, out, rep, self.operand(x, e)?),
+            Rep::Members(e, _) => {
+                let item = self.operand_in(b, x, e)?;
+                return self.insert(b, out, rep, item);
+            }
             // a set held whole is gathered in the buffer `out` names
             Rep::Handle => {
-                let x = self.operand(x, rep)?;
+                let x = self.operand_in(b, x, rep)?;
                 return Ok(b.arena_stmt(ArenaFn::VecPush, vec![out.get(), x])?);
             }
             Rep::Bool
@@ -2431,8 +2678,10 @@ impl<'m> Ctx<'m> {
                 }
             }
             SetSource::Combine(op, x, y) => {
-                let left = b.let_val("left", self.operand(x, rep)?)?;
-                let right = b.let_val("right", self.operand(y, rep)?)?;
+                let lv = self.operand_in(b, x, rep)?;
+                let left = b.let_val("left", lv)?;
+                let rv = self.operand_in(b, y, rep)?;
+                let right = b.let_val("right", rv)?;
                 match op {
                     SetOp::Union => {
                         b.assign_local(&out, left.get())?;
@@ -2585,7 +2834,7 @@ impl<'m> Ctx<'m> {
                         .flatten()
                         .try_fold(same, StagedVal::and)?
                 } else {
-                    let (left, right) = (self.operand(x, &r)?, self.operand(y, &r)?);
+                    let (left, right) = (self.operand_in(b, x, &r)?, self.operand_in(b, y, &r)?);
                     eq(b, &r, &left, &right, self.u())?
                 };
                 if op == O::Eq {
@@ -2650,8 +2899,9 @@ impl<'m> Ctx<'m> {
                     return Ok(mask::has(&r, self.operand(y, &r)?, &at)?);
                 }
                 if let Rep::Members(e, _) = &r {
-                    let item = self.operand(x, e)?;
-                    let set = b.let_val("haystack", self.operand(y, &r)?)?;
+                    let item = self.operand_in(b, x, e)?;
+                    let sv = self.operand_in(b, y, &r)?;
+                    let set = b.let_val("haystack", sv)?;
                     return self.contains(b, &set, &item, e);
                 }
                 if !matches!(r, Rep::Set(_) | Rep::Mask(_)) {
@@ -2670,8 +2920,10 @@ impl<'m> Ctx<'m> {
             O::SubsetEq => {
                 let r = self.pair_rep(x, y)?;
                 if let Rep::Members(e, _) = &r {
-                    let left = b.let_val("left", self.operand(x, &r)?)?;
-                    let right = b.let_val("right", self.operand(y, &r)?)?;
+                    let lv = self.operand_in(b, x, &r)?;
+                    let left = b.let_val("left", lv)?;
+                    let rv = self.operand_in(b, y, &r)?;
+                    let right = b.let_val("right", rv)?;
                     let ok = b.let_val("subset", StagedVal::bool(true))?;
                     carry(|held| {
                         b.for_range_val("i", u64v(0), left.get().field(0)?, |b, i| {
@@ -2703,7 +2955,7 @@ impl<'m> Ctx<'m> {
             }
             O::And => Ok(self.boolean(x)?.and(self.boolean(y)?)?),
             O::Or => Ok(self.boolean(x)?.or(self.boolean(y)?)?),
-            O::Apply | O::Pow | O::Range | O::Append | O::Concat => {
+            O::Apply | O::Pow | O::Range | O::Append | O::Concat | O::Single | O::Merge => {
                 self.l.no(format!("{op:?} of values computed at run time"))
             }
         }
@@ -2885,7 +3137,8 @@ impl<'m> Ctx<'m> {
         value: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
-        let fv = b.share("base", self.operand(base, rep)?)?;
+        let base_val = self.operand_in(b, base, rep)?;
+        let fv = b.share("base", base_val)?;
         match rep {
             Rep::Fun(kind, r) => {
                 if self.u().keys(*kind).is_empty() {
@@ -2902,7 +3155,7 @@ impl<'m> Ctx<'m> {
                         .bit_and(u64v(1))?
                         .ne(u64v(0))?,
                 )?;
-                let v = self.operand(value, r)?;
+                let v = self.operand_in(b, value, r)?;
                 b.if_then(present, |b| b.assign(f.place().field(1)?.index(idx)?, v))?;
                 Ok(f.get())
             }
@@ -3061,11 +3314,13 @@ impl Ctx<'_> {
         let Rep::Seq(e, cap) = rep else {
             return self.l.no("Append in another form");
         };
-        let s = b.let_val("app", self.operand(x, rep)?)?;
+        let sv = self.operand_in(b, x, rep)?;
+        let s = b.let_val("app", sv)?;
         let n = b.share("len", s.get().field(0)?)?;
         self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None)?;
         if *cap > 0 {
-            b.assign(s.place().field(1)?.index(n.clone())?, self.operand(y, e)?)?;
+            let yv = self.operand_in(b, y, e)?;
+            b.assign(s.place().field(1)?.index(n.clone())?, yv)?;
         }
         b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?;
         Ok(s.get())
@@ -3083,8 +3338,10 @@ impl Ctx<'_> {
         let Rep::Seq(_, cap) = rep else {
             return self.l.no("\\o in another form");
         };
-        let out = b.let_val("cat", self.operand(x, rep)?)?;
-        let right = b.let_val("cat_r", self.operand(y, rep)?)?;
+        let lv = self.operand_in(b, x, rep)?;
+        let out = b.let_val("cat", lv)?;
+        let rv = self.operand_in(b, y, rep)?;
+        let right = b.let_val("cat_r", rv)?;
         let m = b.share("len", out.get().field(0)?)?;
         let n = b.share("more", right.get().field(0)?)?;
         let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
@@ -3096,6 +3353,65 @@ impl Ctx<'_> {
             })?;
         }
         b.assign(out.place().field(0)?, total)?;
+        Ok(out.get())
+    }
+
+    /// `k :> v`: a single-entry function over `rep`, stopping if `k` falls outside the key universe
+    fn single_fun(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        k: &CoreVal,
+        v: &CoreVal,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let Rep::Fun(keys, r) = rep else {
+            return self.l.no(":> in another form");
+        };
+        let u = self.u();
+        let (found, idx) = self.key_position(b, k, *keys)?;
+        self.guard_fail(b, found, None)?;
+        let out = b.let_val("single", rep.zero(u)?)?;
+        if !u.keys(*keys).is_empty() {
+            let idx = b.share("index", idx)?;
+            let val = self.operand_in(b, v, r)?;
+            b.assign(out.place().field(1)?.index(idx.clone())?, val)?;
+            b.assign(out.place().field(0)?, u64v(1).shift_left(idx)?)?;
+        }
+        Ok(out.get())
+    }
+
+    /// `f @@ g`: merge two functions over `rep`, with `f` taking precedence on shared keys
+    fn merge_fun(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        f: &CoreVal,
+        g: &CoreVal,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let Rep::Fun(keys, _) = rep else {
+            return self.l.no("@@ in another form");
+        };
+        let n = self.u().keys(*keys).len();
+        let lv = self.operand_in(b, f, rep)?;
+        let fv = b.share("left", lv)?;
+        let rv = self.operand_in(b, g, rep)?;
+        let out = b.let_val("merge", rv)?;
+        let fmask = b.share("fmask", fv.clone().field(0)?)?;
+        if n > 0 {
+            b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
+                let has = fmask
+                    .clone()
+                    .shift_right(i.clone())?
+                    .bit_and(u64v(1))?
+                    .ne(u64v(0))?;
+                b.if_then(has, |b| {
+                    let v = fv.clone().field(1)?.index(i.clone())?;
+                    b.assign(out.place().field(1)?.index(i)?, v)
+                })
+            })?;
+        }
+        let merged = fmask.bit_or(out.get().field(0)?)?;
+        b.assign(out.place().field(0)?, merged)?;
         Ok(out.get())
     }
 }

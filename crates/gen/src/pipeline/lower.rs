@@ -71,7 +71,7 @@ pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::{
-    Action, CoreProgram, CoreVal, Effect, End, InitAction, Slot, Stmt, VerifiedCore,
+    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore,
     each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
 };
 use super::types::{
@@ -113,20 +113,6 @@ pub(super) fn lower_under(
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
     let request = core.layout().input().request;
-    // the packed invariant result carries no exception class. A deferred constant
-    // error must be raised on the first checked state, not reported at compile time
-    if request.purpose() == ModelPurpose::VerdictReady
-        && let Some(inv) = core.program().invariants.iter().find(|inv| {
-            matches!(inv.body.end, End::Raise(site)
-                if !core.program().sites[site.0 as usize].fault().is_encoding_limit())
-        })
-    {
-        return Err(unsupported(format!(
-            "invariant {} always raises an evaluation error the compiled search cannot classify",
-            inv.name
-        ))
-        .into());
-    }
     let (optimized, decoder, weight) = match optimized(core, Repeats::InPlace, control) {
         Ok(made @ (_, _, weight)) if !weight.light() => {
             match optimized(core, Repeats::Called, control) {
