@@ -897,3 +897,69 @@ Inv == IF x = 1 THEN [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE][TRUE] ELSE x +
     assert_dfid("LazyReplay", tla, cfg, 3, DfidStop::Invariant(255));
     assert_dfid("LazyReplay", tla, cfg, 2, DfidStop::Invariant(76));
 }
+
+/// An expanded nested `LET I == INSTANCE Mid` appends `I!J!Val` after `I!Arg` in the same
+/// `LET` frame; `ActionHost::level` must still see `I!J!Val` so `I!Arg` levels `State` and
+/// `Step(I!Arg)` stays one TLC action. TLC 2026.11.28 `-workers 1`: `-dfid 3` exits 255
+/// (1 generated, 1 distinct); clean BFS exits 12 with trace action `Step` (2 generated, 2 distinct)
+#[test]
+fn nested_let_instance_argument_keeps_state_level() {
+    let leaf = "---- MODULE Leaf ----\nVARIABLE y\nVal == y\n====\n";
+    let mid = "---- MODULE Mid ----\nVARIABLE y\nJ == INSTANCE Leaf\nArg == IF TRUE THEN 0 ELSE J!Val\n====\n";
+    let dfid_tla = "---- MODULE NestedLetInst ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+A1 == x' = 1
+A2 == x' = <<1>>[x + 2]
+Step(p) == A1 \\/ A2
+Next == LET I == INSTANCE Mid WITH y <- x IN Step(I!Arg)
+Inv == x # 1
+====
+";
+    let bfs_tla = "---- MODULE NestedLetInstBfs ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A1 == x' = 1
+A2 == x' = 2
+Step(p) == A1 \\/ A2
+Next == LET I == INSTANCE Mid WITH y <- x IN Step(I!Arg)
+Inv == x # 1
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("Leaf.tla"), leaf).expect("write Leaf.tla");
+    std::fs::write(dir.path().join("Mid.tla"), mid).expect("write Mid.tla");
+    let (p_dfid, f_dfid) = write_spec(dir.path(), "NestedLetInst", dfid_tla, cfg);
+    let (p_bfs, f_bfs) = write_spec(dir.path(), "NestedLetInstBfs", bfs_tla, cfg);
+
+    let dfid_extra = ["--dfid".to_string(), "3".to_string()];
+    for backend in DFID {
+        let at = format!("NestedLetInst --dfid 3 on {backend}");
+        let (code, v) = check(&p_dfid, &f_dfid, backend, &dfid_extra);
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+        } else {
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(xs(&v), [0], "{at}: {v}");
+            assert_eq!(v["stats"]["generated"], 1, "{at}: {v}");
+            assert_eq!(v["stats"]["distinct"], 1, "{at}: {v}");
+        }
+    }
+
+    for backend in DFID {
+        let at = format!("NestedLetInstBfs on {backend}");
+        let (code, v) = check(&p_bfs, &f_bfs, backend, &[]);
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["result"], "violation", "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        assert_eq!(v["trace"][1]["action"], "Step", "{at}: {v}");
+    }
+}

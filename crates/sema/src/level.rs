@@ -744,6 +744,11 @@ fn key(a: &Ast) -> usize {
 fn let_def_visible(defs: &[Arc<Def>], limit: usize, i: usize) -> bool {
     i < limit
         || defs[i].in_recursive
+        || defs[i].origin.is_some()
+        || !matches!(
+            defs[i].instance,
+            warpspec_syntax::lower::InstanceRole::Plain
+        )
         || (i == limit && defs[i].name.ends_with(warpspec_syntax::lower::FUNCTION_APP))
 }
 
@@ -1757,6 +1762,56 @@ mod tests {
                 )
             ),
             (Level::Constant, Level::State)
+        );
+        // expanded nested LET INSTANCE copies (with origin or non-Plain InstanceRole) are
+        // appended after the enclosing module's definitions, so earlier defs must see them
+        let inst_arg = Arc::new(Def {
+            name: "I!Arg".into(),
+            params: vec![],
+            op_arity: vec![],
+            body: Ast::If(
+                Box::new(Ast::Bool(true)),
+                Box::new(Ast::Num(0)),
+                Box::new(id("I!J!Val")),
+            ),
+            in_recursive: false,
+            origin: Some(("Mid".into(), "Arg".into())),
+            instance: warpspec_syntax::lower::InstanceRole::Plain,
+        });
+        let nested_val_origin = Arc::new(Def {
+            name: "I!J!Val".into(),
+            params: vec![],
+            op_arity: vec![],
+            body: id("x"),
+            in_recursive: false,
+            origin: Some(("Leaf".into(), "Val".into())),
+            instance: warpspec_syntax::lower::InstanceRole::Plain,
+        });
+        let nested_val_sub = Arc::new(Def {
+            name: "I!J!Val".into(),
+            params: vec![],
+            op_arity: vec![],
+            body: id("x"),
+            in_recursive: false,
+            origin: None,
+            instance: warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
+        });
+        assert_eq!(
+            both(
+                &m_x,
+                Ast::Let(
+                    vec![inst_arg.clone(), nested_val_origin],
+                    Box::new(id("I!Arg"))
+                )
+            ),
+            (Level::State, Level::State)
+        );
+        assert_eq!(
+            both(
+                &m_x,
+                Ast::Let(vec![inst_arg, nested_val_sub], Box::new(id("I!Arg")))
+            ),
+            (Level::State, Level::State)
         );
     }
 

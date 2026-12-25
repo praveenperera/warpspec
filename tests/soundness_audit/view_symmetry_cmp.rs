@@ -429,15 +429,16 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
             }
             assert_eq!(report["prints"], serde_json::json!([]), "{at}");
         } else {
-            if ran == "auto-cold" {
-                let actual = report["cpu_backend"].as_str().unwrap_or("");
-                assert!(
-                    matches!(actual, "interp" | "jit"),
-                    "{at}: unexpected auto-cold backend {actual}"
-                );
+            let expected_ran = if ran == "auto-cold" {
+                if matches!(tier0, Tlc::Unsupported) {
+                    "jit"
+                } else {
+                    "interp"
+                }
             } else {
-                assert_eq!(report["cpu_backend"], ran, "{at}");
-            }
+                ran
+            };
+            assert_eq!(report["cpu_backend"], expected_ran, "{at}");
             match expected {
                 Tlc::Violated(..) => assert_eq!(counts(&report), (2, 3, 2), "{at}"),
                 Tlc::InitEvaluation => assert_eq!(counts(&report), (0, 1, 1), "{at}"),
