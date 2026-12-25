@@ -48,6 +48,12 @@ fn answer_or_declined(
     }
 }
 
+/// Asserts the default check reaches `want`, TLC's verdict, on a model whose answer turns on
+/// how TLC holds a value, which a compiled search never says and so declines
+fn assert_left_to_interpreter(what: &str, tla: &str, cfg: &str, want: Verdict) {
+    assert_verdict_past(what, tla, cfg, &[], Verdict::Refused, want);
+}
+
 /// Asserts as [`verify`] does, where the forced compiled backends decline for `why`
 fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
     let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC, {body}\n====\n");
@@ -293,14 +299,15 @@ Inv == {inv}
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for lookup in [
-        "(IF x = 0 THEN Bad ELSE Good)[<<1>>]",
-        "(IF x = 0 THEN <<Bad>> ELSE <<Good>>)[1][<<1>>]",
-        r"[i \in {0, 1} |-> IF i = 0 THEN Bad ELSE Good][x][<<1>>]",
+        "(IF x = 1 THEN Bad ELSE Good)[<<1>>]",
+        "(IF x = 1 THEN <<Bad>> ELSE <<Good>>)[1][<<1>>]",
+        r"[i \in {0, 1} |-> IF i = 1 THEN Bad ELSE Good][x][<<1>>]",
     ] {
-        // only the state that selects Bad fails
-        for (skip, verdict) in [(0, Verdict::Ok(2, 4)), (1, Verdict::Error(75))] {
+        // only the state that selects Bad fails, which Init gives last: after one it gave
+        // earlier, TLC's totals turn on where it built the function
+        for (skip, verdict) in [(1, Verdict::Ok(2, 4)), (0, Verdict::Error(75))] {
             let inv = format!("x = {skip} \\/ {lookup} = 0");
-            assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+            assert_left_to_interpreter(&inv, &module(&inv), cfg, verdict);
         }
     }
 }
@@ -366,15 +373,15 @@ Inv == {inv}
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let pick = r"(CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {Good}) : TRUE)[<<1>>] = 0";
-    let every = r"\A f \in (IF x = 0 THEN {Bad} ELSE {Good}) : f[<<1>>] = 0";
+    let pick = r"(CHOOSE f \in (IF x = 1 THEN {Bad} ELSE {Good}) : TRUE)[<<1>>] = 0";
+    let every = r"\A f \in (IF x = 1 THEN {Bad} ELSE {Good}) : f[<<1>>] = 0";
     for (inv, verdict) in [
-        (format!("x = 1 => {pick}"), Verdict::Ok(2, 4)),
-        (format!("x = 0 => {pick}"), Verdict::Error(75)),
-        (format!("x = 1 => {every}"), Verdict::Ok(2, 4)),
-        (format!("x = 0 => {every}"), Verdict::Error(75)),
+        (format!("x = 0 => {pick}"), Verdict::Ok(2, 4)),
+        (format!("x = 1 => {pick}"), Verdict::Error(75)),
+        (format!("x = 0 => {every}"), Verdict::Ok(2, 4)),
+        (format!("x = 1 => {every}"), Verdict::Error(75)),
     ] {
-        assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+        assert_left_to_interpreter(&inv, &module(&inv), cfg, verdict);
     }
 }
 
@@ -401,37 +408,45 @@ Inv == {inv}
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for (inv, verdict) in [
         (
-            r"x = 0 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
+            r"x = 1 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
             Verdict::Error(75),
         ),
         (
-            r"x = 0 => \A f \in {Bad} : f[<<1>>] = z",
+            r"x = 1 => \A f \in {Bad} : f[<<1>>] = z",
             Verdict::Error(75),
         ),
         (
-            r"x = 1 \/ (CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
+            r"x = 0 \/ (CHOOSE f \in (IF x = 1 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
             Verdict::Error(75),
         ),
         (r"x = 0 => Good[<<1>>] = z", Verdict::Ok(2, 4)),
     ] {
-        assert_verdict(inv, &module(inv), cfg, &[], verdict);
+        assert_left_to_interpreter(inv, &module(inv), cfg, verdict);
     }
     // the arms differ in how TLC holds them, so the generator selects between whole values,
     // which it cannot list here
-    for inv in [
-        r"Append(<<0>>, IF x = 0 THEN Good ELSE Bad)[2][<<1>>] = 0",
-        r"Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0",
-        r"[<<0, 0>> EXCEPT ![2] = IF x = 0 THEN Good ELSE Bad][2][<<1>>] = 0",
-        r"(<<0>> \o <<IF x = 0 THEN Good ELSE Bad>>)[2][<<1>>] = 0",
-    ] {
-        assert_verdict_past(
-            inv,
-            &module(inv),
-            cfg,
-            &[],
+    let raises = Verdict::Error(75);
+    for (inv, tier0) in [
+        (
+            r"Append(<<0>>, IF x = 0 THEN Good ELSE Bad)[2][<<1>>] = 0",
+            raises,
+        ),
+        // Init gives another state after the one that fails, and whether TLC counts it turns
+        // on where TLC built the function
+        (
+            r"Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0",
             Verdict::Refused,
-            Verdict::Error(75),
-        );
+        ),
+        (
+            r"[<<0, 0>> EXCEPT ![2] = IF x = 0 THEN Good ELSE Bad][2][<<1>>] = 0",
+            raises,
+        ),
+        (
+            r"(<<0>> \o <<IF x = 0 THEN Good ELSE Bad>>)[2][<<1>>] = 0",
+            raises,
+        ),
+    ] {
+        assert_left_to_interpreter(inv, &module(inv), cfg, tier0);
     }
 }
 

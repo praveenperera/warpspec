@@ -8,7 +8,7 @@ use tempfile::tempdir;
 
 use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 
 const SPEC: &str = r##"---- MODULE SparseHostile ----
 \* sp_build_9_9(x, y) sp_keep_8(z) sp_build_999999_1( */ // r#"x"# "# 'a' '\''
@@ -155,6 +155,16 @@ Inv == x[""] = 1
             );
         }
     }
+}
+
+/// Whether the compiled backend `b`, asked for by name, declined the model with no part of an
+/// answer, as it may where TLC's Java decides the order of strings
+fn declined(b: &str, code: Option<i32>, v: &Value) -> bool {
+    let left = matches!(b, "jit" | "rustc") && v["result"] == "stopped";
+    if left {
+        assert_report(b, code, v.clone(), &Tlc::Unsupported);
+    }
+    left
 }
 
 fn assert_record_refusal(at: &str, code: Option<i32>, v: &Value) {
@@ -1003,6 +1013,9 @@ fn environment_names_precede_computed_strings() {
                 .output()
                 .unwrap();
             let v = json(&out);
+            if declined(b, out.status.code(), &v) {
+                continue;
+            }
             assert_eq!(v["prints"], prints, "{defs} {b}: {v}");
             assert_eq!(out.status.code(), Some(0), "{init} {b}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{init} {b}: {v}");
@@ -1064,6 +1077,9 @@ fn unknown_environment_order_allows_independent_io_utils_calls() {
                 .output()
                 .unwrap();
             let v = json(&out);
+            if declined(b, out.status.code(), &v) {
+                continue;
+            }
             assert_eq!(out.status.code(), Some(exit), "{defs} {init} {b}: {v}");
             assert_eq!(v["prints"], json!([]), "{b}: {v}");
             if exit == 1 {
