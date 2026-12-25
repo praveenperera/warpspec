@@ -12,7 +12,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget, EffectGrant};
-use warpspec_interp::{Options, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_interp::{Options, PackedModel, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{Dialect, wire};
 
 pub(crate) fn run(mut args: Gen) -> Result<()> {
@@ -33,10 +33,20 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         seq_cap_room: args.seq_cap_room,
         ..CompileOptions::default()
     };
-    let sources = cache::key::Sources::read(&args.spec, &args.cfg, &options)?;
+    // spool non-rereadable cfg inputs (such as /dev/stdin pipes or redirected fds on macOS)
+    // once so both source hashing and startup read the exact same cfg bytes
+    let (_spooled_cfg, cfg_path) = if cache::key::is_rereadable(&args.cfg) {
+        (None, args.cfg.clone())
+    } else {
+        let mut temp = NamedTempFile::new()?;
+        temp.write_all(&fs::read(&args.cfg)?)?;
+        let path = temp.path().to_path_buf();
+        (Some(temp), path)
+    };
+    let sources = cache::key::Sources::read(&args.spec, &cfg_path, &options)?;
     let snap = startup(
         &args.spec,
-        &args.cfg,
+        &cfg_path,
         RunConfig::recorded(options, Default::default()),
         |outcome| {
             let StartupOutcome::Ready(ready) = outcome else {
@@ -138,7 +148,12 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                 .fold(0u64, |n, f| n.saturating_add(f.locals.len() as u64));
             ensure!(temps <= limit, "generated temporaries exceed --max-temps");
         }
-        let key = sources.key(&input, flags, &package)?;
+        ensure!(
+            package.startup() == input.identity,
+            "cache input does not identify the verdict package"
+        );
+        let code_key = sources.input_key(&input, flags)?;
+        let package_key = cache::key::package_key(&code_key, &package);
         let rust = if targets.contains(&Target::Rust) {
             warpspec_lir::emit_runner(
                 m,
@@ -153,7 +168,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
             String::new()
         };
         for t in targets {
-            let (ext, bytes) = match t {
+            let (ext, bytes, target_key) = match t {
                 Target::Rust => {
                     ensure!(
                         !args.max_code_mb.is_some_and(
@@ -161,11 +176,13 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                         ),
                         "generated Rust exceeds --max-code-mb"
                     );
-                    ("rs", rust.as_bytes().to_vec())
+                    ("rs", rust.as_bytes().to_vec(), &package_key)
                 }
-                Target::Lir | Target::GpuLir => {
-                    ("gpu.lir", wire::to_string(m.module(), &rust)?.into_bytes())
-                }
+                Target::Lir | Target::GpuLir => (
+                    "gpu.lir",
+                    wire::to_string(m.module(), &rust)?.into_bytes(),
+                    &package_key,
+                ),
                 Target::Msl | Target::Cuda => {
                     let (ext, dialect) = if t == Target::Msl {
                         ("metal", Dialect::Msl)
@@ -180,13 +197,15 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                         warpspec_lir::emit(&module, dialect)
                             .map_err(|e| eyre!("{e:?}"))?
                             .into_bytes(),
+                        &package_key,
                     )
                 }
                 Target::Wscode => (
                     "wscode",
-                    cache::image(&pinned, &root, &key, m, cache::Limits::environment()?)?
-                        .encode(key.bytes())
+                    cache::image(&pinned, &root, &code_key, m, cache::Limits::environment()?)?
+                        .encode(code_key.bytes())
                         .map_err(|e| eyre!(e))?,
+                    &code_key,
                 ),
             };
             if discard && !explicit.contains_key(&t) {
@@ -205,7 +224,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                 "duplicate output {}",
                 path.display()
             );
-            files.push((path, t, bytes, key.to_string()));
+            files.push((path, t, bytes, target_key.to_string()));
         }
     }
     // stage every output before replacing any destination, with the manifest last

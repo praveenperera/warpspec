@@ -23,7 +23,10 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
-    EffectGrant, lower::LowerError, types::GenerationLimit,
+    EffectGrant,
+    control::{ControlledError, Halt},
+    lower::LowerError,
+    types::GenerationLimit,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -146,12 +149,14 @@ impl Plan {
 
     /// Whether an effect-free run of the interpreter beside this check can answer in its
     /// place: a breadth-first search with no file of the command's own to write, on storage
-    /// the interpreter has
+    /// the interpreter has, and with no user-requested compile budget that must stop the check
     fn probed(&self, r: &Request) -> bool {
         matches!(r.mode, Mode::Bfs)
             && self.graph.is_none()
             && r.dumps.traces().next().is_none()
             && self.needs_compiled().is_none()
+            && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
+            && r.compile.max_code_bytes.is_none()
     }
 }
 
@@ -320,7 +325,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         return gpu_report::run(r, &plan, output);
     }
     if r.features.build_only {
-        return match crate::cache::Store::for_check(&r, &pinned) {
+        return match crate::cache::Store::for_check(
+            &r,
+            crate::cache::SourceDigest::ReadNow,
+            &pinned,
+        ) {
             Ok(store) => build::run(r, &plan, store.as_ref(), output),
             Err(e) => output.stop(Stop::Fault(e.to_string())),
         };
@@ -366,7 +375,23 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     if plan.depth.is_some() {
         r.options.workers = 1;
     }
-    let cache = match crate::cache::Store::for_check(&r, &pinned) {
+    // snapshot the pre-startup source digest at most once and share it between the cache and
+    // tier 0's probe; --cpu-backend interp and disabled caches never parse sources up front
+    let cache_wants_digest = crate::cache::Store::wants_digest(&r);
+    let probed = !matches!(r.mode, Mode::Walk(_)) && plan.probed(&r);
+    let probe_wants_digest = tier0::Race::wants_probe(&r, probed);
+    let initial_digest = (cache_wants_digest || probe_wants_digest)
+        .then(|| {
+            crate::cache::key::Sources::read_rereadable(&r.spec, &r.cfg, &r.options)
+                .ok()
+                .map(|sources| sources.digest())
+        })
+        .flatten();
+    let cache = match crate::cache::Store::for_check(
+        &r,
+        crate::cache::SourceDigest::Known(cache_wants_digest.then_some(initial_digest).flatten()),
+        &pinned,
+    ) {
         Ok(cache) => cache,
         Err(e) => return output.stop(Stop::Fault(e.to_string())),
     };
@@ -384,7 +409,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         );
     }
     // tier 0's probe, if any, starts before the check's own run loads the spec
-    let mut race = tier0::Race::begin(&r, plan.probed(&r), &effects);
+    let mut race = tier0::Race::begin(&r, probed, initial_digest, &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
@@ -443,9 +468,24 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     race.give_up();
                     return interpret(ready, &plan, None, &mut output);
                 }
+                let compile_deadline = matches!(
+                    r.backend,
+                    Backend::Automatic { cpu: Cpu::Auto, .. } | Backend::Cpu(Cpu::Auto)
+                )
+                .then(|| {
+                    (matches!(r.mode, Mode::Bfs)
+                        && plan.needs_compiled().is_none()
+                        && race.is_running())
+                    .then(|| tier0::compile_ceiling(&|key| std::env::var_os(key)))
+                    .flatten()
+                    .map(|ceiling| Instant::now() + ceiling)
+                })
+                .flatten();
                 let engines = Engines {
                     cache: cache.as_ref(),
                     tier0: &mut race,
+                    compile_deadline,
+                    cpu_key: CacheKey::Uncomputed,
                 };
                 if plan.storage.checkpoint.active() {
                     let cpu = match r.backend {
@@ -488,12 +528,28 @@ pub(crate) mod eligibility;
 #[path = "tier0.rs"]
 pub(crate) mod tier0;
 
-/// What the CPU engines of one check share: its code cache and tier 0's probe
+/// Whether the CPU pre-compile cache key has already been computed during GPU dispatch
+pub(crate) enum CacheKey<'a> {
+    /// Not yet computed; `execute` computes it once if needed
+    Uncomputed,
+    /// Already computed (possibly `None` if sources changed or cache disabled)
+    Computed(Option<crate::cache::InputKey<'a>>),
+}
+
+/// What the CPU engines of one check share: its code cache, tier 0's probe, any shared
+/// compile-time deadline across GPU and CPU compilation, and any precomputed CPU cache key
 pub(crate) struct Engines<'a> {
     pub(crate) cache: Option<&'a crate::cache::Store>,
     pub(crate) tier0: &'a mut tier0::Race,
+    pub(crate) compile_deadline: Option<Instant>,
+    pub(crate) cpu_key: CacheKey<'a>,
 }
 
+/// Fallback reason when automatic compilation hits an explicit `WARPSPEC_COMPILE_MAX_MS`
+/// ceiling while tier 0 is still running
+const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
+
+#[derive(Clone)]
 pub(crate) enum Path {
     Device(crate::device::Backend, String),
     Compiled(Engine),
@@ -632,6 +688,32 @@ fn initial_only(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
+/// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline during GPU compilation: waits for
+/// the already-running tier-0 probe to finish without cancelling it at the first progress
+/// report, falls back to the interpreter when the probe ended on effects or changed sources,
+/// and retries CPU compilation with no deadline when the probe stopped out of reach
+fn deadline_from_gpu(
+    ready: ReadyRun<'_, LiveEffects>,
+    plan: &Plan,
+    opts: CompileOptions,
+    mut engines: Engines<'_>,
+    output: &mut report::Output,
+) -> Result<report::Completion, Stop> {
+    match engines
+        .tier0
+        .wait_after_deadline(COMPILE_DEADLINE_REASON, output)
+    {
+        tier0::DeadlineOutcome::Settled(settled) => settled,
+        tier0::DeadlineOutcome::FallbackToInterp => {
+            interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output)
+        }
+        tier0::DeadlineOutcome::RetryCompiled => {
+            engines.compile_deadline = None;
+            execute(ready, Cpu::Auto, plan, opts, engines, output)
+        }
+    }
+}
+
 fn execute(
     ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
@@ -640,7 +722,12 @@ fn execute(
     engines: Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let Engines { cache, tier0 } = engines;
+    let Engines {
+        cache,
+        tier0,
+        compile_deadline,
+        cpu_key,
+    } = engines;
     let policy = match cpu {
         Cpu::Interp => return interpret(ready, plan, None, output),
         // a compiled search hands its whole graph over once it ends, which costs memory for
@@ -683,10 +770,64 @@ fn execute(
         Ok(i) => i,
         Err(e) => return fallback(ready, e.to_string(), tier0, output),
     };
-    let generating = Instant::now();
-    let mut package = match pipeline::compile(&input, opts) {
+    let engine = match policy {
+        Policy::PreferJit => Engine::Jit,
+        Policy::Require(engine) => engine,
+    };
+    let wants_cache_key = cache.is_some_and(|store| match engine {
+        Engine::Jit => store.keeps_images(),
+        Engine::Rustc => store.keeps_runners(),
+    });
+    let cache_key = match cpu_key {
+        CacheKey::Computed(key) => key,
+        CacheKey::Uncomputed if wants_cache_key => {
+            cache.and_then(|store| store.input_key(&input, opts))
+        }
+        CacheKey::Uncomputed => None,
+    };
+    // a validated warm JIT cache entry skips racing tier 0 and runs the cached image directly
+    if matches!(engine, Engine::Jit)
+        && tier0.is_running()
+        && cache_key
+            .as_ref()
+            .is_some_and(crate::cache::InputKey::has_cached_image)
+    {
+        tier0.give_up();
+    }
+    let deadline = (policy.permits_fallback() && plan.needs_compiled().is_none())
+        .then_some(compile_deadline)
+        .flatten();
+    let mut generating = Instant::now();
+    let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
+    let mut compiled = pipeline::compile_under(&input, opts, &watch);
+    if let Some(settled) = watch.into_settled() {
+        return settled;
+    }
+    if matches!(compiled, Err(ControlledError::Halted(Halt::Deadline))) {
+        match tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
+            tier0::DeadlineOutcome::Settled(settled) => return settled,
+            tier0::DeadlineOutcome::FallbackToInterp => {
+                return interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output);
+            }
+            tier0::DeadlineOutcome::RetryCompiled => {
+                generating = Instant::now();
+                compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
+            }
+        }
+    }
+    let mut package = match compiled {
         Ok(p) => p,
-        Err(error) => match lower_decline(error)? {
+        Err(ControlledError::Halted(Halt::Answered)) => {
+            return Err(Stop::Fault(
+                "compilation halted as answered without a tier-0 answer".into(),
+            ));
+        }
+        Err(ControlledError::Halted(Halt::Deadline)) => {
+            return Err(Stop::Fault(
+                "compilation halted on a deadline after deadline handling".into(),
+            ));
+        }
+        Err(ControlledError::Lower(error)) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
             DeclineReason::InitialEvaluation => {
                 if let Some(why) = plan.needs_compiled() {
@@ -753,11 +894,7 @@ fn execute(
             .map_err(|e| Stop::Unsupported(e.to_string()))?,
         None => request,
     };
-    let engine = match policy {
-        Policy::PreferJit => Engine::Jit,
-        Policy::Require(engine) => engine,
-    };
-    let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
+    let keyed = cache_key.and_then(|key| key.bind(&input, &package));
     // a warm check searches at once; a cold one first gives tier 0 its head start
     let warm = match engine {
         Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),

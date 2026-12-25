@@ -1796,3 +1796,510 @@ fn trace_permissions_are_checked_in_the_postcondition() {
         }
     }
 }
+
+#[test]
+fn compile_deadline_falls_back_to_running_probe_and_forced_jit_ignores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    // 20,001 states keep the tier-0 probe running past 1 ms while the 250-way disjunction keeps
+    // compilation running past 1 ms so the compile ceiling fires deterministically
+    fs::write(
+        dir.path().join("SlowCompile.tla"),
+        r#"---- MODULE SlowCompile ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("SlowCompile.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let auto = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "SlowCompile.tla", "--json", "--cache-dir"])
+            .arg(&cache)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_TIER0_MAX_MS"),
+        0,
+    );
+    assert_eq!(auto["result"], "ok", "{auto}");
+    assert_eq!(auto["cpu_backend"], "interp", "{auto}");
+    assert_eq!(auto["stats"]["distinct"], 20_001, "{auto}");
+    assert_eq!(auto["stats"]["generated"], 20_001, "{auto}");
+    assert_eq!(auto["stats"]["depth"], 20_001, "{auto}");
+    assert!(auto["error"].is_null(), "{auto}");
+    assert!(
+        auto["tier0"]["outcome"] == "fallback" || auto["tier0"]["outcome"] == "checked",
+        "{auto}"
+    );
+    if auto["tier0"]["outcome"] == "fallback" {
+        assert!(
+            auto["notes"].as_array().unwrap().iter().any(|n| n
+                .as_str()
+                .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
+            "{auto}"
+        );
+    }
+
+    // hitting the ceiling must never cache a decline, and unset WARPSPEC_COMPILE_MAX_MS defaults
+    // to unbounded compilation
+    let compiled = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "SlowCompile.tla", "--cpu", "--json", "--cache-dir"])
+            .arg(&cache)
+            .env("WARPSPEC_TIER0", "off")
+            .env_remove("WARPSPEC_COMPILE_MAX_MS")
+            .env_remove("WARPSPEC_CPU_BACKEND"),
+        0,
+    );
+    assert_eq!(compiled["cpu_backend"], "jit", "{compiled}");
+    assert_eq!(compiled["stats"]["distinct"], 20_001, "{compiled}");
+
+    // forced --cpu-backend jit ignores WARPSPEC_COMPILE_MAX_MS=1
+    let forced_jit = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "SlowCompile.tla",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--no-cache",
+                "--json",
+            ])
+            .env("WARPSPEC_COMPILE_MAX_MS", "1"),
+        0,
+    );
+    assert_eq!(forced_jit["cpu_backend"], "jit", "{forced_jit}");
+    assert_eq!(forced_jit["stats"]["distinct"], 20_001, "{forced_jit}");
+    assert!(forced_jit["error"].is_null(), "{forced_jit}");
+}
+
+#[test]
+fn automatic_mode_probes_gpu_before_compiling_while_forced_gpu_reports_spec_blockers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("GpuBlocked.tla"),
+        r#"---- MODULE GpuBlocked ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ PrintT(x) /\ x' = x + 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("GpuBlocked.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // automatic mode checks probe_device first so WARPSPEC_NO_GPU skips GPU compilation
+    let auto = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "GpuBlocked.tla", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_CUDA_BACKEND"),
+        0,
+    );
+    assert_eq!(auto["backend"], "cpu", "{auto}");
+    assert_eq!(auto["gpu_ineligible"]["outcome"], "cpu_fallback", "{auto}");
+    assert_eq!(
+        auto["gpu_ineligible"]["blockers"][0]["kind"], "device",
+        "{auto}"
+    );
+    assert_eq!(
+        auto["gpu_ineligible"]["blockers"][0]["subject"]["name"], "WARPSPEC_NO_GPU",
+        "{auto}"
+    );
+
+    // forced --gpu still compiles first so spec-level refusal reasons stay informative
+    let forced = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "GpuBlocked.tla", "--gpu", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_CUDA_BACKEND"),
+        1,
+    );
+    assert_eq!(forced["result"], "stopped", "{forced}");
+    assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
+    assert_eq!(
+        forced["gpu_ineligible"]["blockers"][0]["kind"], "cpu_only_builtin",
+        "{forced}"
+    );
+}
+
+#[test]
+fn default_mode_tier0_race_does_not_leak_effects_on_printing_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("PrintStart.tla"),
+        r#"---- MODULE PrintStart ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME PrintT("hello")
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("PrintStart.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "PrintStart.tla", "--no-cache", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_TIER0_MAX_MS"),
+        0,
+    );
+    assert_eq!(r["result"], "ok", "{r}");
+    assert_eq!(r["cpu_backend"], "jit", "{r}");
+    assert!(r["speculative"].is_null(), "{r}");
+    assert_eq!(r["prints"], json!(["\"hello\""]), "{r}");
+    assert_eq!(r["stats"]["distinct"], 4, "{r}");
+}
+
+#[test]
+fn compile_deadline_retries_compiled_when_probe_stops_out_of_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    // 40,001 states with a 300-way disjunction ensure the 35,000-state probe spends well over
+    // several hundred milliseconds before hitting OutOfReach while compilation polls past the
+    // 1 ms deadline in milliseconds, eliminating any race between probe completion and deadline
+    fs::write(
+        dir.path().join("DeadlineRetry.tla"),
+        r#"---- MODULE DeadlineRetry ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 40000 /\ x' = x + 1) \/ (\E k \in 1..300 : x = 500000 + k /\ x' = k)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("DeadlineRetry.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // 35,000-state probe limit keeps the probe running well past 1 ms so Halt::Deadline fires;
+    // when the probe then stops OutOfReach, the check retries CPU compilation with no deadline
+    // and completes compiled on JIT without caching a decline or reporting unsupported
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "DeadlineRetry.tla", "--json", "--cache-dir"])
+            .arg(&cache)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env("WARPSPEC_TIER0_MAX_STATES", "35000")
+            .env("WARPSPEC_TIER0_MAX_MS", "60000")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE"),
+        0,
+    );
+    assert_eq!(r["result"], "ok", "{r}");
+    assert_eq!(r["cpu_backend"], "jit", "{r}");
+    assert_eq!(r["stats"]["distinct"], 40_001, "{r}");
+    assert_eq!(r["stats"]["generated"], 40_001, "{r}");
+    assert_eq!(r["tier0"]["outcome"], "promoted", "{r}");
+    assert!(r["error"].is_null(), "{r}");
+}
+
+#[test]
+fn compile_deadline_falls_back_to_interpreter_when_probe_has_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    // PrintT runs only at x = 15,000 so startup has no effects, the probe stays running past
+    // the 1 ms compile deadline (triggering Halt::Deadline), and then stops with HadEffects so
+    // wait_after_deadline falls back to the live interpreter and prints once
+    fs::write(
+        dir.path().join("DeadlineEffects.tla"),
+        r#"---- MODULE DeadlineEffects ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next ==
+    \/ (\E k \in 1..300 : x = 500000 + k /\ x' = k)
+    \/ (x < 20000 /\ (IF x = 15000 THEN PrintT("mid") ELSE TRUE) /\ x' = x + 1)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("DeadlineEffects.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "DeadlineEffects.tla", "--no-cache", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env("WARPSPEC_TIER0_MAX_STATES", "30000")
+            .env("WARPSPEC_TIER0_MAX_MS", "60000")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE"),
+        0,
+    );
+    assert_eq!(r["result"], "ok", "{r}");
+    assert_eq!(r["cpu_backend"], "interp", "{r}");
+    assert_eq!(r["stats"]["distinct"], 20_001, "{r}");
+    assert_eq!(r["prints"], json!(["\"mid\""]), "{r}");
+    assert!(r["error"].is_null(), "{r}");
+    assert!(
+        r["notes"].as_array().unwrap().iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
+        "expected deadline fallback note: {r}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gen_accepts_stdin_cfg_while_check_declines_caching_non_regular_cfg() {
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+    )
+    .unwrap();
+    let cfg_text = "INIT Init\nNEXT Next\n";
+    let out_rs = root.join("out/M.rs");
+
+    // warpspec gen with /dev/stdin cfg piped on stdin must succeed
+    let mut gen_cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .args(["gen", "M.tla", "/dev/stdin"])
+        .arg(&out_rs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    gen_cmd
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(cfg_text.as_bytes())
+        .unwrap();
+    let gen_out = gen_cmd.wait_with_output().unwrap();
+    assert!(
+        gen_out.status.success(),
+        "gen /dev/stdin failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(out_rs.is_file());
+
+    // warpspec check with /dev/stdin cfg piped on stdin must still succeed without draining
+    // stdin before startup and without caching or starting a tier-0 probe
+    let cache = root.join("cache");
+    let mut chk = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .args([
+            "check",
+            "M.tla",
+            "/dev/stdin",
+            "--cpu",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .env("WARPSPEC_NO_GPU", "1")
+        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chk.stdin
+        .take()
+        .unwrap()
+        .write_all(cfg_text.as_bytes())
+        .unwrap();
+    let chk_out = chk.wait_with_output().unwrap();
+    assert_eq!(
+        chk_out.status.code(),
+        Some(0),
+        "check /dev/stdin failed: {}",
+        String::from_utf8_lossy(&chk_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&chk_out.stdout).unwrap();
+    assert_eq!(report["stats"]["distinct"], 3, "{report}");
+    assert!(
+        report["cache"].is_null(),
+        "non-regular cfg must not be cached: {report}"
+    );
+    assert!(
+        report["speculative"].is_null(),
+        "non-regular cfg must not start tier-0 probe: {report}"
+    );
+}
+
+#[test]
+fn compile_deadline_text_mode_lets_running_probe_finish_past_first_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("TextDeadline.tla"),
+        r#"---- MODULE TextDeadline ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("TextDeadline.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // normal text output (no --json) with a tiny progress interval (5 ms): hitting
+    // WARPSPEC_COMPILE_MAX_MS=1 must let the already-running probe finish instead of cancelling
+    // it at the first progress report and restarting interpret() from scratch
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "TextDeadline.tla", "--no-cache"])
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_COMPILE_MAX_MS", "1")
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.005")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_TIER0_RACE")
+        .env_remove("WARPSPEC_TIER0_MAX_STATES")
+        .env_remove("WARPSPEC_TIER0_MAX_MS")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("No error has been found.")
+            && stdout.contains("20001 states generated, 20001 distinct states found"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("[interpreter]"),
+        "probe should finish without restarting the live interpreter:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn warm_cache_in_automatic_mode_skips_tier0_and_deadline_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    // VIEW + temporal PROPERTY is GPU-ineligible at compile time, yet compiles and caches on
+    // CPU JIT; a 250-way disjunction keeps compilation above 1 ms so WARPSPEC_COMPILE_MAX_MS=1
+    // would trip if tier 0 had not been given up before GPU/CPU compilation started
+    fs::write(
+        dir.path().join("WarmAuto.tla"),
+        r#"---- MODULE WarmAuto ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x < 5 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
+Show == x
+Live == <> (x = 5)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("WarmAuto.cfg"),
+        "INIT Init\nNEXT Next\nVIEW Show\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // warm the CPU JIT .wscode cache first (stuttering violates <> (x = 5), exit 13)
+    let warmed = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "WarmAuto.tla",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+                "--cache-dir",
+            ])
+            .arg(&cache)
+            .env_remove("WARPSPEC_COMPILE_MAX_MS"),
+        13,
+    );
+    assert_eq!(warmed["result"], "violation", "{warmed}");
+    assert_eq!(warmed["violation"]["property"], "Live", "{warmed}");
+    assert_eq!(warmed["cpu_backend"], "jit", "{warmed}");
+    assert_eq!(warmed["cache"]["hit"], false, "{warmed}");
+
+    // automatic mode with a warm CPU image must give up tier 0 before GPU or CPU compilation,
+    // so neither an already-finished probe nor WARPSPEC_COMPILE_MAX_MS=1 degrades to interp
+    for no_gpu in [true, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.current_dir(dir.path())
+            .args(["check", "WarmAuto.tla", "--json", "--cache-dir"])
+            .arg(&cache)
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env("WARPSPEC_TIER0_MAX_MS", "60000")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_CUDA_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES");
+        if no_gpu {
+            cmd.env("WARPSPEC_NO_GPU", "1");
+        } else {
+            cmd.env_remove("WARPSPEC_NO_GPU");
+        }
+        let r = run(&mut cmd, 13);
+        assert_eq!(r["result"], "violation", "no_gpu={no_gpu}: {r}");
+        assert_eq!(r["violation"]["property"], "Live", "no_gpu={no_gpu}: {r}");
+        assert_eq!(r["backend"], "cpu", "no_gpu={no_gpu}: {r}");
+        assert_eq!(r["cpu_backend"], "jit", "no_gpu={no_gpu}: {r}");
+        assert_eq!(r["cache"]["hit"], true, "no_gpu={no_gpu}: {r}");
+        assert!(r["speculative"].is_null(), "no_gpu={no_gpu}: {r}");
+    }
+}
