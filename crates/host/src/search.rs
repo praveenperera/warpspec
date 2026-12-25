@@ -244,7 +244,7 @@ fn begin<P: Spec>(
         bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
     };
     let mut history = History { roots: vec![], rows: vec![] };
-    let mut lineage = lineage::Lineage::new(storage.state_spill().as_ref())?;
+    let mut lineage = lineage::Lineage::new(storage.lineage_spill().as_ref())?;
     let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut history.roots };
     if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut())? {
         return Ok(exit);

@@ -622,8 +622,8 @@ impl<P: Spec> Search<'_, P> {
         }
 
         // restore lineage and verify its roots match Init
-        let spill = self.storage.state_spill();
-        let lineage = Lineage::load(saved, spill.as_ref())?;
+        let lineage_spill = self.storage.lineage_spill();
+        let lineage = Lineage::load(saved, lineage_spill.as_ref())?;
         ensure!(
             lineage.len() == saved.tot.distinct && lineage.roots() == saved.tot.init,
             "checkpoint lineage differs from totals"
@@ -641,7 +641,8 @@ impl<P: Spec> Search<'_, P> {
         self.lineage = lineage;
 
         // restore the current frontier level at `level_start..saved.tot.distinct`
-        self.seen.states = Discovered::from_offset(level_start, spill.as_ref())?;
+        let state_spill = self.storage.state_spill();
+        self.seen.states = Discovered::from_offset(level_start, state_spill.as_ref())?;
         saved.read_frontier(P::W, |words| {
             for state_words in words.chunks_exact(P::W) {
                 let state = P::load(state_words);
