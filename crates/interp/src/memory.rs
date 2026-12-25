@@ -1,7 +1,7 @@
 //! Memory admission gate and budgeted heap containers for `warpspec-interp`.
 //!
 //! All unbounded heap containers in the interpreter's search, state pool, and liveness graph
-//! route capacity growth through [`BudgetedVec`], [`BudgetedTable`], and [`BudgetedString`],
+//! route capacity growth through [`BudgetedVec`], [`BudgetedDeque`], and [`BudgetedTable`],
 //! admitting growth against [`Gate`] and reserving fallibly so out-of-budget or OOM allocations
 //! stop cleanly with [`crate::Stop::Memory`] rather than aborting the process.
 

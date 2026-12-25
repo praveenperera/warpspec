@@ -18,8 +18,8 @@
 //! - [`tlc_ext`] computes TLC fingerprints and transforms numbered states
 //! - [`Value::runtime_class`] and [`Value::snapshot`] expose TLC class and iteration order
 //! - [`cbor`]: CommunityModules CBOR encoding, decoding and comparison order
-//! - [`obligation`]: proof obligations a value carries (`Carried`, `ObligationSet`,
-//!   `Obligation`) until evidence checked on the value (`Evidence`, `Facts`) discharges them
+//! - [`obligation`]: deferred obligations a lazy value carries (`Carried`, `ObligationSet`,
+//!   `Obligation`, `Site`, `Unmet`) until forced
 //! - [`list`]: thin-pointer reference-counted immutable slice with cached structural hash and
 //!   model-value flag
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
@@ -49,7 +49,7 @@ pub use function::{
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
 pub use memory::{ADMIT_FROM, BudgetedDeque, BudgetedVec, Gate, Held, MemoryLimit, held};
-pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, Unmet};
+pub use obligation::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub use runtime::{Normalization, RuntimeClass, SetSource, module_argument};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,

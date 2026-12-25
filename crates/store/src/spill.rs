@@ -156,23 +156,9 @@ pub struct Shape<'a> {
     /// Whether a fingerprint stands for several states, a SYMMETRY orbit or a VIEW's, so that a
     /// state sharing a visited state's fingerprint may fail an invariant the visited one holds
     pub orbits: bool,
-    /// Whether Init's level checks its new states' invariants or a walk over Init before the
-    /// search did, with their prints
-    pub seed_checks: SeedChecks,
 }
 
-/// Who checks the invariants of the initial states a search seeds its visited set with
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeedChecks {
-    /// The seed level checks them, as any level checks its new states
-    Check,
-    /// A walk over Init in TLC's order checked them before the search, doing their prints and
-    /// register writes, so the seed level inserts them unchecked: checking again would do
-    /// those effects twice
-    Checked,
-}
-
-/// The totals a search reached, as the summaries and checkpoints report them
+/// The totals a search reached, as the summaries report them
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpillTotals {
     pub init: u64,
@@ -302,11 +288,6 @@ pub trait Engine {
     fn checks_new(&self) -> bool {
         false
     }
-    /// Makes the level table bigger after one state's successors overflowed it, so that state
-    /// can run again; false when the engine cannot
-    fn grow_level(&mut self) -> Result<bool> {
-        Ok(false)
-    }
     /// Clears the level table
     fn end_level(&mut self) -> Result<()>;
     /// Starts expanding the level at `depth` (0 for Init's states put through the emit
@@ -320,51 +301,6 @@ pub trait Engine {
     /// Calls `f` with every key in the hot tier, in pieces of at most `piece` keys, then
     /// empties it
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()>;
-    /// Moves the hot tier's keys into a bigger hot tier, when the engine has room for one, so
-    /// the level loop need not flush them into runs; `f` takes any keys the bigger tier finds
-    /// no entry for, which go to a run. False when it cannot grow
-    fn grow_hot(&mut self, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
-        Ok(false)
-    }
-}
-
-/// Saving a search at level boundaries and resuming one, which the includer's checkpoint
-/// format provides
-pub trait Checkpoints {
-    /// The saved search to resume from, once
-    fn take_resume(&mut self) -> Option<Box<dyn Resume>>;
-    /// At the boundary before the level at `tot.depth` expands: saves when it is time to,
-    /// writing the visited set and the frontier through `write`. True when the run should stop
-    /// here, paused
-    fn boundary(&mut self, tot: &SpillTotals, write: &mut dyn FnMut(&mut dyn Save) -> Result<()>) -> Result<bool>;
-}
-
-/// A saved search being resumed
-pub trait Resume {
-    /// The totals it had reached
-    fn totals(&self) -> SpillTotals;
-    /// Each segment of its visited set: the keys it holds when they are distinct and in
-    /// ascending order, as a run's are, else None
-    fn segments(&self) -> Vec<Option<u64>>;
-    /// Calls `f` with the fingerprints of segment `i`, in blocks, decoded across `threads`
-    fn read_keys(&self, i: usize, threads: usize, f: &mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()>;
-    /// Calls `f` with the frontier's states, packed `w` words each, in blocks of whole states
-    fn read_frontier(&self, w: usize, f: &mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()>;
-}
-
-/// A checkpoint being written
-pub trait Save {
-    /// Writes a segment of the visited set holding distinct keys in ascending order, as `f`
-    /// puts them
-    fn sorted(&mut self, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()>;
-    /// Writes the next level's states, packed `w` words each, as `f` puts them
-    fn frontier(&mut self, w: usize, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()>;
-}
-
-/// One file of a checkpoint being written
-pub trait Put {
-    /// Appends `words`
-    fn put(&mut self, words: &[u64]) -> Result<()>;
 }
 
 /// Counters a spilling run reports
@@ -681,63 +617,6 @@ impl Store {
         Ok(found)
     }
 
-    /// Saves every run as a sorted segment of a checkpoint
-    fn save_runs(&self, st: &mut dyn Save) -> Result<()> {
-        for r in &self.runs {
-            st.sorted(&mut |out| match &r.at {
-                Place::Ram(keys) => out.put(keys),
-                Place::File { file, .. } => {
-                    let mut buf = Vec::new();
-                    let mut at = 0;
-                    while at < r.len {
-                        let n = (r.len - at).min(1 << 20) as usize;
-                        buf.resize(n, 0);
-                        file.read_exact_at(as_bytes_mut(&mut buf), at * 8)?;
-                        out.put(&buf)?;
-                        at += n as u64;
-                    }
-
-                    Ok(())
-                }
-            })?;
-        }
-
-        Ok(())
-    }
-
-    /// Restores a checkpoint's visited set as runs: a sorted segment becomes a run as it is,
-    /// and an unsorted one is sorted in pieces of `piece` keys, as a flush sorts the hot tier
-    fn restore_runs(&mut self, l: &dyn Resume, piece: u64) -> Result<()> {
-        let threads = self.threads;
-        for (i, sorted) in l.segments().into_iter().enumerate() {
-            if let Some(keys) = sorted {
-                let mut w = self.writer(keys)?;
-                l.read_keys(i, threads, &mut |keys| keys.iter().try_for_each(|&k| w.push(k)))?;
-                let run = self.finish(w)?;
-                self.push_run(run)?;
-                continue;
-            }
-
-            let mut buf = Vec::new();
-            l.read_keys(i, threads, &mut |keys| {
-                buf.extend_from_slice(keys);
-                if buf.len() as u64 >= piece {
-                    let mut keys = std::mem::take(&mut buf);
-                    par_sort(&mut keys, |&k| k, threads);
-                    keys.dedup();
-                    self.add_run(keys)?;
-                }
-
-                Ok(())
-            })?;
-            par_sort(&mut buf, |&k| k, threads);
-            buf.dedup();
-            self.add_run(buf)?;
-        }
-
-        Ok(())
-    }
-
     fn report(&self) -> Value {
         let s = &self.stats;
         let (mut ram_keys, mut file_keys) = (0, 0);
@@ -993,26 +872,6 @@ impl Frontier {
     fn pop(&mut self, st: &mut Store) -> Result<Option<Vec<u64>>> {
         self.sealed.pop_front().map(|c| st.take_chunk(c, self.w, &self.file)).transpose()
     }
-
-    /// Saves the level's states, in order, as a checkpoint's frontier
-    fn save(&self, st: &mut dyn Save) -> Result<()> {
-        let w = self.w;
-        st.frontier(w, &mut |out| {
-            for c in &self.sealed {
-                let words = match c {
-                    Chunk::Ram { bytes, states } => unpack(bytes, *states, w),
-                    Chunk::File { at, len, states } => unpack(&read_chunk(&self.file, *at, *len)?, *states, w),
-                };
-                out.put(&words)?;
-            }
-
-            let cap = self.open_states.checked_mul(w).expect("open frontier chunk exceeds addressable memory");
-            let mut words = Vec::with_capacity(cap);
-            let mut one = vec![0u64; w];
-            self.open.each(&mut one, |s| words.extend_from_slice(s));
-            out.put(&words)
-        })
-    }
 }
 
 // keep the parallel scatter reachable with small inputs under the interpreter
@@ -1176,11 +1035,6 @@ struct Search<'e, E: Engine + ?Sized> {
     init_faults: Faults,
     /// `Shape::orbits`
     orbits: bool,
-    /// `Shape::seed_checks`
-    seed_checks: SeedChecks,
-    /// Whether the level being searched is Init's and its states were checked before it
-    /// (`SeedChecks::Checked`), so `sift` leaves its new states' invariants alone
-    seed_checked: bool,
     store: Store,
     /// Keys the hot tier may hold: an upper bound, as an insert that ran out of entries may
     /// have added part of its batch
@@ -1204,109 +1058,24 @@ struct Search<'e, E: Engine + ?Sized> {
     blind: Option<Report>,
 }
 
-/// Writes states into a frontier: a `Handover`'s states, put once
-pub type Fill<'a> = Box<dyn FnOnce(&mut dyn Put) -> Result<()> + 'a>;
-
-/// A search another engine began and hands over partway through a level: the plain CPU search,
-/// once its auto-sized table can grow no further within its memory budget. Its visited states
-/// are already in the store's runs and the engine's hot tier, which holds `held` of them
-pub struct Handover<'a> {
-    /// The levels before this one, with this one's depth and width counted
-    pub tot: SpillTotals,
-    /// Whether this level is Init's, whose states go through the engine unexpanded
-    pub seed: bool,
-    /// Writes this level's states not yet expanded, in order
-    pub cur: Fill<'a>,
-    /// Writes the next level's states found so far, every one of them visited
-    pub next: Fill<'a>,
-    /// Successors found so far that may be new or not, whose invariants are checked once the
-    /// runs show which are new
-    pub pending: Misses,
-    /// Successors found so far that no run holds, each the first with its fingerprint, whose
-    /// invariants were checked: they join the next level with no second check
-    pub checked: Misses,
-    /// What expanding the level's states before `cur` counted
-    pub acc: Counts,
-    /// Keys the engine's hot tier holds already
-    pub held: u64,
-}
-
-/// Puts states into a frontier
-struct Filling<'a> {
-    f: &'a mut Frontier,
-    store: &'a mut Store,
-}
-
-impl Put for Filling<'_> {
-    fn put(&mut self, words: &[u64]) -> Result<()> {
-        self.f.push(self.store, words)
-    }
-}
-
 /// Runs the search of the model `shape` describes on `eng`, spilling through `cfg`, printing
-/// and reporting each level's time with `levels`, and checkpointing through `ck`; the totals,
-/// the tier's report and whether the run paused at a checkpoint
-pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, threads: usize, levels: bool, mut ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
+/// and reporting each level's time with `levels`; returns the totals and the tier's report
+pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, threads: usize, levels: bool) -> Result<(SpillTotals, Value)> {
     let w = shape.w;
     let mut s = Search::new(eng, shape, Store::new(cfg, threads)?, cfg.ram, threads);
     s.levels = levels.then(Vec::new);
-    let (tot, cur) = match ck.as_deref_mut().and_then(|c| c.take_resume()) {
-        Some(l) => {
-            // the hot tier starts empty, with every saved key in runs
-            s.store.restore_runs(&*l, s.piece)?;
-            let mut cur = Frontier::new(w, s.chunk);
-            l.read_frontier(w, &mut |words| cur.push(&mut s.store, words))?;
-            cur.seal(&mut s.store)?;
-            (l.totals(), cur)
-        }
-        None => {
-            let mut tot = SpillTotals::default();
-            let mut cur = Frontier::new(w, s.chunk);
-            cur.push(&mut s.store, shape.init)?;
-            cur.seal(&mut s.store)?;
-            let next = Frontier::new(w, s.chunk);
-            let (c, cur) = s.level(cur, next, Misses::default(), Counts::default(), true, 0)?;
-            // Init's states the CONSTRAINT rejects still count as generated, as in TLC
-            tot.gen_all += shape.init_generated;
-            tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
-            tot.init = cur.states;
-            tot.distinct += cur.states;
-            (tot, cur)
-        }
-    };
-    s.finish(tot, cur, ck)
-}
-
-/// Carries on the search `h` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs, for the model `shape` describes (whose Init, run before, it does not take),
-/// checkpointing through `ck` from the next level boundary on; the totals, the tier's report
-/// and whether the run paused at a checkpoint. `ram` is the store's host-memory budget
-pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram: u64, threads: usize, h: Handover, ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
-    let w = shape.w;
-    let mut s = Search::new(eng, shape, store, ram, threads);
-    s.held = h.held;
-    let mut tot = h.tot;
+    let mut tot = SpillTotals::default();
     let mut cur = Frontier::new(w, s.chunk);
-    (h.cur)(&mut Filling { f: &mut cur, store: &mut s.store })?;
+    cur.push(&mut s.store, shape.init)?;
     cur.seal(&mut s.store)?;
-    // the next level's states found so far are visited, so a run holds each and a later copy
-    // is dropped as a duplicate
-    let mut next = Frontier::new(w, s.chunk);
-    (h.next)(&mut Filling { f: &mut next, store: &mut s.store })?;
-    // the successors checked new are visited from now on, checked once
-    s.commit(h.checked, &mut next)?;
-    // the waiting successors are misses of the hot tier
-    let (c, cur) = s.level(cur, next, h.pending, h.acc, h.seed, tot.depth)?;
-    // `h.tot` counts Init's generated states already, and the seed level's engine counts none
-    tot.gen_all = tot.gen_all.saturating_add(c.gen_all);
+    let next = Frontier::new(w, s.chunk);
+    let (c, cur) = s.level(cur, next, Misses::default(), Counts::default(), true, 0)?;
+    // Init's states the CONSTRAINT rejects still count as generated, as in TLC
+    tot.gen_all += shape.init_generated;
     tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
-    if h.seed {
-        tot.init = cur.states;
-    }
+    tot.init = cur.states;
     tot.distinct += cur.states;
-    // the level handed over runs to its end before the first boundary, so a checkpoint
-    // holds whole levels as the plain search saves them
-    s.finish(tot, cur, ck)
+    s.finish(tot, cur)
 }
 
 impl<'e, E: Engine + ?Sized> Search<'e, E> {
@@ -1321,8 +1090,6 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             table_full: shape.table_full,
             init_faults: shape.init_faults,
             orbits: shape.orbits,
-            seed_checks: shape.seed_checks,
-            seed_checked: false,
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
@@ -1338,23 +1105,9 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         }
     }
 
-    /// Runs the levels from `cur` on, saving each boundary through `ck`; the totals, the
-    /// tier's report and whether the run paused at a checkpoint
-    fn finish(mut self, mut tot: SpillTotals, mut cur: Frontier, mut ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
-        let mut paused = false;
+    /// Runs the levels from `cur` on; returns the totals and the tier's report
+    fn finish(mut self, mut tot: SpillTotals, mut cur: Frontier) -> Result<(SpillTotals, Value)> {
         while cur.states > 0 {
-            // a checkpoint takes the hot tier's keys as runs, so every saved key is in one
-            if let Some(ck) = ck.as_deref_mut()
-                && ck.boundary(&tot, &mut |st| {
-                    self.flush()?;
-                    self.store.save_runs(st)?;
-                    cur.save(st)
-                })?
-            {
-                paused = true;
-                break;
-            }
-
             tot.depth += 1;
             tot.widest = tot.widest.max(cur.states);
             self.eng.progress(tot.depth, tot.gen_all, tot.distinct, cur.states);
@@ -1374,7 +1127,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             report["levels"] = json!(l);
         }
 
-        Ok((tot, report, paused))
+        Ok((tot, report))
     }
 
     /// Expands every state of `cur`, a level at `depth`, onto `next` (which may already hold
@@ -1386,11 +1139,9 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         let t = Instant::now();
         let width = cur.states;
         if seed {
-            // first, so a level that ends the run early weighs them too; a level handed over
-            // from the plain search may hold them already, which adding again leaves unchanged
+            // first, so a level that ends the run early weighs them too
             acc.expand.add(self.init_faults);
         }
-        self.seed_checked = seed && self.seed_checks == SeedChecks::Checked;
         let mut full = false;
         while let Some(words) = cur.pop(&mut self.store)? {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next, &mut full)?;
@@ -1451,12 +1202,6 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     a = b;
                     self.spanned(out, acc, next, *full)?;
                     (self.span, self.streak) = grow_span(self.span, self.chunk, self.streak);
-                }
-                Expanded::Overflow(_) if b - a == 1 && self.eng.grow_level()? => {
-                    // the state runs again whole, its successors' faults found again
-                    out.truncate(kept, w);
-                    self.store.stats.reruns += 1;
-                    self.streak = 0;
                 }
                 Expanded::Overflow(o) if b - a == 1 && *full && !self.orbits => {
                     self.past_overflow(o, out, kept, acc)?;
@@ -1627,9 +1372,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         m.words.truncate(kept * w);
         m.fps.truncate(kept);
         let out = std::mem::take(m);
-        if !self.seed_checked {
-            acc.reached.add(self.eng.check_new(&out.words)?);
-        }
+        acc.reached.add(self.eng.check_new(&out.words)?);
         Ok(out)
     }
 
@@ -1639,13 +1382,13 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         self.insert(&fresh.words, &fresh.fps)
     }
 
-    /// Adds new states to the hot tier, growing or flushing it whenever it would pass `limit`
+    /// Adds new states to the hot tier, flushing it whenever it would pass `limit`
     fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<()> {
         let w = self.w;
         let mut i = 0;
         while i < fps.len() {
             if self.held >= self.limit {
-                self.make_room()?;
+                self.flush()?;
             }
 
             let mut take = (fps.len() - i).min(self.limit.saturating_sub(self.held) as usize);
@@ -1660,12 +1403,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     break;
                 }
 
-                // what went in moves to a run (or a bigger hot tier) with the rest of the hot
-                // tier, and the batch goes again: a key both a run and the hot tier hold is
-                // dropped when their runs merge, and one the hot tier holds twice takes an entry
-                // more but answers lookups alike, and a flush's sort drops the copy
-                let grew = self.make_room()?;
-                if was == 0 && !grew {
+                // what went in moves to a run with the rest of the hot tier, and the batch
+                // goes again: a key both a run and the hot tier hold is dropped when their
+                // runs merge, and one the hot tier holds twice takes an entry more but answers
+                // lookups alike, and a flush's sort drops the copy
+                self.flush()?;
+                if was == 0 {
                     if take == 1 {
                         bail!("checker error: compact set full: an empty compact set of {} buckets found no entry for a state", self.eng.geo().nb);
                     }
@@ -1678,28 +1421,6 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         }
 
         Ok(())
-    }
-
-    /// Makes room in the hot tier: grows it when the engine can, else flushes it into runs;
-    /// whether it grew
-    fn make_room(&mut self) -> Result<bool> {
-        let (store, threads) = (&mut self.store, self.threads);
-        let mut lost = 0u64;
-        let grew = self.eng.grow_hot(&mut |mut keys| {
-            lost += keys.len() as u64;
-            par_sort(&mut keys, |&k| k, threads);
-            keys.dedup();
-            store.add_run(keys)
-        })?;
-        if grew {
-            let g = self.eng.geo();
-            self.limit = ((g.nb.saturating_mul(u64::from(g.per))) as f64 * FLUSH_LOAD).max(1.0) as u64;
-            self.held -= lost.min(self.held);
-            return Ok(true);
-        }
-
-        self.flush()?;
-        Ok(false)
     }
 
     /// Moves every key of the hot tier into runs, and empties it
@@ -1809,8 +1530,8 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
-        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let err = search(&mut eng, &shape, &cfg, 1, false).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
 
@@ -1884,8 +1605,8 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
-        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let err = search(&mut eng, &shape, &cfg, 1, false).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
 
@@ -1960,8 +1681,8 @@ mod tests {
             Ok(())
         };
         let init: Vec<u64> = (1..=40).collect();
-        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
-        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the table is full");
+        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let err = search(&mut eng, &shape, &cfg, 1, false).expect_err("the table is full");
         assert_eq!(err.to_string(), "checker error: table full");
         assert!(eng.most <= MIN_BATCH + MIN_BATCH / 4, "{} misses gathered", eng.most);
         // 40 states of a quarter batch each drain as about ten batches, not one at the end
@@ -2054,7 +1775,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
+        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
         let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
         let mut cur = Frontier::new(1, s.chunk);
         cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
@@ -2182,7 +1903,7 @@ mod tests {
         for Case { name, orbits, states, lose, want, checked } in cases {
             let cfg = Config { dir: dir(name), ram: 0 };
             let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new(), lose_on_overflow: lose.then(|| cfg.dir.clone()) };
-            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits, seed_checks: SeedChecks::Check };
+            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits };
             let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
             let mut cur = Frontier::new(1, s.chunk);
             cur.push(&mut s.store, &states).unwrap();
@@ -2381,40 +2102,6 @@ mod tests {
     }
 
     #[test]
-    fn frontier_save_unpacks_ram_file_and_open_chunks_in_order() {
-        struct Collector(Vec<u64>);
-        impl Put for Collector {
-            fn put(&mut self, words: &[u64]) -> Result<()> {
-                self.0.extend_from_slice(words);
-                Ok(())
-            }
-        }
-        struct CollectSave(Collector);
-        impl Save for CollectSave {
-            fn sorted(&mut self, _: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
-                Ok(())
-            }
-            fn frontier(&mut self, _w: usize, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
-                f(&mut self.0)
-            }
-        }
-
-        let mut r = rng(19);
-        let words: Vec<u64> = (0..3 * 300).map(|_| r()).collect();
-        let sizes: Vec<u64> = packed_chunks(&words, 3, 64).iter().map(|c| c.len() as u64).collect();
-        // room for 1 sealed chunk in RAM, leaving the next 3 sealed chunks in files and 44 states open
-        let cfg = Config { dir: dir("frontier-save"), ram: sizes[0] };
-        let mut st = Store::new(&cfg, 2).unwrap();
-        let mut f = Frontier::new(3, 64);
-        f.push(&mut st, &words).unwrap();
-        assert_eq!(f.open_states, 300 % 64);
-        assert!(st.stats.file_chunks > 0);
-        let mut save = CollectSave(Collector(Vec::new()));
-        f.save(&mut save).unwrap();
-        assert_eq!(save.0.0, words);
-    }
-
-    #[test]
     fn store_set_budget_governs_later_chunks_and_runs() {
         let cfg = Config { dir: dir("set-budget"), ram: 1 << 20 };
         let mut st = Store::new(&cfg, 2).unwrap();
@@ -2500,8 +2187,8 @@ mod tests {
                 ..Default::default()
             },
         };
-        let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
-        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("reached invariant must fail");
+        let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let err = search(&mut eng, &shape, &cfg, 1, false).expect_err("reached invariant must fail");
         assert_eq!(err.to_string(), "invariant 2");
 
         // 2) `c.late` failure on a Done span after overflow is preserved when expand/reached pass
@@ -2514,8 +2201,8 @@ mod tests {
                 ..Default::default()
             },
         };
-        let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
-        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("late fault must fail");
+        let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let err = search(&mut eng, &shape, &cfg, 1, false).expect_err("late fault must fail");
         assert_eq!(err.to_string(), "eval error");
     }
 }

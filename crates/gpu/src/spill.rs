@@ -13,7 +13,7 @@ use serde_json::Value;
 use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
 use warpspec_store::cset;
 use warpspec_store::spill::{
-    self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape,
+    self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, Shape,
 };
 
 use crate::abi::{ERR_TABLE_FULL, SPEC_ERRS, capacity, span_full};
@@ -492,15 +492,14 @@ pub fn run_spill<D: SpillDevice>(
         check: &check,
         table_full: ERR_TABLE_FULL,
         orbits: meta.symmetry,
-        seed_checks: SeedChecks::Check,
         init_faults: Faults {
             err: init_pruned.err,
             inv: init_pruned.inv,
         },
     };
     let mut eng = TierEngine(adapter);
-    match tier::search(&mut eng, &shape, cfg, threads, levels, None) {
-        Ok((t, spill, _)) => {
+    match tier::search(&mut eng, &shape, cfg, threads, levels) {
+        Ok((t, spill)) => {
             let totals = Totals {
                 init: t.init,
                 gen_all: t.gen_all,
