@@ -2007,16 +2007,16 @@ Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
     )
     .unwrap();
 
-    // 5,000-state probe limit keeps the probe running past 1 ms so Halt::Deadline fires, then
-    // the probe stops without a model answer (OutOfReach) and CPU compilation retries with no
-    // deadline so the check completes on JIT instead of stopping or restarting on the interpreter
+    // 10,000-state probe limit keeps the probe running past 1 ms so Halt::Deadline fires, then
+    // the probe stops without a model answer (OutOfReach) within the grace window and CPU
+    // compilation retries with no deadline so the check completes on JIT with a retry note
     let r = run(
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
             .args(["check", "RetryCompile.tla", "--no-cache", "--json"])
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_COMPILE_MAX_MS", "1")
-            .env("WARPSPEC_TIER0_MAX_STATES", "5000")
+            .env("WARPSPEC_TIER0_MAX_STATES", "10000")
             .env("WARPSPEC_TIER0_MAX_MS", "60000")
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env_remove("WARPSPEC_TIER0")
@@ -2028,6 +2028,16 @@ Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
     assert_eq!(r["stats"]["distinct"], 20_001, "{r}");
     assert_eq!(r["stats"]["generated"], 20_001, "{r}");
     assert!(r["error"].is_null(), "{r}");
+    assert!(
+        r["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().is_some_and(
+                |s| s.contains("automatic compile ceiling reached; retrying without ceiling")
+            )),
+        "expected deadline-retry note so we know Halt::Deadline fired: {r}"
+    );
 }
 
 #[test]

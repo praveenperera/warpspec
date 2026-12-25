@@ -122,6 +122,8 @@ pub(crate) struct Output {
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
+    /// Extra status notes recorded during dispatch (for example a deadline retry)
+    notes: Vec<&'static str>,
     request: Option<Invocation>,
     usage_mode: Option<&'static str>,
     json: bool,
@@ -213,6 +215,13 @@ impl Output {
     /// Records that the check goes on to `stage`
     pub(crate) fn reached(&mut self, stage: Stage) {
         self.stage = stage;
+    }
+
+    /// Records a status note to include in the report's `notes` list
+    pub(crate) fn note(&mut self, message: &'static str) {
+        if !self.notes.contains(&message) {
+            self.notes.push(message);
+        }
     }
 
     /// Records a probe started at `started` that left the check to another engine
@@ -414,6 +423,7 @@ impl Output {
             handles: false,
             checkpoint: None,
             cache: None,
+            notes: Vec::new(),
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
                 cfg: r.cfg.display().to_string(),

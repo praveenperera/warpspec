@@ -1,5 +1,7 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CpuOnly, Path, Plan, deadline_fallback, execute, tier0};
+use super::{
+    COMPILE_DEADLINE_REASON, COMPILE_DEADLINE_RETRY_NOTE, CpuOnly, Path, Plan, execute, tier0,
+};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -203,12 +205,11 @@ fn settle_attempt<S, T>(
         Attempt::Claim(claim) => return on_claim(state, claim),
         Attempt::Answered(settled) => return settled,
         Attempt::Deadline => {
-            if forced {
-                return Err(Stop::Fault(
-                    "forced GPU compilation stopped on a deadline".into(),
-                ));
-            }
-            return on_fallback(state, output);
+            return Err(Stop::Fault(if forced {
+                "forced GPU compilation stopped on a deadline".into()
+            } else {
+                "GPU compilation stopped on a deadline after retry".into()
+            }));
         }
         Attempt::Damaged(message) => return Ok(report::Completion::RunnerFault(message)),
         Attempt::Declined(why) => (why, Stage::Run),
@@ -554,15 +555,34 @@ pub(super) fn dispatch(
             output,
         )
     };
-    if let Attempt::Deadline = outcome {
-        return if forced {
-            Err(Stop::Fault(
-                "forced GPU compilation stopped on a deadline".into(),
-            ))
-        } else {
-            deadline_fallback(ready, plan, opts, engines, output)
-        };
-    }
+    let outcome = match outcome {
+        Attempt::Deadline => {
+            if forced {
+                return Err(Stop::Fault(
+                    "forced GPU compilation stopped on a deadline".into(),
+                ));
+            }
+            if let Some(settled) = engines
+                .tier0
+                .wait_after_deadline(COMPILE_DEADLINE_REASON, output)
+            {
+                return settled;
+            }
+            engines.tier0.give_up();
+            output.note(COMPILE_DEADLINE_RETRY_NOTE);
+            engines.compile_deadline = None;
+            attempt(
+                &ready,
+                target(cuda),
+                forced,
+                opts,
+                plan,
+                &mut engines,
+                output,
+            )
+        }
+        other => other,
+    };
     settle_attempt(
         outcome,
         ready,

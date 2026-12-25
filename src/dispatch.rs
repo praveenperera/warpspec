@@ -518,6 +518,10 @@ pub(crate) struct Engines<'a> {
 /// Fallback reason when automatic compilation hits the shared compile-time ceiling while tier 0
 /// is still running
 const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
+/// Note emitted when compilation retries without a ceiling after the post-deadline probe grace
+/// window expires or the probe ends without a model answer
+const COMPILE_DEADLINE_RETRY_NOTE: &str =
+    "automatic compile ceiling reached; retrying without ceiling";
 
 #[derive(Clone)]
 pub(crate) enum Path {
@@ -658,11 +662,9 @@ fn initial_only(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
-/// Handles `Halt::Deadline`: lets the already-running tier-0 probe finish without cutting it
-/// short at the first progress report, and if the probe ends without a model answer (such as
-/// effects, changed sources, a state/time limit, a memory cap or an unsupported construct),
-/// retries CPU compilation with no time ceiling so a slow-compile large-state spec still
-/// completes instead of stopping
+/// Handles `Halt::Deadline` on CPU compilation: gives the already-running tier-0 probe a
+/// bounded grace window to finish, and if the grace window expires or the probe ends without a
+/// model answer, gives the probe up, emits a note, and retries CPU compilation with no ceiling
 fn deadline_fallback(
     ready: ReadyRun<'_, LiveEffects>,
     plan: &Plan,
@@ -674,6 +676,8 @@ fn deadline_fallback(
     if let Some(settled) = tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
         return settled;
     }
+    tier0.give_up();
+    output.note(COMPILE_DEADLINE_RETRY_NOTE);
     execute(
         ready,
         Cpu::Auto,

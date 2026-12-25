@@ -76,6 +76,8 @@ const MAX_STATES: u64 = 25_000;
 const MAX_MS: u64 = 25;
 /// Default compile-time ceiling when the interpreter can answer and tier 0 is still running
 const COMPILE_MAX_MS: u64 = 60_000;
+/// Grace window given to an already-running probe after the automatic compile ceiling expires
+const DEADLINE_GRACE: Duration = Duration::from_secs(5);
 
 /// The shared compile-time ceiling read from [`ENV_COMPILE_MAX_MS`], defaulting to 60 s and
 /// returning `None` when disabled with `0`, `off`, `none`, `false`, `no` or `unlimited`
@@ -463,17 +465,31 @@ impl Race {
     }
 
     /// Automatic compilation exceeded its time ceiling for `why` while the probe was still
-    /// running: let the probe run to completion rather than cancelling it at the first progress
-    /// report, returning its settled answer or `None` if it ended without one
+    /// running: give the probe a bounded grace window to finish rather than cancelling it at the
+    /// first progress report or waiting forever, returning its settled answer or `None` after
+    /// giving it up
     pub(crate) fn wait_after_deadline(
         &mut self,
         why: &str,
         output: &mut report::Output,
     ) -> Option<Settled> {
+        self.wait_after_deadline_for(why, DEADLINE_GRACE, output)
+    }
+
+    fn wait_after_deadline_for(
+        &mut self,
+        why: &str,
+        grace: Duration,
+        output: &mut report::Output,
+    ) -> Option<Settled> {
         let running = self.running()?;
-        match running.answer.recv() {
+        match running.answer.recv_timeout(grace) {
             Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
-            Err(_) => self.lost(output),
+            Err(RecvTimeoutError::Timeout) => {
+                self.give_up();
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => self.lost(output),
         }
     }
 
@@ -1149,6 +1165,29 @@ mod tests {
         handle.join().unwrap();
         assert!(matches!(settled, Ok(Completion::Answer(_))));
         assert_eq!(race.ended(), Some(Ended::Answered));
+        assert!(!race.is_running());
+    }
+
+    #[test]
+    fn wait_after_deadline_times_out_past_grace_and_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_simple_spec(
+            dir.path(),
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        );
+        let effects = CheckEffects::new().unwrap();
+        let (mut race, _tx) = race_with_channel(&effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+
+        let started = Instant::now();
+        let settled =
+            race.wait_after_deadline_for("ceiling", Duration::from_millis(15), &mut output);
+        assert!(settled.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait_after_deadline did not respect grace window"
+        );
+        assert_eq!(race.ended(), Some(Ended::GivenUp));
         assert!(!race.is_running());
     }
 }
