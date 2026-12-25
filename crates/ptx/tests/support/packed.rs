@@ -9,15 +9,15 @@ use std::sync::LazyLock;
 
 use pipeline::Fixture;
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, EffectGrant,
-    ProbePlatform, compile, lower::LowerError,
+    CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, ProbePlatform,
+    compile, lower::LowerError,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule};
 
-// the compiler accepts CPU requests; GPU eligibility is checked on the verified LIR
-const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-const PROBE: CompileRequest = CompileRequest::probe(ProbePlatform::Cpu);
+// compile GPU fixtures with the GPU target so the compiler emits packed GPU LIR directly
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
+const PROBE: CompileRequest = CompileRequest::probe(ProbePlatform::Gpu);
 
 const WALK: &str = r#"---- MODULE Walk ----
 EXTENDS Naturals

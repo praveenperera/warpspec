@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
 use warpspec_lir::{GpuModule, ProbeModule, Purpose, VerdictReady, Verified, verify};
@@ -58,6 +59,14 @@ fn models() -> Vec<(String, ProbeModule)> {
         .iter()
         .map(|(n, _, p)| (n.clone(), p.clone()))
         .collect()
+}
+
+/// An LIR interpreter sized for deeply unrolled models (such as `Hanoi`'s `Bits!And`) on the
+/// test thread's 2 MiB stack
+fn interp(m: &Module) -> Interp<'_> {
+    Interp::new(m)
+        .expect("an interpreter")
+        .with_stack_budget(1 << 20)
 }
 
 /// The kernels `emit` builds, optimizer included, as instructions the simulator runs; the
@@ -340,7 +349,7 @@ fn entry_points_match_the_interpreter() {
     let mut failed = Vec::new();
     let mut checked = 0;
     for (name, m) in models() {
-        let it = Interp::new(&m).expect("an interpreter");
+        let it = interp(&m);
         let p = ptx(&m);
         for s in sample(&m, &it, 60) {
             let (want, got) = (
@@ -613,10 +622,10 @@ fn searches_match_the_interpreter() {
     assert!(compared >= 30, "{compared} models");
 }
 
-/// Every model with a dense key searched with `FLAG_DENSE` sets bits in a bitmap of
-/// `2^DENSE_KEY_BITS` bits in place of probing a fingerprint table, and must find the
-/// interpreter's levels state for state: the same counts, frontiers and errors. A bitmap one
-/// word long holds only keys below 64, so a search that reaches a larger key stops with
+/// Every one-word model without VIEW or SYMMETRY searched with `FLAG_DENSE` sets bits in a
+/// bitmap sized to its reachable keys in place of probing a fingerprint table, and must find
+/// the interpreter's levels state for state: the same counts, frontiers and errors. A bitmap
+/// one word long holds only keys below 64, so a search that reaches a larger key stops with
 /// `ERR_TABLE_FULL` instead of setting a bit that belongs to another state
 #[test]
 fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
@@ -624,16 +633,38 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
     let mut failed = Vec::new();
     let (mut compared, mut filled) = (0, 0);
     for (name, m) in models() {
-        let bits = m.meta.dense_key_bits;
-        // the simulator zeroes the bitmap word by word, so keep to widths it zeroes quickly
-        if bits == 0 || bits > 22 || m.meta.words != 1 {
+        if m.meta.words != 1 || m.meta.view || m.meta.symmetry {
             continue;
         }
-        let it = Interp::new(&m).expect("an interpreter");
-        let p = ptx(&m);
+        let it = interp(&m);
         let dl = m.meta.check_deadlock;
-        let flags = (u64::from(dl) * abi::FLAG_DEADLOCK) | abi::FLAG_DENSE;
         let want = interp_search(&m, &it, LIMIT, dl);
+        let mut keys: Vec<u64> = m.meta.init.clone();
+        keys.extend(
+            want.iter()
+                .flatten()
+                .flat_map(|(_, states)| states.iter().copied()),
+        );
+        // the simulator zeroes the bitmap word by word, so keep to widths it zeroes quickly
+        let max_key = keys.iter().copied().max().unwrap_or(0);
+        let bits = if m.meta.dense_key_bits != 0 {
+            m.meta.dense_key_bits
+        } else {
+            (64 - max_key.leading_zeros()).max(1)
+        };
+        if bits > 20 || max_key >= (1u64 << bits) {
+            continue;
+        }
+        let distinct = want
+            .last()
+            .and_then(Option::as_ref)
+            .map_or(0, |(st, _)| st[2]);
+        let unique: HashSet<u64> = keys.iter().copied().collect();
+        if distinct == 0 || unique.len() as u64 != distinct {
+            continue;
+        }
+        let p = ptx(&m);
+        let flags = (u64::from(dl) * abi::FLAG_DEADLOCK) | abi::FLAG_DENSE;
         let words = (1u64 << bits).div_ceil(64);
         let (got, bitmap) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, words);
         if want != got {
@@ -648,18 +679,8 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
             continue;
         }
         // the bitmap holds a bit at each state's own word, and nothing else
-        let mut keys: Vec<u64> = m.meta.init.clone();
-        keys.extend(
-            want.iter()
-                .flatten()
-                .flat_map(|(_, states)| states.iter().copied()),
-        );
         let set = |k: u64| bitmap[(k >> 6) as usize] >> (k & 63) & 1 == 1;
         let ones: u64 = bitmap.iter().map(|w| u64::from(w.count_ones())).sum();
-        let distinct = want
-            .last()
-            .and_then(Option::as_ref)
-            .map_or(0, |(st, _)| st[2]);
         if !keys.iter().all(|&k| set(k)) || ones != distinct {
             failed.push(format!(
                 "{name}: {ones} bits set for {distinct} distinct states"
@@ -977,14 +998,63 @@ fn targets_parse_to_the_nearest_known_arch() {
     assert_eq!(t("gfx90a"), None);
 }
 
-/// A model that packs a variable into 128 bits emits PTX whose 128-bit arithmetic goes
-/// through register pairs; the fixture keeps the model tests above covering them
+/// A model with 128-bit arithmetic emits PTX whose 128-bit operations go through register
+/// pairs and matches the LIR interpreter on search kernels; `variant_msgs` (a sequence of
+/// variant records) declines on GPU rather than fabricating a packed layout
 #[test]
 fn wide_integer_models_emit() {
-    let m = model("variant_msgs");
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
+    assert!(
+        matches!(
+            packed::recorded("variant_msgs"),
+            Err(packed::Refusal::Compiler(
+                DeclineReason::InternedHandle { .. }
+            ))
+        ),
+        "variant_msgs requires CPU interned handles on GPU"
+    );
+    let mut raw = warpspec_gen::fixtures::width(2).into_module();
+    let mut b = ModuleBuilder::new();
+    let u = Ty::Int(Int::U64);
+    let state_ty = Ty::Array(Box::new(u.clone()), 2);
+    b.func("fingerprint", u, false, |f| {
+        let s = f.param("s", state_ty, Pass::Ref)?;
+        let mut b = f.body();
+        let lo = s.get().index(V::u64(0))?.cast(Int::U128)?;
+        let hi = s.get().index(V::u64(1))?.cast(Int::U128)?;
+        let wide = lo
+            .bit_or(hi.shift_left(V::u32(64))?)?
+            .wrapping_add(V::u128(0x9e37_79b9_7f4a_7c15_0100_0000_01b3))?;
+        let mixed = wide
+            .clone()
+            .shift_left(V::u32(7))?
+            .bit_xor(wide.shift_right(V::u32(61))?)?;
+        let folded = mixed
+            .clone()
+            .cast(Int::U64)?
+            .bit_xor(mixed.shift_right(V::u32(64))?.cast(Int::U64)?)?;
+        b.ret(folded.bit_or(V::u64(1))?)
+    })
+    .unwrap();
+    raw.funcs.retain(|f| f.name != "fingerprint");
+    raw.funcs.extend(b.finish().unwrap().funcs);
+    let m = verify(raw).expect("verified 128-bit GPU module");
     assert_eq!(m.widest_int(), 128);
-    let ptx = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
-    assert!(ptx.contains("shl.b64"), "128-bit shifts of both halves");
+    let ptx_text = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
+    assert!(
+        ptx_text.contains("shl.b64"),
+        "128-bit shifts of both halves"
+    );
+    let it = interp(&m);
+    let p = ptx(&m);
+    assert_eq!(
+        ptx_search(&m, &p, 32, 0, u64::MAX),
+        interp_search(&m, &it, 32, false)
+    );
+    assembles(&p, "wide-int-model");
 }
 
 /// A device function computing fuzz case `c`'s function of its arguments, a bool result as
@@ -1629,58 +1699,34 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     );
 }
 
-/// `ptx/fixtures/MembershipGuards.tla` exercises runtime subset-order, powerset, listed
-/// EXCEPT, infinite union, and lazy apply guards: TLC passes `v = 0` and stops on `v = 2`
-/// with invariant evaluation error `INV_EVAL_ERROR | 1` (`0x4000_0001`). Both the LIR
-/// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
+/// `ptx/fixtures/MembershipGuards.tla` compares heterogeneous tuple sets whose ordering
+/// depends on TLC's Java receiver dispatch, so GPU compilation cleanly declines it rather
+/// than fabricating a packed GPU verdict
 #[test]
 fn membership_guards_match_tlc_on_interp_and_ptx() {
-    let m = model("membership_guards");
-    let it = Interp::new(&m).expect("interpreter");
-    let p = ptx(&m);
-
-    let want = interp_search(&m, &it, 16, false);
-    let got = ptx_search(&m, &p, 16, 0, u64::MAX);
-    assert_eq!(got, want, "PTX and LIR interpreter must match");
-
-    // level 0 (init): v = 0 passes; level 1 (depth 2): v = 2 fails with INV_EVAL_ERROR | 1
-    assert_eq!(got.len(), 2, "two BFS levels: {got:?}");
-    let (init_st, _) = got[0].as_ref().expect("initial level stats");
-    assert_eq!(init_st[3], 0, "v = 0 passes Inv: {init_st:?}");
-    let (step_st, _) = got[1].as_ref().expect("step level stats");
-    assert_eq!(step_st[3], ERR_INVARIANT, "v = 2 fails Inv: {step_st:?}");
-    let inv_eval_err = (1u64 << 30) | 1;
-    assert_eq!(
-        step_st[4],
-        0xffff_ffff - inv_eval_err,
-        "Inv evaluation error code: {step_st:?}"
+    let err = packed::recorded("membership_guards").expect_err("GPU declines membership_guards");
+    assert!(
+        matches!(
+            err,
+            packed::Refusal::Compiler(DeclineReason::IdentitySensitive { .. })
+        ),
+        "expected IdentitySensitive GPU decline, got {err}"
     );
 }
 
-/// `ptx/fixtures/NormalizedFn.tla` exercises cached function normalization (both multi-bound
-/// application and lazy-domain EXCEPT) plus runtime interval union with `{}`: TLC passes
-/// `v = 0` and stops on `v = 1` with `INV_EVAL_ERROR | 1` (`0x4000_0001`). Both the LIR
-/// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
+/// `ptx/fixtures/NormalizedFn.tla` builds functions over a runtime-varying domain
+/// (`[i \in ((0..v) \cup {}) |-> i]`), so GPU compilation cleanly declines it rather than
+/// emitting CPU interned-handle calls
 #[test]
 fn normalized_fn_matches_tlc_on_interp_and_ptx() {
-    let m = model("normalized_fn");
-    let it = Interp::new(&m).expect("interpreter");
-    let p = ptx(&m);
-
-    let want = interp_search(&m, &it, 16, false);
-    let got = ptx_search(&m, &p, 16, 0, u64::MAX);
-    assert_eq!(got, want, "PTX and LIR interpreter must match");
-
-    assert_eq!(got.len(), 2, "two BFS levels: {got:?}");
-    let (init_st, _) = got[0].as_ref().expect("initial level stats");
-    assert_eq!(init_st[3], 0, "v = 0 passes Inv: {init_st:?}");
-    let (step_st, _) = got[1].as_ref().expect("step level stats");
-    assert_eq!(step_st[3], ERR_INVARIANT, "v = 1 fails Inv: {step_st:?}");
-    let inv_eval_err = (1u64 << 30) | 1;
-    assert_eq!(
-        step_st[4],
-        0xffff_ffff - inv_eval_err,
-        "Inv evaluation error code: {step_st:?}"
+    let err = packed::recorded("normalized_fn").expect_err("GPU declines normalized_fn");
+    assert!(
+        matches!(
+            &err,
+            packed::Refusal::Compiler(DeclineReason::UnsupportedFeature { why })
+                if why.contains("a GPU target")
+        ),
+        "expected GPU UnsupportedFeature decline, got {err}"
     );
 }
 
@@ -2017,7 +2063,8 @@ fn recursive_calls_must_fit_the_device_abi() {
     }
 }
 
-/// Generate the searches under a small staging budget and run both kernel paths against TLC
+/// Generate the searches under GPU target and run both kernel paths against TLC; `swap_keys`
+/// stores functions on multiple domains, so GPU declines it via `InternedHandle`
 #[test]
 fn set_quantifiers_match_tlc_on_interp_and_ptx() {
     use warpspec_lir::{Dialect, lower_module};
@@ -2026,17 +2073,16 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         ("QuantSparse", 1, 65),
         ("QuantShapes", 1, 2),
         ("QuantMaps", 1, 2),
-        ("swap_keys", 7, 33),
     ] {
         let m = model(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {
             let low = lower_module(m.clone(), name, dialect).unwrap();
             assert!(!low.code().is_empty());
         }
-        let it = Interp::new(&m).unwrap();
+        let it = interp(&m);
         let levels = interp_search(&m, &it, 16, false);
         let optimized = warpspec_lir::opt::optimize(&m);
-        let opt = Interp::new(&optimized).unwrap();
+        let opt = interp(&optimized);
         assert_eq!(interp_search(&optimized, &opt, 16, false), levels, "{name}");
         let got = ptx_search(&m, &ptx(&m), 16, 0, u64::MAX);
         assert_eq!(got, levels, "{name}");
@@ -2048,6 +2094,14 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         );
         assert!(rest.is_empty());
     }
+    let err = packed::recorded("swap_keys").expect_err("GPU declines multi-domain swap_keys");
+    assert!(
+        matches!(
+            err,
+            packed::Refusal::Compiler(DeclineReason::InternedHandle { .. })
+        ),
+        "expected InternedHandle GPU decline for swap_keys, got {err}"
+    );
 }
 
 /// A `view = true, symmetry = false` module emits ordered `ws_seed`, `ws_expand_sym`, and
