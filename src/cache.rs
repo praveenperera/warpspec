@@ -8,7 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use warpspec_cachefile::{CacheDir, Replace};
-use warpspec_cranelift::{LiveImage, ModelImage, wscode::Artifact};
+use warpspec_cranelift::{
+    LiveImage, ModelImage,
+    wscode::{Artifact, Compatibility},
+};
 use warpspec_interp::PackedModel;
 use warpspec_lir::VerifiedModule;
 
@@ -218,14 +221,45 @@ impl Store {
         self.limits.enabled()
     }
 
+    /// Whether `request` may read or write any cached code or runner artifact, so a pre-startup
+    /// source digest is needed before startup runs
+    pub(crate) fn wants_digest(request: &Request) -> bool {
+        if matches!(
+            request.backend,
+            crate::request::Backend::Cpu(crate::request::Cpu::Interp)
+        ) {
+            return false;
+        }
+        let limit = match &request.effects.cache.policy {
+            CachePolicy::Bypass => return false,
+            CachePolicy::Default => None,
+            CachePolicy::Directory { limit, .. } => limit.map(|v| v.0),
+            CachePolicy::Limit { limit, .. } => Some(*limit),
+        };
+        Limits::new(limit, request.effects.cache.code_limit).enabled()
+    }
+
     /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
     /// from replacing this warpspec while the check writes there
-    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> Result<Option<Self>> {
-        Self::for_model(
+    pub(crate) fn for_check(
+        request: &Request,
+        digest: SourceDigest,
+        pinned: &Pinned,
+    ) -> Result<Option<Self>> {
+        let digest = if matches!(
+            request.backend,
+            crate::request::Backend::Cpu(crate::request::Cpu::Interp)
+        ) {
+            SourceDigest::Known(None)
+        } else {
+            digest
+        };
+        Self::for_model_with_digest(
             &request.spec,
             &request.cfg,
             &request.options,
             &request.effects.cache,
+            digest,
             pinned,
         )
     }
@@ -238,6 +272,17 @@ impl Store {
         cfg: &Path,
         options: &warpspec_interp::Options,
         cache: &crate::request::Cache,
+        pinned: &Pinned,
+    ) -> Result<Option<Self>> {
+        Self::for_model_with_digest(spec, cfg, options, cache, SourceDigest::ReadNow, pinned)
+    }
+
+    fn for_model_with_digest(
+        spec: &Path,
+        cfg: &Path,
+        options: &warpspec_interp::Options,
+        cache: &crate::request::Cache,
+        digest: SourceDigest,
         _pinned: &Pinned,
     ) -> Result<Option<Self>> {
         let (dir, limit) = match &cache.policy {
@@ -246,16 +291,24 @@ impl Store {
             CachePolicy::Directory { dir, limit, .. } => (Some(dir.clone()), limit.map(|v| v.0)),
             CachePolicy::Limit { limit, .. } => (None, Some(*limit)),
         };
-        let initial_digest = key::Sources::read(spec, cfg, options)
-            .ok()
-            .map(|sources| sources.digest());
+        let limits = Limits::new(limit, cache.code_limit);
+        let initial_digest = if !limits.enabled() {
+            None
+        } else {
+            match digest {
+                SourceDigest::Known(known) => known,
+                SourceDigest::ReadNow => key::Sources::read_rereadable(spec, cfg, options)
+                    .ok()
+                    .map(|sources| sources.digest()),
+            }
+        };
         Ok(Some(Self {
             root: resolve(dir)?,
             spec: spec.to_owned(),
             cfg: cfg.to_owned(),
             options: options.clone(),
             initial_digest,
-            limits: Limits::new(limit, cache.code_limit),
+            limits,
         }))
     }
 
@@ -268,7 +321,7 @@ impl Store {
         flags: CompileOptions,
     ) -> Option<InputKey<'_>> {
         let initial = self.initial_digest?;
-        let sources = key::Sources::read(&self.spec, &self.cfg, &self.options).ok()?;
+        let sources = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options).ok()?;
         if sources.digest() != initial {
             return None;
         }
@@ -288,6 +341,14 @@ impl Store {
     }
 }
 
+/// How a [`Store`] receives its pre-startup source digest
+pub(crate) enum SourceDigest {
+    /// Reuse a digest already snapshotted before startup (or skip when none is available)
+    Known(Option<[u8; 32]>),
+    /// Read the sources once on demand if the cache keeps images or runners
+    ReadNow,
+}
+
 /// One check's pre-compile cache key, computed once from its verified pre-startup sources and
 /// startup input so a warm JIT cache hit can skip racing tier 0 and later bind the compiled
 /// package without rereading the source files
@@ -297,7 +358,7 @@ pub(crate) struct InputKey<'s> {
 }
 
 impl<'s> InputKey<'s> {
-    /// Whether the code cache already holds a regular `.wscode` image for this key
+    /// Whether the code cache already holds a valid current-target `.wscode` image for this key
     pub(crate) fn has_cached_image(&self) -> bool {
         if !self.store.limits.keeps_images() {
             return false;
@@ -305,8 +366,13 @@ impl<'s> InputKey<'s> {
         let Ok(_lock) = lock(&self.store.root, false) else {
             return false;
         };
-        let code = CacheDir::under(&self.store.root, "v1/code");
-        code.open_regular(format!("{}.wscode", self.key)).is_ok()
+        let Ok(bytes) = read(&self.store.root, &self.key) else {
+            return false;
+        };
+        matches!(
+            Artifact::inspect(&bytes, self.key.bytes()),
+            Ok(Compatibility::Native)
+        )
     }
 
     /// Binds this pre-compile key to `package` once it is verified against `input`, reusing
@@ -780,5 +846,100 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn has_cached_image_requires_a_valid_native_wscode_artifact() {
+        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tla = root.join("M.tla");
+        let cfg = root.join("M.cfg");
+        std::fs::write(
+            &tla,
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+        let pinned = crate::install::Pinned::acquire().unwrap();
+        let cache = crate::request::Cache {
+            policy: CachePolicy::Directory {
+                dir: root.join("cache"),
+                dir_origin: crate::request::CacheOrigin::Flag,
+                limit: None,
+            },
+            code_limit: None,
+        };
+        let store = Store::for_model(&tla, &cfg, &Options::default(), &cache, &pinned)
+            .unwrap()
+            .expect("cache enabled");
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Options::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                assert!(!key.has_cached_image());
+
+                // a corrupt or truncated .wscode file must not report as a valid warm image
+                let code_dir = root.join("cache/v1/code");
+                std::fs::create_dir_all(&code_dir).unwrap();
+                let path = code_dir.join(format!("{}.wscode", key.key));
+                std::fs::write(&path, b"corrupt truncated bytes").unwrap();
+                assert!(!key.has_cached_image());
+
+                // writing a real image makes has_cached_image() return true
+                let keyed = key.bind(&input, &package).unwrap();
+                let (_, used) = keyed.image().unwrap();
+                assert!(!used.hit);
+                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+                assert!(key2.has_cached_image());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn disabled_cache_skips_pre_startup_source_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pinned = crate::install::Pinned::acquire().unwrap();
+        let zero = crate::request::Cache {
+            policy: CachePolicy::Directory {
+                dir: root.join("cache"),
+                dir_origin: crate::request::CacheOrigin::Flag,
+                limit: Some((CacheLimit::Bytes(0), crate::request::CacheOrigin::Flag)),
+            },
+            code_limit: None,
+        };
+        let store = Store::for_model(
+            &root.join("Missing.tla"),
+            &root.join("Missing.cfg"),
+            &warpspec_interp::Options::default(),
+            &zero,
+            &pinned,
+        )
+        .unwrap()
+        .expect("store constructed");
+        assert!(store.initial_digest.is_none());
     }
 }

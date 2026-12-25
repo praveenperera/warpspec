@@ -861,6 +861,7 @@ impl Warpspec {
             .env_remove("WARPSPEC_TIER0_RACE")
             .env_remove("WARPSPEC_TIER0_MAX_MS")
             .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_COMPILE_MAX_MS")
             .env_remove("WARPSPEC_CACHE_MAX")
             .env_remove("WARPSPEC_CODE_CACHE_MAX")
             .env_remove("WARPSPEC_CPU_BACKEND");

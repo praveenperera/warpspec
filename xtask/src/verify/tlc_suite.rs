@@ -137,6 +137,7 @@ impl Backend {
             "WARPSPEC_TIER0_RACE",
             "WARPSPEC_TIER0_MAX_MS",
             "WARPSPEC_TIER0_MAX_STATES",
+            "WARPSPEC_COMPILE_MAX_MS",
         ] {
             cmd.env_remove(key);
         }
@@ -4162,7 +4163,11 @@ mod tests {
             } else {
                 assert_eq!(args, ["check", "--cpu-backend", name]);
             }
-            for key in ["WARPSPEC_CPU_BACKEND", "WARPSPEC_TIER0"] {
+            for key in [
+                "WARPSPEC_CPU_BACKEND",
+                "WARPSPEC_TIER0",
+                "WARPSPEC_COMPILE_MAX_MS",
+            ] {
                 assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
             }
             let report = WS_PASS.replace("jit", name);

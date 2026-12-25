@@ -48,7 +48,7 @@ pub(crate) fn library(opts: &Options) -> Library {
 
 /// Whether `path` names a regular file that can be read more than once without draining a
 /// pipe or advancing a process-shared file descriptor such as `/dev/stdin`
-fn is_rereadable(path: &Path) -> bool {
+pub(crate) fn is_rereadable(path: &Path) -> bool {
     if path == Path::new("/dev/stdin")
         || path.starts_with("/dev/fd")
         || path.starts_with("/proc/self/fd")
@@ -59,10 +59,9 @@ fn is_rereadable(path: &Path) -> bool {
 }
 
 impl Sources {
+    /// Reads `spec`, `cfg` and every module they reach once, accepting non-regular inputs such
+    /// as `/dev/stdin` for single-pass callers like `warpspec gen`
     pub(crate) fn read(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
-        if !is_rereadable(spec) || !is_rereadable(cfg) {
-            return Err(eyre!("source path is not a rereadable regular file"));
-        }
         let mut hash = Sha256::new();
         let checked = check_file(spec, &library(opts));
         for source in checked.sources() {
@@ -74,8 +73,22 @@ impl Sources {
         }
         field(&mut hash, fs::read(spec)?);
         field(&mut hash, fs::read(cfg)?);
-        field(&mut hash, format!("{opts:?}"));
+        // a compiled model only observes `tlc_workers()`, so automatic core count must not fork
+        // cache keys between `warpspec gen`, default `check`, and `--threads 1`
+        let mut key_opts = opts.clone();
+        key_opts.workers = opts.tlc_workers();
+        key_opts.worker_choice = warpspec_interp::WorkerChoice::Requested;
+        field(&mut hash, format!("{key_opts:?}"));
         Ok(Self(hash))
+    }
+
+    /// Reads `spec` and `cfg` only when both are rereadable regular files, so multi-read cache
+    /// and probe callers never drain a pipe or advance `/dev/stdin` before startup reads it
+    pub(crate) fn read_rereadable(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
+        if !is_rereadable(spec) || !is_rereadable(cfg) {
+            return Err(eyre!("source path is not a rereadable regular file"));
+        }
+        Self::read(spec, cfg, opts)
     }
 
     /// The digest of every source read, which two reads of the same input share
@@ -105,6 +118,13 @@ impl Sources {
                 )
             ),
         );
+        // compile-budget ceilings only decide whether lowering stops and never alter the
+        // compiled model, so `warpspec gen` and `warpspec check` share the same `.wscode` key
+        let key_flags = CompileOptions {
+            max_code_bytes: None,
+            max_temps: None,
+            ..flags
+        };
         field(
             &mut hash,
             format!(
@@ -114,7 +134,7 @@ impl Sources {
                     &input.checks,
                     input.request,
                     &input.permutations,
-                    flags
+                    key_flags
                 )
             ),
         );
@@ -123,19 +143,6 @@ impl Sources {
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
         field(&mut hash, warpspec_cranelift::target_id()?);
         Ok(finish(hash, CODE_BUILD))
-    }
-
-    pub(crate) fn key(
-        &self,
-        input: &CompilerInput<'_>,
-        flags: CompileOptions,
-        package: &CompiledPackage,
-    ) -> Result<Key> {
-        if package.lir().is_none() || package.startup() != input.identity {
-            return Err(eyre!("cache input does not identify the verdict package"));
-        }
-        let code_key = self.input_key(input, flags)?;
-        Ok(package_key(&code_key, package))
     }
 }
 
@@ -235,6 +242,31 @@ mod tests {
             first_a1.bytes(),
             first_b.bytes(),
             "distinct pre-compile keys must not share a runner key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_accepts_non_regular_files_while_read_rereadable_declines_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let tla = dir.path().join("M.tla");
+        let cfg = dir.path().join("M.cfg");
+        fs::write(
+            &tla,
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        )
+        .unwrap();
+        fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+        assert!(Sources::read_rereadable(&tla, &cfg, &Options::default()).is_ok());
+        assert!(
+            Sources::read_rereadable(&tla, Path::new("/dev/stdin"), &Options::default()).is_err()
+        );
+        // /dev/null is a character device: single-pass Sources::read accepts it while
+        // multi-read Sources::read_rereadable declines it
+        assert!(Sources::read(&tla, Path::new("/dev/null"), &Options::default()).is_ok());
+        assert!(
+            Sources::read_rereadable(&tla, Path::new("/dev/null"), &Options::default()).is_err()
         );
     }
 }

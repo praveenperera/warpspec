@@ -196,20 +196,30 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn read(spec: &std::path::Path, cfg: &std::path::Path, options: &Options) -> Option<Self> {
-        let digest = Sources::read(spec, cfg, options).ok()?.digest();
-        Some(Self {
+    fn from_digest(
+        spec: &std::path::Path,
+        cfg: &std::path::Path,
+        options: &Options,
+        digest: [u8; 32],
+    ) -> Self {
+        Self {
             spec: spec.to_owned(),
             cfg: cfg.to_owned(),
             options: options.clone(),
             digest,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    fn read(spec: &std::path::Path, cfg: &std::path::Path, options: &Options) -> Option<Self> {
+        let digest = Sources::read_rereadable(spec, cfg, options).ok()?.digest();
+        Some(Self::from_digest(spec, cfg, options, digest))
     }
 
     /// Whether every source still holds what it held as the race began, so the probe and the
     /// check's own run, which both loaded in between, read the same input
     fn unchanged(&self) -> bool {
-        Sources::read(&self.spec, &self.cfg, &self.options)
+        Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
             .is_ok_and(|now| now.digest() == self.digest)
     }
 }
@@ -331,15 +341,40 @@ pub(crate) struct Race {
     state: State,
 }
 
+/// What a check does after automatic compilation stopped on an explicit
+/// `WARPSPEC_COMPILE_MAX_MS` ceiling and waited for the running tier-0 probe to finish
+pub(crate) enum DeadlineOutcome {
+    /// The probe produced a complete answer or a dispute that decides the check
+    Settled(Settled),
+    /// The probe could not be adopted because of effects or changed sources, so the check's
+    /// own interpreter run answers with the deadline fallback reason
+    FallbackToInterp,
+    /// The probe stopped out of reach (state/time/memory limit, unsupported construct, fault,
+    /// or already ended), so retry CPU compilation with no deadline and no probe
+    RetryCompiled,
+}
+
 impl Race {
+    /// Whether this check's backend and environment will launch a tier-0 probe, so the caller
+    /// knows whether to snapshot a pre-startup source digest
+    pub(crate) fn wants_probe(r: &Request, eligible: bool) -> bool {
+        eligible && Plan::of(r.backend, &|key| std::env::var_os(key)).is_some()
+    }
+
     /// The probe of `r` where `eligible` says the interpreter can answer it and its backend
     /// lets tier 0, started after the check's options are final and before the check's own run,
     /// which performs its effects through `effects`, loads the spec
-    pub(crate) fn begin(r: &Request, eligible: bool, effects: &Arc<CheckEffects>) -> Self {
+    pub(crate) fn begin(
+        r: &Request,
+        eligible: bool,
+        initial_digest: Option<[u8; 32]>,
+        effects: &Arc<CheckEffects>,
+    ) -> Self {
         let mut race = Self::without_probe(effects);
         if eligible
+            && let Some(digest) = initial_digest
             && let Some(plan) = Plan::of(r.backend, &|key| std::env::var_os(key))
-            && let Some(running) = Running::start(effects.probe_ledger(), r, plan)
+            && let Some(running) = Running::start(effects.probe_ledger(), r, plan, digest)
         {
             race.state = State::Running(Box::new(running));
         }
@@ -459,17 +494,31 @@ impl Race {
 
     /// Automatic compilation exceeded an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling for `why`
     /// while the probe was still running: wait for the already-running probe to finish without
-    /// cancelling it at the first progress report, returning its settled answer or `None` if it
-    /// ended without one
+    /// cancelling it at the first progress report, and classify the outcome
     pub(crate) fn wait_after_deadline(
         &mut self,
         why: &str,
         output: &mut report::Output,
-    ) -> Option<Settled> {
-        let running = self.running()?;
-        match running.answer.recv() {
+    ) -> DeadlineOutcome {
+        let Some(running) = self.running() else {
+            return DeadlineOutcome::RetryCompiled;
+        };
+        let settled = match running.answer.recv() {
             Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
             Err(_) => self.lost(output),
+        };
+        if let Some(settled) = settled {
+            return DeadlineOutcome::Settled(settled);
+        }
+        match self.state {
+            State::Ended(Ended::HadEffects | Ended::SourcesChanged) => {
+                DeadlineOutcome::FallbackToInterp
+            }
+            State::Ended(
+                Ended::OutOfReach | Ended::GivenUp | Ended::Answered | Ended::Disputed,
+            )
+            | State::Idle
+            | State::Running(_) => DeadlineOutcome::RetryCompiled,
         }
     }
 
@@ -620,10 +669,10 @@ impl CompileControl for CompileWatch<'_> {
 pub(crate) type Settled = Result<Completion, Stop>;
 
 impl Running {
-    /// The probe of `r` under `plan`, reporting its refusals to `ledger`, none where its input
-    /// cannot be read or its thread cannot start
-    fn start(ledger: ProbeLedger, r: &Request, plan: Plan) -> Option<Self> {
-        let inputs = Inputs::read(&r.spec, &r.cfg, &r.options)?;
+    /// The probe of `r` under `plan`, reporting its refusals to `ledger`, none where its thread
+    /// cannot start
+    fn start(ledger: ProbeLedger, r: &Request, plan: Plan, digest: [u8; 32]) -> Option<Self> {
+        let inputs = Inputs::from_digest(&r.spec, &r.cfg, &r.options, digest);
         let cancel = Cancel::default();
         let limits = match plan.reach {
             Reach::Race => Limits {
@@ -1120,13 +1169,13 @@ mod tests {
         assert!(race.is_running());
         assert_eq!(race.ended(), None);
 
-        // step 2: probe subsequently hits its state limit without an answer
+        // step 2: probe subsequently hits its state limit without an answer -> RetryCompiled
         tx.send(Err(ProbeFailure::Stopped(Stop::Limit(
             "more than 100 distinct states".into(),
         ))))
         .unwrap();
-        let settled = race.wait_after_deadline("ceiling", &mut output);
-        assert!(settled.is_none());
+        let outcome = race.wait_after_deadline("ceiling", &mut output);
+        assert!(matches!(outcome, DeadlineOutcome::RetryCompiled));
         assert_eq!(race.ended(), Some(Ended::OutOfReach));
         assert!(!race.is_running());
 
@@ -1204,33 +1253,115 @@ mod tests {
             let _ = tx.send(Probe::run(ledger, &spec_bg, &cfg_bg, config));
         });
 
-        let settled = race
-            .wait_after_deadline("ceiling", &mut output)
-            .expect("probe settled after deadline");
+        let outcome = race.wait_after_deadline("ceiling", &mut output);
         handle.join().unwrap();
-        assert!(matches!(settled, Ok(Completion::Answer(_))));
+        assert!(matches!(
+            outcome,
+            DeadlineOutcome::Settled(Ok(Completion::Answer(_)))
+        ));
         assert_eq!(race.ended(), Some(Ended::Answered));
         assert!(!race.is_running());
     }
 
     #[test]
-    fn wait_after_deadline_returns_none_when_probe_ends_without_answer() {
+    fn wait_after_deadline_classifies_out_of_reach_as_retry_compiled() {
         let dir = tempfile::tempdir().unwrap();
         let (spec, cfg) = write_simple_spec(
             dir.path(),
             "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
         );
+        for stop in [
+            Stop::Limit("more than 1 distinct states".into()),
+            Stop::Memory("memory limit reached".into()),
+            Stop::Unsupported("unsupported construct".into()),
+            Stop::Fault("probe fault".into()),
+        ] {
+            let effects = CheckEffects::new().unwrap();
+            let (mut race, tx) = race_with_channel(&effects, &spec, &cfg);
+            let mut output = test_output(&spec);
+            tx.send(Err(ProbeFailure::Stopped(stop))).unwrap();
+            let outcome = race.wait_after_deadline("ceiling", &mut output);
+            assert!(matches!(outcome, DeadlineOutcome::RetryCompiled));
+            assert_eq!(race.ended(), Some(Ended::OutOfReach));
+        }
+
+        // disconnected channel and idle race also retry compiled
         let effects = CheckEffects::new().unwrap();
         let (mut race, tx) = race_with_channel(&effects, &spec, &cfg);
         let mut output = test_output(&spec);
-        tx.send(Err(ProbeFailure::Stopped(Stop::Limit(
-            "more than 1 distinct states".into(),
-        ))))
-        .unwrap();
-
-        let settled = race.wait_after_deadline("ceiling", &mut output);
-        assert!(settled.is_none());
+        drop(tx);
+        assert!(matches!(
+            race.wait_after_deadline("ceiling", &mut output),
+            DeadlineOutcome::RetryCompiled
+        ));
         assert_eq!(race.ended(), Some(Ended::OutOfReach));
-        assert!(!race.is_running());
+
+        let mut idle = Race::without_probe(&effects);
+        assert!(matches!(
+            idle.wait_after_deadline("ceiling", &mut output),
+            DeadlineOutcome::RetryCompiled
+        ));
+    }
+
+    #[test]
+    fn wait_after_deadline_classifies_effects_and_changed_sources_as_fallback_to_interp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_simple_spec(
+            dir.path(),
+            "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == PrintT(1) /\\ x = 0\nNext == x' = x\n====\n",
+        );
+        // HadEffects -> FallbackToInterp
+        let effects = CheckEffects::new().unwrap();
+        let (mut race, tx) = race_with_channel(&effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        let result = Probe::run(
+            effects.probe_ledger(),
+            &spec,
+            &cfg,
+            RunConfig {
+                grant: NoEffects,
+                limits: Limits::default(),
+                options: Options::default(),
+            },
+        );
+        assert!(matches!(result, Err(ProbeFailure::Reuse(_))));
+        tx.send(result).unwrap();
+        assert!(matches!(
+            race.wait_after_deadline("ceiling", &mut output),
+            DeadlineOutcome::FallbackToInterp
+        ));
+        assert_eq!(race.ended(), Some(Ended::HadEffects));
+
+        // SourcesChanged -> FallbackToInterp
+        let dir2 = tempfile::tempdir().unwrap();
+        let (spec2, cfg2) = write_simple_spec(
+            dir2.path(),
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        );
+        let effects2 = CheckEffects::new().unwrap();
+        let (mut race2, tx2) = race_with_channel(&effects2, &spec2, &cfg2);
+        let mut output2 = test_output(&spec2);
+        let probe = Probe::run(
+            effects2.probe_ledger(),
+            &spec2,
+            &cfg2,
+            RunConfig {
+                grant: NoEffects,
+                limits: Limits::default(),
+                options: Options::default(),
+            },
+        )
+        .expect("probe ok");
+        std::fs::write(
+            &spec2,
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 1\nNext == x' = x\n====\n",
+        )
+        .unwrap();
+        tx2.send(Ok(probe)).unwrap();
+        assert!(matches!(
+            race2.wait_after_deadline("ceiling", &mut output2),
+            DeadlineOutcome::FallbackToInterp
+        ));
+        assert_eq!(race2.ended(), Some(Ended::SourcesChanged));
     }
 }

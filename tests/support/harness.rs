@@ -138,6 +138,7 @@ fn keep_cold<'c>(cmd: &'c mut Command, backend: &str) -> &'c mut Command {
             .env_remove("WARPSPEC_TIER0_RACE")
             .env_remove("WARPSPEC_TIER0_MAX_STATES")
             .env_remove("WARPSPEC_TIER0_MAX_MS")
+            .env_remove("WARPSPEC_COMPILE_MAX_MS")
             .env("WARPSPEC_CODE_CACHE_MAX", "0");
     }
     cmd
@@ -178,6 +179,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_TIER0_MAX_STATES")
         .env_remove("WARPSPEC_TIER0_MAX_MS")
+        .env_remove("WARPSPEC_COMPILE_MAX_MS")
         .env_remove("WARPSPEC_LIVE_SPILL_RAM")
         .env_remove("WARPSPEC_CUDA_BACKEND")
         .current_dir(repo());

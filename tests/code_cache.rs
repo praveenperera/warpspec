@@ -303,3 +303,62 @@ Inv == x # 5
     assert_eq!(warm["result"], "violation", "{warm}");
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
 }
+
+#[test]
+fn gen_wscode_warms_jit_cache_for_subsequent_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let out_wscode = root.join("M.wscode");
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\n====\n",
+    )
+    .unwrap();
+    fs::write(root.join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+
+    let gen_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("XDG_CACHE_HOME")
+        .args(["gen", "M.tla", "M.cfg", "/dev/null", "--cache-dir"])
+        .arg(&cache)
+        .arg("--emit-wscode")
+        .arg(&out_wscode)
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "gen failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(out_wscode.is_file());
+
+    let check = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("XDG_CACHE_HOME")
+        .args([
+            "check",
+            "M.tla",
+            "M.cfg",
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["result"], "ok", "{report}");
+    assert_eq!(report["stats"]["distinct"], 5, "{report}");
+    assert_eq!(
+        report["cache"]["hit"], true,
+        "gen --target wscode must populate the same cache key that check --cpu-backend jit looks up: {report}"
+    );
+}

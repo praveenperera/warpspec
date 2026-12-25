@@ -119,6 +119,26 @@ fn a_warm_auto_check_runs_the_cached_image() {
 }
 
 #[test]
+fn a_corrupt_cached_image_does_not_cancel_tier0() {
+    let m = model(RING, "INIT Init\nNEXT Next\n");
+    let cache = tempfile::tempdir().unwrap();
+    let dir = cache.path().to_str().unwrap();
+    let (code, v) = check(&m, &["--cache-dir", dir, "--cpu-backend", "jit"], &[WAIT]);
+    assert_eq!(code, Some(0), "{v}");
+    let key = v["cache"]["key"].as_str().expect("cached key");
+    let image_path = cache.path().join(format!("v1/code/{key}.wscode"));
+    assert!(image_path.is_file());
+
+    // corrupt the cached .wscode file; automatic mode must treat it as cold and let tier 0 win
+    fs::write(&image_path, b"corrupt truncated wscode").unwrap();
+    let (code, v) = check(&m, &["--cache-dir", dir, "--cpu-backend", "auto"], &[WAIT]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(v["speculative"], "tier0", "{v}");
+    assert_eq!(counts(&v), RING_COUNTS);
+}
+
+#[test]
 fn a_probe_that_would_print_leaves_the_print_to_the_check() {
     let m = model(NOISY, "INIT Init\nNEXT Next\n");
     for (backend, engine) in [("auto", "jit"), ("interp", "interp"), ("jit", "jit")] {

@@ -1989,15 +1989,15 @@ Next == x < 3 /\ x' = x + 1
 }
 
 #[test]
-fn compile_deadline_falls_back_to_interpreter_when_probe_stops_without_answer() {
+fn compile_deadline_retries_compiled_when_probe_stops_out_of_reach() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     // 40,001 states with a 300-way disjunction ensure the 35,000-state probe spends well over
     // several hundred milliseconds before hitting OutOfReach while compilation polls past the
     // 1 ms deadline in milliseconds, eliminating any race between probe completion and deadline
     fs::write(
-        dir.path().join("DeadlineFallback.tla"),
-        r#"---- MODULE DeadlineFallback ----
+        dir.path().join("DeadlineRetry.tla"),
+        r#"---- MODULE DeadlineRetry ----
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
@@ -2007,18 +2007,18 @@ Next == (x < 40000 /\ x' = x + 1) \/ (\E k \in 1..300 : x = 500000 + k /\ x' = k
     )
     .unwrap();
     fs::write(
-        dir.path().join("DeadlineFallback.cfg"),
+        dir.path().join("DeadlineRetry.cfg"),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
 
-    // 35,000-state probe limit keeps the probe running well past 1 ms so Halt::Deadline fires,
-    // then the probe stops without a model answer (OutOfReach) and the check falls back
-    // directly to the live interpreter without caching a decline or reporting unsupported
+    // 35,000-state probe limit keeps the probe running well past 1 ms so Halt::Deadline fires;
+    // when the probe then stops OutOfReach, the check retries CPU compilation with no deadline
+    // and completes compiled on JIT without caching a decline or reporting unsupported
     let r = run(
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
-            .args(["check", "DeadlineFallback.tla", "--json", "--cache-dir"])
+            .args(["check", "DeadlineRetry.tla", "--json", "--cache-dir"])
             .arg(&cache)
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_COMPILE_MAX_MS", "1")
@@ -2030,37 +2030,147 @@ Next == (x < 40000 /\ x' = x + 1) \/ (\E k \in 1..300 : x = 500000 + k /\ x' = k
         0,
     );
     assert_eq!(r["result"], "ok", "{r}");
-    assert_eq!(r["cpu_backend"], "interp", "{r}");
+    assert_eq!(r["cpu_backend"], "jit", "{r}");
     assert_eq!(r["stats"]["distinct"], 40_001, "{r}");
     assert_eq!(r["stats"]["generated"], 40_001, "{r}");
+    assert_eq!(r["tier0"]["outcome"], "promoted", "{r}");
+    assert!(r["error"].is_null(), "{r}");
+}
+
+#[test]
+fn compile_deadline_falls_back_to_interpreter_when_probe_has_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    // PrintT runs only at x = 15,000 so startup has no effects, the probe stays running past
+    // the 1 ms compile deadline (triggering Halt::Deadline), and then stops with HadEffects so
+    // wait_after_deadline falls back to the live interpreter and prints once
+    fs::write(
+        dir.path().join("DeadlineEffects.tla"),
+        r#"---- MODULE DeadlineEffects ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next ==
+    \/ (\E k \in 1..300 : x = 500000 + k /\ x' = k)
+    \/ (x < 20000 /\ (IF x = 15000 THEN PrintT("mid") ELSE TRUE) /\ x' = x + 1)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("DeadlineEffects.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "DeadlineEffects.tla", "--no-cache", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_COMPILE_MAX_MS", "1")
+            .env("WARPSPEC_TIER0_MAX_STATES", "30000")
+            .env("WARPSPEC_TIER0_MAX_MS", "60000")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE"),
+        0,
+    );
+    assert_eq!(r["result"], "ok", "{r}");
+    assert_eq!(r["cpu_backend"], "interp", "{r}");
+    assert_eq!(r["stats"]["distinct"], 20_001, "{r}");
+    assert_eq!(r["prints"], json!(["\"mid\""]), "{r}");
     assert!(r["error"].is_null(), "{r}");
     assert!(
         r["notes"].as_array().unwrap().iter().any(|n| n
             .as_str()
             .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
-        "expected deadline fallback note so we know Halt::Deadline fired: {r}"
+        "expected deadline fallback note: {r}"
     );
+}
 
-    // unset WARPSPEC_COMPILE_MAX_MS does not abort and proves no decline was cached
-    let unbounded = run(
-        Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .current_dir(dir.path())
-            .args([
-                "check",
-                "DeadlineFallback.tla",
-                "--cpu",
-                "--json",
-                "--cache-dir",
-            ])
-            .arg(&cache)
-            .env("WARPSPEC_TIER0", "off")
-            .env_remove("WARPSPEC_COMPILE_MAX_MS")
-            .env_remove("WARPSPEC_CPU_BACKEND"),
-        0,
+#[cfg(unix)]
+#[test]
+fn gen_accepts_stdin_cfg_while_check_declines_caching_non_regular_cfg() {
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+    )
+    .unwrap();
+    let cfg_text = "INIT Init\nNEXT Next\n";
+    let out_rs = root.join("out/M.rs");
+
+    // warpspec gen with /dev/stdin cfg piped on stdin must succeed
+    let mut gen_cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .args(["gen", "M.tla", "/dev/stdin"])
+        .arg(&out_rs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    gen_cmd
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(cfg_text.as_bytes())
+        .unwrap();
+    let gen_out = gen_cmd.wait_with_output().unwrap();
+    assert!(
+        gen_out.status.success(),
+        "gen /dev/stdin failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
     );
-    assert_eq!(unbounded["result"], "ok", "{unbounded}");
-    assert_eq!(unbounded["cpu_backend"], "jit", "{unbounded}");
-    assert_eq!(unbounded["stats"]["distinct"], 40_001, "{unbounded}");
+    assert!(out_rs.is_file());
+
+    // warpspec check with /dev/stdin cfg piped on stdin must still succeed without draining
+    // stdin before startup and without caching or starting a tier-0 probe
+    let cache = root.join("cache");
+    let mut chk = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .args([
+            "check",
+            "M.tla",
+            "/dev/stdin",
+            "--cpu",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .env("WARPSPEC_NO_GPU", "1")
+        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chk.stdin
+        .take()
+        .unwrap()
+        .write_all(cfg_text.as_bytes())
+        .unwrap();
+    let chk_out = chk.wait_with_output().unwrap();
+    assert_eq!(
+        chk_out.status.code(),
+        Some(0),
+        "check /dev/stdin failed: {}",
+        String::from_utf8_lossy(&chk_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&chk_out.stdout).unwrap();
+    assert_eq!(report["stats"]["distinct"], 3, "{report}");
+    assert!(
+        report["cache"].is_null(),
+        "non-regular cfg must not be cached: {report}"
+    );
+    assert!(
+        report["speculative"].is_null(),
+        "non-regular cfg must not start tier-0 probe: {report}"
+    );
 }
 
 #[test]

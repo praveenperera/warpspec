@@ -1,5 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CpuOnly, Path, Plan, deadline_fallback, execute, tier0};
+use super::{CacheKey, CpuOnly, Path, Plan, deadline_from_gpu, execute, tier0};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -512,13 +512,15 @@ fn compiled_under<T>(
     Ok(package)
 }
 
-/// Whether the code cache already holds a warm CPU `.wscode` image for this check
-fn has_warm_cpu_image(
+/// Computes the CPU pre-compile cache key once and reports whether a valid current-target
+/// `.wscode` image already exists, storing the key on `engines` so `execute` does not re-parse
+/// sources
+fn check_warm_cpu_image<'a>(
     ready: &ReadyRun<'_, LiveEffects>,
     opts: CompileOptions,
-    cache: Option<&crate::cache::Store>,
+    engines: &mut super::Engines<'a>,
 ) -> bool {
-    let Some(store) = cache else {
+    let Some(store) = engines.cache else {
         return false;
     };
     if !store.keeps_images() || !store.has_code_dir() {
@@ -531,9 +533,12 @@ fn has_warm_cpu_image(
     let Ok(input) = snap.compiler_input(request) else {
         return false;
     };
-    store
-        .input_key(&input, opts)
-        .is_some_and(|key| key.has_cached_image())
+    let key = store.input_key(&input, opts);
+    let warm = key
+        .as_ref()
+        .is_some_and(crate::cache::InputKey::has_cached_image);
+    engines.cpu_key = CacheKey::Computed(key);
+    warm
 }
 
 pub(super) fn dispatch(
@@ -564,9 +569,9 @@ pub(super) fn dispatch(
     } else if !forced && let Some(why) = no_gpu_env() {
         Attempt::Declined(why)
     } else {
-        // a warm CPU .wscode image gives up the tier-0 probe before GPU or CPU compilation starts
-        // so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS to degrade to the interpreter
-        if !forced && engines.tier0.is_running() && has_warm_cpu_image(&ready, opts, engines.cache)
+        // a validated warm CPU .wscode image gives up the tier-0 probe before GPU or CPU
+        // compilation starts so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS
+        if !forced && engines.tier0.is_running() && check_warm_cpu_image(&ready, opts, &mut engines)
         {
             engines.tier0.give_up();
         }
@@ -593,7 +598,7 @@ pub(super) fn dispatch(
                     "forced GPU compilation stopped on a deadline".into(),
                 ));
             }
-            deadline_fallback(ready, plan, engines.tier0, output)
+            deadline_from_gpu(ready, plan, opts, engines, output)
         }
         other => settle_attempt(
             other,
@@ -1079,6 +1084,7 @@ mod tests {
                             cache: None,
                             tier0: &mut race,
                             compile_deadline: None,
+                            cpu_key: crate::dispatch::CacheKey::Uncomputed,
                         };
                         settle_attempt(
                             classify_device_stop::<()>(DeviceStop::Evidence(
