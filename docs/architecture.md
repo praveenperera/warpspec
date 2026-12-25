@@ -637,10 +637,11 @@ A check of no variables has no state to pack, so the layout refuses it (`StateSh
 
 ### Pipeline parity tests
 
-`cargo test --locked -p warpspec-gen --test pipeline_parity --test maps --test let_provenance --test hostile_text` runs each case on the reference interpreter and through `warpspec_gen::pipeline::compile`. They share `crates/gen/tests/support/parity.rs`:
+`cargo test --locked -p warpspec-gen --test pipeline_parity --test maps --test let_provenance --test hostile_text --test context_matrix` runs each case on the reference interpreter and through `warpspec_gen::pipeline::compile`. They share `crates/gen/tests/support/parity.rs`:
 
 - A case the pipeline compiles is searched on the raw and the optimized LIR, each on the LIR interpreter and Cranelift. States, fingerprints, checks, prints and trace walks must agree, and the counts and verdict must be the reference interpreter's. Some cases also run the emitted Rust runner through rustc.
 - A case the pipeline does not compile must give the typed `DeclineReason` the test names, and the interpreter must still give TLC's counts and verdict or refuse.
+- `context_matrix` crosses 28 TLA+ context wrappers (direct `Next`/`INVARIANT`, `LET`, operator arguments, `IF`, quantifiers, `INSTANCE`, pruned successors, `VIEW`, and `Init`/primed scopes) with operator and error-class probes under real hints and `misguess` wrong hints, checking raw and optimized LIR against the reference interpreter's verdict, counts, and error class.
 
 The cases cover states of 1 through 19 words and one state with 513 successors.
 

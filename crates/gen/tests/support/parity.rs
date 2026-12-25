@@ -13,7 +13,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use warpspec_abi::wire::claim::UnkeyedInit;
-use warpspec_abi::{FaultCause, FaultKind, FaultStage, RaisedKind};
+use warpspec_abi::{
+    FaultCause, FaultKind, FaultStage, InvFailureKind, RaisedKind, decode_inv_code,
+};
 use warpspec_cranelift::bfs::{self, Model as BfsModel, Stop as FirstStop};
 use warpspec_cranelift::{Arena, CompiledModel, FirstFailure, Hosts, StateBuf, TracedModel};
 use warpspec_gen::pipeline::control::{CompileControl, ControlledError};
@@ -295,25 +297,6 @@ impl Case {
             options: self.compile,
         };
         model.outcome(reference)
-    }
-
-    /// How the check compiled from hints `seed` made wrong compares with `reference`, also
-    /// checking raw vs optimized LIR and exact error classes against `verdict`
-    pub fn misguessed_strict(
-        &self,
-        reference: &Reference,
-        verdict: Option<&Verdict>,
-        seed: u64,
-    ) -> Outcome {
-        let snapshot = self.snapshot();
-        misguessed_from_snapshot(
-            &self.name,
-            &snapshot,
-            self.compile,
-            reference,
-            verdict,
-            seed,
-        )
     }
 
     /// Runs the check on the reference interpreter and compiles its startup, returning the raw
@@ -736,15 +719,18 @@ impl Compiled {
                 Some(FirstStop::Encoding) => End::NextError,
                 // TLC checks a successor before the CONSTRAINT prunes it, and names the same check
                 Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
-                    let k = code
-                        & !(m.meta.inv_eval_error
-                            | m.meta.inv_overflow
-                            | warpspec_abi::INV_TRAP_MASK);
-                    let failed = m.meta.invariant_names[k as usize - 1].clone();
-                    if code & (m.meta.inv_eval_error | m.meta.inv_overflow) != 0 {
-                        End::InvariantError(failed)
-                    } else {
-                        End::Violated(failed)
+                    let decoded = decode_inv_code(code)
+                        .unwrap_or_else(|| panic!("{name}: invalid invariant code {code:#x}"));
+                    let failed = m.meta.invariant_names[decoded.index].clone();
+                    match decoded.kind {
+                        InvFailureKind::Violated => End::Violated(failed),
+                        InvFailureKind::EvalError => End::InvariantError(failed),
+                        InvFailureKind::Overflow => {
+                            panic!(
+                                "{name}: invariant `{failed}` stopped without an answer (code={code:#x}, trap={:?})",
+                                decoded.trap
+                            );
+                        }
                     }
                 }
             };
@@ -789,22 +775,22 @@ impl Compiled {
             .counts
             .is_none_or(|(n, ..)| n <= STATE_LIMIT as u64);
         let mut any_stopped = false;
-        let mut raw_walk: Option<Walk> = None;
+        let mut raw_steps: Option<Vec<Step>> = None;
         for (stage, m) in [("raw", &self.raw), ("opt", self.lir())] {
             let (outcome, walked) =
                 check_module_strict(&self.name, stage, m, reference, verdict, short);
             match outcome {
                 Outcome::Agrees => {
                     if let Some(walked) = walked {
-                        if let Some(prev) = &raw_walk {
-                            if prev.steps != walked.steps || prev.prints != walked.prints {
+                        if let Some(prev) = &raw_steps {
+                            if prev != &walked {
                                 return Outcome::Wrong(format!(
                                     "{}: raw vs opt LIR walk diverged",
                                     self.name
                                 ));
                             }
                         } else {
-                            raw_walk = Some(walked);
+                            raw_steps = Some(walked);
                         }
                     }
                 }
@@ -1055,8 +1041,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
         }
         Engine::Cranelift => {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles the module");
-            let traced = (!m.meta.runtime && m.intern.is_none())
-                .then(|| TracedModel::compile_with(m, hosts).expect("the trace walks compile"));
+            let traced = TracedModel::compile_with(m, hosts).expect("the trace walks compile");
             expand(m, limit, |s| {
                 let mut buf = StateBuf::new(jit.words());
                 let fingerprint = (
@@ -1067,13 +1052,13 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
                 let invariants = jit.invariants_hold(s);
                 let returned = jit.successors(s, &mut buf);
                 let kept: Vec<Vec<u64>> = buf.states().map(<[_]>::to_vec).collect();
-                // a failed check on a pruned successor or an overflow ends the search there, and so
-                // does a state that fails an invariant, whose successors may leave the range the
-                // invariant gives a variable, so a trace walks none of them
-                if let Some(traced) = &traced
-                    && invariants == 0
+                // a failed check on a pruned successor ends the search there, and so does a state
+                // that fails an invariant, whose successors may leave the range the invariant gives
+                // a variable, so a trace walks neither
+                if invariants == 0
                     && buf.pruned().is_empty()
-                    && buf.overflow_count() == 0
+                    && !m.meta.runtime
+                    && m.intern.is_none()
                 {
                     let mut edges = Vec::new();
                     traced.traced_successors(s, &mut |_, t| edges.push(t.to_vec()));
@@ -1454,17 +1439,23 @@ fn misguessed_from_snapshot(
         Err(LowerError::Declined(why)) => return Outcome::Declined(Decline::from(&why)),
         Err(other) => return Outcome::Wrong(format!("{other}")),
     };
-    let raw = analyze(&input, options)
-        .ok()
-        .and_then(|f| infer_schema(f.misguess(seed)).ok())
-        .and_then(|l| specialize(l).ok())
-        .and_then(|c| verify_core(c).ok())
-        .and_then(|c| lower_raw(&c).ok())
+    let raw = match analyze(&input, options)
+        .map_err(|e| format!("analyze: {e}"))
+        .and_then(|f| infer_schema(f.misguess(seed)).map_err(|e| format!("infer_schema: {e}")))
+        .and_then(|l| specialize(l).map_err(|e| format!("specialize: {e}")))
+        .and_then(|c| verify_core(c).map_err(|e| format!("verify_core: {e}")))
+        .and_then(|c| lower_raw(&c).map_err(|e| format!("lower_raw: {e}")))
         .and_then(|(artifact, _)| match artifact {
-            CompiledArtifact::Verdict(m) => Some(m),
-            CompiledArtifact::Probe(_) => None,
-        })
-        .unwrap_or_else(|| package.lir().expect("a verdict module").clone());
+            CompiledArtifact::Verdict(m) => Ok(m),
+            CompiledArtifact::Probe(_) => Err("lower_raw returned a Probe artifact".into()),
+        }) {
+        Ok(raw) => raw,
+        Err(why) => {
+            return Outcome::Wrong(format!(
+                "{name} (seed={seed}): raw compilation failed after finish() succeeded: {why}"
+            ));
+        }
+    };
     let model = Compiled {
         name: name.into(),
         raw,
@@ -1582,7 +1573,7 @@ fn check_module_strict(
     reference: &Reference,
     verdict: Option<&Verdict>,
     walk_engines: bool,
-) -> (Outcome, Option<Walk>) {
+) -> (Outcome, Option<Vec<Step>>) {
     let check = std::panic::AssertUnwindSafe(|| {
         with_runtime(m, |hosts| {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
@@ -1600,13 +1591,7 @@ fn check_module_strict(
                     None,
                 );
             }
-            (
-                Outcome::Agrees,
-                Some(Walk {
-                    steps: jit_steps,
-                    prints: Vec::new(),
-                }),
-            )
+            (Outcome::Agrees, Some(jit_steps))
         })
         .0
     });
@@ -1723,16 +1708,16 @@ fn verify_compiled_bfs(
             Outcome::Agrees
         }
         Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
-            if code & m.meta.inv_overflow != 0 {
-                return Outcome::Stopped;
-            }
-            let k =
-                code & !(m.meta.inv_eval_error | m.meta.inv_overflow | warpspec_abi::INV_TRAP_MASK);
-            let failed = m.meta.invariant_names[k as usize - 1].clone();
-            let end = if code & m.meta.inv_eval_error != 0 {
-                End::InvariantError(failed)
-            } else {
-                End::Violated(failed)
+            let Some(decoded) = decode_inv_code(code) else {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): invalid invariant code {code:#x}"
+                ));
+            };
+            let failed = m.meta.invariant_names[decoded.index].clone();
+            let end = match decoded.kind {
+                InvFailureKind::Overflow => return Outcome::Stopped,
+                InvFailureKind::EvalError => End::InvariantError(failed),
+                InvFailureKind::Violated => End::Violated(failed),
             };
             if end != reference.end {
                 return Outcome::Wrong(format!(

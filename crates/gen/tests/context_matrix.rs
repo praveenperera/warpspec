@@ -3,13 +3,18 @@
 //! Proves the core compiler soundness invariant across every `(context, probe)` cell: whenever
 //! `pipeline::compile` compiles a spec (with real hints or with `misguess` wrong hints), raw LIR,
 //! optimized LIR, the LIR interpreter, and Cranelift MUST either produce the exact same verdict,
-//! error class (core eval vs standard module vs pruning stage vs init VIEW), and
-//! `(distinct, generated, depth)` counts as the reference interpreter, OR decline/stop cleanly
-//! without producing a wrong answer
+//! error class, and `(distinct, generated, depth)` counts as the reference interpreter, OR
+//! decline/stop cleanly without producing a wrong answer.
+//!
+//! Error-class coverage matches TLC's and the ABI's granularity: `Next`, `CONSTRAINT`,
+//! `ACTION_CONSTRAINT`, `VIEW`, and `Init` `VIEW` check exact `Core` vs `Module`/`Assert` fault
+//! class, while `INVARIANT` checks `Violated` vs `EvalError` vs `Overflow` (matching TLC's uniform
+//! exit-75 invariant evaluation error and `INV_EVAL_ERROR` ABI)
 
 #[path = "support/parity.rs"]
 mod parity;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use parity::{Case, Outcome, on_checker_stack};
@@ -1180,11 +1185,48 @@ const EXTRA_CONTEXT_PROBES: &[Probe] = &[
 #[derive(Default)]
 struct MatrixStats {
     total: usize,
-    settled: usize,
+    settled: BTreeSet<String>,
     compiled_agreed: usize,
-    declined: usize,
-    stopped: usize,
-    wrong: Vec<String>,
+    declined: BTreeSet<String>,
+    stopped: BTreeSet<String>,
+    wrong: BTreeMap<String, String>,
+}
+
+fn diff_exact_set(
+    label: &str,
+    kind: &str,
+    actual: &BTreeSet<String>,
+    expected: &[&str],
+) -> Option<String> {
+    let mut expected_set = BTreeSet::new();
+    for &item in expected {
+        assert!(
+            expected_set.insert(item.to_string()),
+            "{label}: duplicate entry `{item}` in expected {kind} allowlist"
+        );
+    }
+    assert!(
+        expected.windows(2).all(|w| w[0] < w[1]),
+        "{label}: expected {kind} allowlist must be strictly sorted"
+    );
+    if actual == &expected_set {
+        return None;
+    }
+    let added: Vec<&str> = actual
+        .difference(&expected_set)
+        .map(String::as_str)
+        .collect();
+    let removed: Vec<&str> = expected_set
+        .difference(actual)
+        .map(String::as_str)
+        .collect();
+    let formatted: Vec<String> = actual.iter().map(|s| format!("{s:?}")).collect();
+    Some(format!(
+        "{label}: {kind} set changed (expected {}, got {})\n  unexpectedly {kind}: {added:?}\n  no longer {kind}: {removed:?}\n  actual sorted: [{}]",
+        expected_set.len(),
+        actual.len(),
+        formatted.join(", ")
+    ))
 }
 
 impl MatrixStats {
@@ -1197,18 +1239,22 @@ impl MatrixStats {
                 let (ran, verdict) = case.run_with_verdict();
                 match &ran.compiled {
                     None => {
-                        self.settled += 1;
+                        self.settled.insert(cell);
                     }
                     Some(Err(_)) => {
-                        self.declined += 1;
+                        self.declined.insert(cell);
                     }
                     Some(Ok(model)) => {
                         match model.strict_outcome(&ran.reference, verdict.as_ref()) {
                             Outcome::Agrees => self.compiled_agreed += 1,
-                            Outcome::Declined(_) => self.declined += 1,
-                            Outcome::Stopped => self.stopped += 1,
+                            Outcome::Declined(_) => {
+                                self.declined.insert(cell);
+                            }
+                            Outcome::Stopped => {
+                                self.stopped.insert(cell);
+                            }
                             Outcome::Wrong(why) => {
-                                self.wrong.push(format!("{cell}: {why}"));
+                                self.wrong.insert(cell, why);
                             }
                         }
                     }
@@ -1217,115 +1263,416 @@ impl MatrixStats {
         }
     }
 
-    fn report(&self, label: &str, min_compiled_agreed: usize) {
+    fn summary_line(&self, label: &str) -> String {
         let mut line = String::new();
         let _ = write!(
             line,
             "[{label}] total={} compiled_agreed={} settled={} declined={} stopped={} wrong={}",
             self.total,
             self.compiled_agreed,
-            self.settled,
-            self.declined,
-            self.stopped,
+            self.settled.len(),
+            self.declined.len(),
+            self.stopped.len(),
             self.wrong.len(),
         );
+        line
+    }
+
+    fn assert_exact(&self, label: &str, expected_declined: &[&str], expected_stopped: &[&str]) {
+        let line = self.summary_line(label);
         println!("{line}");
         assert!(
             self.wrong.is_empty(),
             "{label}: {} wrong cell(s):\n{}",
             self.wrong.len(),
-            self.wrong.join("\n")
+            self.wrong
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         assert!(
-            self.compiled_agreed >= min_compiled_agreed,
-            "{label}: expected at least {min_compiled_agreed} compiled_agreed cells, got {} ({line})",
-            self.compiled_agreed
+            self.settled.is_empty(),
+            "{label}: unexpected startup-settled cells: {:?}",
+            self.settled
+        );
+        let mut diffs = Vec::new();
+        if let Some(d) = diff_exact_set(label, "declined", &self.declined, expected_declined) {
+            diffs.push(d);
+        }
+        if let Some(d) = diff_exact_set(label, "stopped", &self.stopped, expected_stopped) {
+            diffs.push(d);
+        }
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+        assert_eq!(
+            self.compiled_agreed + self.declined.len() + self.stopped.len(),
+            self.total,
+            "{label}: outcome accounting mismatch ({line})"
+        );
+    }
+
+    fn assert_exact_with_known_wrong(
+        &self,
+        label: &str,
+        expected_known_wrong: &[&str],
+        expected_declined: &[&str],
+        expected_stopped: &[&str],
+    ) {
+        let line = self.summary_line(label);
+        println!("{line}");
+        assert!(
+            self.settled.is_empty(),
+            "{label}: unexpected startup-settled cells: {:?}",
+            self.settled
+        );
+        let actual_wrong: BTreeSet<String> = self.wrong.keys().cloned().collect();
+        let mut diffs = Vec::new();
+        if let Some(d) = diff_exact_set(label, "known_wrong", &actual_wrong, expected_known_wrong) {
+            diffs.push(d);
+        }
+        if let Some(d) = diff_exact_set(label, "declined", &self.declined, expected_declined) {
+            diffs.push(d);
+        }
+        if let Some(d) = diff_exact_set(label, "stopped", &self.stopped, expected_stopped) {
+            diffs.push(d);
+        }
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+        assert_eq!(
+            self.compiled_agreed + self.declined.len() + self.stopped.len() + self.wrong.len(),
+            self.total,
+            "{label}: outcome accounting mismatch ({line})"
         );
     }
 }
 
 #[test]
 fn seq_and_finiteset_error_class_matrix() {
+    const EXPECTED_DECLINED: &[&str] = &["ViewMerge_AppendWrongType", "ViewMerge_HeadWrongType"];
+    const EXPECTED_STOPPED: &[&str] = &["ViewMerge_CardinalityWrongType", "ViewMerge_LenWrongType"];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, &STD_MODULE_PROBES[..14]);
-        stats.report("seq_finiteset", 100);
+        stats.assert_exact("seq_finiteset", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
 #[test]
 fn bags_and_selectseq_error_class_matrix() {
+    const EXPECTED_DECLINED: &[&str] = &[
+        "ViewMerge_BagAddWrongType",
+        "ViewMerge_BagCardinalityValid",
+        "ViewMerge_BagCardinalityWrongType",
+        "ViewMerge_BagToSetWrongType",
+        "ViewMerge_CopiesInValid",
+        "ViewMerge_CopiesInWrongType",
+        "ViewMerge_SelectSeqWrongType",
+        "ViewMerge_SetToBagValid",
+        "ViewMerge_SetToBagWrongType",
+    ];
+    const EXPECTED_STOPPED: &[&str] = &[
+        "DirectInv_BagAddValid",
+        "DirectInv_BagAddWrongType",
+        "DirectInv_BagCardinalityValid",
+        "DirectInv_BagCardinalityWrongType",
+        "DirectInv_CopiesInValid",
+        "DirectInv_CopiesInWrongType",
+        "DirectInv_SetToBagValid",
+        "DirectInv_SetToBagWrongType",
+        "DirectNext_BagAddValid",
+        "DirectNext_BagAddWrongType",
+        "DirectNext_BagCardinalityValid",
+        "DirectNext_BagCardinalityWrongType",
+        "DirectNext_CopiesInValid",
+        "DirectNext_CopiesInWrongType",
+        "DirectNext_SetToBagValid",
+        "DirectNext_SetToBagWrongType",
+        "IfMixed_BagAddValid",
+        "IfMixed_BagAddWrongType",
+        "IfMixed_BagCardinalityValid",
+        "IfMixed_BagCardinalityWrongType",
+        "IfMixed_CopiesInValid",
+        "IfMixed_CopiesInWrongType",
+        "IfMixed_SetToBagValid",
+        "IfMixed_SetToBagWrongType",
+        "InNextPrimed_BagAddValid",
+        "InNextPrimed_BagAddWrongType",
+        "InNextPrimed_BagCardinalityValid",
+        "InNextPrimed_BagCardinalityWrongType",
+        "InNextPrimed_CopiesInValid",
+        "InNextPrimed_CopiesInWrongType",
+        "InNextPrimed_SetToBagValid",
+        "InNextPrimed_SetToBagWrongType",
+        "InstanceTop_BagAddValid",
+        "InstanceTop_BagAddWrongType",
+        "InstanceTop_BagCardinalityValid",
+        "InstanceTop_BagCardinalityWrongType",
+        "InstanceTop_CopiesInValid",
+        "InstanceTop_CopiesInWrongType",
+        "InstanceTop_SetToBagValid",
+        "InstanceTop_SetToBagWrongType",
+        "LetRepeated_BagAddValid",
+        "LetRepeated_BagAddWrongType",
+        "LetRepeated_BagCardinalityValid",
+        "LetRepeated_BagCardinalityWrongType",
+        "LetRepeated_CopiesInValid",
+        "LetRepeated_CopiesInWrongType",
+        "LetRepeated_SetToBagValid",
+        "LetRepeated_SetToBagWrongType",
+        "OpRepeated_BagAddValid",
+        "OpRepeated_BagAddWrongType",
+        "OpRepeated_BagCardinalityValid",
+        "OpRepeated_BagCardinalityWrongType",
+        "OpRepeated_CopiesInValid",
+        "OpRepeated_CopiesInWrongType",
+        "OpRepeated_SetToBagValid",
+        "OpRepeated_SetToBagWrongType",
+        "PrunedConstraint_BagAddValid",
+        "PrunedConstraint_BagAddWrongType",
+        "PrunedConstraint_BagCardinalityValid",
+        "PrunedConstraint_BagCardinalityWrongType",
+        "PrunedConstraint_CopiesInValid",
+        "PrunedConstraint_CopiesInWrongType",
+        "PrunedConstraint_SetToBagValid",
+        "PrunedConstraint_SetToBagWrongType",
+        "QuantCommaExists_BagAddValid",
+        "QuantCommaExists_BagAddWrongType",
+        "QuantCommaExists_BagCardinalityValid",
+        "QuantCommaExists_BagCardinalityWrongType",
+        "QuantCommaExists_CopiesInValid",
+        "QuantCommaExists_CopiesInWrongType",
+        "QuantCommaExists_SetToBagValid",
+        "QuantCommaExists_SetToBagWrongType",
+        "ViewMerge_BagAddValid",
+    ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, &STD_MODULE_PROBES[14..]);
-        stats.report("bags_selectseq", 40);
+        stats.assert_exact("bags_selectseq", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
 #[test]
 fn set_and_mixed_kind_matrix() {
+    const EXPECTED_DECLINED: &[&str] = &["ViewMerge_CrossValid", "ViewMerge_CrossWrongType"];
+    const EXPECTED_STOPPED: &[&str] = &[
+        "DirectInv_CrossWrongType",
+        "DirectNext_CrossWrongType",
+        "IfMixed_CrossWrongType",
+        "InstanceTop_CrossWrongType",
+        "LetRepeated_CrossWrongType",
+        "OpRepeated_CrossWrongType",
+        "QuantCommaExists_CrossWrongType",
+        "ViewMerge_EqMixedKind",
+        "ViewMerge_InMixedKind",
+        "ViewMerge_InWrongType",
+        "ViewMerge_SubseteqWrongType",
+    ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, SET_MIXED_PROBES);
-        stats.report("set_mixed", 120);
+        stats.assert_exact("set_mixed", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
 #[test]
 fn arith_and_indexing_matrix() {
+    const EXPECTED_DECLINED: &[&str] = &["ViewMerge_DomainWrongType"];
+    const EXPECTED_STOPPED: &[&str] = &["ViewMerge_ArithWrongType", "ViewMerge_ExceptWrongKind"];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, ARITH_INDEX_PROBES);
-        stats.report("arith_index", 100);
+        stats.assert_exact("arith_index", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
 #[test]
 fn short_circuit_and_eval_order_matrix() {
+    const EXPECTED_DECLINED: &[&str] = &[];
+    const EXPECTED_STOPPED: &[&str] = &[];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, SHORT_CIRCUIT_PROBES);
-        stats.report("short_circuit", 100);
+        stats.assert_exact("short_circuit", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
 #[test]
 fn extra_context_variants_scoping_matrix() {
-    // verify CANONICAL and EXTRA partition ALL with zero duplicates
+    // verify CANONICAL and EXTRA partition ALL with zero duplicates, and every probe name is unique
+    let all_names: BTreeSet<&str> = Context::ALL.iter().map(|c| c.name()).collect();
+    let canonical_names: BTreeSet<&str> = Context::CANONICAL.iter().map(|c| c.name()).collect();
+    let extra_names: BTreeSet<&str> = Context::EXTRA.iter().map(|c| c.name()).collect();
     assert_eq!(
-        Context::CANONICAL.len() + Context::EXTRA.len(),
-        Context::ALL.len()
+        all_names.len(),
+        Context::ALL.len(),
+        "duplicate Context::ALL name"
     );
+    assert_eq!(
+        canonical_names.len(),
+        Context::CANONICAL.len(),
+        "duplicate Context::CANONICAL name"
+    );
+    assert_eq!(
+        extra_names.len(),
+        Context::EXTRA.len(),
+        "duplicate Context::EXTRA name"
+    );
+    assert!(
+        canonical_names.is_disjoint(&extra_names),
+        "CANONICAL and EXTRA share contexts: {:?}",
+        canonical_names
+            .intersection(&extra_names)
+            .collect::<Vec<_>>()
+    );
+    let union_names: BTreeSet<&str> = canonical_names.union(&extra_names).copied().collect();
+    assert_eq!(union_names, all_names, "CANONICAL U EXTRA != ALL");
+
+    let mut all_probes = BTreeSet::new();
+    for probe in STD_MODULE_PROBES
+        .iter()
+        .chain(SET_MIXED_PROBES)
+        .chain(ARITH_INDEX_PROBES)
+        .chain(SHORT_CIRCUIT_PROBES)
+        .chain(KNOWN_MASTER_BUG_PROBES)
+    {
+        assert!(
+            all_probes.insert(probe.name),
+            "duplicate probe name `{}` across probe families",
+            probe.name
+        );
+    }
+    let extra_probes: BTreeSet<&str> = EXTRA_CONTEXT_PROBES.iter().map(|p| p.name).collect();
+    assert_eq!(
+        extra_probes.len(),
+        EXTRA_CONTEXT_PROBES.len(),
+        "duplicate probe in EXTRA_CONTEXT_PROBES"
+    );
+
+    const EXPECTED_DECLINED: &[&str] = &[];
+    const EXPECTED_STOPPED: &[&str] = &[
+        "DirectInvAll_SetToBagValid",
+        "IfTaken_SetToBagValid",
+        "LetDependent_SetToBagValid",
+        "LetInv_SetToBagValid",
+        "LetShadowed_SetToBagValid",
+        "LetSingle_SetToBagValid",
+        "OpShadowed_SetToBagValid",
+        "OpSingle_SetToBagValid",
+    ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(&Context::EXTRA[..9], EXTRA_CONTEXT_PROBES);
-        stats.report("extra_scoping", 70);
+        stats.assert_exact("extra_scoping", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
 #[test]
 fn extra_context_variants_control_view_matrix() {
+    const EXPECTED_DECLINED: &[&str] = &[
+        "InInit_AndReachedError",
+        "InInit_DivByZero",
+        "InInit_FnApplyOutOfDomain",
+        "InInit_HeadEmpty",
+        "InInit_SetToBagValid",
+        "InInit_SubseteqWrongType",
+    ];
+    const EXPECTED_STOPPED: &[&str] = &[
+        "InstanceLet_SetToBagValid",
+        "PrunedActionConstraint_SetToBagValid",
+        "PrunedFalseAfter_SetToBagValid",
+        "QuantCommaForall_AndReachedError",
+        "QuantCommaForall_DivByZero",
+        "QuantCommaForall_FnApplyOutOfDomain",
+        "QuantCommaForall_HeadEmpty",
+        "QuantCommaForall_SetToBagValid",
+        "QuantCommaForall_SubseteqWrongType",
+        "QuantNested_AndReachedError",
+        "QuantNested_DivByZero",
+        "QuantNested_FnApplyOutOfDomain",
+        "QuantNested_HeadEmpty",
+        "QuantNested_SetToBagValid",
+        "QuantNested_SubseteqWrongType",
+    ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(&Context::EXTRA[9..], EXTRA_CONTEXT_PROBES);
-        stats.report("extra_control_view", 70);
+        stats.assert_exact("extra_control_view", EXPECTED_DECLINED, EXPECTED_STOPPED);
     });
 }
 
-/// Known pre-existing `master` bugs discovered by this harness (see `KNOWN_MASTER_BUG_PROBES` doc
-/// comment for exact TLC, interpreter, and compiled verdicts and root causes)
+/// Active regression lock for confirmed pre-existing `master` operator error-class and refusal
+/// bugs (see `KNOWN_MASTER_BUG_PROBES` doc comment for exact TLC, interpreter, and compiled
+/// verdicts). Locks today's exact known-wrong cells while enforcing zero unexpected wrongs on the
+/// remaining cells; the follow-up operator error-class PR will remove this allowlist and add
+/// `tests/soundness_audit/` regression cases
 #[test]
-#[ignore = "known master bugs: SubsetWrongType/SetCupWrongType/BigUnionNonSetWrongType emit ModuleError via no_more_than->cardinality instead of Core EvalError, and SetCupWrongType/BigUnionWrongType diverge from interpreter refusal"]
 fn known_master_bug_set_error_class_and_refusal_parity() {
+    const EXPECTED_KNOWN_WRONG: &[&str] = &[
+        "DirectInv_BigUnionNonSetWrongType",
+        "DirectInv_BigUnionWrongType",
+        "DirectInv_SetCupWrongType",
+        "DirectNext_BigUnionNonSetWrongType",
+        "DirectNext_BigUnionWrongType",
+        "DirectNext_SetCupWrongType",
+        "DirectNext_SubsetWrongType",
+        "IfMixed_BigUnionNonSetWrongType",
+        "IfMixed_BigUnionWrongType",
+        "IfMixed_SetCupWrongType",
+        "InstanceTop_BigUnionNonSetWrongType",
+        "InstanceTop_BigUnionWrongType",
+        "InstanceTop_SetCupWrongType",
+        "InstanceTop_SubsetWrongType",
+        "LetRepeated_BigUnionNonSetWrongType",
+        "LetRepeated_BigUnionWrongType",
+        "LetRepeated_SetCupWrongType",
+        "LetRepeated_SubsetWrongType",
+        "OpRepeated_BigUnionNonSetWrongType",
+        "OpRepeated_BigUnionWrongType",
+        "OpRepeated_SetCupWrongType",
+        "OpRepeated_SubsetWrongType",
+        "QuantCommaExists_BigUnionNonSetWrongType",
+        "QuantCommaExists_BigUnionWrongType",
+        "QuantCommaExists_SetCupWrongType",
+        "QuantCommaExists_SubsetWrongType",
+    ];
+    const EXPECTED_DECLINED: &[&str] = &[
+        "InNextPrimed_SetCupWrongType",
+        "ViewMerge_BigUnionNonSetWrongType",
+        "ViewMerge_BigUnionWrongType",
+        "ViewMerge_SubsetWrongType",
+    ];
+    const EXPECTED_STOPPED: &[&str] = &[
+        "InNextPrimed_BigUnionNonSetWrongType",
+        "InNextPrimed_BigUnionWrongType",
+        "InNextPrimed_SubsetWrongType",
+        "PrunedConstraint_BigUnionNonSetWrongType",
+        "PrunedConstraint_BigUnionWrongType",
+        "PrunedConstraint_SetCupWrongType",
+        "PrunedConstraint_SubsetWrongType",
+        "ViewMerge_SetCupWrongType",
+    ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, KNOWN_MASTER_BUG_PROBES);
-        stats.report("known_master_bugs", 1);
+        stats.assert_exact_with_known_wrong(
+            "known_master_bugs",
+            EXPECTED_KNOWN_WRONG,
+            EXPECTED_DECLINED,
+            EXPECTED_STOPPED,
+        );
     });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MisguessCellOutcome {
+    Agrees,
+    Declined,
+    Stopped,
 }
 
 #[test]
 fn misguess_context_operator_parity() {
+    use MisguessCellOutcome as M;
     const SEEDS: std::ops::Range<u64> = 0..4;
     const MISGUESS_CONTEXTS: &[Context] = &[
         Context::DirectNext,
@@ -1347,29 +1694,306 @@ fn misguess_context_operator_parity() {
         ARITH_INDEX_PROBES[6],   // FnApplyOutOfDomain
         SHORT_CIRCUIT_PROBES[0], // AndShortCircuit
     ];
+    const EXPECTED_ROWS: &[(&str, [M; 4])] = &[
+        (
+            "DirectNext_LenValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectNext_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectNext_SetCupCapDiff",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectNext_ArithValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectNext_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectNext_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectNext_AndShortCircuit",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_LenValid",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_SetCupCapDiff",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_ArithValid",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "DirectInv_AndShortCircuit",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_LenValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_SetCupCapDiff",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_ArithValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "LetRepeated_AndShortCircuit",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_LenValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_SetCupCapDiff",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_ArithValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "OpRepeated_AndShortCircuit",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_LenValid",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_SetCupCapDiff",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_ArithValid",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "IfMixed_AndShortCircuit",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_LenValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_SetCupCapDiff",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_ArithValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "QuantCommaExists_AndShortCircuit",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_LenValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_SetCupCapDiff",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_ArithValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "InstanceTop_AndShortCircuit",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_LenValid",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_SetCupCapDiff",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_ArithValid",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_DivByZero",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "PrunedConstraint_AndShortCircuit",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "ViewMerge_LenValid",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "ViewMerge_HeadEmpty",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "ViewMerge_SetCupCapDiff",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+        (
+            "ViewMerge_ArithValid",
+            [M::Declined, M::Declined, M::Declined, M::Declined],
+        ),
+        (
+            "ViewMerge_DivByZero",
+            [M::Declined, M::Declined, M::Declined, M::Stopped],
+        ),
+        (
+            "ViewMerge_FnApplyOutOfDomain",
+            [M::Stopped, M::Agrees, M::Declined, M::Stopped],
+        ),
+        (
+            "ViewMerge_AndShortCircuit",
+            [M::Stopped, M::Stopped, M::Declined, M::Stopped],
+        ),
+    ];
+
+    let mut expected_map: BTreeMap<&str, [M; 4]> = BTreeMap::new();
+    for &(cell, outcomes) in EXPECTED_ROWS {
+        assert!(
+            expected_map.insert(cell, outcomes).is_none(),
+            "duplicate misguess expected row `{cell}`"
+        );
+    }
 
     on_checker_stack(|| {
         let (mut total, mut compiled_agreed, mut declined, mut stopped) = (0, 0, 0, 0);
         let mut wrong = Vec::new();
+        let mut actual_map: BTreeMap<String, [M; 4]> = BTreeMap::new();
         for &ctx in MISGUESS_CONTEXTS {
             for probe in MISGUESS_PROBES {
                 let case = ctx.build(probe);
                 let cell = format!("{}_{}", ctx.name(), probe.name);
                 let (ran, verdict) = case.run_with_verdict();
                 let Some(Ok(model)) = &ran.compiled else {
-                    continue;
+                    panic!("misguess baseline cell `{cell}` failed to compile under normal hints");
                 };
+                let mut row = [M::Agrees; 4];
                 for seed in SEEDS {
                     total += 1;
                     match model.misguessed_strict(&ran.reference, verdict.as_ref(), seed) {
-                        Outcome::Agrees => compiled_agreed += 1,
-                        Outcome::Declined(_) => declined += 1,
-                        Outcome::Stopped => stopped += 1,
+                        Outcome::Agrees => {
+                            compiled_agreed += 1;
+                            row[seed as usize] = M::Agrees;
+                        }
+                        Outcome::Declined(_) => {
+                            declined += 1;
+                            row[seed as usize] = M::Declined;
+                        }
+                        Outcome::Stopped => {
+                            stopped += 1;
+                            row[seed as usize] = M::Stopped;
+                        }
                         Outcome::Wrong(why) => {
                             wrong.push(format!("{cell} seed={seed}: {why}"));
                         }
                     }
                 }
+                assert!(
+                    actual_map.insert(cell.clone(), row).is_none(),
+                    "duplicate misguess cell `{cell}`"
+                );
             }
         }
         println!(
@@ -1382,9 +2006,25 @@ fn misguess_context_operator_parity() {
             wrong.len(),
             wrong.join("\n")
         );
+        let mut diffs = Vec::new();
+        for (cell, actual) in &actual_map {
+            match expected_map.get(cell.as_str()) {
+                Some(expected) if expected == actual => {}
+                Some(expected) => {
+                    diffs.push(format!("{cell}: expected {expected:?}, got {actual:?}"))
+                }
+                None => diffs.push(format!("{cell}: unexpected cell with outcomes {actual:?}")),
+            }
+        }
+        for &cell in expected_map.keys() {
+            if !actual_map.contains_key(cell) {
+                diffs.push(format!("{cell}: expected cell missing from run"));
+            }
+        }
         assert!(
-            compiled_agreed >= 30,
-            "expected at least 30 compiled_agreed misguess runs, got {compiled_agreed}"
+            diffs.is_empty(),
+            "misguess outcomes changed:\n{}",
+            diffs.join("\n")
         );
     });
 }
