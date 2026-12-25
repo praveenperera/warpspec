@@ -267,3 +267,74 @@ Next == /\ Len(q) < 3 /\ q' = Append(q, 3)
     assert!(emitted.code.contains("v.open(Kind::Set);"));
     assert!(emitted.code.contains("let n"));
 }
+
+#[test]
+fn stated_bounds_keep_widerow_ewd998_and_lamport_mutex_compact() {
+    use std::path::Path;
+    use warpspec_gen::pipeline::compile;
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (spec, cfg, want_words) in [
+        ("specs/bench/WideRow.tla", "specs/bench/WideRow.cfg", 19u64),
+        (
+            "specs/ewd998/EWD998.tla",
+            "specs/ewd998/EWD998_N3_safety.cfg",
+            1u64,
+        ),
+        (
+            "specs/lamport_mutex/MCLamportMutex.tla",
+            "specs/lamport_mutex/MCLamportMutex.cfg",
+            4u64,
+        ),
+    ] {
+        let snap = startup(
+            &root.join(spec),
+            &root.join(cfg),
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(r) => panic!("{spec}: settled: {:?}", r.verdict),
+            },
+        )
+        .unwrap();
+        let input = snap.compiler_input(VERDICT).unwrap();
+        let pkg = compile(&input, Default::default()).unwrap_or_else(|e| panic!("{spec}: {e}"));
+        assert_eq!(pkg.plan().schema.state_words, want_words, "{spec}");
+    }
+}
+
+#[test]
+fn quantified_and_compound_bounds_narrow_without_over_narrowing_empty_domains() {
+    let bounded = Fixture::load(
+        "QuantBounds",
+        r#"---- MODULE QuantBounds ----
+EXTENDS Naturals, Sequences
+VARIABLES clock, q, s
+Init == /\ clock = [p \in 1..3 |-> 0]
+        /\ q = [p \in 1..2 |-> <<>>]
+        /\ s = {}
+Next == /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = @ + 1]
+        /\ q' = [p \in 1..2 |-> IF Len(q[p]) < 3 THEN Append(q[p], 1) ELSE <<>>]
+        /\ s' = IF s = {} THEN {1} ELSE {}
+Keep == /\ \A p \in 1..3 : clock[p] <= 5
+        /\ \A p \in 1..2 : Len(q[p]) <= 3
+        /\ \A x \in s : clock[1] <= 1
+TypeOK == clock \in [1..3 -> 0..255]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    // `s` can be empty, so `\A x \in s : clock[1] <= 1` must not over-narrow `clock` below 5
+    let clock = bounded
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "clock")
+        .unwrap();
+    assert_eq!(clock.bit_width.bits(), 11, "clock={:?}", clock.repr);
+}

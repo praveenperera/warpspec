@@ -295,6 +295,8 @@ pub struct SinkWalk {
     pub count: TypedLocal<u32>,
     /// The checks TLC makes on a pruned successor, none where the module leaves them out
     pub pruned: Option<PrunedChecks>,
+    /// Whether this walk runs inside an outlined chunk returning `(count, stopped)`
+    pub chunked: bool,
 }
 
 /// The checks TLC makes on a successor a CONSTRAINT prunes, in the order it makes them
@@ -1037,7 +1039,14 @@ impl<'m> Ctx<'m> {
         let Some(sink) = &self.sink else {
             return bug("a search walk without a sink");
         };
-        Ok(b.ret(sink.count.get().into_val())?)
+        if sink.chunked {
+            Ok(b.ret(StagedVal::tuple(vec![
+                sink.count.get().into_val(),
+                StagedVal::bool(true),
+            ]))?)
+        } else {
+            Ok(b.ret(sink.count.get().into_val())?)
+        }
     }
 
     /// An emission: the build returns here when the cursor names it, and the search hands
