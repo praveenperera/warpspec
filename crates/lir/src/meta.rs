@@ -158,6 +158,11 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
         Some(Liveness::Lowered(_)) if meta.symmetry => {
             return Err(ChecksRefusal::SymmetryLiveness);
         }
+        Some(Liveness::Lowered(_)) if meta.view => {
+            return Err(ChecksRefusal::MissingLiveness(
+                "the GPU liveness pass does not support PROPERTIES under VIEW".into(),
+            ));
+        }
         Some(Liveness::Lowered(_)) if P::VERDICT && pruned.is_some() => {
             return Err(ChecksRefusal::PrunedLiveness);
         }
@@ -735,6 +740,15 @@ impl Stop {
 /// Why a state failed the invariants, from a nonzero `invariants_hold` code
 pub type InvFailure = warpspec_abi::InvFailure<String>;
 
+impl crate::ir::Meta {
+    /// Whether a plain GPU search must seed Init in order and break same-level collisions by
+    /// earliest `(parent_idx, succ_ord)` to keep 1-worker TLC's representative for each
+    /// fingerprint (`SYMMETRY` orbit or `VIEW` projection)
+    pub const fn needs_ordered_representatives(&self) -> bool {
+        self.symmetry || self.view
+    }
+}
+
 impl ModelMeta {
     /// The metadata of the lowered module `module`, named `name` in reports, whose PROPERTIES
     /// need `liveness`; a verified module, whose slot shape gives its pruned cursor's width
@@ -852,6 +866,13 @@ impl ModelMeta {
             f /= 2;
         }
         f.max((self.init_states() as u64).next_power_of_two())
+    }
+
+    /// Whether a plain GPU search must seed Init in order and break same-level collisions by
+    /// earliest `(parent_idx, succ_ord)` to keep 1-worker TLC's representative for each
+    /// fingerprint (`SYMMETRY` orbit or `VIEW` projection)
+    pub const fn needs_ordered_representatives(&self) -> bool {
+        self.symmetry || self.view
     }
 
     /// Refuses `mode` for a model with a VIEW, with the reason
@@ -1326,5 +1347,52 @@ mod tests {
             ..live
         };
         assert_eq!(gapped.check_init_props(&[1], 2), InitPropCheck::Error(2));
+    }
+
+    #[test]
+    fn ordered_representatives_and_view_liveness_refusal() {
+        for (symmetry, view, want) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut m = meta();
+            m.symmetry = symmetry;
+            m.view = view;
+            assert_eq!(m.needs_ordered_representatives(), want);
+
+            let ir = crate::ir::Meta {
+                symmetry,
+                view,
+                ..crate::ir::Meta::default()
+            };
+            assert_eq!(ir.needs_ordered_representatives(), want);
+        }
+
+        let mut m = meta();
+        m.view = true;
+        m.liveness = Some(Liveness::Lowered(LiveMeta {
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: Vec::new(),
+            fair: Vec::new(),
+            init: Vec::new(),
+            action: Vec::new(),
+            checks: Vec::new(),
+            solutions: Vec::new(),
+            tableau_atoms: Vec::new(),
+            safety_sinks: Vec::new(),
+        }));
+        let refusal = check_model_checks(&m).unwrap_err();
+        assert_eq!(
+            refusal,
+            ChecksRefusal::MissingLiveness(
+                "the GPU liveness pass does not support PROPERTIES under VIEW".into()
+            )
+        );
+        let blocker = refusal.into_blocker("Metal");
+        assert_eq!(blocker.kind, crate::gpu::Kind::Liveness);
+        assert_eq!(blocker.hint, "check liveness on the CPU");
     }
 }

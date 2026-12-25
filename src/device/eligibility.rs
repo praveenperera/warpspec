@@ -436,16 +436,6 @@ pub(super) fn walk_view(input: &CompilerInput<'_>) -> Option<Blocker> {
         .then(|| unsupported(ViewMode::Simulate.why()))
 }
 
-/// Why no GPU search can check `input`, if its cfg has a VIEW: the kernels seed Init and choose
-/// each state's parent in parallel, so which state stands for a view would vary between runs
-pub(super) fn view(input: &CompilerInput<'_>) -> Option<Blocker> {
-    input
-        .plan
-        .view
-        .is_some()
-        .then(|| unsupported("GPU search does not support VIEW"))
-}
-
 pub(super) fn finalizer_registers() -> Blocker {
     unsupported("finalizers need registers")
 }
@@ -624,9 +614,6 @@ fn attempt<'a>(
         Err(e) => return Attempt::Uncompiled(unsupported(e)),
     };
     // check cheap obligation/feature blockers before probing hardware or compiling GPU code
-    if let Some(why) = view(&input) {
-        return Attempt::Uncompiled(why);
-    }
     let Some(registers) = ready.prove_unused() else {
         return Attempt::Uncompiled(finalizer_registers());
     };
@@ -641,11 +628,8 @@ fn attempt<'a>(
         Ok(package) => package,
         Err(attempt) => return attempt,
     };
-    let Some(model) = package.lir() else {
+    if package.lir().is_none() {
         return Attempt::Damaged(Mismatch::Package.to_string());
-    };
-    if model.meta.view {
-        return Attempt::Uncompiled(unsupported("GPU search does not support VIEW"));
     }
     let Some(bound) = ready.bind_input(&input) else {
         return Attempt::Damaged("compiler input belongs to another run".into());

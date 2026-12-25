@@ -520,9 +520,8 @@ Safe == d < 12
         }
     }
 
-    /// A VIEW fingerprints the projection, so states with one view are one; the CLI declines
-    /// a VIEW on the GPU, so the Metal kernels run it from the verified module, and the compact
-    /// set, which cannot keep a view, refuses it
+    /// A VIEW fingerprints the projection, so states with one view are one; plain GPU BFS
+    /// runs it deterministically through Metal, while `--compact` and GPU liveness stay refused
     #[test]
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn view_projection() {
@@ -537,14 +536,178 @@ Safe == d < 12
 
         let dir = tempfile::tempdir().unwrap();
         let spec = write(dir.path(), "Steps", STEPS, STEPS_CFG);
-        let v = json_of(&mut cli(&spec, dir.path()), 1);
+        let v = report(&mut cli(&spec, dir.path()), 0);
+        assert_eq!(counts(&v), json!([25, 16, 7, 0]), "{v}");
+        assert!(v["trace"].is_null(), "{v}");
+
+        // Liveness under VIEW remains refused on GPU
+        let live_tla = "---- MODULE StepsLive ----
+EXTENDS Naturals
+VARIABLES x, y, h
+Init == x = 0 /\\ y = 0 /\\ h = 0
+Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y /\\ h' = 0
+        \\/ y < 3 /\\ y' = y + 1 /\\ x' = x /\\ h' = 1
+Pos == <<x, y>>
+Ends == <>(x = 3)
+====
+";
+        let live_cfg = "INIT Init\nNEXT Next\nVIEW Pos\nPROPERTY Ends\nCHECK_DEADLOCK FALSE\n";
+        let live_spec = write(dir.path(), "StepsLive", live_tla, live_cfg);
+        let v = json_of(&mut cli(&live_spec, dir.path()), 1);
         assert_eq!(v["result"], "stopped", "{v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
         assert_eq!(
-            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
             "{v}"
         );
         assert!(v["stats"].is_null(), "{v}");
+    }
+
+    /// Duplicate VIEW keys in Init: Metal must seed Init in exact Init order so state 0
+    /// `(x = 0, h = 0)` wins `VIEW = 0` deterministically, matching 1-worker TLC
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn view_dup_init_matches_tlc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+        // Case A: Init state 0 violates at x = 2 while states 1..7 stop at x = 1.
+        // TLC: exit=12, 10 generated, 3 distinct, depth 3, trace (0,0)->(1,0)->(2,0).
+        let tla_a = "---- MODULE ViewDupInitA ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\\ h \\in 0..7
+Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h
+View == x
+Inv == x < 2
+====
+";
+        let spec_a = write(dir.path(), "ViewDupInitA", tla_a, cfg);
+        let v = report(&mut cli(&spec_a, dir.path()), 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(counts(&v), json!([10, 3, 3, 0]), "{v}");
+        let trace_a: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            trace_a,
+            [
+                json!({"h": 0, "x": 0}),
+                json!({"h": 0, "x": 1}),
+                json!({"h": 0, "x": 2}),
+            ],
+            "{v}"
+        );
+
+        // Case B: Init state 0 passes Inv while states 1..7 would violate Inv.
+        // TLC: exit=0, 10 generated, 3 distinct, depth 3.
+        let tla_b = "---- MODULE ViewDupInitB ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\\ h \\in 0..7
+Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h
+View == x
+Inv == h = 0
+====
+";
+        let spec_b = write(dir.path(), "ViewDupInitB", tla_b, cfg);
+        let v = report(&mut cli(&spec_b, dir.path()), 0);
+        assert!(v["violation"].is_null(), "{v}");
+        assert_eq!(counts(&v), json!([10, 3, 3, 0]), "{v}");
+
+        // Depth-0 Init fail: Init state 0 violates Inv while states 1..7 pass.
+        // TLC: exit=12, violated by initial state (h = 0, x = 0).
+        let tla_f0 = "---- MODULE ViewDupInitFail0 ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\\ h \\in 0..7
+Next == x' = x /\\ h' = h
+View == x
+Inv == h # 0
+====
+";
+        let spec_f0 = write(dir.path(), "ViewDupInitFail0", tla_f0, cfg);
+        let v = report(&mut cli(&spec_f0, dir.path()), 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        let trace_f0: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(trace_f0, [json!({"h": 0, "x": 0})], "{v}");
+    }
+
+    /// Asymmetric VIEW collisions at depth >= 1: Metal must pick the earliest
+    /// `(parent_idx, succ_ord)` representative deterministically, matching 1-worker TLC
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn view_asym_matches_tlc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+        // Case A: Earliest winner (parent=0, succ_ord=0) -> (2,0,0) reaches (3,0,0) and
+        // violates Inv == x < 3; all 15 later colliding candidates stutter and do not violate.
+        // TLC: exit=12, 26 generated, 11 distinct, depth 4.
+        let tla_a = "---- MODULE ViewAsymA ----
+EXTENDS Integers
+VARIABLES x, y, h
+Init == x = 0 /\\ y = 0 /\\ h = 0
+Next ==
+  \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..7 /\\ h' = 0)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y + 8)
+  \\/ (x = 2 /\\ h = 0 /\\ x' = 3 /\\ y' = 0 /\\ h' = 0)
+  \\/ (x = 2 /\\ h > 0 /\\ x' = 2 /\\ y' = 0 /\\ h' = h)
+View == <<x, y>>
+Inv == x < 3
+====
+";
+        let spec_a = write(dir.path(), "ViewAsymA", tla_a, cfg);
+        let v = report(&mut cli(&spec_a, dir.path()), 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(counts(&v), json!([26, 11, 4, 0]), "{v}");
+        let trace_a: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            trace_a,
+            [
+                json!({"h": 0, "x": 0, "y": 0}),
+                json!({"h": 0, "x": 1, "y": 0}),
+                json!({"h": 0, "x": 2, "y": 0}),
+                json!({"h": 0, "x": 3, "y": 0}),
+            ],
+            "{v}"
+        );
+
+        // Case B: Earliest winner (2,0,0) satisfies Inv == h = 0 while all 15 later colliding
+        // candidates have h > 0 and would violate Inv.
+        // TLC: exit=0, 26 generated, 11 distinct, depth 4.
+        let tla_b = "---- MODULE ViewAsymB ----
+EXTENDS Integers
+VARIABLES x, y, h
+Init == x = 0 /\\ y = 0 /\\ h = 0
+Next ==
+  \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..7 /\\ h' = 0)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y + 8)
+  \\/ (x = 2 /\\ h = 0 /\\ x' = 3 /\\ y' = 0 /\\ h' = 0)
+  \\/ (x = 2 /\\ h > 0 /\\ x' = 2 /\\ y' = 0 /\\ h' = h)
+View == <<x, y>>
+Inv == h = 0
+====
+";
+        let spec_b = write(dir.path(), "ViewAsymB", tla_b, cfg);
+        let v = report(&mut cli(&spec_b, dir.path()), 0);
+        assert!(v["violation"].is_null(), "{v}");
+        assert_eq!(counts(&v), json!([26, 11, 4, 0]), "{v}");
     }
 
     /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps

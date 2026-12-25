@@ -323,9 +323,10 @@ kernel void ws_seed(
     ws_flush(stats, sink);
 }
 
-/// ws_seed on one thread, in Init's order. Under SYMMETRY the state a search keeps for an
-/// orbit is the one it expands, and its successors, and so the generated count, can differ
-/// from another member's; TLC keeps the first Init lists, which parallel threads would race for
+/// ws_seed on one thread, in Init's order. Under SYMMETRY or VIEW the state a search keeps
+/// for a fingerprint is the one it expands, and its successors, invariants and generated count
+/// can differ from another colliding state's; TLC keeps the first Init lists, which parallel
+/// threads would race for
 kernel void ws_seed_ordered(
     device const ulong* cur [[buffer(0)]],
     device ulong* next [[buffer(1)]],
@@ -522,7 +523,7 @@ struct SymExpandArgs {
     uint deadlock;
 };
 
-/// Sink for deterministic SYMMETRY span expansion against the read-only visited table
+/// Sink for deterministic SYMMETRY/VIEW span expansion against the read-only visited table
 struct SymSink {
     device atomic_uint* table;
     device ulong* cand;
@@ -581,8 +582,8 @@ struct SymSink {
     }
 };
 
-/// Expands `cur[base_in..base_in + n]` under SYMMETRY against the read-only visited table,
-/// tagging non-visited candidates with `(local_parent << 32) | ord`
+/// Expands `cur[base_in..base_in + n]` under SYMMETRY or VIEW against the read-only visited
+/// table, tagging non-visited candidates with `(local_parent << 32) | ord`
 kernel void ws_expand_sym(
     device const ulong* cur [[buffer(0)]],
     device ulong* cand [[buffer(1)]],
@@ -646,7 +647,7 @@ struct SymCommitArgs {
     uint pad;
 };
 
-/// Commits deduplicated, parent-ordered SYMMETRY winners `winners[0..n_win]` into `table`,
+/// Commits deduplicated, parent-ordered SYMMETRY/VIEW winners `winners[0..n_win]` into `table`,
 /// checks invariants (unless `WS_DEFER_INV`), and stores them directly at `next[base_out + tid]`
 kernel void ws_sym_commit(
     device const ulong* cand [[buffer(0)]],

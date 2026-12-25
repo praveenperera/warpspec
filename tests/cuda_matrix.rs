@@ -381,6 +381,165 @@ fn finite_failure(backend: &str) {
     assert_eq!(counts(&v), json!([4, 4, 4, 0]), "{v}");
 }
 
+fn write_spec(dir: &Path, name: &str, tla: &str, cfg: &str) -> std::path::PathBuf {
+    let spec = dir.join(format!("{name}.tla"));
+    fs::write(&spec, tla).unwrap();
+    fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    spec
+}
+
+/// Duplicate VIEW keys in Init: CUDA (Direct PTX & NVRTC) must seed Init in exact Init order
+/// so state 0 `(x = 0, h = 0)` wins `VIEW = 0` deterministically, matching 1-worker TLC
+fn view_dup_init(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let tla_a = "---- MODULE ViewDupInitA ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\\ h \\in 0..7
+Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h
+View == x
+Inv == x < 2
+====
+";
+    let spec_a = write_spec(dir.path(), "ViewDupInitA", tla_a, cfg);
+    let v = report(&mut cli(&spec_a, dir.path(), Some(backend)), 12);
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(counts(&v), json!([10, 3, 3, 0]), "{v}");
+    let trace_a: Vec<Value> = v["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect();
+    assert_eq!(
+        trace_a,
+        [
+            json!({"h": 0, "x": 0}),
+            json!({"h": 0, "x": 1}),
+            json!({"h": 0, "x": 2}),
+        ],
+        "{v}"
+    );
+
+    let tla_b = "---- MODULE ViewDupInitB ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\\ h \\in 0..7
+Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h
+View == x
+Inv == h = 0
+====
+";
+    let spec_b = write_spec(dir.path(), "ViewDupInitB", tla_b, cfg);
+    let v = report(&mut cli(&spec_b, dir.path(), Some(backend)), 0);
+    assert!(v["violation"].is_null(), "{v}");
+    assert_eq!(counts(&v), json!([10, 3, 3, 0]), "{v}");
+
+    let tla_f0 = "---- MODULE ViewDupInitFail0 ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\\ h \\in 0..7
+Next == x' = x /\\ h' = h
+View == x
+Inv == h # 0
+====
+";
+    let spec_f0 = write_spec(dir.path(), "ViewDupInitFail0", tla_f0, cfg);
+    let v = report(&mut cli(&spec_f0, dir.path(), Some(backend)), 12);
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    let trace_f0: Vec<Value> = v["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect();
+    assert_eq!(trace_f0, [json!({"h": 0, "x": 0})], "{v}");
+}
+
+/// Asymmetric VIEW collisions at depth >= 1: CUDA (Direct PTX & NVRTC) must pick the earliest
+/// `(parent_idx, succ_ord)` representative deterministically, matching 1-worker TLC, and keep
+/// GPU liveness under VIEW refused
+fn view_asym(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let tla_a = "---- MODULE ViewAsymA ----
+EXTENDS Integers
+VARIABLES x, y, h
+Init == x = 0 /\\ y = 0 /\\ h = 0
+Next ==
+  \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..7 /\\ h' = 0)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y + 8)
+  \\/ (x = 2 /\\ h = 0 /\\ x' = 3 /\\ y' = 0 /\\ h' = 0)
+  \\/ (x = 2 /\\ h > 0 /\\ x' = 2 /\\ y' = 0 /\\ h' = h)
+View == <<x, y>>
+Inv == x < 3
+====
+";
+    let spec_a = write_spec(dir.path(), "ViewAsymA", tla_a, cfg);
+    let v = report(&mut cli(&spec_a, dir.path(), Some(backend)), 12);
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(counts(&v), json!([26, 11, 4, 0]), "{v}");
+    let trace_a: Vec<Value> = v["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect();
+    assert_eq!(
+        trace_a,
+        [
+            json!({"h": 0, "x": 0, "y": 0}),
+            json!({"h": 0, "x": 1, "y": 0}),
+            json!({"h": 0, "x": 2, "y": 0}),
+            json!({"h": 0, "x": 3, "y": 0}),
+        ],
+        "{v}"
+    );
+
+    let tla_b = "---- MODULE ViewAsymB ----
+EXTENDS Integers
+VARIABLES x, y, h
+Init == x = 0 /\\ y = 0 /\\ h = 0
+Next ==
+  \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..7 /\\ h' = 0)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y)
+  \\/ (x = 1 /\\ x' = 2 /\\ y' = 0 /\\ h' = y + 8)
+  \\/ (x = 2 /\\ h = 0 /\\ x' = 3 /\\ y' = 0 /\\ h' = 0)
+  \\/ (x = 2 /\\ h > 0 /\\ x' = 2 /\\ y' = 0 /\\ h' = h)
+View == <<x, y>>
+Inv == h = 0
+====
+";
+    let spec_b = write_spec(dir.path(), "ViewAsymB", tla_b, cfg);
+    let v = report(&mut cli(&spec_b, dir.path(), Some(backend)), 0);
+    assert!(v["violation"].is_null(), "{v}");
+    assert_eq!(counts(&v), json!([26, 11, 4, 0]), "{v}");
+
+    let live_tla = "---- MODULE ViewLiveRefused ----
+EXTENDS Naturals
+VARIABLES x, h
+Init == x = 0 /\\ h = 0
+Next == x' = (x + 1) % 3 /\\ h' \\in 0..1
+View == x
+Ends == <>(x = 2)
+====
+";
+    let live_cfg = "INIT Init\nNEXT Next\nVIEW View\nPROPERTY Ends\nCHECK_DEADLOCK FALSE\n";
+    let live_spec = write_spec(dir.path(), "ViewLiveRefused", live_tla, live_cfg);
+    let v = report(&mut cli(&live_spec, dir.path(), Some(backend)), 1);
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+    assert_eq!(
+        v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+        "{v}"
+    );
+    assert!(v["stats"].is_null(), "{v}");
+}
+
 macro_rules! matrix {
     ($name:ident, $backend:expr) => {
         mod $name {
@@ -426,6 +585,16 @@ macro_rules! matrix {
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn finite_property_failure() {
                 finite_failure(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn view_dup_init_matches_tlc() {
+                view_dup_init(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn view_asym_matches_tlc() {
+                view_asym(stringify!($name));
             }
         }
     };

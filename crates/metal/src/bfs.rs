@@ -360,20 +360,20 @@ impl BfsDevice for MetalBfs<'_> {
             st[6] = init.err as u32;
             st[7] = inv_key(init.inv);
         }
-        let sym = if meta.symmetry {
+        let sym = if meta.needs_ordered_representatives() {
             let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
             let cap_usize = usize::try_from(cap)?;
             Some(MetalSymBufs {
                 cand: self
                     .gpu
-                    .buffer(state_bytes(cap, self.words)?, "symmetry candidates")?,
+                    .buffer(state_bytes(cap, self.words)?, "ordered candidates")?,
                 cand_fp: self
                     .gpu
-                    .buffer(cap_usize * 8, "symmetry candidate fingerprints")?,
-                cand_key: self.gpu.buffer(cap_usize * 8, "symmetry candidate keys")?,
-                cand_len: self.gpu.buffer(4, "symmetry candidate count")?,
-                winners: self.gpu.buffer(cap_usize.max(1) * 4, "symmetry winners")?,
-                span_stats: self.gpu.buffer(STATS_WORDS * 4, "symmetry span stats")?,
+                    .buffer(cap_usize * 8, "ordered candidate fingerprints")?,
+                cand_key: self.gpu.buffer(cap_usize * 8, "ordered candidate keys")?,
+                cand_len: self.gpu.buffer(4, "ordered candidate count")?,
+                winners: self.gpu.buffer(cap_usize.max(1) * 4, "ordered winners")?,
+                span_stats: self.gpu.buffer(STATS_WORDS * 4, "ordered span stats")?,
                 cap,
             })
         } else {
@@ -398,7 +398,7 @@ impl BfsDevice for MetalBfs<'_> {
         first_level: u64,
         count: u64,
         n_init: u64,
-        symmetry: bool,
+        ordered: bool,
         grow_at: u64,
         front_at: u64,
     ) -> Result<InFlight> {
@@ -438,7 +438,7 @@ impl BfsDevice for MetalBfs<'_> {
                 Arg::Bytes(args.bytes()),
                 Arg::Buf(&state.ctl),
             ];
-            if level == 0 && symmetry {
+            if level == 0 && ordered {
                 b.dispatch(&self.seed_ordered, &level_args[..6], 1, NonZeroUsize::MIN);
             } else if level == 0 {
                 b.dispatch(&self.seed, &level_args[..6], n_init, self.group);
@@ -601,7 +601,7 @@ impl BfsDevice for MetalBfs<'_> {
         let sym = state
             .sym
             .as_mut()
-            .ok_or_else(|| eyre!("SYMMETRY staging buffers were not allocated"))?;
+            .ok_or_else(|| eyre!("ordered staging buffers were not allocated"))?;
         // SAFETY: no command buffer is queued on these buffers
         unsafe {
             sym.cand_len.slice_mut::<u32>(1)[0] = 0;
@@ -652,7 +652,7 @@ impl BfsDevice for MetalBfs<'_> {
         let sym = state
             .sym
             .as_ref()
-            .ok_or_else(|| eyre!("SYMMETRY staging buffers were not allocated"))?;
+            .ok_or_else(|| eyre!("ordered staging buffers were not allocated"))?;
         let n = usize::try_from(n_cand)?;
         // SAFETY: the expand command buffer finished and wrote `n` entries
         Ok(unsafe {
@@ -673,7 +673,7 @@ impl BfsDevice for MetalBfs<'_> {
         let sym = state
             .sym
             .as_mut()
-            .ok_or_else(|| eyre!("SYMMETRY staging buffers were not allocated"))?;
+            .ok_or_else(|| eyre!("ordered staging buffers were not allocated"))?;
         if winners.is_empty() {
             return Ok(SymCommitResult::default());
         }

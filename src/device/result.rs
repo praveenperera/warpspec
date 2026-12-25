@@ -610,7 +610,8 @@ where
             // reject contradictory device counts before an unavailable Init stream can hide them
             let meta = request.meta();
             let kept = meta.init_states() as u64;
-            if seeded > kept || (!meta.symmetry && seeded != kept) {
+            let ordered_reps = meta.needs_ordered_representatives();
+            if seeded > kept || (!ordered_reps && seeded != kept) {
                 return Err(Disagreement::Seeded {
                     device: seeded,
                     ordered: kept,
@@ -661,14 +662,15 @@ where
             let Some(next_gen) = partial.gen_all.checked_sub(meta.init_generated) else {
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             };
-            // a symmetric seed stop can insert the failing state before updating partial.init
-            let init_cap = if meta.symmetry && partial.init == 0 && partial.depth == 0 {
+            // an ordered seed stop can insert the failing state before updating partial.init
+            let ordered_reps = meta.needs_ordered_representatives();
+            let init_cap = if ordered_reps && partial.init == 0 && partial.depth == 0 {
                 kept
             } else {
                 partial.init
             };
             if partial.init > kept
-                || (!meta.symmetry && partial.init != kept)
+                || (!ordered_reps && partial.init != kept)
                 || (partial.init == 0 && (next_gen != 0 || partial.depth != 0))
                 || (kept == 0 && (partial.distinct != 0 || next_gen != 0))
                 || partial.distinct > init_cap.saturating_add(next_gen)
@@ -812,7 +814,11 @@ where
         }
     }
     let roots = keys.len() as u64;
-    let ordered = if request.meta().symmetry { roots } else { kept };
+    let ordered = if request.meta().needs_ordered_representatives() {
+        roots
+    } else {
+        kept
+    };
     if ordered != seeded {
         return Err(Disagreement::Seeded {
             device: seeded,

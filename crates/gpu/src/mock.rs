@@ -252,7 +252,7 @@ impl BfsDevice for MockBfsModel {
         first_level: u64,
         count: u64,
         n_init: u64,
-        _symmetry: bool,
+        ordered: bool,
         grow_at: u64,
         front_at: u64,
     ) -> Result<(), SearchError> {
@@ -313,8 +313,15 @@ impl BfsDevice for MockBfsModel {
             };
 
             if level == 0 {
-                for s in cur_states {
-                    add_state(s, &mut st, &mut next_buf);
+                if ordered {
+                    for s in cur_states {
+                        add_state(s, &mut st, &mut next_buf);
+                    }
+                } else {
+                    // Simulate worst-case parallel GPU warp races when seeding is unordered.
+                    for s in cur_states.into_iter().rev() {
+                        add_state(s, &mut st, &mut next_buf);
+                    }
                 }
             } else {
                 for s in cur_states {
@@ -727,6 +734,223 @@ fn plain_bfs_symmetry_dedups_init_and_respects_first_representative() {
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.init, 2);
     assert_eq!(out.totals.distinct, 2);
+}
+
+#[test]
+fn plain_bfs_view_dup_init_selects_earliest_init_state() {
+    // State encoding: (x << 4) | h, with VIEW = x so fp = (s >> 4) + 1.
+    // Init has x = 0, h in 0..8 (all sharing VIEW = 0).
+    // Only h = 0 reaches x = 2; h = 1..7 stop at x = 1.
+    let succ = |s: u64| {
+        let x = s >> 4;
+        let h = s & 0xf;
+        if h == 0 {
+            if x < 2 {
+                vec![((x + 1) << 4) | h]
+            } else {
+                vec![]
+            }
+        } else if x < 1 {
+            vec![((x + 1) << 4) | h]
+        } else {
+            vec![]
+        }
+    };
+    let fp = |s: u64| (s >> 4) + 1;
+    let init: Vec<u64> = (0..8).collect();
+    let cfg = PlainConfig {
+        slots: 16,
+        max_slots: 64,
+        frontier: 16,
+        max_frontier: 64,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+
+    // Case A: Inv == x < 2. Init state 0 (0, 0) wins VIEW=0 and reaches (2, 0), violating Inv;
+    // Init states 1..7 stop at x = 1 and would NOT violate Inv.
+    let dev_a = MockBfsModel {
+        succ,
+        fp,
+        inv: |s| if (s >> 4) >= 2 { 1 } else { 0 },
+        deadlock: false,
+        mem_words: 0,
+    };
+    let mut meta_a = base_meta(init.clone(), vec!["Inv"]);
+    meta_a.check_deadlock = false;
+    meta_a.view = true;
+    let out_a = run_plain(&dev_a, &meta_a, &cfg, Instant::now()).unwrap();
+    assert_eq!(out_a.stop, Some(Stop::new(ERR_INVARIANT, 1)));
+    assert_eq!(out_a.totals.init, 1);
+    assert_eq!(out_a.totals.distinct, 3);
+    assert_eq!(out_a.totals.gen_all, 10);
+
+    // Case B: Inv == h = 0. Init state 0 (0, 0) wins VIEW=0 and passes; Init states 1..7 fail.
+    let dev_b = MockBfsModel {
+        succ,
+        fp,
+        inv: |s| if (s & 0xf) != 0 { 1 } else { 0 },
+        deadlock: false,
+        mem_words: 0,
+    };
+    let out_b = run_plain(&dev_b, &meta_a, &cfg, Instant::now()).unwrap();
+    assert_eq!(out_b.stop, None);
+    assert_eq!(out_b.totals.init, 1);
+    assert_eq!(out_b.totals.distinct, 3);
+    assert_eq!(out_b.totals.gen_all, 10);
+    assert_eq!(out_b.totals.depth, 3);
+
+    // Depth-0 Init fail: Inv == h != 0. Init state 0 (0, 0) wins and fails at depth 0;
+    // Init states 1..7 would pass.
+    let dev_fail0 = MockBfsModel {
+        succ: |s| vec![s],
+        fp,
+        inv: |s| if (s & 0xf) == 0 { 1 } else { 0 },
+        deadlock: false,
+        mem_words: 0,
+    };
+    let out_fail0 = run_plain(&dev_fail0, &meta_a, &cfg, Instant::now()).unwrap();
+    assert_eq!(
+        out_fail0.stop,
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        ))
+    );
+    assert_eq!(out_fail0.totals.distinct, 1);
+    assert_eq!(out_fail0.totals.depth, 0);
+    assert_eq!(out_fail0.totals.init, 0);
+}
+
+#[test]
+fn plain_bfs_view_asym_selects_earliest_parent_and_succ_ord() {
+    // State encoding: (x << 8) | (y << 4) | h, with VIEW = <<x, y>> so fp = (s >> 4) + 1.
+    // Level 0: (0, 0, 0).
+    // Level 1: (1, y, 0) for y in 0..8.
+    // Level 2: each (1, y, 0) emits (2, 0, y) then (2, 0, y + 8) — all 16 collide on <<2, 0>>.
+    // Level 3: (2, 0, 0) -> (3, 0, 0); (2, 0, 1..15) stutter.
+    let succ = |s: u64| {
+        let x = (s >> 8) & 0xf;
+        let y = (s >> 4) & 0xf;
+        let h = s & 0xf;
+        match x {
+            0 => (0..8).map(|ny| (1 << 8) | (ny << 4)).collect(),
+            1 => vec![(2 << 8) | y, (2 << 8) | (y + 8)],
+            2 if h == 0 => vec![3 << 8],
+            2 => vec![s],
+            _ => vec![],
+        }
+    };
+    let fp = |s: u64| (s >> 4) + 1;
+    let mut meta = base_meta(vec![0], vec!["Inv"]);
+    meta.check_deadlock = false;
+    meta.view = true;
+    let cfg = PlainConfig {
+        slots: 32,
+        max_slots: 128,
+        frontier: 16,
+        max_frontier: 64,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+
+    // Case A: Inv == x < 3. Earliest winner (parent=0, succ_ord=0) -> (2,0,0) advances to
+    // (3,0,0) and violates Inv; all 15 later candidates would stutter and never violate.
+    let dev_a = MockBfsModel {
+        succ,
+        fp,
+        inv: |s| if ((s >> 8) & 0xf) >= 3 { 1 } else { 0 },
+        deadlock: false,
+        mem_words: 0,
+    };
+    let out_a = run_plain(&dev_a, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(out_a.stop, Some(Stop::new(ERR_INVARIANT, 1)));
+    assert_eq!(out_a.totals.distinct, 11);
+    assert_eq!(out_a.totals.gen_all, 26);
+
+    // Case B: Inv == h = 0. Earliest winner (2,0,0) passes; all 15 later candidates fail Inv.
+    let dev_b = MockBfsModel {
+        succ,
+        fp,
+        inv: |s| if (s & 0xf) != 0 { 1 } else { 0 },
+        deadlock: false,
+        mem_words: 0,
+    };
+    let out_b = run_plain(&dev_b, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(out_b.stop, None);
+    assert_eq!(out_b.totals.distinct, 11);
+    assert_eq!(out_b.totals.gen_all, 26);
+    assert_eq!(out_b.totals.depth, 4);
+}
+
+#[test]
+fn plain_bfs_view_refuses_lowered_liveness() {
+    let dev = MockBfsModel {
+        succ: |s| vec![s],
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: false,
+        mem_words: 0,
+    };
+    let mut meta = base_meta(vec![0], vec![]);
+    meta.view = true;
+    meta.liveness = Some(warpspec_lir::meta::Liveness::Lowered(
+        warpspec_lir::meta::LiveMeta {
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: Vec::new(),
+            fair: Vec::new(),
+            init: Vec::new(),
+            action: Vec::new(),
+            checks: Vec::new(),
+            solutions: Vec::new(),
+            tableau_atoms: Vec::new(),
+            safety_sinks: Vec::new(),
+        },
+    ));
+    let cfg = PlainConfig {
+        slots: 16,
+        max_slots: 16,
+        frontier: 16,
+        max_frontier: 16,
+        batch: 1,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let err = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap_err();
+    match err {
+        SearchError::Checks(refusal) => assert_eq!(
+            refusal,
+            warpspec_lir::meta::ChecksRefusal::MissingLiveness(
+                "the GPU liveness pass does not support PROPERTIES under VIEW".into()
+            )
+        ),
+        other => panic!("expected MissingLiveness refusal, got {other:?}"),
+    }
 }
 
 #[test]

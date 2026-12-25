@@ -59,6 +59,7 @@ fn minimal_gpu_module_with(
     liveness: IrLiveness,
     pruned_checks: bool,
     symmetry: bool,
+    view: bool,
 ) -> GpuModule<VerdictReady> {
     let mut module = warpspec_gen::fixtures::width(1).into_module();
     if pruned_checks {
@@ -80,6 +81,7 @@ fn minimal_gpu_module_with(
     module.meta.pruned_checks = pruned_checks;
     module.meta.pruned_lowered = pruned_checks;
     module.meta.symmetry = symmetry;
+    module.meta.view = view;
     let verified = warpspec_lir::verify::verify(module).expect("verified");
     GpuModule::try_from(verified).expect("gpu module")
 }
@@ -140,7 +142,7 @@ fn runnable_artifact_requires_cuda_dialect_and_compiles_directly() {
 fn ptx_emit_live_uses_single_checks_refusal_owner() {
     let target = warpspec_ptx::Target::parse("sm_89").expect("sm_89");
 
-    let off = minimal_gpu_module_with(IrLiveness::Off, false, false);
+    let off = minimal_gpu_module_with(IrLiveness::Off, false, false, false);
     let err = warpspec_ptx::emit_live(&off, target).expect_err("liveness off refused");
     assert_eq!(
         err,
@@ -152,6 +154,7 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
         IrLiveness::Unsupported("missing atoms".into()),
         false,
         false,
+        false,
     );
     let err =
         warpspec_ptx::emit_live(&unsupported, target).expect_err("unsupported liveness refused");
@@ -161,7 +164,8 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
     );
 
     for hooks in [&["live_step"][..], &["live_state"][..]] {
-        let incomplete = minimal_gpu_module_with(minimal_lowered_liveness(hooks), false, false);
+        let incomplete =
+            minimal_gpu_module_with(minimal_lowered_liveness(hooks), false, false, false);
         let msg = "the liveness pass lacks an atom entry point";
         let ptx_err = warpspec_ptx::emit_live(&incomplete, target)
             .expect_err("missing liveness hook refused by emit_live");
@@ -185,6 +189,7 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
         minimal_lowered_liveness(&["live_state", "live_step"]),
         false,
         true,
+        false,
     );
     let err = warpspec_ptx::emit_live(&sym, target).expect_err("SYMMETRY liveness refused");
     assert_eq!(
@@ -192,9 +197,25 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
         ChecksRefusal::SymmetryLiveness.into_blocker(warpspec_ptx::BACKEND)
     );
 
+    let view = minimal_gpu_module_with(
+        minimal_lowered_liveness(&["live_state", "live_step"]),
+        false,
+        false,
+        true,
+    );
+    let err = warpspec_ptx::emit_live(&view, target).expect_err("VIEW liveness refused");
+    assert_eq!(
+        err,
+        ChecksRefusal::MissingLiveness(
+            "the GPU liveness pass does not support PROPERTIES under VIEW".into()
+        )
+        .into_blocker(warpspec_ptx::BACKEND)
+    );
+
     let pruned = minimal_gpu_module_with(
         minimal_lowered_liveness(&["live_state", "live_step"]),
         true,
+        false,
         false,
     );
     let err = warpspec_ptx::emit_live(&pruned, target).expect_err("pruned liveness refused");
@@ -202,4 +223,28 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
         err,
         ChecksRefusal::PrunedLiveness.into_blocker(warpspec_ptx::BACKEND)
     );
+}
+
+#[test]
+fn view_only_direct_ptx_emits_ordered_kernels_and_distinct_cache_key() {
+    let plain_mod = minimal_gpu_module_with(IrLiveness::Off, false, false, false);
+    let view_mod = minimal_gpu_module_with(IrLiveness::Off, false, false, true);
+    let plain_model = Model::from_module(plain_mod, "plain").expect("plain model");
+    let view_model = Model::from_module(view_mod, "plain").expect("view model");
+
+    let plain_k = compile_direct(&plain_model, "sm_89", None).expect("plain ptx");
+    let view_k = compile_direct(&view_model, "sm_89", None).expect("view ptx");
+    assert_ne!(
+        plain_k.key(),
+        view_k.key(),
+        "VIEW and non-VIEW must not share a cache key"
+    );
+
+    let plain_ptx = plain_k.ptx().expect("plain ptx text");
+    let view_ptx = view_k.ptx().expect("view ptx text");
+    assert!(!plain_ptx.contains(".entry ws_expand_sym("));
+    assert!(!plain_ptx.contains(".entry ws_sym_commit("));
+    assert!(view_ptx.contains(".entry ws_seed("));
+    assert!(view_ptx.contains(".entry ws_expand_sym("));
+    assert!(view_ptx.contains(".entry ws_sym_commit("));
 }
