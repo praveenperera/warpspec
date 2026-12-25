@@ -1853,14 +1853,15 @@ Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
         );
     }
 
-    // hitting the ceiling must never cache a decline: disabling the ceiling compiles cleanly
+    // hitting the ceiling must never cache a decline, and unset WARPSPEC_COMPILE_MAX_MS defaults
+    // to unbounded compilation
     let compiled = run(
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
             .args(["check", "SlowCompile.tla", "--cpu", "--json", "--cache-dir"])
             .arg(&cache)
             .env("WARPSPEC_TIER0", "off")
-            .env("WARPSPEC_COMPILE_MAX_MS", "off")
+            .env_remove("WARPSPEC_COMPILE_MAX_MS")
             .env_remove("WARPSPEC_CPU_BACKEND"),
         0,
     );
@@ -1988,11 +1989,12 @@ Next == x < 3 /\ x' = x + 1
 }
 
 #[test]
-fn compile_deadline_retries_cpu_compile_when_probe_stops_without_answer() {
+fn compile_deadline_falls_back_to_interpreter_when_probe_stops_without_answer() {
     let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
     fs::write(
-        dir.path().join("RetryCompile.tla"),
-        r#"---- MODULE RetryCompile ----
+        dir.path().join("DeadlineFallback.tla"),
+        r#"---- MODULE DeadlineFallback ----
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
@@ -2002,18 +2004,19 @@ Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
     )
     .unwrap();
     fs::write(
-        dir.path().join("RetryCompile.cfg"),
+        dir.path().join("DeadlineFallback.cfg"),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
 
     // 10,000-state probe limit keeps the probe running past 1 ms so Halt::Deadline fires, then
-    // the probe stops without a model answer (OutOfReach) within the grace window and CPU
-    // compilation retries with no deadline so the check completes on JIT with a retry note
+    // the probe stops without a model answer (OutOfReach) and the check falls back directly to
+    // the live interpreter without caching a decline or reporting unsupported
     let r = run(
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
-            .args(["check", "RetryCompile.tla", "--no-cache", "--json"])
+            .args(["check", "DeadlineFallback.tla", "--json", "--cache-dir"])
+            .arg(&cache)
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_COMPILE_MAX_MS", "1")
             .env("WARPSPEC_TIER0_MAX_STATES", "10000")
@@ -2024,20 +2027,37 @@ Next == (x < 20000 /\ x' = x + 1) \/ (\E k \in 1..250 : x = 50000 + k /\ x' = k)
         0,
     );
     assert_eq!(r["result"], "ok", "{r}");
-    assert_eq!(r["cpu_backend"], "jit", "{r}");
+    assert_eq!(r["cpu_backend"], "interp", "{r}");
     assert_eq!(r["stats"]["distinct"], 20_001, "{r}");
     assert_eq!(r["stats"]["generated"], 20_001, "{r}");
     assert!(r["error"].is_null(), "{r}");
     assert!(
-        r["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str().is_some_and(
-                |s| s.contains("automatic compile ceiling reached; retrying without ceiling")
-            )),
-        "expected deadline-retry note so we know Halt::Deadline fired: {r}"
+        r["notes"].as_array().unwrap().iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("compilation exceeded the automatic time ceiling"))),
+        "expected deadline fallback note so we know Halt::Deadline fired: {r}"
     );
+
+    // unset WARPSPEC_COMPILE_MAX_MS does not abort and proves no decline was cached
+    let unbounded = run(
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "DeadlineFallback.tla",
+                "--cpu",
+                "--json",
+                "--cache-dir",
+            ])
+            .arg(&cache)
+            .env("WARPSPEC_TIER0", "off")
+            .env_remove("WARPSPEC_COMPILE_MAX_MS")
+            .env_remove("WARPSPEC_CPU_BACKEND"),
+        0,
+    );
+    assert_eq!(unbounded["result"], "ok", "{unbounded}");
+    assert_eq!(unbounded["cpu_backend"], "jit", "{unbounded}");
+    assert_eq!(unbounded["stats"]["distinct"], 20_001, "{unbounded}");
 }
 
 #[test]

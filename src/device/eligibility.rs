@@ -1,7 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{
-    COMPILE_DEADLINE_REASON, COMPILE_DEADLINE_RETRY_NOTE, CpuOnly, Path, Plan, execute, tier0,
-};
+use super::{CpuOnly, Path, Plan, deadline_fallback, execute, tier0};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -181,7 +179,7 @@ fn refuse(backend: Platform, why: Blocker, stage: Stage, output: &mut report::Ou
 enum Attempt<T> {
     Claim(T),
     /// Tier 0's probe answered or disputed the check while compiling
-    Answered(tier0::Settled),
+    Answered(Box<tier0::Settled>),
     /// Automatic compilation exceeded its time ceiling while tier 0 is still running
     Deadline,
     /// An option, the device or the search refused the check
@@ -203,12 +201,12 @@ fn settle_attempt<S, T>(
 ) -> Result<report::Completion, Stop> {
     let (why, stage) = match attempt {
         Attempt::Claim(claim) => return on_claim(state, claim),
-        Attempt::Answered(settled) => return settled,
+        Attempt::Answered(settled) => return *settled,
         Attempt::Deadline => {
             return Err(Stop::Fault(if forced {
                 "forced GPU compilation stopped on a deadline".into()
             } else {
-                "GPU compilation stopped on a deadline after retry".into()
+                "GPU compilation stopped on a deadline outside dispatch".into()
             }));
         }
         Attempt::Damaged(message) => return Ok(report::Completion::RunnerFault(message)),
@@ -333,7 +331,7 @@ pub(super) fn dispatch_walks<'a>(
         Attempt::Claim(w) => ready
             .accept_walk(&w.bound, &package, w.init_generated, w.claim)
             .map(report::Completion::finished),
-        Attempt::Answered(settled) => settled,
+        Attempt::Answered(settled) => *settled,
         Attempt::Deadline => unanswered(Attempt::Deadline, ready, output),
         Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
         Attempt::Uncompiled(why) => unanswered(Attempt::Uncompiled(why), ready, output),
@@ -492,7 +490,7 @@ fn compiled_under<T>(
     let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
     let compiled = pipeline::compile_under(input, opts, &watch);
     if let Some(settled) = watch.into_settled() {
-        return Err(Attempt::Answered(settled));
+        return Err(Attempt::Answered(Box::new(settled)));
     }
     let package = match compiled {
         Ok(package) => package,
@@ -541,7 +539,7 @@ pub(super) fn dispatch(
     } else if !forced && let Some(why) = no_gpu_env() {
         Attempt::Declined(why)
     } else if !forced && let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
-        Attempt::Answered(settled)
+        Attempt::Answered(Box::new(settled))
     } else if !forced && let Err(why) = probe_device(backend) {
         Attempt::Declined(why)
     } else {
@@ -555,46 +553,28 @@ pub(super) fn dispatch(
             output,
         )
     };
-    let outcome = match outcome {
+    match outcome {
         Attempt::Deadline => {
             if forced {
                 return Err(Stop::Fault(
                     "forced GPU compilation stopped on a deadline".into(),
                 ));
             }
-            if let Some(settled) = engines
-                .tier0
-                .wait_after_deadline(COMPILE_DEADLINE_REASON, output)
-            {
-                return settled;
-            }
-            engines.tier0.give_up();
-            output.note(COMPILE_DEADLINE_RETRY_NOTE);
-            engines.compile_deadline = None;
-            attempt(
-                &ready,
-                target(cuda),
-                forced,
-                opts,
-                plan,
-                &mut engines,
-                output,
-            )
+            deadline_fallback(ready, plan, engines.tier0, output)
         }
-        other => other,
-    };
-    settle_attempt(
-        outcome,
-        ready,
-        backend,
-        forced,
-        output,
-        |ready, claim| {
-            let (run, verified) = ready.accept_claim(claim)?;
-            Ok(report::Completion::finished(run.finish(verified)?))
-        },
-        |ready, output| execute(ready, Cpu::Auto, plan, opts, engines, output),
-    )
+        other => settle_attempt(
+            other,
+            ready,
+            backend,
+            forced,
+            output,
+            |ready, claim| {
+                let (run, verified) = ready.accept_claim(claim)?;
+                Ok(report::Completion::finished(run.finish(verified)?))
+            },
+            |ready, output| execute(ready, Cpu::Auto, plan, opts, engines, output),
+        ),
+    }
 }
 
 pub(super) fn unsupported(why: impl ToString) -> Blocker {
@@ -748,7 +728,7 @@ fn attempt<'a>(
         Err(e) => return Attempt::Damaged(e.message().into_owned()),
     };
     if let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
-        return Attempt::Answered(settled);
+        return Attempt::Answered(Box::new(settled));
     }
     // GPU kernel build and search take the check from here, so tier 0's probe stops beside it
     let starts = |output: &mut report::Output| engines.tier0.promote(output);

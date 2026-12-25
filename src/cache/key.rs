@@ -68,16 +68,13 @@ impl Sources {
         self.0.clone().finalize().into()
     }
 
-    pub(crate) fn key(
+    /// Pre-compile cache key computed from sources, startup inputs, options and compiler build
+    pub(crate) fn input_key(
         &self,
         input: &CompilerInput<'_>,
         flags: CompileOptions,
-        package: &CompiledPackage,
     ) -> Result<Key> {
         let mut hash = self.0.clone();
-        if package.lir().is_none() || package.startup() != input.identity {
-            return Err(eyre!("cache input does not identify the verdict package"));
-        }
         let startup = &input.startup;
         field(
             &mut hash,
@@ -100,19 +97,29 @@ impl Sources {
                 (
                     input.config,
                     &input.checks,
-                    flags,
-                    package.request(),
-                    package.plan(),
-                    package.layout()
+                    input.request,
+                    &input.permutations,
+                    flags
                 )
             ),
         );
-        field(&mut hash, package.artifact_id().to_string());
         field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
         field(&mut hash, warpspec_cranelift::target_id()?);
         Ok(finish(hash, CODE_BUILD))
+    }
+
+    pub(crate) fn key(
+        &self,
+        input: &CompilerInput<'_>,
+        flags: CompileOptions,
+        package: &CompiledPackage,
+    ) -> Result<Key> {
+        if package.lir().is_none() || package.startup() != input.identity {
+            return Err(eyre!("cache input does not identify the verdict package"));
+        }
+        self.input_key(input, flags)
     }
 }
 

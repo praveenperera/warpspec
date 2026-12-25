@@ -9,6 +9,7 @@ use std::{
 };
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_cranelift::{LiveImage, ModelImage, wscode::Artifact};
+use warpspec_interp::PackedModel;
 use warpspec_lir::VerifiedModule;
 
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
@@ -241,6 +242,20 @@ impl Store {
         }))
     }
 
+    /// This check's pre-compile cache key for `input` and `flags`, none when its key cannot be
+    /// computed, which leaves the check uncached
+    pub(crate) fn input_key(
+        &self,
+        input: &CompilerInput<'_>,
+        flags: CompileOptions,
+    ) -> Option<InputKey<'_>> {
+        let key = key::Sources::read(&self.spec, &self.cfg, &self.options)
+            .ok()?
+            .input_key(input, flags)
+            .ok()?;
+        Some(InputKey { store: self, key })
+    }
+
     /// This check's entry for `package`, none when its key cannot be computed, which leaves
     /// the check uncached
     pub(crate) fn keyed<'s>(
@@ -249,13 +264,47 @@ impl Store {
         flags: CompileOptions,
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
-        let key = key::Sources::read(&self.spec, &self.cfg, &self.options)
-            .ok()?
-            .key(input, flags, package)
-            .ok()?;
+        self.input_key(input, flags)?.bind(input, package)
+    }
+}
+
+/// One check's pre-compile cache key, computed once from its sources and startup input so a
+/// warm JIT cache hit can skip racing tier 0 and later bind the compiled package without
+/// rereading the source files
+pub(crate) struct InputKey<'s> {
+    store: &'s Store,
+    key: Key,
+}
+
+impl<'s> InputKey<'s> {
+    /// Whether the code cache already holds a regular `.wscode` image for this key
+    pub(crate) fn has_cached_image(&self) -> bool {
+        if !self.store.limits.keeps_images() {
+            return false;
+        }
+        let Ok(_lock) = lock(&self.store.root, false) else {
+            return false;
+        };
+        let code = CacheDir::under(&self.store.root, "v1/code");
+        code.open_regular(format!("{}.wscode", self.key)).is_ok()
+    }
+
+    /// Binds this pre-compile key to `package` once it is verified against `input`, reusing
+    /// the key without rereading source files
+    pub(crate) fn bind<'p>(
+        self,
+        input: &CompilerInput<'_>,
+        package: &'p CompiledPackage,
+    ) -> Option<Keyed<'p>>
+    where
+        's: 'p,
+    {
+        if package.startup() != input.identity {
+            return None;
+        }
         Some(Keyed {
-            store: self,
-            key,
+            store: self.store,
+            key: self.key,
             module: package.lir()?,
         })
     }

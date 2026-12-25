@@ -21,14 +21,14 @@
 //! raise later or not at all ([`Stop::MaybeEval`]) stops the check, which never accepts a
 //! compiled pass in its place
 //!
-//! A warm check whose cache holds the model's image gives the probe up once compilation
-//! finishes (if the probe did not already answer during compilation) and searches compiled, as
-//! do `--cpu-backend jit` and `rustc`, which start no probe; `--cpu-backend interp` runs the
-//! interpreter alone. Only a plain breadth-first check starts one: `--continue`, `--dfid`,
-//! random walks, checkpoints, dumps, coverage, user-requested compile budgets (`--max-temps`,
-//! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`,
-//! `--frontier`) do not. A probe that stopped otherwise, was given up or refused an effect
-//! leaves no part of an answer, so a stopped report never carries one
+//! A warm check whose code cache already holds the model's `.wscode` image gives the probe up
+//! before compilation starts and runs the cached image directly, as do `--cpu-backend jit` and
+//! `rustc`, which start no probe; `--cpu-backend interp` runs the interpreter alone. Only a
+//! plain breadth-first check starts one: `--continue`, `--dfid`, random walks, checkpoints,
+//! dumps, coverage, user-requested compile budgets (`--max-temps`, `--max-code-mb`) and the
+//! storage only a compiled search has (`--compact`, `--spill`, `--frontier`) do not. A probe
+//! that stopped otherwise, was given up or refused an effect leaves no part of an answer, so a
+//! stopped report never carries one
 //!
 //! Both `--cpu` and default automatic mode race the probe beside model compilation with no
 //! state or time limit unless `WARPSPEC_TIER0_RACE=off`, `WARPSPEC_TIER0_MAX_STATES` or
@@ -64,8 +64,9 @@ pub(crate) const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
 /// Whether an automatic probe races the native build with no limit: `on` or `off`. Unset, it
 /// races unless [`ENV_MAX_STATES`] or [`ENV_MAX_MS`] asks for a bounded cold check
 pub(crate) const ENV_RACE: &str = "WARPSPEC_TIER0_RACE";
-/// Shared compile-time ceiling in milliseconds for an automatic check whose probe is still
-/// running; `0`, `off`, `none`, `false`, `no` or `unlimited` disables the ceiling
+/// Optional opt-in compile-time ceiling in milliseconds for automatic model compilation while
+/// the probe is still running; unset, `0`, `off`, `none`, `false`, `no` or `unlimited` leaves
+/// compilation unbounded
 pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 
 /// A cold Cranelift check spends roughly 25 to 270 ms compiling before it searches, so a
@@ -74,31 +75,23 @@ pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 /// caps a bounded probe's memory near 25 MB
 const MAX_STATES: u64 = 25_000;
 const MAX_MS: u64 = 25;
-/// Default compile-time ceiling when the interpreter can answer and tier 0 is still running
-const COMPILE_MAX_MS: u64 = 60_000;
-/// Grace window given to an already-running probe after the automatic compile ceiling expires
-const DEADLINE_GRACE: Duration = Duration::from_secs(5);
 
-/// The shared compile-time ceiling read from [`ENV_COMPILE_MAX_MS`], defaulting to 60 s and
-/// returning `None` when disabled with `0`, `off`, `none`, `false`, `no` or `unlimited`
+/// The optional opt-in compile-time ceiling read from [`ENV_COMPILE_MAX_MS`], returning `None`
+/// (unbounded) by default or when disabled with `0`, `off`, `none`, `false`, `no` or `unlimited`
 pub(crate) fn compile_ceiling(env: &impl Fn(&str) -> Option<OsString>) -> Option<Duration> {
-    let Some(raw) = env(ENV_COMPILE_MAX_MS).and_then(|v| v.into_string().ok()) else {
-        return Some(Duration::from_millis(COMPILE_MAX_MS));
-    };
+    let raw = env(ENV_COMPILE_MAX_MS).and_then(|v| v.into_string().ok())?;
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Some(Duration::from_millis(COMPILE_MAX_MS));
-    }
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "0" | "off" | "none" | "false" | "no" | "unlimited"
-    ) {
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "false" | "no" | "unlimited"
+        )
+    {
         return None;
     }
     match trimmed.parse::<u64>() {
-        Ok(0) => None,
+        Ok(0) | Err(_) => None,
         Ok(ms) => Some(Duration::from_millis(ms)),
-        Err(_) => Some(Duration::from_millis(COMPILE_MAX_MS)),
     }
 }
 
@@ -326,7 +319,7 @@ enum State {
     /// No probe runs beside this check
     Idle,
     /// The probe is running on its background thread
-    Running(Running),
+    Running(Box<Running>),
     /// The probe ended and will not be polled again
     Ended(Ended),
 }
@@ -348,7 +341,7 @@ impl Race {
             && let Some(plan) = Plan::of(r.backend, &|key| std::env::var_os(key))
             && let Some(running) = Running::start(effects.probe_ledger(), r, plan)
         {
-            race.state = State::Running(running);
+            race.state = State::Running(Box::new(running));
         }
         race
     }
@@ -396,7 +389,7 @@ impl Race {
             return None;
         }
         match std::mem::replace(&mut self.state, State::Ended(next)) {
-            State::Running(running) => Some(running),
+            State::Running(running) => Some(*running),
             State::Idle
             | State::Ended(
                 Ended::Answered
@@ -464,32 +457,19 @@ impl Race {
         }
     }
 
-    /// Automatic compilation exceeded its time ceiling for `why` while the probe was still
-    /// running: give the probe a bounded grace window to finish rather than cancelling it at the
-    /// first progress report or waiting forever, returning its settled answer or `None` after
-    /// giving it up
+    /// Automatic compilation exceeded an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling for `why`
+    /// while the probe was still running: wait for the already-running probe to finish without
+    /// cancelling it at the first progress report, returning its settled answer or `None` if it
+    /// ended without one
     pub(crate) fn wait_after_deadline(
         &mut self,
         why: &str,
         output: &mut report::Output,
     ) -> Option<Settled> {
-        self.wait_after_deadline_for(why, DEADLINE_GRACE, output)
-    }
-
-    fn wait_after_deadline_for(
-        &mut self,
-        why: &str,
-        grace: Duration,
-        output: &mut report::Output,
-    ) -> Option<Settled> {
         let running = self.running()?;
-        match running.answer.recv_timeout(grace) {
+        match running.answer.recv() {
             Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
-            Err(RecvTimeoutError::Timeout) => {
-                self.give_up();
-                None
-            }
-            Err(RecvTimeoutError::Disconnected) => self.lost(output),
+            Err(_) => self.lost(output),
         }
     }
 
@@ -779,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_ceiling_defaults_to_60s_and_honors_disable_values() {
+    fn compile_ceiling_is_opt_in_and_honors_disable_values() {
         let ceiling = |raw: Option<&str>| {
             compile_ceiling(&|key| {
                 (key == ENV_COMPILE_MAX_MS)
@@ -788,16 +768,10 @@ mod tests {
                     .map(OsString::from)
             })
         };
-        assert_eq!(ceiling(None), Some(Duration::from_millis(COMPILE_MAX_MS)));
-        assert_eq!(
-            ceiling(Some("   ")),
-            Some(Duration::from_millis(COMPILE_MAX_MS))
-        );
+        assert_eq!(ceiling(None), None);
+        assert_eq!(ceiling(Some("   ")), None);
         assert_eq!(ceiling(Some("2500")), Some(Duration::from_millis(2500)));
-        assert_eq!(
-            ceiling(Some("not-a-number")),
-            Some(Duration::from_millis(COMPILE_MAX_MS))
-        );
+        assert_eq!(ceiling(Some("not-a-number")), None);
         for off in ["0", "off", "OFF", "none", "false", "no", "unlimited", " 0 "] {
             assert_eq!(ceiling(Some(off)), None, "{off:?}");
         }
@@ -955,13 +929,13 @@ mod tests {
         let (tx, answer) = mpsc::sync_channel(1);
         let race = Race {
             effects: Arc::clone(effects),
-            state: State::Running(Running {
+            state: State::Running(Box::new(Running {
                 cancel: Cancel::default(),
                 started: Instant::now(),
                 head_start: Duration::from_millis(MAX_MS),
                 answer,
                 inputs,
-            }),
+            })),
         };
         (race, tx)
     }
@@ -1169,25 +1143,23 @@ mod tests {
     }
 
     #[test]
-    fn wait_after_deadline_times_out_past_grace_and_gives_up() {
+    fn wait_after_deadline_returns_none_when_probe_ends_without_answer() {
         let dir = tempfile::tempdir().unwrap();
         let (spec, cfg) = write_simple_spec(
             dir.path(),
             "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
         );
         let effects = CheckEffects::new().unwrap();
-        let (mut race, _tx) = race_with_channel(&effects, &spec, &cfg);
+        let (mut race, tx) = race_with_channel(&effects, &spec, &cfg);
         let mut output = test_output(&spec);
+        tx.send(Err(ProbeFailure::Stopped(Stop::Limit(
+            "more than 1 distinct states".into(),
+        ))))
+        .unwrap();
 
-        let started = Instant::now();
-        let settled =
-            race.wait_after_deadline_for("ceiling", Duration::from_millis(15), &mut output);
+        let settled = race.wait_after_deadline("ceiling", &mut output);
         assert!(settled.is_none());
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "wait_after_deadline did not respect grace window"
-        );
-        assert_eq!(race.ended(), Some(Ended::GivenUp));
+        assert_eq!(race.ended(), Some(Ended::OutOfReach));
         assert!(!race.is_running());
     }
 }

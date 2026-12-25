@@ -166,9 +166,6 @@ fn envelope<'a>(
         if output.handles {
             note(&mut out, "Interned values are held as handles");
         }
-        for message in &output.notes {
-            note(&mut out, *message);
-        }
         if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {
             note(&mut out, decline.note());
         }

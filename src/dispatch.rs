@@ -515,13 +515,9 @@ pub(crate) struct Engines<'a> {
     pub(crate) compile_deadline: Option<Instant>,
 }
 
-/// Fallback reason when automatic compilation hits the shared compile-time ceiling while tier 0
-/// is still running
+/// Fallback reason when automatic compilation hits an explicit `WARPSPEC_COMPILE_MAX_MS`
+/// ceiling while tier 0 is still running
 const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
-/// Note emitted when compilation retries without a ceiling after the post-deadline probe grace
-/// window expires or the probe ends without a model answer
-const COMPILE_DEADLINE_RETRY_NOTE: &str =
-    "automatic compile ceiling reached; retrying without ceiling";
 
 #[derive(Clone)]
 pub(crate) enum Path {
@@ -662,34 +658,20 @@ fn initial_only(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
-/// Handles `Halt::Deadline` on CPU compilation: gives the already-running tier-0 probe a
-/// bounded grace window to finish, and if the grace window expires or the probe ends without a
-/// model answer, gives the probe up, emits a note, and retries CPU compilation with no ceiling
+/// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline: waits for the already-running
+/// tier-0 probe to finish without cancelling it at the first progress report, and if the probe
+/// ends without a model answer, falls back directly to the interpreter without caching a
+/// decline or reporting unsupported
 fn deadline_fallback(
     ready: ReadyRun<'_, LiveEffects>,
     plan: &Plan,
-    opts: CompileOptions,
-    engines: Engines<'_>,
+    tier0: &mut tier0::Race,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let Engines { cache, tier0, .. } = engines;
     if let Some(settled) = tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
         return settled;
     }
-    tier0.give_up();
-    output.note(COMPILE_DEADLINE_RETRY_NOTE);
-    execute(
-        ready,
-        Cpu::Auto,
-        plan,
-        opts,
-        Engines {
-            cache,
-            tier0,
-            compile_deadline: None,
-        },
-        output,
-    )
+    interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output)
 }
 
 fn execute(
@@ -747,6 +729,19 @@ fn execute(
         Ok(i) => i,
         Err(e) => return fallback(ready, e.to_string(), tier0, output),
     };
+    let engine = match policy {
+        Policy::PreferJit => Engine::Jit,
+        Policy::Require(engine) => engine,
+    };
+    let cache_key = cache.and_then(|store| store.input_key(&input, opts));
+    // a warm JIT cache entry skips racing tier 0 and runs the cached image directly
+    if matches!(engine, Engine::Jit)
+        && cache_key
+            .as_ref()
+            .is_some_and(crate::cache::InputKey::has_cached_image)
+    {
+        tier0.give_up();
+    }
     let deadline = (policy.permits_fallback() && plan.needs_compiled().is_none())
         .then_some(compile_deadline)
         .flatten();
@@ -764,17 +759,7 @@ fn execute(
             ));
         }
         Err(ControlledError::Halted(Halt::Deadline)) => {
-            return deadline_fallback(
-                ready,
-                plan,
-                opts,
-                Engines {
-                    cache,
-                    tier0,
-                    compile_deadline: None,
-                },
-                output,
-            );
+            return deadline_fallback(ready, plan, tier0, output);
         }
         Err(ControlledError::Lower(error)) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
@@ -843,11 +828,7 @@ fn execute(
             .map_err(|e| Stop::Unsupported(e.to_string()))?,
         None => request,
     };
-    let engine = match policy {
-        Policy::PreferJit => Engine::Jit,
-        Policy::Require(engine) => engine,
-    };
-    let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
+    let keyed = cache_key.and_then(|key| key.bind(&input, &package));
     // a warm check searches at once; a cold one first gives tier 0 its head start
     let warm = match engine {
         Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
