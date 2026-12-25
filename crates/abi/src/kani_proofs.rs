@@ -353,12 +353,14 @@ fn visit_counts() {
     kani::cover!(valid && prefix <= LIMIT && total > LIMIT);
 }
 
-// decode the four wire flag positions independently of the implementation masks
+// decode the four wire flag positions and 4-bit trap field independently of the implementation masks
 fn check_pruned_code(code: u32) {
     use crate::check_order::{PrunedCheck, PrunedRaise, is_fatal_invariant, is_violation};
+    use crate::fault::TrapReason;
     use crate::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, PrunedCodes};
 
-    let number = code & 0x87ff_ffff;
+    let number = code & 0x807f_ffff;
+    let trap_id = (code >> 23) & 0xf;
     let truncated = code & (1 << 27) != 0;
     let property = code & (1 << 28) != 0;
     let flags = (code >> 29) & 3;
@@ -367,19 +369,30 @@ fn check_pruned_code(code: u32) {
     let decoded = codes.decode_pruned(code);
     let check = PrunedCheck::from_code(code);
     assert!(is_fatal_invariant(code) == (flags != 0));
-    assert!(is_violation(code) == (!truncated && !property && number != 0 && flags == 0));
+    assert!(
+        is_violation(code)
+            == (!truncated && !property && trap_id == 0 && number != 0 && flags == 0)
+    );
+    let valid_trap = if trap_id == 0 {
+        Some(None)
+    } else if flags == 1 {
+        TrapReason::from_code(trap_id).map(Some)
+    } else {
+        None
+    };
     if code == 1 << 27 {
         assert!(inv.is_none());
         assert!(decoded == Some(DecodedPrunedCode::Truncated));
         assert!(check == Some(PrunedCheck::Truncated));
-    } else if truncated || number == 0 {
+    } else if truncated || number == 0 || valid_trap.is_none() {
         assert!(inv.is_none() && decoded.is_none() && check.is_none());
     } else {
+        let trap = valid_trap.unwrap();
         let index = (number - 1) as usize;
         if property {
             let error = match flags {
                 0 => None,
-                1 => Some(PrunedRaise::Overflow),
+                1 => Some(PrunedRaise::Overflow(trap)),
                 2 => Some(PrunedRaise::Eval),
                 3 => Some(PrunedRaise::Assert),
                 _ => unreachable!(),
@@ -391,6 +404,7 @@ fn check_pruned_code(code: u32) {
                         index,
                         eval_error: flags >= 2,
                         overflow: flags % 2 == 1,
+                        trap,
                     })
             );
             assert!(check == Some(PrunedCheck::Property { index, error }));
@@ -401,7 +415,7 @@ fn check_pruned_code(code: u32) {
                 1 | 3 => InvFailureKind::Overflow,
                 _ => unreachable!(),
             };
-            let expected = DecodedInvCode { index, kind };
+            let expected = DecodedInvCode { index, kind, trap };
             assert!(inv == Some(expected));
             assert!(decoded == Some(DecodedPrunedCode::Invariant(expected)));
             assert!(
@@ -422,7 +436,7 @@ fn check_pruned_code(code: u32) {
 #[kani::proof]
 fn pruned_payload() {
     use crate::{
-        INV_EVAL_ERROR as EVAL, INV_OVERFLOW as OVER, PRUNED_PROPERTY as PROP,
+        INV_EVAL_ERROR as EVAL, INV_OVERFLOW as OVER, INV_TRAP_SHIFT, PRUNED_PROPERTY as PROP,
         PRUNED_TRUNCATED as CUT,
     };
 
@@ -437,10 +451,14 @@ fn pruned_payload() {
     kani::cover!(code == OVER);
     kani::cover!(code == 1);
     kani::cover!(code == OVER | 1);
+    kani::cover!(code == OVER | (3 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == OVER | (9 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | 1);
+    kani::cover!(code == EVAL | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | OVER | 1);
     kani::cover!(code == PROP | 1);
     kani::cover!(code == PROP | OVER | 1);
+    kani::cover!(code == PROP | OVER | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == PROP | EVAL | 1);
     kani::cover!(code == PROP | EVAL | OVER | 1);
 }
@@ -452,4 +470,40 @@ fn pruned_host_bit() {
     kani::cover!(code == 1 << 31);
     kani::cover!(code == (1 << 31) | (1 << 28));
     kani::cover!(code == (1 << 31) | (1 << 27));
+}
+
+#[kani::proof]
+fn fault_kind_trap_round_trip() {
+    use crate::fault::{
+        FAULT_KIND_MASK, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
+        FAULT_VALID_MASK, FaultCause, FaultKind, NextFault, TrapReason,
+    };
+
+    let code: u32 = kani::any();
+    if let Some(kind) = FaultKind::from_code(code) {
+        assert!(code & !FAULT_VALID_MASK == 0);
+        assert!(code & FAULT_PRUNING != FAULT_PRUNING);
+        assert!(kind.to_code() == code);
+        let trap_id = (code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT;
+        if trap_id != 0 {
+            assert!(code & FAULT_KIND_MASK == FAULT_OVERFLOW);
+            let reason = TrapReason::from_code(trap_id).unwrap();
+            assert!(kind.trap_reason() == Some(reason));
+            assert!(kind.cause() == FaultCause::Trap(reason));
+            assert!(kind.is_non_tlc_stop());
+            assert!(kind.raised().is_none());
+        } else {
+            assert!(kind.trap_reason().is_none());
+        }
+        let next = NextFault::Check(kind.cause());
+        assert!(NextFault::decode(next.code()) == Some(next));
+    }
+    assert!(NextFault::Fork.code() == 129);
+    assert!(NextFault::decode(129) == Some(NextFault::Fork));
+    assert!(FaultKind::from_code(129).is_none());
+    kani::cover!(FaultKind::from_code(code).is_some_and(|k| k.is_trap()));
+    kani::cover!(
+        FaultKind::from_code(code).is_some_and(|k| k.cause() == FaultCause::EncodingLimit)
+    );
+    kani::cover!(FaultKind::from_code(code).is_none() && (code & FAULT_TRAP_MASK) != 0);
 }

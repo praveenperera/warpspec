@@ -565,7 +565,9 @@ fn path_overflow<P: Spec>(p: &Path<P::St>, checks: PrunedChecks) -> Option<Overf
 /// An encoding limit has a diagnostic path, not a counterexample TLC rebuilds
 pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, checks: PrunedChecks, stop: &mut crate::generated::Stopped, storage: tr::StorageMode, limited: bool) -> tr::TraceEmission {
     let overflow = path_overflow::<P>(p, checks);
-    if matches!(overflow, Some(OverflowAction::Slot { fault: Fault::Overflow, .. })) || matches!(inv, Some(InvFailure::Overflow(_))) {
+    if matches!(overflow, Some(OverflowAction::Slot { fault, .. }) if fault.is_non_tlc_stop())
+        || matches!(inv, Some(InvFailure::Overflow(_)))
+    {
         // a packed trace ends at the source of an incomplete successor. It
         // cannot reproduce the prints TLC repeats rebuilding the missing state
         if matches!(overflow, Some(OverflowAction::Slot { site: Some(warpspec_abi::INCOMPLETE_SITE), .. }))
@@ -2175,6 +2177,7 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                     }
                     let head = match (fault, st) {
                         (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
+                        (Fault::Trap(reason), _) => format!("Error: Compiled stop ({reason}) computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
                         (Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),

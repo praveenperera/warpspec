@@ -409,7 +409,9 @@ impl Failure {
             ExpansionFault::Check(SuccessorCheck::Invariant { which, predicate, .. }) => {
                 invariant::<P>(which.index, match predicate {
                     Predicate::Violated {} => 0,
-                    Predicate::EncodingOverflow {} => INV_OVERFLOW,
+                    Predicate::EncodingOverflow { reason } => {
+                        INV_OVERFLOW | reason.map_or(0, warpspec_abi::TrapReason::to_inv_bits)
+                    }
                     Predicate::Raised { .. } | Predicate::Unclassified {} => INV_EVAL_ERROR,
                 })?
             }
@@ -796,7 +798,10 @@ mod tests {
     #[test]
     fn encoding_origin_controls_next_vs_property_routing_regardless_of_progress() {
         let unavailable = SearchExit::Stopped(EngineStop {
-            reason: Stop::Encoding { site: NonZeroU64::new(warpspec_abi::FORK_SITE).unwrap() },
+            reason: Stop::Encoding {
+                site: NonZeroU64::new(warpspec_abi::FORK_SITE).unwrap(),
+                reason: None,
+            },
             progress: Progress::Unavailable,
         });
         assert!(matches!(

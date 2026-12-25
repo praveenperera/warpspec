@@ -35,6 +35,8 @@ pub(crate) enum StopCause<'a> {
         name: &'a str,
         limit: EncodingLimit,
     },
+    /// A compiled runner stopped on an encoding limit or encoding-class trap
+    RunnerEncoding(Option<warpspec_abi::TrapReason>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +175,23 @@ pub(super) fn encoding(
     plain(output, tag, &message, None, startup, cause)
 }
 
+pub(super) fn runner_encoding(
+    output: &Output,
+    startup: &[Vec<String>],
+    message: &str,
+    reason: Option<warpspec_abi::TrapReason>,
+) -> ExitCode {
+    let tag = StopTag::Kind(StopKind::EncodingOverflow);
+    plain(
+        output,
+        tag,
+        message,
+        None,
+        startup,
+        StopCause::RunnerEncoding(reason),
+    )
+}
+
 pub(super) fn show(
     output: &Output,
     stop: &Stop,
@@ -265,6 +284,7 @@ fn shown<'a>(
 
 pub(crate) struct Overflow {
     pub(super) name: String,
+    pub(super) reason: Option<warpspec_abi::TrapReason>,
     pub(super) stats: warpspec_interp::Stats,
     pub(super) path: warpspec_trace::Rendered,
 }
@@ -283,6 +303,7 @@ pub(crate) struct OverflowPath<'a> {
 pub(crate) fn overflow(
     package: &warpspec_gen::pipeline::CompiledPackage,
     which: &warpspec_abi::wire::claim::Check,
+    reason: Option<warpspec_abi::TrapReason>,
     path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
@@ -326,6 +347,7 @@ pub(crate) fn overflow(
         .map_err(Stop::Fault)?;
     Ok(super::Completion::Overflow(Overflow {
         name,
+        reason,
         stats,
         path: rendered,
     }))
@@ -333,9 +355,16 @@ pub(crate) fn overflow(
 
 impl Overflow {
     pub(super) fn publish(&self, output: &Output, startup: &[Vec<String>]) -> ExitCode {
+        let message = match self.reason {
+            Some(trap) => format!(
+                "Encoding overflow evaluating invariant {} ({trap})",
+                self.name
+            ),
+            None => format!("Encoding overflow evaluating invariant {}", self.name),
+        };
         let stop = StopNotice {
             tag: StopTag::Kind(StopKind::EncodingOverflow),
-            message: &format!("Encoding overflow evaluating invariant {}", self.name),
+            message: &message,
             hint: None,
             cause: StopCause::Other,
         };
@@ -369,8 +398,17 @@ mod tests {
                         available: 8,
                     },
                 }),
+                Ok(Completion::RunnerEncoding {
+                    message: "a value left the JIT runner's encoding (capacity)".into(),
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                }),
+                Ok(Completion::RunnerEncoding {
+                    message: "a value left the JIT runner's encoding".into(),
+                    reason: None,
+                }),
                 Ok(Completion::Overflow(Overflow {
                     name: "Inv".into(),
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
                     stats: Default::default(),
                     path: warpspec_trace::Rendered {
                         text: String::new(),
@@ -410,10 +448,24 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
-        assert_eq!(errors.len(), 4, "{json}");
+        assert_eq!(errors.len(), 6, "{json}");
+        assert_eq!(errors[3]["cause"]["kind"], "limit");
+        assert_eq!(errors[3]["cause"]["at"], "capacity");
+        assert_eq!(
+            errors[3]["cause"]["detail"],
+            warpspec_abi::TrapReason::Capacity.description()
+        );
+        assert!(errors[4]["cause"].is_null());
+        assert_eq!(errors[5]["invariant"], "Inv");
+        assert_eq!(errors[5]["cause"]["kind"], "limit");
+        assert_eq!(errors[5]["cause"]["at"], "capacity");
+        assert_eq!(
+            errors[5]["cause"]["detail"],
+            warpspec_abi::TrapReason::Capacity.description()
+        );
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 4, "{stderr}");
+        assert_eq!(lines.len(), 6, "{stderr}");
         for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
             let tag = if i < 2 {
                 assert_eq!(error["kind"], "runner");
@@ -443,6 +495,7 @@ mod tests {
             };
             let run = Ok(Completion::Overflow(Overflow {
                 name: "Inv".into(),
+                reason: None,
                 stats: Default::default(),
                 path: warpspec_trace::Rendered {
                     text: String::new(),

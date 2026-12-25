@@ -375,7 +375,7 @@ impl Doubt {
 impl From<DeclineReason> for Halt {
     fn from(reason: DeclineReason) -> Self {
         Halt::Decline(Doubt {
-            trap: TrapReason::of(&reason),
+            trap: reason.trap_reason(),
             reason,
         })
     }

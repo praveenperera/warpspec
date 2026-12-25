@@ -61,11 +61,27 @@ pub const INV_OVERFLOW: u32 = 1 << 29;
 pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// Pruned-state failure code for a successor whose sequence was cut short at its capacity.
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+/// Bit shift of the 4-bit [`crate::TrapReason`] field inside an `invariants_hold` or
+/// pruned-property code (valid only when [`INV_OVERFLOW`] is set and [`INV_EVAL_ERROR`] is clear).
+pub const INV_TRAP_SHIFT: u32 = 23;
+/// 4-bit mask selecting the [`crate::TrapReason`] field (`1..=8`, with `0` reserved for bare
+/// overflow) inside an `invariants_hold` or pruned-property code.
+pub const INV_TRAP_MASK: u32 = 0xF << INV_TRAP_SHIFT;
 /// Mask extracting the 1-based invariant index from an `invariants_hold` code.
-pub const INV_CODE_MASK: u32 = !(INV_EVAL_ERROR | INV_OVERFLOW);
+pub const INV_CODE_MASK: u32 = !(INV_EVAL_ERROR | INV_OVERFLOW | INV_TRAP_MASK);
 /// Mask extracting the 1-based property index from a pruned-state `PRUNED_PROPERTY` code.
 pub const PRUNED_PROPERTY_INDEX_MASK: u32 =
-    !(INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED);
+    !(INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED | INV_TRAP_MASK);
+
+const _: () = assert!(
+    INV_TRAP_MASK & (INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED) == 0
+);
+const _: () = assert!(INV_CODE_MASK & (INV_EVAL_ERROR | INV_OVERFLOW | INV_TRAP_MASK) == 0);
+const _: () = assert!(
+    PRUNED_PROPERTY_INDEX_MASK
+        & (INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED | INV_TRAP_MASK)
+        == 0
+);
 
 /// `ValueVisitor::open` kind constants.
 pub const KIND_SET: u32 = 0;
@@ -298,6 +314,8 @@ pub struct DecodedInvCode {
     /// 0-based index into `INVARIANT_NAMES`.
     pub index: usize,
     pub kind: InvFailureKind,
+    /// Typed [`crate::TrapReason`] when [`INV_OVERFLOW`] is set without [`INV_EVAL_ERROR`].
+    pub trap: Option<crate::TrapReason>,
 }
 
 /// Why a state failed the invariants, decoded from a nonzero `invariants_hold` code.
@@ -396,21 +414,46 @@ impl PrunedCodes {
     };
 
     /// Decodes a nonzero `invariants_hold` code using `self`'s flag masks.
-    /// Returns `None` for `0`, codes carrying pruned-state flags, or codes whose 1-based index
-    /// is `0`.
+    /// Returns `None` for `0`, codes carrying pruned-state flags, codes whose 1-based index
+    /// is `0`, or codes with invalid or misplaced [`INV_TRAP_MASK`] bits.
     #[inline]
     pub const fn decode_inv(self, code: u32) -> Option<DecodedInvCode> {
         if code == 0 || (code & (self.property | self.truncated)) != 0 {
             return None;
         }
-        let idx = code & !(self.eval_error | self.overflow);
+        let trap_mask = if (self.property | self.truncated | self.eval_error | self.overflow)
+            & INV_TRAP_MASK
+            == 0
+        {
+            INV_TRAP_MASK
+        } else {
+            0
+        };
+        let idx = code & !(self.eval_error | self.overflow | trap_mask);
         if idx == 0 {
             return None;
         }
-        let kind = if self.overflow != 0 && code & self.overflow != 0 {
+        let overflow = self.overflow != 0 && code & self.overflow != 0;
+        let eval_error = self.eval_error != 0 && code & self.eval_error != 0;
+        let trap_id = if trap_mask != 0 {
+            (code & INV_TRAP_MASK) >> INV_TRAP_SHIFT
+        } else {
+            0
+        };
+        let trap = if trap_id == 0 {
+            None
+        } else if overflow && !eval_error {
+            match crate::TrapReason::from_code(trap_id) {
+                Some(reason) => Some(reason),
+                None => return None,
+            }
+        } else {
+            return None;
+        };
+        let kind = if overflow {
             // Overflow takes precedence when both flags are set.
             InvFailureKind::Overflow
-        } else if self.eval_error != 0 && code & self.eval_error != 0 {
+        } else if eval_error {
             InvFailureKind::EvalError
         } else {
             InvFailureKind::Violated
@@ -418,6 +461,7 @@ impl PrunedCodes {
         Some(DecodedInvCode {
             index: (idx - 1) as usize,
             kind,
+            trap,
         })
     }
 
@@ -434,15 +478,42 @@ impl PrunedCodes {
             if self.truncated != 0 && code & self.truncated != 0 {
                 return None;
             }
-            let mask = !(self.eval_error | self.overflow | self.property | self.truncated);
+            let trap_mask = if (self.property | self.truncated | self.eval_error | self.overflow)
+                & INV_TRAP_MASK
+                == 0
+            {
+                INV_TRAP_MASK
+            } else {
+                0
+            };
+            let mask =
+                !(self.eval_error | self.overflow | self.property | self.truncated | trap_mask);
             let idx = code & mask;
             if idx == 0 {
                 return None;
             }
+            let eval_error = self.eval_error != 0 && code & self.eval_error != 0;
+            let overflow = self.overflow != 0 && code & self.overflow != 0;
+            let trap_id = if trap_mask != 0 {
+                (code & INV_TRAP_MASK) >> INV_TRAP_SHIFT
+            } else {
+                0
+            };
+            let trap = if trap_id == 0 {
+                None
+            } else if overflow && !eval_error {
+                match crate::TrapReason::from_code(trap_id) {
+                    Some(reason) => Some(reason),
+                    None => return None,
+                }
+            } else {
+                return None;
+            };
             return Some(DecodedPrunedCode::Property {
                 index: (idx - 1) as usize,
-                eval_error: self.eval_error != 0 && code & self.eval_error != 0,
-                overflow: self.overflow != 0 && code & self.overflow != 0,
+                eval_error,
+                overflow,
+                trap,
             });
         }
         if self.truncated != 0 && code & self.truncated != 0 {
@@ -468,12 +539,14 @@ pub const fn decode_inv_code(code: u32) -> Option<DecodedInvCode> {
 pub enum DecodedPrunedCode {
     /// A sequence cut short at its capacity (`PRUNED_TRUNCATED`).
     Truncated,
-    /// A `PROPERTY` conjunct (`PRUNED_PROPERTY` set): 0-based index and whether it raised an
-    /// error (`INV_EVAL_ERROR` / `INV_OVERFLOW`) rather than evaluating to `FALSE`.
+    /// A `PROPERTY` conjunct (`PRUNED_PROPERTY` set): 0-based index, whether it raised an
+    /// error (`INV_EVAL_ERROR` / `INV_OVERFLOW`) rather than evaluating to `FALSE`, and any
+    /// typed [`crate::TrapReason`] carried when `overflow && !eval_error`.
     Property {
         index: usize,
         eval_error: bool,
         overflow: bool,
+        trap: Option<crate::TrapReason>,
     },
     /// An invariant failure on a pruned state.
     Invariant(DecodedInvCode),

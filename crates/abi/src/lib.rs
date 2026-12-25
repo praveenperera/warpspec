@@ -42,8 +42,9 @@ pub use effect_gate::{
 };
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK,
-    FaultCause, FaultKind, FaultStage, RaisedKind, ViolationKind,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
+    FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultKind, FaultStage,
+    RaisedKind, TrapClass, TrapReason, ViolationKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
@@ -51,13 +52,13 @@ pub use packed::{
     DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING,
     ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT, ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL,
     FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW,
-    InvFailure, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, MULT_CAP_I64, MULT_MAX,
-    MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY,
-    PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, PrunedCodes, SATURATED, SPEC_ERRORS,
-    SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef, StepEvent, TRUNCATED_SITE,
-    build_is_fork_overflow, build_outcome, build_overflow_site, build_raw_count,
-    build_stops_search, classify_site, decode_build, decode_inv_code, decode_pruned_code,
-    pack_build, saturating_copies_add,
+    INV_TRAP_MASK, INV_TRAP_SHIFT, InvFailure, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ,
+    KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK,
+    OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, PrunedCodes,
+    SATURATED, SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef,
+    StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_overflow_site,
+    build_raw_count, build_stops_search, classify_site, decode_build, decode_inv_code,
+    decode_pruned_code, pack_build, saturating_copies_add,
 };
 pub use stop::{
     CapacityKind, CheckerCauseKind, GENERATION_STOP_HINT, GenHintKind, RaisedOn, StopKind,
@@ -157,7 +158,7 @@ mod tests {
 
     #[test]
     fn fault_kind_round_trip_exhaustive() {
-        let all_causes = [
+        let mut all_causes = std::vec![
             FaultCause::EncodingLimit,
             FaultCause::EvalError,
             FaultCause::AssertFalse,
@@ -165,6 +166,22 @@ mod tests {
             FaultCause::UndefinedIdent,
             FaultCause::UnknownError,
         ];
+        for reason in TrapReason::ALL {
+            all_causes.push(FaultCause::Trap(reason));
+            assert_eq!(TrapReason::from_code(reason.to_code()), Some(reason));
+            assert_eq!(
+                TrapReason::from_fault_bits(reason.to_fault_bits()),
+                Some(reason)
+            );
+            assert_eq!(TrapReason::from_wire(reason.as_wire()), Some(reason));
+            assert!(!reason.description().is_empty());
+        }
+        assert_eq!(TrapReason::from_code(0), None);
+        for bad in 9u32..16 {
+            assert_eq!(TrapReason::from_code(bad), None);
+        }
+        assert_eq!(TrapReason::from_wire(""), None);
+
         let all_stages = [
             FaultStage::Next,
             FaultStage::Constraint,
@@ -172,28 +189,43 @@ mod tests {
         ];
         let mut valid_codes = std::collections::BTreeSet::new();
         for stage in all_stages {
-            for cause in all_causes {
+            for &cause in &all_causes {
                 let fk = FaultKind::new(cause, stage);
                 let code = fk.to_code();
-                assert_eq!(FaultKind::from_code(code), Some(fk), "code={code}");
+                assert_eq!(FaultKind::from_code(code), Some(fk), "code={code:#x}");
                 assert_eq!(fk.cause(), cause);
                 assert_eq!(fk.stage(), stage);
                 assert_eq!(fk.is_pruning(), stage != FaultStage::Next);
-                assert_eq!(fk.is_encoding_limit(), cause == FaultCause::EncodingLimit);
+                assert_eq!(fk.is_encoding_limit(), cause.is_encoding_limit());
+                assert_eq!(fk.is_non_tlc_stop(), cause.is_non_tlc_stop());
+                assert_eq!(fk.trap_reason(), cause.trap_reason());
+                assert_eq!(fk.is_trap(), cause.is_trap());
+                assert_eq!(
+                    fault::NextFault::decode(fault::NextFault::Check(cause).code()),
+                    Some(fault::NextFault::Check(cause))
+                );
                 valid_codes.insert(code);
             }
         }
-        assert_eq!(valid_codes.len(), 18);
-        for code in 0u32..256 {
+        assert_eq!(valid_codes.len(), 14 * 3);
+        assert_eq!(fault::NextFault::Fork.code(), 129);
+        assert_eq!(fault::NextFault::decode(129), Some(fault::NextFault::Fork));
+        assert_eq!(FaultKind::from_code(129), None);
+        assert_eq!(
+            fault::NextFault::from_build(FAULT_OVERFLOW, Some(FORK_SITE)),
+            fault::NextFault::Fork
+        );
+        // exhaustively verify every 13-bit combination (including FORK bit 7, trap bits 8..12, and bit 12)
+        for code in 0u32..8192 {
             if valid_codes.contains(&code) {
                 assert!(
                     FaultKind::from_code(code).is_some(),
-                    "expected valid {code}"
+                    "expected valid {code:#x}"
                 );
             } else {
                 assert!(
                     FaultKind::from_code(code).is_none(),
-                    "expected invalid {code}"
+                    "expected invalid {code:#x}"
                 );
             }
         }
@@ -218,29 +250,87 @@ mod tests {
             decode_inv_code(1),
             Some(DecodedInvCode {
                 index: 0,
-                kind: InvFailureKind::Violated
+                kind: InvFailureKind::Violated,
+                trap: None,
             })
         );
         assert_eq!(
             decode_inv_code(INV_EVAL_ERROR | 2),
             Some(DecodedInvCode {
                 index: 1,
-                kind: InvFailureKind::EvalError
+                kind: InvFailureKind::EvalError,
+                trap: None,
             })
         );
         assert_eq!(
             decode_inv_code(INV_OVERFLOW | 3),
             Some(DecodedInvCode {
                 index: 2,
-                kind: InvFailureKind::Overflow
+                kind: InvFailureKind::Overflow,
+                trap: None,
             })
         );
+        for reason in TrapReason::ALL {
+            assert_eq!(
+                TrapReason::from_inv_bits(reason.to_inv_bits()),
+                Some(reason)
+            );
+            assert_eq!(
+                decode_inv_code(INV_OVERFLOW | reason.to_inv_bits() | 4),
+                Some(DecodedInvCode {
+                    index: 3,
+                    kind: InvFailureKind::Overflow,
+                    trap: Some(reason),
+                })
+            );
+            assert_eq!(
+                decode_pruned_code(PRUNED_PROPERTY | INV_OVERFLOW | reason.to_inv_bits() | 2),
+                Some(DecodedPrunedCode::Property {
+                    index: 1,
+                    eval_error: false,
+                    overflow: true,
+                    trap: Some(reason),
+                })
+            );
+            // trap bits are valid only beside INV_OVERFLOW without INV_EVAL_ERROR
+            assert_eq!(decode_inv_code(reason.to_inv_bits() | 1), None);
+            assert_eq!(
+                decode_inv_code(INV_EVAL_ERROR | reason.to_inv_bits() | 1),
+                None
+            );
+            assert_eq!(
+                decode_inv_code(INV_OVERFLOW | INV_EVAL_ERROR | reason.to_inv_bits() | 1),
+                None
+            );
+            assert_eq!(
+                decode_pruned_code(PRUNED_PROPERTY | reason.to_inv_bits() | 1),
+                None
+            );
+            assert_eq!(
+                decode_pruned_code(
+                    PRUNED_PROPERTY | INV_EVAL_ERROR | INV_OVERFLOW | reason.to_inv_bits() | 1
+                ),
+                None
+            );
+        }
+        // out-of-range trap IDs 9..=15 are rejected
+        for bad in 9u32..16 {
+            assert_eq!(
+                decode_inv_code(INV_OVERFLOW | (bad << INV_TRAP_SHIFT) | 1),
+                None
+            );
+            assert_eq!(
+                decode_pruned_code(PRUNED_PROPERTY | INV_OVERFLOW | (bad << INV_TRAP_SHIFT) | 1),
+                None
+            );
+        }
         // Overflow takes precedence when both flags are set, matching host and LIR readers
         assert_eq!(
             decode_inv_code(INV_OVERFLOW | INV_EVAL_ERROR | 5),
             Some(DecodedInvCode {
                 index: 4,
-                kind: InvFailureKind::Overflow
+                kind: InvFailureKind::Overflow,
+                trap: None,
             })
         );
         // Pruned-state flags are rejected by ordinary invariant decoding
@@ -262,14 +352,16 @@ mod tests {
             Some(DecodedPrunedCode::Property {
                 index: 3,
                 eval_error: true,
-                overflow: false
+                overflow: false,
+                trap: None,
             })
         );
         assert_eq!(
             decode_pruned_code(INV_OVERFLOW | 2),
             Some(DecodedPrunedCode::Invariant(DecodedInvCode {
                 index: 1,
-                kind: InvFailureKind::Overflow
+                kind: InvFailureKind::Overflow,
+                trap: None,
             }))
         );
     }
@@ -374,11 +466,17 @@ mod tests {
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;"));
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;"));
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;"));
+        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_TRAP_SHIFT: u32 = 8;"));
+        assert!(
+            rust_model.contains("#[allow(dead_code)] pub const FAULT_TRAP_MASK: u32 = 0xf << 8;")
+        );
 
         let mut rust_inv = String::new();
         codegen::emit_rust_inv_consts(&mut rust_inv).unwrap();
         assert!(rust_inv.contains("pub const INV_EVAL_ERROR: u32 = 1 << 30;"));
         assert!(rust_inv.contains("pub const PRUNED_TRUNCATED: u32 = 1 << 27;"));
+        assert!(rust_inv.contains("#[allow(dead_code)] pub const INV_TRAP_SHIFT: u32 = 23;"));
+        assert!(rust_inv.contains("#[allow(dead_code)] pub const INV_TRAP_MASK: u32 = 0xf << 23;"));
 
         let mut msl = String::new();
         codegen::emit_msl_consts(&mut msl).unwrap();
@@ -442,6 +540,7 @@ mod tests {
                 index: 2,
                 eval_error: true,
                 overflow: false,
+                trap: None,
             })
         );
         assert_eq!(
@@ -449,6 +548,7 @@ mod tests {
             Some(DecodedInvCode {
                 index: 0,
                 kind: InvFailureKind::Overflow,
+                trap: None,
             })
         );
 

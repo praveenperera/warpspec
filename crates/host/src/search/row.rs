@@ -10,7 +10,7 @@ use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
     Occurrence, Predicate, SuccessorCheck, Visit,
 };
-use warpspec_abi::{FaultKind, RaisedKind, SiteRef, classify_site};
+use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classify_site};
 
 use super::Discoveries;
 use super::lineage::Lineage;
@@ -78,7 +78,7 @@ pub(crate) fn violations<P: Spec>(
     mode: CheckMode,
     initial: bool,
     state: &P::St,
-) -> Result<Vec<(Check, Predicate)>> {
+) -> std::result::Result<Vec<(Check, Predicate)>, RowStop> {
     let mut codes = Vec::new();
     scan_invariants::<P>(state, mode.invariant_scan(initial), |code, _| {
         codes.push(code)
@@ -86,25 +86,34 @@ pub(crate) fn violations<P: Spec>(
     codes
         .into_iter()
         .map(|code| {
-            let decoded = decode_inv_code(code)
-                .ok_or_else(|| color_eyre::eyre::eyre!("invalid invariant code"))?;
+            let decoded =
+                decode_inv_code(code).ok_or(RowStop::Damaged("invalid invariant code"))?;
             let predicate = match decoded.kind {
                 InvFailureKind::Violated => Predicate::Violated {},
-                // a value past the compiled encoding is no verdict of TLC's: the run stops on it
-                InvFailureKind::Overflow => Predicate::EncodingOverflow {},
+                // a value past the compiled encoding is no verdict of TLC's: the run stops on it,
+                // while non-encoding traps report their typed refusal or unsettled stop
+                InvFailureKind::Overflow => match decoded.trap {
+                    None => Predicate::EncodingOverflow { reason: None },
+                    Some(trap) => match trap.class() {
+                        TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
+                        TrapClass::Unsupported => return Err(RowStop::Refusal(trap.description())),
+                        TrapClass::Unsettled => return Err(RowStop::Unsettled(trap.description())),
+                    },
+                },
                 // the code of a raised invariant keeps no exception class
                 InvFailureKind::EvalError => Predicate::Unclassified {},
             };
             let name = P::meta()
                 .invariant_names
                 .get(decoded.index)
-                .ok_or_else(|| color_eyre::eyre::eyre!("missing invariant"))?;
+                .ok_or(RowStop::Damaged("missing invariant"))?;
             let which = Check {
-                index: u32::try_from(decoded.index)?,
+                index: u32::try_from(decoded.index)
+                    .map_err(|_| RowStop::Damaged("invalid invariant index"))?,
                 name: (*name)
                     .to_owned()
                     .try_into()
-                    .map_err(|e: &'static str| color_eyre::eyre::eyre!(e))?,
+                    .map_err(|_| RowStop::Damaged("empty invariant name"))?,
             };
             Ok((which, predicate))
         })
@@ -119,9 +128,9 @@ pub(crate) fn invariant_check(
 ) -> SuccessorCheck {
     match predicate {
         Predicate::Unclassified {} => SuccessorCheck::Unclassified { which, fate, later: Vec::new() },
-        Predicate::Violated {} | Predicate::EncodingOverflow {} | Predicate::Raised { .. } => {
-            SuccessorCheck::Invariant { which, fate, predicate }
-        }
+        Predicate::Violated {}
+        | Predicate::EncodingOverflow { .. }
+        | Predicate::Raised { .. } => SuccessorCheck::Invariant { which, fate, predicate },
     }
 }
 
@@ -142,32 +151,64 @@ pub(crate) enum RowStop {
     /// A failure the claim states as TLC's answer
     Fault(ExpansionFault),
     /// A value outside the state encoding, at its site and stage
-    Encoding { site: std::num::NonZeroU64, origin: EncodingOrigin },
+    Encoding {
+        site: std::num::NonZeroU64,
+        origin: EncodingOrigin,
+        reason: Option<TrapReason>,
+    },
     /// A new kept successor whose invariant left the encoding in a continued search, which
     /// has no exit that ends at it
     Unchecked,
     /// Invalid evidence from the runner
     Damaged(&'static str),
-    /// Evidence the claim cannot carry
+    /// Evidence the claim cannot carry, or an unsupported compiled construct
     Refusal(&'static str),
+    /// A compiled trap whose TLC answer depends on implementation-specific order or charge
+    Unsettled(&'static str),
 }
 
 impl RowStop {
-    pub(crate) fn encoding(site: u64, origin: EncodingOrigin) -> Self {
-        std::num::NonZeroU64::new(site)
-            .map_or(Self::Damaged("invalid encoding site"), |site| Self::Encoding { site, origin })
+    pub(crate) fn encoding(
+        site: u64,
+        origin: EncodingOrigin,
+        reason: Option<TrapReason>,
+    ) -> Self {
+        std::num::NonZeroU64::new(site).map_or(
+            Self::Damaged("invalid encoding site"),
+            |site| Self::Encoding { site, origin, reason },
+        )
+    }
+
+    /// Maps an encoding limit or typed compiled trap to the matching [`RowStop`]
+    pub(crate) fn trap(site: u64, origin: EncodingOrigin, reason: Option<TrapReason>) -> Self {
+        match reason {
+            None => Self::encoding(site, origin, None),
+            Some(r) => match r.class() {
+                TrapClass::Encoding => Self::encoding(site, origin, Some(r)),
+                TrapClass::Unsupported => Self::Refusal(r.description()),
+                TrapClass::Unsettled => Self::Unsettled(r.description()),
+            },
+        }
     }
 }
 
-/// How evaluating a PROPERTY's predicate failed, as a claim states it: `None` where the value
-/// left the compiled encoding, which is no answer of TLC's
-pub(crate) fn raised_predicate(fault: Option<Fault>) -> Result<Option<Predicate>, &'static str> {
+/// How evaluating a PROPERTY's predicate failed
+pub(crate) enum PredicateOutcome {
+    /// A TLC error the claim can report
+    Raised(Predicate),
+    /// A compiled encoding limit or typed trap, which is no answer of TLC's
+    Trap(Option<TrapReason>),
+}
+
+/// How evaluating a PROPERTY's predicate failed, as a claim states it
+pub(crate) fn raised_predicate(fault: Option<Fault>) -> Result<PredicateOutcome, &'static str> {
     match fault {
-        Some(Fault::Overflow) => Ok(None),
+        Some(Fault::Overflow) => Ok(PredicateOutcome::Trap(None)),
+        Some(Fault::Trap(reason)) => Ok(PredicateOutcome::Trap(Some(reason))),
         fault => match raised_name(fault) {
-            Some(raised) if raised != RaisedKind::Unknown => {
-                Ok(Some(Predicate::Raised { fault: ClaimFault { site: 0, raised } }))
-            }
+            Some(raised) if raised != RaisedKind::Unknown => Ok(PredicateOutcome::Raised(
+                Predicate::Raised { fault: ClaimFault { site: 0, raised } },
+            )),
             _ => Err("missing property fault evidence"),
         },
     }
@@ -190,8 +231,10 @@ pub(crate) fn failed_step<P: Spec>(
     let (k, predicate) = match fail {
         ActionFail::Violated(k) => (k, Predicate::Violated {}),
         ActionFail::Error(k) => match raised_predicate(fault()) {
-            Ok(Some(p)) => (k, p),
-            Ok(None) => return RowStop::encoding(warpspec_abi::NO_SITE, EncodingOrigin::Property),
+            Ok(PredicateOutcome::Raised(p)) => (k, p),
+            Ok(PredicateOutcome::Trap(reason)) => {
+                return RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason);
+            }
             Err(why) => return RowStop::Refusal(why),
         },
     };
@@ -220,8 +263,10 @@ pub(crate) fn initial_property<P: Spec>(
                 return Err(RowStop::Damaged("invalid initial property code"));
             };
             match raised_predicate(Fault::from_code(P::atom_fault(state, state, code - 1))) {
-                Ok(Some(p)) => (k, p),
-                Ok(None) => return Err(RowStop::encoding(warpspec_abi::NO_SITE, EncodingOrigin::Property)),
+                Ok(PredicateOutcome::Raised(p)) => (k, p),
+                Ok(PredicateOutcome::Trap(reason)) => {
+                    return Err(RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason));
+                }
                 Err(why) => return Err(RowStop::Refusal(why)),
             }
         }
@@ -238,9 +283,11 @@ pub(crate) fn raised_atom<P: Spec>(
     let which = named_check(index, atom_name::<P>(raised.base::<P>(), raised.code))
         .ok_or(RowStop::Damaged("missing temporal atom"))?;
     match raised_predicate(raised.fault::<P>()) {
-        Ok(Some(Predicate::Raised { fault })) => Ok((which, fault)),
-        Ok(None) => Err(RowStop::encoding(warpspec_abi::NO_SITE, EncodingOrigin::Property)),
-        Ok(Some(_)) => Err(RowStop::Damaged("invalid temporal atom fault")),
+        Ok(PredicateOutcome::Raised(Predicate::Raised { fault })) => Ok((which, fault)),
+        Ok(PredicateOutcome::Trap(reason)) => {
+            Err(RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason))
+        }
+        Ok(PredicateOutcome::Raised(_)) => Err(RowStop::Damaged("invalid temporal atom fault")),
         Err(why) => Err(RowStop::Refusal(why)),
     }
 }
@@ -253,7 +300,9 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         return RowStop::Damaged("invalid pruned check code");
     };
     let code = match check {
-        PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE, EncodingOrigin::Next),
+        PrunedCheck::Truncated => {
+            return RowStop::encoding(warpspec_abi::TRUNCATED_SITE, EncodingOrigin::Next, None);
+        }
         PrunedCheck::Property { index, error } => {
             let fail = if error.is_some() { ActionFail::Error(index) } else { ActionFail::Violated(index) };
             return failed_step::<P>(fail, Fate::Pruned, || error.map(pruned_fault));
@@ -264,12 +313,21 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         return RowStop::Damaged("invalid pruned check code");
     };
     let predicate = match decoded.kind {
-        InvFailureKind::Overflow if mode == CheckMode::Continue => {
-            return RowStop::Refusal("missing continued pruned invariant evidence");
-        }
+        InvFailureKind::Overflow => match decoded.trap {
+            Some(trap) => match trap.class() {
+                TrapClass::Unsupported => return RowStop::Refusal(trap.description()),
+                TrapClass::Unsettled => return RowStop::Unsettled(trap.description()),
+                TrapClass::Encoding if mode == CheckMode::Continue => {
+                    return RowStop::Refusal("missing continued pruned invariant evidence");
+                }
+                TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
+            },
+            None if mode == CheckMode::Continue => {
+                return RowStop::Refusal("missing continued pruned invariant evidence");
+            }
+            None => Predicate::EncodingOverflow { reason: None },
+        },
         InvFailureKind::Violated => Predicate::Violated {},
-        // a value past the compiled encoding is no verdict of TLC's: the run stops on it
-        InvFailureKind::Overflow => Predicate::EncodingOverflow {},
         InvFailureKind::EvalError => Predicate::Unclassified {},
     };
     let Some(which) = P::meta().invariant_names.get(decoded.index).and_then(|name| named_check(decoded.index, name)) else {
@@ -293,7 +351,9 @@ pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> Row
     let classified = classify_site(site);
     match (kind.raised(), classified) {
         (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
-        (None, SiteRef::Table(_) | SiteRef::None) => RowStop::encoding(site, EncodingOrigin::Next),
+        (None, SiteRef::Table(_) | SiteRef::None) => {
+            RowStop::trap(site, EncodingOrigin::Next, kind.trap_reason())
+        }
         (
             None,
             SiteRef::EvalError
@@ -503,13 +563,19 @@ pub(super) fn ordered_row<P: Spec>(
                         kept.push((id, *b.state));
                         if new { found.push(*b.state); }
                     }
-                    let checks = if new { violations::<P>(mode, false, b.state) } else { Ok(vec![]) };
-                    let Ok(checks) = checks else {
-                        stop = Some(RowStop::Damaged("invalid successor invariant evidence"));
-                        return true;
+                    let checks = if new {
+                        match violations::<P>(mode, false, b.state) {
+                            Ok(checks) => checks,
+                            Err(err) => {
+                                stop = Some(err);
+                                return true;
+                            }
+                        }
+                    } else {
+                        vec![]
                     };
                     for (which, predicate) in checks {
-                        let overflow = predicate == (Predicate::EncodingOverflow {});
+                        let overflow = matches!(predicate, Predicate::EncodingOverflow { .. });
                         if overflow && mode == CheckMode::Continue {
                             // a continued search records no stop that ends it
                             stop = Some(RowStop::Unchecked);
@@ -651,7 +717,7 @@ pub(super) fn ordered_row<P: Spec>(
                                 Some((
                                     which,
                                     predicate @ (Predicate::Violated {}
-                                    | Predicate::EncodingOverflow {}),
+                                    | Predicate::EncodingOverflow { .. }),
                                 )) => Some((which, predicate)),
                                 Some(_) => {
                                     // `Unclassified` needs `later_successors` for replay, which a
@@ -659,14 +725,14 @@ pub(super) fn ordered_row<P: Spec>(
                                     stop = Some(RowStop::encoding(
                                         warpspec_abi::FORK_SITE,
                                         EncodingOrigin::Next,
+                                        None,
                                     ));
                                     return true;
                                 }
                                 None => None,
                             },
-                            Err(_) => {
-                                stop =
-                                    Some(RowStop::Damaged("invalid successor invariant evidence"));
+                            Err(err) => {
+                                stop = Some(err);
                                 return true;
                             }
                         }
@@ -750,7 +816,7 @@ pub(super) fn ordered_row<P: Spec>(
                         return true;
                     }
                 }
-                stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next));
+                stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next, None));
                 true
             }
         }

@@ -60,8 +60,12 @@ pub enum Candidate<K = u128> {
         site: u64,
         raised: RaisedKind,
     },
-    /// A build exceeded its encoding
-    Overflow { state: Vec<Option<u64>>, site: u64 },
+    /// A build exceeded its encoding or hit a compiled trap
+    Overflow {
+        state: Vec<Option<u64>>,
+        site: u64,
+        reason: Option<warpspec_abi::TrapReason>,
+    },
     /// A generated state with unassigned words
     Incomplete(Vec<Option<u64>>),
 }
@@ -1496,7 +1500,15 @@ impl Candidate {
                 site,
                 raised,
             },
-            Self::Overflow { state, site } => Candidate::Overflow { state, site },
+            Self::Overflow {
+                state,
+                site,
+                reason,
+            } => Candidate::Overflow {
+                state,
+                site,
+                reason,
+            },
             Self::Incomplete(state) => Candidate::Incomplete(state),
         })
     }

@@ -382,6 +382,7 @@ impl OrderedRecords {
                 Outcome::Fork => Candidate::Overflow {
                     state: vec![None; words],
                     site: self.site[at],
+                    reason: None,
                 },
                 Outcome::Failed { fault, site } => failed(at, fault, site, words)?,
             };
@@ -399,11 +400,11 @@ impl OrderedRecords {
     }
 }
 
-/// A failed build's candidate: an encoding limit overflows and a TLC error raises in Next,
-/// with no word of the successor known
+/// A failed build's candidate: an encoding limit or compiled trap stops without a TLC answer,
+/// and a TLC error raises in Next, with no word of the successor known
 fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, OrderedRecordError> {
     let kind = FaultKind::from_code(fault).ok_or(OrderedRecordError::Fault { at, code: fault })?;
-    if kind.is_pruning() {
+    if kind.is_pruning() && kind.raised().is_some() {
         return Err(OrderedRecordError::Constraint { at });
     }
     let classified = classify_site(site);
@@ -413,7 +414,11 @@ fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, O
     let state = vec![None; words];
     match kind.raised() {
         None => match classified {
-            SiteRef::Table(_) | SiteRef::None => Ok(Candidate::Overflow { state, site }),
+            SiteRef::Table(_) | SiteRef::None => Ok(Candidate::Overflow {
+                state,
+                site,
+                reason: kind.trap_reason(),
+            }),
             // encoding limits carry a table site or NO_SITE; EvalError, Composed and other
             // sentinels belong to raised faults, forks or pruned records
             site @ (SiteRef::EvalError
@@ -1090,7 +1095,8 @@ mod tests {
                     0,
                     Candidate::Overflow {
                         state: vec![None; 2],
-                        site: 6
+                        site: 6,
+                        reason: None,
                     }
                 ),
                 build(
@@ -1099,7 +1105,8 @@ mod tests {
                     0,
                     Candidate::Overflow {
                         state: vec![None; 2],
-                        site: TraceSlots::FORK_SITE
+                        site: TraceSlots::FORK_SITE,
+                        reason: None,
                     }
                 ),
             ]
@@ -1136,6 +1143,46 @@ mod tests {
             with(|r| r.site[5] = warpspec_abi::INCOMPLETE_SITE),
             OrderedRecordError::Unassigned { at: 5 }
         );
+    }
+
+    #[test]
+    fn ordered_records_preserve_trap_reasons() {
+        use warpspec_abi::{FaultCause, TrapReason};
+        for (code, expected) in [
+            (FaultKind::EncodingLimit.to_code(), None),
+            (
+                FaultKind::Trap(TrapReason::Capacity).to_code(),
+                Some(TrapReason::Capacity),
+            ),
+            (
+                FaultKind::Trap(TrapReason::Unsupported).to_code(),
+                Some(TrapReason::Unsupported),
+            ),
+            (
+                FaultKind::Trap(TrapReason::SetOrder).to_code(),
+                Some(TrapReason::SetOrder),
+            ),
+            (
+                FaultKind::Trap(TrapReason::MixedKinds).to_code(),
+                Some(TrapReason::MixedKinds),
+            ),
+            (
+                FaultKind::ConstraintError(FaultCause::Trap(TrapReason::Unsupported)).to_code(),
+                Some(TrapReason::Unsupported),
+            ),
+        ] {
+            let mut r = records();
+            r.code[5] = code;
+            let row = decode(&r).unwrap();
+            assert_eq!(
+                row[5].result,
+                Candidate::Overflow {
+                    state: vec![None; 2],
+                    site: 6,
+                    reason: expected,
+                }
+            );
+        }
     }
 
     #[test]

@@ -65,11 +65,17 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                     panic!("expected an invariant failure: {outcome:?}");
                 };
                 assert_eq!(*predicate, Predicate::Violated {});
-                *predicate = Predicate::EncodingOverflow {};
+                *predicate = Predicate::EncodingOverflow {
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                };
                 let claim = &ExitClaim::new(request.clone(), outcome).unwrap();
-                let (which, path) =
-                    invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
+                let InvariantOverflow {
+                    which,
+                    reason,
+                    path,
+                } = invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
                 assert_eq!(which.name.as_str(), "Inv");
+                assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
                 assert_eq!(path.steps.len(), 1);
                 assert_eq!(path.states, [vec![0], vec![2]]);
                 assert!(path.pruned.is_none());
@@ -139,14 +145,33 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         ));
         let encoding = ClaimStop::Encoding {
             site: NonZeroU64::new(1).unwrap(),
+            reason: None,
         };
         assert!(matches!(
             claim_decline(engine, &encoding),
-            Ok(Retry::Limit(_))
+            Ok(Retry::Encoding { ref message, reason: None }) if message == &format!("a value left the {} runner's encoding", engine.name())
         ));
         assert!(matches!(
             claim_decline(engine, &encoding).unwrap().into_forced(),
-            Err(Stop::Limit(_))
+            Ok(report::Completion::RunnerEncoding { reason: None, .. })
+        ));
+        let typed_encoding = ClaimStop::Encoding {
+            site: NonZeroU64::new(1).unwrap(),
+            reason: Some(warpspec_abi::TrapReason::Capacity),
+        };
+        assert!(matches!(
+            claim_decline(engine, &typed_encoding),
+            Ok(Retry::Encoding { ref message, reason: Some(warpspec_abi::TrapReason::Capacity) })
+                if message.contains(warpspec_abi::TrapReason::Capacity.description())
+        ));
+        assert!(matches!(
+            claim_decline(engine, &typed_encoding)
+                .unwrap()
+                .into_forced(),
+            Ok(report::Completion::RunnerEncoding {
+                reason: Some(warpspec_abi::TrapReason::Capacity),
+                ..
+            })
         ));
         let capacity = ClaimStop::Capacity {
             limit: warpspec_abi::CapacityKind::TableFull,
@@ -766,6 +791,19 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
         Err(Stop::MaybeEval(msg)) => assert_eq!(msg, "value core unsettled"),
         Err(other) => panic!("expected Stop::MaybeEval, got {other:?}"),
         Ok(_) => panic!("expected Stop::MaybeEval, got completion"),
+    }
+
+    // Retry::Encoding stops with RunnerEncoding (never rewritten to Stop::Unsupported)
+    match run_decline(Retry::Encoding {
+        message: "a value left the JIT runner's encoding".into(),
+        reason: Some(warpspec_abi::TrapReason::Capacity),
+    }) {
+        Ok(report::Completion::RunnerEncoding { message, reason }) => {
+            assert_eq!(message, "a value left the JIT runner's encoding");
+            assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
+        }
+        Ok(_) => panic!("expected RunnerEncoding completion"),
+        Err(other) => panic!("expected RunnerEncoding, got {other:?}"),
     }
 
     // Retry::Limit stops with Stop::Limit directly (never rewritten to Stop::Unsupported!)

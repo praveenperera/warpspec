@@ -876,6 +876,7 @@ fn no_extra_counts_or_progress_can_override_the_stop() {
     let x = SearchExit::Stopped(EngineStop {
         reason: Stop::Encoding {
             site: nz(INCOMPLETE_SITE),
+            reason: None,
         },
         progress: Progress::Unavailable,
     });

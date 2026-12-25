@@ -242,6 +242,7 @@ fn failed_build_and_deadlock_follow_dequeue_order() {
             Overflow {
                 state: vec![None],
                 site: 18,
+                reason: Some(warpspec_abi::TrapReason::Capacity),
             },
             Incomplete(vec![None]),
         ] {
@@ -265,7 +266,7 @@ fn failed_build_and_deadlock_follow_dequeue_order() {
             assert!(
                 matches!((&result,&e.result),
                 (Fault{..},Fault{state,site:17,raised:RaisedKind::Core}) if state==&[Some(73)])
-                    || matches!((&result,&e.result),(Overflow{..},Overflow{state,site:18}) if state==&[None])
+                    || matches!((&result,&e.result),(Overflow{..},Overflow{state,site:18,reason:Some(warpspec_abi::TrapReason::Capacity)}) if state==&[None])
                     || matches!((&result,&e.result),(Incomplete(_),Incomplete(state)) if state==&[None])
             );
             assert_eq!(
@@ -493,6 +494,7 @@ fn incomplete_init_counts_the_attempt_but_generation_failure_does_not() {
             Overflow {
                 state: vec![None],
                 site: 2,
+                reason: None,
             },
             1,
         ),

@@ -810,6 +810,7 @@ fn an_encoding_overflow_is_a_stop_with_its_site() {
             Candidate::Overflow {
                 state: vec![None],
                 site: 3,
+                reason: None,
             },
         )]
     }
@@ -825,7 +826,8 @@ fn an_encoding_overflow_is_a_stop_with_its_site() {
     assert_eq!(
         reason,
         ClaimStop::Encoding {
-            site: NonZeroU64::new(3).unwrap()
+            site: NonZeroU64::new(3).unwrap(),
+            reason: None,
         }
     );
     assert_eq!(
@@ -837,6 +839,86 @@ fn an_encoding_overflow_is_a_stop_with_its_site() {
             queue: 0,
             diameter: 1,
         })
+    );
+}
+
+/// Typed compiled trap reasons route through `ClaimStop::from_trap` instead of collapsing into
+/// a generic encoding overflow
+#[test]
+fn typed_trap_reasons_route_to_matching_claim_stops() {
+    use warpspec_abi::TrapReason;
+
+    fn trap_next<const CODE: u32>(_: u64) -> Vec<Build> {
+        vec![build(
+            0,
+            0,
+            Candidate::Overflow {
+                state: vec![None],
+                site: warpspec_abi::NO_SITE,
+                reason: Some(TrapReason::from_code(CODE).unwrap()),
+            },
+        )]
+    }
+
+    let run_trap = |next: fn(u64) -> Vec<Build>| {
+        let m = meta(vec![0], true);
+        let dev = Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        let SearchExit::Stopped(EngineStop { reason, .. }) = answer(&m, dev) else {
+            panic!("trap must stop without an answer")
+        };
+        reason
+    };
+
+    assert_eq!(
+        run_trap(trap_next::<{ TrapReason::Capacity.to_code() }>),
+        ClaimStop::Encoding {
+            site: NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
+            reason: Some(TrapReason::Capacity),
+        }
+    );
+    assert_eq!(
+        run_trap(trap_next::<{ TrapReason::Unsupported.to_code() }>),
+        ClaimStop::Refusal {
+            reason: TrapReason::Unsupported
+                .description()
+                .to_owned()
+                .try_into()
+                .unwrap(),
+        }
+    );
+    assert_eq!(
+        run_trap(trap_next::<{ TrapReason::MixedKinds.to_code() }>),
+        ClaimStop::Refusal {
+            reason: TrapReason::MixedKinds
+                .description()
+                .to_owned()
+                .try_into()
+                .unwrap(),
+        }
+    );
+    assert_eq!(
+        run_trap(trap_next::<{ TrapReason::SetOrder.to_code() }>),
+        ClaimStop::Unsettled {
+            reason: TrapReason::SetOrder
+                .description()
+                .to_owned()
+                .try_into()
+                .unwrap(),
+        }
+    );
+    assert_eq!(
+        run_trap(trap_next::<{ TrapReason::SetCharge.to_code() }>),
+        ClaimStop::Unsettled {
+            reason: TrapReason::SetCharge
+                .description()
+                .to_owned()
+                .try_into()
+                .unwrap(),
+        }
     );
 }
 

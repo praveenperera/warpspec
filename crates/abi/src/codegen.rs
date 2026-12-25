@@ -6,13 +6,15 @@ use core::fmt::{self, Write};
 
 use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_UNDEFINED, FAULT_UNKNOWN,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT, FAULT_UNDEFINED,
+    FAULT_UNKNOWN,
 };
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_ENCODING,
     ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, FORK_SITE, GENERATED_SITE,
-    INCOMPLETE_SITE, INV_EVAL_ERROR, INV_OVERFLOW, MULT_MAX, NEED_DISABLED, NO_SITE, NO_SLOT,
-    OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY, PRUNED_TRUNCATED, TRUNCATED_SITE,
+    INCOMPLETE_SITE, INV_EVAL_ERROR, INV_OVERFLOW, INV_TRAP_MASK, INV_TRAP_SHIFT, MULT_MAX,
+    NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY, PRUNED_TRUNCATED,
+    TRUNCATED_SITE,
 };
 
 fn rust_site_expr(site: u64) -> (&'static str, u64) {
@@ -126,6 +128,14 @@ pub fn emit_rust_model_consts(out: &mut impl Write) -> fmt::Result {
         out,
         "#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = {FAULT_UNKNOWN};"
     )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const FAULT_TRAP_SHIFT: u32 = {FAULT_TRAP_SHIFT};"
+    )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const FAULT_TRAP_MASK: u32 = 0xf << {FAULT_TRAP_SHIFT};"
+    )?;
     writeln!(out)
 }
 
@@ -184,6 +194,14 @@ pub fn emit_rust_inv_consts(out: &mut impl Write) -> fmt::Result {
         out,
         "pub const PRUNED_TRUNCATED: u32 = 1 << {};",
         PRUNED_TRUNCATED.trailing_zeros()
+    )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const INV_TRAP_SHIFT: u32 = {INV_TRAP_SHIFT};"
+    )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const INV_TRAP_MASK: u32 = 0xf << {INV_TRAP_SHIFT};"
     )?;
     writeln!(out)
 }
@@ -248,6 +266,14 @@ pub fn emit_msl_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(out, "constant uint WS_FAULT_MODULE = {FAULT_MODULE}u;")?;
     writeln!(
         out,
+        "constant uint WS_FAULT_TRAP_SHIFT = {FAULT_TRAP_SHIFT}u;"
+    )?;
+    writeln!(
+        out,
+        "constant uint WS_FAULT_TRAP_MASK = {FAULT_TRAP_MASK:#x}u;"
+    )?;
+    writeln!(
+        out,
         "constant uint WS_INV_EVAL_ERROR = {INV_EVAL_ERROR:#x}u;"
     )?;
     writeln!(out, "constant uint WS_INV_OVERFLOW = {INV_OVERFLOW:#x}u;")?;
@@ -258,7 +284,9 @@ pub fn emit_msl_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(
         out,
         "constant uint WS_PRUNED_TRUNCATED = {PRUNED_TRUNCATED:#x}u;"
-    )
+    )?;
+    writeln!(out, "constant uint WS_INV_TRAP_SHIFT = {INV_TRAP_SHIFT}u;")?;
+    writeln!(out, "constant uint WS_INV_TRAP_MASK = {INV_TRAP_MASK:#x}u;")
 }
 
 /// Emits CUDA C++ (`#define`) ABI constant definitions.
@@ -298,10 +326,14 @@ pub fn emit_cuda_consts(out: &mut impl Write) -> fmt::Result {
         "#define WS_FAULT_ACTION_CONSTRAINT {FAULT_ACTION_CONSTRAINT}u"
     )?;
     writeln!(out, "#define WS_FAULT_MODULE {FAULT_MODULE}u")?;
+    writeln!(out, "#define WS_FAULT_TRAP_SHIFT {FAULT_TRAP_SHIFT}u")?;
+    writeln!(out, "#define WS_FAULT_TRAP_MASK {FAULT_TRAP_MASK:#x}u")?;
     writeln!(out, "#define WS_INV_EVAL_ERROR {INV_EVAL_ERROR:#x}u")?;
     writeln!(out, "#define WS_INV_OVERFLOW {INV_OVERFLOW:#x}u")?;
     writeln!(out, "#define WS_PRUNED_PROPERTY {PRUNED_PROPERTY:#x}u")?;
-    writeln!(out, "#define WS_PRUNED_TRUNCATED {PRUNED_TRUNCATED:#x}u")
+    writeln!(out, "#define WS_PRUNED_TRUNCATED {PRUNED_TRUNCATED:#x}u")?;
+    writeln!(out, "#define WS_INV_TRAP_SHIFT {INV_TRAP_SHIFT}u")?;
+    writeln!(out, "#define WS_INV_TRAP_MASK {INV_TRAP_MASK:#x}u")
 }
 
 /// Emits PTX symbolic constant metadata comment block for generated PTX modules.
@@ -321,10 +353,10 @@ pub fn emit_ptx_consts(out: &mut impl Write) -> fmt::Result {
     )?;
     writeln!(
         out,
-        "//   faults: OVERFLOW={FAULT_OVERFLOW} EVAL={FAULT_EVAL} ASSERT={FAULT_ASSERT} CONSTRAINT={FAULT_CONSTRAINT} ACTION_CONSTRAINT={FAULT_ACTION_CONSTRAINT} MODULE={FAULT_MODULE}"
+        "//   faults: OVERFLOW={FAULT_OVERFLOW} EVAL={FAULT_EVAL} ASSERT={FAULT_ASSERT} CONSTRAINT={FAULT_CONSTRAINT} ACTION_CONSTRAINT={FAULT_ACTION_CONSTRAINT} MODULE={FAULT_MODULE} TRAP_SHIFT={FAULT_TRAP_SHIFT} TRAP_MASK={FAULT_TRAP_MASK:#x}"
     )?;
     writeln!(
         out,
-        "//   inv_flags: EVAL_ERROR={INV_EVAL_ERROR:#x} OVERFLOW={INV_OVERFLOW:#x} PRUNED_PROPERTY={PRUNED_PROPERTY:#x} PRUNED_TRUNCATED={PRUNED_TRUNCATED:#x}"
+        "//   inv_flags: EVAL_ERROR={INV_EVAL_ERROR:#x} OVERFLOW={INV_OVERFLOW:#x} PRUNED_PROPERTY={PRUNED_PROPERTY:#x} PRUNED_TRUNCATED={PRUNED_TRUNCATED:#x} TRAP_SHIFT={INV_TRAP_SHIFT} TRAP_MASK={INV_TRAP_MASK:#x}"
     )
 }

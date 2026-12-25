@@ -1009,8 +1009,15 @@ fn passed_rows(rows: &[Vec<Edge>]) -> Result<Vec<Expansion>, DeviceStop> {
 
 /// What the first serial failure is: a check the claim names, or a value outside the encoding
 pub(super) enum Failure<T> {
-    Check { check: T, bits: u64 },
-    Encoding { site: u64, bits: u64 },
+    Check {
+        check: T,
+        bits: u64,
+    },
+    Encoding {
+        site: u64,
+        reason: Option<warpspec_abi::TrapReason>,
+        bits: u64,
+    },
 }
 
 /// An invariant failure from its code, kept or pruned
@@ -1026,6 +1033,7 @@ pub(super) fn invariant(
             Some(DecodedPrunedCode::Truncated) => {
                 return Ok(Failure::Encoding {
                     site: TRUNCATED_SITE,
+                    reason: None,
                     bits: ERR_ENCODING,
                 });
             }
@@ -1048,6 +1056,7 @@ pub(super) fn invariant(
         InvFailureKind::EvalError => Err(Evidence::UnraisedInvariant(decoded.index).into()),
         InvFailureKind::Overflow => Ok(Failure::Encoding {
             site: NO_SITE,
+            reason: decoded.trap,
             bits: ERR_INVARIANT,
         }),
     }
@@ -1131,7 +1140,7 @@ fn ordered(
     }
     let exit = match outcome {
         Settled::Answer(exit) => *exit,
-        Settled::Encoding(site) => {
+        Settled::Encoding { site, reason } => {
             let site = NonZeroU64::new(site)
                 .filter(|s| {
                     matches!(
@@ -1150,7 +1159,12 @@ fn ordered(
                 }
                 OrderedEnd::Successor | OrderedEnd::Deadlock => Progress::Unavailable,
             };
-            return stopped(request, ClaimStop::Encoding { site }, Some(progress), None);
+            return stopped(
+                request,
+                ClaimStop::from_trap(site, reason),
+                Some(progress),
+                None,
+            );
         }
     };
     let claim = ExitClaim::new(request.claim().clone(), SearchExit::Bfs(exit))
@@ -1172,7 +1186,10 @@ fn ordered(
 
 enum Settled {
     Answer(Box<BfsExit>),
-    Encoding(u64),
+    Encoding {
+        site: u64,
+        reason: Option<warpspec_abi::TrapReason>,
+    },
 }
 
 fn settled<T>(
@@ -1181,7 +1198,7 @@ fn settled<T>(
 ) -> Result<(Settled, u64), DeviceStop> {
     Ok(match failure {
         Failure::Check { check, bits } => (Settled::Answer(Box::new(answer(check))), bits),
-        Failure::Encoding { site, bits } => (Settled::Encoding(site), bits),
+        Failure::Encoding { site, reason, bits } => (Settled::Encoding { site, reason }, bits),
     })
 }
 
@@ -1237,8 +1254,9 @@ fn init_failure(
             check: InitFault::Generation(fault(*site, *raised)?),
             bits: ERR_ENCODING | ERR_INVARIANT,
         },
-        Candidate::Overflow { site, .. } => Failure::Encoding {
+        Candidate::Overflow { site, reason, .. } => Failure::Encoding {
             site: *site,
+            reason: *reason,
             bits: ERR_ENCODING,
         },
         Candidate::Incomplete(words) => Failure::Check {
@@ -1287,7 +1305,7 @@ impl<T> Failure<T> {
                 check: wrap(f(check)),
                 bits,
             },
-            Self::Encoding { site, bits } => Failure::Encoding { site, bits },
+            Self::Encoding { site, reason, bits } => Failure::Encoding { site, reason, bits },
         }
     }
 }
@@ -1407,8 +1425,9 @@ fn successor(
             },
             bits: ERR_ENCODING | ERR_INVARIANT,
         },
-        Candidate::Overflow { site, .. } => Failure::Encoding {
+        Candidate::Overflow { site, reason, .. } => Failure::Encoding {
             site: *site,
+            reason: *reason,
             bits: ERR_ENCODING,
         },
         Candidate::Incomplete(words) => Failure::Check {

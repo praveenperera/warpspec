@@ -628,7 +628,7 @@ fn arithmetic_limit_stops_the_trace_and_search() {
             assert!(got.kept.is_empty());
             assert_eq!(
                 fault_code(&p, &it, &s, got.over),
-                warpspec_abi::FaultKind::EncodingLimit.to_code()
+                warpspec_abi::FaultKind::Trap(warpspec_abi::TrapReason::Capacity).to_code()
             );
         }
     }
@@ -848,6 +848,66 @@ fn saturated_builds_preserve_pruned_payload_and_fault_priority() {
     assert_eq!(records[4].outcome, TracedBuild::Failed.as_wire());
     assert_eq!(records[4].site, 0);
     assert_eq!(records[4].code, warpspec_abi::FAULT_OVERFLOW);
+}
+
+#[test]
+fn trap_reason_fault_codes_round_trip_between_interp_and_ptx() {
+    use warpspec_abi::{FaultKind, TrapReason};
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V, TypedVal, abi},
+        ir::{Pass, Ty},
+    };
+    let mut cases: Vec<(FaultKind, u32)> =
+        vec![(FaultKind::EncodingLimit, FaultKind::EncodingLimit.to_code())];
+    for reason in TrapReason::ALL {
+        let kind = FaultKind::Trap(reason);
+        cases.push((kind, kind.to_code()));
+    }
+    let w = cases.len() as u64;
+    let mut m = warpspec_gen::fixtures::width(w).into_module();
+    let mut b = ModuleBuilder::new();
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), w);
+    let u32t = Ty::Int(Int::U32);
+    b.func("build", u32t.clone(), false, |f| {
+        f.param("s", state_ty.clone(), Pass::Ref)?;
+        let t = f.param("t", state_ty.clone(), Pass::RefMut)?;
+        f.param("k", u32t.clone(), Pass::Value)?;
+        let mut b = f.body();
+        b.assign(t.place().index(V::u64(0))?, V::u64(warpspec_abi::NO_SITE))?;
+        let outcome = TypedVal::from_val(V::u32(BuildOutcome::Overflow.to_bits()))?;
+        let count = TypedVal::from_val(V::u32(1))?;
+        let packed = abi::pack_build(&mut b, outcome, count)?;
+        b.ret(packed)
+    })
+    .unwrap();
+    b.func("fault", u32t.clone(), false, |f| {
+        f.param("s", state_ty.clone(), Pass::Ref)?;
+        f.param("t", state_ty, Pass::RefMut)?;
+        let k = f
+            .param("k", u32t.clone(), Pass::Value)?
+            .get()
+            .cast(Int::U64)?;
+        let codes = cases.iter().map(|&(_, code)| V::u32(code)).collect();
+        let code = V::array(u32t, codes)?.index(k)?;
+        f.body().ret(code)
+    })
+    .unwrap();
+    m.funcs.retain(|f| f.name != "build" && f.name != "fault");
+    m.funcs.extend(b.finish().unwrap().funcs);
+    let m = verify(m).unwrap();
+    let s = &m.meta.init;
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    let ordered = ptx_ordered(&p, w, 1, s);
+    assert_eq!(ordered, interp_ordered(&it, s));
+    let records = ordered.unwrap().1.unwrap();
+    assert_eq!(records.len(), cases.len());
+    for (rec, (expected, expected_code)) in records.iter().zip(&cases) {
+        assert_eq!(rec.outcome, TracedBuild::Failed.as_wire());
+        assert_eq!(rec.site, warpspec_abi::NO_SITE);
+        assert_eq!(rec.code, *expected_code);
+        assert_eq!(FaultKind::from_code(rec.code), Some(*expected));
+    }
 }
 
 #[test]

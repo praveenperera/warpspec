@@ -3852,7 +3852,7 @@ fn dynamic_integer_guards_distinguish_encoding_from_tlc_errors() {
         (
             IntegerPolicy::Math,
             warpspec_abi::NO_SITE,
-            FaultKind::EncodingLimit,
+            FaultKind::Trap(warpspec_abi::TrapReason::Capacity),
         ),
         (IntegerPolicy::Tlc32, 0, FaultKind::ModuleError),
     ] {

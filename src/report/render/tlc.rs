@@ -589,6 +589,7 @@ impl Render for Tlc<'_> {
             | StopCause::NoEngine
             | StopCause::InvariantLevel(_)
             | StopCause::Encoding { .. }
+            | StopCause::RunnerEncoding(_)
                 if stop.tag.kind() == StopKind::Config =>
             {
                 self.configuration(BAD_CONFIG, stop.message, &prints, &[])
@@ -596,7 +597,8 @@ impl Render for Tlc<'_> {
             StopCause::Other
             | StopCause::NoEngine
             | StopCause::InvariantLevel(_)
-            | StopCause::Encoding { .. } => self.stopped(stop.tag, stop.message, &prints),
+            | StopCause::Encoding { .. }
+            | StopCause::RunnerEncoding(_) => self.stopped(stop.tag, stop.message, &prints),
         }
     }
 

@@ -140,7 +140,10 @@ fn execute(
         }
         let (why, uncompiled) = match reason {
             Retry::Declined(why) => (why, true),
-            Retry::Unsupported(why) | Retry::Unsettled(why) | Retry::Limit(why) => (why, false),
+            Retry::Unsupported(why)
+            | Retry::Unsettled(why)
+            | Retry::Encoding { message: why, .. }
+            | Retry::Limit(why) => (why, false),
         };
         output.start(Path::Fallback(why.clone()));
         match ready.walk() {
@@ -249,7 +252,7 @@ fn execute(
             exit.end,
             WalkEnd::Init(WalkInit::Check {
                 failure: InitialCheck::Invariant {
-                    predicate: Predicate::EncodingOverflow {},
+                    predicate: Predicate::EncodingOverflow { .. },
                     ..
                 },
                 ..

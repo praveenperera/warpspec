@@ -530,49 +530,30 @@ pub enum SiteCause {
 }
 
 impl FaultSite {
-    /// The fault a run reports for a stop here: a trap's is the engine's own limit, which no
-    /// report takes for an error of the model
+    /// The fault a run reports for a stop here: a trap carries its typed [`TrapReason`], which
+    /// no report takes for an error of the model
     pub fn fault(&self) -> FaultKind {
         match self.cause {
             SiteCause::Fault(fault) => fault,
-            SiteCause::Trap { stage, .. } => FaultKind::new(FaultCause::EncodingLimit, stage),
+            SiteCause::Trap { reason, stage } => FaultKind::new(FaultCause::Trap(reason), stage),
         }
     }
 }
 
-/// Why a compiled model stops at a point rather than go on
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TrapReason {
-    /// A construct the compiler does not lower
-    Unsupported,
-    /// A result that depends on the order TLC lists a set in, which its Java form decides
-    SetOrder,
-    /// A set TLC may refuse to build under its `-maxSetSize`
-    SetCharge,
-    /// Values of kinds TLC compares only by their Java class
-    MixedKinds,
-    /// A value outside the values a stored set can hold
-    OutsideUniverse,
-    /// More entries than a register or a stored form holds
-    Capacity,
-    /// An integer interval wider than its register
-    IntervalRoom,
-    /// Recursion deeper than the compiled levels
-    RecursionDepth,
-}
+pub use warpspec_abi::TrapReason;
 
-impl TrapReason {
-    /// The reason a path the compiler declines for `reason` stops a run that takes it, none
+impl DeclineReason {
+    /// The reason a path the compiler declines for `self` stops a run that takes it, none
     /// for a decline that is about the whole check
-    pub fn of(reason: &DeclineReason) -> Option<Self> {
-        Some(match reason {
-            DeclineReason::IdentitySensitive { .. } => Self::SetOrder,
-            DeclineReason::UnboundedSet { .. } => Self::SetCharge,
-            DeclineReason::UnsupportedFeature { .. } => Self::Unsupported,
+    pub fn trap_reason(&self) -> Option<TrapReason> {
+        Some(match self {
+            DeclineReason::IdentitySensitive { .. } => TrapReason::SetOrder,
+            DeclineReason::UnboundedSet { .. } => TrapReason::SetCharge,
+            DeclineReason::UnsupportedFeature { .. } => TrapReason::Unsupported,
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
-            | DeclineReason::IntegerWidth => Self::Capacity,
-            DeclineReason::UnboundedRecursion { .. } => Self::RecursionDepth,
+            | DeclineReason::IntegerWidth => TrapReason::Capacity,
+            DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation

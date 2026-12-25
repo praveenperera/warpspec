@@ -624,9 +624,13 @@ pub fn run<P: Spec, D: Dev>(
                 Some((k, false)) => {
                     // an error TLC raises too, as the Tarjan pass reports it; a check the
                     // encoding failed stops the run as an overflow a wider layout may hold
-                    if f.action_fault == Some(Fault::Overflow) {
+                    if let Some(Fault::Overflow) = f.action_fault {
                         crate::progress::stopped(Some(at));
-                        return Err(crate::liveness::atom_overflow::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1));
+                        return Err(crate::check_order::atom_trap_stop::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, None));
+                    }
+                    if let Some(Fault::Trap(reason)) = f.action_fault {
+                        crate::progress::stopped(Some(at));
+                        return Err(crate::check_order::atom_trap_stop::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, Some(reason)));
                     }
                     let raised = crate::liveness::raised_name(f.action_fault);
                     if let Some(raised) = raised {
@@ -652,8 +656,11 @@ pub fn run<P: Spec, D: Dev>(
                 crate::progress::stopped(Some(at));
                 // an error TLC raises too, as the CPU pass reports it; a check the encoding
                 // failed stops the run as an overflow a wider layout may hold
-                if a.fault == Some(Fault::Overflow) {
-                    return Err(crate::liveness::atom_overflow::<P>(a.base, a.code));
+                if let Some(Fault::Overflow) = a.fault {
+                    return Err(crate::check_order::atom_trap_stop::<P>(a.base, a.code, None));
+                }
+                if let Some(Fault::Trap(reason)) = a.fault {
+                    return Err(crate::check_order::atom_trap_stop::<P>(a.base, a.code, Some(reason)));
                 }
                 if let Some(raised) = crate::liveness::raised_name(a.fault) {
                     tot.depth = depth;

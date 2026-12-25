@@ -309,8 +309,8 @@ const REGISTERS: &str = "the model writes TLC's registers, which TLC's replay of
 
 /// The name of the invariant check code `code` names
 fn inv_name<P: Spec>(code: u32) -> Option<&'static str> {
-    let index = (code & warpspec_abi::INV_CODE_MASK).checked_sub(1)? as usize;
-    P::meta().invariant_names.get(index).copied()
+    let decoded = warpspec_abi::decode_inv_code(code)?;
+    P::meta().invariant_names.get(decoded.index).copied()
 }
 
 /// One expansion as the search collected it, and its slots once a second expansion named them
@@ -903,7 +903,23 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
 
     let mut beside = Beside::No;
     let mut replay = None;
-    let invariant = |code: u32| parse_inv_failure::<P>(code).map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)));
+    let invariant = |code: u32| -> Result<(Cause, Target)> {
+        if let Some(decoded) = warpspec_abi::decode_inv_code(code)
+            && let Some(trap) = decoded.trap
+        {
+            match trap.class() {
+                warpspec_abi::TrapClass::Unsupported => {
+                    return Err(crate::HostStop::unsupported(trap.description()).into());
+                }
+                warpspec_abi::TrapClass::Unsettled => {
+                    return Err(crate::HostStop::unsettled(trap.description()).into());
+                }
+                warpspec_abi::TrapClass::Encoding => {}
+            }
+        }
+        parse_inv_failure::<P>(code)
+            .map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)))
+    };
     let (cause, target, states, end) = match f {
         Failure::Encoding(states) => (Cause::Overflow, Target::Overflow, states, End::Kept),
         Failure::Deadlock(states) => (Cause::Deadlock, Target::Deadlock, states, End::Kept),

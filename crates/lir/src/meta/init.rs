@@ -146,6 +146,7 @@ impl InitEvidence {
                         index,
                         eval_error,
                         overflow,
+                        ..
                     }) => Ok(PrunedFail::Property {
                         index,
                         error: eval_error || overflow,

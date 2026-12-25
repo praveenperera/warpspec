@@ -30,7 +30,10 @@ use super::visited::{Numbering, Visited};
 use super::{Discoveries, Tally};
 use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
-use crate::generated::{BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal};
+use crate::generated::{
+    BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
+    claim_unsettled as unsettled,
+};
 use crate::liveness::claim::{Generated, Next, Recorder};
 use crate::{Storage, Totals};
 
@@ -419,10 +422,10 @@ impl<P: Spec> Search<'_, P> {
                         "missing successor invariant evidence",
                         progress(VisitEnd::Inserted).map_or(Progress::Unavailable, Progress::WorkerStop),
                     )),
-                    RowStop::Encoding { site, origin } => {
+                    RowStop::Encoding { site, origin, reason } => {
                         self.seen.encoding = Some(origin);
                         Ok(SearchExit::Stopped(EngineStop {
-                            reason: Stop::Encoding { site },
+                            reason: Stop::Encoding { site, reason },
                             progress: progress(VisitEnd::Settled)
                                 .filter(|counts| counts.reachable())
                                 .map_or(Progress::Unavailable, Progress::WorkerStop),
@@ -430,6 +433,7 @@ impl<P: Spec> Search<'_, P> {
                     }
                     RowStop::Damaged(why) => Ok(damaged(why)),
                     RowStop::Refusal(why) => Ok(refusal(why, Progress::Unavailable)),
+                    RowStop::Unsettled(why) => Ok(unsettled(why, Progress::Unavailable)),
                 };
             }
             if let Some(recorder) = &mut self.live {

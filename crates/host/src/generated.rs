@@ -389,6 +389,8 @@ pub(crate) fn fp128_refused(mode: &str) -> Report {
 pub enum Fault {
     /// A value fell outside the state encoding, or the model cannot tell which check failed
     Overflow,
+    /// A compiled trap stopped the run with a typed [`warpspec_abi::TrapReason`]
+    Trap(warpspec_abi::TrapReason),
     /// An error TLC's evaluator raises too, such as a function applied outside its domain
     Eval,
     /// An error a standard module's operator raises too, such as `\div` by zero or
@@ -424,6 +426,10 @@ pub const FAULT_UNDEFINED: u32 = warpspec_abi::FAULT_UNDEFINED;
 /// Set beside an evaluation error's code where core vs standard-module error class is unknown
 /// ([`Fault::Unknown`])
 pub const FAULT_UNKNOWN: u32 = warpspec_abi::FAULT_UNKNOWN;
+/// Bit shift of the 4-bit [`warpspec_abi::TrapReason`] field beside [`warpspec_abi::FAULT_OVERFLOW`]
+pub const FAULT_TRAP_SHIFT: u32 = warpspec_abi::FAULT_TRAP_SHIFT;
+/// Mask of the 4-bit [`warpspec_abi::TrapReason`] field beside [`warpspec_abi::FAULT_OVERFLOW`]
+pub const FAULT_TRAP_MASK: u32 = warpspec_abi::FAULT_TRAP_MASK;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
 /// and which predicate explains a `--tlc-ints` overflow
@@ -484,12 +490,14 @@ impl Stage {
 }
 
 impl Fault {
-    /// The model's `FAULT_*` code, without its [`FAULT_PRUNING`] flag: 1 an overflow, 2 an
-    /// evaluation error, with [`FAULT_MODULE`] a standard module's, 3 a false Assert; `None`
+    /// The model's `FAULT_*` code, without its [`FAULT_PRUNING`] flag: 1 an overflow (with
+    /// optional [`FAULT_TRAP_MASK`] bits naming a [`warpspec_abi::TrapReason`]), 2 an
+    /// evaluation error (with [`FAULT_MODULE`] a standard module's), 3 a false Assert; `None`
     /// for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
         match warpspec_abi::FaultCause::from_code(code)? {
             warpspec_abi::FaultCause::EncodingLimit => Some(Self::Overflow),
+            warpspec_abi::FaultCause::Trap(reason) => Some(Self::Trap(reason)),
             warpspec_abi::FaultCause::EvalError => Some(Self::Eval),
             warpspec_abi::FaultCause::ModuleError => Some(Self::Module),
             warpspec_abi::FaultCause::UndefinedIdent => Some(Self::Undefined),
@@ -502,6 +510,7 @@ impl Fault {
     pub fn code(self) -> u32 {
         match self {
             Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.to_base_code(),
+            Self::Trap(reason) => warpspec_abi::FaultCause::Trap(reason).to_base_code(),
             Self::Eval => warpspec_abi::FaultCause::EvalError.to_base_code(),
             Self::Module => warpspec_abi::FaultCause::ModuleError.to_base_code(),
             Self::Undefined => warpspec_abi::FaultCause::UndefinedIdent.to_base_code(),
@@ -510,12 +519,30 @@ impl Fault {
         }
     }
 
+    /// Whether this fault is a compiled non-TLC stop (bare encoding limit or typed trap)
+    pub fn is_non_tlc_stop(self) -> bool {
+        matches!(self, Self::Overflow | Self::Trap(_))
+    }
+
+    /// The typed [`warpspec_abi::TrapReason`], when this fault is a compiled trap
+    pub fn trap_reason(self) -> Option<warpspec_abi::TrapReason> {
+        match self {
+            Self::Trap(reason) => Some(reason),
+            Self::Overflow
+            | Self::Eval
+            | Self::Module
+            | Self::Undefined
+            | Self::Unknown
+            | Self::Assert => None,
+        }
+    }
+
     /// The trace's `violation.kind` for a successor that failed this way; every raised error
     /// also carries its explicit `raised` class (`Raised::name`)
     pub fn kind(self) -> warpspec_abi::wire::ViolationKind {
         use warpspec_abi::wire::ViolationKind;
         match self {
-            Self::Overflow => ViolationKind::Encoding,
+            Self::Overflow | Self::Trap(_) => ViolationKind::Encoding,
             Self::Eval | Self::Module | Self::Undefined | Self::Unknown => ViolationKind::Evaluation,
             Self::Assert => ViolationKind::Assert,
         }
@@ -544,7 +571,7 @@ impl Raised {
             Fault::Module => Some(Self::Module),
             Fault::Undefined => Some(Self::Undefined),
             Fault::Unknown => Some(Self::Unknown),
-            Fault::Overflow => None,
+            Fault::Overflow | Fault::Trap(_) => None,
         }
     }
 

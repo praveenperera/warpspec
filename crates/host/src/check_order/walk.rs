@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::CheckMode;
-use crate::generated::{BuildOutcome, GenSink, OrderedWalk, Spec, claim_refusal};
+use crate::generated::{BuildOutcome, GenSink, OrderedWalk, Spec, claim_refusal, claim_unsettled};
 use crate::search::pool::Pool;
 use crate::search::row::{EncodingOrigin, RowStop, failed_build, invariant_check, pruned_failure, violations};
 use color_eyre::eyre::{Result, bail, eyre};
@@ -91,6 +91,7 @@ enum End {
     Done { depth: u64 },
     Failed(WalkEnd),
     Declined(&'static str),
+    Unsettled(&'static str),
 }
 
 /// Replays one walk from `(w.seed, id)` through the ordered path, collecting full claim evidence
@@ -160,8 +161,21 @@ fn behavior<P: Spec>(
             for c in batch {
                 let stop = match c.outcome {
                     BuildOutcome::Kept => {
-                        let Ok(checks) = violations::<P>(mode, false, &c.state) else {
-                            return Ok((generated, End::Declined("missing walk invariant evidence")));
+                        let checks = match violations::<P>(mode, false, &c.state) {
+                            Ok(checks) => checks,
+                            Err(RowStop::Unsettled(why)) => {
+                                return Ok((generated, End::Unsettled(why)));
+                            }
+                            Err(RowStop::Refusal(why)) => {
+                                return Ok((generated, End::Declined(why)));
+                            }
+                            Err(RowStop::Damaged(why)) => bail!(why),
+                            Err(_) => {
+                                return Ok((
+                                    generated,
+                                    End::Declined("missing walk invariant evidence"),
+                                ));
+                            }
                         };
                         successors.push(c.step.clone());
                         kept.push(c);
@@ -176,17 +190,25 @@ fn behavior<P: Spec>(
                     BuildOutcome::Failed { fault, site } => {
                         Some(failed_build(fault, site, c.step.occurrence))
                     }
-                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next)),
+                    BuildOutcome::Fork => {
+                        Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next, None))
+                    }
                 };
                 if let Some(stop) = stop {
                     let end = match stop {
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow {},
+                            predicate: Predicate::EncodingOverflow { reason },
                             ..
-                        }))
-                        | RowStop::Encoding { .. } => {
-                            End::Declined("walk exceeds the compiled encoding")
-                        }
+                        })) => End::Declined(reason.map_or(
+                            "walk exceeds the compiled encoding",
+                            warpspec_abi::TrapReason::description,
+                        )),
+                        RowStop::Encoding { reason, .. } => End::Declined(
+                            reason.map_or(
+                                "walk exceeds the compiled encoding",
+                                warpspec_abi::TrapReason::description,
+                            ),
+                        ),
                         // the replay of a walk supplies no class
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Unclassified { .. })) => {
                             End::Declined("missing walk fault evidence")
@@ -204,6 +226,7 @@ fn behavior<P: Spec>(
                             })
                         }
                         RowStop::Refusal(why) => End::Declined(why),
+                        RowStop::Unsettled(why) => End::Unsettled(why),
                         RowStop::Damaged(why) => bail!(why),
                         RowStop::Storage(_) | RowStop::Unchecked => {
                             bail!("unexpected simulation stop")
@@ -821,6 +844,9 @@ pub(crate) fn search<P: Spec>(
                         }
                         End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
                         End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
+                        End::Unsettled(why) => {
+                            return Ok(claim_unsettled(why, Progress::Unavailable));
+                        }
                     }
                 }
             }
@@ -975,6 +1001,9 @@ pub(crate) fn search<P: Spec>(
                                     }
                                     End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
                                     End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
+                        End::Unsettled(why) => {
+                            return Ok(claim_unsettled(why, Progress::Unavailable));
+                        }
                                 }
                             }
                         }

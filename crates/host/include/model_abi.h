@@ -68,6 +68,10 @@
 #define WS_FAULT_UNDEFINED 32u
 /* beside an evaluation error (2): core vs standard-module error class is unknown statically */
 #define WS_FAULT_UNKNOWN 64u
+/* beside an overflow (1): 4-bit TrapReason identifier (1..=8; 0 is bare EncodingLimit);
+   bit 7 (128) is reserved for overflow_next's fork sentinel (129 = 128 | 1) */
+#define WS_FAULT_TRAP_SHIFT 8u
+#define WS_FAULT_TRAP_MASK (0xfu << 8)
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
@@ -82,6 +86,9 @@
 /* flags in an invariants_hold code, beside 1 + the failing invariant's index */
 #define WS_INV_EVAL_ERROR (1u << 30)
 #define WS_INV_OVERFLOW (1u << 29)
+/* beside WS_INV_OVERFLOW alone: 4-bit TrapReason identifier (1..=8; 0 is bare overflow) */
+#define WS_INV_TRAP_SHIFT 23u
+#define WS_INV_TRAP_MASK (0xfu << 23)
 
 /* ws_value_visitor.open kinds */
 #define WS_KIND_SET 0u

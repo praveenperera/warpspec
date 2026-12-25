@@ -747,13 +747,20 @@ fn initial_views(
             .map_err(|e| ran("the VIEW check", e))?;
         check_arena_sink("the VIEW check", sink.as_ref())?;
         if code.bits() != Some(0) {
-            let raised = code
+            let kind = code
                 .bits()
                 .and_then(|v| u32::try_from(v).ok())
-                .and_then(warpspec_abi::FaultKind::from_code)
-                .and_then(|f| f.raised())
-                .filter(|r| *r != warpspec_abi::RaisedKind::Unknown)
-                .ok_or_else(|| unsupported("an unclassified initial VIEW failure"))?;
+                .and_then(warpspec_abi::FaultKind::from_code);
+            let raised = match kind.and_then(|f| f.raised()) {
+                Some(r) if r != warpspec_abi::RaisedKind::Unknown => r,
+                _ => {
+                    let why = match kind.and_then(|f| f.trap_reason()) {
+                        Some(trap) => format!("initial VIEW stopped: {trap}"),
+                        None => "an unclassified initial VIEW failure".into(),
+                    };
+                    return Err(unsupported(why).into());
+                }
+            };
             let at = init.at[i];
             init.end = init::InitEnd::View {
                 at,
@@ -1374,6 +1381,7 @@ fn invariants_fn(
         let Some(code) = u32::try_from(i + 1).ok().filter(|c| {
             c & (warpspec_abi::INV_EVAL_ERROR
                 | warpspec_abi::INV_OVERFLOW
+                | warpspec_abi::INV_TRAP_MASK
                 | warpspec_abi::PRUNED_PROPERTY
                 | warpspec_abi::PRUNED_TRUNCATED)
                 == 0

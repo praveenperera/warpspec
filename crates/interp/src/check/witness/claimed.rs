@@ -583,7 +583,7 @@ fn raises(which: &claim::Check, fault: claim::Fault, atom: &str, error: &TlcErro
 fn describe_predicate(p: &claim::Predicate) -> String {
     match p {
         claim::Predicate::Violated {} => "violated".into(),
-        claim::Predicate::EncodingOverflow {} => "encoding overflow".into(),
+        claim::Predicate::EncodingOverflow { .. } => "encoding overflow".into(),
         claim::Predicate::Raised { fault } => {
             format!("raised {:?} at site {}", fault.raised, fault.site)
         }
