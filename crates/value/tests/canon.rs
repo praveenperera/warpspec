@@ -753,3 +753,59 @@ fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
         ));
     }
 }
+
+#[test]
+fn interval_keyed_functions_decline_against_untyped_model_keys() {
+    let t = tree();
+    let v = V(&t);
+
+    // [j \in 2..2 |-> 0] vs [j \in {m} |-> 0]
+    let f_int_1 = v.fun(vec![(v.int(2), v.int(0))]);
+    let f_model_1 = v.fun(vec![(v.model("m"), v.int(0))]);
+    for (x, y) in [(&f_int_1, &f_model_1), (&f_model_1, &f_int_1)] {
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Decline(Decline::Incomparable { .. }))
+        ));
+    }
+    assert!(matches!(
+        t.set(vec![f_int_1.clone(), f_model_1.clone()]),
+        Err(OpError::Decline(Decline::Mixed { .. }))
+    ));
+
+    // {[j \in 2..3 |-> 0]} \cup {[j \in {2, m} |-> 0]}
+    let f_int_2 = v.fun(vec![(v.int(2), v.int(0)), (v.int(3), v.int(0))]);
+    let f_mixed_2 = v.fun(vec![(v.int(2), v.int(0)), (v.model("m"), v.int(0))]);
+    let s_int_2 = t.set(vec![f_int_2.clone()]).unwrap();
+    let s_mixed_2 = t.set(vec![f_mixed_2.clone()]).unwrap();
+    assert!(matches!(
+        ops::union::<_, OpError>(&t, &s_int_2, &s_mixed_2),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+    assert!(matches!(
+        ops::union::<_, OpError>(&t, &s_mixed_2, &s_int_2),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+
+    // mixed domains with non-integer keys cannot be interval-backed, so they compare cleanly
+    let f_mixed_other = v.fun(vec![(v.int(3), v.int(0)), (v.model("n"), v.int(0))]);
+    assert_eq!(t.eq(&f_mixed_2, &f_mixed_other), Ok(false));
+
+    // different sizes compare by size alone
+    assert_eq!(t.eq(&f_int_1, &f_mixed_2), Ok(false));
+
+    // set keys ({}, {m}, {2}) remain distinct from integer keys and join with each other
+    let f_empty_set = v.fun(vec![(t.set(vec![]).unwrap(), v.int(0))]);
+    let f_model_set = v.fun(vec![(t.set(vec![v.model("m")]).unwrap(), v.int(0))]);
+    let f_int_set = v.fun(vec![(t.set(vec![v.int(2)]).unwrap(), v.int(0))]);
+    assert!(matches!(
+        t.eq(&f_int_1, &f_empty_set),
+        Err(CheckError::Tlc(OpFault::KindClash { .. }))
+    ));
+    assert!(matches!(
+        t.eq(&f_int_1, &f_model_set),
+        Err(CheckError::Tlc(OpFault::KindClash { .. }))
+    ));
+    assert_eq!(t.eq(&f_empty_set, &f_int_set), Ok(false));
+    assert_eq!(t.eq(&f_model_set, &f_int_set), Ok(false));
+}
