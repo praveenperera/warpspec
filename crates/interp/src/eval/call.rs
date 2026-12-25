@@ -143,26 +143,23 @@ impl<'p> Machine<'p> {
             } else {
                 mode
             };
-            // use `subst` / `state_memo` only when already cached; never force an uncached
-            // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
+            // use `subst` when already cached; never force an uncached function constructor
+            // eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
-                if self.in_diagnostic() {
-                    let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
-                    if matches!(res, Callable::Lambda { .. }) {
-                        self.note_unbuilt_function();
-                    }
-                    return Ok(res);
-                }
                 if let Some(v) = memo.get(cx) {
                     return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
-                if let Callable::Val(v, _) = &res {
-                    memo.put(cx, v);
+                match &res {
+                    Callable::Val(v, _) => memo.put(cx, v),
+                    Callable::Lambda { .. } => self.note_unbuilt_function(),
                 }
                 return Ok(res);
             }
-            if !self.in_diagnostic()
+            // TLC does not memoize ordinary state-level definitions, so under KeepLazy a
+            // function-application target stays a fresh lazy FcnLambdaValue rather than reusing
+            // a previously built FcnRcdValue from `state_memo`
+            if body_mode != FunctionTarget::KeepLazy
                 && let Some(memo) = &cache.state_memo
             {
                 let key = match memo.get(self, op, cx)? {
@@ -436,9 +433,7 @@ impl<'p> Machine<'p> {
                     TlcFunctionForm::Lazy,
                 );
             }
-            if !self.in_diagnostic()
-                && let Some(memo) = &cache.subst
-            {
+            if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
                     return Ok(v);
                 }
@@ -446,9 +441,7 @@ impl<'p> Machine<'p> {
                 memo.put(cx, &v);
                 return Ok(v);
             }
-            if !self.in_diagnostic()
-                && let Some(memo) = &cache.state_memo
-            {
+            if let Some(memo) = &cache.state_memo {
                 let key = match memo.get(self, op, cx)? {
                     Memoized::Hit(v) => return Ok(v),
                     Memoized::Miss(key) => key,

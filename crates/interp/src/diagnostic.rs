@@ -242,6 +242,7 @@ impl Machine<'_> {
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
         self.calls.unbuilt_function.set(false);
+        self.prog.clear_eval_caches();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {

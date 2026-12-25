@@ -56,6 +56,7 @@ pub(crate) enum WitnessMismatch {
         claimed: usize,
         actual: u64,
     },
+    SeenStateMissing,
     EmptyExpansionHistory,
     UnsupportedSearchExit,
     ClosingTotalsUnavailable,
@@ -370,6 +371,9 @@ impl fmt::Display for WitnessMismatch {
                     f,
                     "seen states mismatch (claimed {claimed}, actual {actual})"
                 )
+            }
+            Self::SeenStateMissing => {
+                write!(f, "reached state missing from supplied seen set")
             }
             Self::EmptyExpansionHistory => write!(f, "expansion history has no rows"),
             Self::UnsupportedSearchExit => write!(f, "unsupported search exit variant"),
@@ -1053,6 +1057,7 @@ mod tests {
             expected: (2, 4, 3, 1, 2),
             actual: (2, 5, 3, 1, 2),
         }));
+        let seen_missing_err = internal_message(check(false, || WitnessMismatch::SeenStateMissing));
 
         let messages = [
             &split_order,
@@ -1062,6 +1067,7 @@ mod tests {
             &admission_err,
             &failure_err,
             &totals_err,
+            &seen_missing_err,
         ];
         for msg in &messages {
             assert!(

@@ -65,13 +65,15 @@ impl Lookups {
             })?;
         }
         if let SeenInput::Supplied(seen) = self.seen {
-            check(
-                seen.len() as u64 == s.stats.distinct
-                    && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
-                || WitnessMismatch::SeenStatesMismatch {
+            check(seen.len() as u64 == s.stats.distinct, || {
+                WitnessMismatch::SeenStatesMismatch {
                     claimed: seen.len(),
                     actual: s.stats.distinct,
-                },
+                }
+            })?;
+            check(
+                s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
+                || WitnessMismatch::SeenStateMissing,
             )?;
             *s.m.seen_states.borrow_mut() = seen;
         }

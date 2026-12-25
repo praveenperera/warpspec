@@ -137,6 +137,15 @@ impl Program {
         &self.caches[id.index()]
     }
 
+    /// Clears pure per-evaluation operator caches (`subst` and `state_memo`) before a
+    /// diagnostic replay so Pass 2 sees the same cache hits, misses, and function forms as
+    /// Pass 1
+    pub(crate) fn clear_eval_caches(&self) {
+        for cache in &self.caches {
+            cache.clear_eval_caches();
+        }
+    }
+
     /// Whether `id`, which TLC computes at startup, reads a state (`OpDef::startup_reads_state`)
     pub(crate) fn reads_state(&self, id: OpId) -> bool {
         self.hir.ops[id].startup_reads_state

@@ -120,6 +120,17 @@ impl OpCache {
             rec_dom: RefCell::default(),
         }
     }
+
+    /// Clears only the pure per-evaluation caches (`subst` and `state_memo`), leaving startup
+    /// caches (`memo`, `declared`, `root`, `rec_dom`) untouched
+    pub(crate) fn clear_eval_caches(&self) {
+        if let Some(subst) = &self.subst {
+            subst.clear();
+        }
+        if let Some(state_memo) = &self.state_memo {
+            state_memo.clear();
+        }
+    }
 }
 
 /// The values an INSTANCE substitution's definition keeps, one computed unprimed and one
@@ -149,5 +160,10 @@ impl SubstMemo {
         *self.0[usize::from(cx.primed)].borrow_mut() = value::can_reuse(v)
             .then(|| Kept::of(cx, v))
             .filter(|kept| kept.seen.iter().flatten().all(value::can_reuse));
+    }
+
+    pub(super) fn clear(&self) {
+        self.0[0].borrow_mut().take();
+        self.0[1].borrow_mut().take();
     }
 }

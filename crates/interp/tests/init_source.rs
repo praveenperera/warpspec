@@ -260,3 +260,65 @@ fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
         );
     }
 }
+
+#[test]
+fn subst_and_state_memo_apply_replays_match_tlc_without_pass_divergence() {
+    // Verified against tla2tools.jar: all four cases throw a nested runtime exception stopping
+    // on the first initial state (1 generated, 1 distinct). Pass 1 and Pass 2 must agree on the
+    // exact failure message (never Fault::Internal from Pass-1/Pass-2 cache divergence)
+    let inner =
+        "---- MODULE Inner ----\nEXTENDS Integers\nCONSTANT r\nUse == r = r /\\ r[5] = 0\n====\n";
+    for (name, tla, cfg, extras, want_msg) in [
+        (
+            "SubstApply5One",
+            "---- MODULE SubstApply5One ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nI == INSTANCE Inner WITH r <- [i \\in {0} |-> x]\nInv == I!Use\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            vec![("Inner", inner)],
+            "Attempted to apply function",
+        ),
+        (
+            "SubstApply5Two",
+            "---- MODULE SubstApply5Two ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nI == INSTANCE Inner WITH r <- [i \\in {0} |-> x]\nInv == I!Use\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            vec![("Inner", inner)],
+            "Attempted to apply function",
+        ),
+        (
+            "StateMemoApply5One",
+            "---- MODULE StateMemoApply5One ----\nEXTENDS Integers\nVARIABLES x, y\nr == [i \\in {0} |-> x]\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nInv == r = r /\\ r[5] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            vec![],
+            "In applying the function",
+        ),
+        (
+            "StateMemoApply5Two",
+            "---- MODULE StateMemoApply5Two ----\nEXTENDS Integers\nVARIABLES x, y\nr == [i \\in {0} |-> x]\nInit == x \\in {0, 1} /\\ y = 0\nNext == UNCHANGED <<x, y>>\nInv == r = r /\\ r[5] = 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            vec![],
+            "In applying the function",
+        ),
+    ] {
+        let report = check_inline_with_modules(name, tla, cfg, &extras)
+            .unwrap_or_else(|e| panic!("{name} should match TLC nested error, got {e:?}"));
+        match &report.verdict {
+            Verdict::InvariantError {
+                invariant,
+                message,
+                at: InvariantErrorAt::Initial(InitTotals::SoFar),
+                ..
+            } => {
+                assert_eq!(invariant, "Inv", "{name}");
+                assert!(
+                    message.contains(want_msg),
+                    "{name}: expected {want_msg:?} in {message:?}"
+                );
+            }
+            other => panic!("{name}: expected initial InvariantError(SoFar), got {other:?}"),
+        }
+        assert_eq!(
+            (report.stats.generated, report.stats.distinct),
+            (1, 1),
+            "{name}"
+        );
+    }
+}
