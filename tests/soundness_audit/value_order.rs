@@ -655,3 +655,135 @@ T == <<x, 2>>";
         );
     }
 }
+
+/// Probing a set or function whose members or keys share the probe's outer kind must not
+/// inspect the container as if it were a member: non-clashing probes decline on forced
+/// compiled backends and return TLC's answer under the default backend, while true
+/// top-level kind clashes still raise TLC's evaluation error on every backend
+#[test]
+fn probes_never_pair_member_sort_with_container_value() {
+    let defs = "VARIABLE x\nInit == x = 0\nNext == x' = x";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let trace = [json!({"x": "0"})];
+    let violated = Answer::violated_initially("Inv", &trace);
+    let passed = Answer::passed((1, 2, 1));
+    let inv_err = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+
+    for (inv, why, want) in [
+        (
+            r#"x = 1 \/ ({1, 2} \in {{"a"}, {"b"}})"#,
+            Decline::Receiver("test membership of"),
+            violated,
+        ),
+        (
+            r#"x = 1 \/ ({{1}, {2}} \in {{{"a"}}})"#,
+            Decline::Receiver("test membership of"),
+            violated,
+        ),
+        (
+            r#"x = 1 \/ ({1, 2} \in {{}, {"a"}})"#,
+            Decline::Receiver("test membership of"),
+            violated,
+        ),
+        (
+            r#"x = 1 \/ ((0 :> "a") \in {(1 :> 2)})"#,
+            Decline::Receiver("test membership of"),
+            violated,
+        ),
+        (
+            r#"x = 0 => [((0 :> 10) :> "ok") EXCEPT ![(2 :> "bad")] = "z"] = ((0 :> 10) :> "ok")"#,
+            Decline::Receiver("EXCEPT"),
+            passed,
+        ),
+        (
+            r#"x = 0 => ((0 :> 10) :> "ok")[(2 :> "bad")] = "ok""#,
+            Decline::Receiver("function application"),
+            inv_err,
+        ),
+    ] {
+        let tla =
+            format!("---- MODULE M ----\nEXTENDS Naturals, TLC\n{defs}\nInv == {inv}\n====\n");
+        for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
+            answer_or_declined(&format!("{run:?} {inv}"), run, code, &v, why, &want);
+        }
+    }
+
+    // true top-level kind clashes classify as TLC evaluation errors rather than receiver declines
+    for inv in [
+        r#"x = 0 => 1 \in {"a"}"#,
+        r"x = 0 => {1} \in {1}",
+        r#"x = 0 => [((0 :> 10) :> "ok") EXCEPT ![1] = "z"] = ((0 :> 10) :> "ok")"#,
+    ] {
+        let tla =
+            format!("---- MODULE M ----\nEXTENDS Naturals, TLC\n{defs}\nInv == {inv}\n====\n");
+        for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
+            let at = format!("{run:?} {inv}");
+            match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => {
+                    assert_answer(&at, code, &v, &inv_err);
+                }
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                    let report = assert_report(&at, code, v, &Tlc::Refused);
+                    let msg = report["error"]["message"].as_str().unwrap_or_default();
+                    assert!(
+                        msg.contains("always raises an evaluation error"),
+                        "{at}: {report}"
+                    );
+                }
+            }
+        }
+    }
+
+    // runtime arena probe over a state-held set whose length matches the probe's: declines
+    // cleanly on compiled runners (never a false TLC KindClash) and matches TLC under auto/interp
+    let runtime_set_probe = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE s, n
+Init == s = {{"a"}, {"b"}} /\ n = 0
+Next == n < 1 /\ n' = n + 1 /\ s' = s \cup {{"c"}}
+Inv == ~({1, 2} \in s)
+===="#;
+    for (run, code, v) in check_every_run(runtime_set_probe, cfg, &[], &[]) {
+        let at = format!("{run:?} runtime set probe");
+        match run {
+            Run::Interp | Run::AutoCold => {
+                assert_report(&at, code, v, &Tlc::Passed((2, 2, 2)));
+            }
+            Run::AutoWarm if code == Some(0) => {
+                assert_report(&at, code, v, &Tlc::Passed((2, 2, 2)));
+            }
+            Run::AutoWarm | Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                let report = assert_report(&at, code, v, &Tlc::Stopped("runner"));
+                let msg = report["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains("the value core declined an operation: cannot test membership of"),
+                    "{at}: {report}"
+                );
+                assert!(
+                    report["stats"].is_null()
+                        && report["trace"].is_null()
+                        && report["violation"].is_null(),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    // runtime arena true kind clash (`1 \in {"a"}`) still raises TLC's evaluation error on
+    // every backend once `s` becomes nonempty
+    let runtime_clash = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE s, n
+Init == s = {} /\ n = 0
+Next == n < 1 /\ n' = n + 1 /\ s' = s \cup {"a"}
+Inv == ~(1 \in s)
+===="#;
+    let rt_trace = [
+        json!({"n": "0", "s": "{}"}),
+        json!({"n": "1", "s": "{\"a\"}"}),
+    ];
+    let rt_err = Answer::invariant_error(76, "Inv", (2, 2, 2), &rt_trace);
+    for (run, code, v) in check_every_run(runtime_clash, cfg, &[], &[]) {
+        assert_answer(&format!("{run:?} runtime clash"), code, &v, &rt_err);
+    }
+}

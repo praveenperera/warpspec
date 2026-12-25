@@ -107,17 +107,6 @@ fn as_str<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Option<&'s str> {
     }
 }
 
-/// The sort set `v`'s members join to; declined for a set of another store, whose sort is no
-/// id in this store's table
-fn elem_sort<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<SortId, Decline> {
-    if !s.owns(v) {
-        return Err(foreign());
-    }
-    Ok(s.sorts()
-        .elem(s.sort(v))
-        .expect("a set's sort is a set sort"))
-}
-
 fn foreign() -> Decline {
     Decline::Layout("a part of another store".into())
 }
@@ -400,8 +389,7 @@ pub fn mem<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     if xs.is_empty() {
         return Ok(false);
     }
-    let probe =
-        Probe::new(s, "test membership of", x, elem_sort(s, set)?, set).map_err(checked::<E>)?;
+    let probe = Probe::for_set(s, "test membership of", x, set).map_err(checked::<E>)?;
     Ok(probe.search(xs.len(), |i| s.child(&xs[i])).is_ok())
 }
 
@@ -533,8 +521,7 @@ pub fn is_subseteq<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     // member by member even when `a` is larger, as TLC tests it
     super::ComparablePair::new(s, "test inclusion of", a, b).map_err(checked::<E>)?;
     for x in xs {
-        let probe =
-            Probe::new(s, "\\subseteq", s.child(x), elem_sort(s, b)?, b).map_err(checked::<E>)?;
+        let probe = Probe::for_set(s, "\\subseteq", s.child(x), b).map_err(checked::<E>)?;
         if probe.search(ys.len(), |i| s.child(&ys[i])).is_err() {
             return Ok(false);
         }
@@ -700,7 +687,7 @@ fn find<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
             _ => Err(wrong("a string argument for a record").into()),
         },
         Fcn::Fun(kv) => {
-            let probe = Probe::new(s, op, x, key_sort(s, f, g)?, f).map_err(checked::<E>)?;
+            let probe = Probe::for_fun_keys(s, op, x, f).map_err(checked::<E>)?;
             Ok(probe.search(kv.len(), |i| s.child(&kv[i].0)).ok())
         }
     }
