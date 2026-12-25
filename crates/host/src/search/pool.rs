@@ -1,0 +1,350 @@
+//! The workers of one search, started once
+//!
+//! A level can be a handful of states, so starting threads for each batch of work costs more
+//! than the work. The pool's threads live as long as the search: each waits a moment for the
+//! next batch and then sleeps until the coordinator wakes it.
+//!
+//! On a busy machine a thread may get no processor for longer than a whole batch takes, so
+//! nobody waits for one that has not begun. The coordinator works too, and once it finds
+//! nothing left to take it shuts the batch to latecomers and waits only for those inside
+
+use std::any::Any;
+use std::cell::UnsafeCell;
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{Scope, ScopedJoinHandle, Thread};
+
+/// Turns a waiting thread spins before it sleeps, some tens of microseconds: about what the
+/// coordinator does between two pieces of work
+const SPINS: u32 = 1 << 12;
+
+/// A worker's place in the pool, the caller being worker 0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerId(usize);
+
+impl WorkerId {
+    /// The thread that hands out the work
+    pub(crate) const CALLER: Self = Self(0);
+
+    /// Its place among the workers
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+
+    /// The worker's own slot of `slots`, which holds one for each worker
+    pub(crate) fn own<T>(self, slots: &[Mutex<T>]) -> MutexGuard<'_, T> {
+        slots[self.0].lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+type Job = dyn Fn(WorkerId) + Sync;
+
+/// A sleeping thread that another one wakes
+struct Sleeper {
+    asleep: AtomicBool,
+    thread: Thread,
+}
+
+impl Sleeper {
+    fn wake(&self) {
+        // pairs with the store in `wait`: either this sees the thread asleep or the thread
+        // sees what was published before this call
+        if self.asleep.load(Ordering::SeqCst) {
+            self.thread.unpark();
+        }
+    }
+
+    /// Waits on this sleeper's own thread until `ready`
+    fn wait(&self, ready: impl Fn() -> bool) {
+        for _ in 0..SPINS {
+            if ready() {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        self.asleep.store(true, Ordering::SeqCst);
+        while !ready() {
+            std::thread::park();
+        }
+        self.asleep.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The batch now open, as one word: its number, the workers that may enter it, 0 once it is
+/// shut, and how many are inside
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Gate(u64);
+
+impl Gate {
+    const INSIDE: u64 = (1 << 16) - 1;
+    const ALLOWED: u64 = Self::INSIDE << 16;
+
+    fn open(self, allowed: usize) -> Self {
+        Self(u64::from(self.batch().wrapping_add(1)) << 32 | (allowed as u64) << 16)
+    }
+
+    fn batch(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    fn admits(self, id: WorkerId) -> bool {
+        (id.0 as u64) < (self.0 & Self::ALLOWED) >> 16
+    }
+
+    fn inside(self) -> u64 {
+        self.0 & Self::INSIDE
+    }
+}
+
+/// Workers a pool holds at most, as many as a gate counts
+const MOST: usize = Gate::INSIDE as usize;
+
+/// The gate on its own pair of cache lines, as every waiting thread reads it
+#[repr(align(128))]
+struct Apart<T>(T);
+
+struct Shared {
+    gate: Apart<AtomicU64>,
+    ending: AtomicBool,
+    /// The current batch, written only while the gate is shut with nobody inside
+    job: UnsafeCell<Option<*const Job>>,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    caller: Sleeper,
+}
+
+impl Shared {
+    fn gate(&self) -> Gate {
+        Gate(self.gate.0.load(Ordering::SeqCst))
+    }
+
+    /// Enters the open batch, unless it shut meanwhile
+    fn enter(&self, seen: Gate) -> bool {
+        self.gate.0.compare_exchange(seen.0, seen.0 + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    fn leave(&self) {
+        let left = Gate(self.gate.0.fetch_sub(1, Ordering::SeqCst) - 1);
+        if left.inside() == 0 && left.0 & Gate::ALLOWED == 0 {
+            self.caller.wake();
+        }
+    }
+}
+
+// SAFETY: `job` is the only field that is not Sync. The coordinator writes it only while the
+// gate is shut with nobody inside, so no worker reads it, and publishes it by opening the gate,
+// which a worker enters before it reads it. What it points at is Sync
+unsafe impl Sync for Shared {}
+// SAFETY: as for Sync: the pointer is only followed between those two points
+unsafe impl Send for Shared {}
+
+/// Workers that live for one search; the caller is worker 0
+pub(crate) struct Pool<'s> {
+    shared: Arc<Shared>,
+    threads: Vec<(ScopedJoinHandle<'s, ()>, Arc<Sleeper>)>,
+}
+
+impl<'s> Pool<'s> {
+    /// Starts `workers - 1` threads in `scope`, or as many as the system allows: the answer of
+    /// a search does not depend on how many it has
+    pub(crate) fn start<'e>(scope: &'s Scope<'s, 'e>, workers: NonZeroUsize) -> Self {
+        let caller = Sleeper { asleep: AtomicBool::new(false), thread: std::thread::current() };
+        let shared = Arc::new(Shared {
+            gate: Apart(AtomicU64::new(0)),
+            ending: AtomicBool::new(false),
+            job: UnsafeCell::new(None),
+            panic: Mutex::new(None),
+            caller,
+        });
+        let mut pool = Self { shared, threads: Vec::new() };
+        for id in 1..workers.get().min(MOST) {
+            let shared = Arc::clone(&pool.shared);
+            let (tell, told) = std::sync::mpsc::sync_channel::<Arc<Sleeper>>(1);
+            let started = std::thread::Builder::new()
+                .name(format!("search-{id}"))
+                .spawn_scoped(scope, move || {
+                    if let Ok(own) = told.recv() {
+                        work(&shared, &own, WorkerId(id));
+                    }
+                });
+            let Ok(handle) = started else { break };
+            let own = Arc::new(Sleeper { asleep: AtomicBool::new(false), thread: handle.thread().clone() });
+            // the thread is at its `recv`, and takes nothing else
+            let _ = tell.send(Arc::clone(&own));
+            pool.threads.push((handle, own));
+        }
+        pool
+    }
+
+    /// Threads the pool started, which never grows
+    #[cfg(test)]
+    pub(crate) fn started(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Workers that run a piece of work, the caller included
+    pub(crate) fn workers(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN.saturating_add(self.threads.len())
+    }
+
+    /// Runs `f` on the caller and on up to `most - 1` other workers, those that begin before the
+    /// caller is done. So `f` has to take its work in parts until none is left, and may count on
+    /// no worker but the caller. Returns once each that began is done, resuming a panic of any
+    pub(crate) fn run(&mut self, most: usize, f: &(dyn Fn(WorkerId) + Sync)) {
+        let most = most.min(self.threads.len() + 1);
+        if most <= 1 {
+            f(WorkerId::CALLER);
+            return;
+        }
+        let shared = &*self.shared;
+        // SAFETY: only the lifetime changes. The gate is shut with nobody inside before this
+        // returns, by the wait below, which a panic of this thread's own share does not skip
+        let job = unsafe { std::mem::transmute::<*const (dyn Fn(WorkerId) + Sync + '_), *const Job>(f) };
+        // SAFETY: the last batch ended with the gate shut and nobody inside
+        unsafe { *shared.job.get() = Some(job) };
+        shared.gate.0.store(shared.gate().open(most).0, Ordering::SeqCst);
+        for (_, own) in &self.threads[..most - 1] {
+            own.wake();
+        }
+        let mine = catch_unwind(AssertUnwindSafe(|| f(WorkerId::CALLER)));
+        shared.gate.0.fetch_and(!Gate::ALLOWED, Ordering::SeqCst);
+        shared.caller.wait(|| shared.gate().inside() == 0);
+        let theirs = shared.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(panic) = mine.err().or(theirs) {
+            resume_unwind(panic);
+        }
+    }
+
+    /// What `f` makes of each of `0..n`, in order, on up to `most` workers
+    pub(crate) fn map<T: Send>(&mut self, most: usize, n: usize, f: &(dyn Fn(WorkerId, usize) -> T + Sync)) -> Vec<T> {
+        let made: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        self.run(most.min(n), &|id| {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = made.get(i) else { return };
+                let value = f(id, i);
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+            }
+        });
+        let made: Option<Vec<T>> = made.into_iter().map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
+        made.expect("checker error: a batch ended with work left")
+    }
+}
+
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        self.shared.ending.store(true, Ordering::SeqCst);
+        for (_, own) in &self.threads {
+            own.wake();
+        }
+        for (handle, _) in self.threads.drain(..) {
+            // a worker catches the panics of its work, so it always ends in order
+            let _ = handle.join();
+        }
+    }
+}
+
+fn work(shared: &Shared, own: &Sleeper, id: WorkerId) {
+    let mut done = shared.gate().batch().wrapping_sub(1);
+    loop {
+        let open = |gate: Gate| gate.batch() != done && gate.admits(id);
+        own.wait(|| open(shared.gate()) || shared.ending.load(Ordering::SeqCst));
+        if shared.ending.load(Ordering::SeqCst) {
+            return;
+        }
+        let gate = shared.gate();
+        if !open(gate) || !shared.enter(gate) {
+            continue;
+        }
+        done = gate.batch();
+        // SAFETY: this thread is inside the gate, which opened after the job was written, and the
+        // coordinator neither writes the next one nor drops this one until it left
+        if let Some(job) = unsafe { *shared.job.get() }
+            && let Err(panic) = catch_unwind(AssertUnwindSafe(|| (unsafe { &*job })(id)))
+        {
+            shared.panic.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(panic);
+        }
+        shared.leave();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_pool<T>(workers: usize, f: impl FnOnce(&mut Pool<'_>) -> T) -> T {
+        std::thread::scope(|scope| f(&mut Pool::start(scope, workers.try_into().unwrap())))
+    }
+
+    #[test]
+    fn a_batch_is_done_once_and_on_the_threads_the_pool_started() {
+        with_pool(4, |pool| {
+            assert_eq!(pool.started(), 3);
+            let threads: Vec<Mutex<Option<std::thread::ThreadId>>> = (0..4).map(|_| Mutex::new(None)).collect();
+            for round in 0..500 {
+                let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                pool.run(4, &|id| {
+                    let me = std::thread::current().id();
+                    assert_eq!(*id.own(&threads).get_or_insert(me), me);
+                    while next.fetch_add(1, Ordering::Relaxed) < 100 {
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                assert_eq!(done.load(Ordering::Relaxed), 100);
+                if round % 100 == 0 {
+                    // long enough for every worker to go to sleep
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            assert_eq!(pool.started(), 3);
+        });
+    }
+
+    /// Runs `f` with each worker of `most` inside at once
+    fn together(pool: &mut Pool<'_>, most: usize, f: impl Fn(WorkerId) + Sync) {
+        let met = std::sync::Barrier::new(most);
+        pool.run(most, &|id| {
+            met.wait();
+            f(id);
+        });
+    }
+
+    #[test]
+    fn only_the_workers_asked_for_begin() {
+        with_pool(4, |pool| {
+            for most in [1, 2, 3, 4, 2] {
+                let ran = Mutex::new(Vec::new());
+                together(pool, most, |id| ran.lock().unwrap().push(id.0));
+                let mut ran = ran.into_inner().unwrap();
+                ran.sort_unstable();
+                assert_eq!(ran, (0..most).collect::<Vec<_>>());
+            }
+        });
+    }
+
+    #[test]
+    fn a_panic_on_any_worker_ends_the_scope() {
+        for bad in 0..3 {
+            let caught = catch_unwind(|| {
+                with_pool(3, |pool| together(pool, 3, |id| assert!(id != WorkerId(bad), "worker {bad} fell over")));
+            })
+            .unwrap_err();
+            assert_eq!(caught.downcast_ref::<String>().unwrap(), &format!("worker {bad} fell over"));
+        }
+    }
+
+    #[test]
+    fn a_pool_goes_on_after_a_panic_the_caller_caught() {
+        with_pool(3, |pool| {
+            let failed = catch_unwind(AssertUnwindSafe(|| together(pool, 3, |_| panic!("once"))));
+            assert!(failed.is_err());
+            let runs = AtomicUsize::new(0);
+            together(pool, 3, |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(runs.load(Ordering::Relaxed), 3);
+        });
+    }
+}

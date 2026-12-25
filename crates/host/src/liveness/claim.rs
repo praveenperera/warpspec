@@ -32,10 +32,100 @@ pub(crate) struct Recorder<P: Spec> {
     /// The states whose atoms raised where TLC evaluates them only later, as it expands the
     /// state or one that steps to it
     raised: HashSet<u32>,
-    /// Scratch words for one state's atoms and one step's
-    state_bits: Vec<u64>,
-    step_bits: Vec<u64>,
+    /// The atoms of a row the search did not evaluate already
+    steps: Steps,
+    found: Found,
     state: std::marker::PhantomData<P>,
+}
+
+/// The step atoms of expanded states, a state's stuttering step ahead of the steps to its kept
+/// successors. Evaluating them changes nothing, so any worker may
+#[derive(Default)]
+pub(crate) struct Steps {
+    atoms: Vec<u64>,
+    /// The state atoms of the state each step reached (VIEW with a tableau)
+    arrived: Vec<u64>,
+    /// The hash of the state each step reached (VIEW)
+    hashes: Vec<u64>,
+    len: usize,
+    /// Whether a step atom raised, and an atom of a state reached
+    stepped: bool,
+    reached: bool,
+}
+
+impl Steps {
+    pub(crate) fn clear(&mut self) {
+        self.atoms.clear();
+        self.arrived.clear();
+        self.hashes.clear();
+        (self.len, self.stepped, self.reached) = (0, false, false);
+    }
+
+    /// Steps evaluated
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether an atom raised, which leaves its bits undefined
+    pub(crate) fn raised(&self) -> bool {
+        self.stepped || self.reached
+    }
+
+    /// Notes that no step in use is one whose atom raised
+    pub(crate) fn settle(&mut self) {
+        (self.stepped, self.reached) = (false, false);
+    }
+
+    /// Evaluates the step from `s` to `t`
+    pub(crate) fn push<P: Spec>(&mut self, s: &P::St, t: &P::St) {
+        fn more(words: &mut Vec<u64>, n: usize) -> &mut [u64] {
+            let at = words.len();
+            words.resize(at + n, 0);
+            &mut words[at..]
+        }
+        let m = P::meta();
+        self.stepped |= P::live_step(s, t, false, more(&mut self.atoms, words(m.live.step_atoms))) != 0;
+        if reaches::<P>() {
+            self.reached |= P::live_tableau(t, more(&mut self.arrived, words(m.live.state_atoms))) != 0;
+        }
+        if m.view {
+            state_key::<P::Fp>(t.as_ref()).put(more(&mut self.hashes, P::Fp::WORDS));
+        }
+        self.len += 1;
+    }
+}
+
+/// The state atoms of new states, in the order their row generated them
+#[derive(Default)]
+pub(crate) struct Found {
+    atoms: Vec<u64>,
+    /// What evaluating each state's atoms returned
+    codes: Vec<u32>,
+}
+
+impl Found {
+    pub(crate) fn clear(&mut self) {
+        self.atoms.clear();
+        self.codes.clear();
+    }
+
+    /// Evaluates the atoms of `s`, `initial` where Init generated it
+    pub(crate) fn push<P: Spec>(&mut self, s: &P::St, initial: bool) {
+        let at = self.atoms.len();
+        self.atoms.resize(at + words(P::meta().live.state_atoms), 0);
+        self.codes.push(P::live_state(s, initial, &mut self.atoms[at..]));
+    }
+}
+
+/// Words that hold `atoms` bits
+fn words(atoms: usize) -> usize {
+    atoms.div_ceil(64).max(1)
+}
+
+/// Whether the graph's edges keep the atoms of the states their steps reached
+fn reaches<P: Spec>() -> bool {
+    let m = P::meta();
+    m.view && m.live.tableau.is_some_and(|t| !t.is_empty())
 }
 
 /// What TLC's liveness step on an expanded state found
@@ -92,8 +182,7 @@ impl<P: Spec> Recorder<P> {
             .into());
         }
         let bytes = |atoms: usize| atoms.div_ceil(8).max(1);
-        let words = |atoms: usize| atoms.div_ceil(64).max(1);
-        let reached = m.view && m.live.tableau.is_some_and(|t| !t.is_empty());
+        let reached = reaches::<P>();
         let sbw = bytes(m.live.state_atoms);
         let mem = Mem::new(spill);
         let mut graph = Rec::new(P::W, P::Fp::WORDS, sbw, bytes(m.live.step_atoms), if reached { sbw } else { 0 });
@@ -109,8 +198,8 @@ impl<P: Spec> Recorder<P> {
             reached,
             hashes: m.view,
             raised: HashSet::new(),
-            state_bits: vec![0; words(m.live.state_atoms)],
-            step_bits: vec![0; words(m.live.step_atoms)],
+            steps: Steps::default(),
+            found: Found::default(),
             state: std::marker::PhantomData,
         })
     }
@@ -118,16 +207,25 @@ impl<P: Spec> Recorder<P> {
     /// Adds a newly found state, `initial` where Init generated it. Returns the atom of an
     /// initial tableau node that raised, which TLC evaluates before the state's invariants
     pub(crate) fn admit(&mut self, s: &P::St, initial: bool) -> Result<Option<AtomRaised<P::St>>> {
+        let mut found = std::mem::take(&mut self.found);
+        found.clear();
+        found.push::<P>(s, initial);
+        let raised = self.admit_with(s, initial, &found, 0);
+        self.found = found;
+        raised
+    }
+
+    /// [`Self::admit`] of a state whose atoms are the ones `found` holds at `n`
+    pub(crate) fn admit_with(&mut self, s: &P::St, initial: bool, found: &Found, n: usize) -> Result<Option<AtomRaised<P::St>>> {
         let id = u32::try_from(self.graph.states())
             .ok()
             .filter(|&id| id != u32::MAX)
             .ok_or_else(|| eyre!("checker error: the liveness graph has over 2^32 states"))?;
-        self.state_bits.fill(0);
-        let code = P::live_state(s, initial, &mut self.state_bits);
-        let bits = &self.state_bits;
+        let (code, width) = (found.codes[n], words(P::meta().live.state_atoms));
+        let bits = &found.atoms[n * width..(n + 1) * width];
         let at = P::meta().live.atom_at(code, initial, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1);
         self.graph.states.extend_from_slice(s.as_ref());
-        pack(&self.state_bits, self.graph.sbw, &mut self.graph.sb);
+        pack(bits, self.graph.sbw, &mut self.graph.sb);
         if initial {
             self.graph.init.push(id);
         }
@@ -174,28 +272,32 @@ impl<P: Spec> Recorder<P> {
     /// kept successors in generation order with their discoveries, then makes TLC's liveness
     /// step on it (`LiveCheck.addNextState`)
     pub(crate) fn expanded(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)]) -> Result<Next<P::St>> {
+        let mut steps = std::mem::take(&mut self.steps);
+        steps.clear();
+        steps.push::<P>(s, s);
+        for (_, t) in kept {
+            steps.push::<P>(s, t);
+        }
+        let next = self.expanded_with(src, s, initial, kept, &steps, 0);
+        self.steps = steps;
+        next
+    }
+
+    /// [`Self::expanded`] with the steps already evaluated, the ones of `steps` from `first` on
+    pub(crate) fn expanded_with(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)], steps: &Steps, first: usize) -> Result<Next<P::St>> {
         if src as usize + 1 != self.graph.off.len() {
             bail!("checker error: state {src} was expanded out of order in the liveness graph");
         }
         let live = &P::meta().live;
-        let (ew, sw, kw) = (self.step_bits.len(), self.state_bits.len(), P::Fp::WORDS);
+        let (ew, sw, kw) = (words(live.step_atoms), words(live.state_atoms), P::Fp::WORDS);
         // the stuttering step first, which every behavior may take
         let edges: Vec<(u32, &P::St)> = std::iter::once((src, s)).chain(kept.iter().map(|(id, t)| (*id, t))).collect();
-        let mut step = vec![0u64; edges.len() * ew];
-        let mut arrived = vec![0u64; if self.reached { edges.len() * sw } else { 0 }];
-        let mut hash = vec![0u64; if self.hashes { edges.len() * kw } else { 0 }];
-        let mut stepped = false;
-        let mut evaluate = false;
-        for (e, &(id, t)) in edges.iter().enumerate() {
-            stepped |= P::live_step(s, t, false, &mut step[e * ew..(e + 1) * ew]) != 0;
-            evaluate |= self.raised.contains(&id);
-            if self.reached {
-                evaluate |= P::live_tableau(t, &mut arrived[e * sw..(e + 1) * sw]) != 0;
-            }
-            if self.hashes {
-                state_key::<P::Fp>(t.as_ref()).put(&mut hash[e * kw..(e + 1) * kw]);
-            }
-        }
+        let row = |width: usize| first * width..(first + edges.len()) * width;
+        let step = &steps.atoms[row(ew)];
+        let arrived = if self.reached { &steps.arrived[row(sw)] } else { &[] };
+        let hash = if self.hashes { &steps.hashes[row(kw)] } else { &[] };
+        let stepped = steps.stepped;
+        let evaluate = steps.reached || edges.iter().any(|(id, _)| self.raised.contains(id));
 
         let mut run: Vec<(u32, usize)> = edges.iter().enumerate().map(|(e, &(id, _))| (id, e)).collect();
         if self.trackers.active() {

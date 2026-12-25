@@ -91,17 +91,11 @@ State 7: <BigToSmall>\n/\\ big = 4\n/\\ small = 3\n\n";
     assert_eq!(v["trace"][6]["vars"], serde_json::json!({"big": 4, "small": 3}));
 }
 
-/// `--continue` and `--dfid` run a model library through their own drivers: the full space
-/// with TLC's trace to the violation, and the iterative deepening the compiled-in DieHard gives
+/// `--dfid` runs a model library as it runs the compiled-in DieHard
 #[test]
-fn c_model_runs_under_continue_and_dfid() {
+fn c_model_runs_under_dfid() {
     let lib = build("diehard_drivers", &["-DWS_NOT_SOLVED"]);
     let lib = lib.to_str().unwrap();
-    let (_, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib, "--continue", "--threads", "2"]);
-    assert_eq!(counts(&v), (16, 97, 8), "{stderr}");
-    assert_eq!(v["violations"][0]["name"], "NotSolved");
-    assert_eq!(v["violations"][0]["depth"], 7);
-
     // the compiled-in DieHard checks NotSolved too, so both stop on the same violation
     let (ok, v, _) = host(&["gen-cpu-dfid", "--lib", lib, "--max-depth", "9"]);
     let (want_ok, want, _) = host(&["gen-cpu-dfid", "--model", "trace_diehard", "--max-depth", "9"]);
@@ -119,30 +113,66 @@ fn c_model_runs_under_continue_and_dfid() {
 }
 
 /// A model library's start sets two registers before its one initial state, whose invariant
-/// reads the second: a version 11 table, whose effect numbers say nothing of Init's order, has
-/// every effect done before the first check, as version 12 has by placing both at Init's start.
-/// The second write's value reads the first, which the start sees as TLC does, though the
-/// runner keeps the writes to do in Init's order. With x stepping to 2, where Inv fails, the
-/// trace to it replays those writes before x = 0 and x = 1 are checked again
+/// reads the second. The second write's value reads the first, which the start sees as TLC
+/// does, though the runner keeps the writes to do in Init's order. With x stepping to 2, where
+/// Inv fails, the trace to it replays those writes before x = 0 and x = 1 are checked again
 #[test]
 fn startup_effects_run_before_the_first_check() {
-    for (version, defines) in [("v11", &["-DABI_V11"][..]), ("v12", &[][..])] {
-        let lib = build_from("runtime_start.c", &format!("runtime_start_{version}"), defines);
-        let lib = lib.to_str().unwrap();
-        for extra in [&[][..], &["--continue"][..]] {
-            let mut args = vec!["gen-cpu-bfs", "--lib", lib, "--threads", "1"];
-            args.extend_from_slice(extra);
-            let (ok, v, stderr) = host(&args);
-            assert!(ok, "{version} {extra:?}: {v} {stderr}");
-            assert_eq!(counts(&v), (1, 2, 1), "{version} {extra:?}: {v}");
-        }
+    let lib = build_from("runtime_start.c", "runtime_start", &[]);
+    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib.to_str().unwrap(), "--threads", "1"]);
+    assert!(ok, "{v} {stderr}");
+    assert_eq!(counts(&v), (1, 2, 1), "{v}");
 
-        let deep = build_from("runtime_start.c", &format!("runtime_start_{version}_two"), &[defines, &["-DWS_REACH_TWO"]].concat());
-        let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", deep.to_str().unwrap(), "--threads", "1"]);
-        assert!(!ok, "{version}: Inv fails at x = 2: {v}");
-        assert_eq!(v["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{version}: {v} {stderr}");
-        let xs: Vec<&Value> = v["trace"].as_array().unwrap_or_else(|| panic!("{version}: a trace: {v} {stderr}")).iter().map(|s| &s["vars"]["x"]).collect();
-        assert_eq!(xs, [0, 1, 2], "{version}: {v}");
+    let deep = build_from("runtime_start.c", "runtime_start_two", &["-DWS_REACH_TWO"]);
+    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", deep.to_str().unwrap(), "--threads", "1"]);
+    assert!(!ok, "Inv fails at x = 2: {v}");
+    assert_eq!(v["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{v} {stderr}");
+    let xs: Vec<&Value> = v["trace"].as_array().unwrap_or_else(|| panic!("a trace: {v} {stderr}")).iter().map(|s| &s["vars"]["x"]).collect();
+    assert_eq!(xs, [0, 1, 2], "{v}");
+}
+
+/// A library built before the ordered walk cannot say which failure TLC meets first, so the
+/// breadth-first search refuses it with no answer rather than find one it cannot place
+#[test]
+fn a_library_without_the_ordered_walk_is_refused() {
+    let old = build_from("runtime_start.c", "runtime_start_v11", &["-DABI_V11"]);
+    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", old.to_str().unwrap(), "--threads", "1"]);
+    assert!(!ok, "{v}");
+    assert!(stderr.contains("model ABI version 21"), "{stderr}");
+    assert!(v["distinct"].is_null() && v["violation"].is_null(), "{v}");
+}
+
+/// Filling the small jug raises TLC's error where the big one holds 4 gallons, the seventh
+/// state of the shortest way there. Every search stops on it, names the action and prints the
+/// behavior, whatever its threads and wherever it keeps its states
+#[test]
+fn an_error_in_next_prints_its_trace() {
+    let lib = build("diehard_raises", &["-DWS_RAISE"]);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("model_abi_raises");
+    std::fs::create_dir_all(&dir).unwrap();
+    let modes: [&[&str]; 4] = [
+        &["--threads", "1"],
+        &["--threads", "4"],
+        &["--threads", "4", "--compact", "1024"],
+        &["--threads", "4", "--compact", "16", "--spill", dir.to_str().unwrap(), "--spill-ram", "0"],
+    ];
+    let mut seen = None;
+    for mode in modes {
+        let (ok, v, stderr) = host(&[&["gen-cpu-bfs", "--lib", lib.to_str().unwrap()][..], mode].concat());
+        assert!(!ok, "{mode:?}: {v}");
+        assert!(stderr.contains("Error: Evaluating action FillSmallJug failed computing a successor of state 7.\nError: The behavior up to this point is:\n"), "{mode:?}: {stderr}");
+        assert_eq!(v["violation"], serde_json::json!({"kind": "evaluation error", "name": "FillSmallJug", "raised": "module", "site": 0, "stage": "next"}), "{mode:?}: {v}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{mode:?}: {v}");
+        assert_eq!(v["trace"][6]["vars"]["big"], 4, "{mode:?}: {v}");
+        let at = (v["stopped_bfs"].clone(), v["trace"].clone());
+        assert!(at.0["generated"].as_u64() > at.0["distinct"].as_u64(), "{mode:?}: {v}");
+        assert_eq!(*seen.get_or_insert_with(|| at.clone()), at, "{mode:?}");
+
+        // without a trace the stop still names the failure's kind and TLC's totals there
+        let (ok, v, _) = host(&[&["gen-cpu-bfs", "--no-trace", "--lib", lib.to_str().unwrap()][..], mode].concat());
+        assert!(!ok && v["trace"].is_null(), "{mode:?}: {v}");
+        assert_eq!(v["violation"]["raised"], "module", "{mode:?}: {v}");
+        assert_eq!(v["stopped_bfs"], at.0, "{mode:?}: {v}");
     }
 }
 
@@ -249,14 +279,16 @@ fn model_libraries_are_checked() {
 /// TLC finds (2 states generated, 1 distinct, depth 1), where the library lists the atoms the
 /// tableau reads and evaluates them alone (version 11). A version 10 library lists none, so
 /// its temporal checks under the VIEW are refused rather than read off the view's state,
-/// where the PROPERTY would fail; its safety checks and its liveness without a VIEW still run
+/// where the PROPERTY would fail; its liveness without a VIEW still runs
 #[test]
 fn view_liveness_needs_the_tableau_atoms_of_version_11() {
     let v11 = build_from("view_live.c", "view_live_v11", &[]);
-    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", v11.to_str().unwrap(), "--threads", "1"]);
-    assert!(ok, "{stderr}");
-    assert_eq!(v["status"], "ok", "{v}");
-    assert_eq!(counts(&v), (1, 2, 1), "{v}");
+    for (extra, status) in [(&[][..], serde_json::json!("ok")), (&["--skip-liveness"][..], Value::Null)] {
+        let (ok, v, stderr) = host(&[&["gen-cpu-bfs", "--lib", v11.to_str().unwrap(), "--threads", "1"][..], extra].concat());
+        assert!(ok, "{stderr}");
+        assert_eq!(v["status"], status, "{v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{v}");
+    }
 
     // version 11 with tableau atoms under a VIEW needs the callback that evaluates them alone
     let bare = build_from("view_live.c", "view_live_v11_bare", &["-DNO_TABLEAU_FN"]);
@@ -269,9 +301,6 @@ fn view_liveness_needs_the_tableau_atoms_of_version_11() {
     let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", v10, "--threads", "1"]);
     assert!(!ok, "{v}");
     assert!(stderr.contains("ABI version 11"), "{stderr}");
-    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", v10, "--threads", "1", "--skip-liveness"]);
-    assert!(ok, "{stderr}");
-    assert_eq!(counts(&v), (1, 2, 1), "{v}");
 
     // TLC on ViewAbiPlain.cfg: 2 states generated, 2 distinct, depth 2
     let plain = build_from("view_live.c", "view_live_v10_plain", &["-DABI_V10", "-DNO_VIEW"]);

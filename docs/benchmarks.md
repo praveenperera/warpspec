@@ -283,7 +283,7 @@ A time fails only outside the spread of the runs: neither median may lie in the 
 
 `cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries and lists the models that stopped running on the JIT.
 
-The `CLI benchmark` workflow runs the small case set on pull requests that touch the CPU search or its code generation, with a 1.5x time limit because shared runners are noisy. It reports and does not block.
+The `CLI benchmark` workflow runs the small case set on pull requests that touch the CPU search or its code generation, with a 1.5x time limit because shared runners are noisy. It fails the pull request when the gate does.
 
 ### Engine microbenchmarks
 

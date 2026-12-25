@@ -1,7 +1,11 @@
 //! Walk original builds, without admitting a single state to a visited set
 
-use super::{CheckMode, RowStop, failed_build, invariant_check, pruned_failure, violations};
-use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal, par_chunks_ordered};
+use std::num::NonZeroUsize;
+
+use super::CheckMode;
+use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal};
+use crate::search::pool::Pool;
+use crate::search::row::{EncodingOrigin, RowStop, failed_build, invariant_check, pruned_failure, violations};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::WalkStats;
@@ -165,7 +169,7 @@ fn behavior<P: Spec>(
                     BuildOutcome::Failed { fault, site } => {
                         Some(failed_build(fault, site, c.step.occurrence))
                     }
-                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE)),
+                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next)),
                 };
                 if let Some(stop) = stop {
                     let end = match stop {
@@ -173,7 +177,7 @@ fn behavior<P: Spec>(
                             predicate: Predicate::EncodingOverflow {},
                             ..
                         }))
-                        | RowStop::Encoding(_) => {
+                        | RowStop::Encoding { .. } => {
                             End::Declined("walk exceeds the compiled encoding")
                         }
                         // the replay of a walk supplies no class
@@ -229,8 +233,11 @@ fn behavior<P: Spec>(
     Ok((generated, End::Done { depth: path.steps.len() as u64 }))
 }
 
+/// Walks each worker takes at a time, so that one long walk leaves the others something to do
+const WALKS: u64 = 4;
+
 /// Consume workers' results in behavior order, including only the first failing prefix
-pub(super) fn search<P: Spec>(
+pub(crate) fn search<P: Spec>(
     w: &WalkRequest,
     mode: CheckMode,
     deadlock: bool,
@@ -251,14 +258,14 @@ pub(super) fn search<P: Spec>(
     } else {
         (w.workers.get() as usize).min(std::thread::available_parallelism().map_or(1, usize::from))
     };
+    let each = if workers == 1 { 1 } else { workers as u64 * WALKS };
     crate::progress::simulated(initial, 0);
+    std::thread::scope(|scope| {
+    let mut pool = Pool::start(scope, NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN));
     while start < end {
-        let limit = end.min(start.saturating_add(workers as u64));
-        let ids: Vec<_> = (start..limit).collect();
+        let limit = end.min(start.saturating_add(each));
         let before = (stats.generated, stats.completed_walks);
-        let results = par_chunks_ordered(&[ids], 1, workers, |_: &mut (), _, chunk| {
-            behavior::<P>(chunk[0], w, mode, deadlock)
-        });
+        let results = pool.map(workers, (limit - start) as usize, &|_, i| behavior::<P>(start + i as u64, w, mode, deadlock));
         for result in results {
             let (count, end) = result?;
             stats.generated = stats
@@ -284,4 +291,5 @@ pub(super) fn search<P: Spec>(
         stats,
         end: WalkEnd::Completed,
     }))
+    })
 }

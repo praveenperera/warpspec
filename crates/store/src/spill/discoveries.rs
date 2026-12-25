@@ -5,18 +5,21 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use eyre::{Result, eyre};
+use eyre::{Result, ensure, eyre};
 
 use super::pio::FileExt;
-use super::{Config, FENCE, MIN_PIECE, Store, as_bytes, as_bytes_mut};
+use super::{Config, MIN_PIECE, Store, as_bytes, as_bytes_mut};
 use crate::fp::Fp128;
 
 /// A key and its discovery number
-type Entry = (Fp128, u64);
+pub type Entry = (Fp128, u64);
 const WORDS: usize = 3;
 const BYTES: u64 = WORDS as u64 * 8;
 /// Bytes a buffered entry takes with its share of a tree node
 const BUFFERED: u64 = 48;
+/// Entries from one fence key to the next, which a look-up reads. Look-ups are the most of what
+/// a search past its budget does, so a block is no larger than a few pages
+const FENCE: usize = 128;
 /// Entries a merge reads or writes at once
 const BLOCK: u64 = 1 << 14;
 
@@ -28,6 +31,8 @@ enum Place {
 
 /// Entries in ascending order of their keys, no two of which are equal in any run
 struct Run {
+    /// Tells its blocks apart from those of a run merged away
+    serial: u64,
     len: u64,
     at: Place,
 }
@@ -55,19 +60,25 @@ impl Run {
         Ok(())
     }
 
-    fn find(&self, key: Fp128, words: &mut Vec<u64>, block: &mut Vec<Entry>) -> Result<Option<u64>> {
-        let entries = match &self.at {
-            Place::Ram(entries) => entries.as_slice(),
-            Place::File { fence, .. } => {
-                let Some(at) = fence.partition_point(|first| *first <= key).checked_sub(1) else {
-                    return Ok(None);
-                };
-                let from = (at * FENCE) as u64;
-                self.read(from, (self.len - from).min(FENCE as u64) as usize, words, block)?;
-                block.as_slice()
-            }
+    fn find(&self, key: Fp128, scratch: &mut FindScratch) -> Result<Option<u64>> {
+        let (file, fence) = match &self.at {
+            Place::Ram(entries) => return Ok(entries.binary_search_by_key(&key, |e| e.0).ok().map(|i| entries[i].1)),
+            Place::File { file, fence } => (file, fence),
         };
-        Ok(entries.binary_search_by_key(&key, |e| e.0).ok().map(|i| entries[i].1))
+        let Some(at) = fence.partition_point(|first| *first <= key).checked_sub(1) else {
+            return Ok(None);
+        };
+        let block = Some((self.serial, at));
+        if scratch.block != block {
+            // a read that fails leaves no block
+            scratch.block = None;
+            let from = (at * FENCE) as u64;
+            scratch.words.resize((self.len - from).min(FENCE as u64) as usize * WORDS, 0);
+            file.read_exact_at(as_bytes_mut(&mut scratch.words), from * BYTES)?;
+            scratch.block = block;
+        }
+        let entries = scratch.words.as_chunks::<WORDS>().0;
+        Ok(entries.binary_search_by_key(&key, |&[lo, hi, _]| Fp128 { lo, hi }).ok().map(|i| entries[i][2]))
     }
 }
 
@@ -98,6 +109,14 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The block of entries one thread read last while it looks keys up
+#[derive(Default)]
+pub struct FindScratch {
+    words: Vec<u64>,
+    /// Which run's block `words` holds
+    block: Option<(u64, usize)>,
+}
+
 /// Discovery numbers by key, in runs of which the newest and smallest are looked up first
 pub struct DiscoveryRuns {
     // files close before the store removes its directory
@@ -106,8 +125,8 @@ pub struct DiscoveryRuns {
     pending: BTreeMap<Fp128, u64>,
     /// Entries `pending` holds before it becomes a run
     buffered: usize,
-    words: Vec<u64>,
-    block: Vec<Entry>,
+    /// Runs made so far
+    serial: u64,
 }
 
 impl DiscoveryRuns {
@@ -121,8 +140,7 @@ impl DiscoveryRuns {
             store: Store::new(&runs, 1)?,
             pending: BTreeMap::new(),
             buffered: buffered as usize,
-            words: Vec::new(),
-            block: Vec::new(),
+            serial: 0,
         })
     }
 
@@ -131,26 +149,48 @@ impl DiscoveryRuns {
         (self.store.stats.flushes, self.store.stats.file_runs)
     }
 
-    /// The discovery `key` stands for
-    pub fn find(&mut self, key: Fp128) -> Result<Option<u64>> {
+    /// The discovery `key` stands for. Threads may look keys up at the same time, each with
+    /// its own scratch
+    pub fn find(&self, key: Fp128, scratch: &mut FindScratch) -> Result<Option<u64>> {
         if let Some(&id) = self.pending.get(&key) {
             return Ok(Some(id));
         }
         for run in self.runs.iter().rev() {
-            if let Some(id) = run.find(key, &mut self.words, &mut self.block)? {
+            if let Some(id) = run.find(key, scratch)? {
                 return Ok(Some(id));
             }
         }
         Ok(None)
     }
 
-    /// The discovery `key` stands for, or None where it is new and now stands for `next`
-    pub fn admit(&mut self, key: Fp128, next: u64) -> Result<Option<u64>> {
-        let known = self.find(key)?;
-        if known.is_none() {
-            self.insert(key, next)?;
+    /// Tells `each` the discovery of every one of `keys` the index holds, by its place among
+    /// them. They ascend, so each block of a run is read once however many of them it holds.
+    /// Threads may look keys up at the same time
+    pub fn find_sorted(&self, keys: &[Fp128], scratch: &mut FindScratch, mut each: impl FnMut(usize, u64)) -> Result<()> {
+        ensure!(keys.is_sorted(), "keys looked up out of order");
+        let mut left: Vec<usize> = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            match self.pending.get(key) {
+                Some(&id) => each(i, id),
+                None => left.push(i),
+            }
         }
-        Ok(known)
+        // the oldest run is the largest, so it leaves the fewest to look up in the others
+        for run in &self.runs {
+            let mut kept = 0;
+            for at in 0..left.len() {
+                let i = left[at];
+                match run.find(keys[i], scratch)? {
+                    Some(id) => each(i, id),
+                    None => {
+                        left[kept] = i;
+                        kept += 1;
+                    }
+                }
+            }
+            left.truncate(kept);
+        }
+        Ok(())
     }
 
     /// Add `key`, which the index does not hold
@@ -162,9 +202,31 @@ impl DiscoveryRuns {
         Ok(())
     }
 
+    /// Add `entries`, which ascend by key and none of which the index holds. They become one
+    /// run with those buffered where the buffer has no room for them
+    pub fn add_run(&mut self, entries: Vec<Entry>) -> Result<()> {
+        ensure!(entries.is_sorted_by(|a, b| a.0 < b.0), "a run whose keys do not ascend");
+        if self.pending.len() + entries.len() <= self.buffered {
+            self.pending.extend(entries);
+            return Ok(());
+        }
+        let mut buffered = std::mem::take(&mut self.pending).into_iter().peekable();
+        let mut added = entries.into_iter().peekable();
+        let len = buffered.len() + added.len();
+        self.write_run(len, std::iter::from_fn(|| match (buffered.peek(), added.peek()) {
+            (Some(a), Some(b)) if a.0 < b.0 => buffered.next(),
+            (Some(_), None) => buffered.next(),
+            _ => added.next(),
+        }))
+    }
+
     fn flush(&mut self) -> Result<()> {
         let entries = std::mem::take(&mut self.pending);
-        let mut writer = self.writer(entries.len() as u64)?;
+        self.write_run(entries.len(), entries)
+    }
+
+    fn write_run(&mut self, len: usize, entries: impl IntoIterator<Item = Entry>) -> Result<()> {
+        let mut writer = self.writer(len as u64)?;
         for entry in entries {
             writer.push(entry)?;
         }
@@ -222,13 +284,15 @@ impl DiscoveryRuns {
     }
 
     fn finish(&mut self, writer: Writer) -> Result<Run> {
+        self.serial += 1;
+        let serial = self.serial;
         Ok(match writer {
-            Writer::Ram(entries) => Run { len: entries.len() as u64, at: Place::Ram(entries) },
+            Writer::Ram(entries) => Run { serial, len: entries.len() as u64, at: Place::Ram(entries) },
             Writer::File { file, mut out, fence, len } => {
                 out.flush()?;
                 self.store.stats.file_runs += 1;
                 self.store.stats.bytes_written += len * BYTES;
-                Run { len, at: Place::File { file, fence } }
+                Run { serial, len, at: Place::File { file, fence } }
             }
         })
     }
@@ -261,30 +325,90 @@ impl Writer {
 mod tests {
     use super::*;
 
+    /// The index's entry for `key`, added as `next` where it is new
+    fn admit(runs: &mut DiscoveryRuns, key: Fp128, next: u64) -> Option<u64> {
+        let known = runs.find(key, &mut FindScratch::default()).unwrap();
+        if known.is_none() {
+            runs.insert(key, next).unwrap();
+        }
+        known
+    }
+
     #[test]
     fn wide_keys_keep_their_original_ids_across_merges() {
         // three low words, so only the high words tell most keys apart
         let key = |id: u64| Fp128 { lo: id % 3 + 1, hi: id.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 };
         const N: u64 = 20_000;
-        for ram in [0, 1 << 20, 1 << 30] {
-            let dir = std::env::temp_dir().join(format!("warpspec-discoveries-{ram}-{}", std::process::id()));
+        for (ram, batch, files) in [
+            (0, 1, true),
+            (1 << 20, 1, false),
+            (1 << 30, 1, false),
+            (0, 700, true),
+            (1_500_000, 700, false),
+            // the last merge holds both of its runs and what it makes of them
+            (1 << 20, 700, true),
+            (1 << 20, 5_000, true),
+            (1 << 30, 700, false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("warpspec-discoveries-{ram}-{batch}-{}", std::process::id()));
             let mut runs = DiscoveryRuns::new(&Config { dir: dir.clone(), ram }).unwrap();
-            for id in 0..N {
-                assert_eq!(runs.admit(key(id * 2), id).unwrap(), None);
-                assert_eq!(runs.admit(key(id * 2), N).unwrap(), Some(id));
+            if batch == 1 {
+                for id in 0..N {
+                    assert_eq!(admit(&mut runs, key(id * 2), id), None);
+                    assert_eq!(admit(&mut runs, key(id * 2), N), Some(id));
+                }
+            } else {
+                // batches beside single entries, as a search adds them
+                for from in (0..N).step_by(batch) {
+                    runs.insert(key(from * 2), from).unwrap();
+                    let mut entries: Vec<_> = (from + 1..N.min(from + batch as u64)).map(|id| (key(id * 2), id)).collect();
+                    entries.sort_unstable();
+                    runs.add_run(entries).unwrap();
+                }
             }
             let (flushes, file_runs) = runs.run_counts();
             assert_eq!(flushes > 0, ram < 1 << 30);
-            assert_eq!(file_runs > 0, ram == 0);
-            for id in (0..N).rev() {
-                assert_eq!(runs.find(key(id * 2)).unwrap(), Some(id));
-                assert_eq!(runs.find(key(id * 2 + 1)).unwrap(), None);
-            }
+            assert_eq!(file_runs > 0, files);
+            std::thread::scope(|scope| {
+                for first in 0..2 {
+                    let runs = &runs;
+                    scope.spawn(move || {
+                        let mut scratch = FindScratch::default();
+                        for id in (first..N).step_by(2) {
+                            assert_eq!(runs.find(key(id * 2), &mut scratch).unwrap(), Some(id));
+                            assert_eq!(runs.find(key(id * 2 + 1), &mut scratch).unwrap(), None);
+                        }
+                        // every key held beside one that is not
+                        let mut ids: Vec<u64> = (first..2 * N).step_by(2).flat_map(|id| [id, id + 1]).collect();
+                        ids.sort_unstable_by_key(|&id| key(id));
+                        ids.dedup();
+                        let keys: Vec<_> = ids.iter().map(|&id| key(id)).collect();
+                        let mut found = vec![None; ids.len()];
+                        runs.find_sorted(&keys, &mut scratch, |i, id| assert_eq!(found[i].replace(id), None)).unwrap();
+                        for (id, found) in ids.into_iter().zip(found) {
+                            assert_eq!(found, (id % 2 == 0 && id < 2 * N).then_some(id / 2));
+                        }
+                    });
+                }
+            });
             let held: u64 = runs.runs.iter().map(Run::bytes).sum();
             assert_eq!(runs.store.used, held);
             drop(runs);
             assert_eq!(dir.read_dir().unwrap().count(), 0);
             std::fs::remove_dir(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_batch_out_of_order_is_refused() {
+        let dir = std::env::temp_dir().join(format!("warpspec-discoveries-order-{}", std::process::id()));
+        let mut runs = DiscoveryRuns::new(&Config { dir: dir.clone(), ram: 0 }).unwrap();
+        let key = |lo| Fp128 { lo, hi: 0 };
+        for entries in [vec![(key(2), 0), (key(1), 1)], vec![(key(1), 0), (key(1), 1)]] {
+            assert!(runs.add_run(entries).is_err());
+        }
+        assert!(runs.find_sorted(&[key(2), key(1)], &mut FindScratch::default(), |_, _| ()).is_err());
+        drop(runs);
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -32,6 +32,16 @@ static uint32_t traced(void *ctx, const uint64_t *x, ws_emit_traced emit, void *
     return 0;
 }
 
+static uint32_t ordered(void *ctx, const uint64_t *x, ws_emit_build emit, void *user) {
+    (void)ctx;
+    const uint64_t y = 1;
+    if (*x != 0) {
+        return 0;
+    }
+    emit(user, 0, 1, 0, 0, UINT64_MAX, NULL, 0, &y);
+    return 1;
+}
+
 static uint32_t inv(void *ctx, const uint64_t *x) {
     (void)ctx;
     (void)x;
@@ -116,6 +126,8 @@ static const ws_model_meta meta = {
     .liveness = &live,
 };
 
+static const uint32_t action_ids[] = {0};
+
 static const ws_model_vtable table = {
 #ifdef ABI_V10
     .abi_version = 10,
@@ -131,6 +143,8 @@ static const ws_model_vtable table = {
     .decode_var = decode,
     .live_state = live_state,
     .live_step = live_step,
+    .tlc_action_ids = {action_ids, 1},
+    .traced_ordered = ordered,
 #ifndef NO_TABLEAU_FN
     .live_tableau = live_tableau,
 #endif

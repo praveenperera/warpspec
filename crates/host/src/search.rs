@@ -1,0 +1,300 @@
+//! The search every CPU run goes through: parallel inside, one worker outside
+//!
+//! TLC with one worker finds states in a fixed order: by parent, then by place among that
+//! parent's successors. Workers generate and check many parents at once, and each state goes to
+//! the lowest place that found it, so no answer depends on how many workers there are or which
+//! one was faster. The parallel code reports no failure: it settles the rows before the first
+//! that may fail, which [`row`] then decides as one worker would have
+
+mod claims;
+mod direct;
+mod evidence;
+mod frontier;
+mod init;
+mod ordered;
+pub(crate) mod pool;
+mod route;
+pub(crate) mod row;
+mod span;
+mod visited;
+
+use std::num::NonZeroUsize;
+
+use color_eyre::eyre::{Result, eyre};
+use warpspec_abi::check_order::{CheckMode, InitBatch};
+use warpspec_abi::search_counts::{InitPrefix, WalkStats};
+use warpspec_abi::wire::claim::{History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
+use warpspec_abi::wire::{LivenessStats, VisitedIndex};
+
+pub(crate) use frontier::Discovered;
+pub(crate) use route::RouteRefusal;
+pub(crate) use row::EncodingOrigin;
+pub(crate) use span::Sizes;
+pub(crate) use visited::{Numbering, Visited};
+
+use crate::Storage;
+use crate::check_order::walk;
+use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
+use crate::init_order::claim_progress;
+use crate::liveness::claim::Recorder;
+use evidence::refused;
+use pool::Pool;
+use route::Route;
+use row::{Rows, numbered};
+use visited::{Admitted, IndexStop};
+
+/// What a search discovered, in the order one worker finds it, and what it used
+pub(crate) struct Discoveries<P: Spec> {
+    /// The store the visited keys ended in
+    pub(crate) index: Option<VisitedIndex>,
+    /// What the liveness pass used, where the search recorded a graph for one
+    pub(crate) liveness: Option<LivenessStats>,
+    /// The search's checkpoints: those the caller opened, else those of the request's claim
+    pub(crate) checkpoint: Option<crate::checkpoint::Session>,
+    /// What left the compiled encoding when the search ended with `Stop::Encoding`
+    pub(crate) encoding: Option<EncodingOrigin>,
+    pub(crate) tally: Tally,
+    states: Discovered<P>,
+}
+
+/// Whether Init's passing pruned states must appear in the claim history
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitEvidence {
+    /// Every Init occurrence must be carried in the claim
+    Strict,
+    /// Passing pruned initial states omitted from the model's tables may be represented as
+    /// pruned placeholders, for runners that do not emit a claim history
+    AllowOmittedPruned,
+}
+
+/// What a breadth-first search counts beside TLC's totals
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Tally {
+    /// Distinct initial states
+    pub(crate) roots: u64,
+    /// Initial states and successors the constraints kept
+    pub(crate) kept: u64,
+    /// States of the widest level
+    pub(crate) widest: u64,
+}
+
+impl Tally {
+    fn keep(&mut self, more: u64) -> Result<()> {
+        self.kept = self.kept.checked_add(more).ok_or_else(|| eyre!("generated count overflow"))?;
+        Ok(())
+    }
+}
+
+/// Which of the model's PROPERTIES a search checks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Properties {
+    Checked,
+    /// None of them, for the safety search of a model that has some
+    Skipped,
+}
+
+impl Properties {
+    fn of<P: Spec>(self) -> &'static LiveMeta {
+        static NONE: LiveMeta = LiveMeta {
+            on: false,
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: &[],
+            fair: &[],
+            init: &[],
+            action: &[],
+            checks: &[],
+            tableau: None,
+            solutions: &[],
+            safety_sinks: &[],
+        };
+        match self {
+            Self::Checked => &P::meta().live,
+            Self::Skipped => &NONE,
+        }
+    }
+}
+
+impl<P: Spec> Discoveries<P> {
+    pub(crate) fn new(storage: &Storage) -> Result<Self> {
+        Ok(Self {
+            states: Discovered::new(storage.state_spill().as_ref())?,
+            index: None,
+            liveness: None,
+            checkpoint: None,
+            encoding: None,
+            tally: Tally::default(),
+        })
+    }
+
+    pub(crate) fn into_words(self) -> Result<Vec<Vec<u64>>> {
+        (0..self.states.len()).map(|id| self.states.words(id)).collect()
+    }
+
+    fn admit(&mut self, table: &mut Visited, mode: CheckMode, state: P::St) -> Result<Admitted, IndexStop> {
+        let admitted = table.admit::<P>(&self.states, &state)?;
+        match admitted {
+            // TLC's random depth-first order picks which state stands for a merged class,
+            // so no verdict of this search's own representative is TLC's
+            Admitted::Repeat(discovery) if mode == CheckMode::Dfid && P::meta().view => {
+                let discovery = numbered(discovery)?;
+                if self.states.words(discovery as usize)? != state.as_ref()[..P::words()] {
+                    return Err(IndexStop::MergedView);
+                }
+            }
+            Admitted::Repeat(_) => {}
+            Admitted::New => self.states.push(&state)?,
+        }
+        Ok(admitted)
+    }
+}
+
+fn is_walk(request: &Request) -> bool {
+    matches!(request.search, Search::Generate(_) | Search::Simulate(_))
+}
+
+/// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
+/// depends on the workers `storage` asks for
+pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
+    run_sized(seen, request, storage, Properties::Checked, InitEvidence::Strict, None)
+}
+
+/// [`run`] checking `properties`, with Init evidence as `evidence` asks and the spans of a
+/// parallel search sized as `sizes` says
+pub(crate) fn run_sized<P: Spec>(
+    seen: &mut Discoveries<P>,
+    request: &Request,
+    storage: &Storage,
+    properties: Properties,
+    evidence: InitEvidence,
+    sizes: Option<Sizes>,
+) -> Result<SearchExit> {
+    seen.encoding = None;
+    let route = Route::of::<P>(request, storage);
+    let numbering =
+        if request.liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+    let mut table = match Visited::new::<P>(storage, numbering) {
+        Ok(table) => table,
+        Err(e) => return evidence::internal(e),
+    };
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes)?;
+    seen.index = Some(table.summary());
+    Ok(exit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin<P: Spec>(
+    seen: &mut Discoveries<P>,
+    table: &mut Visited,
+    request: &Request,
+    storage: &Storage,
+    checked: &'static LiveMeta,
+    evidence: InitEvidence,
+    route: Option<Route>,
+    sizes: Option<Sizes>,
+) -> Result<SearchExit> {
+    let mode = request.search.mode();
+    let meta = P::meta();
+    if seen.checkpoint.is_none() {
+        seen.checkpoint = crate::checkpoint::Session::claim::<P>(&storage.checkpoint, request)?;
+    }
+    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
+    // recovery installs the saved arena first. A fresh run seeds here, before Init
+    if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
+        return Err(eyre!("cannot initialize the model arena: {why}"));
+    }
+    if request.liveness != checked.checks_temporal() {
+        return Err(eyre!("the request and the model disagree about temporal checks"));
+    }
+    if checked.on
+        && let Some(why) = unchecked_properties(request, storage)
+    {
+        return Ok(refusal(why, Progress::BeforeInit));
+    }
+    let mut live = match request.liveness.then(|| storage.live_spill().and_then(|s| Recorder::<P>::new(&s))) {
+        None => None,
+        Some(Ok(recorder)) => Some(recorder),
+        Some(Err(e)) => return refused(e),
+    };
+    let batch = mode.init_batch() == InitBatch::Whole;
+    if batch && meta.init_error.is_some() {
+        return Ok(refusal("incomplete Init batch", Progress::Unavailable));
+    }
+    let max_set_size = match request.search {
+        Search::Dfid { max_set_size, .. } => Some(max_set_size.get()),
+        Search::Bfs | Search::Continue | Search::Simulate(_) | Search::Generate(_) => None,
+    };
+    if max_set_size.is_some_and(|most| meta.init_generated > most) {
+        return Ok(refusal("depth-first initial states exceed max-set-size", Progress::Unavailable));
+    }
+    rt_begin::<P>(1, if batch { InitEffects::InitFirst } else { InitEffects::InOrder })?;
+    let mut rows = Rows {
+        mode,
+        deadlock: request.deadlock,
+        properties: checked,
+        liveness: request.liveness,
+        max_set_size,
+        listed: route.is_some_and(Route::lists_rows),
+        events: Vec::new(),
+        bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
+    };
+    let mut history = History { roots: vec![], rows: vec![] };
+    if let Some(exit) = init::admit(seen, table, request, evidence, &mut rows, live.as_mut(), &mut history.roots)? {
+        return Ok(exit);
+    }
+    if meta.runtime.is_some() {
+        crate::rt::start_rest();
+        crate::rt::started();
+    }
+    if let Some(recorder) = &mut live {
+        recorder.start()?;
+    }
+    let walks = is_walk(request);
+    if batch && walks && meta.init_generated == 0 {
+        let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
+        return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
+    }
+    if let Search::Simulate(w) | Search::Generate(w) = &request.search
+        && meta.runtime.is_none()
+        && checked.action.is_empty()
+        && meta.init_error.is_none()
+        && meta.init_generated == P::init().len() as u64
+    {
+        return walk::search::<P>(w, mode, request.deadlock);
+    }
+    let progress = claim_progress::<P>(mode, history.roots.len() as u64, seen.states.len());
+    let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == history.roots.len() as u64) else {
+        return Ok(refusal("missing search evidence after Init", progress));
+    };
+    let kept_roots = history.roots.iter().filter(|c| c.admission.kept()).count() as u64;
+    seen.tally = Tally { roots: seen.states.len() as u64, kept: kept_roots, widest: seen.states.len() as u64 };
+    let prefix = InitPrefix { emitted: meta.init_generated, inserted: seen.states.len() as u64 };
+    let workers = match route {
+        Route::Parallel(_) | Route::Ordered { ahead: Some(_), .. } => storage.workers.unwrap_or(NonZeroUsize::MIN),
+        Route::Ordered { ahead: None, .. } => NonZeroUsize::MIN,
+    };
+    std::thread::scope(|scope| {
+        let mut pool = Pool::start(scope, workers);
+        let search = ordered::Search { seen, table, request, storage, rows, live, history, prefix };
+        search.run(&mut pool, route, resume, sizes)
+    })
+}
+
+/// Why this search cannot check the model's PROPERTIES
+fn unchecked_properties(request: &Request, storage: &Storage) -> Option<&'static str> {
+    match request.search {
+        Search::Continue => Some("PROPERTIES under --continue"),
+        Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),
+        Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
+        // a recovered search would hold no graph of the levels before it
+        Search::Bfs if request.liveness && storage.checkpoint.active() => {
+            Some("temporal PROPERTIES of a checkpointed search")
+        }
+        Search::Bfs | Search::Dfid { .. } => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(all(test, warpspec_repo_models))]
+mod tests;

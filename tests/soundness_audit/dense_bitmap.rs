@@ -96,9 +96,9 @@ fn args(threads: &str, dense: bool, extra: &[&str]) -> Vec<String> {
     a
 }
 
-/// The runner's description of its visited set, which only a passing report carries
+/// The kind of visited set the runner kept, which only a passing report carries
 fn visited(v: &Value) -> &Value {
-    &v["runner"]["extra"]
+    &v["runner"]["index"]["kind"]
 }
 
 #[test]
@@ -145,19 +145,8 @@ fn a_dense_bitmap_counts_tlcs_states_and_only_an_auto_sized_table_becomes_one() 
         let (code, v) = check(&tla, &cfg, backend, &args(threads, dense, &[]));
         // TLC: 279 distinct, 534 generated, depth 44
         let v = assert_report(&at, code, v, &Tlc::Passed((279, 534, 44)));
-        let extra = visited(&v);
-        assert_eq!(extra["dense"].is_object(), dense, "{at}: {v}");
-        assert_eq!(extra["slots"].is_u64(), !dense, "{at}: {v}");
-        if dense {
-            // the packed word's used bits, which the generator counts from each variable's type
-            let bits = extra["dense"]["bits"].as_u64().expect("bits");
-            assert!((9..=28).contains(&bits), "{at}: {v}");
-            assert_eq!(
-                extra["dense"]["bytes"],
-                (1u64 << bits).div_ceil(64) * 8,
-                "{at}: {v}"
-            );
-        }
+        let kind = if dense { "bitmap" } else { "narrow" };
+        assert_eq!(visited(&v), kind, "{at}: {v}");
         // a fixed table is the user's capacity, so it stays a table that may fill
         let (code, v) = check(
             &tla,
@@ -166,7 +155,7 @@ fn a_dense_bitmap_counts_tlcs_states_and_only_an_auto_sized_table_becomes_one() 
             &args(threads, dense, &["--slots", "4096"]),
         );
         let v = assert_report(&at, code, v, &Tlc::Passed((279, 534, 44)));
-        assert!(visited(&v)["dense"].is_null(), "{at} --slots: {v}");
+        assert_eq!(visited(&v), "narrow", "{at} --slots: {v}");
         let (code, v) = check(
             &tla,
             &cfg,

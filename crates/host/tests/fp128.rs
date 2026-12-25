@@ -16,13 +16,12 @@ fn stderr(o: &Output) -> String {
 }
 
 /// The run's JSON line without what a run measures rather than finds: its timings, its peak
-/// memory, the packed frontier's peak (sampled between passes, so it varies with the workers'
-/// timing), the liveness arrays' bytes and the memory budget, half of what is available
+/// memory, the liveness arrays' bytes and the memory budget, half of what is available
 fn found(o: &Output) -> Value {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(m) => {
-                m.retain(|k, _| !(k == "seconds" || k.ends_with("_s") || k.ends_with("per_s") || k == "peak_rss" || k == "frontier_peak_bytes" || k == "array_bytes" || k == "ram_budget"));
+                m.retain(|k, _| !(k == "seconds" || k.ends_with("_s") || k.ends_with("per_s") || k == "peak_rss" || k == "array_bytes" || k == "ram_budget"));
                 m.values_mut().for_each(strip);
             }
             Value::Array(xs) => xs.iter_mut().for_each(strip),
@@ -33,12 +32,6 @@ fn found(o: &Output) -> Value {
     let mut v: Value = out.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or_else(|| panic!("no JSON on stdout: {out}\nstderr: {}", stderr(o)));
     strip(&mut v);
     v
-}
-
-/// The run's stderr without the growth reports of an auto-sized table, whose state counts
-/// depend on how far the workers got into a level, and whose sizes double under `--fp128`
-fn trace_text(o: &Output) -> String {
-    stderr(o).lines().filter(|l| !l.starts_with("fingerprint table grown to ")).map(|l| format!("{l}\n")).collect()
 }
 
 fn counts(v: &Value) -> (u64, u64, u64) {
@@ -54,20 +47,23 @@ fn fresh(name: &str) -> PathBuf {
 }
 
 /// `gen-cpu-bfs --model model` with `extra`, keyed on 64 bits and then on 128: both must exit
-/// with `code` and print the same JSON and the same trace on stderr; returns the JSON. The
-/// 64-bit run keeps its table too (`--no-dense-bitmap`), as a 128-bit run always does, so the
-/// two report the same visited set
+/// with `code` and print the same JSON, but for the index each kept, and the same trace on
+/// stderr; returns the JSON
 fn same(model: &str, extra: &[&str], code: i32) -> Value {
     let mut args = vec!["gen-cpu-bfs", "--model", model, "--threads", "4"];
     args.extend_from_slice(extra);
-    let plain = host(&[&args[..], &["--no-dense-bitmap"]].concat());
+    let plain = host(&args);
     args.push("--fp128");
     let wide = host(&args);
     assert_eq!(plain.status.code(), Some(code), "{model} {extra:?}: {}", stderr(&plain));
     assert_eq!(wide.status.code(), Some(code), "{model} {extra:?} --fp128: {}", stderr(&wide));
-    let v = found(&plain);
-    assert_eq!(found(&wide), v, "{model} {extra:?}");
-    assert_eq!(trace_text(&wide), trace_text(&plain), "{model} {extra:?}");
+    let (mut v, mut w) = (found(&plain), found(&wide));
+    if let (Some(a), Some(b)) = (v["extra"].as_object_mut().and_then(|x| x.remove("index")), w["extra"].as_object_mut().and_then(|x| x.remove("index"))) {
+        assert_eq!(b["kind"], "wide", "{model} {extra:?}");
+        assert_ne!(a["kind"], "wide", "{model} {extra:?}");
+    }
+    assert_eq!(w, v, "{model} {extra:?}");
+    assert_eq!(stderr(&wide), stderr(&plain), "{model} {extra:?}");
     v
 }
 
@@ -76,10 +72,10 @@ fn wide_keys_match_the_plain_search_on_the_committed_models() {
     // TLC v1.8.0: results/tlc/lm-c6-w24.log and ewd998big-n2-w8.log
     assert_eq!(counts(&same("lm_c6", &["--skip-liveness"], 0)), (724_274, 2_729_079, 61));
     assert_eq!(counts(&same("ewd998big_n2", &["--skip-liveness"], 0)), (16_354, 83_308, 35));
-    // a fixed table of 128-bit slots holds what one of 64-bit slots does
+    // a limit counts states, whatever their keys' width
     assert_eq!(counts(&same("ewd998big_n2", &["--skip-liveness", "--slots", "65536"], 0)), (16_354, 83_308, 35));
-    // invariant violations, a deadlock and a CONSTRAINT's pruned states, with their traces
-    for model in ["trace_diehard", "trace_hanoi", "trace_deadlock", "trace_pruned", "pruned_kept_trace", "trace_samelevel"] {
+    // invariant violations and a deadlock, with their traces
+    for model in ["trace_diehard", "trace_hanoi", "trace_deadlock", "trace_samelevel"] {
         let v = same(model, &[], 1);
         assert!(v["trace"].as_array().is_some_and(|t| !t.is_empty()), "{model}: {v}");
     }
@@ -110,12 +106,12 @@ fn wide_keys_match_the_plain_search_on_the_committed_models() {
             }
         }
         assert_eq!(b, a, "{model}");
-        assert_eq!(trace_text(&spilled), trace_text(&mem), "{model}");
+        assert_eq!(stderr(&spilled), stderr(&mem), "{model}");
     }
 }
 
-/// A one-word model whose word is its own key searches with a dense bitmap on 64 bits, whose
-/// bits stand for 64-bit keys, so `--fp128` keeps its table and must still end the same way
+/// A one-word model whose word is its own key searches with a dense bitmap on 64 bits, where
+/// `--fp128` keeps a table and must still end the same way
 #[test]
 fn wide_keys_keep_the_table_where_64_bits_go_dense() {
     let run = |model: &str, extra: &[&str]| {
@@ -127,10 +123,8 @@ fn wide_keys_keep_the_table_where_64_bits_go_dense() {
     assert_eq!(dense.status.code(), Some(0), "{}", stderr(&dense));
     assert_eq!(wide.status.code(), Some(0), "--fp128: {}", stderr(&wide));
     let (d, w) = (found(&dense), found(&wide));
-    assert!(d["extra"]["dense"]["bits"].as_u64().is_some_and(|b| b > 0), "{d}");
-    assert!(d["extra"].get("slots").is_none(), "{d}");
-    assert!(w["extra"].get("dense").is_none(), "--fp128: {w}");
-    assert!(w["extra"]["slots"].as_u64().is_some_and(|s| s > 0), "--fp128: {w}");
+    assert_eq!(d["extra"]["index"]["kind"], "bitmap", "{d}");
+    assert_eq!(w["extra"]["index"]["kind"], "wide", "--fp128: {w}");
     // TLC v1.8.0: results/tlc/ewd998big-n2-w8.log
     assert_eq!(counts(&d), (16_354, 83_308, 35));
     assert_eq!(counts(&w), (16_354, 83_308, 35));
@@ -142,20 +136,17 @@ fn wide_keys_keep_the_table_where_64_bits_go_dense() {
     assert_eq!(v["violation"]["name"], "NotSolved", "{v}");
     assert_eq!(v["stopped_bfs"]["distinct"], 14, "{v}");
     assert_eq!(found(&wide), v);
-    assert_eq!(trace_text(&wide), trace_text(&dense));
+    assert_eq!(stderr(&wide), stderr(&dense));
 }
 
 #[test]
-fn wide_keys_match_the_plain_search_under_continue_and_dfid() {
-    for (model, extra) in [("trace_twoinv", &["--continue"][..]), ("trace_diehard", &["--continue"]), ("lm_c6", &["--continue", "--skip-liveness"])] {
-        same(model, extra, host(&[&["gen-cpu-bfs", "--model", model, "--threads", "4"][..], extra].concat()).status.code().unwrap());
-    }
+fn wide_keys_match_the_plain_search_under_dfid() {
     for model in ["trace_diehard", "trace_deadlock"] {
         let plain = host(&["gen-cpu-dfid", "--model", model, "--max-depth", "10"]);
         let wide = host(&["gen-cpu-dfid", "--model", model, "--max-depth", "10", "--fp128"]);
         assert_eq!(wide.status.code(), plain.status.code(), "{model}: {}", stderr(&wide));
         assert_eq!(found(&wide), found(&plain), "{model}");
-        assert_eq!(trace_text(&wide), trace_text(&plain), "{model}");
+        assert_eq!(stderr(&wide), stderr(&plain), "{model}");
     }
 }
 
@@ -175,14 +166,18 @@ fn modes_that_keep_64_bit_keys_refuse_wide_keys() {
     refuses(&["gen-cpu-bfs", "--model", "lm_c6", "--skip-liveness", "--fp128", "--compact", "16", "--spill", d], "the spill tier (--compact with --spill)");
     refuses(&["gen-cpu-bfs", "--model", "live_counter", "--fp128", "--liveness-engine", "coloring"], "the coloring liveness pass (--liveness-engine coloring or cross)");
     refuses(&["gen-cpu-bfs", "--model", "live_counter", "--fp128", "--liveness-engine", "cross"], "the coloring liveness pass (--liveness-engine coloring or cross)");
+}
 
-    // an auto-sized table past its budget cannot move to the compact set and the spill tier
-    let o = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "4", "--skip-liveness", "--fp128", "--auto-start", "16", "--auto-ram", "2M", "--auto-spill-dir", d]);
-    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    let err = stderr(&o);
-    assert!(err.contains("memory budget at depth") && err.contains("a --fp128 run cannot move to the compact set and spill, which hold 64-bit keys"), "{err}");
-    // the same budget without --fp128 spills and finishes with TLC's counts
-    let o = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "4", "--skip-liveness", "--auto-start", "16", "--auto-ram", "2M", "--auto-spill-dir", d]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(counts(&found(&o)), (724_274, 2_729_079, 61));
+#[test]
+fn wide_keys_spill_past_the_budget() {
+    let dir = fresh("spill");
+    for fp128 in [&[][..], &["--fp128"]] {
+        let args = ["gen-cpu-bfs", "--model", "lm_c6", "--threads", "4", "--skip-liveness", "--auto-ram", "2M", "--auto-spill-dir", dir.to_str().unwrap()];
+        let o = host(&[&args[..], fp128].concat());
+        assert!(o.status.success(), "{fp128:?}: {}", stderr(&o));
+        let v = found(&o);
+        assert_eq!(counts(&v), (724_274, 2_729_079, 61), "{fp128:?}");
+        assert_eq!(v["extra"]["index"]["kind"], "spill", "{fp128:?}: {v}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{fp128:?}");
+    }
 }

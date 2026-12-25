@@ -291,10 +291,9 @@ fn a_table_short_of_room_keeps_tlcs_print_order() {
         }
     }
 
-    // a table of 16 slots and 256 bytes has no room for x = 0's 20 successors, so the run
-    // must grow it in place and check each successor as it is admitted, with or without a
-    // checkpoint, not defer the checks until Next returns. The model's one-word dense bitmap
-    // never fills, so the run keeps the table
+    // a budget of 256 bytes has no room for x = 0's 20 successors, so the run must make some
+    // and check each successor as it is admitted, with or without a checkpoint, not defer the
+    // checks until Next returns
     let model = dir.path().join("model.rs");
     let generated = gen_cmd()
         .arg(&tla)
@@ -324,8 +323,6 @@ fn a_table_short_of_room_keeps_tlcs_print_order() {
                 "--installed",
                 "--threads",
                 "1",
-                "--auto-start",
-                "16",
                 "--auto-ram",
                 "256",
                 "--no-dense-bitmap",
