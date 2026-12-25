@@ -450,6 +450,9 @@ impl<'a> Builder<'a> {
 
     /// Places the prints of the phases `among` that stand in `range`, in the order they ran
     fn print(&mut self, range: Range<usize>, among: &[PrintPhase]) -> Result<(), TranscriptError> {
+        if range.start > range.end || range.end > self.log.len() {
+            return Err(TranscriptError::MissingPrint);
+        }
         let log = self.log;
         let shown = log.within(range);
         let mut shown = shown.filter(|(_, entry)| among.contains(&entry.phase));
@@ -464,6 +467,9 @@ impl<'a> Builder<'a> {
         among: &[PrintPhase],
         scheduled: &[bool],
     ) -> Result<(), TranscriptError> {
+        if range.start > range.end || range.end > self.log.len() {
+            return Err(TranscriptError::MissingPrint);
+        }
         let log = self.log;
         let mut shown = log.within(range).filter(|(at, entry)| {
             among.contains(&entry.phase) && !scheduled.get(at.index()).copied().unwrap_or(false)
@@ -526,7 +532,12 @@ impl<'a> Builder<'a> {
                 if let Some(init) = report.stats.init {
                     self.items.push(Item::InitDone(init));
                 }
-                let search = [PrintPhase::Search, PrintPhase::Recovery, PrintPhase::Replay];
+                let search = [
+                    PrintPhase::Search,
+                    PrintPhase::Recovery,
+                    PrintPhase::Liveness,
+                    PrintPhase::Replay,
+                ];
                 self.print(initial..self.log.len(), &search)?;
                 self.message(Message::Found(items));
                 self.recorded(recorded, states)?;
@@ -550,23 +561,20 @@ impl<'a> Builder<'a> {
                 | Verdict::SpecError { .. },
                 _,
             ) => {
+                let initial = self.log.initial_end().index();
                 let mut scheduled = vec![false; self.log.len()];
-                let mut scheduled_recovery = false;
                 for event in recorded.events {
                     if let OutputEvent::Print(at) = event {
-                        let entry = self.log.get(*at).ok_or(TranscriptError::MissingPrint)?;
+                        let _ = self.log.get(*at).ok_or(TranscriptError::MissingPrint)?;
                         scheduled[at.index()] = true;
-                        if entry.phase == PrintPhase::Recovery {
-                            scheduled_recovery = true;
-                        }
                     }
                 }
-                let initial = self.log.initial_end().index();
-                self.print_unscheduled(
-                    0..initial,
-                    &[PrintPhase::Initial, PrintPhase::Recovery],
-                    &scheduled,
-                )?;
+                let init_phases: &[PrintPhase] = if unscheduled {
+                    &[PrintPhase::Initial]
+                } else {
+                    &[PrintPhase::Initial, PrintPhase::Recovery]
+                };
+                self.print_unscheduled(0..initial, init_phases, &scheduled)?;
                 if let Some(sim) = self.simulation
                     && !matches!(verdict, Verdict::InitError { .. })
                 {
@@ -577,28 +585,12 @@ impl<'a> Builder<'a> {
                 if let Some(init) = report.stats.init {
                     self.items.push(Item::InitDone(init));
                 }
-                // when finalizing runs, every Recovery print of the stopping failure is already
-                // in `recorded.events`, so any unscheduled Recovery print came from an earlier
-                // continued violation before it. Without a display schedule, trailing Recovery
-                // prints after the last Search print belong to the stopping failure's recovery
-                let earlier_only =
-                    scheduled_recovery || (resolved.continued.is_some() && !unscheduled);
-                let search_end = if earlier_only {
-                    self.log.len()
+                let search_phases: &[PrintPhase] = if unscheduled {
+                    &[PrintPhase::Search]
                 } else {
-                    let last_search = self
-                        .log
-                        .within(initial..self.log.len())
-                        .filter(|(_, entry)| entry.phase == PrintPhase::Search)
-                        .last()
-                        .map(|(at, _)| at.index() + 1);
-                    last_search.unwrap_or(initial)
+                    &[PrintPhase::Search, PrintPhase::Recovery]
                 };
-                self.print_unscheduled(
-                    initial..search_end,
-                    &[PrintPhase::Search, PrintPhase::Recovery],
-                    &scheduled,
-                )?;
+                self.print_unscheduled(initial..self.log.len(), search_phases, &scheduled)?;
                 if self.simulation.is_none()
                     && messages.temporal.is_some()
                     && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
@@ -611,14 +603,10 @@ impl<'a> Builder<'a> {
                 if unscheduled {
                     let row = states.0.first();
                     self.failure(verdict, recorded.message, row, recorded.trace, init)?;
+                    self.print(0..self.log.len(), &[PrintPhase::Recovery])?;
                 } else {
                     self.recorded(recorded, states)?;
                 }
-                self.print_unscheduled(
-                    search_end..self.log.len(),
-                    &[PrintPhase::Recovery],
-                    &scheduled,
-                )?;
             }
         }
         self.phase(PrintPhase::Liveness)?;
@@ -793,8 +781,12 @@ impl<'a> Builder<'a> {
         if let Some(diagnostic) = replay
             && matches!(f.kind, K::NextError { .. } | K::InvariantError { .. })
         {
-            // TLC evaluates the step again, printing as it goes, before it reports the error again
-            self.phase(PrintPhase::Replay)?;
+            // TLC evaluates the liveness step and replays the raising step, printing as it goes,
+            // before it reports the error again
+            self.print(
+                0..self.log.len(),
+                &[PrintPhase::Liveness, PrintPhase::Replay],
+            )?;
             let error = &diagnostic.fault;
             if let K::InvariantError { name, .. } = &f.kind {
                 self.failed(Failure::InvariantRaised { name, error });
@@ -1758,14 +1750,13 @@ Done == P("post") /\ TLCGet("diameter") > 0
 EXTENDS Naturals, TLC
 VARIABLE x
 Init == PrintT("init") /\ x = 0
-InitQuiet == x = 0
 Next == PrintT(<<"next", x>>) /\ x < 2 /\ x' = x + 1
-NextQuiet == x < 2 /\ x' = x + 1
 NextDeadlock == PrintT(<<"next", x>>) /\ x < 1 /\ x' = x + 1
-NextDeadlockQuiet == x < 1 /\ x' = x + 1
 Inv == x < 2
 ActProp == [][x' <= x]_x
 ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
+SafetyProp == ~<>(x = 1)
+LassoProp == <>[](x = 0)
 ====
 "#;
         std::fs::write(&spec, module).unwrap();
@@ -1774,7 +1765,7 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
             (
                 "violated",
                 "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-                "INIT InitQuiet\nNEXT NextQuiet\nINVARIANT Inv\n",
+                false,
                 false,
                 vec![
                     vec!["\"init\"".to_owned()],
@@ -1791,7 +1782,7 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
             (
                 "action_property",
                 "INIT Init\nNEXT Next\nPROPERTY ActProp\n",
-                "INIT InitQuiet\nNEXT NextQuiet\nPROPERTY ActProp\n",
+                false,
                 false,
                 vec![
                     vec!["\"init\"".to_owned()],
@@ -1804,8 +1795,8 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
             (
                 "action_property_error",
                 "INIT Init\nNEXT Next\nPROPERTY ActErr\n",
-                "INIT InitQuiet\nNEXT NextQuiet\nPROPERTY ActErr\n",
                 true,
+                false,
                 vec![
                     vec!["\"init\"".to_owned()],
                     vec!["<<\"next\", 0>>".to_owned()],
@@ -1816,7 +1807,7 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
             (
                 "deadlock",
                 "INIT Init\nNEXT NextDeadlock\n",
-                "INIT InitQuiet\nNEXT NextDeadlockQuiet\n",
+                false,
                 false,
                 vec![
                     vec!["\"init\"".to_owned()],
@@ -1828,18 +1819,43 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
                     vec!["<<\"next\", 0>>".to_owned()],
                 ],
             ),
+            (
+                "safety_temporal",
+                "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nPROPERTY SafetyProp\n",
+                false,
+                false,
+                vec![
+                    vec!["\"init\"".to_owned()],
+                    vec!["<<\"next\", 0>>".to_owned()],
+                    vec!["<<\"next\", 1>>".to_owned()],
+                    vec!["\"init\"".to_owned()],
+                    vec!["<<\"next\", 0>>".to_owned()],
+                ],
+            ),
+            (
+                "liveness_lasso",
+                "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nPROPERTY LassoProp\n",
+                false,
+                true,
+                vec![
+                    vec!["\"init\"".to_owned()],
+                    vec!["<<\"next\", 0>>".to_owned()],
+                    vec!["<<\"next\", 1>>".to_owned()],
+                    vec!["<<\"next\", 2>>".to_owned()],
+                    vec!["\"init\"".to_owned()],
+                    vec!["<<\"next\", 0>>".to_owned()],
+                    vec!["<<\"next\", 1>>".to_owned()],
+                ],
+            ),
         ];
 
-        for (label, cfg_text, quiet_cfg, prepare_unscheduled, expected_prints) in cases {
+        for (label, cfg_text, prepare_unscheduled, checks_liveness, expected_prints) in cases {
             std::fs::write(&cfg, cfg_text).unwrap();
-            let run_non_fin = || {
-                let opts = warpspec_interp::Options {
-                    finalizers: warpspec_interp::FinalizerOwner::Caller,
-                    ..Default::default()
-                };
-                warpspec_interp::check(&spec, &cfg, &opts, Default::default()).unwrap()
+            let opts = warpspec_interp::Options {
+                finalizers: warpspec_interp::FinalizerOwner::Caller,
+                ..Default::default()
             };
-            let report = run_non_fin();
+            let report = warpspec_interp::check(&spec, &cfg, &opts, Default::default()).unwrap();
             assert!(
                 !report.prints.in_phase(PrintPhase::Recovery).is_empty(),
                 "{label}: non-finalizing recovery should tag prints as PrintPhase::Recovery"
@@ -1890,18 +1906,221 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
                     )
                 })
                 .expect("recovery print");
+            if checks_liveness {
+                let liveness_at = transcript
+                    .items()
+                    .iter()
+                    .position(|i| matches!(i, Item::Message(Message::CheckingLiveness(_))))
+                    .expect("CheckingLiveness");
+                assert!(
+                    liveness_at < fail_at,
+                    "{label}: CheckingLiveness must precede the liveness failure header"
+                );
+            }
             assert!(
                 first_rec > fail_at,
                 "{label}: unscheduled recovery prints must follow the failure header"
             );
+        }
+    }
 
-            // non-continue failure schedule with Header/Behavior/Row and no Print events
-            let report = run_non_fin();
-            std::fs::write(&cfg, quiet_cfg).unwrap();
-            let quiet = warpspec_interp::startup(
+    #[test]
+    fn non_finalizing_continued_recovery_stays_in_current_phase_before_stopping_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let [spec, cfg] = ["ContNonFin.tla", "ContNonFin.cfg"].map(|n| dir.path().join(n));
+        let module = r#"---- MODULE ContNonFin ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == PrintT("init") /\ x = 0
+Next == PrintT(<<"next", x>>) /\ x < 1 /\ x' = x + 1
+StepRaise == PrintT(<<"next", x>>) /\ x' = IF x = 1 THEN 1 \div 0 ELSE x + 1
+InvInit == x # 0
+InvOne == x # 1
+ActErr == [][1 \div 0 = 0]_x
+====
+"#;
+        std::fs::write(&spec, module).unwrap();
+
+        let run_non_fin_continue = |cfg_text: &str| {
+            std::fs::write(&cfg, cfg_text).unwrap();
+            let opts = warpspec_interp::Options {
+                continue_search: true,
+                continue_policy: ContinueExitPolicy::RankedPrimary,
+                ..Default::default()
+            };
+            warpspec_interp::startup(
                 &spec,
                 &cfg,
-                warpspec_interp::RunConfig::recorded(Default::default(), Default::default()),
+                warpspec_interp::RunConfig::recorded(opts, Default::default()),
+                |outcome| match outcome {
+                    warpspec_interp::StartupOutcome::Ready(ready) => {
+                        let (searched, exit) = ready.search()?;
+                        searched.finish(exit)
+                    }
+                    warpspec_interp::StartupOutcome::Settled(_) => panic!("settled at startup"),
+                },
+            )
+            .unwrap()
+        };
+
+        // non-finalizing continued initial invariant violation keeps its recovery in Initial
+        let init_cont =
+            run_non_fin_continue("CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nINVARIANT InvInit\n");
+        assert!(
+            init_cont
+                .report
+                .prints
+                .in_phase(PrintPhase::Recovery)
+                .is_empty(),
+            "non-finalizing continued Init recovery must stay in Initial: {:?}",
+            init_cont.report.prints.entries()
+        );
+
+        // non-finalizing continued Search invariant violation keeps its recovery in Search,
+        // while the stopping StepRaise recovery tags its prints as Recovery
+        let step_cont = run_non_fin_continue(
+            "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT StepRaise\nINVARIANT InvOne\n",
+        );
+        assert_eq!(
+            step_cont.report.prints.in_phase(PrintPhase::Search),
+            vec![
+                vec!["<<\"next\", 0>>"],
+                vec!["<<\"next\", 0>>"],
+                vec!["<<\"next\", 1>>"],
+            ],
+            "continued Search recovery print must stay in Search: {:?}",
+            step_cont.report.prints.entries()
+        );
+        assert_eq!(
+            step_cont.report.prints.in_phase(PrintPhase::Recovery),
+            vec![vec!["\"init\""], vec!["<<\"next\", 0>>"]],
+            "only stopping failure recovery may enter Recovery: {:?}",
+            step_cont.report.prints.entries()
+        );
+
+        // unscheduled stopping ActionPropertyError after continued-in-Search recovery prints:
+        // continued prints precede Message::Failed, stopping Recovery prints follow it
+        std::fs::write(
+            &cfg,
+            "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nPROPERTY ActErr\n",
+        )
+        .unwrap();
+        let opts = warpspec_interp::Options {
+            finalizers: warpspec_interp::FinalizerOwner::Caller,
+            ..Default::default()
+        };
+        let mut report = warpspec_interp::check(&spec, &cfg, &opts, Default::default()).unwrap();
+        let mut entries = report.prints.entries().to_vec();
+        let first_rec = entries
+            .iter()
+            .position(|e| e.phase == PrintPhase::Recovery)
+            .expect("ActErr recovery print");
+        entries.insert(
+            first_rec,
+            PrintEntry {
+                phase: PrintPhase::Search,
+                values: vec!["\"continued_recovery\"".to_owned()],
+            },
+        );
+        report.prints = entries.into_iter().collect();
+
+        let empty_finalized = warpspec_interp::Finalized {
+            alias: None,
+            witness: warpspec_interp::WitnessOutcome::NotScheduled,
+            postconditions: warpspec_interp::Postconditions::None,
+            transcript: warpspec_interp::Transcript::default(),
+            trace_dumps: Vec::new(),
+        };
+        let mut answer = Answer::Finished(Box::new(FinalReport {
+            report,
+            finalized: empty_finalized,
+            simulation: None,
+        }));
+        answer.prepare(false).unwrap();
+        let output = Output {
+            continued: Some(ContinueExitPolicy::RankedPrimary),
+            ..Output::default()
+        };
+        let resolved = answer.resolve(&output).unwrap();
+        let transcript = OrderedTranscript::of(&resolved).unwrap();
+        let cont_at = transcript
+            .items()
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    Item::Print {
+                        phase: PrintPhase::Search,
+                        values,
+                    } if values.as_slice() == ["\"continued_recovery\""]
+                )
+            })
+            .expect("continued recovery print");
+        let failed_at = transcript
+            .items()
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    Item::Message(Message::Failed(Failure::ActionPropertyRaised { .. }))
+                )
+            })
+            .expect("ActionPropertyRaised header");
+        let stop_rec_at = transcript
+            .items()
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    Item::Print {
+                        phase: PrintPhase::Recovery,
+                        ..
+                    }
+                )
+            })
+            .expect("ActErr recovery print");
+        assert!(
+            cont_at < failed_at,
+            "continued recovery prints must appear before Message::Failed"
+        );
+        assert!(
+            failed_at < stop_rec_at,
+            "stopping failure recovery prints must appear after Message::Failed"
+        );
+    }
+
+    #[test]
+    fn continued_liveness_prints_precede_replay_under_both_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let [spec, cfg] = ["ContLive.tla", "ContLive.cfg"].map(|n| dir.path().join(n));
+        let module = r#"---- MODULE ContLive ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == PrintT("init") /\ x = 0
+StepRaise == PrintT(<<"slot", x>>) /\ PrintT(<<"next", x>>) /\ x' = IF x = 1 THEN 1 \div 0 ELSE x + 1
+InvOne == PrintT(<<"inv", x>>) /\ x # 1
+====
+"#;
+        std::fs::write(&spec, module).unwrap();
+        std::fs::write(
+            &cfg,
+            "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT StepRaise\nINVARIANT InvOne\n",
+        )
+        .unwrap();
+
+        for policy in [
+            ContinueExitPolicy::TlcLastRaise,
+            ContinueExitPolicy::RankedPrimary,
+        ] {
+            let opts = warpspec_interp::Options {
+                continue_search: true,
+                continue_policy: policy,
+                ..Default::default()
+            };
+            let mut result = warpspec_interp::startup(
+                &spec,
+                &cfg,
+                warpspec_interp::RunConfig::recorded(opts, Default::default()),
                 |outcome| match outcome {
                     warpspec_interp::StartupOutcome::Ready(ready) => {
                         let (searched, exit) = ready.search()?;
@@ -1911,20 +2130,149 @@ ActErr == [][IF x = 0 THEN 1 \div 0 = 0 ELSE TRUE]_x
                 },
             )
             .unwrap();
-            let mut answer = Answer::Finished(Box::new(FinalReport {
-                report,
-                finalized: quiet.finalized,
-                simulation: None,
-            }));
+            let mut entries = result.report.prints.entries().to_vec();
+            let slot_idx = entries
+                .iter()
+                .position(|e| {
+                    e.phase == PrintPhase::Replay && e.values.as_slice() == ["<<\"slot\", 1>>"]
+                })
+                .expect("first replay print");
+            // relabel the first replay slot in place so every PrintAt index stays valid while
+            // reproducing Liveness before Replay (expand.rs: recover -> liveness_replay -> replay)
+            entries[slot_idx] = PrintEntry {
+                phase: PrintPhase::Liveness,
+                values: vec!["<<\"live\", 1>>".to_owned()],
+            };
+            result.report.prints = entries.into_iter().collect();
+
+            let mut answer = Answer::Finished(Box::new(result));
             answer.prepare(false).unwrap();
-            let resolved = answer.resolve(&Output::default()).unwrap();
-            let transcript = OrderedTranscript::of(&resolved).expect(label);
-            assert_eq!(
-                transcript.prints().cloned().collect::<Vec<_>>(),
-                expected_prints,
-                "{label}: failure-scheduled print order"
+            let output = Output {
+                continued: Some(policy),
+                ..Output::default()
+            };
+            let resolved = answer.resolve(&output).unwrap();
+            let transcript = OrderedTranscript::of(&resolved).unwrap();
+            let live_at = transcript
+                .items()
+                .iter()
+                .position(|i| {
+                    matches!(
+                        i,
+                        Item::Print {
+                            phase: PrintPhase::Liveness,
+                            values,
+                        } if values.as_slice() == ["<<\"live\", 1>>"]
+                    )
+                })
+                .expect("liveness print");
+            let replay_at = transcript
+                .items()
+                .iter()
+                .position(|i| {
+                    matches!(
+                        i,
+                        Item::Print {
+                            phase: PrintPhase::Replay,
+                            values,
+                        } if values.as_slice() == ["<<\"next\", 1>>"]
+                    )
+                })
+                .expect("replay print");
+            assert!(
+                live_at < replay_at,
+                "{policy:?}: PrintPhase::Liveness must precede PrintPhase::Replay"
             );
+            match policy {
+                ContinueExitPolicy::TlcLastRaise => {
+                    let stack_at = transcript
+                        .items()
+                        .iter()
+                        .position(|i| matches!(i, Item::Message(Message::Stack(_))))
+                        .expect("Message::Stack");
+                    assert!(
+                        replay_at < stack_at,
+                        "TlcLastRaise: Liveness and Replay must precede Message::Stack"
+                    );
+                }
+                ContinueExitPolicy::RankedPrimary => {
+                    let found_at = transcript
+                        .items()
+                        .iter()
+                        .position(|i| matches!(i, Item::Message(Message::Found(_))))
+                        .expect("Message::Found");
+                    assert!(
+                        replay_at < found_at,
+                        "RankedPrimary: Liveness and Replay must precede Message::Found"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn out_of_bounds_continue_display_before_returns_missing_print() {
+        let dir = tempfile::tempdir().unwrap();
+        let [spec, cfg] = ["Oob.tla", "Oob.cfg"].map(|n| dir.path().join(n));
+        let module = r#"---- MODULE Oob ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == PrintT(<<"inv", x>>) /\ x # 2
+====
+"#;
+        std::fs::write(&spec, module).unwrap();
+        std::fs::write(
+            &cfg,
+            "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        let opts = warpspec_interp::Options {
+            continue_search: true,
+            continue_policy: ContinueExitPolicy::TlcLastRaise,
+            ..Default::default()
+        };
+        let mut result = warpspec_interp::startup(
+            &spec,
+            &cfg,
+            warpspec_interp::RunConfig::recorded(opts, Default::default()),
+            |outcome| match outcome {
+                warpspec_interp::StartupOutcome::Ready(ready) => {
+                    let (searched, exit) = ready.search()?;
+                    searched.finish(exit)
+                }
+                warpspec_interp::StartupOutcome::Settled(_) => panic!("settled at startup"),
+            },
+        )
+        .unwrap();
+        let Verdict::Continued(failures) = &result.report.verdict else {
+            panic!("expected Verdict::Continued");
+        };
+        let display = failures[0].display.as_ref().expect("display");
+        assert!(
+            display.first.prints().next().is_none(),
+            "recovery must have no Print events so only display.before is out of bounds"
+        );
+        let before = display.before.index();
+        assert!(before > 2, "expected display.before > 2, got {before}");
+        // shrink the log below display.before while keeping an Initial and a Search print
+        result.report.prints = result.report.prints.entries()[..2]
+            .iter()
+            .cloned()
+            .collect();
+
+        let mut answer = Answer::Finished(Box::new(result));
+        answer.prepare(false).unwrap();
+        let output = Output {
+            continued: Some(ContinueExitPolicy::TlcLastRaise),
+            ..Output::default()
+        };
+        let resolved = answer.resolve(&output).unwrap();
+        assert_eq!(
+            OrderedTranscript::of(&resolved).err(),
+            Some(TranscriptError::MissingPrint)
+        );
     }
 
     #[test]

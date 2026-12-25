@@ -210,7 +210,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     labels: BTreeMap::new(),
                 });
             }
-            None => recover_liveness(lasso, &states, recovery)?,
+            None => m.output.prints.within(PrintPhase::Recovery, || {
+                recover_liveness(lasso, &states, recovery)
+            })?,
         }
         let kind = PropertyKind::SafetyTemporal;
         let trace = self.render(&steps, Head::Property(kind, &property))?;

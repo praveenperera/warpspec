@@ -116,13 +116,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// TLC's recovery of the trace to the failure `from`, made before the call-stack replay reads
     /// the worker's registers
     pub(super) fn recover(&self, from: RecoverFrom<'_>) -> R<RecoveredTrace> {
-        // the finalizers name the recovery's prints among the rows of the trace they show. A
-        // recovery they do not show is part of the search
+        // the finalizers name the recovery's prints among the rows of the trace they show;
+        // without finalizers, a stopping failure's recovery stands in Recovery while a
+        // continued violation's recovery stays in the phase where it ran
         let prints = &self.m.output.prints;
         let phase = match (&from, &self.finalizing) {
             (RecoverFrom::Replayed(_), _) => PrintPhase::Replay,
-            (RecoverFrom::Verified(_) | RecoverFrom::Continued(..), None) => PrintPhase::Recovery,
-            (RecoverFrom::Verified(_) | RecoverFrom::Continued(..), Some(_)) => prints.phase(),
+            (RecoverFrom::Verified(_), None) => PrintPhase::Recovery,
+            (RecoverFrom::Continued(..), None)
+            | (RecoverFrom::Verified(_) | RecoverFrom::Continued(..), Some(_)) => prints.phase(),
         };
         prints.within(phase, || self.recover_from(from))
     }

@@ -23,7 +23,7 @@ pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
 use serde_json::{Value as Json, json};
 
 use crate::action::Label;
-use crate::check::Lasso;
+use crate::check::{Lasso, PrintPhase};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::finalize::{
@@ -113,7 +113,13 @@ impl Violation {
             Some(f) => f
                 .print_liveness(m, lasso, (states, steps), counts, recovery)
                 .map(Some),
-            None => finalize::recover_liveness(lasso, states, recovery).map(|()| None),
+            None => m
+                .output
+                .prints
+                .within(PrintPhase::Recovery, || {
+                    finalize::recover_liveness(lasso, states, recovery)
+                })
+                .map(|()| None),
         }
     }
 }
