@@ -436,7 +436,9 @@ impl<'p> Machine<'p> {
                     TlcFunctionForm::Lazy,
                 );
             }
-            if let Some(memo) = &cache.subst {
+            if !self.in_diagnostic()
+                && let Some(memo) = &cache.subst
+            {
                 if let Some(v) = memo.get(cx) {
                     return Ok(v);
                 }

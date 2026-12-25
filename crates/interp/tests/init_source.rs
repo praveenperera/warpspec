@@ -230,20 +230,33 @@ fn sourced_nested_values_and_unbuilt_functions_remain_refused() {
         );
     }
 
-    let subst_res = check_inline_with_modules(
-        "SubstLazyExcept",
-        "---- MODULE SubstLazyExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nI == INSTANCE Inner WITH r <- [i \\in {0} |-> x]\nInv == I!Use\n====\n",
-        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        &[(
-            "Inner",
-            "---- MODULE Inner ----\nEXTENDS Integers\nCONSTANT r\nUse == r[0] = 0 /\\ [r EXCEPT ![\"a\"] = 2] = r\n====\n",
-        )],
-    );
-    assert!(
-        matches!(
-            subst_res,
-            Err(Stop::Unsupported(ref msg)) if msg.contains("whose source the interpreter does not track")
+    for (name, tla, cfg, extras) in [
+        (
+            "SubstLazyExcept",
+            "---- MODULE SubstLazyExcept ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nI == INSTANCE Inner WITH r <- [i \\in {0} |-> x]\nInv == I!Use\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[(
+                "Inner",
+                "---- MODULE Inner ----\nEXTENDS Integers\nCONSTANT r\nUse == r[0] = 0 /\\ [r EXCEPT ![\"a\"] = 2] = r\n====\n",
+            )],
         ),
-        "SubstLazyExcept: expected UnknownSource refusal, got {subst_res:?}"
-    );
+        (
+            "SubstRecFunExcept",
+            "---- MODULE SubstRecFunExcept ----\nEXTENDS Integers\nVARIABLE x\nF[i \\in {0}] == IF i = 0 THEN x ELSE F[0]\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nI == INSTANCE Inner WITH r <- F\nInv == I!Use\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[(
+                "Inner",
+                "---- MODULE Inner ----\nEXTENDS Integers\nCONSTANT r\nUse == [r EXCEPT ![\"a\"] = 2] = r\n====\n",
+            )],
+        ),
+    ] {
+        let subst_res = check_inline_with_modules(name, tla, cfg, extras);
+        assert!(
+            matches!(
+                subst_res,
+                Err(Stop::Unsupported(ref msg)) if msg.contains("whose source the interpreter does not track")
+            ),
+            "{name}: expected UnknownSource refusal, got {subst_res:?}"
+        );
+    }
 }
