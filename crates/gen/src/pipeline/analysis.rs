@@ -323,18 +323,6 @@ impl FoldMethod {
     }
 }
 
-/// The operator of the Java method that makes `check` before its definition is evaluated
-fn bag_method(check: BagCheck) -> JavaOverride {
-    match check {
-        BagCheck::Image => JavaOverride::BagOfAll,
-        BagCheck::Difference => JavaOverride::BagDiff,
-        BagCheck::Subset => JavaOverride::SubBagEq,
-        BagCheck::Union => JavaOverride::BagUnion,
-        BagCheck::Set => JavaOverride::SetToBag,
-        BagCheck::Function => JavaOverride::BagToSet,
-    }
-}
-
 /// Why a Java method whose operand order and checks are not proven has no application
 fn unplanned(java: JavaOverride) -> String {
     let op = java.operator();
@@ -406,7 +394,7 @@ pub(crate) fn application<'p>(
         ExprKind::Builtin(b @ BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function), args) => {
             Ok(Application::Builtin(*b, args))
         }
-        ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(bag_method(*check))),
+        ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(check.method())),
         ExprKind::Builtin(BuiltinId::Java(j), _) => gap(&unplanned(j.id())),
         ExprKind::Builtin(
             BuiltinId::SortSeq

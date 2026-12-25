@@ -111,6 +111,7 @@ impl<'p> Machine<'p> {
         if op.params.is_empty() {
             // a definition SpecProcessor failed to compute is left to the caller's EvalControl
             if let Some(v) = self.folded(id)? {
+                let v = self.held_form(id, v)?;
                 return Ok(Callable::Val(v, ValueSource::Unsourced));
             }
             if op.rec_fn
@@ -396,7 +397,7 @@ impl<'p> Machine<'p> {
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             if let Some(v) = self.folded(id)? {
-                return Ok(v);
+                return self.held_form(id, v);
             }
             if op.rec_fn
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
@@ -535,31 +536,47 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<ActionApplication<'p>> {
         let _lazy = self.enter_lazy();
-        let target = match control {
-            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
-            FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
-        };
-        let Callable::Lambda {
-            binds,
-            sets,
-            body,
-            env: fenv,
+        let target = self.action_target(f, env, || match control {
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control),
+            FunctionTarget::KeepLazy => self.eval_target(f, env, cx),
+        })?;
+        let (binds, sets, body, fenv) = match target {
             // an action walks the entry on the step being built, not on the function's state
-            state: _,
-        } = target
-        else {
-            if matches!(
-                target,
-                Callable::Val(ref v, _) if v.runtime_class() == RuntimeClass::FcnLambda
-            ) {
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state: _,
+            } => (binds, sets, body, env),
+            Callable::Val(Value::LazyFun(id), _)
+                if self.lazy.funs.borrow()[id.0 as usize]
+                    .entry()
+                    .excepts
+                    .is_empty() =>
+            {
+                let crate::eval::function::LazyFunEntry {
+                    binds,
+                    sets,
+                    body,
+                    env,
+                    ..
+                } = self.lazy.funs.borrow()[id.0 as usize].entry().clone();
+                (binds, sets, body, env)
+            }
+            Callable::Val(ref v, _)
+                if v.runtime_class() == RuntimeClass::FcnLambda && self.target_forks(f, env) =>
+            {
                 return Err(Fault::unsupported(
                     "an action through a stored unbuilt function",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
-                unreachable!("a built function returns a value")
-            };
-            return Ok(ActionApplication::Value(v));
+            Callable::Val(..) => {
+                let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+                    unreachable!("a built function returns a value")
+                };
+                return Ok(ActionApplication::Value(v));
+            }
         };
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {

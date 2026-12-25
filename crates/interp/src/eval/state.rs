@@ -205,6 +205,11 @@ pub(crate) struct LazyArena<'p> {
     pub(super) depth: Cell<u32>,
     /// TLC carries KeepLazy into expressions nested in the target of an application
     pub(super) keep: Cell<bool>,
+    /// Whether the function target of an application in an action is being evaluated, in which
+    /// a function TLC leaves unbuilt has to stay so ([`crate::eval::unbuilt`])
+    pub(super) unbuilt: Cell<bool>,
+    /// Whether the entries of each function target an action applied may fork
+    pub(super) forking: RefCell<HashMap<ExprId, bool>>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
     /// lazy evaluation; drained when `depth` unwinds to 0 to break indirect `Rc` cycles
     pub(super) cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,

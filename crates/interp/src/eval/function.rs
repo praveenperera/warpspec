@@ -62,7 +62,18 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        if !sets.iter().all(value::is_reducible) {
+        let reducible = sets.iter().all(value::is_reducible);
+        if self.lazy.unbuilt.get() && (self.lazy.keep.get() || !reducible) {
+            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+                binds,
+                sets: sets.to_vec(),
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }));
+        }
+        if !reducible {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
@@ -621,7 +632,7 @@ impl<'p> Machine<'p> {
 
     /// Function keys are eager, in order, unlike operator arguments
     pub(super) fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match args {
+        self.beside_target(|| match args {
             [a] => self.eval(a, env, cx),
             _ => Value::seq(
                 args.iter()
@@ -629,7 +640,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<_>>()?,
                 self.budget(),
             ),
-        }
+        })
     }
 
     /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys

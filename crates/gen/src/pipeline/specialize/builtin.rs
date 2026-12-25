@@ -301,7 +301,13 @@ impl<'a> Spec<'a> {
         let (converts, what) = match check {
             BagCheck::Set => (matches!(sort, Sort::Set(_)), "a finite set"),
             BagCheck::Function => (sort.is_function(), "a function with a finite domain"),
-            BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
+            BagCheck::Image
+            | BagCheck::Difference
+            | BagCheck::Subset
+            | BagCheck::Union
+            | BagCheck::Sum
+            | BagCheck::Member
+            | BagCheck::Copies => {
                 return unsupported("a Bags operator without a proven operand plan");
             }
         };

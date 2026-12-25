@@ -25,7 +25,7 @@ pub(crate) fn argument(
         Position::Third => "third ",
         Position::Fourth => "fourth ",
     };
-    match v.to_tla_string(b) {
+    match v.to_message_string(b) {
         Ok(s) => Fault::module(format!(
             "The {which}argument of {op} should be a {expected}, but instead it is:\n{}",
             ppr(&s)
