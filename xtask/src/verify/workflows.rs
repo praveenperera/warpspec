@@ -348,7 +348,6 @@ impl Splitter {
     /// the index after its closing `}`
     fn parameter_expansion(&mut self, chars: &[char], start: usize, in_double: bool) -> usize {
         self.push_str("${");
-        let mut depth = 1usize;
         let mut quoted = false;
         let mut i = start;
         while i < chars.len() {
@@ -383,25 +382,20 @@ impl Splitter {
                     continue;
                 }
                 '$' if next == Some('{') => {
-                    depth += 1;
-                    self.push_str("${");
-                    i += 2;
+                    i = self.parameter_expansion(chars, i + 2, in_double || quoted);
                     continue;
                 }
                 '"' => quoted = !quoted,
                 '}' if !quoted => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.push(c);
-                        return i + 1;
-                    }
+                    self.push(c);
+                    return i + 1;
                 }
                 _ => {}
             }
             self.push(c);
             i += 1;
         }
-        i
+        i.min(chars.len())
     }
 
     /// Reads the bodies of the pending heredocs, the lines from `start` on, and returns the
@@ -888,7 +882,6 @@ fn paren_end(chars: &[char], start: usize) -> usize {
 /// The index after the `}` that closes a `${...}` parameter expansion starting at `start`,
 /// skipping nested expansions, quotes and command substitutions, or the end of the text
 fn parameter_expansion_end(chars: &[char], start: usize, in_double: bool) -> usize {
-    let mut depth = 1usize;
     let mut quoted = false;
     let mut i = start;
     while i < chars.len() {
@@ -911,17 +904,11 @@ fn parameter_expansion_end(chars: &[char], start: usize, in_double: bool) -> usi
                 continue;
             }
             '$' if next == Some('{') => {
-                depth += 1;
-                i += 2;
+                i = parameter_expansion_end(chars, i + 2, in_double || quoted);
                 continue;
             }
             '"' => quoted = !quoted,
-            '}' if !quoted => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
+            '}' if !quoted => return i + 1,
             _ => {}
         }
         i += 1;
@@ -1772,6 +1759,8 @@ jobs:
             "x=${A:-`cargo --version`}",
             r#"x="${A:-"$(cargo --version)"}""#,
             r#"x="${A:-'$(cargo --version)'}""#,
+            r#"echo ${A:-"${B}"}; cargo test"#,
+            "echo \"${A:-\"${B}\"}\"\ncargo test",
         ];
         for script in runs {
             assert_eq!(cargo_steps(&[script]).len(), 1, "{script}");
@@ -1889,6 +1878,8 @@ jobs:
             "x=$(case-tool in foo); cargo test",
             "x=$(case a in a) echo ;; esac); cargo test",
             r#"x=$(echo "${A:-"a)b"}"; cargo test)"#,
+            r#"x=$(echo ${A:-"${B}"}); cargo test"#,
+            "x=$(echo \"${A:-\"${B}\"}\")\ncargo test",
         ];
         for script in runs {
             assert_eq!(cargo_steps(&[script]).len(), 1, "{script:?}");
