@@ -38,7 +38,6 @@ impl Generator<'_> {
         parent: Option<NodeId>,
         ctx: CtxId,
     ) -> Gen<NodeId> {
-        self.module_nesting_level += 1;
         let node = self.add(
             Some(module.range),
             NodeKind::Module(Module {
@@ -56,7 +55,6 @@ impl Generator<'_> {
             self.generate_unit(unit, node)?;
         }
         self.check_for_undefined_recursive_ops(node);
-        self.module_nesting_level -= 1;
         self.finish_module(node, ctx);
         let scope = self.resolved_scope();
         self.module_mut(node).scope = scope;
@@ -194,21 +192,17 @@ impl Generator<'_> {
         constants.reverse();
         variables.reverse();
         let mut op_defs = Vec::new();
-        let mut context_defs = Vec::new();
         let mut thm_defs = Vec::new();
         for &(space, _, sym) in context.pairs() {
             if space != Space::Symbol {
                 continue;
             }
             match &self.graph[sym].kind {
-                NodeKind::OpDef(def) => match def.kind {
-                    OpDefKind::UserDefined => {
+                NodeKind::OpDef(def) => {
+                    if def.kind == OpDefKind::UserDefined {
                         op_defs.push(sym);
-                        context_defs.push(sym);
                     }
-                    OpDefKind::ModuleInstance => context_defs.push(sym),
-                    OpDefKind::BuiltIn | OpDefKind::NumberedProofStep => {}
-                },
+                }
                 NodeKind::ThmOrAssumpDef(_) => thm_defs.push(sym),
                 _ => {}
             }
@@ -217,7 +211,6 @@ impl Generator<'_> {
         module.constant_decls = constants;
         module.variable_decls = variables;
         module.op_defs = op_defs;
-        module.context_defs = context_defs;
         module.thm_or_ass_defs = thm_defs;
     }
 
@@ -677,7 +670,6 @@ impl Generator<'_> {
                 recursive_section: -1,
                 is_defined: false,
                 labels: None,
-                compound_id: None,
                 levels: Default::default(),
             }),
         );
@@ -810,19 +802,11 @@ impl Generator<'_> {
             let new_params = [args.as_slice(), old.params.as_slice()].concat();
             let source = Some(self.source_of(odn));
             let new_odn = if old.kind == OpDefKind::UserDefined {
-                let (body, compound_id) = if substs.is_empty() {
-                    (old.body, None)
+                let body = if substs.is_empty() {
+                    old.body
                 } else {
                     let body = self.or_null(old.body);
-                    let wrapped =
-                        self.subst_in(false, substs.clone(), body, cm, instancee, def.range);
-                    let mut cid = vec![name.clone()];
-                    cid.extend(
-                        old.compound_id
-                            .clone()
-                            .unwrap_or_else(|| vec![old.name.clone()]),
-                    );
-                    (Some(wrapped), Some(cid))
+                    Some(self.subst_in(false, substs.clone(), body, cm, instancee, def.range))
                 };
                 let n = self.user_op_def(UserOpDef {
                     name: qualified.clone(),
@@ -835,7 +819,6 @@ impl Generator<'_> {
                     source,
                 });
                 self.add_symbol(qualified, n);
-                self.op_def_mut(n).compound_id = compound_id;
                 self.set_op_def_recursion_fields(n, cm);
                 self.op_def_mut(n).labels = old.labels.clone();
                 n
@@ -1391,7 +1374,7 @@ impl Generator<'_> {
             NodeKind::Assume(Assume {
                 expr,
                 def: tadn,
-                // the syntax tree does not record whether the keyword was AXIOM
+                // semantic and level checking treat AXIOM the same as ASSUME
             }),
         );
         if let Some(tadn) = tadn {

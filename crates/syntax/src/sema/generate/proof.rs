@@ -519,7 +519,6 @@ impl Generator<'_> {
                 recursive_section: -1,
                 is_defined: false,
                 labels: None,
-                compound_id: None,
                 levels: Default::default(),
             }),
         );

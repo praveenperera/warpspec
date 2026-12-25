@@ -155,30 +155,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `IdentDecl`: `x` or `F(_, _)`
-    fn ident_decl(&mut self) -> PResult<Decl> {
-        let name = self.identifier()?;
-        let mut arity = 0;
-        let mut end = name.range;
-        if self.kind() == Tk::LParen && self.kind_at(1) == Tk::Us {
-            self.bump();
-            self.bump();
-            arity = 1;
-            while self.eat(Tk::Comma).is_some() {
-                self.expect(Tk::Us, "_")?;
-                arity += 1;
-            }
-            end = self.expect(Tk::RParen, ")")?.range();
-        }
-        Ok(Decl {
-            range: span(name.range, end),
-            raw_name: name.name.clone(),
-            kind: DeclKind::Ident,
-            name,
-            arity,
-        })
-    }
-
     /// The level a step token names: -1 for `<*>`, -2 for `<+>`
     fn step_token_level(&self, tok: Token) -> i32 {
         let text = self.text(tok);
@@ -231,19 +207,19 @@ impl<'a> Parser<'a> {
 
     /// SANY's `beginsProof`
     fn begins_proof(&self, tok: Token) -> bool {
-        let text = self.text(tok);
-        if text.len() < 2 {
-            return false;
-        }
-        match text.as_bytes()[1] {
-            b'*' => return self.proof_depth < 0,
-            b'+' => return true,
-            _ => {}
-        }
         match tok.kind {
-            Tk::Step(
-                StepKind::Numbered | StepKind::Bare | StepKind::Unnumbered | StepKind::Dot,
-            ) => {
+            Tk::Step(kind) => {
+                match self.text(tok).as_bytes().get(1) {
+                    Some(b'*') => return self.proof_depth < 0,
+                    Some(b'+') => return true,
+                    _ => {}
+                }
+                if !matches!(
+                    kind,
+                    StepKind::Numbered | StepKind::Bare | StepKind::Unnumbered | StepKind::Dot
+                ) {
+                    return false;
+                }
                 if self.proof_depth < 0 {
                     return true;
                 }
@@ -466,7 +442,7 @@ impl<'a> Parser<'a> {
             self.kind() == Tk::Lab || after.is_some_and(|tk| tk.is_op("\\in"))
         };
         if bounded {
-            Ok(TakeOrPick::Bounded(self.quant_bounds_pub()?))
+            Ok(TakeOrPick::Bounded(self.quant_bounds()?))
         } else {
             let mut names = vec![self.identifier()?];
             while self.eat(Tk::Comma).is_some() {
@@ -475,12 +451,48 @@ impl<'a> Parser<'a> {
             Ok(TakeOrPick::Unbounded(names))
         }
     }
+}
 
-    fn quant_bounds_pub(&mut self) -> PResult<Vec<crate::ast::QuantBound>> {
-        let mut bounds = vec![self.quant_bound()?];
-        while self.eat(Tk::Comma).is_some() {
-            bounds.push(self.quant_bound()?);
-        }
-        Ok(bounds)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn begins_proof_ignores_non_step_tokens_with_star_or_plus() {
+        let src = "---- MODULE M ----\n++ ** \"+\" \"*\" <*>1 <+>1 <1>a\n====";
+        let lexed = crate::lexer::lex(src);
+        assert!(lexed.error.is_none(), "{:?}", lexed.error);
+        let parser = Parser {
+            src,
+            cut: false,
+            reached_cut: Cell::new(false),
+            deferred: None,
+            instantiated: Vec::new(),
+            toks: lexed.tokens,
+            pos: 0,
+            junctions: Vec::new(),
+            indent_frames: Vec::new(),
+            stack: crate::parser::OpStack::default(),
+            last_op: None,
+            proof_depth: -1,
+            proof_levels: Vec::new(),
+        };
+        let results: Vec<(&str, bool)> = parser.toks[3..10]
+            .iter()
+            .map(|&t| (parser.text(t), parser.begins_proof(t)))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("++", false),
+                ("**", false),
+                ("\"+\"", false),
+                ("\"*\"", false),
+                ("<*>1", true),
+                ("<+>1", true),
+                ("<1>a", true),
+            ]
+        );
     }
 }

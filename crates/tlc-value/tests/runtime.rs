@@ -486,8 +486,6 @@ fn subset_and_sequence_listings_preserve_order_and_remove_duplicates() {
         tlc_ext::to_trace(&states, B).unwrap(),
         tuple(vec![Int(12), Int(11)])
     );
-    assert!(warpspec_tlc_value::flat_comparable(&xs, &short));
-    assert!(!warpspec_tlc_value::flat_comparable(&Int(1), &Value::TRUE));
 }
 
 #[test]
@@ -505,7 +503,6 @@ fn union_size_caches_a_listing_but_keeps_the_outer_class() {
 
 #[test]
 fn printing_sorts_integer_snapshots_and_equality_normalizes_aliases() {
-    use warpspec_tlc_value::flat_comparable;
     let f = graph(&[(3, 5), (1, 7)]);
     assert_eq!(f.to_tla_string(B).unwrap(), "(1 :> 7 @@ 3 :> 5)");
     assert_eq!(formats::to_json(&f, B).unwrap(), r#"{"1":7,"3":5}"#);
@@ -517,22 +514,11 @@ fn printing_sorts_integer_snapshots_and_equality_normalizes_aliases() {
     for xs in [vec![Int(2), Int(1)], vec![Int(2)]] {
         let f = graph(&[(2, 1), (1, 2)]);
         let t = tuple(xs);
-        assert!(!flat_comparable(&f, &t));
-        assert!(!flat_comparable(&t, &f));
         assert_eq!(eq(&f, &t, B).unwrap(), f == t);
-        assert!(flat_comparable(&f, &t));
         assert_eq!(keys(&f), [Int(1), Int(2)]);
     }
-    let unbuilt = Value::fun(vec![(Int(1), Int(2))], Dom::Unbuilt, B).unwrap();
-    assert!(!flat_comparable(&unbuilt, &unbuilt));
     let i = Interner::default();
     let a = Value::Str(i.atom("a"));
-    let rec = Value::insertion_function(
-        vec![(Value::Str(i.atom("b")), Int(2)), (a.clone(), Int(1))],
-        B,
-    )
-    .unwrap();
-    assert!(!flat_comparable(&rec, &rec));
     for key in [a, Int(1)] {
         let fault =
             Value::insertion_function(vec![(key.clone(), Int(1)), (key, Int(2))], B).unwrap_err();

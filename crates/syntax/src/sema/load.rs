@@ -946,11 +946,11 @@ fn pcal_uncomment_fails(text: &str, begin_line: u32, end_line: u32) -> bool {
     let mut alg_line = 0usize;
     let mut alg_col = 0usize;
     let mut found_begin = false;
+    // pcal.trans.removeTabs appends a space to every line before pcal.Validator matches
+    // `^[=]+$`, so SANY never stops at an inner `====` (the outer closing `====` is already
+    // excluded by `end_line` above)
     while alg_line < detabbed.len() && !found_begin {
         let line = &detabbed[alg_line];
-        if !line.is_empty() && line.bytes().all(|b| b == b'=') {
-            break;
-        }
         if let Some(pos) = line.find("--algorithm") {
             alg_col = line[..pos].chars().count() + "--algorithm".len();
             found_begin = true;
@@ -1040,4 +1040,41 @@ fn find_token_pair(lines: &[String], from: usize, tok1: &str, tok2: &str) -> Opt
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pcal_uncomment_fails;
+
+    #[test]
+    fn pcal_uncomment_matches_sany_around_inner_and_outer_module_end() {
+        // SANY validates PlusCal blocks that appear after an inner submodule's `====`
+        // (pcal.trans.removeTabs appends a space to every line before Validator checks `^[=]+$`)
+        let inner = "\
+---- MODULE InnerEq ----
+---- MODULE Inner ----
+x == 1
+====
+(* --algorithm A {
+  variable y = \"unterminated
+} *)
+\\* BEGIN TRANSLATION
+\\* END TRANSLATION
+====
+";
+        assert!(pcal_uncomment_fails(inner, 1, 10));
+
+        // text after the outer module's closing `====` lies past `end_line` and is ignored
+        let after_outer = "\
+---- MODULE AfterEnd ----
+x == 1
+====
+(* --algorithm A {
+  variable y = \"unterminated
+} *)
+\\* BEGIN TRANSLATION
+\\* END TRANSLATION
+";
+        assert!(!pcal_uncomment_fails(after_outer, 1, 3));
+    }
 }

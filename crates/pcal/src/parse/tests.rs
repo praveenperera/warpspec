@@ -1,5 +1,5 @@
 //! Tests against pcal.trans's own `ParseAlgorithm`: the expected values are what the oracle
-//! jar printed for the same inputs (`_scratch/a2-parse/Harness.java`)
+//! jar printed for the same inputs
 
 use super::*;
 use crate::ast::AstPrinter;

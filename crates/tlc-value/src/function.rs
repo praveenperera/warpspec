@@ -18,9 +18,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use crate::order::{Order, OrderLog, Slots};
+use crate::order::{Order, Slots};
 use crate::{
-    Budget, Dom, Items, LazySet, RecordForm, RuntimeClass, Value, cmp, eq, model_type, try_sort_by,
+    Budget, Dom, Items, RecordForm, RuntimeClass, Value, cmp, eq, model_type, try_sort_by,
 };
 use warpspec_value::{Fault, R};
 
@@ -98,25 +98,6 @@ impl FcnDomain {
             record: kind != FcnKind::IntervalFcn && all_strs,
             ints: all_ints,
         }
-    }
-
-    /// The conversions of a materialized function, or None for any other value
-    pub fn of_value(v: &Value) -> Option<Self> {
-        let kind = v.fcn_spec()?.kind;
-        Some(match v {
-            Value::Fun(kv, _) => Self::of(kv.iter().map(|(k, _)| k), kind),
-            Value::Seq(xs, _) => Self {
-                tuple: true,
-                record: xs.is_empty() && kind != FcnKind::IntervalFcn,
-                ints: true,
-            },
-            Value::Rec(fs, _) => Self {
-                tuple: fs.is_empty(),
-                record: true,
-                ints: fs.is_empty(),
-            },
-            _ => return None,
-        })
     }
 }
 
@@ -389,104 +370,6 @@ impl FcnSpec {
             order: DomainOrder::Normalized,
         }
     }
-
-    /// Whether TLC's normalization of a domain with keys `keys` in storage order raises.
-    /// A layout without evidence is checked both ways round, and a pair that compares only
-    /// one way refuses, as the direction TLC took is not known
-    pub fn sort_stops(self, keys: &[&Value], b: Budget<'_>) -> R<bool> {
-        match self.order {
-            DomainOrder::Failed => Ok(true),
-            DomainOrder::Normalized => Ok(false),
-            DomainOrder::Insertion => {
-                if b.immutable_order {
-                    return Err(Fault::unsupported(
-                        "function or record normalization depends on evaluation order",
-                    ));
-                }
-                Ok(false)
-            }
-            DomainOrder::Unchecked => layout_sort_stops(keys, b),
-        }
-    }
-
-    /// Whether TLC's equality of a function of this class with domain `xs` and one of class
-    /// `other` with domain `ys` raises before it reaches any image: the record conversion,
-    /// either normalization, an interval domain meeting a non-integer, or the first pair of
-    /// keys, walked in TLC's order, that it cannot compare
-    pub fn domains_stop(self, xs: &[&Value], other: Self, ys: &[&Value], b: Budget<'_>) -> R<bool> {
-        if self.kind == FcnKind::Record
-            && !xs.is_empty()
-            && !FcnDomain::of(ys.iter().copied(), other.kind).record
-        {
-            return Ok(true);
-        }
-        if self.sort_stops(xs, b)? || other.sort_stops(ys, b)? {
-            return Ok(true);
-        }
-        if xs.len() != ys.len() {
-            return Ok(false);
-        }
-        let ints = |ks: &[&Value]| ks.iter().all(|k| matches!(k, Value::Int(_)));
-        if self.kind.has_interval() && !ints(ys) || other.kind.has_interval() && !ints(xs) {
-            return Ok(true);
-        }
-        let (p, q) = (tlc_order(xs, b)?, tlc_order(ys, b)?);
-        b.isolated(|b| {
-            for (&i, &j) in p.iter().zip(&q) {
-                b.tick()?;
-                match eq(xs[i], ys[j], b) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(false),
-                    Err(f) if f.is_tlc_error() => return Ok(true),
-                    Err(f) => return Err(f),
-                }
-            }
-            Ok(false)
-        })
-    }
-}
-
-/// Whether TLC's normalization of a layout without evidence raises: keys of one scalar kind
-/// never do, a pair that fails both ways always does, and a pair that fails one way only
-/// refuses
-pub fn layout_sort_stops(keys: &[&Value], b: Budget<'_>) -> R<bool> {
-    if keys.len() < 2
-        || keys.iter().all(|k| matches!(k, Value::Int(_)))
-        || keys.iter().all(|k| matches!(k, Value::Str(_)))
-        || keys.iter().all(|k| matches!(k, Value::Bool(_)))
-    {
-        return Ok(false);
-    }
-    let b = b.for_storage();
-    let fails = |x: &Value, y: &Value| match cmp(x, y, b) {
-        Ok(_) => Ok(false),
-        Err(f) if f.is_tlc_error() => Ok(true),
-        Err(f) => Err(f),
-    };
-    let mut stops = false;
-    for (i, &k) in keys.iter().enumerate() {
-        for &other in &keys[..i] {
-            b.tick()?;
-            match (fails(k, other)?, fails(other, k)?) {
-                (true, true) => stops = true,
-                (false, false) => {}
-                _ => {
-                    return Err(Fault::unsupported(
-                        "whether TLC can sort this domain depends on its construction order",
-                    ));
-                }
-            }
-        }
-    }
-    Ok(stops)
-}
-
-impl Budget<'_> {
-    /// Run a speculative operation without publishing normalization to aliases
-    pub(crate) fn isolated<T>(self, f: impl FnOnce(Budget<'_>) -> T) -> T {
-        let log = OrderLog::default();
-        log.isolated(|| f(self.with_order_log(&log)))
-    }
 }
 
 /// Why `TupleValue.apply` or `RecordValue.apply` rejected a lookup, which determines which
@@ -585,11 +468,9 @@ impl Value {
                     arg,
                     b,
                 ),
-                (Value::Model(m), _) if model_type(m).is_none() => Ok(None),
-                _ => Err(Fault::eval(format!(
-                    "Attempted to apply record {self} to {} {arg}, which is not a string",
-                    arg.describe()
-                ))),
+                (_, None) => {
+                    unreachable!("receiver_kind_error rejects non-string record lookups")
+                }
             },
             v => Err(Fault::eval(format!(
                 "Attempted to apply {} {v} to an argument, which is not a function",
@@ -614,17 +495,6 @@ impl Value {
             "Attempted to access {what}: {}",
             crate::formats::ppr(&arg.to_string())
         ))
-    }
-
-    /// The storage positions of a function-like value's entries in the order TLC's linear
-    /// `select` visits them, None for any other value
-    pub fn snapshot_slots(&self) -> Option<Vec<usize>> {
-        Some(match self {
-            Self::Seq(xs, _) => xs.snapshot_slots().collect(),
-            Self::Rec(fs, _) => fs.snapshot_slots().collect(),
-            Self::Fun(kv, _) => kv.snapshot_slots().collect(),
-            _ => return None,
-        })
     }
 
     /// `f[k]` as TLC evaluates it, its error outside the domain included
@@ -696,56 +566,8 @@ impl Value {
         }
     }
 
-    /// Whether two values may share one runtime slot: equal as TLA+ values and, at every
-    /// depth, the same Java class, domain form, normalization state and snapshot order, which
-    /// mathematical equality ignores
-    pub fn same_runtime_identity(&self, other: &Value) -> bool {
-        if self.runtime_class() != other.runtime_class()
-            // `normalization()`, `insertion_order()` and `sort_fault()` cover TLC's `isNorm`
-            // and entry order; `DomainOrder::Unchecked` vs `Normalized` is internal provenance
-            // that behaves identically in `LookupStrategy::of`
-            || self.fcn_spec().map(|s| s.kind) != other.fcn_spec().map(|s| s.kind)
-            || self.domain_form() != other.domain_form()
-            || self.normalization() != other.normalization()
-            || self.insertion_order() != other.insertion_order()
-            || self.sort_fault().is_some() != other.sort_fault().is_some()
-        {
-            return false;
-        }
-        fn all<T>(a: &Items<T>, b: &Items<T>, same: impl Fn(&T, &T) -> bool) -> bool {
-            Items::ptr_eq(a, b)
-                || (a.len() == b.len()
-                    && a.may_equal(b)
-                    && a.snapshot_iter()
-                        .zip(b.snapshot_iter())
-                        .all(|(x, y)| same(x, y)))
-        }
-        match (self, other) {
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
-            (Value::Set(a), Value::Set(b)) => all(a, b, Value::same_runtime_identity),
-            (Value::Seq(a, d), Value::Seq(e, f)) => {
-                d == f && all(a, e, Value::same_runtime_identity)
-            }
-            (Value::Rec(a, d), Value::Rec(e, f)) => {
-                d == f && all(a, e, |x, y| x.0 == y.0 && x.1.same_runtime_identity(&y.1))
-            }
-            (Value::Fun(a, d), Value::Fun(e, f)) => {
-                d == f
-                    && all(a, e, |x, y| {
-                        x.0.same_runtime_identity(&y.0) && x.1.same_runtime_identity(&y.1)
-                    })
-            }
-            (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
-            (Value::Lazy(a), Value::Lazy(b)) => {
-                LazySet::ptr_eq(a, b) || (a.source() == b.source() && **a == **b)
-            }
-            _ => false,
-        }
-    }
-
-    /// Hash the current runtime identity compared by [`Self::same_runtime_identity`]
+    /// Hash the current runtime identity (Java class, domain form, normalization state, and
+    /// snapshot order)
     ///
     /// Normalization can change this identity, so it is only a key for a snapshot
     pub fn hash_runtime_identity(&self, state: &mut impl Hasher) {

@@ -521,31 +521,3 @@ pub fn module_argument(op: &str, expected: &str, value: &Value, b: Budget<'_>) -
         Err(f) => f,
     }
 }
-
-/// Whether structural equality can replace TLC equality in either direction without forcing
-pub fn flat_comparable(a: &Value, b: &Value) -> bool {
-    use crate::Facts;
-    use warpspec_value::{Clash, clash};
-    if let (Some(x), Some(y)) = (a.scalar_top(), b.scalar_top()) {
-        return clash(x, y) != Some(Clash::Error);
-    }
-    if a.normalization() != Normalization::Normalized
-        || b.normalization() != Normalization::Normalized
-    {
-        return false;
-    }
-    match (a, b) {
-        (Value::Seq(xs, _), Value::Seq(ys, _)) => {
-            xs.len() != ys.len() || xs.iter().zip(ys.iter()).all(|(x, y)| flat_comparable(x, y))
-        }
-        (Value::Rec(xs, _), Value::Rec(ys, _)) => {
-            xs.len() != ys.len()
-                || xs.iter().zip(ys.iter()).any(|(x, y)| x.0 != y.0)
-                || xs
-                    .iter()
-                    .zip(ys.iter())
-                    .all(|(x, y)| flat_comparable(&x.1, &y.1))
-        }
-        _ => false,
-    }
-}

@@ -538,30 +538,33 @@ impl<'a> Parser<'a> {
     fn constant_decl(&mut self) -> PResult<Decl> {
         let tok = self.peek();
         match tok.kind {
-            Tk::Ident => {
-                let name = self.identifier()?;
-                let mut arity = 0;
-                let mut end = name.range;
-                if self.kind() == Tk::LParen && self.kind_at(1) == Tk::Us {
-                    self.bump();
-                    self.bump();
-                    arity = 1;
-                    while self.eat(Tk::Comma).is_some() {
-                        self.expect(Tk::Us, "_")?;
-                        arity += 1;
-                    }
-                    end = self.expect(Tk::RParen, ")")?.range();
-                }
-                Ok(Decl {
-                    range: span(name.range, end),
-                    raw_name: name.name.clone(),
-                    kind: DeclKind::Ident,
-                    name,
-                    arity,
-                })
-            }
+            Tk::Ident => self.ident_decl(),
             _ => self.some_fix_decl(),
         }
+    }
+
+    /// `IdentDecl`: `x` or `F(_, _)`
+    fn ident_decl(&mut self) -> PResult<Decl> {
+        let name = self.identifier()?;
+        let mut arity = 0;
+        let mut end = name.range;
+        if self.kind() == Tk::LParen && self.kind_at(1) == Tk::Us {
+            self.bump();
+            self.bump();
+            arity = 1;
+            while self.eat(Tk::Comma).is_some() {
+                self.expect(Tk::Us, "_")?;
+                arity += 1;
+            }
+            end = self.expect(Tk::RParen, ")")?.range();
+        }
+        Ok(Decl {
+            range: span(name.range, end),
+            raw_name: name.name.clone(),
+            kind: DeclKind::Ident,
+            name,
+            arity,
+        })
     }
 
     /// `SomeFixDecl`: `-. _`, `_ + _` or `_ ^+`

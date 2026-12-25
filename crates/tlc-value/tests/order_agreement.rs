@@ -174,7 +174,6 @@ fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
     }
     let apart = |x: &Value, y: &Value| {
         assert_eq!(x, y);
-        assert!(!x.same_runtime_identity(y));
         assert_ne!(digest(x), digest(y));
         assert_ne!(
             digest(&Value::tuple(Items::small(vec![x.clone()]))),
@@ -202,7 +201,6 @@ fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
     assert_eq!(bad.fcn_spec().unwrap().order, DomainOrder::Failed);
     apart(&good, &bad);
     let again = Value::Fun(Items::normalized_graph(entries, B).unwrap(), Dom::Listed);
-    assert!(good.same_runtime_identity(&again));
     assert_eq!(digest(&good), digest(&again));
     let snapshot = |keys: [i64; 2]| {
         Value::Fun(
@@ -263,13 +261,6 @@ fn immutable_order_refuses_observable_normalization() {
     assert!(f.select_slot(&empty_int, imm).unwrap_err().is_tlc_error());
     assert!(f.domain(imm).unwrap_err().is_refusal());
     assert!(f.force(imm).unwrap_err().is_refusal());
-    assert!(
-        f.fcn_spec()
-            .unwrap()
-            .sort_stops(&[], imm)
-            .unwrap_err()
-            .is_refusal()
-    );
     // refusing normalization leaves the function unnormalized for later reads
     assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
     assert!(f.select_slot(&empty_int, imm).unwrap_err().is_tlc_error());

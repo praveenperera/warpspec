@@ -278,8 +278,6 @@ impl<X: Copy> AtomKind<X> {
 /// An atom: what it tests, the host's scope it is evaluated in, and a name for messages
 #[derive(Clone, Debug)]
 pub struct Atom<X, E> {
-    /// The predicate or action the atom evaluates, always `kind.body()`
-    pub ast: X,
     pub kind: AtomKind<X>,
     pub env: E,
     pub label: String,
@@ -308,7 +306,6 @@ impl<X: Copy, E> Atoms<X, E> {
         E: Clone,
     {
         self.state.push(Atom {
-            ast: kind.body(),
             kind,
             env: env.clone(),
             label,
@@ -322,7 +319,6 @@ impl<X: Copy, E> Atoms<X, E> {
         E: Clone,
     {
         self.step.push(Atom {
-            ast: kind.body(),
             kind,
             env: env.clone(),
             label,
@@ -751,22 +747,6 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                     );
                     always(Tf::Step(k, true))
                 }
-                // []<><<A>>_v, the one form TLC takes <><<A>>_v in
-                Shape::Eventually(y) => match self.host.shape(y, env) {
-                    Shape::Angle { act, sub } => {
-                        let k = self.atoms.step_atom(
-                            AtomKind::Angle {
-                                act,
-                                sub,
-                                enabled: None,
-                            },
-                            env,
-                            format!("{name}: <<A>>_v"),
-                        );
-                        always(eventually(Tf::Step(k, true)))
-                    }
-                    _ => always(eventually(self.tr(name, y, env, d)?)),
-                },
                 _ => always(self.tr(name, x, env, d)?),
             },
             Shape::Eventually(x) => match self.host.shape(x, env) {

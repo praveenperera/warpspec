@@ -127,12 +127,6 @@ impl<T> List<T> {
         Some(ptr)
     }
 
-    /// An allocation for a list of `len` parts, its header written and its parts not.
-    fn alloc_for(len: usize) -> NonNull<Header> {
-        let (layout, _) = Self::layout(len);
-        Self::try_alloc_for(len).unwrap_or_else(|| handle_alloc_error(layout))
-    }
-
     /// Fallibly moves the parts of `v` into one allocation, returning `None` on OOM.
     pub fn try_from_vec(mut v: Vec<T>) -> Option<Self> {
         let len = v.len();
@@ -247,63 +241,18 @@ impl<T> List<T> {
     /// `Rc<[T]>` collects an iterator of known length, so a large list is never held twice
     /// while it is built. An iterator that breaks its length is collected through a vector.
     fn from_exact(len: usize, mut it: impl Iterator<Item = T>) -> Self {
-        /// Drops the parts written so far and frees the allocation, unless forgotten.
-        struct Partial<T> {
-            ptr: NonNull<Header>,
-            parts: *mut T,
-            written: usize,
-            _parts: PhantomData<T>,
-        }
-        impl<T> Drop for Partial<T> {
-            fn drop(&mut self) {
-                // SAFETY: `written` parts were written at `parts`, and the allocation was
-                // made by `alloc_for` with the length its header holds.
-                unsafe {
-                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
-                        self.parts,
-                        self.written,
-                    ));
-                    let (layout, _) = List::<T>::layout(self.ptr.as_ref().len);
-                    std::ptr::drop_in_place(self.ptr.as_ptr());
-                    dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
-                }
+        match Self::try_from_exact_len(len, &mut it, |_| Ok::<(), std::convert::Infallible>(())) {
+            Ok(list) => list,
+            Err(ExactErr::Alloc) => {
+                let (layout, _) = Self::layout(len);
+                handle_alloc_error(layout)
+            }
+            Err(ExactErr::Admit(never)) => match never {},
+            Err(ExactErr::Mismatch(mut v)) => {
+                v.extend(it);
+                List::from_vec(v)
             }
         }
-        let ptr = Self::alloc_for(len);
-        let (_, offset) = Self::layout(len);
-        let mut partial = Partial {
-            ptr,
-            // SAFETY: the parts start `offset` bytes into the allocation.
-            parts: unsafe { ptr.as_ptr().cast::<u8>().add(offset).cast::<T>() },
-            written: 0,
-            _parts: PhantomData::<T>,
-        };
-        while partial.written < len {
-            let Some(x) = it.next() else { break };
-            // SAFETY: slot `written` is below `len`, so inside the allocation, and unwritten.
-            unsafe { partial.parts.add(partial.written).write(x) };
-            partial.written += 1;
-        }
-        let extra = it.next();
-        if partial.written == len && extra.is_none() {
-            std::mem::forget(partial);
-            return List {
-                ptr,
-                _parts: PhantomData,
-            };
-        }
-        // the iterator gave another length than it promised: move what it gave to a vector
-        let mut v = Vec::with_capacity(partial.written + 1);
-        // SAFETY: the `written` parts are moved out, and `written` is reset so the guard
-        // frees the allocation without dropping them again.
-        unsafe {
-            v.extend((0..partial.written).map(|i| partial.parts.add(i).read()));
-        }
-        partial.written = 0;
-        drop(partial);
-        v.extend(extra);
-        v.extend(it);
-        List::from_vec(v)
     }
 
     /// Whether two lists are one.

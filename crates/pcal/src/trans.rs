@@ -117,12 +117,6 @@ pub fn perform_translation(spec: &[String], params: &mut Params) -> PcalResult<T
     if !st.disambiguate_report.is_empty() {
         messages.push("Warning: symbols were renamed.".to_string());
     }
-    if !st.error_report.is_empty() {
-        return Err(PcalError::new(
-            ErrorKind::SymbolTable,
-            st.error_report.clone(),
-        ));
-    }
     fix_ids::fix(&mut ast, &mut st)?;
 
     // `PCalTLAGenerator.translate`

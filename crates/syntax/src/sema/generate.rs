@@ -105,7 +105,6 @@ impl ModuleTable {
                     recursive_section: -1,
                     is_defined: true,
                     labels: None,
-                    compound_id: None,
                     levels: Default::default(),
                 }),
             );
@@ -270,7 +269,6 @@ pub(super) struct Generator<'g> {
     unresolved_cnt: [i32; MAX_LET_IN_LEVEL],
     unresolved_sum: i32,
     recursive_section_count: i32,
-    module_nesting_level: i32,
     /// `ModuleNode.recursiveDecls`: the RECURSIVE declarations of each module being generated
     recursive_decls: HashMap<NodeId, Vec<NodeId>>,
     /// The levels of the enclosing step proofs, which an unnumbered proof's level follows
@@ -303,7 +301,6 @@ impl<'g> Generator<'g> {
             unresolved_cnt: [0; MAX_LET_IN_LEVEL],
             unresolved_sum: 0,
             recursive_section_count: 0,
-            module_nesting_level: -1,
             recursive_decls: HashMap::new(),
             proof_levels: Vec::new(),
         }
@@ -387,7 +384,6 @@ impl<'g> Generator<'g> {
                 recursive_section: -1,
                 is_defined: false,
                 labels: None,
-                compound_id: None,
                 levels: Default::default(),
             }),
         );
@@ -695,7 +691,6 @@ impl<'g> Generator<'g> {
                 recursive_section: -1,
                 is_defined: defined,
                 labels: None,
-                compound_id: None,
                 levels: DefLevels::default(),
             }),
         );

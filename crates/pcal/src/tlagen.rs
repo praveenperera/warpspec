@@ -15,11 +15,8 @@ use crate::ast::{
 use crate::error::{ErrorKind, PcalError, PcalResult};
 use crate::expr::TLAExpr;
 use crate::params::{FairnessOption, Params, ParseFlags};
-use crate::symtab::{PcalSymTab, SymType};
+use crate::symtab::{PcalSymTab, SymType, as_labeled};
 use crate::token::{TLAToken, TokenType, jlen, tok_ref};
-
-/// `PcalTLAGen.boxUnderCASE`: `pc`'s initial `CASE` puts each `[]` under the `CASE`
-const BOX_UNDER_CASE: bool = true;
 
 /// `PcalTLAGen.generate`: the translation's lines, after the lines of `report`
 pub fn generate(
@@ -40,12 +37,16 @@ pub fn generate(
     Ok(g.tlacode)
 }
 
-/// `PcalTLAGen.SortSass`: the assignments ordered by variable name, keeping the order of
+/// `PcalTLAGen.SortSass`: sorts assignments in place by variable name, keeping the order of
 /// assignments to the same variable. Java's insertion sort picks the first least element each
 /// time, which a stable sort reproduces
+pub(crate) fn sort_sass_in_place(ass: &mut [SingleAssign]) {
+    ass.sort_by(|a, b| java_compare(&a.lhs.var, &b.lhs.var));
+}
+
 fn sort_sass(ass: &[SingleAssign]) -> Vec<SingleAssign> {
     let mut sorted = ass.to_vec();
-    sorted.sort_by(|a, b| java_compare(&a.lhs.var, &b.lhs.var));
+    sort_sass_in_place(&mut sorted);
     sorted
 }
 
@@ -133,7 +134,7 @@ impl<'a> Gen<'a> {
             self.gen_procedure(p)?;
         }
         for stmt in &ast.body {
-            let ls = expect_labeled(stmt)?;
+            let ls = as_labeled(stmt)?;
             self.next_step.push(ls.label.clone());
             self.gen_labeled_stmt(ls, Context::Body)?;
         }
@@ -170,7 +171,7 @@ impl<'a> Gen<'a> {
             self.next_step.push(ast.name.clone());
         }
         for stmt in &ast.body {
-            self.gen_labeled_stmt(expect_labeled(stmt)?, Context::Procedure)?;
+            self.gen_labeled_stmt(as_labeled(stmt)?, Context::Procedure)?;
         }
         let argument = if self.mp { "(self)" } else { "" };
         self.gen_disjunction(&ast.name, argument, &ast.body)
@@ -183,7 +184,7 @@ impl<'a> Gen<'a> {
         self.add_token(&buf);
         let indent_spaces = nspaces(jlen(&buf) + 2);
         for (i, stmt) in body.iter().enumerate() {
-            let disjunct = format!("{}{argument}", expect_labeled(stmt)?.label);
+            let disjunct = format!("{}{argument}", as_labeled(stmt)?.label);
             if i != 0 && jlen(&self.next_line) + 7 + jlen(&disjunct) > self.wrap_column {
                 self.end_line();
             }
@@ -216,7 +217,7 @@ impl<'a> Gen<'a> {
             self.next_step.push(ast.name.clone());
         }
         for stmt in &ast.body {
-            self.gen_labeled_stmt(expect_labeled(stmt)?, Context::Process)?;
+            self.gen_labeled_stmt(as_labeled(stmt)?, Context::Process)?;
         }
         if !self.flags.omit_pc {
             let argument = if is_set { "(self)" } else { "" };
@@ -966,10 +967,7 @@ impl<'a> Gen<'a> {
                 } else {
                     is.push_str("/\\ pc = [self \\in ProcSet |-> ");
                 }
-                let mut col_pc = jlen(&is);
-                if BOX_UNDER_CASE {
-                    col_pc -= 3;
-                }
+                let col_pc = jlen(&is) - 3;
                 let last = st.processes.len().saturating_sub(1);
                 for (p, pe) in st.processes.iter().enumerate() {
                     let i_pc = pe.i_pc.as_deref().unwrap_or("null");
@@ -981,8 +979,6 @@ impl<'a> Gen<'a> {
                         is = format!(" -> \"{i_pc}");
                         if p == last {
                             is.push_str("\"]");
-                        } else if !BOX_UNDER_CASE {
-                            is.push_str("\" []");
                         } else {
                             is.push('"');
                         }
@@ -992,7 +988,7 @@ impl<'a> Gen<'a> {
                     self.add_token(&is);
                     self.end_line();
                     is = nspaces(col_pc);
-                    if BOX_UNDER_CASE && p < last {
+                    if p < last {
                         is.push_str("[] ");
                     }
                 }
@@ -1419,16 +1415,6 @@ impl<'a> Gen<'a> {
             self.next_line.push_str(&sv[0]);
         }
         Ok(())
-    }
-}
-
-/// A body statement must be labeled by now; pcal.trans casts it and would fail
-fn expect_labeled(stmt: &Stmt) -> PcalResult<&LabeledStmt> {
-    match stmt {
-        Stmt::LabeledStmt(ls) => Ok(ls),
-        _ => Err(PcalError::bug(
-            "ClassCastException: a body statement is not a LabeledStmt",
-        )),
     }
 }
 

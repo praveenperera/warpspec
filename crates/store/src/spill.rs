@@ -1441,7 +1441,9 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                 // states' own faults, as below, and its misses are dropped unchecked
                 Expanded::Done(c) if *full && !self.orbits => {
                     acc.add_generated(c);
-                    self.past_overflow(Overflowed { before: c.expand, after: Faults::default() }, out, kept, acc)?;
+                    let mut before = c.expand;
+                    before.add(c.reached);
+                    self.past_overflow(Overflowed { before, after: c.late }, out, kept, acc)?;
                     a = b;
                 }
                 Expanded::Done(c) => {
@@ -2429,5 +2431,91 @@ mod tests {
         let before = st.stats.file_runs;
         st.add_run((2000..2500).collect()).unwrap();
         assert_eq!(st.stats.file_runs, before);
+    }
+
+    #[test]
+    fn past_overflow_done_span_preserves_reached_and_late_faults() {
+        /// Two-state level: state 1 overflows with no fault; state 2 completes (`Done`) with
+        /// configured `reached` and `late` faults
+        struct DoneAfterOverflow {
+            done_faults: Counts,
+        }
+
+        impl Engine for DoneAfterOverflow {
+            fn chunk(&self) -> usize {
+                1
+            }
+
+            fn geo(&self) -> cset::Geo {
+                cset::Geo::new(cset::MIN_NB)
+            }
+
+            fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+                if seed {
+                    out.words.extend_from_slice(words);
+                    out.fps.extend(words.iter().map(|x| x.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1));
+                    return Ok(Expanded::Done(Counts { gen_all: words.len() as u64, gen_in: words.len() as u64, ..Default::default() }));
+                }
+                if words == [1] {
+                    Ok(Expanded::Overflow(Overflowed::default()))
+                } else {
+                    Ok(Expanded::Done(self.done_faults))
+                }
+            }
+
+            fn end_level(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            fn insert(&mut self, _words: &[u64], _fps: &[u64]) -> Result<u64> {
+                Ok(0)
+            }
+
+            fn flush_hot(&mut self, _piece: u64, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let check = |err: u64, inv: u32| -> Result<()> {
+            if inv != 0 {
+                bail!("invariant {inv}");
+            }
+            if err & 4 != 0 {
+                bail!("eval error");
+            }
+            if err & 8 != 0 {
+                bail!("table full");
+            }
+            Ok(())
+        };
+
+        // 1) `c.reached` invariant failure on a Done span after overflow is preserved
+        let cfg = Config { dir: dir("past-overflow-reached"), ram: 1 << 20 };
+        let mut eng = DoneAfterOverflow {
+            done_faults: Counts {
+                gen_all: 1,
+                gen_in: 1,
+                reached: Faults { err: 1, inv: 2 },
+                late: Faults { err: 1, inv: 5 },
+                ..Default::default()
+            },
+        };
+        let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
+        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("reached invariant must fail");
+        assert_eq!(err.to_string(), "invariant 2");
+
+        // 2) `c.late` failure on a Done span after overflow is preserved when expand/reached pass
+        let cfg = Config { dir: dir("past-overflow-late"), ram: 1 << 20 };
+        let mut eng = DoneAfterOverflow {
+            done_faults: Counts {
+                gen_all: 1,
+                gen_in: 1,
+                late: Faults { err: 4, inv: 0 },
+                ..Default::default()
+            },
+        };
+        let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
+        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("late fault must fail");
+        assert_eq!(err.to_string(), "eval error");
     }
 }
