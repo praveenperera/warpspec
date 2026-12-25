@@ -615,3 +615,60 @@ fn tight_code_cache_limit_drops_wsmeta_and_preserves_wscode() {
         "optional .wsmeta stays dropped under tight budget"
     );
 }
+
+/// When the total cache budget is near its limit, stale older model entries are evicted before
+/// a freshly written `.wscode`/`.wsmeta` pair so both the fresh image and its metadata survive
+#[test]
+fn stale_models_evict_before_fresh_wscode_and_wsmeta_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // seed an older stamped model directory in v1/models/
+    let old_key = "f".repeat(64);
+    let old_model = root.join("v1/models").join(&old_key);
+    fs::create_dir_all(&old_model).unwrap();
+    let marker = format!("warpspec-model\n{old_key}\n");
+    fs::write(old_model.join(".warpspec-model"), &marker).unwrap();
+    let payload_path = old_model.join("runner");
+    fs::write(&payload_path, vec![0u8; 256 * 1024]).unwrap();
+    let stale_time = SystemTime::now() - Duration::from_secs(3600);
+    let times = fs::FileTimes::new().set_modified(stale_time);
+    for path in [old_model.join(".warpspec-model"), payload_path] {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+
+    // run a JIT check with a total budget larger than the fresh pair but smaller than
+    // old_model + fresh pair
+    let out = harness::warpspec(&[
+        "check",
+        LOCK,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+        "--threads",
+        "1",
+    ])
+    .arg("--cache-dir")
+    .arg(root)
+    .args(["--cache-max", "200K"])
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", harness::stdout(&out));
+    let report = harness::json(&out);
+    let key = report["cache"]["key"].as_str().expect("cache key");
+    assert!(!old_model.exists(), "stale old model must be evicted first");
+    assert!(
+        root.join(format!("v1/code/{key}.wscode")).is_file(),
+        "fresh .wscode must survive"
+    );
+    assert!(
+        root.join(format!("v1/meta/{key}.wsmeta")).is_file(),
+        "fresh .wsmeta must survive when evicting stale models brings total within budget"
+    );
+}

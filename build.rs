@@ -384,7 +384,7 @@ fn runtime_files(mut files: Vec<Entry>, out_dir: &Path) {
 /// end, the interpreter startup handoff, the Cranelift backend and the IR it compiles, the
 /// arena whose seeded handles that code names as constants, the value core that orders and
 /// builds the arena's values, and the CPU runners
-const CODE_BUILD_DIRS: [&str; 11] = [
+const CODE_BUILD_DIRS: [&str; 12] = [
     "crates/abi/src",
     "crates/cranelift/src",
     "crates/lir/src",
@@ -394,6 +394,7 @@ const CODE_BUILD_DIRS: [&str; 11] = [
     "crates/syntax/src",
     "crates/sema/src",
     "crates/interp/src",
+    "crates/trace/src",
     "crates/gen/src",
     "src",
 ];
@@ -411,6 +412,7 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("crates/syntax/Cargo.toml"),
         PathBuf::from("crates/sema/Cargo.toml"),
         PathBuf::from("crates/interp/Cargo.toml"),
+        PathBuf::from("crates/trace/Cargo.toml"),
         PathBuf::from("Cargo.toml"),
         PathBuf::from("crates/gen/Cargo.toml"),
         PathBuf::from("crates/lir/build.rs"),

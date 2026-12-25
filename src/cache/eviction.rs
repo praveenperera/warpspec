@@ -1,6 +1,6 @@
 use super::{CudaCompiler, kernel_dir, key::Key};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -246,24 +246,29 @@ pub(crate) enum Limit {
 }
 
 pub(crate) fn trim(mut entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Result<(usize, u64)> {
-    let live_codes: HashSet<String> = entries
+    let live_code_used: HashMap<String, SystemTime> = entries
         .iter()
-        .filter_map(|e| e.key.as_ref().map(ToString::to_string))
+        .filter_map(|e| e.key.as_ref().map(|k| (k.to_string(), e.used)))
         .collect();
-    // evict optional `.wsmeta` files (orphaned first, then live metadata) before deleting live
-    // `.wscode` images or other managed entries, so a tight budget between `S` and `S + M`
-    // drops `.wsmeta` and preserves the `.wscode` image
-    let tier = |e: &Entry| -> u8 {
+    // two-tier eviction order:
+    // - tier 0: orphaned `.wsmeta` files (no matching live `.wscode`), oldest first
+    // - tier 1: all live entries in LRU order, keying each live `.wsmeta` at
+    //   `min(meta.used, paired_code.used)` right before its own `.wscode` so tight budgets
+    //   between `S` and `S + M` drop optional `.wsmeta` before `.wscode` while stale older
+    //   models and runners are always evicted ahead of fresh `.wsmeta`
+    let sort_key = |e: &Entry| -> (u8, SystemTime, u8) {
         match &e.meta_key {
-            Some(k) if !live_codes.contains(&k.to_string()) => 0,
-            Some(_) => 1,
-            None => 2,
+            Some(k) => match live_code_used.get(&k.to_string()) {
+                None => (0, e.used, 0),
+                Some(&code_used) => (1, e.used.min(code_used), 0),
+            },
+            None => (1, e.used, 1),
         }
     };
     entries.sort_by(|a, b| {
-        tier(a)
-            .cmp(&tier(b))
-            .then_with(|| (a.used, &a.path).cmp(&(b.used, &b.path)))
+        sort_key(a)
+            .cmp(&sort_key(b))
+            .then_with(|| a.path.cmp(&b.path))
     });
     let meta_by_key: HashMap<String, usize> = entries
         .iter()

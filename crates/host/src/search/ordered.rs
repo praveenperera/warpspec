@@ -229,7 +229,7 @@ impl<P: Spec> Search<'_, P> {
         loop {
             if can_fast_bitmap
                 && !fast_bitmap_tried
-                && expanded == start_expanded
+                && (expanded > start_expanded || meta.intern.is_none())
                 && let Route::Parallel(quiet) = route
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
@@ -313,9 +313,13 @@ impl<P: Spec> Search<'_, P> {
 
             // settle clean rows in parallel; only a suspect row (a check failure, fault, deadlock,
             // overflow, or a span whose claims table filled) falls through to the ordered walk
-            // (`P::ordered_builds`), so clean passing spans skip trace/ordered compilation
+            // (`P::ordered_builds`), so clean passing spans skip trace/ordered compilation. Arena
+            // models keep row 0 ordered so an earlier violating disjunct stops before a later
+            // unanswerable arena branch can taint the arena
             let mut stepped = None;
-            if let Some(spans) = &mut spans {
+            if (expanded > start_expanded || meta.intern.is_none())
+                && let Some(spans) = &mut spans
+            {
                 let before = cursor.totals;
                 let fanout = estimated_fanout(before.generated, prefix.emitted, expanded);
                 let on = span::Progress {

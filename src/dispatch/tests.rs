@@ -479,7 +479,9 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
         (calls, answer)
     };
 
-    // passing interned-arena model: warm hit must make 0 pipeline::compile calls (including row 0)
+    // passing interned-arena model: row 0 stays ordered to preserve branch-order soundness when
+    // an earlier violating disjunct precedes a later unanswerable arena operation, so warm JIT
+    // loads the cached search image and compiles lazily for row 0
     let arena_tla = "\
 ---- MODULE ArenaPass ----
 EXTENDS Naturals, Sequences
@@ -497,10 +499,48 @@ Inv == x.tag \\in {\"num\", \"seq\", \"set\"}
     assert_eq!(cold_ans.verdict(), &interp::Verdict::Passed);
     let (warm_calls, warm_ans) = run_spec("ArenaPass", arena_tla, arena_cfg, Cpu::Jit, &[]);
     assert_eq!(
-        warm_calls, 0,
-        "passing warm arena model must not invoke lazy pipeline::compile on row 0"
+        warm_calls, 1,
+        "arena model keeps row 0 ordered via lazy compile"
     );
     assert_eq!(warm_ans.verdict(), &interp::Verdict::Passed);
+
+    // row-0 arena violation before a later unanswerable arena disjunct must report the invariant
+    // violation rather than stopping as unsettled
+    let arena_viol_tla = "\
+---- MODULE ArenaRowZeroViol ----
+EXTENDS Naturals
+VARIABLES s, n
+Init == s = {{\"a\"}, {\"b\"}} /\\ n = 0
+Next == \\/ (n' = 5 /\\ s' = s)
+        \\/ ({1, 2} \\in s /\\ n' = 1 /\\ s' = s)
+        \\/ (s' = \"other\" /\\ n' = 0)
+Inv == n < 5
+====
+";
+    let arena_viol_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (cold_viol_calls, cold_viol_ans) = run_spec(
+        "ArenaRowZeroViol",
+        arena_viol_tla,
+        arena_viol_cfg,
+        Cpu::Jit,
+        &[],
+    );
+    assert_eq!(cold_viol_calls, 1);
+    assert_eq!(
+        cold_viol_ans.verdict(),
+        &interp::Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let (warm_viol_calls, warm_viol_ans) = run_spec(
+        "ArenaRowZeroViol",
+        arena_viol_tla,
+        arena_viol_cfg,
+        Cpu::Jit,
+        &[],
+    );
+    assert_eq!(warm_viol_calls, 1);
+    assert_eq!(warm_viol_ans.verdict(), cold_viol_ans.verdict());
 
     // passing liveness model: warm hit must make 0 pipeline::compile calls (including row 0)
     let live_tla = "\
