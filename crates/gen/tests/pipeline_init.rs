@@ -752,6 +752,22 @@ Next == /\ b' = b \cup {2}
             "SparseSet integer filter must not fold to a static Intersect mask: {sources:?}"
         );
     }
+    // filter over a small 2-element set drawn from a 0..20 bitset universe: preserving the
+    // tighter base cardinality (2 instead of 20) keeps the 3-tuple set map within MAX_UNROLL
+    let tight_card = Case {
+        name: "MaskTightCard",
+        body: r"VARIABLES x, y, b, out
+U == 0..20
+F == {m \in {x, y} : m > 0}
+Init == x \in {0, 1, 20} /\ y \in {0, 2, 20} /\ b = {0, 20} /\ out = FALSE
+Next == /\ x' = x /\ y' = y /\ b' = b
+        /\ out' = (<<1, 1, 1>> \in {<<a, p, c>> : a \in F, p \in F, c \in F})",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    {
+        let pkg = package(&tight_card, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+        assert!(pkg.lir().is_some());
+    }
     // fault-raising filter predicate: member 0 faults at runtime and must NOT be folded away
     let fault_hit = Case {
         name: "MaskFaultHit",
@@ -771,6 +787,7 @@ Next == s' = {m \in s : 10 \div m > 0}",
     for (case, expected_exit) in [
         (&folded, 0),
         (&mixed_sparse, 0),
+        (&tight_card, 0),
         (&fault_hit, 255),
         (&fault_avoided, 0),
     ] {

@@ -569,17 +569,50 @@ impl DiscoveryRuns {
         Ok(())
     }
 
-    /// Folds the geometrically sized `pending_runs` from smallest to largest in linear total work
-    fn collapse_pending_runs(&mut self) -> Vec<Entry> {
-        self.pending_sorted_len = 0;
-        let mut runs = std::mem::take(&mut self.pending_runs);
-        let Some(mut acc) = runs.pop() else {
-            return Vec::new();
-        };
-        while let Some(prev) = runs.pop() {
-            acc = merge_sorted_vecs(prev, acc);
+    /// Streams `runs` and `pending` directly into a new RAM or file-backed run without
+    /// materializing an intermediate combined vector
+    fn stream_merge_runs(
+        &mut self,
+        runs: Vec<Vec<Entry>>,
+        pending: BTreeMap<Fp128, u64>,
+    ) -> Result<()> {
+        let total: usize = pending.len() + runs.iter().map(Vec::len).sum::<usize>();
+        if total == 0 {
+            return Ok(());
         }
-        acc
+        let mut writer = self.writer(total as u64)?;
+        let mut vec_iters: Vec<std::vec::IntoIter<Entry>> =
+            runs.into_iter().filter(|r| !r.is_empty()).map(Vec::into_iter).collect();
+        let mut vec_heads: Vec<Option<Entry>> = vec_iters.iter_mut().map(Iterator::next).collect();
+        let mut map_iter = pending.into_iter();
+        let mut map_head = map_iter.next();
+        loop {
+            let mut best_vec: Option<(usize, Entry)> = None;
+            for (idx, head) in vec_heads.iter().enumerate() {
+                if let Some(entry) = *head
+                    && best_vec.is_none_or(|(_, cur)| entry.0 < cur.0)
+                {
+                    best_vec = Some((idx, entry));
+                }
+            }
+            match (map_head, best_vec) {
+                (Some(m), Some((_, v))) if m.0 < v.0 => {
+                    writer.push(m)?;
+                    map_head = map_iter.next();
+                }
+                (Some(m), None) => {
+                    writer.push(m)?;
+                    map_head = map_iter.next();
+                }
+                (_, Some((idx, v))) => {
+                    writer.push(v)?;
+                    vec_heads[idx] = vec_iters[idx].next();
+                }
+                (None, None) => break,
+            }
+        }
+        let run = self.finish(writer)?;
+        self.push_run(run)
     }
 
     /// Add `entries`, which ascend by key and none of which the index holds. They become one
@@ -608,44 +641,30 @@ impl DiscoveryRuns {
         if self.pending.is_empty() && self.pending_sorted_len == 0 {
             return self.write_vec_run(entries);
         }
-        let merged = self.collapse_pending_runs();
-        let sorted = if merged.is_empty() { entries } else { merge_sorted_vecs(merged, entries) };
-        if self.pending.is_empty() {
-            return self.write_vec_run(sorted);
-        }
-        let mut buffered = std::mem::take(&mut self.pending).into_iter().peekable();
-        let mut added = sorted.into_iter().peekable();
-        let len = buffered.len() + added.len();
-        self.write_run(len, std::iter::from_fn(|| match (buffered.peek(), added.peek()) {
-            (Some(a), Some(b)) if a.0 < b.0 => buffered.next(),
-            (Some(_), None) => buffered.next(),
-            _ => added.next(),
-        }))
+        let mut runs = std::mem::take(&mut self.pending_runs);
+        self.pending_sorted_len = 0;
+        runs.push(entries);
+        let pending = std::mem::take(&mut self.pending);
+        self.stream_merge_runs(runs, pending)
     }
 
     fn flush(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
-            let sorted = self.collapse_pending_runs();
-            if sorted.is_empty() {
-                return Ok(());
-            }
-            return self.write_vec_run(sorted);
+        if self.pending_len() == 0 {
+            return Ok(());
         }
-        if self.pending_sorted_len == 0 {
-            let entries = std::mem::take(&mut self.pending);
-            return self.write_run(entries.len(), entries);
+        if self.pending.is_empty() && self.pending_runs.len() == 1 {
+            let only = self.pending_runs.pop().unwrap();
+            self.pending_sorted_len = 0;
+            return self.write_vec_run(only);
         }
-        let mut map = std::mem::take(&mut self.pending).into_iter().peekable();
-        let mut sorted = self.collapse_pending_runs().into_iter().peekable();
-        let len = map.len() + sorted.len();
-        self.write_run(len, std::iter::from_fn(|| match (map.peek(), sorted.peek()) {
-            (Some(a), Some(b)) if a.0 < b.0 => map.next(),
-            (Some(_), None) => map.next(),
-            _ => sorted.next(),
-        }))
+        let runs = std::mem::take(&mut self.pending_runs);
+        self.pending_sorted_len = 0;
+        let pending = std::mem::take(&mut self.pending);
+        self.stream_merge_runs(runs, pending)
     }
 
-    fn write_vec_run(&mut self, entries: Vec<Entry>) -> Result<()> {
+    fn write_vec_run(&mut self, mut entries: Vec<Entry>) -> Result<()> {
+        entries.shrink_to_fit();
         let len = entries.len() as u64;
         if self.store.reserve(len.saturating_mul(BYTES)) {
             self.serial += 1;

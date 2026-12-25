@@ -20,6 +20,8 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::collections::HashSet;
+
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
@@ -36,14 +38,15 @@ use super::{
     too_large, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, LazyForm, MemberShape, OperatorCall, Origin, SetClass, Shape, ShapeFrames,
-    ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
+    Application, LazyForm, MAX_SET_BITS, MemberShape, OperatorCall, Origin, SetClass, Shape,
+    ShapeFrames, ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, stmts_need_runtime,
 };
-use crate::pipeline::types::{DeclineReason, VarRepr};
+use crate::pipeline::lower::rep::{layout_has_bitset, layout_lists_integers};
+use crate::pipeline::types::DeclineReason;
 use warpspec_lir::budget::{NODE_LIMIT, NodeBudget};
 
 /// Most members a register has room for of a set no stored form bounds
@@ -56,6 +59,9 @@ const MASK_UNIVERSE_LIMIT: usize = 512;
 /// Isolated node budget for one speculative constant-mask probe so a complex or failing
 /// predicate never burns the enclosing compilation's `NODE_LIMIT`
 const FOLD_TRIAL_LIMIT: u64 = 8_192;
+
+/// Cumulative node cap across all speculative constant-mask probes in one specialization run
+const FOLD_TOTAL_LIMIT: u64 = 65_536;
 
 /// The members `x' \in S` assigns, in TLC's order
 pub(super) enum Stream {
@@ -1113,18 +1119,26 @@ impl<'a> Spec<'a> {
         r
     }
 
-    /// Runs a speculative constant-mask probe under an isolated node budget so a declined or
-    /// over-budget probe never consumes the enclosing compilation's `NODE_LIMIT` or inflates its
-    /// unroll counter
+    /// Runs a speculative constant-mask probe under an isolated per-probe and cumulative node
+    /// budget so a declined or over-budget probe never consumes the enclosing compilation's
+    /// `NODE_LIMIT` or inflates its unroll counter
     fn fold_trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        if self.fold_spent >= FOLD_TOTAL_LIMIT {
+            return Ok(None);
+        }
         self.charge(1)?;
+        let remaining = FOLD_TOTAL_LIMIT.saturating_sub(self.fold_spent);
+        let limit = FOLD_TRIAL_LIMIT.min(remaining);
         let saved_budget = self.budget;
         let saved_unrolled = self.unrolled;
+        let saved_in_fold = self.in_fold_trial;
         let mut local = NodeBudget::default();
-        let precharge = NODE_LIMIT.get().saturating_sub(FOLD_TRIAL_LIMIT);
+        let precharge = NODE_LIMIT.get().saturating_sub(limit);
         let _ = local.charge(precharge);
         self.budget = local;
+        self.in_fold_trial = true;
         let res = self.trial(f);
+        self.in_fold_trial = saved_in_fold;
         self.budget = saved_budget;
         self.unrolled = saved_unrolled;
         match res {
@@ -1151,7 +1165,7 @@ impl<'a> Spec<'a> {
         };
         let base_shape = self.shape(base);
         let elem_shape = self.shapes.elem(base_shape);
-        if !self.is_bitmask_set(&sorts::of(base), elem_shape) {
+        if !self.is_bitmask_set(&sorts::of(base)) {
             return Ok(None);
         }
         let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
@@ -1200,7 +1214,12 @@ impl<'a> Spec<'a> {
         if let CoreVal::Dynamic(t, _) = &set {
             let ids: Vec<ShapeId> = kept.iter().map(|v| self.shapes.value(v.clone())).collect();
             let elem = self.shapes.join_all(ids);
-            let shape = self.shapes.set(elem, u32::try_from(kept.len()).ok());
+            let kept_len = u32::try_from(kept.len()).ok();
+            let card = match (self.capacity(base_shape), kept_len) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let shape = self.shapes.set(elem, card);
             self.holds(*t, shape);
         }
         Ok(Some(set))
@@ -1224,7 +1243,7 @@ impl<'a> Spec<'a> {
         let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
             return Ok(None);
         };
-        let bitmask = self.is_bitmask_set(&sorts::of(left), elem_shape);
+        let bitmask = self.is_bitmask_set(&sorts::of(left));
         let decision = self.fold_trial(|s| {
             let mut kept = if bitmask {
                 Vec::with_capacity(universe.len())
@@ -1273,40 +1292,100 @@ impl<'a> Spec<'a> {
         self.subseteq(left.clone(), allowed, id).map(Some)
     }
 
-    /// Whether a set of `sort` with element shape `elem_shape` lowers to a bitmask (`Rep::Set`
-    /// or `Rep::Mask`) rather than a capacity-bounded member array, matching `lower/rep.rs`
-    fn is_bitmask_set(&self, sort: &Sort, elem_shape: ShapeId) -> bool {
+    /// Whether a set of `sort` lowers to a bitmask (`Rep::Set` or `Rep::Mask`) rather than a
+    /// capacity-bounded member array, reading the shared layout rules owned by `lower/rep.rs`
+    fn is_bitmask_set(&mut self, sort: &Sort) -> bool {
         let Sort::Set(elem) = sort else {
             return false;
         };
         if sorts::has_dynamic(elem) {
             return false;
         }
-        if matches!(**elem, Sort::Bool) {
-            return true;
+        match &**elem {
+            Sort::Bool => true,
+            Sort::Str => self.input.names.len() <= 64 || layout_has_bitset(self.layout, elem),
+            Sort::Model => {
+                let models_fit = self.models.as_ref().is_some_and(|m| match m.node() {
+                    Node::Set(xs) => xs.len() <= 64,
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => false,
+                });
+                models_fit || layout_has_bitset(self.layout, elem)
+            }
+            Sort::Int => {
+                self.layout.view.is_none()
+                    && !layout_lists_integers(self.layout)
+                    && layout_has_bitset(self.layout, elem)
+                    && self.int_sets_bounded()
+            }
+            Sort::Bottom
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => layout_has_bitset(self.layout, elem),
         }
-        if matches!(**elem, Sort::Str | Sort::Model)
-            && self.shapes.count(elem_shape).is_some_and(|n| n <= 64)
-        {
-            return true;
-        }
-        if matches!(**elem, Sort::Int)
-            && (self.layout.view.is_some()
-                || self
-                    .layout
-                    .schema
-                    .vars
-                    .iter()
-                    .any(|v| repr_lists_integers(&v.sort, &v.repr)))
-        {
-            return false;
-        }
-        self.layout
-            .schema
+    }
+
+    /// Whether every integer set shape known so far across state variables and temporaries has a
+    /// finite element range within `MAX_SET_BITS`
+    fn int_sets_bounded(&mut self) -> bool {
+        let shapes: Vec<ShapeId> = self
             .vars
             .iter()
-            .chain(self.layout.view.iter().flat_map(|v| &v.vars))
-            .any(|v| repr_has_bitset(&v.repr, &v.sort, sort))
+            .chain(self.held.values())
+            .copied()
+            .collect();
+        let mut seen = HashSet::new();
+        shapes
+            .into_iter()
+            .all(|id| self.shape_int_sets_bounded(id, &mut seen))
+    }
+
+    fn shape_int_sets_bounded(&mut self, id: ShapeId, seen: &mut HashSet<ShapeId>) -> bool {
+        let id = self.shapes.open(id);
+        if !seen.insert(id) {
+            return true;
+        }
+        match self.shapes.get(id).clone() {
+            Shape::Set { elem, .. } => {
+                let elem_id = self.shapes.open(elem);
+                match self.shapes.get(elem_id) {
+                    Shape::Int(_) => self
+                        .shapes
+                        .count(elem_id)
+                        .is_some_and(|n| n <= MAX_SET_BITS as u64),
+                    Shape::Dynamic => false,
+                    Shape::Bottom
+                    | Shape::Value(_)
+                    | Shape::Atoms(_)
+                    | Shape::Set { .. }
+                    | Shape::Seq { .. }
+                    | Shape::Tuple(_)
+                    | Shape::Records(_)
+                    | Shape::Fun { .. }
+                    | Shape::Map { .. } => self.shape_int_sets_bounded(elem_id, seen),
+                }
+            }
+            Shape::Seq { elem, .. }
+            | Shape::Fun { range: elem, .. }
+            | Shape::Map { range: elem, .. } => self.shape_int_sets_bounded(elem, seen),
+            Shape::Tuple(xs) => xs.iter().all(|&x| self.shape_int_sets_bounded(x, seen)),
+            Shape::Records(rows) => rows.iter().all(|r| {
+                r.0.iter()
+                    .all(|(_, s)| self.shape_int_sets_bounded(*s, seen))
+            }),
+            Shape::Bottom | Shape::Value(_) | Shape::Atoms(_) | Shape::Int(_) | Shape::Dynamic => {
+                true
+            }
+        }
     }
 
     fn all_members(
@@ -1636,21 +1715,21 @@ impl<'a> Spec<'a> {
     }
 
     fn member(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
-        if self.regs.is_some() {
+        if self.regs.is_some() || matches!(s, SetVal::Value(_)) {
             return self.member_inner(x, s, st, id);
         }
         let mark = self.b.mark();
         self.open();
         let r = self.member_inner(x, s, st, id);
-        let stmts = self.close();
         if let Ok(ref v) = r
             && static_bool(v).is_some()
-            && stmts_pure(&stmts)
+            && stmts_pure(self.b.top_stmts())
         {
+            self.close();
             self.forget(mark);
             return r;
         }
-        stmts.into_iter().for_each(|stmt| self.b.push(stmt));
+        self.merge_scope();
         r
     }
 
@@ -2356,51 +2435,6 @@ fn ranked_set<'a>(fields: Vec<(warpspec_value::canon::Name, SetVal<'a>)>) -> R<S
         Err(e) => unsupported(format!(
             "a record product whose fields TLC cannot rank: {e:?}"
         )),
-    }
-}
-
-/// Whether `repr` stores any set of integers as a `VarRepr::SparseSet`, mirroring
-/// `lists_integers` in `lower/rep.rs`
-fn repr_lists_integers(sort: &Sort, repr: &VarRepr) -> bool {
-    match (sort, repr) {
-        (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
-            **e == Sort::Int || repr_lists_integers(e, elem)
-        }
-        (Sort::Seq(e), VarRepr::Seq { elem, .. })
-        | (
-            Sort::Function { range: e, .. },
-            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-        ) => repr_lists_integers(e, elem),
-        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
-            xs.iter().zip(rs).any(|(s, r)| repr_lists_integers(s, r))
-        }
-        (Sort::Record(fs), VarRepr::Record(rs)) => rs
-            .iter()
-            .any(|(n, r)| fs.get(n).is_some_and(|s| repr_lists_integers(s, r))),
-        _ => false,
-    }
-}
-
-/// Whether `repr` (of `sort`) contains a `VarRepr::BitSet` whose sort equals `target`
-fn repr_has_bitset(repr: &VarRepr, sort: &Sort, target: &Sort) -> bool {
-    if matches!(repr, VarRepr::BitSet { .. }) && sort == target {
-        return true;
-    }
-    match (repr, sort) {
-        (VarRepr::SparseSet { elem, .. }, Sort::Set(e))
-        | (VarRepr::Seq { elem, .. }, Sort::Seq(e)) => repr_has_bitset(elem, e, target),
-        (VarRepr::Tuple(rs), Sort::Tuple(ss)) => rs
-            .iter()
-            .zip(ss)
-            .any(|(r, s)| repr_has_bitset(r, s, target)),
-        (VarRepr::Record(rs), Sort::Record(ss)) => rs
-            .iter()
-            .any(|(n, r)| ss.get(n).is_some_and(|s| repr_has_bitset(r, s, target))),
-        (
-            VarRepr::Function { range, .. } | VarRepr::Map { range, .. },
-            Sort::Function { range: r, .. },
-        ) => repr_has_bitset(range, r, target),
-        _ => false,
     }
 }
 
