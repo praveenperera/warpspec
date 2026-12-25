@@ -756,3 +756,211 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
         }
     }
 }
+
+/// A kept lazy `\cap` or `\` whose later comparison fails still yields its valid prefix in
+/// `Init` and `Next` assignments (and lazy filters over it), and stops at the first witness in
+/// emptiness (`isEmpty`), `\subseteq`, and nested `\cap`/`\` checks, matching TLC 2026.11.28
+#[test]
+fn a_lazy_cap_or_diff_walks_prefix_and_stops_early() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cap = "((SUBSET {0}) \\cap (SUBSET {\"a\"}))";
+    let diff = "((SUBSET {0}) \\ {{\"a\"}})";
+    let nested_cap = format!("({cap} \\cap (SUBSET {{1}}))");
+    let nested_diff_cap = format!("({diff} \\cap (SUBSET {{1}}))");
+    let nested_cap_diff = format!("({cap} \\ {{{{1}}}})");
+
+    enum Expect {
+        Pass(u64, u64, u64),
+        /// Violation during `Next` (`Some(counts)`) where re-running `Next` to label the
+        /// transition hits the later error just as TLC's `printErrorTrace` does, or during
+        /// `Init` (`None`) where the initial state itself is reported with `x = {}`
+        Violate(Option<(u64, u64, u64)>),
+        Eval(&'static str, (u64, u64, u64)),
+    }
+
+    let cases = [
+        (
+            "NextCapInv",
+            format!(
+                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {cap} /\\ y' = {{}}\nInv == x # {{}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Violate(Some((2, 2, 2))),
+        ),
+        (
+            "NextCapNoInv",
+            format!("Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {cap} /\\ y' = {{}}"),
+            "",
+            Expect::Eval("next_evaluation", (2, 2, 2)),
+        ),
+        (
+            "InitCapInv",
+            format!(
+                "Init == x \\in {cap} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x # {{}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Violate(None),
+        ),
+        (
+            "InitCapNoInv",
+            format!("Init == x \\in {cap} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>"),
+            "",
+            Expect::Eval("init_evaluation", (1, 1, 0)),
+        ),
+        (
+            "NextDiffInv",
+            format!(
+                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {diff} /\\ y' = {{}}\nInv == x # {{}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Violate(Some((2, 2, 2))),
+        ),
+        (
+            "NextDiffNoInv",
+            format!("Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {diff} /\\ y' = {{}}"),
+            "",
+            Expect::Eval("next_evaluation", (2, 2, 2)),
+        ),
+        (
+            "InitDiffInv",
+            format!(
+                "Init == x \\in {diff} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x # {{}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Violate(None),
+        ),
+        (
+            "InitDiffNoInv",
+            format!("Init == x \\in {diff} /\\ y = {{}}\nNext == UNCHANGED <<x, y>>"),
+            "",
+            Expect::Eval("init_evaluation", (1, 1, 0)),
+        ),
+        (
+            "FilterCapInv",
+            format!(
+                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {{z \\in {cap} : TRUE}} /\\ y' = {{}}\nInv == x # {{}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Violate(Some((2, 2, 2))),
+        ),
+        (
+            "FilterDiffInv",
+            format!(
+                "Init == x = {{1}} /\\ y = {{}}\nNext == x' \\in {{z \\in {diff} : TRUE}} /\\ y' = {{}}\nInv == x # {{}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Violate(Some((2, 2, 2))),
+        ),
+        (
+            "EmptyProdCap",
+            format!(
+                "Init == x = (\\E p \\in {cap} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(1, 2, 1),
+        ),
+        (
+            "EmptyProdDiff",
+            format!(
+                "Init == x = (\\E p \\in {diff} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(1, 2, 1),
+        ),
+        (
+            "SubseteqCap",
+            format!(
+                "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF {cap} \\subseteq {{{{1}}}} THEN 1 ELSE 2) /\\ y' = {{}}\nInv == x \\in {{0, 2}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(2, 2, 2),
+        ),
+        (
+            "SubseteqDiff",
+            format!(
+                "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF {diff} \\subseteq {{{{1}}}} THEN 1 ELSE 2) /\\ y' = {{}}\nInv == x \\in {{0, 2}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(2, 2, 2),
+        ),
+        (
+            "SubseteqFilterCap",
+            format!(
+                "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF ({{z \\in {cap} : TRUE}}) \\subseteq {{{{1}}}} THEN 1 ELSE 2) /\\ y' = {{}}\nInv == x \\in {{0, 2}}"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(2, 2, 2),
+        ),
+        (
+            "NestedCapProd",
+            format!(
+                "Init == x = (\\E p \\in {nested_cap} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(1, 2, 1),
+        ),
+        (
+            "NestedDiffCapProd",
+            format!(
+                "Init == x = (\\E p \\in {nested_diff_cap} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(1, 2, 1),
+        ),
+        (
+            "NestedCapDiffProd",
+            format!(
+                "Init == x = (\\E p \\in {nested_cap_diff} \\X {{}} : TRUE) /\\ y = {{}}\nNext == UNCHANGED <<x, y>>\nInv == x = FALSE"
+            ),
+            "INVARIANT Inv",
+            Expect::Pass(1, 2, 1),
+        ),
+    ];
+
+    for (name, defs, extra_cfg, expect) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(name, &defs),
+            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra_cfg}\n"),
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                if declines(&what, backend, mode, code, &v) {
+                    continue;
+                }
+                match expect {
+                    Expect::Pass(d, g, depth) => {
+                        assert_eq!(code, Some(0), "{what}");
+                        assert_eq!(counts(&v), (d, g, depth), "{what}");
+                    }
+                    Expect::Violate(want_counts) => {
+                        assert_eq!(code, Some(12), "{what}");
+                        assert_eq!(v["violation"]["property"], "Inv", "{what}");
+                        let trace = v["trace"]
+                            .as_array()
+                            .unwrap_or_else(|| panic!("a trace: {what}"));
+                        if let Some(c) = want_counts {
+                            assert_eq!(counts(&v), c, "{what}");
+                            assert_eq!(trace[0]["tla"]["x"], "{1}", "{what}");
+                        } else {
+                            assert_eq!(trace[0]["tla"]["x"], "{}", "{what}");
+                        }
+                    }
+                    Expect::Eval(kind, (d, g, depth)) => {
+                        assert_eq!(code, Some(75), "{what}");
+                        assert_eq!(v["error"]["kind"], kind, "{what}");
+                        if kind == "init_evaluation" {
+                            let (got_d, got_g, _) = stopped_counts(&v);
+                            assert_eq!((got_d, got_g), (d, g), "{what}");
+                        } else {
+                            assert_eq!(stopped_counts(&v), (d, g, depth), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

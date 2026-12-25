@@ -4,13 +4,12 @@ use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, Expr, ExprKind};
 
 use crate::diagnostic::ValueSource;
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
-use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Items, Lazy, LazySet, Value};
@@ -360,34 +359,8 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
-        let _g = self.enter()?;
-        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        let non_enum = match &entry.set {
-            Value::Set(_) => false,
-            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
-            _ => true,
-        };
-        if non_enum {
-            return Err(Fault::eval(format!(
-                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                entry.set
-            )));
-        }
-        let members = Members::of(&entry.set, budget)?;
-        let cx = entry.ctx.as_ctx();
-        for i in 0..members.len() {
-            budget.tick()?;
-            let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.filter_is_empty_walked(id)
+            .map_err(WalkFault::into_fault)
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {

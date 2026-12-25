@@ -69,13 +69,13 @@ impl Model {
         let got = match &report.verdict {
             Verdict::Passed => End::Pass,
             Verdict::Violated { .. } => End::Violated,
-            Verdict::NextError { message, .. } | Verdict::InvariantError { message, .. } => {
-                match message {
-                    CheckError::Raised(TlcError::Module(_)) => End::Module,
-                    CheckError::Raised(TlcError::Assert(_)) => End::Assert,
-                    _ => End::Eval,
-                }
-            }
+            Verdict::InitError { message, .. }
+            | Verdict::NextError { message, .. }
+            | Verdict::InvariantError { message, .. } => match message {
+                CheckError::Raised(TlcError::Module(_)) => End::Module,
+                CheckError::Raised(TlcError::Assert(_)) => End::Assert,
+                _ => End::Eval,
+            },
             other => panic!("{name}: {other:?}"),
         };
         assert_eq!(
@@ -604,5 +604,113 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
         };
         model(inv).ends(End::Pass, 2, 1);
         model(&format!("~({inv})")).ends(End::Violated, 1, 1);
+    }
+}
+
+/// A kept lazy `\cap` or `\` walks one member at a time in assignments, filters, emptiness
+/// checks and `\subseteq`, yielding prefix elements and stopping early just as TLC does, while
+/// normalized enumerators (`\E`, `\A`, `CHOOSE`, `{e : x \in S}`) still materialize and raise
+#[test]
+fn lazy_cap_and_diff_walk_prefixes_and_stop_early() {
+    let cap = r#"((SUBSET {0}) \cap (SUBSET {"a"}))"#;
+    let diff = r#"((SUBSET {0}) \ {{"a"}})"#;
+    let inv = "INVARIANT Inv";
+    for (tag, set) in [("cap", cap), ("diff", diff)] {
+        // Next assignment yields {} first and violates Inv without reaching {0}
+        Model::new(
+            &format!("next_{tag}_inv"),
+            ALL,
+            &format!("VARIABLE x\nInit == x = {{1}}\nNext == x' \\in {set}\nInv == x # {{}}"),
+            inv,
+        )
+        .ends(End::Violated, 2, 2);
+        // Without Inv, Next generates x = {} before hitting the error on {0}
+        Model::new(
+            &format!("next_{tag}_no_inv"),
+            ALL,
+            &format!("VARIABLE x\nInit == x = {{1}}\nNext == x' \\in {set}"),
+            "",
+        )
+        .ends(End::Eval, 2, 2);
+        // Init assignment yields {} first and violates Inv
+        Model::new(
+            &format!("init_{tag}_inv"),
+            ALL,
+            &format!("VARIABLE x\nInit == x \\in {set}\nNext == UNCHANGED x\nInv == x # {{}}"),
+            inv,
+        )
+        .ends(End::Violated, 1, 1);
+        // Without Inv, Init admits x = {} before hitting the error on {0}
+        Model::new(
+            &format!("init_{tag}_no_inv"),
+            ALL,
+            &format!("VARIABLE x\nInit == x \\in {set}\nNext == UNCHANGED x"),
+            "",
+        )
+        .ends(End::Eval, 1, 1);
+        // Lazy filter over a failing \cap / \ yields {} first
+        Model::new(
+            &format!("filter_{tag}"),
+            ALL,
+            &format!(
+                "VARIABLE x\nInit == x = {{1}}\nNext == x' \\in {{y \\in {set} : TRUE}}\nInv == x # {{}}"
+            ),
+            inv,
+        )
+        .ends(End::Violated, 2, 2);
+        // Product emptiness checks first factor's first member {} then stops at empty {}
+        Model::new(
+            &format!("empty_prod_{tag}"),
+            ALL,
+            &format!(
+                "VARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ (\\E p \\in {set} \\X {{}} : TRUE)"
+            ),
+            "",
+        )
+        .ends(End::Pass, 1, 1);
+        // Subseteq stops at {} (not in {{1}}) without reaching {0}
+        Model::new(
+            &format!("subseteq_{tag}"),
+            ALL,
+            &format!(
+                "VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == ~({set} \\subseteq {{{{1}}}})"
+            ),
+            inv,
+        )
+        .ends(End::Pass, 2, 1);
+        // Nested \cap emptiness stops at {} without reaching {0}
+        Model::new(
+            &format!("nested_cap_{tag}"),
+            ALL,
+            &format!(
+                "VARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ (\\E p \\in ({set} \\cap (SUBSET {{1}})) \\X {{}} : TRUE)"
+            ),
+            "",
+        )
+        .ends(End::Pass, 1, 1);
+    }
+    // Nested \ emptiness stops at {} without reaching {0}
+    Model::new(
+        "nested_diff_cap",
+        ALL,
+        &format!(
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ (\\E p \\in ({cap} \\ {{{{1}}}}) \\X {{}} : TRUE)"
+        ),
+        "",
+    )
+    .ends(End::Pass, 1, 1);
+    // Normalized enumerators still call toSetEnum and raise TLC's error
+    for (name, expr) in [
+        ("exists", format!(r"\E y \in {cap} : y = {{}}")),
+        ("forall", format!(r"~(\A y \in {cap} : y # {{}})")),
+        ("choose", format!(r"(CHOOSE y \in {cap} : y = {{}}) = {{}}")),
+    ] {
+        Model::new(
+            &format!("norm_{name}"),
+            ALL,
+            &format!("VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"),
+            inv,
+        )
+        .ends(End::Eval, 1, 1);
     }
 }
