@@ -202,6 +202,7 @@ pub(crate) enum Stack<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TranscriptError {
     MissingPrint,
+    UnplacedPrint,
     InvalidRow,
     MissingRow,
     InvalidHeader,
@@ -625,10 +626,9 @@ impl<'a> Builder<'a> {
         }
         self.phase(PrintPhase::Replay)?;
         self.placed(verdict, init, messages.evaluation.as_deref());
-        debug_assert!(
-            self.placed.iter().all(|placed| *placed),
-            "a print with no place"
-        );
+        if !self.placed.iter().all(|placed| *placed) {
+            return Err(TranscriptError::UnplacedPrint);
+        }
         if let Some(stats) = &resolved.stats {
             // TLC prints no coverage of a search that ended with no totals
             if let Some(coverage) = a.coverage() {
@@ -1457,6 +1457,21 @@ mod tests {
         assert_eq!(
             prepare(&short, &verdict, &events, &checks).err(),
             Some(TranscriptError::MissingPrint)
+        );
+    }
+
+    #[test]
+    fn an_unplaced_print_returns_an_error() {
+        let mut answer = unrebuilt("TRUE");
+        answer.prepare(false).unwrap();
+        let Answer::Finished(result) = &mut answer else {
+            unreachable!()
+        };
+        result.report.prints = log(&[(PrintPhase::Checks, "stray")]);
+        let resolved = answer.resolve(&Output::default()).unwrap();
+        assert_eq!(
+            OrderedTranscript::of(&resolved).err(),
+            Some(TranscriptError::UnplacedPrint)
         );
     }
 

@@ -58,13 +58,19 @@ pub(super) type Walked<T> = Result<T, WalkFault>;
 
 /// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup`/`Diff`
 /// leaf sets to [`value::tlc_is_empty`] so interval bounds, unreduced sets, and failed
-/// filters stay owned in one place, while checking `Cup` via `Members::of` + element `0`
+/// filters stay owned in one place, while checking `Cup` via `Members::walk_in` + element `0`
 /// (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`).
-fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> Walked<bool> {
+fn value_is_empty(
+    v: &Value,
+    budget: value::Budget<'_>,
+    machine: Option<&Machine<'_>>,
+) -> Walked<bool> {
     if let Value::Lazy(l) = v {
         match &**l {
             Lazy::FunSet(d, r) => {
-                return Ok(!value_is_empty(d, budget)? && value_is_empty(r, budget)?);
+                return Ok(
+                    !value_is_empty(d, budget, machine)? && value_is_empty(r, budget, machine)?
+                );
             }
             Lazy::RecSet(fs) => {
                 // TLC's `SetOfRcdsValue` sorts fields by `UniqueString` intern order (`Atom::cmp`)
@@ -72,7 +78,7 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> Walked<bool> {
                 let mut order: Vec<usize> = (0..fs.len()).collect();
                 order.sort_by(|&i, &j| fs[i].0.cmp(&fs[j].0));
                 for i in order {
-                    if value_is_empty(&fs[i].1, budget)? {
+                    if value_is_empty(&fs[i].1, budget, machine)? {
                         return Ok(true);
                     }
                 }
@@ -80,21 +86,31 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> Walked<bool> {
             }
             Lazy::Product(ss) => {
                 for s in ss {
-                    if value_is_empty(s, budget)? {
+                    if value_is_empty(s, budget, machine)? {
                         return Ok(true);
                     }
                 }
                 return Ok(false);
             }
             Lazy::Cup(..) => {
-                let m = Members::walk(v, budget, false)?;
+                let m = Members::walk_in(v, budget, false, machine)?;
                 if m.len() == 0 {
                     return Ok(true);
                 }
                 let _ = m.get(0, budget)?;
                 return Ok(false);
             }
-            Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Filter(_) => {
+            Lazy::Filter(id) => {
+                if let Some(m) = machine {
+                    let out = m.walk_filter(*id, true)?;
+                    let Value::Set(xs) = Value::set_unsized(out, budget, false)? else {
+                        unreachable!("set_unsized returns a Set");
+                    };
+                    return Ok(xs.is_empty());
+                }
+                return Ok(v.members_for_enum(budget)?.is_empty());
+            }
+            Lazy::Cap(..) | Lazy::Diff(..) => {
                 return Ok(v.members_for_enum(budget)?.is_empty());
             }
             _ => {}
@@ -108,12 +124,25 @@ impl Members {
     /// a member of both met twice, and huge `SUBSET` / `[D -> R]` / `[f : S]` / `S \X T`
     /// walked lazily without materializing all members
     pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
-        Self::walk(set, budget, false).map_err(WalkFault::into_fault)
+        Self::walk_in(set, budget, false, None).map_err(WalkFault::into_fault)
     }
 
     /// [`Members::of`] with why a walk failed, over the unions `set` reaches as built for this
     /// walk where `fresh_unions` holds
+    #[cfg(test)]
     pub(super) fn walk(set: &Value, budget: value::Budget<'_>, fresh_unions: bool) -> Walked<Self> {
+        Self::walk_in(set, budget, fresh_unions, None)
+    }
+
+    /// [`Members::of`] with why a walk failed, over the unions `set` reaches as built for this
+    /// walk where `fresh_unions` holds; when `machine` is given, lazy filters are walked through
+    /// it directly so [`WalkFault::UnionOrder`] is preserved across nested filters
+    pub(super) fn walk_in(
+        set: &Value,
+        budget: value::Budget<'_>,
+        fresh_unions: bool,
+        machine: Option<&Machine<'_>>,
+    ) -> Walked<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
                 Lazy::Interval(a, z) => {
@@ -137,7 +166,7 @@ impl Members {
                     // Check `isEmpty()` first (`SetOfFcnsValue.elements()` checks domain then range,
                     // handling `[Nat -> {}]` and `[F -> {}]` without enumerating domain while
                     // raising errors on invalid domains such as `[[1 -> {0}] -> {}]`).
-                    if value_is_empty(set, budget)? {
+                    if value_is_empty(set, budget, machine)? {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
                     // `SetOfFcnsValue$Enumerator` lists its domain with `toSetEnum`, whose growing
@@ -150,7 +179,7 @@ impl Members {
                             budget,
                         )?])));
                     }
-                    let rng = Self::walk(r, budget, false)?;
+                    let rng = Self::walk_in(r, budget, false, machine)?;
                     if rng.len() == 0 {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
@@ -173,7 +202,7 @@ impl Members {
                     }
                 }
                 Lazy::RecSet(fs) => {
-                    if value_is_empty(set, budget)? {
+                    if value_is_empty(set, budget, machine)? {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
                     // Sort fields by `UniqueString` intern order before calling `Members::of`,
@@ -182,7 +211,7 @@ impl Members {
                     ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
                     let mut pairs: Vec<(Atom, Members)> = Vec::with_capacity(ordered.len());
                     for (a, s) in ordered {
-                        let m = Self::walk(s, budget, false)?;
+                        let m = Self::walk_in(s, budget, false, machine)?;
                         if m.len() == 0 {
                             return Ok(Self::Listed(Items::small(Vec::new())));
                         }
@@ -206,12 +235,12 @@ impl Members {
                     if listed.known() {
                         return Ok(Self::Listed(set.members(budget)?));
                     }
-                    let ma = Self::walk(a, budget, fresh_unions)?;
-                    let mb = Self::walk(b, budget, fresh_unions)?;
+                    let ma = Self::walk_in(a, budget, fresh_unions, machine)?;
+                    let mb = Self::walk_in(b, budget, fresh_unions, machine)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
                 Lazy::Product(ss) => {
-                    let product = Self::product(l, ss, budget)?;
+                    let product = Self::product_in(l, ss, budget, machine)?;
                     if product.has_prefix_fault() {
                         return Err(Fault::unsupported(
                             "enumerating a Cartesian product containing a lazy filtered set \
@@ -223,7 +252,7 @@ impl Members {
                     return Ok(product);
                 }
                 Lazy::Union(s) => {
-                    return Self::of_union(set, s, budget, fresh_unions);
+                    return Self::of_union_in(set, s, budget, fresh_unions, machine);
                 }
                 // TLC sorts an unsorted set enumeration to walk it
                 Lazy::Unreduced(_, _, value::Origin::Enum) => {}
@@ -232,7 +261,7 @@ impl Members {
                 }
                 Lazy::Held(xs, Value::Lazy(hl)) => match &**hl {
                     Lazy::Union(s) => {
-                        let raw = Self::of_union(set, s, budget, false)?;
+                        let raw = Self::of_union_in(set, s, budget, false, machine)?;
                         if raw.len() != xs.len() as u128 {
                             return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
                         }
@@ -246,8 +275,8 @@ impl Members {
                         if listed.known() {
                             return Ok(Self::Listed(xs.clone()));
                         }
-                        let ma = Self::walk(a, budget, false)?;
-                        let mb = Self::walk(b, budget, false)?;
+                        let ma = Self::walk_in(a, budget, false, machine)?;
+                        let mb = Self::walk_in(b, budget, false, machine)?;
                         let total = ma.len().saturating_add(mb.len());
                         let mut same = total == xs.len() as u128;
                         if same {
@@ -276,6 +305,15 @@ impl Members {
                     }
                     _ => {}
                 },
+                Lazy::Filter(id) => {
+                    if let Some(m) = machine {
+                        let out = m.walk_filter(*id, true)?;
+                        let Value::Set(xs) = Value::set_unsized(out, budget, false)? else {
+                            unreachable!("set_unsized returns a Set");
+                        };
+                        return Ok(Self::Listed(xs));
+                    }
+                }
                 Lazy::FailedFilter(_, passed, err) => {
                     return Ok(Self::PrefixFault(value::FilterPrefix::new(
                         passed.clone(),
@@ -295,14 +333,24 @@ impl Members {
         ss: &[Value],
         budget: value::Budget<'_>,
     ) -> Walked<Self> {
-        if value_is_empty(&Value::Lazy(product.clone()), budget)
+        Self::product_in(product, ss, budget, None)
+    }
+
+    fn product_in(
+        product: &LazySet,
+        ss: &[Value],
+        budget: value::Budget<'_>,
+        machine: Option<&Machine<'_>>,
+    ) -> Walked<Self> {
+        if value_is_empty(&Value::Lazy(product.clone()), budget, machine)
             .map_err(|f| f.map(|f| product.caught(f)))?
         {
             return Ok(Self::Listed(Items::small(Vec::new())));
         }
         let mut sets = Vec::with_capacity(ss.len());
         for s in ss {
-            let m = Self::walk(s, budget, false).map_err(|f| f.map(|f| product.caught(f)))?;
+            let m = Self::walk_in(s, budget, false, machine)
+                .map_err(|f| f.map(|f| product.caught(f)))?;
             if m.len() == 0 {
                 return Ok(Self::Listed(Items::small(Vec::new())));
             }
@@ -321,11 +369,12 @@ impl Members {
     /// duplicate-free walk unconditionally, a raw walk when `allow_unsorted` is set (freshly
     /// constructed `UNION`), and refusing otherwise because TLC's walk order changes once it
     /// converts the `UnionValue` in place
-    pub(super) fn of_union(
+    pub(super) fn of_union_in(
         set: &Value,
         s: &Value,
         budget: value::Budget<'_>,
         allow_unsorted: bool,
+        machine: Option<&Machine<'_>>,
     ) -> Walked<Self> {
         if !value::walkable(s) {
             return Err(Fault::Sourced(format!(
@@ -333,7 +382,7 @@ impl Members {
             ))
             .into());
         }
-        let ms = Self::walk(s, budget, false)?;
+        let ms = Self::walk_in(s, budget, false, machine)?;
         if ms.has_prefix_fault() {
             return Err(Fault::unsupported(
                 "enumerating UNION over a lazy filtered set whose predicate fails, whose \
@@ -351,7 +400,7 @@ impl Members {
                 ))
                 .into());
             }
-            let mm = Self::walk(&m, budget, false)?;
+            let mm = Self::walk_in(&m, budget, false, machine)?;
             if mm.has_prefix_fault() {
                 return Err(Fault::unsupported(
                     "enumerating UNION containing a lazy filtered set whose predicate fails, \
@@ -557,7 +606,7 @@ impl<'p> Machine<'p> {
     /// Assignment walks a fresh UNION before TLC can convert it to a set enumeration
     pub(crate) fn assignment_members(&self, expr: &Expr, set: &Value) -> R<Members> {
         self.walk_shared(set)?;
-        Members::walk(set, self.budget(), self.fresh_unions(expr, 32))
+        Members::walk_in(set, self.budget(), self.fresh_unions(expr, 32), Some(self))
             .map_err(WalkFault::into_fault)
     }
 
@@ -709,6 +758,69 @@ mod tests {
 
         let no_set = Members::walk(&Value::Int(1), budget, false).err();
         assert!(matches!(no_set, Some(WalkFault::Other(_))), "{no_set:?}");
+    }
+
+    #[test]
+    fn union_order_survives_nested_lazy_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec_members_nested_filter_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("NestedUnionFilter.tla");
+        let cfg = dir.join("NestedUnionFilter.cfg");
+        std::fs::write(
+            &spec,
+            "---- MODULE NestedUnionFilter ----\n\
+             EXTENDS Integers\n\
+             VARIABLE x\n\
+             USets == UNION {SUBSET {1}, SUBSET {1, 2}}\n\
+             F1 == {s \\in (USets \\cup {{3}}) : TRUE}\n\
+             F2 == {s \\in F1 : TRUE}\n\
+             U2 == UNION F2\n\
+             Init == x = 0\n\
+             Next == UNCHANGED x\n\
+             ====\n",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        let prog = crate::load::load(
+            &spec,
+            &cfg,
+            &crate::load::Options::default(),
+            crate::load::LoadMode::Bfs,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            crate::eval::recursion::stack_for(None),
+        );
+        let eval_def = |name: &str| {
+            let (id, _) = prog.hir.ops.iter().find(|(_, op)| op.name == name).unwrap();
+            let expr = &prog.hir.ops[id].body;
+            m.eval(expr, &None, &Ctx::CONSTANT).unwrap()
+        };
+        let f1 = eval_def("F1");
+        let f2 = eval_def("F2");
+        let u2 = eval_def("U2");
+        let prod = Value::Lazy(LazySet::new(Lazy::Product(vec![f2.clone()])));
+
+        for (label, set) in [
+            ("F1", &f1),
+            ("F2", &f2),
+            ("UNION F2", &u2),
+            ("F2 \\X", &prod),
+        ] {
+            let fault = Members::walk_in(set, m.budget(), false, Some(&m)).err();
+            assert!(
+                matches!(fault, Some(WalkFault::UnionOrder(_))),
+                "{label}: {fault:?}"
+            );
+        }
     }
 
     #[test]
