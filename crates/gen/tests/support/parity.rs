@@ -1538,8 +1538,16 @@ fn walk_interp_with(m: &VerifiedModule, hosts: &Hosts, limit: usize) -> Vec<Step
     })
 }
 
-/// Walks `m` on an already-compiled Cranelift [`CompiledModel`]
-fn walk_cranelift_with(m: &VerifiedModule, jit: &CompiledModel, limit: usize) -> Vec<Step> {
+/// Walks `m` on an already-compiled Cranelift [`CompiledModel`], checking `traced_successors`
+/// replay parity on states where trace walks apply
+fn walk_cranelift_with(
+    m: &VerifiedModule,
+    hosts: &Hosts,
+    jit: &CompiledModel,
+    limit: usize,
+) -> Vec<Step> {
+    let traced = (!m.meta.runtime && m.intern.is_none())
+        .then(|| TracedModel::compile_with(m, hosts).expect("the trace walks compile"));
     expand(m, limit, |s| {
         let mut buf = StateBuf::new(jit.words());
         let fingerprint = (
@@ -1550,6 +1558,33 @@ fn walk_cranelift_with(m: &VerifiedModule, jit: &CompiledModel, limit: usize) ->
         let invariants = jit.invariants_hold(s);
         let returned = jit.successors(s, &mut buf);
         let kept: Vec<Vec<u64>> = buf.states().map(<[_]>::to_vec).collect();
+        // a failed check on a pruned successor ends the search there, and so does a state
+        // that fails an invariant, whose successors may leave the range the invariant gives
+        // a variable, so a trace walks neither
+        if let Some(traced) = &traced
+            && invariants == 0
+            && buf.pruned().is_empty()
+        {
+            if buf.overflow_count() == 0 {
+                let mut edges = Vec::new();
+                traced.traced_successors(s, &mut |_, t| edges.push(t.to_vec()));
+                assert_eq!(
+                    edges, kept,
+                    "the trace walk replays the search's successors"
+                );
+            } else {
+                // `traced_successors` uses `TraceWalk::Builds` and walks past `Event::Overflow`
+                // to later slots, while `successors` stops at the first overflow; confirm the
+                // trace walk agrees that this state overflows
+                assert!(
+                    matches!(
+                        traced.first_failure(s, None),
+                        Some(FirstFailure::Overflow { .. })
+                    ),
+                    "the trace walk replays the search's overflow"
+                );
+            }
+        }
         Step {
             state: s.to_vec(),
             fingerprint,
@@ -1581,7 +1616,7 @@ fn check_module_strict(
             if !matches!(outcome, Outcome::Agrees) || !walk_engines || m.meta.runtime {
                 return (outcome, None);
             }
-            let jit_steps = walk_cranelift_with(m, &jit, STATE_LIMIT);
+            let jit_steps = walk_cranelift_with(m, hosts, &jit, STATE_LIMIT);
             let interp_steps = walk_interp_with(m, hosts, STATE_LIMIT);
             if jit_steps != interp_steps {
                 return (
