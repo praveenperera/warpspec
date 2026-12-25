@@ -10,7 +10,6 @@ mod download;
 mod generate;
 mod install;
 mod java;
-mod jvm;
 mod pcal;
 mod progress;
 mod report;
@@ -43,7 +42,7 @@ fn main() -> ExitCode {
         Cmd::Tlc(a) => tlc::main(
             &a.args,
             &java::ModulePath::default(),
-            &jvm::JvmProperties::default(),
+            &warpspec_interp::JvmProperties::default(),
         ),
         Cmd::Check(args) => match args.try_into_request() {
             Ok(req) => dispatch::check(req),

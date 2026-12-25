@@ -90,61 +90,67 @@ impl fmt::Debug for CanonValue {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Reader;
 
-impl Read for Reader {
-    type Ref<'s> = &'s CanonValue;
-    type Child = CanonValue;
-    type Str = Name;
-    type Model = Name;
+macro_rules! impl_canon_read {
+    ($ty:ty) => {
+        impl Read for $ty {
+            type Ref<'s> = &'s CanonValue;
+            type Child = CanonValue;
+            type Str = Name;
+            type Model = Name;
 
-    fn node<'s>(&'s self, v: &'s CanonValue) -> Node<'s, Self> {
-        match &v.0.repr {
-            Repr::Bool(b) => Node::Bool(*b),
-            Repr::Int(i) => Node::Int(*i),
-            Repr::Str(s) => Node::Str(s),
-            Repr::Model(m) => Node::Model(m),
-            Repr::Set(xs) => Node::Set(xs),
-            Repr::Seq(xs) => Node::Seq(xs),
-            Repr::Rec(fs) => Node::Rec(fs),
-            Repr::Fun(kv) => Node::Fun(kv),
+            fn node<'s>(&'s self, v: &'s CanonValue) -> Node<'s, Self> {
+                match &v.0.repr {
+                    Repr::Bool(b) => Node::Bool(*b),
+                    Repr::Int(i) => Node::Int(*i),
+                    Repr::Str(s) => Node::Str(s),
+                    Repr::Model(m) => Node::Model(m),
+                    Repr::Set(xs) => Node::Set(xs),
+                    Repr::Seq(xs) => Node::Seq(xs),
+                    Repr::Rec(fs) => Node::Rec(fs),
+                    Repr::Fun(kv) => Node::Fun(kv),
+                }
+            }
+
+            fn child<'s>(&'s self, c: &'s CanonValue) -> &'s CanonValue {
+                c
+            }
+
+            fn shorten<'a: 'b, 'b>(v: &'a CanonValue) -> &'b CanonValue {
+                v
+            }
+
+            fn same<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
+                Rc::ptr_eq(&a.0, &b.0)
+            }
+
+            fn identical<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
+                a == b
+            }
+
+            fn str_text<'s>(&'s self, s: &'s Name) -> &'s str {
+                s.as_str()
+            }
+
+            fn model_name<'s>(&'s self, m: &'s Name) -> &'s str {
+                m.as_str()
+            }
+
+            fn str_rank(&self, s: &Name) -> u32 {
+                s.rank()
+            }
+
+            fn model_rank(&self, m: &Name) -> u32 {
+                m.rank()
+            }
+
+            fn model_type(&self, m: &Name) -> Option<char> {
+                m.model_type()
+            }
         }
-    }
-
-    fn child<'s>(&'s self, c: &'s CanonValue) -> &'s CanonValue {
-        c
-    }
-
-    fn shorten<'a: 'b, 'b>(v: &'a CanonValue) -> &'b CanonValue {
-        v
-    }
-
-    fn same<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
-    }
-
-    fn identical<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
-        a == b
-    }
-
-    fn str_text<'s>(&'s self, s: &'s Name) -> &'s str {
-        s.as_str()
-    }
-
-    fn model_name<'s>(&'s self, m: &'s Name) -> &'s str {
-        m.as_str()
-    }
-
-    fn str_rank(&self, s: &Name) -> u32 {
-        s.rank()
-    }
-
-    fn model_rank(&self, m: &Name) -> u32 {
-        m.rank()
-    }
-
-    fn model_type(&self, m: &Name) -> Option<char> {
-        m.model_type()
-    }
+    };
 }
+
+impl_canon_read!(Reader);
 
 /// The store of owned [`CanonValue`]s: one table of ranked names and the sorts of its values.
 /// Every value it builds belongs to it; it declines a value of another store
@@ -244,61 +250,7 @@ impl Tree {
     }
 }
 
-impl Read for Tree {
-    type Ref<'s> = &'s CanonValue;
-    type Child = CanonValue;
-    type Str = Name;
-    type Model = Name;
-
-    fn node<'s>(&'s self, v: &'s CanonValue) -> Node<'s, Self> {
-        match &v.0.repr {
-            Repr::Bool(b) => Node::Bool(*b),
-            Repr::Int(i) => Node::Int(*i),
-            Repr::Str(s) => Node::Str(s),
-            Repr::Model(m) => Node::Model(m),
-            Repr::Set(xs) => Node::Set(xs),
-            Repr::Seq(xs) => Node::Seq(xs),
-            Repr::Rec(fs) => Node::Rec(fs),
-            Repr::Fun(kv) => Node::Fun(kv),
-        }
-    }
-
-    fn child<'s>(&'s self, c: &'s CanonValue) -> &'s CanonValue {
-        c
-    }
-
-    fn shorten<'a: 'b, 'b>(v: &'a CanonValue) -> &'b CanonValue {
-        v
-    }
-
-    fn same<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
-    }
-
-    fn identical<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
-        a == b
-    }
-
-    fn str_text<'s>(&'s self, s: &'s Name) -> &'s str {
-        s.as_str()
-    }
-
-    fn model_name<'s>(&'s self, m: &'s Name) -> &'s str {
-        m.as_str()
-    }
-
-    fn str_rank(&self, s: &Name) -> u32 {
-        s.rank()
-    }
-
-    fn model_rank(&self, m: &Name) -> u32 {
-        m.rank()
-    }
-
-    fn model_type(&self, m: &Name) -> Option<char> {
-        m.model_type()
-    }
-}
+impl_canon_read!(Tree);
 
 impl Store for Tree {
     fn sorts(&self) -> &Sorts {

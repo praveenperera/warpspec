@@ -1,7 +1,6 @@
 //! Translate TLC's single-dash grammar before starting the search
 use crate::{
     java::ModulePath,
-    jvm::JvmProperties,
     request::{
         self, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage, Table, Walk,
         dumps::{Dumps, StateDump},
@@ -18,7 +17,8 @@ use std::{
     sync::Arc,
 };
 use warpspec_interp::{
-    AfterAssigned, CommandCheck, DumpFormat, Options, TraceDump, TraceFormat, ViewTraceOption,
+    AfterAssigned, CommandCheck, DumpFormat, JvmProperties, Options, TraceDump, TraceFormat,
+    ViewTraceOption,
 };
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
@@ -231,7 +231,7 @@ fn parse(
         workers: 1,
         lib_first: std::env::current_dir().into_iter().collect(),
         libs: path.dirs().collect(),
-        jvm: jvm.to_sema(),
+        jvm: jvm.clone(),
         generate_spec_te: true,
         ..Default::default()
     };

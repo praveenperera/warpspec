@@ -1,5 +1,4 @@
-//! SANY `(ModuleId, DeclId)` lexical scope resolution across `EXTENDS`, `LOCAL`, and bare
-//! `INSTANCE` copies.
+//! SANY lexical scope resolution across `EXTENDS`, `LOCAL`, and bare `INSTANCE` copies.
 //!
 //! Shared by both `warpspec-gen` (`gen/src/subst.rs`) and `warpspec-interp` (`interp/src/load.rs`)
 //! so every evaluator agrees on which declaration a name resolves to in each module's scope,
@@ -11,12 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_syntax::lower::{Decl, Module, THEOREM_STATEMENT, canonical_name, spelling};
-
-use crate::cfg::CfgBase;
-
-/// Compact identifier for a module registered in a [`Scopes`] table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModuleId(pub u32);
 
 /// What a name in a module's scope is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,9 +97,6 @@ pub struct Scopes<'a> {
     standard: &'a HashMap<String, (Module, bool)>,
     root_name: String,
     root: Scope,
-    /// Deterministic `ModuleId` table for every loaded user and standard module.
-    module_names: Vec<String>,
-    module_ids: HashMap<String, ModuleId>,
     /// Each module's scope once built, so a module many EXTENDS paths reach is scoped once.
     scopes: RefCell<HashMap<String, Option<Scope>>>,
     /// Each module's qualified (`I!Op`, `I!J!Op`) definitions from top-level named `INSTANCE`s,
@@ -121,27 +111,11 @@ impl<'a> Scopes<'a> {
         standard: &'a HashMap<String, (Module, bool)>,
         root: &str,
     ) -> Self {
-        let mut names: Vec<String> = user
-            .iter()
-            .filter(|(_, v)| v.is_ok())
-            .map(|(k, _)| k.clone())
-            .chain(standard.keys().cloned())
-            .collect();
-        names.sort();
-        names.dedup();
-        let module_ids: HashMap<String, ModuleId> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), ModuleId(i as u32)))
-            .collect();
-
         let mut s = Self {
             user,
             standard,
             root_name: root.to_string(),
             root: Rc::default(),
-            module_names: names,
-            module_ids,
             scopes: RefCell::default(),
             qualified: RefCell::default(),
         };
@@ -152,36 +126,6 @@ impl<'a> Scopes<'a> {
     /// The root module's name.
     pub fn root_name(&self) -> &str {
         &self.root_name
-    }
-
-    /// The [`ModuleId`] for module `name`, if loaded.
-    pub fn module_id(&self, name: &str) -> Option<ModuleId> {
-        self.module_ids.get(name).copied()
-    }
-
-    /// The module name for [`ModuleId`].
-    pub fn module_name(&self, id: ModuleId) -> &str {
-        &self.module_names[id.0 as usize]
-    }
-
-    /// Every loaded module's `(ModuleId, &str)`.
-    pub fn modules(&self) -> impl Iterator<Item = (ModuleId, &str)> {
-        self.module_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (ModuleId(i as u32), n.as_str()))
-    }
-
-    /// Resolves `name` in module `module`'s lexical scope.
-    pub fn resolve_in(&self, module: ModuleId, name: &str) -> Option<Sym> {
-        let scope = self.scope(self.module_name(module))?;
-        lookup(&scope, name).cloned()
-    }
-
-    /// Resolves `name` to its [`DeclId`] in module `module`'s lexical scope.
-    pub fn decl_in(&self, module: ModuleId, name: &str) -> Option<DeclId> {
-        let scope = self.scope(self.module_name(module))?;
-        decl(&scope, name)
     }
 
     fn module(&self, m: &str) -> Option<(&'a Module, bool)> {
@@ -439,57 +383,6 @@ impl<'a> Scopes<'a> {
         Some(out)
     }
 
-    /// Whether the root module's scope holds a definition `n`, which a cfg value replaces as
-    /// TLC does: a LOCAL definition of a module the root extends is out of its reach.
-    pub fn root_defines(&self, n: &str) -> bool {
-        lookup(&self.root, n).is_some_and(|s| s.kind == SymKind::Definition)
-    }
-
-    /// Definitions in the root module's scope written in an unlowered non-Java module (such as
-    /// `TLAPS` or `Reals`), mapped to the owning module name.
-    pub fn skipped_root_defs(&self) -> HashMap<String, String> {
-        self.root
-            .iter()
-            .filter(|(_, sym)| sym.kind == SymKind::Definition && !sym.standard)
-            .filter_map(|(name, sym)| {
-                let origin = sym.node.origin_module();
-                self.standard
-                    .get(origin)
-                    .is_some_and(|(_, java)| !java)
-                    .then(|| (name.clone(), origin.to_string()))
-            })
-            .collect()
-    }
-
-    /// The first operator the cfg names that only a LOCAL definition of a module the root
-    /// extends defines, which TLC cannot find ("specified in the configuration file is not
-    /// defined in the specification"), with what the cfg names it as.
-    pub fn hidden(&self, cfg: &CfgBase) -> Option<(&'static str, String)> {
-        let named: [(&'static str, &[String]); 11] = [
-            ("SPECIFICATION", cfg.spec.as_slice()),
-            ("INIT", cfg.init.as_slice()),
-            ("NEXT", cfg.next.as_slice()),
-            ("INVARIANT", &cfg.invariants),
-            ("PROPERTY", &cfg.properties),
-            ("CONSTRAINT", &cfg.constraints),
-            ("ACTION_CONSTRAINT", &cfg.action_constraints),
-            ("SYMMETRY", cfg.symmetry.as_slice()),
-            ("VIEW", cfg.view.as_slice()),
-            ("ALIAS", cfg.alias.as_slice()),
-            ("POSTCONDITION", &cfg.postconditions),
-        ];
-        let mut all = named
-            .into_iter()
-            .flat_map(|(what, ns)| ns.iter().map(move |n| (what, n)));
-        all.find_map(|(what, n)| {
-            let local = self.user.keys().any(|m| {
-                self.scope(m)
-                    .is_some_and(|s| s.get(n).is_some_and(|sym| sym.local))
-            });
-            (local && !self.root.contains_key(n)).then(|| (what, n.clone()))
-        })
-    }
-
     /// How many arguments the declaration `x` names takes in module `m`'s scope, the root
     /// module's when `m` is `None`.
     pub fn arity(&self, m: Option<&str>, x: &str) -> Option<usize> {
@@ -575,49 +468,9 @@ impl<'a> Scopes<'a> {
         out
     }
 
-    /// Whether module `a` reads module `b`, through EXTENDS and INSTANCE at any depth: SANY
-    /// finishes `b` first, so TLC applies a cfg override scoped to `a` after one scoped to `b`.
-    pub fn reads(&self, a: &str, b: &str) -> bool {
-        let mut seen = HashSet::new();
-        let mut stack = vec![a.to_string()];
-        while let Some(m) = stack.pop() {
-            let Some((md, _)) = self.module(&m) else {
-                continue;
-            };
-            for n in md
-                .extends
-                .iter()
-                .map(String::as_str)
-                .chain(md.instantiated_modules())
-            {
-                if n == b {
-                    return true;
-                }
-                if seen.insert(n.to_string()) {
-                    stack.push(n.to_string());
-                }
-            }
-        }
-        false
-    }
-
     /// The definition `x` names in the root module's scope, which a cfg value for `x` replaces.
     pub fn root_node(&self, x: &str) -> Option<DeclId> {
         decl(&self.root, x)
-    }
-
-    /// The spec's modules whose scope reads the body `body` for `body.name`, excluding those
-    /// whose declaration matches `shadowed` (such as the root declaration when an unscoped cfg
-    /// override sits on it, which TLC's lookup reads before the body).
-    pub fn sharing_body(&self, body: &DeclId, shadowed: Option<&DeclId>) -> HashSet<String> {
-        self.user
-            .keys()
-            .filter(|m| {
-                self.body(m, &body.name).as_ref() == Some(body)
-                    && shadowed.is_none_or(|s| self.node(m, &body.name).as_ref() != Some(s))
-            })
-            .cloned()
-            .collect()
     }
 }
 
@@ -702,65 +555,6 @@ pub fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> Hash
         })
         .map(str::to_string)
         .collect()
-}
-
-/// The definitions the root module `root` sees: its own (LOCAL ones too), and what each
-/// module it extends or instantiates without a name exports (leaving out LOCAL ones).
-pub fn visible_names(
-    sources: &HashMap<String, Result<Module, String>>,
-    root: &str,
-) -> HashSet<String> {
-    fn exported(
-        sources: &HashMap<String, Result<Module, String>>,
-        name: &str,
-        seen: &mut HashSet<String>,
-        out: &mut HashSet<String>,
-    ) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        let Some(Ok(m)) = sources.get(name) else {
-            return;
-        };
-        for d in &m.decls {
-            match d {
-                Decl::Sym {
-                    name, local: false, ..
-                } => {
-                    out.insert(name.clone());
-                }
-                Decl::Instance {
-                    name,
-                    module,
-                    local: false,
-                } if name.is_empty() => exported(sources, module, seen, out),
-                _ => {}
-            }
-        }
-        for e in &m.extends {
-            exported(sources, e, seen, out);
-        }
-    }
-    let mut out = HashSet::new();
-    let Some(Ok(m)) = sources.get(root) else {
-        return out;
-    };
-    let mut seen = HashSet::from([root.to_string()]);
-    for d in &m.decls {
-        match d {
-            Decl::Sym { name, .. } => {
-                out.insert(name.clone());
-            }
-            Decl::Instance { name, module, .. } if name.is_empty() => {
-                exported(sources, module, &mut seen, &mut out);
-            }
-            _ => {}
-        }
-    }
-    for e in &m.extends {
-        exported(sources, e, &mut seen, &mut out);
-    }
-    out
 }
 
 /// The names a module other than `root` defines `LOCAL`ly (itself or via a `LOCAL INSTANCE`),
@@ -851,19 +645,16 @@ mod tests {
     }
 
     #[test]
-    fn resolves_local_and_bare_instance_declarations_by_module_and_decl_id() {
+    fn resolves_local_and_bare_instance_declarations() {
         let base = "---- MODULE Base ----\nCONSTANT C\nF == C\nLOCAL H == 1\n====\n";
         let root = "---- MODULE Root ----\nCONSTANT X\nINSTANCE Base WITH C <- X\nG == F\n====\n";
         let user = load_modules("Root", root, &[("Base", base)]);
         let std = HashMap::new();
         let scopes = Scopes::new(&user, &std, "Root");
 
-        let root_id = scopes.module_id("Root").unwrap();
-        let base_id = scopes.module_id("Base").unwrap();
-
         // Bare INSTANCE of Base with CONSTANT C wraps F into a new Copied declaration in Root.
-        let root_f = scopes.decl_in(root_id, "F").unwrap();
-        let base_f = scopes.decl_in(base_id, "F").unwrap();
+        let root_f = scopes.node("Root", "F").unwrap();
+        let base_f = scopes.node("Base", "F").unwrap();
         assert_eq!(
             root_f.at,
             Node::Copied {
@@ -874,10 +665,8 @@ mod tests {
         assert_eq!(base_f.at, Node::Written("Base".into()));
 
         // LOCAL H is visible in Base but hidden from Root.
-        assert!(scopes.resolve_in(base_id, "H").is_some());
-        assert!(scopes.resolve_in(root_id, "H").is_none());
-        assert!(scopes.reads("Root", "Base"));
-        assert!(!scopes.reads("Base", "Root"));
+        assert!(scopes.resolve_symbol("Base", "H").is_some());
+        assert!(scopes.resolve_symbol("Root", "H").is_none());
     }
 
     #[test]

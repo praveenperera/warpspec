@@ -5137,7 +5137,6 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
     }
     match l {
-        Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
         Lazy::Perms(base) => crate::stdlib::permutations(base, false, budget),
         Lazy::Interval(a, b) => {
             let mut out = budget.vec(interval_len(*a, *b) as usize)?;
@@ -5173,9 +5172,6 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             let rng = union_outer_members(r, budget)?;
             let mut out = Vec::new();
             let mut idx = budget.collect(std::iter::repeat_n(0usize, dom.len()))?;
-            if !dom.is_empty() && rng.is_empty() {
-                return Ok(Value::empty_set());
-            }
             loop {
                 budget.tick()?;
                 let kv = budget.collect(
@@ -5190,17 +5186,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                     budget.check_set_size(out.len() as u64)?;
                 }
                 // the last key changes fastest
-                let mut j = dom.len();
-                loop {
-                    if j == 0 {
-                        return Value::set_unsized(out, budget, false);
-                    }
-                    j -= 1;
-                    idx[j] += 1;
-                    if idx[j] < rng.len() {
-                        break;
-                    }
-                    idx[j] = 0;
+                if !step_odometer(&mut idx, |_| rng.len()) {
+                    return Value::set_unsized(out, budget, false);
                 }
             }
         }
@@ -5237,17 +5224,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 )?;
                 rec.sort_by(|a, b| a.0.cmp(&b.0));
                 budget.push(&mut out, Value::Rec(budget.items(rec)?, RecordForm::Record))?;
-                let mut j = fs.len();
-                loop {
-                    if j == 0 {
-                        return Value::set_unsized(out, budget, false);
-                    }
-                    j -= 1;
-                    idx[j] += 1;
-                    if idx[j] < sets[j].len() {
-                        break;
-                    }
-                    idx[j] = 0;
+                if !step_odometer(&mut idx, |j| sets[j].len()) {
+                    return Value::set_unsized(out, budget, false);
                 }
             }
         }
@@ -5279,17 +5257,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                         .items_from(idx.len(), idx.iter().zip(&sets).map(|(&i, s)| s[i].clone()))?,
                 );
                 budget.push(&mut out, tuple)?;
-                let mut j = ss.len();
-                loop {
-                    if j == 0 {
-                        return Value::set_unsized(out, budget, false);
-                    }
-                    j -= 1;
-                    idx[j] += 1;
-                    if idx[j] < sets[j].len() {
-                        break;
-                    }
-                    idx[j] = 0;
+                if !step_odometer(&mut idx, |j| sets[j].len()) {
+                    return Value::set_unsized(out, budget, false);
                 }
             }
         }
@@ -5304,8 +5273,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         | Lazy::Filter(_) => {
             unreachable!("lazy_len counts no unlisted set")
         }
-        Lazy::Unreduced(..) | Lazy::Held(..) | Lazy::FailedFilter(..) => {
-            unreachable!("an unreduced, held or failed-filter set is handled above")
+        Lazy::Any | Lazy::Unreduced(..) | Lazy::Held(..) | Lazy::FailedFilter(..) => {
+            unreachable!("ANY, unreduced, held and failed-filter sets are handled above")
         }
     }
 }
@@ -5348,13 +5317,9 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
     }
 }
 
-fn untyped(x: &Value) -> bool {
-    matches!(x, Value::Model(m) if model_type(m).is_none())
-}
-
 fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
     let wrong = || -> R<bool> {
-        if untyped(x) {
+        if untyped_model(x) {
             Ok(false)
         } else {
             Err(Fault::eval(format!(
@@ -5366,7 +5331,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
     // directly (exit 255 in Next), whereas composite set values wrap inner exceptions in
     // FingerprintException (exit 75 in Next)
     let wrong_module = || -> R<bool> {
-        if untyped(x) {
+        if untyped_model(x) {
             Ok(false)
         } else {
             let value = crate::formats::ppr(&x.to_tla_string(budget)?);
@@ -6154,6 +6119,18 @@ fn kept(
     budget.items(out)
 }
 
+/// Advances a mixed-radix counter in place (last digit fastest), returning `false` on overflow
+fn step_odometer(idx: &mut [usize], bound: impl Fn(usize) -> usize) -> bool {
+    for j in (0..idx.len()).rev() {
+        idx[j] += 1;
+        if idx[j] < bound(j) {
+            return true;
+        }
+        idx[j] = 0;
+    }
+    false
+}
+
 /// Every combination of one entry from each of `parts`, built by `build` from the entries'
 /// indices, the last part changing fastest as TLC's product enumerators step
 fn odometer(
@@ -6180,17 +6157,8 @@ fn odometer(
     loop {
         budget.tick()?;
         out.push(build(&idx)?);
-        let mut j = parts.len();
-        loop {
-            if j == 0 {
-                return budget.items(out);
-            }
-            j -= 1;
-            idx[j] += 1;
-            if idx[j] < parts[j].len() {
-                break;
-            }
-            idx[j] = 0;
+        if !step_odometer(&mut idx, |j| parts[j].len()) {
+            return budget.items(out);
         }
     }
 }

@@ -109,43 +109,13 @@ pub fn is_proof_module(name: &str) -> bool {
     PROOF.contains(&name)
 }
 
-/// Whether `name` is one of [`PROOF_OR_REALS`].
-#[inline]
-pub fn is_non_java_standard(name: &str) -> bool {
-    PROOF_OR_REALS.contains(&name)
-}
-
 /// Whether `name` is one of [`STANDARD_OPS`].
 #[inline]
 pub fn is_standard_op(name: &str) -> bool {
     STANDARD_OPS.contains(&name)
 }
 
-/// Whether two module texts are the same module: only comments and layout that moves no token
-/// may differ. Every engine compares built-in module identity through this helper.
-#[inline]
-pub fn same_module_text(a: &str, b: &str) -> bool {
-    warpspec_syntax::same_module_text(a, b)
-}
-
-/// Checks whether a local copy of a [`STANDARD`] module matches its built-in text. Returns
-/// `Some(module_name)` if `file` is a local copy of a standard module whose text differs from
-/// the built-in text (comparing strictly through [`same_module_text`]).
-pub fn modified_standard_copy(
-    file: &SourceFile,
-    bundled_source: impl Fn(&str) -> Option<&'static str>,
-) -> Option<&str> {
-    let name = &*file.name;
-    if !is_standard_module(name) || file.standard {
-        return None;
-    }
-    let builtin = warpspec_syntax::standard_source(name).or_else(|| bundled_source(name));
-    if builtin.is_some_and(|b| same_module_text(b, &file.text)) {
-        None
-    } else {
-        Some(name)
-    }
-}
+pub use warpspec_syntax::same_module_text;
 
 /// Non-standard bundled modules for which TLC or CommunityModules registers Java overrides by
 /// module and operator name. Pure-TLA+ bundled modules (such as `Relation`, `Folds`, `Quorum`,
@@ -583,20 +553,12 @@ mod tests {
         assert!(same_module_text(src, &commented));
         let file = checked_file("Naturals", &commented);
         assert!(matches!(Loaded::of(&file, |_| false), Loaded::BuiltIn));
-        assert_eq!(
-            modified_standard_copy(&file, warpspec_modules::source),
-            None
-        );
     }
 
     #[test]
     fn modified_standard_module_is_refused() {
         let file = checked_file("Naturals", "---- MODULE Naturals ----\nExtra == 1\n====\n");
         assert!(matches!(Loaded::of(&file, |_| false), Loaded::Ignored(_)));
-        assert_eq!(
-            modified_standard_copy(&file, warpspec_modules::source),
-            Some("Naturals")
-        );
     }
 
     #[test]

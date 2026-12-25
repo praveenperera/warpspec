@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use warpspec_interp::JvmProperties;
 
-use crate::jvm::JvmProperties;
 use crate::{pcal, sany, sany_xml, tlc};
 
 /// The Java system property SANY and TLC read their module search path from
