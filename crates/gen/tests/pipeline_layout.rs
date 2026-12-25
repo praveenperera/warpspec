@@ -723,7 +723,7 @@ Next ==
 #[test]
 fn six_operator_chain_and_member_shape_let_stay_compact() {
     // a 6-level operator DAG with small LETs calling Cardinality across 16 assignments must
-    // summarize global operators in O(arity) rather than hitting the primed-walk step limit
+    // stay cached across primed assignments without recomputing the chain
     let make_chain = |name: &str, vars: &str, init_vars: &str, assign_vars: &str| {
         format!(
             r#"---- MODULE {name} ----
@@ -830,5 +830,69 @@ Inv == r \in [
     assert!(
         shared_len < inlined_len,
         "member_shape LET frame must cache D across record-set fields: shared={shared_len}, inlined={inlined_len}"
+    );
+}
+
+#[test]
+fn let_recursive_unprimed_reused_across_twenty_assignments_stays_compact() {
+    // a deeply nested LET RECURSIVE calling Cardinality on unprimed state must stay cached
+    // across 20 primed assignments instead of hitting any static recursion cutoff
+    let make_rec = |name: &str, vars: &str, init_vars: &str, assign_vars: &str| {
+        format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s, {vars}
+Red(k) ==
+    LET RECURSIVE it(_)
+        it(n) == IF n = 0 THEN 0
+                 ELSE it(n - 1) + Cardinality({{i \in s : i <= n}})
+    IN it(k)
+Init == s \in SUBSET (1..4) /\ {init_vars}
+Next ==
+    LET m == Red(8)
+    IN /\ s' = s
+       /\ {assign_vars}
+====
+"#
+        )
+    };
+    let rec2 = Fixture::load(
+        "LetRecTwo",
+        &make_rec(
+            "LetRecTwo",
+            "v0, v1",
+            r"v0 = 0 /\ v1 = 0",
+            r"v0' = m /\ v1' = m",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let rec20_vars = (0..20)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rec20_init = (0..20)
+        .map(|i| format!("v{i} = 0"))
+        .collect::<Vec<_>>()
+        .join(" /\\ ");
+    let rec20_assign = (0..20)
+        .map(|i| format!("v{i}' = m"))
+        .collect::<Vec<_>>()
+        .join(" /\\ ");
+    let rec20 = Fixture::load(
+        "LetRecTwenty",
+        &make_rec("LetRecTwenty", &rec20_vars, &rec20_init, &rec20_assign),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let rec2_len = format!("{:?}", rec2.lir().unwrap()).len();
+    let rec20_len = format!("{:?}", rec20.lir().unwrap()).len();
+    assert!(
+        rec20_len < rec2_len * 3,
+        "LET RECURSIVE unprimed LET must stay cached across 20 assignments: rec20={rec20_len}, rec2={rec2_len}"
     );
 }

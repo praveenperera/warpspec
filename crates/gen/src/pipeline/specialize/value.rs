@@ -400,48 +400,45 @@ impl<'a> Spec<'a> {
                 changing: self.changing,
                 st,
             };
-            if let Some(v) = (self.names.iter().rev().flatten())
-                .find(|n| n.matches(&ctx))
-                .map(|n| n.value.clone())
-            {
-                return Ok(v);
+            if let Some(hit) = self.names.iter().rev().flatten().find(|n| n.matches(&ctx)) {
+                if let Some(reads) = self.primed_reads.last_mut() {
+                    reads.extend_from_deps(&hit.key.primed);
+                }
+                return Ok(hit.value.clone());
             }
         }
-        let (v, dep_expr, dep_env) = match b {
+        let eval = |s: &mut Self| match b {
             Bound::Val(_) => unreachable!("handled above"),
-            Bound::Lazy(scoped) => {
-                let v = self.value_by(scoped.expr, &scoped.env, st, d)?;
-                (v, scoped.expr, scoped.env)
-            }
+            Bound::Lazy(scoped) => s.value_by(scoped.expr, &scoped.env, st, d),
             Bound::Let(def) if def.params.is_empty() => {
-                self.no_let_effects(def)?;
-                let v = self.unfold(|s| s.value_by(&def.body, &at, st, d))?;
-                (v, &def.body, at)
+                s.no_let_effects(def)?;
+                s.unfold(|s| s.value_by(&def.body, &at, st, d))
             }
-            Bound::Let(_) | Bound::Op(_) => return unsupported("an operator used as a value"),
+            Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
         };
         // the name stands for one value on the rest of this path wherever its context and any
-        // primed variables it can read still match
-        if let Some(frame) = cache_frame
-            && !self.names.is_empty()
-        {
-            let primed = self.primed_deps(dep_expr, &dep_env, st);
-            let key = NamedKey {
-                frame,
-                idx: slot.idx,
-                mode: st.mode,
-                demand: d,
-                raising: self.raising,
-                stage: self.stage,
-                phase: self.phase,
-                primed,
-            };
-            if let Some(scope) = self.names.last_mut() {
-                scope.push(Named {
-                    key,
-                    value: v.clone(),
-                });
-            }
+        // primed variables it actually read still match
+        let Some(frame) = cache_frame.filter(|_| !self.names.is_empty()) else {
+            return eval(self);
+        };
+        let (res, reads) = self.track_primed_reads(eval);
+        let v = res?;
+        let primed = reads.into_deps(st, self.changing);
+        let key = NamedKey {
+            frame,
+            idx: slot.idx,
+            mode: st.mode,
+            demand: d,
+            raising: self.raising,
+            stage: self.stage,
+            phase: self.phase,
+            primed,
+        };
+        if let Some(scope) = self.names.last_mut() {
+            scope.push(Named {
+                key,
+                value: v.clone(),
+            });
         }
         Ok(v)
     }
@@ -537,6 +534,12 @@ impl<'a> Spec<'a> {
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+        if let Some(reads) = self.primed_reads.last_mut() {
+            reads.record_slot(v.index());
+            if matches!(st.primed.get(v.index()), Some(None) | None) {
+                reads.record_changing();
+            }
+        }
         let program = &self.input.program;
         let name = match v.index().checked_sub(self.vars()) {
             None => program.var_name(v),

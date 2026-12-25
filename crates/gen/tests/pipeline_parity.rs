@@ -2065,4 +2065,87 @@ TypeOK == f \in [1..2 -> [1..2 -> 0..2]]"#,
         "CONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE",
     )
     .compiles(End::Pass, (36, 145, 7));
+
+    // LET RECURSIVE that reads a primed variable must track that primed read dynamically
+    case(
+        "LetRecursivePrimedParity",
+        r#"EXTENDS Naturals
+VARIABLES x, y, z
+Red(k) ==
+    LET RECURSIVE it(_)
+        it(n) == IF n = 0 THEN x' ELSE it(n - 1) + 1
+    IN it(k)
+Init == x = 0 /\ y = 0 /\ z = 0
+Next ==
+    LET r == Red(5)
+    IN \/ (x' = 1 /\ y' = r /\ z' = r + 1)
+       \/ (x' = 2 /\ y' = r /\ z' = r + 2)
+Inv == (x = 1 => y = 6 /\ z = 7) /\ (x = 2 => y = 7 /\ z = 9)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 7, 2));
+
+    // Nested operator calls passing primed arguments through a LET must track primed reads
+    case(
+        "NestedOpPrimedLetParity",
+        r#"EXTENDS Naturals
+VARIABLES x, y
+Inner(a) == LET d == a + 1 IN d + d
+Outer(e) == Inner(e)
+Init == x = 0 /\ y = 0
+Next == x' = (x + 1) % 4 /\ y' = Outer(Outer(x'))
+Inv == y = 0 \/ y = 4 * x + 6"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (5, 6, 5));
+
+    // Nested LET hitting a cached primed LET and dynamic IF catching an unassigned primed read
+    // inside a LET must propagate both primed slots and `changing` sensitivity
+    case(
+        "NestedLetDynamicIfPrimedParity",
+        r#"EXTENDS Naturals
+VARIABLES flag, y, z
+Init == flag = TRUE /\ y = 0 /\ z = 0
+Next ==
+    LET inner == y' + 1
+        outer == IF flag THEN 10 ELSE inner
+        wrap == outer + 1
+    IN /\ flag' = ~flag
+       /\ \/ (flag /\ wrap = 11 /\ y' = 5 /\ z' = wrap)
+          \/ (~flag /\ y' = 5 /\ z' = wrap)
+Inv == (flag = FALSE => z = 11) /\ (flag = TRUE => z \in {0, 7})"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+
+    // Dynamic IF catching an unassigned primed read inside a LET before and inside
+    // ENABLED <<...>>_v must distinguish `changing = false` vs `changing = true`
+    case(
+        "LetEnabledChangingSensitivity",
+        r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Inv == ENABLED (
+    LET inner == y + 1
+        outer == IF x = 0 THEN 10 ELSE inner
+    IN <<x' = 1 - x /\ outer' = 10>>_outer
+)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+
+    // ENABLED inside a LET must isolate its witness primed reads from the enclosing LET
+    case(
+        "EnabledInsideLetParity",
+        r#"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Inv ==
+    LET en == ENABLED (x < 2 /\ x' = x + 1)
+    IN en = (x < 2) /\ (en \/ x = 2)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
 }

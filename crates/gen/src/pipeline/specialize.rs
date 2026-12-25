@@ -49,7 +49,7 @@ use std::rc::Rc;
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::AfterAssigned;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
 };
@@ -516,8 +516,8 @@ pub(crate) struct Spec<'a> {
     kept_domains: HashMap<ExprId, CanonValue>,
     /// Deterministic allocator of lexical frame identifiers for this specialization run
     frames: env::FrameAlloc,
-    /// Cached primed-read summaries per `(OpId, in_prime)` for global first-order operators
-    op_primed: HashMap<(OpId, bool), guard::OpPrimedSummary>,
+    /// Stack of active dynamic primed-read recorders for nested cached local evaluations
+    primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
     /// The recursive definitions being unfolded, innermost last
@@ -611,7 +611,7 @@ impl<'a> Spec<'a> {
             held: HashMap::new(),
             fixed: HashMap::new(),
             frames: env::FrameAlloc::default(),
-            op_primed: HashMap::new(),
+            primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
             kept_domains: kept_domains(input),
@@ -709,6 +709,24 @@ impl<'a> Spec<'a> {
         let r = self.conditional(f);
         self.loops -= 1;
         r
+    }
+
+    /// Evaluates `f` while recording every primed-slot read it performs, unconditionally
+    /// merging the recorded reads into any enclosing recorder even if `f` halts
+    fn track_primed_reads<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> (R<T>, env::PrimedReads) {
+        self.primed_reads.push(env::PrimedReads::default());
+        let res = f(self);
+        let reads = self
+            .primed_reads
+            .pop()
+            .expect("balanced primed_reads frame");
+        if let Some(parent) = self.primed_reads.last_mut() {
+            parent.extend(&reads);
+        }
+        (res, reads)
     }
 
     /// Runs `f` and takes back everything it wrote

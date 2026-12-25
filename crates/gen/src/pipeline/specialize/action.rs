@@ -117,7 +117,9 @@ impl<'a> Spec<'a> {
         let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
         let searching = std::mem::replace(&mut self.searching, true);
         let changing = std::mem::replace(&mut self.changing, false);
+        let primed_reads = std::mem::take(&mut self.primed_reads);
         let search = self.region(|s| s.act(act, env, k, st));
+        self.primed_reads = primed_reads;
         self.after_assigned = after;
         self.searching = searching;
         self.changing = changing;
