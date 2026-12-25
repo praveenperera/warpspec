@@ -89,6 +89,22 @@ struct Cx {
     init: bool,
 }
 
+/// Domain a universally quantified bound ranges over while `assume` walks its body
+#[derive(Clone)]
+enum UnivDomain<'a> {
+    Set(Vec<CanonValue>),
+    IntRange(i64, i64),
+    DomainOf(&'a Expr),
+}
+
+#[derive(Clone)]
+struct UnivBind<'a> {
+    env: EnvId,
+    idx: u32,
+    domain: Option<UnivDomain<'a>>,
+    may_be_empty: bool,
+}
+
 pub(super) struct Infer<'a, 'c> {
     input: &'a CompilerInput<'a>,
     s: Shapes<'a>,
@@ -96,13 +112,16 @@ pub(super) struct Infer<'a, 'c> {
     /// The stop the control asked for, after which every result is thrown away
     halted: Option<Halt>,
     frames: Vec<Frame<'a>>,
-    env_ids: HashMap<(EnvId, Vec<SlotKey>), EnvId>,
+    env_ids: HashMap<(EnvId, Option<ExprId>, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
     acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
     active: HashMap<(ExprId, Cx), (ShapeId, bool)>,
+    /// Universally quantified bindings in scope during `assume`, each recording whether its
+    /// domain may be empty
+    univ: Vec<UnivBind<'a>>,
     depth: u32,
     steps: Vec<i64>,
 }
@@ -130,6 +149,7 @@ pub(super) fn infer<'a>(
         acted: HashMap::new(),
         log: Vec::new(),
         active: HashMap::new(),
+        univ: Vec::new(),
         depth: 0,
         steps: steps(input),
     };
@@ -210,7 +230,7 @@ impl<'a> Infer<'a, '_> {
             let made = self.round(&actions, kept, none);
             all = self.join_states(all, made);
             if round < EXACT_ROUNDS {
-                exact = self.join_states(exact, made);
+                exact = self.cover_states(exact, made);
             }
             let reached = self.kept(made, kept);
             let grown = self.widened(kept, reached, round);
@@ -335,6 +355,19 @@ impl<'a> Infer<'a, '_> {
         self.state(parts)
     }
 
+    fn cover_states(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+        if a == b {
+            return a;
+        }
+        let (xs, ys) = (self.parts(a), self.parts(b));
+        let parts = xs
+            .iter()
+            .zip(ys)
+            .map(|(x, y)| self.s.cover(*x, y))
+            .collect();
+        self.state(parts)
+    }
+
     /// The state an assignment writes
     fn read(&self, v: VarId, cx: Cx) -> ShapeId {
         self.var(if cx.init { cx.next } else { cx.now }, v)
@@ -343,6 +376,10 @@ impl<'a> Infer<'a, '_> {
     // names
 
     fn push(&mut self, next: EnvId, slots: Vec<Slot<'a>>) -> EnvId {
+        self.push_tagged(next, None, slots)
+    }
+
+    fn push_tagged(&mut self, next: EnvId, tag: Option<ExprId>, slots: Vec<Slot<'a>>) -> EnvId {
         let keys: Vec<SlotKey> = slots
             .iter()
             .map(|s| match s {
@@ -354,7 +391,7 @@ impl<'a> Infer<'a, '_> {
                 Slot::Op(Callee::Let(d, env)) => SlotKey::Expr(d.body.id(), *env),
             })
             .collect();
-        if let Some(id) = self.env_ids.get(&(next, keys.clone())) {
+        if let Some(id) = self.env_ids.get(&(next, tag, keys.clone())) {
             return *id;
         }
         let id = EnvId(u32::try_from(self.frames.len()).unwrap_or(ROOT.0));
@@ -362,7 +399,7 @@ impl<'a> Infer<'a, '_> {
             slots: slots.into(),
             next,
         });
-        self.env_ids.insert((next, keys), id);
+        self.env_ids.insert((next, tag, keys), id);
         id
     }
 
@@ -523,7 +560,11 @@ impl<'a> Infer<'a, '_> {
         if let Some(id) = self.memo.get(&key) {
             return *id;
         }
+        // outer universal bindings apply only to top-level asserted facts under `\A`,
+        // never to local `assume` calls made while evaluating an expression
+        let saved = std::mem::take(&mut self.univ);
         let out = self.eval_kind(e, cx);
+        self.univ = saved;
         self.memo.insert(key, out);
         self.log.push(key);
         out
@@ -861,8 +902,12 @@ impl<'a> Infer<'a, '_> {
     }
 
     fn bind_one(&mut self, b: &Bind, x: ShapeId, env: EnvId) -> EnvId {
+        self.bind_one_tagged(b, x, env, None)
+    }
+
+    fn bind_one_tagged(&mut self, b: &Bind, x: ShapeId, env: EnvId, tag: Option<ExprId>) -> EnvId {
         if !b.tuple {
-            return self.push(env, vec![Slot::Shape(x)]);
+            return self.push_tagged(env, tag, vec![Slot::Shape(x)]);
         }
         let slots = (1..=b.n)
             .map(|i| {
@@ -870,7 +915,7 @@ impl<'a> Infer<'a, '_> {
                 Slot::Shape(self.s.apply(x, key))
             })
             .collect();
-        self.push(env, slots)
+        self.push_tagged(env, tag, slots)
     }
 
     fn quant(&mut self, forall: bool, binds: &'a [Bind], body: &'a Expr, cx: Cx) -> ShapeId {
@@ -1185,6 +1230,47 @@ impl<'a> Infer<'a, '_> {
             (ExprKind::And(xs), true) | (ExprKind::Or(xs), false) => {
                 (xs.iter()).try_fold(cx, |cx, x| self.assume(x, holds, cx, depth + 1))
             }
+            (ExprKind::Quant(forall, binds, body), _) if *forall == holds => {
+                let mut env = cx.env;
+                let mut prev: Option<(ShapeId, &'a Expr)> = None;
+                let mut non_empty = true;
+                let saved = self.univ.len();
+                for b in binds {
+                    // SANY resolves every quantifier domain in the outer scope before any
+                    // binder of the same quantifier is pushed
+                    let (set, set_expr) = match prev {
+                        Some(p) if b.shares_set => p,
+                        _ => (self.eval(&b.set, cx), &b.set),
+                    };
+                    prev = Some((set, set_expr));
+                    let bind_non_empty = self.is_non_empty(set, set_expr, cx);
+                    non_empty &= bind_non_empty;
+                    let domain = (!b.tuple)
+                        .then(|| self.univ_domain(set, set_expr, cx))
+                        .flatten();
+                    let x = self.s.elem(set);
+                    // tag quantifier frames with the quantifier expression id so an operator
+                    // call frame with matching slot shapes never aliases a quantified binder
+                    env = self.bind_one_tagged(b, x, env, Some(e.id()));
+                    self.univ.push(UnivBind {
+                        env,
+                        idx: 0,
+                        domain,
+                        may_be_empty: !bind_non_empty,
+                    });
+                }
+                let res = self.assume(body, holds, Cx { env, ..cx }, depth + 1);
+                self.univ.truncate(saved);
+                match res {
+                    Some(got) => Some(Cx {
+                        now: got.now,
+                        next: got.next,
+                        ..cx
+                    }),
+                    None if non_empty => None,
+                    None => Some(cx),
+                }
+            }
             (ExprKind::Let(g, body), _) => {
                 let env = self.let_frame(g, cx.env);
                 let got = self.assume(body, holds, Cx { env, ..cx }, depth + 1)?;
@@ -1308,25 +1394,43 @@ impl<'a> Infer<'a, '_> {
         let depth = depth + 1;
         Some(match &e.kind {
             ExprKind::Label(x) => return self.hold(x, new, cx, depth),
-            ExprKind::Local(slot) => match self.lookup(cx.env, *slot) {
-                Some((Slot::Shape(_), _)) => Cx {
-                    env: self.replaced(cx.env, *slot, new),
-                    ..cx
-                },
-                Some((Slot::Lazy(x, env), _)) => {
-                    let got = self.hold(x, new, Cx { env, ..cx }, depth)?;
-                    Cx { env: cx.env, ..got }
+            ExprKind::Local(slot) => {
+                if self.has_empty_univ() {
+                    return Some(cx);
                 }
-                _ => cx,
-            },
-            ExprKind::Var(v) if !cx.init => Cx {
-                now: self.set_var(cx.now, *v, new),
-                ..cx
-            },
-            ExprKind::Var(v) | ExprKind::Primed(v) => Cx {
-                next: self.set_var(cx.next, *v, new),
-                ..cx
-            },
+                match self.lookup(cx.env, *slot) {
+                    Some((Slot::Shape(_), _)) => Cx {
+                        env: self.replaced(cx.env, *slot, new),
+                        ..cx
+                    },
+                    Some((Slot::Lazy(x, env), _)) => {
+                        let got = self.hold(x, new, Cx { env, ..cx }, depth)?;
+                        Cx { env: cx.env, ..got }
+                    }
+                    _ => cx,
+                }
+            }
+            ExprKind::Var(v) if !cx.init => {
+                if self.has_empty_univ() {
+                    return Some(cx);
+                }
+                Cx {
+                    now: self.set_var(cx.now, *v, new),
+                    ..cx
+                }
+            }
+            ExprKind::Var(v) | ExprKind::Primed(v) => {
+                if self.has_empty_univ() {
+                    return Some(cx);
+                }
+                Cx {
+                    next: self.set_var(cx.next, *v, new),
+                    ..cx
+                }
+            }
+            ExprKind::App(f, args) => {
+                return self.hold_app(f, args, new, cx, depth);
+            }
             ExprKind::Field(r, n) => {
                 let held = self.eval(r, cx);
                 let held = self.s.open(held);
@@ -1358,17 +1462,30 @@ impl<'a> Infer<'a, '_> {
                     return Some(cx);
                 };
                 let held = self.eval(x, cx);
+                let held = self.s.open(held);
                 let most = (self.s.span(new).and_then(|s| s.hi)).and_then(|h| h.try_into().ok());
                 let less = |n: Option<u32>| n.into_iter().chain(most).min();
                 let shape = match *self.s.get(held) {
-                    Shape::Seq { elem, len } => Shape::Seq {
-                        elem,
-                        len: less(len),
-                    },
-                    Shape::Set { elem, card } => Shape::Set {
-                        elem,
-                        card: less(card),
-                    },
+                    Shape::Seq { elem, len } => {
+                        let next_len = less(len);
+                        if next_len == len {
+                            return Some(cx);
+                        }
+                        Shape::Seq {
+                            elem,
+                            len: next_len,
+                        }
+                    }
+                    Shape::Set { elem, card } => {
+                        let next_card = less(card);
+                        if next_card == card {
+                            return Some(cx);
+                        }
+                        Shape::Set {
+                            elem,
+                            card: next_card,
+                        }
+                    }
                     _ => return Some(cx),
                 };
                 let shape = self.s.add(shape);
@@ -1376,6 +1493,422 @@ impl<'a> Infer<'a, '_> {
             }
             _ => cx,
         })
+    }
+
+    fn is_non_empty(&mut self, set: ShapeId, set_expr: &'a Expr, cx: Cx) -> bool {
+        if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node) {
+            return !xs.is_empty();
+        }
+        if let ExprKind::Builtin(BuiltinId::Range, args) = &strip_label(set_expr).kind
+            && let [lo, hi] = args.as_slice()
+        {
+            let lo_s = self.eval(lo, cx);
+            let hi_s = self.eval(hi, cx);
+            if let (Some(l), Some(h)) = (
+                self.s.span(lo_s).and_then(|s| s.hi),
+                self.s.span(hi_s).and_then(|s| s.lo),
+            ) {
+                return l <= h;
+            }
+        }
+        false
+    }
+
+    fn univ_domain(&mut self, set: ShapeId, set_expr: &'a Expr, cx: Cx) -> Option<UnivDomain<'a>> {
+        if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node) {
+            return Some(UnivDomain::Set(xs.to_vec()));
+        }
+        match &strip_label(set_expr).kind {
+            ExprKind::Builtin(BuiltinId::Domain, args) if args.len() == 1 => {
+                Some(UnivDomain::DomainOf(&args[0]))
+            }
+            ExprKind::Builtin(BuiltinId::Range, args) if args.len() == 2 => {
+                let [lo, hi] = args.as_slice() else {
+                    return None;
+                };
+                if matches!(strip_label(lo).kind, ExprKind::Lit(Literal::Int(1)))
+                    && let ExprKind::Builtin(BuiltinId::Len, len_args) = &strip_label(hi).kind
+                    && len_args.len() == 1
+                {
+                    return Some(UnivDomain::DomainOf(&len_args[0]));
+                }
+                let lo_s = self.eval(lo, cx);
+                let hi_s = self.eval(hi, cx);
+                let l = self.s.span(lo_s)?;
+                let h = self.s.span(hi_s)?;
+                match (l.lo, l.hi, h.lo, h.hi) {
+                    (Some(a), Some(b), Some(c), Some(d)) if a == b && c == d && a <= c => {
+                        Some(UnivDomain::IntRange(a, c))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn has_empty_univ(&self) -> bool {
+        self.univ.iter().any(|u| u.may_be_empty)
+    }
+
+    fn slot_mentions_local(
+        &self,
+        slot: LocalSlot,
+        env: EnvId,
+        extra: u32,
+        target_env: EnvId,
+        target_idx: u32,
+        next: u32,
+    ) -> bool {
+        let Some(rel) = slot.depth.checked_sub(extra) else {
+            return false;
+        };
+        let Some((bound, at)) = self.lookup(
+            env,
+            LocalSlot {
+                depth: rel,
+                idx: slot.idx,
+            },
+        ) else {
+            return false;
+        };
+        if at == target_env && slot.idx == target_idx {
+            return true;
+        }
+        match bound {
+            Slot::Lazy(x, xenv) => {
+                self.expr_mentions_local(x, xenv, 0, target_env, target_idx, next)
+            }
+            Slot::Let(def) => {
+                let def_extra = u32::from(!def.params.is_empty());
+                self.expr_mentions_local(&def.body, at, def_extra, target_env, target_idx, next)
+            }
+            Slot::Op(Callee::Lambda(l, lenv)) => {
+                self.expr_mentions_local(&l.body, lenv, 1, target_env, target_idx, next)
+            }
+            Slot::Op(Callee::Let(def, denv)) => {
+                let def_extra = u32::from(!def.params.is_empty());
+                self.expr_mentions_local(&def.body, denv, def_extra, target_env, target_idx, next)
+            }
+            Slot::Shape(_) | Slot::Op(Callee::Global(_)) => false,
+        }
+    }
+
+    /// Whether `e` (evaluated in `env` plus `extra` inner binder frames) references the
+    /// local slot `(target_env, target_idx)`
+    fn expr_mentions_local(
+        &self,
+        e: &'a Expr,
+        env: EnvId,
+        extra: u32,
+        target_env: EnvId,
+        target_idx: u32,
+        fuel: u32,
+    ) -> bool {
+        if fuel == 0 {
+            // conservatively assume mention if recursion fuel runs out
+            return true;
+        }
+        let next = fuel - 1;
+        match &e.kind {
+            ExprKind::Local(slot) => {
+                self.slot_mentions_local(*slot, env, extra, target_env, target_idx, next)
+            }
+            ExprKind::CallLocal(slot, args) => {
+                self.slot_mentions_local(*slot, env, extra, target_env, target_idx, next)
+                    || args.iter().any(|a| {
+                        self.expr_mentions_local(a, env, extra, target_env, target_idx, next)
+                    })
+            }
+            ExprKind::Let(g, body) => {
+                g.defs.iter().any(|d| {
+                    let def_extra = extra + 1 + u32::from(!d.params.is_empty());
+                    self.expr_mentions_local(&d.body, env, def_extra, target_env, target_idx, next)
+                }) || self.expr_mentions_local(body, env, extra + 1, target_env, target_idx, next)
+            }
+            ExprKind::Quant(_, binds, body)
+            | ExprKind::FuncCons(binds, body)
+            | ExprKind::SetMap(body, binds) => {
+                binds.iter().any(|b| {
+                    self.expr_mentions_local(&b.set, env, extra, target_env, target_idx, next)
+                }) || self.expr_mentions_local(
+                    body,
+                    env,
+                    extra + binds.len() as u32,
+                    target_env,
+                    target_idx,
+                    next,
+                )
+            }
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                self.expr_mentions_local(&b.set, env, extra, target_env, target_idx, next)
+                    || self.expr_mentions_local(body, env, extra + 1, target_env, target_idx, next)
+            }
+            ExprKind::Lambda(l) => {
+                self.expr_mentions_local(&l.body, env, extra + 1, target_env, target_idx, next)
+            }
+            ExprKind::Except(base, ups) => {
+                self.expr_mentions_local(base, env, extra, target_env, target_idx, next)
+                    || ups.iter().any(|(path, val)| {
+                        path.iter().any(|step| match step {
+                            warpspec_sema::hir::PathEl::Idx(args) => args.iter().any(|a| {
+                                self.expr_mentions_local(
+                                    a, env, extra, target_env, target_idx, next,
+                                )
+                            }),
+                            warpspec_sema::hir::PathEl::Field(_) => false,
+                        }) || self.expr_mentions_local(
+                            val,
+                            env,
+                            extra + 1,
+                            target_env,
+                            target_idx,
+                            next,
+                        )
+                    })
+            }
+            _ => {
+                let mut found = false;
+                e.each_child(&mut |c| {
+                    found = found
+                        || self.expr_mentions_local(c, env, extra, target_env, target_idx, next);
+                });
+                found
+            }
+        }
+    }
+
+    fn arg_domain_of(&self, args: &'a [Expr], f: &'a Expr, cx: Cx) -> Option<usize> {
+        let [arg] = args else {
+            return None;
+        };
+        let ExprKind::Local(slot) = strip_label(arg).kind else {
+            return None;
+        };
+        let (_, at) = self.lookup(cx.env, slot)?;
+        if self.expr_mentions_local(f, cx.env, 0, at, slot.idx, 32) {
+            return None;
+        }
+        self.univ.iter().position(|u| {
+            u.env == at
+                && u.idx == slot.idx
+                && matches!(u.domain, Some(UnivDomain::DomainOf(g)) if same_place(f, g))
+        })
+    }
+
+    fn single_arg_covers(&mut self, arg: &'a Expr, val: &CanonValue, f: &'a Expr, cx: Cx) -> bool {
+        let arg = strip_label(arg);
+        if let ExprKind::Local(slot) = arg.kind
+            && let Some((_, at)) = self.lookup(cx.env, slot)
+            && !self.expr_mentions_local(f, cx.env, 0, at, slot.idx, 32)
+            && let Some(u) = self.univ.iter().find(|u| u.env == at && u.idx == slot.idx)
+            && let Some(domain) = &u.domain
+        {
+            return match domain {
+                UnivDomain::Set(xs) => xs.contains(val),
+                UnivDomain::IntRange(lo, hi) => {
+                    matches!(val.node(), Node::Int(i) if i64::from(i) >= *lo && i64::from(i) <= *hi)
+                }
+                UnivDomain::DomainOf(g) => same_place(f, g),
+            };
+        }
+        let v = self.eval(arg, cx);
+        self.s.known(v).is_some_and(|v| v == val)
+    }
+
+    fn args_cover(&mut self, args: &'a [Expr], key: &CanonValue, f: &'a Expr, cx: Cx) -> bool {
+        match args {
+            [arg] => self.single_arg_covers(arg, key, f, cx),
+            _ => {
+                let Node::Seq(ks) = key.node() else {
+                    return false;
+                };
+                if ks.len() != args.len() {
+                    return false;
+                }
+                // a quantified variable may cover at most one coordinate (reject `m[p, p]`)
+                let mut seen: Vec<(EnvId, u32)> = Vec::new();
+                for arg in args {
+                    if let ExprKind::Local(slot) = strip_label(arg).kind
+                        && let Some((_, at)) = self.lookup(cx.env, slot)
+                        && self.univ.iter().any(|u| u.env == at && u.idx == slot.idx)
+                    {
+                        if seen.contains(&(at, slot.idx)) {
+                            return false;
+                        }
+                        seen.push((at, slot.idx));
+                    }
+                }
+                args.iter()
+                    .zip(ks.iter())
+                    .all(|(a, k)| self.single_arg_covers(a, k, f, cx))
+            }
+        }
+    }
+
+    fn hold_app(
+        &mut self,
+        f: &'a Expr,
+        args: &'a [Expr],
+        new: ShapeId,
+        cx: Cx,
+        depth: u32,
+    ) -> Option<Cx> {
+        let held = self.eval(f, cx);
+        let held = self.s.open(held);
+        let domain_bind = self.arg_domain_of(args, f, cx);
+        let domain_of = domain_bind.is_some();
+        let propagate = |this: &mut Self, next_f: ShapeId| {
+            let prev = domain_bind.map(|idx| {
+                let was = this.univ[idx].may_be_empty;
+                this.univ[idx].may_be_empty = false;
+                (idx, was)
+            });
+            let out = this.hold(f, next_f, cx, depth);
+            if let Some((idx, was)) = prev {
+                this.univ[idx].may_be_empty = was;
+            }
+            out
+        };
+        match self.s.get(held).clone() {
+            Shape::Fun { keys, range } => {
+                if keys.is_empty()
+                    || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f, cx)))
+                {
+                    return Some(cx);
+                }
+                let next_range = self.s.meet(range, new);
+                if next_range == Shapes::BOTTOM {
+                    return None;
+                }
+                if next_range == range {
+                    return Some(cx);
+                }
+                let next_f = self.s.add(Shape::Fun {
+                    keys,
+                    range: next_range,
+                });
+                propagate(self, next_f)
+            }
+            Shape::Map { keys, range } => {
+                if keys.is_empty()
+                    || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f, cx)))
+                {
+                    return Some(cx);
+                }
+                let next_range = self.s.meet(range, new);
+                if next_range == range {
+                    return Some(cx);
+                }
+                let next_f = if next_range == Shapes::BOTTOM {
+                    self.s.empty_seq()
+                } else {
+                    self.s.add(Shape::Map {
+                        keys,
+                        range: next_range,
+                    })
+                };
+                propagate(self, next_f)
+            }
+            Shape::Tuple(xs) => {
+                let mut next = xs.to_vec();
+                let mut changed = false;
+                for (i, slot) in next.iter_mut().enumerate() {
+                    let Ok(pos) = i32::try_from(i + 1) else {
+                        continue;
+                    };
+                    let key = self.s.tree.int(pos);
+                    if domain_of || self.args_cover(args, &key, f, cx) {
+                        let met = self.s.meet(*slot, new);
+                        if met == Shapes::BOTTOM {
+                            return None;
+                        }
+                        if met != *slot {
+                            *slot = met;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    return Some(cx);
+                }
+                let next_f = self.s.add(Shape::Tuple(next.into()));
+                propagate(self, next_f)
+            }
+            Shape::Seq { elem, len } => {
+                let covers = domain_of
+                    || len.is_some_and(|n| {
+                        (1..=n).all(|i| {
+                            i32::try_from(i).ok().is_some_and(|k| {
+                                let key = self.s.tree.int(k);
+                                self.args_cover(args, &key, f, cx)
+                            })
+                        })
+                    });
+                if !covers {
+                    return Some(cx);
+                }
+                let next_elem = self.s.meet(elem, new);
+                let next_len = if next_elem == Shapes::BOTTOM {
+                    Some(0)
+                } else {
+                    len
+                };
+                if next_elem == elem && next_len == len {
+                    return Some(cx);
+                }
+                let next_f = self.s.add(Shape::Seq {
+                    elem: next_elem,
+                    len: next_len,
+                });
+                propagate(self, next_f)
+            }
+            Shape::Records(rows) => {
+                let mut kept = Vec::new();
+                let mut changed = false;
+                for row in rows.iter() {
+                    let mut fields = Vec::with_capacity(row.0.len());
+                    let mut ok = true;
+                    for (n, s) in row.0.iter() {
+                        let covered = domain_of
+                            || self
+                                .s
+                                .tree
+                                .names()
+                                .get(n)
+                                .and_then(|name| self.s.tree.str(name).ok())
+                                .is_some_and(|key| self.args_cover(args, &key, f, cx));
+                        if covered {
+                            let met = self.s.meet(*s, new);
+                            if met == Shapes::BOTTOM {
+                                ok = false;
+                                break;
+                            }
+                            if met != *s {
+                                changed = true;
+                            }
+                            fields.push((n.clone(), met));
+                        } else {
+                            fields.push((n.clone(), *s));
+                        }
+                    }
+                    if ok {
+                        kept.push(super::shape::Row(fields.into()));
+                    } else {
+                        changed = true;
+                    }
+                }
+                if kept.is_empty() {
+                    return None;
+                }
+                if !changed {
+                    return Some(cx);
+                }
+                let next_f = self.s.add(Shape::Records(kept.into()));
+                propagate(self, next_f)
+            }
+            _ => Some(cx),
+        }
     }
 
     // actions
@@ -1651,5 +2184,26 @@ fn reads_next(e: &Expr, init: bool) -> bool {
             e.each_child(&mut |c| found = found || reads_next(c, init));
             found
         }
+    }
+}
+
+fn strip_label(mut e: &Expr) -> &Expr {
+    while let ExprKind::Label(inner) = &e.kind {
+        e = inner;
+    }
+    e
+}
+
+/// Whether `a` and `b` name the same state variable or projection of one
+fn same_place(a: &Expr, b: &Expr) -> bool {
+    match (&strip_label(a).kind, &strip_label(b).kind) {
+        (ExprKind::Var(x), ExprKind::Var(y)) | (ExprKind::Primed(x), ExprKind::Primed(y)) => x == y,
+        (ExprKind::Field(r1, n1), ExprKind::Field(r2, n2)) => n1 == n2 && same_place(r1, r2),
+        (ExprKind::App(f1, a1), ExprKind::App(f2, a2)) => {
+            a1.len() == a2.len()
+                && same_place(f1, f2)
+                && a1.iter().zip(a2.iter()).all(|(x, y)| same_place(x, y))
+        }
+        _ => false,
     }
 }

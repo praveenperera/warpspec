@@ -10,7 +10,7 @@ use warpspec_lir::ir::{ArenaFn, Int};
 
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
-use crate::pipeline::lower::rep::{Keys, Rep, index};
+use crate::pipeline::lower::rep::{Keys, Rep, index, rep_may_narrow};
 
 /// Where a conversion or an operation that fails stops: the site of the check it is, none for a
 /// value no form holds
@@ -32,6 +32,9 @@ impl Ctx<'_> {
     }
 
     fn needs_arena(&self) -> LR<()> {
+        if !self.u().has_arena() {
+            return (self.l).no("a value conversion that needs the runner's arena");
+        }
         match self.role {
             Role::InitialView => (self.l).no("a VIEW computation that needs the runner's arena"),
             Role::Search
@@ -54,7 +57,7 @@ impl Ctx<'_> {
         site: FaultSiteId,
     ) -> LR<StagedVal> {
         let xs = (args.iter().zip(op.sorts().0))
-            .map(|(v, sort)| self.operand(v, &Rep::of(sort, self.u())?))
+            .map(|(v, sort)| self.operand_in(b, v, &Rep::of(sort, self.u())?))
             .collect::<LR<Vec<_>>>()?;
         let site = Some(site);
         let f = match op {
@@ -144,6 +147,58 @@ impl Ctx<'_> {
                 let x = self.recast(b, from, x, &rows[tag], site)?;
                 Ok(Rep::variant(rows, tag, x, self.u())?)
             }
+            (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
+                let len = b.share("len", x.clone().field(0)?)?;
+                if *fcap > *tcap {
+                    debug_assert!(rep_may_narrow(from));
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                }
+                let out = b.let_val("set_dst", to.zero(self.u())?)?;
+                b.assign(out.place().field(0)?, len.clone())?;
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), len, |b, i| {
+                        let item = x.clone().field(1)?.index(i.clone())?;
+                        let item = held.hold(self.recast(b, fr, item, tr, site))?;
+                        b.assign(out.place().field(1)?.index(i)?, item)
+                    })
+                })?;
+                Ok(out.get())
+            }
+            (Rep::Seq(fe, fcap), Rep::Seq(te, tcap)) => {
+                let len = b.share("len", x.clone().field(0)?)?;
+                if *fcap > *tcap {
+                    debug_assert!(rep_may_narrow(from));
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                }
+                let out = b.let_val("seq_dst", to.zero(self.u())?)?;
+                b.assign(out.place().field(0)?, len.clone())?;
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), len, |b, i| {
+                        let item = x.clone().field(1)?.index(i.clone())?;
+                        let item = held.hold(self.recast(b, fe, item, te, site))?;
+                        b.assign(out.place().field(1)?.index(i)?, item)
+                    })
+                })?;
+                Ok(out.get())
+            }
+            (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
+                debug_assert!(rep_may_narrow(from));
+                self.guard_fail(b, x.clone().field(0)?.eq(u64v(ts.len() as u64))?, site)?;
+                let mut parts = Vec::with_capacity(ts.len());
+                for (i, tr) in ts.iter().enumerate() {
+                    let item = x.clone().field(1)?.index(u64v(i as u64))?;
+                    parts.push(self.recast(b, fe, item, tr, site)?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Tuple(rs), Rep::Seq(e, cap)) if rs.len() <= *cap as usize => {
+                let mut parts = Vec::with_capacity(rs.len());
+                for (i, r) in rs.iter().enumerate() {
+                    let item = x.clone().field(index(i)?)?;
+                    parts.push(self.recast(b, r, item, e, site)?);
+                }
+                Ok(Rep::seq(e, *cap, parts, self.u())?)
+            }
             _ => {
                 let whole = self.interned(b, from, x)?;
                 let whole = b.share("whole", whole)?;
@@ -153,7 +208,12 @@ impl Ctx<'_> {
     }
 
     /// The handle of the register value `x` of form `rep`
-    fn interned(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: StagedVal) -> LR<StagedVal> {
+    pub(super) fn interned(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: StagedVal,
+    ) -> LR<StagedVal> {
         self.needs_arena()?;
         let u = self.u();
         let push = |b: &mut BlockBuilder<'_, '_>, out: &StagedLocal, r: &Rep, x: StagedVal| {
@@ -165,7 +225,10 @@ impl Ctx<'_> {
             Rep::Bool => Ok(StagedVal::arena(ArenaFn::Boolean, vec![x])?),
             Rep::Int => self.arena(b, ArenaFn::Int, vec![x], None),
             Rep::Atom(k) => {
-                let table = b.const_val(&u.handles(Keys::Scalar(*k)))?;
+                let Some(table) = u.handles(Keys::Scalar(*k)) else {
+                    return self.l.no("an atom with no handle table");
+                };
+                let table = b.const_val(&table)?;
                 Ok(table.index(x.cast(Int::U64)?)?)
             }
             Rep::Set(_) | Rep::Mask(_) | Rep::Members(..) => {
@@ -219,8 +282,7 @@ impl Ctx<'_> {
                 let x = b.share("fun", x)?;
                 let out = self.buffer(b)?;
                 let n = u.keys(*k).len();
-                if n > 0 {
-                    let table = u.handles(*k);
+                if let Some(table) = u.handles(*k) {
                     carry(|held| {
                         b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
                             let mask = x.clone().field(0)?;
@@ -246,13 +308,14 @@ impl Ctx<'_> {
     }
 
     /// The value with the handle `x` in the form `rep`, stopping at `site` where it has none
-    fn typed(
+    pub(super) fn typed(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: StagedVal,
         rep: &Rep,
         site: At,
     ) -> LR<StagedVal> {
+        self.needs_arena()?;
         let u = self.u();
         match rep {
             Rep::Handle => Ok(x),
@@ -378,8 +441,7 @@ impl Ctx<'_> {
     ) -> LR<StagedVal> {
         let n = self.u().keys(keys).len();
         let at = b.let_val("at", u64v(n as u64))?;
-        if n > 0 {
-            let table = self.u().handles(keys);
+        if let Some(table) = self.u().handles(keys) {
             b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
                 let same = b.const_val(&table)?.index(i.clone())?.eq(x)?;
                 b.if_then(same, |b| {

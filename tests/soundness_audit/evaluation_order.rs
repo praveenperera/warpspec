@@ -1378,37 +1378,13 @@ fn negative_divisor_div_and_mod_match_tlc() {
 #[test]
 fn subseteq_on_non_set_raises_eval_error() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    // TLC: 0 \subseteq 0 raises EvalError ('S was not enumerable', exit 75, 1/1/1);
-    // auto and interp report exit 75 while forced compiled backends decline the
-    // unconditionally-raising invariant cleanly (never folding to ok)
+    // TLC: 0 \subseteq 0 raises EvalError ('S was not enumerable', exit 75, 1/1/1)
     let static_non_set = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == x \\subseteq x\n====\n";
     let static_trace = [json!({"x": "0"})];
     let want_static = Answer::invariant_error(75, "Inv", (1, 1, 1), &static_trace);
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in check_modes(static_non_set, cfg, &[], backend) {
-            if forces_compiled(backend) {
-                assert_eq!(code, Some(1), "NonSetSubset {mode}: {v}");
-                assert_eq!(v["result"], "stopped", "NonSetSubset {mode}: {v}");
-                assert_eq!(
-                    v["error"]["reason"], "unsupported",
-                    "NonSetSubset {mode}: {v}"
-                );
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .contains("always raises an evaluation error"),
-                    "NonSetSubset {mode}: {v}"
-                );
-                for answer in ["stats", "violation", "trace"] {
-                    assert!(
-                        v[answer].is_null(),
-                        "{answer} is part of an answer: NonSetSubset {mode}: {v}"
-                    );
-                }
-            } else {
-                assert_answer(&format!("NonSetSubset {mode}"), code, &v, &want_static);
-            }
+            assert_answer(&format!("NonSetSubset {mode}"), code, &v, &want_static);
         }
     }
     // TLC: guarded non-set x \subseteq x raises on successor x = 1 (exit 76, 2/2/2) across

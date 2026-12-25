@@ -440,25 +440,33 @@ impl Universes {
         }
         let scalars = [Kind::Bool, Kind::Int, Kind::Str, Kind::Model].map(Keys::Scalar);
         for keys in (scalars.into_iter()).chain((0..self.compounds.len()).map(Keys::Compound)) {
-            let values = self.keys(keys);
-            if values.is_empty() {
+            let Some(name) = self.handles(keys) else {
                 continue;
-            }
+            };
+            let values = self.keys(keys);
             let ty = Ty::Array(Box::new(Ty::Int(Int::U32)), values.len() as u64);
             let handles = (values.iter())
                 .map(|v| Ok(ConstVal::Int(self.handle(v)?.into())))
                 .collect::<BuildResult<_>>()?;
-            out.add_const(self.handles(keys), ty, ConstVal::Array(handles))?;
+            out.add_const(name, ty, ConstVal::Array(handles))?;
         }
         Ok(())
     }
 
-    /// The table of the handles of the keys `keys`, which has no entry where they are none
-    pub(super) fn handles(&self, keys: Keys) -> String {
-        match keys {
+    /// Whether this lowering has an arena and emits handle tables
+    pub(super) fn has_arena(&self) -> bool {
+        self.seed.is_some()
+    }
+
+    /// The table of the handles of the keys `keys`, or `None` where no arena or keys exist
+    pub(super) fn handles(&self, keys: Keys) -> Option<String> {
+        if self.seed.is_none() || self.keys(keys).is_empty() {
+            return None;
+        }
+        Some(match keys {
             Keys::Scalar(k) => format!("whole_{k:?}").to_lowercase(),
             Keys::Compound(i) => format!("whole_{i}"),
-        }
+        })
     }
 
     /// The id the arena knows the record field `name` by
@@ -943,6 +951,80 @@ pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
+/// Widest common register form of `ra` and `rb` so neither operand narrows. `allow_handle` is
+/// true only when both operands are dynamic, so a static mixed-type constant does not promote
+/// to `Rep::Handle` without an arena
+pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
+    if ra == rb {
+        return ra;
+    }
+    match (ra, rb) {
+        (Rep::Handle, _) => Rep::Handle,
+        (_, Rep::Handle) if allow_handle => Rep::Handle,
+        // `Sort::Bottom` elements of empty sets and sequences pad as `Rep::Bool`, so a
+        // non-Bool sibling supplies the real element form
+        (Rep::Bool, other) if !matches!(other, Rep::Handle) => other,
+        (Rep::Record(_), rb @ Rep::Variants(_)) | (rb @ Rep::Variants(_), Rep::Record(_)) => rb,
+        (Rep::Members(..), rb @ Rep::Mask(_)) | (rb @ Rep::Mask(_), Rep::Members(..)) => rb,
+        (Rep::Tuple(ts), Rep::Seq(e, cap)) | (Rep::Seq(e, cap), Rep::Tuple(ts)) => {
+            let cap = cap.max(u32::try_from(ts.len()).unwrap_or(u32::MAX));
+            let elem = ts
+                .into_iter()
+                .fold(*e, |acc, r| meet_rep(acc, r, allow_handle));
+            Rep::Seq(Box::new(elem), cap)
+        }
+        (Rep::Seq(ae, ac), Rep::Seq(be, bc)) => {
+            Rep::Seq(Box::new(meet_rep(*ae, *be, allow_handle)), ac.max(bc))
+        }
+        (Rep::Members(ae, ac), Rep::Members(be, bc)) => {
+            Rep::Members(Box::new(meet_rep(*ae, *be, allow_handle)), ac.max(bc))
+        }
+        (Rep::Tuple(xs), Rep::Tuple(ys)) if xs.len() == ys.len() => Rep::Tuple(
+            xs.into_iter()
+                .zip(ys)
+                .map(|(x, y)| meet_rep(x, y, allow_handle))
+                .collect(),
+        ),
+        (Rep::Record(xs), Rep::Record(ys))
+            if xs.len() == ys.len() && xs.iter().zip(&ys).all(|((a, _), (b, _))| a == b) =>
+        {
+            Rep::Record(
+                xs.into_iter()
+                    .zip(ys)
+                    .map(|((n, x), (_, y))| (n, meet_rep(x, y, allow_handle)))
+                    .collect(),
+            )
+        }
+        (ra, _) => ra,
+    }
+}
+
+/// Whether a register value of form `rep` can require a runtime narrowing guard during coercion
+pub(super) fn rep_may_narrow(rep: &Rep) -> bool {
+    match rep {
+        Rep::Handle | Rep::Seq(..) | Rep::Members(..) => true,
+        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => false,
+        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(rep_may_narrow),
+        Rep::Record(fs) => fs.iter().any(|(_, r)| rep_may_narrow(r)),
+        Rep::Fun(_, r) => rep_may_narrow(r),
+    }
+}
+
+/// Whether a value of `sort` lowers to a form that [`rep_may_narrow`] marks as narrowable
+fn sort_may_narrow(sort: &Sort, u: &Universes) -> bool {
+    match sort {
+        Sort::Dynamic | Sort::Seq(_) => true,
+        Sort::Set(_) => !matches!(Rep::of(sort, u), Ok(Rep::Set(_) | Rep::Mask(_))),
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
+        Sort::Tuple(xs) => xs.iter().any(|s| sort_may_narrow(s, u)),
+        Sort::Record(fs) => fs.values().any(|s| sort_may_narrow(s, u)),
+        Sort::Variants(rows) => rows
+            .iter()
+            .any(|fs| fs.values().any(|s| sort_may_narrow(s, u))),
+        Sort::Function { range, .. } => sort_may_narrow(range, u),
+    }
+}
+
 /// Whether evaluating `body` may stop the run: at a check the program makes, where the arena of
 /// interned values is full, or at a check the lowering adds because a register holds fewer
 /// entries than the value may have
@@ -953,22 +1035,28 @@ pub fn may_stop(body: &Block, u: &Universes) -> bool {
     let mut stops = false;
     visit_block(body, &mut |seen| {
         stops |= match seen {
-            Seen::Let(_, _, e) => expr_may_stop(e),
+            Seen::Let(_, sort, e) => expr_may_stop(e, u) || sort_may_narrow(sort, u),
             // a value outside a listed universe has no bit there
-            Seen::Producer(Sort::Set(e), _) => u.listed.iter().any(|x| x.sort() == &**e),
-            Seen::Producer(..) | Seen::Key(_) | Seen::Val(..) | Seen::State(..) => false,
+            Seen::Producer(Sort::Set(e), _) => {
+                u.listed.iter().any(|x| x.sort() == &**e) || sort_may_narrow(e, u)
+            }
+            Seen::Producer(sort, _) => sort_may_narrow(sort, u),
+            Seen::Val(v, _) | Seen::State(_, v) => sort_may_narrow(&sorts::of(v), u),
+            Seen::Key(_) => false,
         };
     });
     stops
 }
 
 /// Whether the lowering checks that the value of `e` fits its register
-fn expr_may_stop(e: &CoreExpr) -> bool {
+fn expr_may_stop(e: &CoreExpr, u: &Universes) -> bool {
     match e {
         CoreExpr::Set(set) => match &set.source {
             SetSource::Listed(xs) => u32::try_from(xs.len()).map_or(true, |n| n > set.capacity),
-            // the result has no member its left operand, held in the same form, does not
-            SetSource::Combine(SetOp::Intersect | SetOp::Difference, ..) => false,
+            // the result has no member its left operand, held in the same form, does not; a
+            // bitmask difference still checks that its left side fits the listed universe
+            SetSource::Combine(SetOp::Intersect, ..) => false,
+            SetSource::Combine(SetOp::Difference, ..) => !u.listed.is_empty(),
             SetSource::Combine(SetOp::Union, ..)
             | SetSource::Flatten(_)
             | SetSource::Power(_)
@@ -1508,4 +1596,47 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
 
 fn unsupported(why: String) -> DeclineReason {
     DeclineReason::UnsupportedFeature { why }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_value::canon::{NameTable, Tree};
+
+    fn empty_universes(seeded: bool) -> Universes {
+        let tree = Tree::new(NameTable::new([]));
+        Universes {
+            compared: Compared::default(),
+            seed: seeded.then(|| std::cell::RefCell::new(super::super::arena::Seed::new(&[]))),
+            bools: vec![tree.bool(false), tree.bool(true)],
+            ints: Vec::new(),
+            int_keys: Vec::new(),
+            strs: Vec::new(),
+            models: Vec::new(),
+            compounds: vec![Compounds {
+                sort: Sort::Tuple(vec![Sort::Int]),
+                keys: Vec::new(),
+            }],
+            listed: Vec::new(),
+            rooms: SetRooms(Vec::new()),
+            seq_cap: 0,
+        }
+    }
+
+    #[test]
+    fn handles_returns_none_without_arena_or_for_empty_key_tables() {
+        let no_arena = empty_universes(false);
+        assert!(!no_arena.has_arena());
+        assert_eq!(no_arena.handles(Keys::Scalar(Kind::Bool)), None);
+        assert_eq!(no_arena.handles(Keys::Compound(0)), None);
+
+        let seeded = empty_universes(true);
+        assert!(seeded.has_arena());
+        assert_eq!(
+            seeded.handles(Keys::Scalar(Kind::Bool)).as_deref(),
+            Some("whole_bool")
+        );
+        assert_eq!(seeded.handles(Keys::Scalar(Kind::Str)), None);
+        assert_eq!(seeded.handles(Keys::Compound(0)), None);
+    }
 }

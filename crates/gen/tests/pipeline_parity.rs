@@ -1290,7 +1290,7 @@ fn regression_specs() {
         ),
         (
             "InitPrunedInvError",
-            Answer::Declines(invariant_error("Inv"), (0, 2, 1), Decline::Feature),
+            Answer::Compiles(invariant_error("Inv"), (0, 2, 1)),
         ),
         (
             "SpillAllPruned",
@@ -1313,7 +1313,7 @@ fn regression_specs() {
         ),
         (
             "SparseInts",
-            Answer::Declines(End::Pass, (11396, 15976, 15), Decline::Feature),
+            Answer::Compiles(End::Pass, (11396, 15976, 15)),
         ),
         ("SparseNested", Answer::Compiles(End::Pass, (350, 1163, 15))),
         ("SparseMem", Answer::Compiles(End::Pass, (2292, 7727, 5))),
@@ -1731,7 +1731,7 @@ Next == x' = 1 - x
 Inv == x \subseteq x",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    .compiles(invariant_error("Inv"), (1, 1, 1));
     case(
         "NonSetSubsetLater",
         r"EXTENDS Integers
@@ -1752,4 +1752,186 @@ Inv == x \subseteq x",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
     .compiles(invariant_error("Inv"), (2, 2, 2));
+}
+
+/// Always-raising TLC evaluation errors in invariants compile, while non-boolean invariants
+/// decline cleanly so replay never sees an unclaimed NotBoolean error
+#[test]
+fn raising_and_non_boolean_invariants_match_tlc() {
+    case(
+        "AlwaysRaisingInvDiv",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == (1 \div 0) = 0",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(invariant_error("Inv"), (1, 1, 1));
+    case(
+        "NonBooleanInvStatic",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x + 1",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    case(
+        "NonBooleanInvConditional",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == IF x = 0 THEN TRUE ELSE 1",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .gives(Answer::Stops(
+        invariant_error("Inv"),
+        (2, 2, 2),
+        Some(TrapReason::Unsupported),
+    ));
+}
+
+/// Non-empty tuples stored in sequence-sorted temporaries prove Head/Tail total without
+/// failing Core IR verification with UnguardedPartial, and non-empty sets prove CHOOSE total
+#[test]
+fn non_empty_seq_and_set_shapes_pass_partial_verification() {
+    case(
+        "NonEmptySeqHeadTail",
+        r"EXTENDS Integers, Sequences
+VARIABLE s
+Init == s = <<1, 2>>
+Next == \/ s' = <<1, 2>>
+        \/ s' = <<1, 2, 3>>
+Inv == LET r == [a |-> IF s = <<1, 2>> THEN <<10>> ELSE <<20, 30>>]
+       IN Head(r.a) > 0 /\ Len(Tail(r.a)) >= 0",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 5, 2));
+    case(
+        "NonEmptyChooseShape",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x \in {1, 2}
+Next == x' = x
+Inv == (CHOOSE y \in {x} : TRUE) = x",
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 4, 1));
+}
+
+/// Conversions across differing function-key reps without an arena lower cleanly rather than
+/// crashing LIR construction with an undefined handle table constant
+#[test]
+fn missing_handle_table_without_arena_does_not_crash_lowering() {
+    case(
+        "NoArenaOneOfFunRep",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv ==
+    LET f == [a \in {<<1>>} |-> 1]
+        g == [a \in {<<1, 2>>} |-> 2]
+        h == IF x = 0 THEN f ELSE g
+    IN DOMAIN h # {}"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+}
+
+/// Comma-separated universal quantifier domains and nested `eval` expressions under `\A` keep
+/// sound bounds and match TLC on compiled execution without encoding overflow
+#[test]
+fn universal_quantifier_domains_and_eval_isolation_match_tlc() {
+    case(
+        "LetQuantDomainComma",
+        r#"EXTENDS Naturals
+VARIABLES n, f
+Init == n \in 1..3 /\ f = [i \in 1..3 |-> 0]
+Next == n' \in 1..3 /\ \E p \in 1..3 : f' = [f EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+Keep == LET k == n IN \A b \in {3}, i \in 1..k : f[i] <= 5
+TypeOK == f \in [1..3 -> 0..9]"#,
+        "CONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1176, 10587, 24));
+    case(
+        "EvalUnivIsolation",
+        r#"EXTENDS Naturals
+VARIABLES clock, flag, y
+Init == clock = [p \in 1..3 |-> 0] /\ flag = [p \in 1..3 |-> FALSE] /\ y = 0
+Next == \/ /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE @]
+           /\ flag' = [p \in 1..3 |-> clock'[p] > 5 /\ clock'[1] <= 5]
+           /\ y' = y
+        \/ flag[2] /\ y' = 100 /\ UNCHANGED <<clock, flag>>
+Inv == \A p \in 1..3 : flag[p] = (clock[p] > 5 /\ clock[1] <= 5)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (1400, 4681, 29));
+}
+
+/// Testing membership of a sequence in a set of fixed-length tuples or of a set in a set of
+/// smaller-capacity sets answers FALSE on length/capacity mismatch instead of overflowing
+#[test]
+fn membership_and_comparison_across_seq_tuple_and_set_capacities_match_tlc() {
+    case(
+        "SeqInSetOfTuples",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES q, x, hits
+Init == q = <<>> /\ x \in 1..2 /\ hits = 0
+Next == /\ x' = x
+        /\ \/ /\ Len(q) < 3
+              /\ \E v \in 1..2 : q' = Append(q, v)
+              /\ hits' = IF q' \in {<<x, 1>>, <<x, 2>>} /\ hits < 2 THEN hits + 1 ELSE hits
+           \/ /\ Len(q) = 3
+              /\ q' = <<>>
+              /\ hits' = hits
+Inv == (q \in {<<x, 1>>, <<x, 2>>} \/ Len(q) <= 3) /\ hits <= 2"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (78, 118, 12));
+    case(
+        "SetInSetOfSmallerSets",
+        r#"EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES s, seen
+All == {<<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}
+Small == {{<<1>>}, {<<1, 1>>, <<1, 2>>}}
+Init == s = {} /\ seen = FALSE
+Next == /\ \E x \in All : s' = s \cup {x}
+        /\ seen' = (seen \/ s' \in Small)
+Inv == (s \in Small => Cardinality(s) <= 2) /\ (s = {<<1>>, <<1, 2>>} => FALSE)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (19, 77, 5));
+    case(
+        "NarrowingIfYieldInNext",
+        r#"EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES t, x, c, n
+Small(k) == {<<k, 1>>, <<k, 2>>}
+Big(k) == {<<k, 1>>, <<k, 2>>, <<k + 1, 1>>, <<k + 1, 2>>}
+Pick(flag, sm) == IF flag THEN sm ELSE t
+Init == x \in 1..2 /\ t = {<<x>>, <<x, 2>>} /\ c \in BOOLEAN /\ n = 0
+Next == LET sm == Small(x) IN
+        \/ /\ n = 0 /\ n' = 1
+           /\ c' = ~c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ Cardinality(Big(x)) = 4
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 1 /\ n' = 0
+           /\ c' = ~c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 0 /\ n' = 0
+           /\ c' = c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>
+        \/ /\ n = 1 /\ n' = 1
+           /\ c' = c
+           /\ <<x, 2>> \in Pick(c, sm)
+           /\ UNCHANGED <<t, x>>"#,
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (8, 20, 2));
 }

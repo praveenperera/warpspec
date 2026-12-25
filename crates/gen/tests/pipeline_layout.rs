@@ -267,3 +267,270 @@ Next == /\ Len(q) < 3 /\ q' = Append(q, 3)
     assert!(emitted.code.contains("v.open(Kind::Set);"));
     assert!(emitted.code.contains("let n"));
 }
+
+#[test]
+fn stated_bounds_keep_widerow_ewd998_and_lamport_mutex_compact() {
+    use std::path::Path;
+    use warpspec_gen::pipeline::compile;
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (spec, cfg, want_words) in [
+        ("specs/bench/WideRow.tla", "specs/bench/WideRow.cfg", 19u64),
+        (
+            "specs/ewd998/EWD998.tla",
+            "specs/ewd998/EWD998_N3_safety.cfg",
+            1u64,
+        ),
+        (
+            "specs/lamport_mutex/MCLamportMutex.tla",
+            "specs/lamport_mutex/MCLamportMutex.cfg",
+            4u64,
+        ),
+    ] {
+        let snap = startup(
+            &root.join(spec),
+            &root.join(cfg),
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(r) => panic!("{spec}: settled: {:?}", r.verdict),
+            },
+        )
+        .unwrap();
+        let input = snap.compiler_input(VERDICT).unwrap();
+        let pkg = compile(&input, Default::default()).unwrap_or_else(|e| panic!("{spec}: {e}"));
+        assert_eq!(pkg.plan().schema.state_words, want_words, "{spec}");
+    }
+}
+
+#[test]
+fn quantified_and_compound_bounds_narrow_without_over_narrowing_empty_domains() {
+    let bounded = Fixture::load(
+        "QuantBounds",
+        r#"---- MODULE QuantBounds ----
+EXTENDS Naturals, Sequences
+VARIABLES clock, q, s
+Init == /\ clock = [p \in 1..3 |-> 0]
+        /\ q = [p \in 1..2 |-> <<>>]
+        /\ s = {}
+Next == /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = @ + 1]
+        /\ q' = [p \in 1..2 |-> IF Len(q[p]) < 3 THEN Append(q[p], 1) ELSE <<>>]
+        /\ s' = IF s = {} THEN {1} ELSE {}
+Keep == /\ \A p \in 1..3 : clock[p] <= 5
+        /\ \A p \in 1..2 : Len(q[p]) <= 3
+        /\ \A x \in s : clock[1] <= 1
+TypeOK == clock \in [1..3 -> 0..255]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    // `s` can be empty, so `\A x \in s : clock[1] <= 1` must not over-narrow `clock` below 5
+    let clock = bounded
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "clock")
+        .unwrap();
+    assert_eq!(clock.bit_width.bits(), 11, "clock={:?}", clock.repr);
+}
+
+#[test]
+fn nested_empty_quantifier_and_operator_arg_do_not_over_narrow_bounds() {
+    // an inner quantifier over a possibly empty set `s` inside `\A i \in DOMAIN q` makes the
+    // body vacuous when `s = {}`, so `q` must keep its full 0..255 element bound rather than
+    // narrowing to 0..1
+    let nested = Fixture::load(
+        "NestedEmptyQuant",
+        r#"---- MODULE NestedEmptyQuant ----
+EXTENDS Naturals, Sequences
+VARIABLES q, s
+Init == q = <<0>> /\ s = {}
+Next == /\ q' = <<IF q[1] < 10 THEN q[1] + 1 ELSE 0>>
+        /\ s' = IF s = {} /\ q[1] = 0 THEN {1} ELSE {}
+Keep == \A i \in DOMAIN q : \A j \in s : q[i] <= 1
+TypeOK == q \in [1..1 -> 0..255]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let q = nested
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "q")
+        .unwrap();
+    assert!(
+        q.bit_width.bits() >= 4,
+        "q must not over-narrow to 0..1 when inner quantifier can be empty: {:?}",
+        q.repr
+    );
+
+    // an operator argument `Ok(turn)` sharing the shape `1..3` with an enclosing `\A p \in 1..3`
+    // must not alias the quantified binder and narrow all entries of `clock` to `<= 5`
+    let op_arg = Fixture::load(
+        "OpArgQuantAlias",
+        r#"---- MODULE OpArgQuantAlias ----
+EXTENDS Naturals
+VARIABLES clock, turn
+Ok(q) == clock[q] <= 5
+Init == clock = [p \in 1..3 |-> 0] /\ turn = 1
+Next == /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 20 THEN @ + 1 ELSE 0]
+        /\ turn' \in 1..3
+Keep == \A p \in 1..3 : Ok(turn)
+TypeOK == clock \in [1..3 -> 0..255]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let clock = op_arg
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "clock")
+        .unwrap();
+    assert!(
+        clock.bit_width.bits() > 11,
+        "clock must not narrow to 0..5 through operator argument turn: {:?}",
+        clock.repr
+    );
+
+    let let_quant = Fixture::load(
+        "LetQuantDomain",
+        r#"---- MODULE LetQuantDomain ----
+EXTENDS Naturals
+VARIABLES n, f
+Init == n \in 1..3 /\ f = [i \in 1..3 |-> 0]
+Next == n' \in 1..3 /\ \E p \in 1..3 : f' = [f EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+Keep == LET k == n IN \A b \in {3} : \A i \in 1..k : f[i] <= 5
+TypeOK == f \in [1..3 -> 0..9]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_var = let_quant
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    assert!(
+        f_var.bit_width.bits() >= 10,
+        "f must keep 0..9, not narrow to 0..5 via shifted LET scope: {:?}",
+        f_var.repr
+    );
+
+    let let_quant_comma = Fixture::load(
+        "LetQuantDomainComma",
+        r#"---- MODULE LetQuantDomainComma ----
+EXTENDS Naturals
+VARIABLES n, f
+Init == n \in 1..3 /\ f = [i \in 1..3 |-> 0]
+Next == n' \in 1..3 /\ \E p \in 1..3 : f' = [f EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE 0]
+Keep == LET k == n IN \A b \in {3}, i \in 1..k : f[i] <= 5
+TypeOK == f \in [1..3 -> 0..9]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_comma = let_quant_comma
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    assert!(
+        f_comma.bit_width.bits() >= 10,
+        "f must keep 0..9, not narrow to 0..5 via shifted comma-quantifier LET scope: {:?}",
+        f_comma.repr
+    );
+
+    // evaluating a nested conjunction inside `\A p` must not inherit the outer universal
+    // binder into its local `assume` calls, or `flag[2]` would look unreachable and drop `y = 100`
+    let eval_univ = Fixture::load(
+        "EvalUnivIsolation",
+        r#"---- MODULE EvalUnivIsolation ----
+EXTENDS Naturals
+VARIABLES clock, flag, y
+Init == clock = [p \in 1..3 |-> 0] /\ flag = [p \in 1..3 |-> FALSE] /\ y = 0
+Next == \/ /\ \E p \in 1..3 : clock' = [clock EXCEPT ![p] = IF @ < 9 THEN @ + 1 ELSE @]
+           /\ flag' = [p \in 1..3 |-> clock'[p] > 5 /\ clock'[1] <= 5]
+           /\ y' = y
+        \/ flag[2] /\ y' = 100 /\ UNCHANGED <<clock, flag>>
+Inv == \A p \in 1..3 : flag[p] = (clock[p] > 5 /\ clock[1] <= 5)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let y_var = eval_univ
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "y")
+        .unwrap();
+    assert!(
+        y_var.bit_width.bits() > 0,
+        "y = 100 must remain reachable in layout: {:?}",
+        y_var.repr
+    );
+}
+
+#[test]
+fn open_next_preserves_initial_integer_bounds() {
+    // initial values near i32::MAX must still fit the layout even when Next opens the upper
+    // bound on the first exact round (either by overflowing i32 or via an unbounded set)
+    for (name, body) in [
+        (
+            "OverflowRound",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 2147483647}
+Next == x' = IF x > 2147483647 THEN x ELSE IF x = 0 THEN 0 ELSE x + 1"#,
+        ),
+        (
+            "OpenNatRound",
+            r#"EXTENDS Naturals
+VARIABLE r
+Init == r = [a |-> 1000]
+Next == \E v \in {0, 1} : r' = IF v = 0 THEN r ELSE [a |-> r.a + 2147483647]"#,
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let pkg = Fixture::load(name, &tla, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n")
+            .unwrap()
+            .compile(VERDICT, Default::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let m = pkg.lir().unwrap();
+        let w = pkg.plan().schema.state_words as usize;
+        assert!(
+            !m.meta.init.is_empty() && m.meta.init.len().is_multiple_of(w),
+            "{name}: expected initial states to pack"
+        );
+        let first = pkg.layout().try_decode(&m.meta.init[..w]).unwrap();
+        assert!(!first.is_empty(), "{name}: expected decoded initial state");
+    }
+}

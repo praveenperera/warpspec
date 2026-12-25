@@ -311,8 +311,7 @@ pub(super) fn admit(
     }
 }
 
-/// An integer's storage: its range, with room for all of TLC's integers past an open side
-/// unless `--int-bits` gives less
+/// An integer's storage: its inferred range, with room past an open side
 fn int_repr(
     (min, max): (i64, i64),
     (open_low, open_high): (bool, bool),
@@ -322,7 +321,7 @@ fn int_repr(
 ) -> Result<(VarRepr, Width), DeclineReason> {
     let (tlc_lo, tlc_hi) = (i64::from(i32::MIN), i64::from(i32::MAX));
     let room = |bits: u32| (1i64 << bits.min(TLC_INT_BITS)) - 1;
-    let span = room(opts.int_bits.unwrap_or(TLC_INT_BITS));
+    let span = room(opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS));
     let lo = match (open_low, integers == IntegerPolicy::Tlc32) {
         (false, _) => min,
         (true, true) => tlc_lo,
@@ -898,20 +897,7 @@ mod tests {
     #[test]
     fn open_integers_take_room_or_tlc_range() {
         let opts = CompileOptions::default();
-        let (r, _) = int_repr((0, 3), (false, true), &opts, IntegerPolicy::Math, None).unwrap();
-        assert_eq!(
-            r,
-            VarRepr::Int {
-                min: 0,
-                max: i64::from(i32::MAX),
-                bits: Width::new(31)
-            }
-        );
-        let five = CompileOptions {
-            int_bits: Some(5),
-            ..CompileOptions::default()
-        };
-        let (r, w) = int_repr((0, 3), (false, true), &five, IntegerPolicy::Math, None).unwrap();
+        let (r, w) = int_repr((0, 3), (false, true), &opts, IntegerPolicy::Math, None).unwrap();
         // 5 bits of room past 3: 0..=34, 35 values
         assert_eq!(
             r,
