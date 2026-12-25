@@ -236,8 +236,7 @@ impl<'a> Spec<'a> {
                     Some(n)
                 }
                 CoreVal::Dynamic(_, Sort::Dynamic) => {
-                    let len =
-                        self.on_arena(ArenaOp::Len, [key.clone()], FaultCause::EvalError, id)?;
+                    let len = self.on_arena(ArenaOp::TupleLen, [key.clone()], id)?;
                     let want = self.int(n)?;
                     let ok = self.eq(len, want, id)?;
                     self.check(ok, FaultCause::EvalError, wrong.into(), id)?;

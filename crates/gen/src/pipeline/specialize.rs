@@ -55,7 +55,7 @@ use warpspec_sema::startup::{
 };
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
-    AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree,
+    AdmissionError, CanonValue, Decline, Node, OpError, OpErrorClass, Read, Reader, Tree,
 };
 
 use super::analysis::{
@@ -1138,17 +1138,19 @@ impl<'a> Spec<'a> {
         Err(self.raise(cause, label, expr))
     }
 
-    /// Only TLC faults become executable raises. Preserve a refusal or a resource stop
-    /// as a distinct reason to stop compilation, even in a conditional arm
-    fn op<T>(
-        &mut self,
-        r: Result<T, impl Into<OpError>>,
-        cause: FaultCause,
-        expr: Option<ExprId>,
-    ) -> R<T> {
+    /// Only TLC faults become executable raises, deriving the fault cause from the operator's
+    /// own typed error class. Preserve a refusal or a resource stop as a distinct reason to stop
+    /// compilation, even in a conditional arm
+    fn op<T>(&mut self, r: Result<T, impl Into<OpError>>, expr: Option<ExprId>) -> R<T> {
         match r.map_err(Into::into) {
             Ok(v) => Ok(v),
-            Err(OpError::Tlc(f)) => self.fail(cause, f.to_string(), expr),
+            Err(OpError::Tlc(f)) => {
+                let cause = match f.error_class() {
+                    OpErrorClass::Core => FaultCause::EvalError,
+                    OpErrorClass::Module | OpErrorClass::Overflow => FaultCause::ModuleError,
+                };
+                self.fail(cause, f.to_string(), expr)
+            }
             Err(OpError::Decline(d)) => Err(decline(d, expr).into()),
             Err(OpError::Stop(stop)) => Err(DeclineReason::ResourceLimit { expr, stop }.into()),
         }

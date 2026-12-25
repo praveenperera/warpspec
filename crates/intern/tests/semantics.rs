@@ -435,7 +435,11 @@ fn strings_are_sequences_to_len_tail_subseq_and_concat() {
     assert_eq!(a.rt_subseq(st("abc"), 3, 2), Ok(st("")));
     assert_eq!(
         a.rt_subseq(st("abc"), 2, 4),
-        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 4, len: 3 }))
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds {
+            class: warpspec_value::canon::OpErrorClass::Module,
+            index: 4,
+            len: 3,
+        }))
     );
     assert_eq!(a.rt_concat(st("ab"), st("cd")), Ok(st("abcd")));
     // as in TLC, Head, Append, indexing and mixing a string with a sequence are errors
@@ -566,20 +570,36 @@ fn sequence_operators() {
     assert_eq!(a.rt_subseq(s123, 1, 3), Ok(s123));
     assert_eq!(
         a.rt_subseq(s123, 0, 1),
-        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 0, len: 3 }))
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds {
+            class: warpspec_value::canon::OpErrorClass::Module,
+            index: 0,
+            len: 3,
+        }))
     );
     assert_eq!(
         a.rt_subseq(s123, 2, 4),
-        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 4, len: 3 }))
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds {
+            class: warpspec_value::canon::OpErrorClass::Module,
+            index: 4,
+            len: 3,
+        }))
     );
     assert_eq!(a.rt_index(s123, 2), Ok(a.intern_int(2).unwrap()));
     assert_eq!(
         a.rt_index(s123, 0),
-        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 0, len: 3 }))
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds {
+            class: warpspec_value::canon::OpErrorClass::Core,
+            index: 0,
+            len: 3,
+        }))
     );
     assert_eq!(
         a.rt_index(s123, 4),
-        Err(RtError::Tlc(OpFault::IndexOutOfBounds { index: 4, len: 3 }))
+        Err(RtError::Tlc(OpFault::IndexOutOfBounds {
+            class: warpspec_value::canon::OpErrorClass::Core,
+            index: 4,
+            len: 3,
+        }))
     );
     assert_eq!(
         a.rt_head(e),

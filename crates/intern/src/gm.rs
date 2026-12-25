@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::arena::InternArena;
-use warpspec_value::canon::{Build, OpFault, ResourceStop};
+use warpspec_value::canon::{Build, OpErrorClass, OpFault, ResourceStop};
 
 use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::{RestoreError, SeedIdentity, Snapshot};
@@ -559,9 +559,10 @@ impl Lazy {
     /// set cannot hold is an error, except an untyped model value, which is in no such set
     pub fn holds(&self, a: &InternArena, x: Handle) -> Rt<bool> {
         let value = a.resolve(x)?;
-        let other_kind = |what: &'static str| match value {
+        let other_kind = |class: OpErrorClass, what: &'static str| match value {
             ArenaVal::Model(m) if a.model_type(*m).is_none() => Ok(false),
             _ => Err(OpFault::TypeMismatch {
+                class,
                 op: "\\in",
                 expected: what,
                 got: a.rt_fmt_tlc(x),
@@ -581,20 +582,21 @@ impl Lazy {
             Lazy::Any => Ok(true),
             Lazy::Int => match value {
                 ArenaVal::Int(_) => Ok(true),
-                _ => other_kind("an integer"),
+                _ => other_kind(OpErrorClass::Module, "an integer"),
             },
             Lazy::Nat => match value {
                 ArenaVal::Int(i) => Ok(*i >= 0),
-                _ => other_kind("an integer"),
+                _ => other_kind(OpErrorClass::Module, "an integer"),
             },
             Lazy::Str => match value {
                 ArenaVal::Str(_) => Ok(true),
-                _ => other_kind("a string"),
+                _ => other_kind(OpErrorClass::Module, "a string"),
             },
             // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
             Lazy::Subset(s) => match value {
                 ArenaVal::Set(xs) => all(s, xs),
                 _ => Err(OpFault::TypeMismatch {
+                    class: OpErrorClass::Core,
                     op: "\\in",
                     expected: "a set",
                     got: a.rt_fmt_tlc(x),
@@ -604,14 +606,14 @@ impl Lazy {
             // a function over `1..n` is held as a sequence, so any other function is no tuple
             Lazy::Seq(s) => match value {
                 ArenaVal::Seq(xs) => all(s, xs),
-                _ => other_kind("a sequence"),
+                _ => other_kind(OpErrorClass::Module, "a sequence"),
             },
             Lazy::FuncSet(d, r) => {
                 if !matches!(
                     value,
                     ArenaVal::Seq(_) | ArenaVal::Record(_) | ArenaVal::Func(_)
                 ) {
-                    return other_kind("a function");
+                    return other_kind(OpErrorClass::Core, "a function");
                 }
                 let dom = a.rt_domain(x)?;
                 if !d.same_as(a, dom, matches!(value, ArenaVal::Seq(_)))? {
@@ -646,7 +648,7 @@ impl Lazy {
                 }
                 // `<<>>` is also the record with no fields
                 ArenaVal::Seq(xs) if xs.is_empty() => Ok(fs.is_empty()),
-                _ => other_kind("a record"),
+                _ => other_kind(OpErrorClass::Core, "a record"),
             },
             Lazy::Product(ss) => match value {
                 ArenaVal::Seq(xs) => {
@@ -668,7 +670,7 @@ impl Lazy {
                 {
                     Ok(false)
                 }
-                _ => other_kind("a tuple"),
+                _ => other_kind(OpErrorClass::Core, "a tuple"),
             },
             Lazy::Cup(l, r) => Ok(l.holds(a, x)? || r.holds(a, x)?),
         }

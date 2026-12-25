@@ -160,13 +160,12 @@ impl Spec<'_> {
         (self.close(), v)
     }
 
-    /// `op` on the values `args`, each held whole but `SubSeq`'s bounds, with TLC's error of
-    /// `cause` where it fails
+    /// `op` on the values `args`, each held whole but `SubSeq`'s bounds, with the TLC error
+    /// cause owned by `op` where it fails
     pub(super) fn on_arena<const N: usize>(
         &mut self,
         op: ArenaOp,
         args: [CoreVal; N],
-        cause: FaultCause,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if !self.has_arena() {
@@ -178,7 +177,11 @@ impl Spec<'_> {
             .zip(wants)
             .map(|(v, want)| self.convert(v, want, id))
             .collect();
-        let site = self.site(cause, format!("{op:?} of values TLC fails on"), id);
+        let site = self.site(
+            op.fault_cause(),
+            format!("{op:?} of values TLC fails on"),
+            id,
+        );
         Ok(self.bind(CoreExpr::Arena { op, args, site }, result))
     }
 
@@ -190,9 +193,7 @@ impl Spec<'_> {
         args: [CoreVal; N],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        self.raising(self.raising.entry(), |s| {
-            s.on_arena(op, args, FaultCause::EvalError, id)
-        })
+        self.raising(self.raising.entry(), |s| s.on_arena(op, args, id))
     }
 
     /// How many members TLC may list of the set `v`, which a run holding more than the room
@@ -208,7 +209,14 @@ impl Spec<'_> {
     }
 
     fn no_more_than(&mut self, set: &CoreVal, room: u32, id: Option<ExprId>) -> R<()> {
-        let n = self.cardinality(set.clone(), id)?;
+        let n = match set {
+            CoreVal::Dynamic(_, Sort::Set(_)) => {
+                self.bind(CoreExpr::Unary(CoreUnOp::Card, set.clone()), Sort::Int)
+            }
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => {
+                self.on_arena(ArenaOp::SetSize, [set.clone()], id)?
+            }
+        };
         let max = CoreVal::Static(self.tree.int(room as i32));
         let fits = self.compare(CoreBinOp::Le, n, max, id)?;
         self.trap_unless(
@@ -225,9 +233,7 @@ impl Spec<'_> {
             CoreVal::Dynamic(_, Sort::Set(_)) => {
                 Ok(self.bind(CoreExpr::Unary(CoreUnOp::Card, set), Sort::Int))
             }
-            CoreVal::Static(_) | CoreVal::Dynamic(..) => {
-                self.on_arena(ArenaOp::Card, [set], FaultCause::ModuleError, id)
-            }
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => self.on_arena(ArenaOp::Card, [set], id),
         }
     }
 
@@ -235,13 +241,13 @@ impl Spec<'_> {
     pub(super) fn whole_power(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         self.no_more_than(&v, POWER_ROOM, id)?;
         self.lists(Some(1 << POWER_ROOM), id)?;
-        self.on_arena(ArenaOp::Power, [v], FaultCause::EvalError, id)
+        self.on_arena(ArenaOp::Power, [v], id)
     }
 
     /// `UNION v` of a set held whole
     pub(super) fn whole_union(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let sets = self.listed_most(&v, id)?;
-        let all = self.on_arena(ArenaOp::Flatten, [v], FaultCause::EvalError, id)?;
+        let all = self.on_arena(ArenaOp::Flatten, [v], id)?;
         let each = self.listed_most(&all, id)?;
         let listed = sets.zip(each).and_then(|(n, m)| n.checked_mul(m));
         self.lists(listed.map(|n| n.max(self.entries)), id)?;
@@ -263,12 +269,7 @@ impl Spec<'_> {
         if super::members(&models).is_some_and(|xs| xs.is_empty()) {
             return Ok(self.bool(false));
         }
-        self.on_arena(
-            ArenaOp::In,
-            [x.clone(), CoreVal::Static(models)],
-            FaultCause::EvalError,
-            id,
-        )
+        self.on_arena(ArenaOp::In, [x.clone(), CoreVal::Static(models)], id)
     }
 
     /// Whether `x` passes `test`, which no model value does
@@ -292,14 +293,14 @@ impl Spec<'_> {
         value: CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let one = self.on_arena(ArenaOp::Single, [key, value], FaultCause::EvalError, id)?;
-        self.on_arena(ArenaOp::Merge, [f, one], FaultCause::EvalError, id)
+        let one = self.on_arena(ArenaOp::Single, [key, value], id)?;
+        self.on_arena(ArenaOp::Merge, [f, one], id)
     }
 
     /// `f[k]` where the function `f`, or a key its sort does not decide a register for, is
     /// held whole
     pub(super) fn whole_apply(&mut self, f: CoreVal, k: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        self.on_arena(ArenaOp::Apply, [f, k], FaultCause::EvalError, id)
+        self.on_arena(ArenaOp::Apply, [f, k], id)
     }
 
     /// The key `k` in a register the function sort `f` takes keys in, none for one that has none

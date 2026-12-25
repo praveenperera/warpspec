@@ -403,7 +403,11 @@ fn canonical_operators_build_what_the_object_model_builds() {
     );
     assert_eq!(
         canon::ops::index::<_, OpError>(&t, &seq, 3),
-        Err(OpError::Tlc(OpFault::IndexOutOfBounds { index: 3, len: 2 }))
+        Err(OpError::Tlc(OpFault::IndexOutOfBounds {
+            class: canon::OpErrorClass::Core,
+            index: 3,
+            len: 2,
+        }))
     );
     // a string the operators make takes the next rank, after every name the tree holds
     let a = canon(Value::Str(i.atom("a")));

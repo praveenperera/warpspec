@@ -295,7 +295,7 @@ impl<'a> Spec<'a> {
             return Ok(Domain::Interval { lo, hi });
         }
         let xs = (l..=h).map(|i| self.tree.int(i)).collect();
-        self.op(self.tree.set(xs), FaultCause::EvalError, id)
+        self.op(self.tree.set(xs), id)
             .map(|set| Domain::Set(CoreVal::Static(set)))
     }
 
@@ -339,7 +339,7 @@ impl<'a> Spec<'a> {
             .map(|s| self.set_members(s, None))
             .collect::<R<_>>()?;
         let rows = ops::product_rows(dims, MAX_UNROLL, "the contexts of a bound");
-        Ok(self.op(rows, FaultCause::EvalError, None)?.collect())
+        Ok(self.op(rows, None)?.collect())
     }
 
     pub(super) fn set_members<'v>(
@@ -347,11 +347,7 @@ impl<'a> Spec<'a> {
         set: &'v CanonValue,
         id: Option<ExprId>,
     ) -> R<&'v [CanonValue]> {
-        self.op(
-            ops::set_members(&Reader, set, "enumeration"),
-            FaultCause::EvalError,
-            id,
-        )
+        self.op(ops::set_members(&Reader, set, "enumeration"), id)
     }
 
     /// `env` with the frames one context of `binds` pushes, each tuple bound destructured now,
@@ -1242,7 +1238,7 @@ impl<'a> Spec<'a> {
         if kept.len() == universe.len() {
             return Ok(Some(base.clone()));
         }
-        let mask_val = self.op(self.tree.set(kept.clone()), FaultCause::EvalError, id)?;
+        let mask_val = self.op(self.tree.set(kept.clone()), id)?;
         if kept.is_empty() {
             return Ok(Some(CoreVal::Static(mask_val)));
         }
@@ -1327,7 +1323,7 @@ impl<'a> Spec<'a> {
         if all_in {
             return Ok(Some(self.bool(true)));
         }
-        let allowed = self.op(self.tree.set(kept), FaultCause::EvalError, id)?;
+        let allowed = self.op(self.tree.set(kept), id)?;
         let allowed = CoreVal::Static(allowed);
         let unlisted = self.unlisted;
         self.compared(&sorts::of(left), &sorts::of(&allowed), id, |_| unlisted)?;
@@ -1510,7 +1506,7 @@ impl<'a> Spec<'a> {
                     return too_large("SUBSET of a set", Some(n), id);
                 }
                 let all = ops::subset::<_, OpError>(self.tree, &c);
-                let all = self.op(all, FaultCause::EvalError, id)?;
+                let all = self.op(all, id)?;
                 Ok(Stream::Static(self.set_members(&all, id)?.to_vec()))
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
@@ -2212,8 +2208,8 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|(n, _)| self.tree.str(n.clone()))
             .collect::<Result<Vec<_>, _>>();
-        let keys = self.op(keys, FaultCause::EvalError, id)?;
-        let names = self.op(self.tree.set(keys.clone()), FaultCause::EvalError, id)?;
+        let keys = self.op(keys, id)?;
+        let names = self.op(self.tree.set(keys.clone()), id)?;
         let have = self.on_arena_or_trap(ArenaOp::Domain, [x.clone()], id)?;
         let names = [have.clone(), CoreVal::Static(names)];
         let here = self.on_arena_or_trap(ArenaOp::Eq, names, id)?;
@@ -2234,7 +2230,7 @@ impl<'a> Spec<'a> {
                     for (key, (_, want)) in keys.iter().zip(&fields) {
                         let key = CoreVal::Static(key.clone());
                         let pair = [key.clone(), have.clone()];
-                        let held = s.on_arena(ArenaOp::In, pair, FaultCause::EvalError, id)?;
+                        let held = s.on_arena(ArenaOp::In, pair, id)?;
                         s.short(true, held, |s| {
                             let v = s.apply(x.clone(), key, id)?;
                             s.member(v, want, st, id)
@@ -2267,8 +2263,8 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|(n, ())| self.tree.str(n.clone()))
             .collect::<Result<Vec<_>, _>>();
-        let keys = self.op(keys, FaultCause::EvalError, id)?;
-        let dom = self.op(self.tree.set(keys), FaultCause::EvalError, id)?;
+        let keys = self.op(keys, id)?;
+        let dom = self.op(self.tree.set(keys), id)?;
         let here = self.eq(have.clone(), CoreVal::Static(dom), id)?;
         self.cond(
             here,
@@ -2297,8 +2293,7 @@ impl<'a> Spec<'a> {
             Lockstep::Walk { prefix, end } => {
                 let mut acc = self.bool(true);
                 for pair in prefix {
-                    let key =
-                        self.op(self.tree.str(pair.name.clone()), FaultCause::EvalError, id)?;
+                    let key = self.op(self.tree.str(pair.name.clone()), id)?;
                     acc = self.short(true, acc, |s| {
                         let v = s.apply(x.clone(), CoreVal::Static(key), id)?;
                         s.member(v, pair.want, st, id)
@@ -2475,11 +2470,11 @@ impl<'a> Spec<'a> {
                 None => maybe.push((v, x)),
             }
         }
-        let base = self.op(self.tree.set(kept), FaultCause::EvalError, id)?;
+        let base = self.op(self.tree.set(kept), id)?;
         let mut acc = CoreVal::Static(base);
-        let empty = self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+        let empty = self.op(self.tree.set(Vec::new()), id)?;
         for (c, x) in maybe {
-            let one = self.op(self.tree.set(vec![x]), FaultCause::EvalError, id)?;
+            let one = self.op(self.tree.set(vec![x]), id)?;
             let part = self.select(c, CoreVal::Static(one), CoreVal::Static(empty.clone()))?;
             let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
             acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
