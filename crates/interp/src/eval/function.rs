@@ -40,14 +40,6 @@ struct ExceptMatch {
     suffixes: Vec<LazyExcept>,
 }
 
-/// Slot for a lazy function in the closure arena, mirroring TLC's `FcnLambdaValue.fcnRcd`,
-/// which mutates from unbuilt (`Pending`) to built (`Built`) in place on materialization
-#[derive(Clone)]
-pub(crate) enum LazyFunSlot<'p> {
-    Pending(value::PendingFunction<LazyFunEntry<'p>>),
-    Built(Value),
-}
-
 /// Closure state of a lazy function (`FcnLambdaValue`) addressed by [`value::LazyFunId`]
 #[derive(Clone)]
 pub(crate) struct LazyFunEntry<'p> {
@@ -70,18 +62,7 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let reducible = sets.iter().all(value::is_reducible);
-        if self.lazy.unbuilt.get() && (self.lazy.keep.get() || !reducible) {
-            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                binds,
-                sets: sets.to_vec(),
-                body,
-                env: env.clone(),
-                ctx: SnapCtx::from_ctx(cx),
-                excepts: Vec::new(),
-            }));
-        }
-        if !reducible {
+        if !sets.iter().all(value::is_reducible) {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
@@ -396,15 +377,13 @@ impl<'p> Machine<'p> {
             return Ok(new);
         };
         if let Value::LazyFun(id) = v {
-            return match self.lazy_fun_slot(*id) {
-                LazyFunSlot::Built(built) => self.take_except_val(&built, keys, new),
-                LazyFunSlot::Pending(pending) => self.alloc_lazy_fun(pending.update(|entry| {
-                    entry.excepts.push(LazyExcept {
-                        path: keys.to_vec(),
-                        value: new,
-                    })
-                })),
-            };
+            let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+            return self.alloc_lazy_fun(pending.update(|entry| {
+                entry.excepts.push(LazyExcept {
+                    path: keys.to_vec(),
+                    value: new,
+                })
+            }));
         }
         let Some(old) = self.select_for_except(v, k)? else {
             return Ok(v.clone());
@@ -469,24 +448,9 @@ impl<'p> Machine<'p> {
             Value::LazyFun(id) => *id,
             _ => return Ok(None),
         };
-        let pending =
-            match self.lazy_fun_slot(id) {
-                LazyFunSlot::Built(Value::Seq(xs, _)) => return Ok(Some(xs)),
-                LazyFunSlot::Built(Value::Fun(kv, _)) => {
-                    if kv.iter().enumerate().all(
-                        |(i, (k, _))| matches!(k, Value::Int(n) if *n > 0 && *n as usize == i + 1),
-                    ) {
-                        let xs = kv.iter().map(|(_, v)| v.clone()).collect();
-                        return self.budget().items(xs).map(Some);
-                    }
-                    return Ok(None);
-                }
-                LazyFunSlot::Built(_) => return Ok(None),
-                LazyFunSlot::Pending(pending) => pending,
-            };
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
-            let body = pending.entry().body;
+            let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
             if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
@@ -496,7 +460,8 @@ impl<'p> Machine<'p> {
             }
         };
         let domain = {
-            let [set] = pending.entry().sets.as_slice() else {
+            let arena = self.lazy.funs.borrow();
+            let [set] = arena[id.0 as usize].entry().sets.as_slice() else {
                 return rejected();
             };
             set.clone()
@@ -612,14 +577,7 @@ impl<'p> Machine<'p> {
 
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     pub(super) fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
-        let pending = match self.lazy_fun_slot(id) {
-            LazyFunSlot::Built(built) => {
-                return built
-                    .apply(k, self.budget())
-                    .map_err(|f| built.select_fault(k, f));
-            }
-            LazyFunSlot::Pending(pending) => pending,
-        };
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
@@ -637,13 +595,7 @@ impl<'p> Machine<'p> {
 
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.apply`): errors outside domain
     pub(super) fn lazy_fun_apply(&self, id: value::LazyFunId, k: &Value) -> R<Value> {
-        let pending = match self.lazy_fun_slot(id) {
-            LazyFunSlot::Built(built) => {
-                return built
-                    .select_placing_miss(k, self.budget(), |_, reason| Fault::eval(reason));
-            }
-            LazyFunSlot::Pending(pending) => pending,
-        };
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
@@ -669,7 +621,7 @@ impl<'p> Machine<'p> {
 
     /// Function keys are eager, in order, unlike operator arguments
     pub(super) fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        self.beside_target(|| match args {
+        match args {
             [a] => self.eval(a, env, cx),
             _ => Value::seq(
                 args.iter()
@@ -677,7 +629,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<_>>()?,
                 self.budget(),
             ),
-        })
+        }
     }
 
     /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys

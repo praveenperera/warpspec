@@ -677,7 +677,7 @@ impl<'p> Machine<'p> {
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                _ => self.beside_target(|| self.eval(&b.set, env, cx))?,
+                _ => self.eval(&b.set, env, cx)?,
             };
             sets.push(s);
         }

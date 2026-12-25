@@ -7,7 +7,6 @@ use warpspec_sema::hir::VarId;
 use crate::eval::context::Ctx;
 use crate::eval::memo::Kept;
 use crate::eval::state_memo::{MemoShape, StateMemo};
-use crate::eval::unbuilt::ActionForm;
 use crate::value::{self, Value};
 
 /// Which values a machine keeps of one global operator between evaluations, as the load
@@ -80,8 +79,6 @@ pub(crate) struct OpCache {
     pub(crate) state_memo: Option<StateMemo>,
     /// The domain sets of a recursive function definition TLC computes at startup
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
-    /// The definition as the target of an application in an action reads it
-    pub(crate) action_form: RefCell<ActionForm>,
 }
 
 /// A definition's entry in TLC's root table (`defns`), which the cfg's fields read by name. The
@@ -121,7 +118,6 @@ impl OpCache {
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
             rec_dom: RefCell::default(),
-            action_form: RefCell::default(),
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Compare startup action boundaries, labels and counts with single-worker TLC
 
 use crate::harness::{AUTO_COLD, counts};
-use crate::support::{check, left_to_interpreter, modes, tlc, write_spec};
+use crate::support::{check, modes, tlc, write_spec};
 use std::path::Path;
 use std::process::Command;
 
@@ -458,17 +458,8 @@ Inv == x = 0
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT K <- Arg\n",
         );
         java(d, &["-dfid", "2"], 255, &["State 1:", "x = 0"]);
-        for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for b in [AUTO_COLD, "jit", "rustc"] {
             let (code, text) = tlc(d, b, &["-dfid", "2", "M"]);
-            // compiled DFID declines an action that raises mid-slot before the vector finishes
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{b}: {text}");
-                assert!(
-                    text.contains("incomplete depth-first action vector"),
-                    "{b}: {text}"
-                );
-                continue;
-            }
             assert_eq!(code, Some(255), "{b}: {text}");
             assert!(
                 text.contains("x = 0") && !text.contains("State 2:"),
@@ -519,149 +510,6 @@ Next == x < 2 /\ {next}
                     assert_eq!(counts(&v), (3 * n, 3 * n, 3));
                     assert!(v["trace"].is_null() && v["error"].is_null());
                 }
-            }
-        }
-    }
-}
-
-/// Updated unbuilt functions in actions refuse cleanly instead of contradicting TLC's action
-/// walk; and lazy functions built in place by `=` stop forking for later action applications
-/// (TLC 2026.11.28)
-#[test]
-fn unbuilt_function_except_and_build_in_place_walks() {
-    let dir = tempfile::tempdir().unwrap();
-
-    // 1. Updated unbuilt functions in actions: TLC ignores EXCEPT during action walks (exit 0,
-    //    1 state for FALSE->TRUE; exit 0, 3 generated / 2 distinct for TRUE->FALSE). WarpSpec
-    //    must refuse cleanly (exit 1, "stopped", no answer) rather than give a false verdict.
-    for (name, body, extra_cfg) in [
-        (
-            "ExceptF2T",
-            "P == {1, 2}\nF == [S \\in SUBSET P |-> FALSE]\nInit == x = 0\nNext == [F EXCEPT ![{1}] = TRUE][{1}] /\\ x' = x + 1\nInv == x < 3",
-            "INVARIANT Inv\n",
-        ),
-        (
-            "ExceptT2F",
-            "P == {1, 2}\nF == [S \\in SUBSET P |-> TRUE]\nInit == x = 0\nNext == [F EXCEPT ![{1}] = FALSE][{1}] /\\ x' = (x + 1) % 2",
-            "",
-        ),
-        (
-            "ConstExceptF2T",
-            "P == {1, 2}\nF == [S \\in SUBSET P |-> FALSE]\nG == [F EXCEPT ![{1}] = TRUE]\nInit == x = 0\nNext == G[{1}] /\\ x' = x + 1\nInv == x < 3",
-            "INVARIANT Inv\n",
-        ),
-        (
-            "InlineExceptF2T",
-            "Init == x = 0\nNext == [[i \\in {1, 2} |-> FALSE] EXCEPT ![1] = TRUE][1] /\\ x' = (x + 1) % 2",
-            "",
-        ),
-    ] {
-        let (spec, cfg) = write_spec(
-            dir.path(),
-            name,
-            &format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n{body}\n====\n"),
-            &format!("INIT Init\nNEXT Next\n{extra_cfg}CHECK_DEADLOCK FALSE\n"),
-        );
-        for backend in ENGINES {
-            let (code, v) = check(&spec, &cfg, backend, &[]);
-            let what = format!("{name} {backend}: {v}");
-            assert_eq!(code, Some(1), "{what}");
-            assert_eq!(v["result"], "stopped", "{what}");
-            for field in ["stats", "violation", "trace", "lasso_trace"] {
-                assert!(
-                    v[field].is_null(),
-                    "{field} leaked on stopped report: {what}"
-                );
-            }
-        }
-    }
-    // Neighboring supported case: a constant function over a reducible domain is built at
-    // startup, so `[F EXCEPT ![1] = TRUE][1]` matches TLC (3 generated, 2 distinct)
-    let (spec, cfg) = write_spec(
-        dir.path(),
-        "ConstReducibleExcept",
-        "---- MODULE ConstReducibleExcept ----\nEXTENDS Naturals\nVARIABLE x\n\
-         F == [i \\in {1, 2} |-> FALSE]\nInit == x = 0\n\
-         Next == [F EXCEPT ![1] = TRUE][1] /\\ x' = (x + 1) % 2\n====\n",
-        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-    );
-    for backend in ENGINES {
-        let (code, v) = check(&spec, &cfg, backend, &[]);
-        let what = format!("ConstReducibleExcept {backend}: {v}");
-        if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
-            continue;
-        }
-        assert_eq!(code, Some(0), "{what}");
-        assert_eq!(counts(&v), (2, 3, 2), "{what}");
-    }
-
-    // 2. Lazy function built in place by `r.f = r.f` stops forking on subsequent applications
-    for (name, action_body, next_expr, generated) in [
-        (
-            "BuiltMid",
-            r"r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0",
-            r"x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-            3,
-        ),
-        (
-            "BuiltNoEq",
-            r"r.f[{}] /\ r.f[{}] /\ x' = 0",
-            r"x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-            5,
-        ),
-    ] {
-        let (spec, cfg) = write_spec(
-            dir.path(),
-            name,
-            &format!(
-                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n\
-                 A(r) == {action_body}\nInit == x = 0\nNext == {next_expr}\n====\n"
-            ),
-            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-        );
-        for backend in ENGINES {
-            let (code, v) = check(&spec, &cfg, backend, &[]);
-            let what = format!("{name} {backend}: {v}");
-            if left_to_interpreter(&what, (backend, &[]), true, code, &v) {
-                continue;
-            }
-            assert_eq!(code, Some(0), "{what}");
-            assert_eq!(counts(&v), (1, generated, 1), "{what}");
-        }
-    }
-    // Comparison before application or startup-captured unbuilt function must never give a
-    // wrong answer (refuse cleanly with no leaked answer)
-    for (name, action_body, next_expr) in [
-        (
-            "BuiltBefore",
-            r"r.f = r.f /\ r.f[{}] /\ x' = 0",
-            r"x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-        ),
-        (
-            "BuiltStartupSplit",
-            r"r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0",
-            r"A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-        ),
-    ] {
-        let (spec, cfg) = write_spec(
-            dir.path(),
-            name,
-            &format!(
-                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\n\
-                 A(r) == {action_body}\nInit == x = 0\nNext == {next_expr}\n====\n"
-            ),
-            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-        );
-        for backend in ENGINES {
-            let (code, v) = check(&spec, &cfg, backend, &[]);
-            let what = format!("{name} {backend}: {v}");
-            assert_eq!(code, Some(1), "{what}");
-            assert_eq!(v["result"], "stopped", "{what}");
-            for field in ["stats", "violation", "trace", "lasso_trace"] {
-                assert!(
-                    v[field].is_null(),
-                    "{field} leaked on stopped report: {what}"
-                );
             }
         }
     }

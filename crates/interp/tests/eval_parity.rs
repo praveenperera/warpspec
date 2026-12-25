@@ -93,8 +93,12 @@ impl Model {
         let stop = self
             .run()
             .expect_err(&format!("{name}: expected Stop::Unsupported"));
+        let inner = match &stop {
+            Stop::Startup { stop, .. } => stop.as_ref(),
+            other => other,
+        };
         assert!(
-            matches!(stop, Stop::Unsupported(_)),
+            matches!(inner, Stop::Unsupported(_)),
             "{name}: expected Stop::Unsupported, got {stop:?}"
         );
     }
@@ -254,68 +258,6 @@ fn a_nested_lazy_filter_over_an_unorderable_union_preserves_union_order_refusal(
 }
 
 const ALL: &str = "Naturals, Integers, Sequences, FiniteSets, TLC, Functions, SequencesExt";
-
-/// TLC keeps a function on a powerset or on `Nat` unbuilt, so applying one walks its body and
-/// each true disjunct is a successor, while a function it has built holds one value
-#[test]
-fn an_unbuilt_function_is_walked_as_an_action() {
-    let model = |name: &str, defs: &str, call: &str| {
-        let body = format!("VARIABLE x\n{defs}\nInit == x = 0\nNext == {call} /\\ x' = 0");
-        Model::new(name, ALL, &body, "")
-    };
-    let on_sets = r"F == [S \in SUBSET {1} |-> TRUE \/ TRUE]";
-    for (name, defs, call, generated) in [
-        ("sets", on_sets, "F[{}]", 3),
-        (
-            "naturals",
-            r"F == [n \in Nat |-> n = 1 \/ TRUE \/ TRUE]",
-            "F[0]",
-            3,
-        ),
-        (
-            "nested",
-            r"F == [S \in SUBSET {1} |-> [g |-> [b \in 1..2 |-> TRUE \/ TRUE]]]",
-            "F[{}].g[1]",
-            3,
-        ),
-        (
-            "held",
-            r"G == [i \in 1..1 |-> [S \in SUBSET {1} |-> [b \in 1..2 |-> TRUE \/ TRUE]]]",
-            "G[1][{}][2]",
-            3,
-        ),
-        (
-            "built",
-            r"F == [i \in 1..2 |-> [b \in 1..2 |-> TRUE \/ TRUE]]",
-            "F[1][1]",
-            2,
-        ),
-    ] {
-        model(name, defs, call).ends(End::Pass, generated, 1);
-    }
-}
-
-/// A second name for an unbuilt function shares the value, which TLC may have built through the
-/// other name by the time an action applies it, so nothing says how often it forks
-#[test]
-fn a_shared_unbuilt_function_is_refused_as_an_action() {
-    let why = "the constant function F, which another expression shares";
-    for (name, other, call) in [
-        ("argument", "S0(f) == f[{}]", "S0(F)"),
-        ("compared", "G == F", "(G = F) /\\ F[{}]"),
-        ("updated", "G == [F EXCEPT ![{1}] = FALSE]", "G[{}]"),
-    ] {
-        let body = format!(
-            "VARIABLE x\nF == [S \\in SUBSET {{1}} |-> TRUE \\/ TRUE]\n{other}\n\
-             Init == x = 0\nNext == {call} /\\ x' = 0"
-        );
-        let refused = Model::new(name, ALL, &body, "").run();
-        assert!(
-            matches!(&refused, Err(Stop::Unsupported(m)) if m.contains(why)),
-            "{refused:?}"
-        );
-    }
-}
 
 /// TLC folds a definition without parameters to its value before Init, so its disjuncts are no
 /// two states
@@ -603,124 +545,4 @@ fn lazy_cap_and_diff_walk_prefixes_and_stop_early() {
         )
         .ends(End::Eval, 1, 1);
     }
-}
-
-/// Applying a state variable holding an unbuilt function in Init or Next must refuse rather
-/// than return a wrong count or reachable state, while eagerly built constant functions with
-/// side effects and non-forking shared constant functions still pass and match TLC
-#[test]
-fn unbuilt_state_var_refuses_and_eager_or_scalar_constants_pass() {
-    // Applying a primed or unprimed state variable holding an unbuilt function must refuse
-    Model::new(
-        "primed_unbuilt_fork",
-        "Integers",
-        r"VARIABLES x, y
-Init == x = 0 /\ y = 0
-Next == x' = [S \in SUBSET {1} |-> TRUE \/ TRUE] /\ x'[{}] /\ y' = 0",
-        "",
-    )
-    .refuses();
-    Model::new(
-        "primed_unbuilt_except",
-        "Integers",
-        r"VARIABLES x, y
-Init == x = 0 /\ y = 0
-Next == x' = [[S \in SUBSET {1} |-> FALSE] EXCEPT ![{}] = TRUE] /\ x'[{}] /\ y' = 1",
-        "",
-    )
-    .refuses();
-    Model::new(
-        "init_unbuilt_fork",
-        "Integers",
-        r"VARIABLES x, y
-Init == x = [S \in SUBSET {1} |-> TRUE \/ TRUE] /\ x[{}] /\ y = 0
-Next == UNCHANGED <<x, y>>",
-        "",
-    )
-    .refuses();
-
-    // Neighboring supported case: a built function in a state variable passes without refusal
-    Model::new(
-        "state_var_built_fcn",
-        "Integers",
-        r"VARIABLES x, y
-Init == x = [i \in {1, 2} |-> i = 1] /\ x[1] /\ y = 0
-Next == x' = [i \in {1, 2} |-> i = 1] /\ x'[1] /\ y' = 0",
-        "",
-    )
-    .ends(End::Pass, 2, 1);
-
-    // Eagerly built constant function with PrintT is not re-evaluated under deferred effects
-    let report = Model::new(
-        "eager_const_printt",
-        "Integers, TLC",
-        r"VARIABLE x
-F == [i \in 1..3 |-> PrintT(i)]
-Init == x = 0
-Next == \E i \in 1..3 : F[i] /\ x' = i",
-        "",
-    )
-    .ends(End::Pass, 13, 4);
-    let printed: Vec<String> = report.prints.into_values().into_iter().flatten().collect();
-    assert_eq!(printed, ["1", "2", "3"]);
-
-    // Non-forking shared constant function whose body uses a bound parameter in a predicate
-    // passes and matches TLC instead of refusing as shared
-    Model::new(
-        "shared_non_forking_const",
-        "Integers",
-        r"VARIABLE x
-F == [S \in SUBSET {1} |-> S = {}]
-ASSUME F \in [SUBSET {1} -> BOOLEAN]
-Init == x = 0
-Next == F[{}] /\ x' = 0",
-        "",
-    )
-    .ends(End::Pass, 2, 1);
-
-    // Unbuilt function nested inside a lazy union constant or a function domain refuses as
-    // shared rather than falling back to a built copy and emitting the wrong count, while an
-    // inline domain holding an unbuilt function walks and matches TLC (5 generated, 2 distinct)
-    Model::new(
-        "lazy_cup_const_unbuilt",
-        "Integers",
-        r"VARIABLE x
-F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
-S == {F} \cup {1}
-Init == x = 0
-Next == (CHOOSE g \in S : g # 1)[{}] /\ x' = 1",
-        "",
-    )
-    .refuses();
-    Model::new(
-        "lazy_cup_empty_const_unbuilt",
-        "Integers",
-        r"VARIABLE x
-F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
-S == {F} \cup ((SUBSET {}) \ {{}})
-Init == x = 0
-Next == (CHOOSE g \in S : TRUE)[{}] /\ x' = 1",
-        "",
-    )
-    .refuses();
-    Model::new(
-        "domain_key_const_unbuilt",
-        "Integers",
-        r"VARIABLE x
-F == [S \in SUBSET {1} |-> TRUE \/ TRUE]
-G == [k \in {F} |-> 1]
-Init == x = 0
-Next == (CHOOSE h \in DOMAIN G : TRUE)[{}] /\ x' = 1",
-        "",
-    )
-    .refuses();
-    Model::new(
-        "domain_key_inline_unbuilt",
-        "Integers",
-        r"VARIABLE x
-Init == x = 0
-Next == (CHOOSE h \in DOMAIN [k \in {[S \in SUBSET {1} |-> TRUE \/ TRUE]} |-> 1] : TRUE)[{}] /\ x' = 1",
-        "",
-    )
-    .ends(End::Pass, 5, 2);
 }

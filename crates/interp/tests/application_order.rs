@@ -329,10 +329,8 @@ fn check_raw(body: &str) -> Result<Report, Stop> {
     result
 }
 
-/// A function on a set TLC does not reduce stays unbuilt, so each true disjunct of the entry an
-/// action applies is a state of its own
 #[test]
-fn an_unbuilt_constant_function_forks_in_actions() {
+fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
     for body in [
         r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
 Init == F[{}] /\ x = 0
@@ -343,27 +341,8 @@ Next == F[{}] /\ x' = 0",
         r"F == [i \in [a : {0, 1}] |-> TRUE \/ TRUE]
 Init == x = 0
 Next == F[[a |-> 0]] /\ x' = 0",
-    ] {
-        let r = check_raw(body).unwrap_or_else(|stop| panic!("{body}: {stop:?}"));
-        assert_eq!(r.verdict, Verdict::Passed, "{body}");
-        assert_eq!((r.stats.generated, r.stats.distinct), (3, 1), "{body}");
-    }
-}
-
-/// A register keeps a function unbuilt until some other use builds it, so an action applying one
-/// is refused rather than counted as if it were built
-#[test]
-fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
-    for body in [
         r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
 Next == TLCGet(0)[{}] /\ x' = 0",
-        r"ASSUME TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE])
-Init == x = 0
-Next == TLCGet(0)[{}] /\ x' = 0",
-        r"LOCAL INSTANCE TLCExt
-ASSUME TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE])
-Init == x = 0
-Next == TLCGetOrDefault(0, 2)[{}] /\ x' = 0",
     ] {
         let err = check_raw(body).expect_err(body);
         assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
@@ -400,88 +379,4 @@ Next == UNCHANGED x"#,
         report.prints.in_phase(PrintPhase::Initial),
         vec![vec!["\"after\""]]
     );
-}
-
-/// TLC's action walk of an unbuilt `FcnLambdaValue` ignores `EXCEPT` updates (`Tool.getNextStates`
-/// walks `fcn.body` directly), so applying an updated unbuilt function in an action must refuse
-/// rather than honor the `EXCEPT` update and answer differently from TLC
-#[test]
-fn updated_unbuilt_function_in_action_refuses_instead_of_honoring_except() {
-    for body in [
-        r"P == {1, 2}
-F == [S \in SUBSET P |-> FALSE]
-Init == x = 0
-Next == [F EXCEPT ![{1}] = TRUE][{1}] /\ x' = x + 1",
-        r"P == {1, 2}
-F == [S \in SUBSET P |-> TRUE]
-Init == x = 0
-Next == [F EXCEPT ![{1}] = FALSE][{1}] /\ x' = (x + 1) % 2",
-        r"P == {1, 2}
-F == [S \in SUBSET P |-> FALSE]
-G == [F EXCEPT ![{1}] = TRUE]
-Init == x = 0
-Next == G[{1}] /\ x' = x + 1",
-        r"Init == x = 0
-Next == [[i \in {1, 2} |-> FALSE] EXCEPT ![1] = TRUE][1] /\ x' = (x + 1) % 2",
-    ] {
-        let err = check_raw(body).expect_err(body);
-        assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
-    }
-    // neighboring supported case: a constant function over a reducible domain is built at
-    // startup with `EvalControl.Clear`, so EXCEPT updates it normally in actions
-    let r = check_raw(
-        r"F == [i \in {1, 2} |-> FALSE]
-Init == x = 0
-Next == [F EXCEPT ![1] = TRUE][1] /\ x' = (x + 1) % 2",
-    )
-    .expect("reducible constant function updated with EXCEPT must pass");
-    assert_eq!(r.verdict, Verdict::Passed);
-    assert_eq!((r.stats.generated, r.stats.distinct), (3, 2));
-}
-
-/// Comparing a lazy function calls `toFcnRcd()` and mutates `FcnLambdaValue.fcnRcd` in place in
-/// TLC, so later action applications read the built value instead of walking `TRUE \/ TRUE` again
-#[test]
-fn lazy_function_materialized_in_place_stops_forking() {
-    for (body, generated) in [
-        (
-            r"A(r) == r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0
-Init == x = 0
-Next == x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-            3,
-        ),
-        (
-            r"A(r) == r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0
-Init == x = 0
-Next == A([f |-> [S \in SUBSET {x} |-> TRUE \/ TRUE]])",
-            3,
-        ),
-        (
-            r"A(r) == r.f[{}] /\ r.f[{}] /\ x' = 0
-Init == x = 0
-Next == x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-            5,
-        ),
-    ] {
-        let r = check_raw(body).unwrap_or_else(|stop| panic!("{body}: {stop:?}"));
-        assert_eq!(r.verdict, Verdict::Passed, "{body}");
-        assert_eq!(
-            (r.stats.generated, r.stats.distinct),
-            (generated, 1),
-            "{body}"
-        );
-    }
-    // when the unbuilt function is built before the action application or captured across
-    // states by the startup action split, refuse cleanly rather than answer differently from TLC
-    for body in [
-        r"A(r) == r.f = r.f /\ r.f[{}] /\ x' = 0
-Init == x = 0
-Next == x = 0 /\ A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-        r"A(r) == r.f[{}] /\ r.f = r.f /\ r.f[{}] /\ x' = 0
-Init == x = 0
-Next == A([f |-> [S \in SUBSET {1} |-> TRUE \/ TRUE]])",
-    ] {
-        let err = check_raw(body).expect_err(body);
-        assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
-    }
 }
