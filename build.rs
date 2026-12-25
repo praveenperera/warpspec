@@ -380,15 +380,20 @@ fn runtime_files(mut files: Vec<Entry>, out_dir: &Path) {
     write_if_changed(out_dir.join("runtime_files.rs"), out).expect("write runtime_files.rs");
 }
 
-/// The repository's source directories whose code names a build's compiled code: the
-/// Cranelift backend and the IR it compiles, the arena whose seeded handles that code names as
-/// constants, the value core that orders and builds the arena's values, and the CPU runners
-const CODE_BUILD_DIRS: [&str; 7] = [
+/// The repository's source directories whose code names a build's compiled code: the front
+/// end, the interpreter startup handoff, the Cranelift backend and the IR it compiles, the
+/// arena whose seeded handles that code names as constants, the value core that orders and
+/// builds the arena's values, and the CPU runners
+const CODE_BUILD_DIRS: [&str; 11] = [
     "crates/abi/src",
     "crates/cranelift/src",
     "crates/lir/src",
     "crates/intern/src",
     "crates/value/src",
+    "crates/tlc-value/src",
+    "crates/syntax/src",
+    "crates/sema/src",
+    "crates/interp/src",
     "crates/gen/src",
     "src",
 ];
@@ -402,6 +407,10 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("crates/lir/Cargo.toml"),
         PathBuf::from("crates/intern/Cargo.toml"),
         PathBuf::from("crates/value/Cargo.toml"),
+        PathBuf::from("crates/tlc-value/Cargo.toml"),
+        PathBuf::from("crates/syntax/Cargo.toml"),
+        PathBuf::from("crates/sema/Cargo.toml"),
+        PathBuf::from("crates/interp/Cargo.toml"),
         PathBuf::from("Cargo.toml"),
         PathBuf::from("crates/gen/Cargo.toml"),
         PathBuf::from("crates/lir/build.rs"),

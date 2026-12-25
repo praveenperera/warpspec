@@ -219,7 +219,7 @@ impl<P: Spec> Search<'_, P> {
         loop {
             if can_fast_bitmap
                 && !fast_bitmap_tried
-                && expanded == start_expanded + 1
+                && expanded == start_expanded
                 && let Route::Parallel(quiet) = route
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
@@ -227,7 +227,8 @@ impl<P: Spec> Search<'_, P> {
                 fast_bitmap_tried = true;
                 let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
                 let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
-                let fanout = ((cursor.totals.generated - prefix.emitted) / expanded as u64 + 1) as usize;
+                let fanout = 4;
+                let widest = self.seen.tally.widest.max(cursor.level.width.get());
                 if let Some(done) = bitmap::run::<P>(
                     pool,
                     bits,
@@ -237,7 +238,7 @@ impl<P: Spec> Search<'_, P> {
                     cursor.change,
                     cursor.totals,
                     self.seen.tally.kept,
-                    self.seen.tally.widest,
+                    widest,
                     remaining,
                     seeded,
                     fanout,
@@ -248,7 +249,7 @@ impl<P: Spec> Search<'_, P> {
                     self.seen.tally.widest = done.widest;
                     return Ok(SearchExit::Bfs(BfsExit::Finished { totals: done.totals, roots: prefix.inserted }));
                 }
-                // suspect encountered: reset bitmap to the exact post-row-0 states and finish
+                // suspect encountered: reset bitmap to the exact initial/resumed states and finish
                 // through the ordered engine
                 *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
                 for state in self.seen.states.range(0..self.seen.states.len()) {
@@ -300,14 +301,18 @@ impl<P: Spec> Search<'_, P> {
             }
             boundary = false;
 
-            // the first row shows whether the model reports its builds in order, which a stop
-            // would need
+            // settle clean rows in parallel; any suspect row falls through to the ordered walk
+            // (`P::ordered_builds`) so passing searches never pay for trace/ordered compilation
             let mut stepped = None;
-            if expanded > start_expanded
+            if expanded >= start_expanded
                 && let Some(spans) = &mut spans
             {
                 let before = cursor.totals;
-                let fanout = (before.generated - prefix.emitted) / expanded as u64 + 1;
+                let fanout = if expanded > start_expanded {
+                    (before.generated - prefix.emitted) / (expanded - start_expanded) as u64 + 1
+                } else {
+                    4
+                };
                 let on = span::Progress {
                     states: &mut self.seen.states,
                     visited: self.table,

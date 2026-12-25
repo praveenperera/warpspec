@@ -164,6 +164,7 @@ pub(super) fn lower_under(
         core.layout().plan().clone(),
         decoder,
         core.program().traps(),
+        core.program().temps.len(),
     )?;
     Ok((package, weight))
 }

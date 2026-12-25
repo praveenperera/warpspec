@@ -632,3 +632,153 @@ NoSet == x.tag # \"set\"
     assert_same_counts(&warm_dyn, &cold_dyn);
     assert_eq!(warm_dyn["trace"], cold_dyn["trace"], "{warm_dyn}");
 }
+
+#[test]
+fn input_key_invalidates_when_startup_action_domain_changes_with_identical_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let spec = root.join("DynDomain.tla");
+    let cfg = root.join("DynDomain.cfg");
+    let data = root.join("steps.ndjson");
+
+    // Next's \E domain reads an external NDJSON file at startup (only inside Next's split
+    // action scope, not in any cfg constant or memoized top-level definition)
+    fs::write(
+        &spec,
+        "\
+---- MODULE DynDomain ----
+EXTENDS Naturals, Json, Sequences
+VARIABLE x
+Init == x = 0
+Next == \\E i \\in 1..Len(ndJsonDeserialize(\"steps.ndjson\")) : x' = (x + 2 * i) % 6
+====
+",
+    )
+    .unwrap();
+    fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "DynDomain.tla",
+                "DynDomain.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // 1 line -> i \in {1} -> steps of +2 mod 6 -> 3 distinct states {0, 2, 4}
+    fs::write(&data, "1\n").unwrap();
+    let (code1, run1) = run();
+    assert_eq!(code1, Some(0), "{run1}");
+    assert_eq!(run1["cache"]["hit"], false, "{run1}");
+    assert_eq!(run1["stats"]["distinct"], 3, "{run1}");
+
+    // 2 lines (same .tla and .cfg!) -> i \in {1, 2} -> steps of +2 or +4 mod 6 (same 3 states,
+    // double generated transitions: 6 vs 3); cache MUST miss with a new key
+    fs::write(&data, "1\n2\n").unwrap();
+    let (code2, run2) = run();
+    assert_eq!(code2, Some(0), "{run2}");
+    assert_eq!(run2["cache"]["hit"], false, "{run2}");
+    assert_ne!(run2["cache"]["key"], run1["cache"]["key"], "{run2}");
+    assert_eq!(run2["stats"]["distinct"], 3, "{run2}");
+    assert_eq!(run2["stats"]["generated"], 7, "{run2}");
+    assert_eq!(run1["stats"]["generated"], 4, "{run1}");
+
+    // third run with the same 2-line file hits the warm cache and skips compile
+    let (code3, run3) = run();
+    assert_eq!(code3, Some(0), "{run3}");
+    assert_eq!(run3["cache"]["hit"], true, "{run3}");
+    assert_eq!(run3["cache"]["key"], run2["cache"]["key"], "{run3}");
+    assert_eq!(
+        run3["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{run3}"
+    );
+    assert_eq!(run3["stats"]["generated"], 7, "{run3}");
+}
+
+#[test]
+fn raised_max_temps_warm_entry_does_not_bypass_tighter_requested_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let spec = root.join("BudgetWarm.tla");
+    let cfg = root.join("BudgetWarm.cfg");
+    fs::write(
+        &spec,
+        "\
+---- MODULE BudgetWarm ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 5
+Inv == x < 10
+====
+",
+    )
+    .unwrap();
+    fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+    // run 1 warms cache with --max-temps 0 (unbounded)
+    let warm_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("XDG_CACHE_HOME")
+        .env("WARPSPEC_CACHE_DIR", &cache)
+        .args([
+            "check",
+            "BudgetWarm.tla",
+            "BudgetWarm.cfg",
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--max-temps",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(warm_out.status.code(), Some(0), "{warm_out:?}");
+
+    // run 2 requests --max-temps 1: must refuse the warm hit and stop with capacity limit
+    let tight_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("XDG_CACHE_HOME")
+        .env("WARPSPEC_CACHE_DIR", &cache)
+        .args([
+            "check",
+            "BudgetWarm.tla",
+            "BudgetWarm.cfg",
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--max-temps",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let tight: Value =
+        serde_json::from_slice(&tight_out.stdout).unwrap_or_else(|_| panic!("{tight_out:?}"));
+    assert_eq!(tight_out.status.code(), Some(1), "{tight}");
+    assert_eq!(tight["result"], "stopped", "{tight}");
+    assert_eq!(tight["error"]["kind"], "capacity", "{tight}");
+}

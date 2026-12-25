@@ -76,6 +76,8 @@ pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<LayoutLock> {
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 /// Wire format version for `v1/meta/{key}.wsmeta`
 const META_FORMAT: u32 = 1;
+/// Maximum encoded size of a single `.wsmeta` file; anything larger is neither written nor read
+const MAX_META_BYTES: usize = 64 << 20;
 /// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
 /// + contract_hash (8) + payload_len (8) + sha256 (32)
 const META_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
@@ -93,6 +95,7 @@ struct CachedJitMeta {
     unkeyed_init: Vec<UnkeyedInit>,
     checks_liveness: bool,
     slot_famw: Option<u64>,
+    temps: usize,
 }
 
 warpspec_intern::arena_reader!(cached_arena_val, Val, '_, str::to_owned);
@@ -292,7 +295,10 @@ fn decode_meta(key: &Key, bytes: &[u8]) -> Option<CachedJitMeta> {
 
 fn read_meta_bytes(root: &Path, key: &Key) -> Result<Vec<u8>> {
     let file = CacheDir::under(root, "v1/meta").open_regular(format!("{key}.wsmeta"))?;
-    ensure!(file.metadata()?.len() <= 64 << 20, "oversized jit metadata");
+    ensure!(
+        file.metadata()?.len() <= MAX_META_BYTES as u64,
+        "oversized jit metadata"
+    );
     let mut bytes = vec![];
     (&file).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -322,16 +328,27 @@ fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_byte
         unkeyed_init: m.meta.unkeyed_init.clone(),
         checks_liveness: package.checks_liveness(),
         slot_famw: m.shape().map(|s| s.famw),
+        temps: package.temps(),
     };
     let Ok(encoded) = encode_meta(key, &cached) else {
         return false;
     };
+    if encoded.len() > MAX_META_BYTES {
+        return false;
+    }
     let dir = CacheDir::under(root, "v1/meta");
+    let name = format!("{key}.wsmeta");
+    // skip rewriting and trimming when matching metadata is already on disk
+    if read_meta_bytes(root, key).is_ok_and(|existing| existing == encoded) {
+        if let Ok(file) = dir.open_regular(&name) {
+            warpspec_cachefile::touch_if_stale(&file);
+        }
+        return false;
+    }
     if dir.ensure_dir().is_err() {
         return false;
     }
-    dir.write_atomic(format!("{key}.wsmeta"), &encoded, Replace::Any)
-        .is_ok()
+    dir.write_atomic(name, &encoded, Replace::Any).is_ok()
 }
 
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
@@ -684,6 +701,17 @@ pub(crate) struct InputKey<'s> {
     key: Key,
 }
 
+/// Outcome of probing the warm JIT cache for an input key
+pub(crate) enum WarmLookup {
+    /// Both `.wscode` and `.wsmeta` validated and fit the requested compile budgets
+    Hit(Box<WarmJit>),
+    /// Validated cached metadata requires more temporaries than `opts.max_temps` allows, so
+    /// the caller must compile under `opts` (preserving automatic fallback or requested limits)
+    BudgetExceeded,
+    /// Missing, corrupt, incompatible, or disabled warm entry; fall back to compiling
+    Miss,
+}
+
 impl<'s> InputKey<'s> {
     /// Whether the code cache already holds a valid current-target `.wscode` image for this key
     pub(crate) fn has_cached_image(&self) -> bool {
@@ -703,22 +731,40 @@ impl<'s> InputKey<'s> {
     }
 
     /// Loads a validated warm JIT `.wscode` image and its paired metadata for `input`, returning
-    /// `None` if either file is missing, corrupt, mismatched, or incompatible so the caller
-    /// cleanly falls back to compiling
-    pub(crate) fn warm_jit(&self, input: &CompilerInput<'_>) -> Option<WarmJit> {
-        if !self.store.limits.keeps_images() {
-            return None;
+    /// [`WarmLookup::BudgetExceeded`] when the cached model exceeds `opts.max_temps`, or
+    /// [`WarmLookup::Miss`] when either file is missing, corrupt, mismatched, or incompatible so
+    /// the caller cleanly falls back to compiling
+    pub(crate) fn warm_jit(&self, input: &CompilerInput<'_>, opts: CompileOptions) -> WarmLookup {
+        if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
+            return WarmLookup::Miss;
         }
         if input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)) {
-            return None;
+            return WarmLookup::Miss;
         }
-        let _lock = lock(&self.store.root, false).ok()?;
-        let wscode_bytes = read(&self.store.root, &self.key).ok()?;
-        let meta_bytes = read_meta_bytes(&self.store.root, &self.key).ok()?;
-        let cached = decode_meta(&self.key, &meta_bytes)?;
+        let Ok(_lock) = lock(&self.store.root, false) else {
+            return WarmLookup::Miss;
+        };
+        let Ok(wscode_bytes) = read(&self.store.root, &self.key) else {
+            return WarmLookup::Miss;
+        };
+        let Ok(meta_bytes) = read_meta_bytes(&self.store.root, &self.key) else {
+            return WarmLookup::Miss;
+        };
+        let Some(cached) = decode_meta(&self.key, &meta_bytes) else {
+            return WarmLookup::Miss;
+        };
         let actual_sha: [u8; 32] = Sha256::digest(&wscode_bytes).into();
         if cached.wscode_sha256 != actual_sha {
-            return None;
+            return WarmLookup::Miss;
+        }
+        if let Some(limit) = opts.max_temps {
+            let ceiling = match limit {
+                warpspec_gen::pipeline::types::GenerationLimit::Automatic(n)
+                | warpspec_gen::pipeline::types::GenerationLimit::Requested(n) => n.get(),
+            };
+            if cached.temps as u64 > ceiling {
+                return WarmLookup::BudgetExceeded;
+            }
         }
         if cached.meta.name != input.identity.name
             || cached.meta.words != cached.layout.words()
@@ -731,17 +777,25 @@ impl<'s> InputKey<'s> {
             || matches!(cached.meta.pruned, Pruned::Skipped)
             || cached.meta.runtime.is_some()
         {
-            return None;
+            return WarmLookup::Miss;
         }
         match &cached.meta.liveness {
-            Some(Liveness::Lowered(live)) => live.check().ok()?,
-            Some(Liveness::Unsupported(_)) => return None,
+            Some(Liveness::Lowered(live)) => {
+                if live.check().is_err() {
+                    return WarmLookup::Miss;
+                }
+            }
+            Some(Liveness::Unsupported(_)) => return WarmLookup::Miss,
             None => {}
         }
-        let artifact_id = ArtifactId::from_hex(&cached.module_digest).ok()?;
+        let Ok(artifact_id) = ArtifactId::from_hex(&cached.module_digest) else {
+            return WarmLookup::Miss;
+        };
         // SAFETY: only load this user's compiler cache for the freshly computed key after
         // verifying the paired metadata checksum and `.wscode` SHA-256
-        let artifact = unsafe { Artifact::decode(&wscode_bytes, self.key.bytes()) }.ok()?;
+        let Ok(artifact) = (unsafe { Artifact::decode(&wscode_bytes, self.key.bytes()) }) else {
+            return WarmLookup::Miss;
+        };
         let img_meta = artifact.model.meta();
         let expected_layout_id = LayoutId::for_model(&cached.layout, cached.intern.as_ref());
         if img_meta.words as usize != cached.meta.words
@@ -758,7 +812,7 @@ impl<'s> InputKey<'s> {
             || img_meta.layout != Some(expected_layout_id)
             || artifact.live.is_some() != matches!(cached.meta.liveness, Some(Liveness::Lowered(_)))
         {
-            return None;
+            return WarmLookup::Miss;
         }
         let code_dir = CacheDir::under(&self.store.root, "v1/code");
         if let Ok(file) = code_dir.open_regular(format!("{}.wscode", self.key)) {
@@ -788,11 +842,11 @@ impl<'s> InputKey<'s> {
             hit: true,
             dir: code_dir.path(),
         };
-        Some(WarmJit {
+        WarmLookup::Hit(Box::new(WarmJit {
             artifact,
             model,
             code,
-        })
+        }))
     }
 
     /// Binds this pre-compile key to `package` once it is verified against `input`, reusing
@@ -1058,7 +1112,7 @@ impl Limits {
                     entries.retain(|e| {
                         !e.old
                             && if only_jit {
-                                e.key.is_some() || e.jit_meta
+                                e.key.is_some() || e.meta_key.is_some()
                             } else {
                                 e.area != eviction::Area::Nvrtc
                                     && (self.limit.is_some() || e.area != eviction::Area::Target)
@@ -1596,7 +1650,10 @@ mod tests {
                 let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                 let key = store.input_key(&input, CompileOptions::default()).unwrap();
                 let key_hex = key.key.to_string();
-                assert!(key.warm_jit(&input).is_none());
+                assert!(matches!(
+                    key.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Miss
+                ));
 
                 // writing the JIT image also writes its paired validated metadata
                 let keyed = key.bind(&input, &package).unwrap();
@@ -1608,42 +1665,99 @@ mod tests {
                 assert!(code_path.is_file());
 
                 let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
-                let warm = key2.warm_jit(&input).expect("warm JIT cache hit");
+                let WarmLookup::Hit(warm) = key2.warm_jit(&input, CompileOptions::default()) else {
+                    panic!("expected warm JIT cache hit");
+                };
                 assert!(warm.code.hit);
                 assert_eq!(warm.model.words(), package.words());
                 assert_eq!(warm.model.artifact_id(), package.artifact_id());
 
-                // corrupting the metadata bytes makes warm_jit return None
+                // a tighter --max-temps limit than the cached model's temporaries refuses the warm hit
+                if package.temps() > 1 {
+                    let tighter = CompileOptions {
+                        max_temps: Some(warpspec_gen::pipeline::types::GenerationLimit::Automatic(
+                            std::num::NonZeroU64::new(1).unwrap(),
+                        )),
+                        ..CompileOptions::default()
+                    };
+                    assert!(matches!(
+                        key2.warm_jit(&input, tighter),
+                        WarmLookup::BudgetExceeded
+                    ));
+                }
+
+                // corrupting the metadata bytes makes warm_jit return Miss
                 let good_meta = std::fs::read(&meta_path).unwrap();
                 let mut bad_meta = good_meta.clone();
                 let last = bad_meta.len() - 1;
                 bad_meta[last] ^= 0xff;
                 std::fs::write(&meta_path, &bad_meta).unwrap();
-                assert!(key2.warm_jit(&input).is_none());
+                assert!(matches!(
+                    key2.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Miss
+                ));
 
-                // restoring metadata and removing it makes warm_jit return None
+                // removing metadata makes warm_jit return Miss; restoring it restores the hit
                 std::fs::remove_file(&meta_path).unwrap();
-                assert!(key2.warm_jit(&input).is_none());
+                assert!(matches!(
+                    key2.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Miss
+                ));
                 std::fs::write(&meta_path, &good_meta).unwrap();
-                assert!(key2.warm_jit(&input).is_some());
+                assert!(matches!(
+                    key2.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Hit(_)
+                ));
 
                 // corrupting .wscode breaks the wscode_sha256 binding
                 let good_code = std::fs::read(&code_path).unwrap();
                 std::fs::write(&code_path, b"corrupt").unwrap();
-                assert!(key2.warm_jit(&input).is_none());
+                assert!(matches!(
+                    key2.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Miss
+                ));
                 std::fs::write(&code_path, &good_code).unwrap();
-                assert!(key2.warm_jit(&input).is_some());
+                assert!(matches!(
+                    key2.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Hit(_)
+                ));
 
-                // eviction::scan tracks v1/meta/*.wsmeta under Area::Code with jit_meta = true
-                // and key = None so doctor skips it while clean/prune removes it
+                // eviction::scan tracks v1/meta/*.wsmeta under Area::Code with meta_key = Some
+                // and key = None so doctor skips it while clean/prune/trim manage it
                 let entries = eviction::scan(&root.join("cache")).unwrap();
                 let meta_entry = entries
                     .iter()
                     .find(|e| e.path == meta_path)
                     .expect("meta file scanned");
                 assert_eq!(meta_entry.area, eviction::Area::Code);
-                assert!(meta_entry.jit_meta);
+                assert!(meta_entry.meta_key.is_some());
                 assert!(meta_entry.key.is_none());
+
+                // orphaned .wsmeta is evicted before live pairs, and evicting a .wscode also
+                // evicts its paired .wsmeta
+                let orphan_key = "a".repeat(64);
+                let orphan_path = root.join(format!("cache/v1/meta/{orphan_key}.wsmeta"));
+                std::fs::write(&orphan_path, &good_meta).unwrap();
+                let entries = eviction::scan(&root.join("cache")).unwrap();
+                let live_size: u64 = entries
+                    .iter()
+                    .filter(|e| e.path != orphan_path)
+                    .map(|e| e.size)
+                    .sum();
+                let (evicted, _) =
+                    eviction::trim(entries, eviction::Limit::Bytes(live_size), false).unwrap();
+                assert_eq!(evicted, 1);
+                assert!(
+                    !orphan_path.exists(),
+                    "orphan .wsmeta must be evicted first"
+                );
+                assert!(code_path.is_file() && meta_path.is_file());
+
+                let entries = eviction::scan(&root.join("cache")).unwrap();
+                let (evicted, _) =
+                    eviction::trim(entries, eviction::Limit::Bytes(0), false).unwrap();
+                assert_eq!(evicted, 2);
+                assert!(!code_path.exists() && !meta_path.exists());
                 Ok(())
             },
         )

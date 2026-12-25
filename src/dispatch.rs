@@ -740,8 +740,32 @@ fn deadline_from_gpu(
 }
 
 #[cfg(test)]
-thread_local! {
-    static COMPILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+mod test_support {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static COMPILE_COUNTER: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current_counter() -> Option<Arc<AtomicUsize>> {
+        COMPILE_COUNTER.with(|c| c.borrow().clone())
+    }
+
+    pub(super) fn record(counter: &Option<Arc<AtomicUsize>>) {
+        if let Some(c) = counter {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn count_compiles<T>(f: impl FnOnce() -> T) -> (usize, T) {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let prev = COMPILE_COUNTER.with(|c| c.borrow_mut().replace(Arc::clone(&counter)));
+        let out = f();
+        COMPILE_COUNTER.with(|c| *c.borrow_mut() = prev);
+        (counter.load(Ordering::SeqCst), out)
+    }
 }
 
 /// Either a freshly compiled package or a validated warm-cached JIT model, sharing the same
@@ -908,16 +932,18 @@ fn execute(
         }
         CacheKey::Uncomputed => None,
     };
-    // explicit user-requested compile budgets must still run `pipeline::compile_under` to
-    // enforce the requested ceiling
-    let allows_warm_skip = !matches!(opts.max_temps, Some(GenerationLimit::Requested(_)))
-        && opts.max_code_bytes.is_none();
-    let warm_hit = if matches!(engine, Engine::Jit) && allows_warm_skip {
-        cache_key.as_ref().and_then(|key| key.warm_jit(&input))
+    #[cfg(test)]
+    let compile_counter = test_support::current_counter();
+    let warm_lookup = if matches!(engine, Engine::Jit) {
+        cache_key
+            .as_ref()
+            .map_or(crate::cache::WarmLookup::Miss, |key| {
+                key.warm_jit(&input, opts)
+            })
     } else {
-        None
+        crate::cache::WarmLookup::Miss
     };
-    let (mut exec_model, warm_cached) = if let Some(warm) = warm_hit {
+    let (mut exec_model, warm_cached) = if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
         tier0.give_up();
         output.generated_cached(&warm.model.meta, warm.model.unkeyed_init.len());
         (
@@ -925,8 +951,10 @@ fn execute(
             Some((warm.artifact, warm.code)),
         )
     } else {
-        // a validated warm JIT cache entry skips racing tier 0 and runs the cached image directly
+        // a validated warm JIT cache entry skips racing tier 0 and runs the cached image directly,
+        // unless its compiled size exceeds the current run's temporary budget
         if matches!(engine, Engine::Jit)
+            && !matches!(warm_lookup, crate::cache::WarmLookup::BudgetExceeded)
             && tier0.is_running()
             && cache_key
                 .as_ref()
@@ -940,7 +968,7 @@ fn execute(
         let mut generating = Instant::now();
         let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
         #[cfg(test)]
-        COMPILE_CALLS.with(|c| c.set(c.get() + 1));
+        test_support::record(&compile_counter);
         let mut compiled = pipeline::compile_under(&input, opts, &watch);
         if let Some(settled) = watch.into_settled() {
             return settled;
@@ -959,7 +987,7 @@ fn execute(
                     output.compile_deadline(report::CompileDeadline::Retry);
                     generating = Instant::now();
                     #[cfg(test)]
-                    COMPILE_CALLS.with(|c| c.set(c.get() + 1));
+                    test_support::record(&compile_counter);
                     compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
                 }
             }
@@ -1045,7 +1073,11 @@ fn execute(
         (ExecModel::Cached(cached), Some((artifact, code))) => {
             let lazy_snap = snap.clone();
             let expected_digest = cached.module_digest.clone();
+            #[cfg(test)]
+            let lazy_counter = compile_counter.clone();
             let lazy_module = move || {
+                #[cfg(test)]
+                test_support::record(&lazy_counter);
                 let input = lazy_snap
                     .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
                         EffectGrant::Denied,
@@ -1157,6 +1189,8 @@ fn execute(
         let package = match exec_model {
             ExecModel::Compiled(package) => package,
             ExecModel::Cached(_) => {
+                #[cfg(test)]
+                test_support::record(&compile_counter);
                 let mut package = pipeline::compile(&input, opts)
                     .map_err(|e| Stop::Fault(format!("compile model for overflow trace: {e:?}")))?;
                 package

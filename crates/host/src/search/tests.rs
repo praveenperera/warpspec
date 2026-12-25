@@ -58,7 +58,9 @@ impl WithModel for Ask<'_> {
         };
         let mut seen = Discoveries::<P>::new(self.storage).unwrap();
         let exit = run_sized(&mut seen, &request, self.storage, Properties::Checked, InitEvidence::Strict, self.sizes).map_err(|e| e.to_string());
-        Answer { exit, states: seen.into_words().unwrap() }
+        // an internal stop carries no answer, so intermediate frontier states before the stop are not compared
+        let states = if matches!(exit, Ok(SearchExit::Stopped(_))) { Vec::new() } else { seen.into_words().unwrap() };
+        Answer { exit, states }
     }
 }
 

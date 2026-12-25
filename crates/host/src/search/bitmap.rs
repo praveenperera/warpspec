@@ -232,7 +232,7 @@ pub(super) fn run<P: Spec>(
         (0..workers).map(|_| Mutex::new(Shard::new(step_words))).collect();
     let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
     let aborted = AtomicBool::new(false);
-    let mut expanded_rows = dequeued.max(1);
+    let mut expanded_rows = dequeued;
 
     // seed level 1 remainder and level 2 states already discovered by row 0
     if !remaining_in_level.is_empty() {
