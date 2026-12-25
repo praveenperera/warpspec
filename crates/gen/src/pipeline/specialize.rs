@@ -416,11 +416,24 @@ pub(crate) enum Mode {
     Post,
 }
 
+/// A TLC fault from a lazy set assignment (`\cap`, `\cup`) deferred until the variable is
+/// read or fingerprinted after constraints keep the successor
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredFault {
+    pub cause: FaultCause,
+    pub label: String,
+    pub expr: Option<ExprId>,
+}
+
 /// The successor a path is building: the value it gave each variable it assigned
 #[derive(Clone, Debug)]
 pub(crate) struct St {
     pub mode: Mode,
+    /// Intermediate current state inside the second action of `A \cdot B`
+    pub current: Option<Rc<[CoreVal]>>,
     pub primed: Vec<Option<CoreVal>>,
+    /// Fault deferred on an assigned lazy set until read or fingerprinted
+    pub deferred: Vec<Option<DeferredFault>>,
 }
 
 /// What an error raised at a point does to the run
@@ -451,6 +464,15 @@ impl Raising {
 }
 
 impl St {
+    pub(crate) fn new(mode: Mode, vars: usize) -> Self {
+        St {
+            mode,
+            current: None,
+            primed: vec![None; vars],
+            deferred: vec![None; vars],
+        }
+    }
+
     /// Where `e'` is evaluated from here
     fn successor(&self) -> R<St> {
         let mode = match self.mode {
@@ -464,7 +486,9 @@ impl St {
         };
         Ok(St {
             mode,
+            current: self.current.clone(),
             primed: self.primed.clone(),
+            deferred: self.deferred.clone(),
         })
     }
 }
@@ -505,6 +529,8 @@ pub(crate) struct Spec<'a> {
     b: CoreBuilder,
     /// The check stage faults are raised in now
     stage: FaultStage,
+    /// True while specializing inside action composition `A \cdot B`
+    composed: bool,
     /// How TLC reports an error raised now
     raising: Raising,
     /// The phase of the effects written now
@@ -592,6 +618,7 @@ impl<'a> Spec<'a> {
             effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
+            composed: false,
             raising: Raising::Own,
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
@@ -701,10 +728,7 @@ impl<'a> Spec<'a> {
     fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
         self.phase = EffectPhase::Init;
-        let st = St {
-            mode: Mode::Init,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(Mode::Init, self.vars());
         let r = self.action_root(init, &None, st).map_err(refused);
         let left = self.regs.take().unwrap_or_default();
         self.int_registers = left
@@ -728,10 +752,7 @@ impl<'a> Spec<'a> {
                 var: None,
                 why: "a TLC action index past the ABI's range".into(),
             })?;
-            let st = St {
-                mode: Mode::Next,
-                primed: vec![None; self.vars()],
-            };
+            let st = St::new(Mode::Next, self.vars());
             let env = environment(&action.frames);
             slots.push(Slot {
                 tlc_action_id,
@@ -903,10 +924,7 @@ impl<'a> Spec<'a> {
         mode: Mode,
         f: impl FnOnce(&mut Self, &St) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
-        let st = St {
-            mode,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(mode, self.vars());
         self.block(|s| f(s, &st)).map_err(refused)
     }
 
@@ -915,10 +933,7 @@ impl<'a> Spec<'a> {
             return Ok(None);
         };
         self.phase = EffectPhase::State;
-        let st = St {
-            mode: Mode::View,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(Mode::View, self.vars());
         let block = self
             .raising(Raising::Fingerprint, |s| {
                 s.block(|s| s.value(e, &None, &st))
@@ -1011,7 +1026,9 @@ impl<'a> Spec<'a> {
             Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
             Raising::Own | Raising::Fingerprint => {
                 let fault = FaultKind::new(cause, self.stage);
-                self.b.site(SiteCause::Fault(fault), label, expr)
+                let composed = self.composed && self.stage == FaultStage::Next;
+                self.b
+                    .site_at(SiteCause::Fault(fault), label, expr, composed)
             }
         }
     }

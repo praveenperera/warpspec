@@ -856,12 +856,24 @@ impl CoreBuilder {
         label: impl Into<String>,
         expr: Option<ExprId>,
     ) -> FaultSiteId {
+        self.site_at(cause, label, expr, false)
+    }
+
+    /// Records a fault site, optionally inside an action composition `A \cdot B`
+    pub fn site_at(
+        &mut self,
+        cause: SiteCause,
+        label: impl Into<String>,
+        expr: Option<ExprId>,
+        composed: bool,
+    ) -> FaultSiteId {
         let id = FaultSiteId(u32::try_from(self.sites.len()).unwrap_or(u32::MAX));
         self.sites.push(FaultSite {
             id,
             cause,
             label: label.into(),
             expr,
+            composed,
         });
         id
     }

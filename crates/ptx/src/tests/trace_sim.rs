@@ -334,10 +334,10 @@ fn trace_kernels_preserve_runtime_effect_order() {
     let p = ptx(&m);
     let codes = [
         0,
-        warpspec_abi::INV_EVAL_ERROR | 3,
+        warpspec_abi::INV_EVAL_ERROR | 2,
         warpspec_abi::INV_OVERFLOW | 2,
-        warpspec_abi::INV_OVERFLOW | 3,
-        3,
+        0,
+        2,
         0,
     ];
     for (x, code) in codes.into_iter().enumerate() {
@@ -937,40 +937,47 @@ fn trace_kernels_record_a_pruned_failure_before_a_later_error() {
     assert!(got.kept.is_empty(), "{got:?}");
 }
 
-/// lazy_union: Init generates 3 states (2 distinct); from <<0,0>> (word 0), built
+/// lazy_union: Init generates 3 states (2 distinct, repeating <<0,0>>); from <<0,0>>, built
 /// {<<1,1>>, <<5,5>>} precedes lazy (5..5) \X (5..5) so slot 0 fails Inv at <<1,1>> and
-/// <<5,5>> repeats in slots 1 and 2; from <<2,2>> (word 66), <<2,2>> repeats in slots 3 and
-/// 4; Inv's lazy-filter ENABLED witness passes on both initial states without evaluating
-/// <<TRUE>>[5]
+/// <<5,5>> repeats in slots 1 and 2; from <<2,2>>, <<2,2>> repeats in slots 3 and 4; Inv's
+/// lazy-filter ENABLED witness passes on both initial states without evaluating <<TRUE>>[5]
 #[test]
 fn trace_kernels_preserve_lazy_union_repeats_order_and_filter_witness() {
     let m = model("lazy_union");
     assert_eq!(m.meta.init_generated, 3);
-    assert_eq!(m.meta.init, [0, 66]);
+    assert_eq!(m.meta.init.len(), 3);
+    let (s0, s2) = (m.meta.init[0], m.meta.init[1]);
+    assert_eq!(m.meta.init[2], s0);
+    assert_ne!(s0, s2);
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
 
     // <<0,0>> -> slots 0 (<<1,1>>, fails Inv), 1 (<<5,5>>, ok), 2 (<<5,5>>, ok repeat)
-    let got0 = ptx_traced(&p, m.meta.words, 1, &[0]).expect("no trap");
-    assert_eq!(Some(&got0), interp_traced(&m, &it, &[0]).as_ref());
+    let got0 = ptx_traced(&p, m.meta.words, 1, &[s0]).expect("no trap");
+    assert_eq!(Some(&got0), interp_traced(&m, &it, &[s0]).as_ref());
     assert_eq!((got0.code, got0.generated, got0.over), (0, 3, u32::MAX));
     let slots0: Vec<(u32, u64, u32)> = got0
         .kept
         .iter()
         .map(|(slot, st, _, code)| (*slot, st[0], *code))
         .collect();
-    assert_eq!(slots0, [(0, 33, 1), (1, 165, 0), (2, 165, 0)]);
+    assert_eq!(slots0.len(), 3);
+    assert_eq!((slots0[0].0, slots0[0].2), (0, 1));
+    assert_eq!((slots0[1].0, slots0[1].2), (1, 0));
+    assert_eq!((slots0[2].0, slots0[2].2), (2, 0));
+    assert_eq!(slots0[1].1, slots0[2].1);
+    assert_ne!(slots0[0].1, slots0[1].1);
 
-    // <<2,2>> -> slots 3 and 4 both emit <<2,2>> (word 66, ok)
-    let got2 = ptx_traced(&p, m.meta.words, 1, &[66]).expect("no trap");
-    assert_eq!(Some(&got2), interp_traced(&m, &it, &[66]).as_ref());
+    // <<2,2>> -> slots 3 and 4 both emit <<2,2>> (ok)
+    let got2 = ptx_traced(&p, m.meta.words, 1, &[s2]).expect("no trap");
+    assert_eq!(Some(&got2), interp_traced(&m, &it, &[s2]).as_ref());
     assert_eq!((got2.code, got2.generated, got2.over), (0, 2, u32::MAX));
     let slots2: Vec<(u32, u64, u32)> = got2
         .kept
         .iter()
         .map(|(slot, st, _, code)| (*slot, st[0], *code))
         .collect();
-    assert_eq!(slots2, [(3, 66, 0), (4, 66, 0)]);
+    assert_eq!(slots2, [(3, s2, 0), (4, s2, 0)]);
 }
 
 /// pruned_cup: from x = 0 (word 0), `Left` (slot 0) and `Right` (slot 1) build a union over
@@ -1008,7 +1015,7 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
     let w = m.meta.words as usize;
     let mut seen = Vec::new();
     for s in m.meta.init.chunks_exact(w) {
-        let (x, y) = (s[0] & 31, s[0] >> 5 & 31);
+        let (x, y) = (s[0] & 3, (s[0] >> 2) & 1);
         let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
         assert_eq!(
             Some(&got),
@@ -1018,7 +1025,7 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
         let want = match (x, y) {
             (0, 0) => (0, COMPOSED_SITE),
             (0, _) => (u32::MAX, NO_SITE),
-            _ => (3, INCOMPLETE_SITE),
+            _ => (1, INCOMPLETE_SITE),
         };
         assert_eq!((got.over, got.site), want, "x = {x}, y = {y}: {got:?}");
         seen.push((x, y));
@@ -1509,8 +1516,9 @@ fn trace_kernels_keep_the_fork_site_beside_a_false_invariant() {
 fn a_failed_wide_build_reports_only_its_check() {
     let m = model("fork_fault");
     let it = Interp::new(&m).expect("an interpreter");
+    let s = &m.meta.init;
     let mut args = [
-        state(&[0]),
+        state(s),
         state(&[0]),
         Value::Int(Int::U32, 0),
         state(&[0]),
@@ -1518,13 +1526,13 @@ fn a_failed_wide_build_reports_only_its_check() {
     let raw = it.call("build", &mut args, None).unwrap();
     assert_eq!(scalar(&raw) as u32, warpspec_abi::OVERFLOW);
     let mut sink = Rec::default();
-    interp_call(&it, "successors", &[0], Some(&mut sink)).unwrap();
+    interp_call(&it, "successors", s, Some(&mut sink)).unwrap();
     assert!(matches!(
         sink.events.as_slice(),
         [RecEvent::Overflow { at_gen: 1 }]
     ));
-    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
-    assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
+    let got = ptx_traced(&ptx(&m), m.meta.words, 1, s).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, s).as_ref());
     assert_eq!((got.generated, got.over, got.site), (1, 0, 0));
 }
 

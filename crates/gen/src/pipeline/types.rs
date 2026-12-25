@@ -514,6 +514,8 @@ pub struct FaultSite {
     pub cause: SiteCause,
     pub label: String,
     pub expr: Option<ExprId>,
+    /// True when TLC raises this fault inside action composition (`A \cdot B`)
+    pub composed: bool,
 }
 
 /// What reaching a [`FaultSite`] means
@@ -1200,6 +1202,7 @@ mod tests {
             },
             label: "set larger than cap".into(),
             expr: None,
+            composed: false,
         };
         assert!(trap.fault().is_encoding_limit());
         assert_eq!(trap.trap_reason(), Some(TrapReason::SetCharge));
@@ -1210,6 +1213,7 @@ mod tests {
             cause: SiteCause::Fault(FaultKind::new(FaultCause::EvalError, FaultStage::Next)),
             label: "eval error".into(),
             expr: None,
+            composed: false,
         };
         assert!(!fault.fault().is_encoding_limit());
         assert_eq!(fault.trap_reason(), None);

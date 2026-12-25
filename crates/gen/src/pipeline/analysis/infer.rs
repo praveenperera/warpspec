@@ -1890,6 +1890,11 @@ impl<'a> Infer<'a, '_> {
                 self.either(made).map(next)
             }
             ExprKind::AngleAct(a, _) => self.step(a, cx),
+            ExprKind::Compose(a, b) => {
+                let none = self.state(vec![Shapes::BOTTOM; self.input.program.vars.len()]);
+                let mid = self.act(a, Cx { next: none, ..cx })?;
+                self.act(b, Cx { now: mid, ..cx }).map(next)
+            }
             _ => self.guard(e, cx),
         }
     }
@@ -2002,7 +2007,8 @@ fn reads_next(e: &Expr, init: bool) -> bool {
         | ExprKind::Prime(_)
         | ExprKind::Unchanged(_)
         | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..) => true,
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..) => true,
         ExprKind::Var(_) => init,
         _ => {
             let mut found = false;

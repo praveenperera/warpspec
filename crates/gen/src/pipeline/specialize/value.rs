@@ -440,6 +440,12 @@ impl<'a> Spec<'a> {
         match st.mode {
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
+            Mode::Next if st.current.is_some() => Ok(st
+                .current
+                .as_ref()
+                .expect("checked current")
+                [v.index()]
+                .clone()),
             Mode::View if self.input.plan.symmetry.is_some() => {
                 let sort = self.var_sort(v);
                 Ok(self.bind(CoreExpr::ReadVar(v), sort))
@@ -475,6 +481,9 @@ impl<'a> Spec<'a> {
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+        if let Some(Some(fault)) = st.deferred.get(v.index()) {
+            return self.fail(fault.cause, fault.label.clone(), fault.expr);
+        }
         let program = &self.input.program;
         let name = match v.index().checked_sub(self.vars()) {
             None => program.var_name(v),
@@ -1568,6 +1577,23 @@ impl<'a> Spec<'a> {
                 ExprKind::FuncCons(..) => {
                     return !over_interval(self.input, &self.facts.forms, e, &env);
                 }
+                ExprKind::Call(op, args)
+                    if args.is_empty() && !self.input.program.ops[*op].rec_fn =>
+                {
+                    env = None;
+                    e = &self.input.program.ops[*op].body;
+                }
+                ExprKind::Local(slot) => match lookup(&env, *slot) {
+                    Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                        env = at;
+                        e = &def.body;
+                    }
+                    Some((Bound::Lazy(x, xenv), _)) => {
+                        env = xenv;
+                        e = x;
+                    }
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -1606,6 +1632,16 @@ impl<'a> Spec<'a> {
             s.except_one(f.clone(), k.clone(), new, id)
         };
         if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
+            if non_interval
+                && matches!(key.node(), Node::Model(m) if m.model_type().is_none())
+                && (matches!(g.node(), Node::Seq(_) | Node::Rec(_))
+                    || matches!(
+                        g.node(),
+                        Node::Fun(kvs) if kvs.iter().all(|(dk, _)| !matches!(dk.node(), Node::Model(_)))
+                    ))
+            {
+                return Ok(f);
+            }
             let old = ops::except_value::<_, OpError>(self.tree, g, key);
             return match self.op(old, FaultCause::EvalError, id)? {
                 Some(at) => update(self, CoreVal::Static(at)),

@@ -21,16 +21,16 @@ use std::rc::Rc;
 
 use crate::pipeline::analysis::{Application, OperatorCall, Target, application, target};
 use warpspec_abi::{FaultCause, FaultStage};
-use warpspec_sema::evaluation::{AfterAssigned, Walk};
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, VarId};
-use warpspec_value::canon::CanonValue;
+use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, VarId};
+use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::Stream;
 use super::value::static_domains;
 use super::{
-    Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool,
-    too_large, unsupported,
+    DeferredFault, Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, decline, judge_prefix, members,
+    prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -67,6 +67,22 @@ pub(super) enum Cont<'a> {
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The parts of an `UNCHANGED` from this one on, stated by the expression
     Unchanged(Rc<[Same<'a>]>, usize, &'a Expr, Rc<Cont<'a>>),
+    /// After the first action of `A \cdot B`, run `second` from its intermediate state
+    Compose {
+        second: &'a Expr,
+        env: Env<'a>,
+        outer_primed: Vec<Option<CoreVal>>,
+        outer_deferred: Vec<Option<DeferredFault>>,
+        outer_current: Option<Rc<[CoreVal]>>,
+        outer_composed: bool,
+        rest: Rc<Cont<'a>>,
+    },
+    /// After the second action of `A \cdot B`, restore the outer current state and composition flag
+    EndCompose {
+        outer_current: Option<Rc<[CoreVal]>>,
+        outer_composed: bool,
+        rest: Rc<Cont<'a>>,
+    },
 }
 
 /// A part of `UNCHANGED x`
@@ -110,10 +126,7 @@ impl<'a> Spec<'a> {
             Some(v) => Rc::new(Cont::Changed(v, env.clone(), found)),
             None => found,
         };
-        let st = St {
-            mode: Mode::Next,
-            primed: vec![None; self.vars() + self.input.program.fresh.len()],
-        };
+        let st = St::new(Mode::Next, self.vars() + self.input.program.fresh.len());
         let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
         let searching = std::mem::replace(&mut self.searching, true);
         let changing = std::mem::replace(&mut self.changing, false);
@@ -161,6 +174,57 @@ impl<'a> Spec<'a> {
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
             Cont::Unchanged(parts, at, e, rest) => {
                 self.unchanged(parts.clone(), *at, e, rest.clone(), st)
+            }
+            Cont::Compose {
+                second,
+                env,
+                outer_primed,
+                outer_deferred,
+                outer_current,
+                outer_composed,
+                rest,
+            } => {
+                if let Some(fault) = st.deferred.into_iter().flatten().next() {
+                    return self.fail(fault.cause, fault.label, fault.expr);
+                }
+                if let Some(v) = st.primed.iter().position(Option::is_none) {
+                    let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
+                    return self.fail(
+                        FaultCause::EvalError,
+                        format!(
+                            "Successor state is not completely specified by the action before \
+                             \\cdot: {name} is unassigned"
+                        ),
+                        None,
+                    );
+                }
+                let mid: Rc<[CoreVal]> = st.primed.into_iter().flatten().collect();
+                let end_k = Rc::new(Cont::EndCompose {
+                    outer_current: outer_current.clone(),
+                    outer_composed: *outer_composed,
+                    rest: rest.clone(),
+                });
+                let b_st = St {
+                    mode: Mode::Next,
+                    current: Some(mid),
+                    primed: outer_primed.clone(),
+                    deferred: outer_deferred.clone(),
+                };
+                self.act(second, env, end_k, b_st)
+            }
+            Cont::EndCompose {
+                outer_current,
+                outer_composed,
+                rest,
+            } => {
+                let saved = std::mem::replace(&mut self.composed, *outer_composed);
+                let next_st = St {
+                    current: outer_current.clone(),
+                    ..st
+                };
+                let res = self.next_conj(rest.clone(), next_st);
+                self.composed = saved;
+                res
             }
         }
     }
@@ -309,13 +373,78 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let x = self.value(rhs, env, &st)?;
-                    self.assign(v, x, k, st)
+                    if st.mode == Mode::Next && self.is_lazy_set_expr(rhs, env, 0) {
+                        let (x, deferred) = self.eval_lazy_assign(rhs, env, &st)?;
+                        let mut st = st;
+                        st.deferred[v.index()] = deferred;
+                        self.assign(v, x, k, st)
+                    } else {
+                        let x = self.value(rhs, env, &st)?;
+                        self.assign(v, x, k, st)
+                    }
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
             ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
+                    if let Some((src, src_env)) = self.set_source(set, env, 32)?
+                        && let ExprKind::SetFilter(b, p) = &src.kind
+                        && self.narrows_lazily(src, &b.set, self.form(src, &src_env), &src_env)?
+                    {
+                        let base = self.stream(&b.set, &src_env, &st)?;
+                        if let Stream::Static(ms) = base {
+                            if !ms.is_empty() && self.facts.effects.at(p.id()).any() {
+                                return unsupported(
+                                    "a filter with effects TLC runs as it enumerates a lazy set",
+                                );
+                            }
+                            if ms.len() > MAX_UNROLL {
+                                return too_large(
+                                    "a lazy filter assignment's members",
+                                    Some(ms.len()),
+                                    id,
+                                );
+                            }
+                            let mut alts = Vec::with_capacity(ms.len());
+                            for m in ms {
+                                alts.push(self.region(|sp| {
+                                    let benv = sp.bind_context(
+                                        std::slice::from_ref(b),
+                                        std::slice::from_ref(&m),
+                                        &src_env,
+                                        id,
+                                    )?;
+                                    let ok =
+                                        sp.truth(p, &benv, &st, "a set filter's predicate")?;
+                                    match static_bool(&ok) {
+                                        Some(true) => sp.assign(
+                                            v,
+                                            CoreVal::Static(m),
+                                            k.clone(),
+                                            st.clone(),
+                                        ),
+                                        Some(false) => Ok(Action::Disabled),
+                                        None => {
+                                            let then = sp.branch(|sp| {
+                                                sp.assign(
+                                                    v,
+                                                    CoreVal::Static(m),
+                                                    k.clone(),
+                                                    st.clone(),
+                                                )
+                                            })?;
+                                            Ok(Action::If {
+                                                cond: ok,
+                                                then: Box::new(then),
+                                                els: Box::new(Action::Disabled),
+                                            })
+                                        }
+                                    }
+                                })?);
+                            }
+                            return Ok(choose(alts));
+                        }
+                    }
                     let s = self.stream(set, env, &st)?;
                     self.assign_in(v, s, k, st)
                 }
@@ -346,7 +475,32 @@ impl<'a> Spec<'a> {
             ExprKind::AngleAct(a, v) => {
                 self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
             }
-            ExprKind::Temporal(..) | ExprKind::Enabled(_) | ExprKind::Compose(..) => {
+            ExprKind::Compose(a, b) => {
+                if st.mode != Mode::Next {
+                    return unsupported("action composition outside Next");
+                }
+                let outer_composed = self.composed;
+                let next_k = Rc::new(Cont::Compose {
+                    second: b,
+                    env: env.clone(),
+                    outer_primed: st.primed,
+                    outer_deferred: st.deferred,
+                    outer_current: st.current.clone(),
+                    outer_composed,
+                    rest: k,
+                });
+                let mid_st = St {
+                    mode: Mode::Next,
+                    current: st.current,
+                    primed: vec![None; self.vars()],
+                    deferred: vec![None; self.vars()],
+                };
+                self.composed = true;
+                let res = self.act(a, env, next_k, mid_st);
+                self.composed = outer_composed;
+                res
+            }
+            ExprKind::Temporal(..) | ExprKind::Enabled(_) => {
                 unsupported("a temporal or ENABLED form in an action")
             }
             ExprKind::Lit(_)
@@ -767,10 +921,14 @@ impl<'a> Spec<'a> {
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
                 Same::Var(v) => {
-                    let sort = self.var_sort(*v);
-                    let now = match self.fixed.get(v) {
-                        Some(x) => CoreVal::Static(x.clone()),
-                        None => self.bind(CoreExpr::ReadVar(*v), sort),
+                    let now = if let Some(cur) = &st.current {
+                        cur[v.index()].clone()
+                    } else {
+                        let sort = self.var_sort(*v);
+                        match self.fixed.get(v) {
+                            Some(x) => CoreVal::Static(x.clone()),
+                            None => self.bind(CoreExpr::ReadVar(*v), sort),
+                        }
                     };
                     (*v, now)
                 }
@@ -871,7 +1029,7 @@ impl<'a> Spec<'a> {
             }
         };
         let before = std::mem::replace(&mut self.phase, phase);
-        let judge = self.judge(&cs, &state);
+        let judge = self.judge(&cs, &state, &st.deferred);
         self.phase = before;
         let judge = judge?;
         Ok(prefix(
@@ -880,15 +1038,168 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// Whether `e` is a side-effect-free lazy set intersection or union (possibly through
+    /// labels, LETs, or zero-argument definitions) whose element-comparison fault TLC defers
+    /// until the assigned variable is read or fingerprinted
+    fn is_lazy_set_expr(&self, e: &'a Expr, env: &Env<'a>, depth: u32) -> bool {
+        if depth > 16 || self.facts.effects.at(e.id()).any() {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Label(x) => self.is_lazy_set_expr(x, env, depth + 1),
+            ExprKind::Let(g, body) => {
+                let env = let_frame(g, env);
+                self.is_lazy_set_expr(body, &env, depth + 1)
+            }
+            ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::Union, args) if args.len() == 2 => {
+                true
+            }
+            ExprKind::Call(op, args)
+                if args.is_empty() && !self.input.program.ops[*op].rec_fn =>
+            {
+                self.is_lazy_set_expr(&self.input.program.ops[*op].body, &None, depth + 1)
+            }
+            ExprKind::Local(slot) => match lookup(env, *slot) {
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.is_lazy_set_expr(&def.body, &at, depth + 1)
+                }
+                Some((Bound::Lazy(x, xenv), _)) => self.is_lazy_set_expr(x, &xenv, depth + 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Evaluates a lazy `\cap` or `\cup` assignment RHS, deferring a TLC element-comparison
+    /// fault between two sets until the assigned variable is read or fingerprinted
+    fn eval_lazy_assign(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<(CoreVal, Option<DeferredFault>)> {
+        let id = Some(e.id());
+        match &e.kind {
+            ExprKind::Label(x) => self.eval_lazy_assign(x, env, st),
+            ExprKind::Let(g, body) => {
+                let env = let_frame(g, env);
+                self.eval_lazy_assign(body, &env, st)
+            }
+            ExprKind::Call(op, args)
+                if args.is_empty()
+                    && !self.input.program.ops[*op].rec_fn
+                    && matches!(
+                        application(self.input, e, Entry::Value)?,
+                        Application::Operator(OperatorCall::Global(..))
+                    ) =>
+            {
+                let body = &self.input.program.ops[*op].body;
+                self.unfold(|s| s.eval_lazy_assign(body, &None, st))
+            }
+            ExprKind::Local(slot) => match lookup(env, *slot) {
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.no_let_effects(def)?;
+                    self.unfold(|s| s.eval_lazy_assign(&def.body, &at, st))
+                }
+                Some((Bound::Lazy(x, xenv), _)) => self.eval_lazy_assign(x, &xenv, st),
+                _ => self.value(e, env, st).map(|v| (v, None)),
+            },
+            ExprKind::Builtin(b @ (BuiltinId::Intersect | BuiltinId::Union), args)
+                if args.len() == 2 =>
+            {
+                let (va, fa) = self.eval_lazy_assign(&args[0], env, st)?;
+                let (vb, fb) = self.eval_lazy_assign(&args[1], env, st)?;
+                let is_set = |v: &CoreVal| match v {
+                    CoreVal::Static(c) => members(c).is_some(),
+                    CoreVal::Dynamic(_, Sort::Set(_)) => true,
+                    CoreVal::Dynamic(..) => false,
+                };
+                if fa.is_some() || fb.is_some() {
+                    if is_set(&va) && is_set(&vb) {
+                        let empty = self
+                            .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                        return Ok((CoreVal::Static(empty), fa.or(fb)));
+                    }
+                    let fault = fa.or(fb).expect("checked deferred fault");
+                    return self.fail(fault.cause, fault.label, fault.expr);
+                }
+                if let (CoreVal::Static(ca), CoreVal::Static(cb)) = (&va, &vb) {
+                    let res = if *b == BuiltinId::Intersect {
+                        ops::intersect::<_, OpError>(self.tree, ca, cb)
+                    } else {
+                        ops::union::<_, OpError>(self.tree, ca, cb)
+                    };
+                    return match res {
+                        Ok(v) => Ok((CoreVal::Static(v), None)),
+                        Err(OpError::Tlc(f)) if members(ca).is_some() && members(cb).is_some() => {
+                            let empty = self
+                                .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                            Ok((
+                                CoreVal::Static(empty),
+                                Some(DeferredFault {
+                                    cause: FaultCause::EvalError,
+                                    label: f.to_string(),
+                                    expr: id,
+                                }),
+                            ))
+                        }
+                        Err(OpError::Tlc(f)) => self.fail(FaultCause::EvalError, f.to_string(), id),
+                        Err(OpError::Decline(d)) => {
+                            if let (Some(xs), Some(ys)) = (members(ca), members(cb))
+                                && !xs.is_empty()
+                                && !ys.is_empty()
+                                && xs.iter().all(|x| {
+                                    ys.iter().all(|y| always_incomparable_in_set(x, y))
+                                })
+                            {
+                                let empty = self
+                                    .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                                return Ok((
+                                    CoreVal::Static(empty),
+                                    Some(DeferredFault {
+                                        cause: FaultCause::EvalError,
+                                        label: d.to_string(),
+                                        expr: id,
+                                    }),
+                                ));
+                            }
+                            Err(decline(d, id).into())
+                        }
+                        Err(OpError::Stop(stop)) => {
+                            Err(crate::pipeline::types::DeclineReason::ResourceLimit {
+                                expr: id,
+                                stop,
+                            }
+                            .into())
+                        }
+                    };
+                }
+                self.value(e, env, st).map(|v| (v, None))
+            }
+            _ => self.value(e, env, st).map(|v| (v, None)),
+        }
+    }
+
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
+    fn judge(
+        &mut self,
+        cs: &[(&'a Expr, FaultStage, Mode)],
+        state: &[CoreVal],
+        deferred: &[Option<DeferredFault>],
+    ) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
+            if let Some(fault) = deferred.iter().flatten().next() {
+                let site = self.site(fault.cause, fault.label.clone(), fault.expr);
+                return Ok(Judge::Raise(site));
+            }
             return Ok(Judge::Keep);
         };
         let st = St {
             mode: *mode,
+            current: None,
             primed: state.iter().cloned().map(Some).collect(),
+            deferred: deferred.to_vec(),
         };
         let entries = self.entries;
         self.open();
@@ -903,12 +1214,12 @@ impl<'a> Spec<'a> {
         let guarded = stmts_may_raise(&check_stmts);
         let j = match r {
             Ok(v) => match static_bool(&v) {
-                Some(true) if guarded => self.conditional(|s| s.judge(rest, state)),
-                Some(true) => self.judge(rest, state),
+                Some(true) if guarded => self.conditional(|s| s.judge(rest, state, deferred)),
+                Some(true) => self.judge(rest, state, deferred),
                 Some(false) => Ok(Judge::Prune),
                 None => {
                     self.open();
-                    let then = self.conditional(|s| s.judge(rest, state));
+                    let then = self.conditional(|s| s.judge(rest, state, deferred));
                     let stmts = self.close();
                     then.map(|then| Judge::If {
                         cond: v,
@@ -922,6 +1233,20 @@ impl<'a> Spec<'a> {
         self.entries = entries;
         j.map(|j| judge_prefix(check_stmts, j))
     }
+}
+
+/// Whether TLC's `compareTo` (called during set normalization) always raises an evaluation
+/// error on `(x, y)` in either receiver order: distinct non-model value classes
+fn always_incomparable_in_set(x: &CanonValue, y: &CanonValue) -> bool {
+    let class = |v: &CanonValue| match v.node() {
+        Node::Bool(_) => Some(0u8),
+        Node::Int(_) => Some(1),
+        Node::Str(_) => Some(2),
+        Node::Set(_) => Some(3),
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Some(4),
+        Node::Model(_) => None,
+    };
+    matches!((class(x), class(y)), (Some(a), Some(b)) if a != b)
 }
 
 /// Whether any statement in `stmts` can raise a fault, guarding later constraints

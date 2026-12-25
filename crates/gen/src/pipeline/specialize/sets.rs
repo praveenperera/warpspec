@@ -130,6 +130,7 @@ pub(super) enum SetVal<'a> {
     Listed(Vec<CoreVal>),
     Nat,
     Int,
+    Strings,
     Interval(CoreVal, CoreVal),
     Sequences(Box<SetVal<'a>>),
     Subset(Box<SetVal<'a>>),
@@ -657,7 +658,7 @@ impl<'a> Spec<'a> {
     /// Whether `e`, a `\cap`, `\` or filter of the enumerated operand `base`, must enumerate
     /// `base`'s own stream: TLC keeps it lazily and `base` may repeat members. Where `base`
     /// enumerates distinct members, or TLC computes `e`, it enumerates normalized either way
-    fn narrows_lazily(
+    pub(super) fn narrows_lazily(
         &mut self,
         e: &'a Expr,
         base: &'a Expr,
@@ -866,7 +867,7 @@ impl<'a> Spec<'a> {
     /// Follow transparent wrappers before deciding how TLC enumerates a set. A definition
     /// startup kept is no wrapper: a walk meets the value startup admitted, normalized already,
     /// not the one its body builds
-    fn set_source(
+    pub(super) fn set_source(
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
@@ -1183,6 +1184,216 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Tests a small literal set of tuples `xs` for `\subseteq right` (or `\in SUBSET right`)
+    /// without building a dynamic set handle when `right` is a static set of tuples, sorting
+    /// `xs` in TLC tuple order and comparing elements via short-circuiting [`Self::tuple_eq`]
+    pub(super) fn try_listed_tuple_subset(
+        &mut self,
+        xs: &'a [Expr],
+        right: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        if xs.is_empty()
+            || xs.len() > 3
+            || xs.iter().any(|x| self.facts.effects.at(x.id()).any())
+            || self.facts.effects.at(right.id()).any()
+        {
+            return Ok(None);
+        }
+        let mark = self.b.mark();
+        let entries = self.entries;
+        self.open();
+        let attempt = (|| -> R<Option<CoreVal>> {
+            let mut vs = Vec::with_capacity(xs.len());
+            for x in xs {
+                vs.push(self.value(x, env, st)?);
+            }
+            if vs.iter().all(|v| matches!(v, CoreVal::Static(_))) {
+                return Ok(None);
+            }
+            let Some(elem_sorts) = tuple_elem_sorts(&vs[0]) else {
+                return Ok(None);
+            };
+            if !elem_sorts
+                .iter()
+                .all(|s| matches!(s, Sort::Int | Sort::Bool))
+                || !vs
+                    .iter()
+                    .all(|v| tuple_elem_sorts(v).as_ref() == Some(&elem_sorts))
+            {
+                return Ok(None);
+            }
+            let rv = self.value(right, env, st)?;
+            let CoreVal::Static(rc) = rv else {
+                return Ok(None);
+            };
+            let Some(rmembers) = super::members(&rc) else {
+                return Ok(None);
+            };
+            if !rmembers
+                .iter()
+                .all(|m| matches!(m.node(), Node::Seq(_)))
+            {
+                return Ok(None);
+            }
+            let res = self.sorted_tuple_subset(&vs, &rmembers, elem_sorts.len(), id)?;
+            Ok(Some(res))
+        })();
+        match attempt {
+            Ok(Some(res)) => {
+                let stmts = self.close();
+                for s in stmts {
+                    self.b.push(s);
+                }
+                Ok(Some(res))
+            }
+            Ok(None) => {
+                self.close();
+                self.entries = entries;
+                self.forget(mark);
+                Ok(None)
+            }
+            Err(h @ Halt::Halted(_)) => {
+                self.close();
+                Err(h)
+            }
+            Err(_) => {
+                self.close();
+                self.entries = entries;
+                self.forget(mark);
+                Ok(None)
+            }
+        }
+    }
+
+    fn sorted_tuple_subset(
+        &mut self,
+        vs: &[CoreVal],
+        rmembers: &[CanonValue],
+        arity: usize,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match vs {
+            [] => Ok(self.bool(true)),
+            [a] => self.tuple_in_static_set(a, rmembers, id),
+            [a, b] => {
+                let a_le_b = self.tuple_le(a, b, arity, id)?;
+                self.cond(
+                    a_le_b,
+                    |s| {
+                        let ok = s.tuple_in_static_set(a, rmembers, id)?;
+                        s.short(true, ok, |s| s.tuple_in_static_set(b, rmembers, id))
+                    },
+                    |s| {
+                        let ok = s.tuple_in_static_set(b, rmembers, id)?;
+                        s.short(true, ok, |s| s.tuple_in_static_set(a, rmembers, id))
+                    },
+                )
+            }
+            [a, b, c] => {
+                let a_le_b = self.tuple_le(a, b, arity, id)?;
+                self.cond(
+                    a_le_b,
+                    |s| {
+                        let a_le_c = s.tuple_le(a, c, arity, id)?;
+                        s.cond(
+                            a_le_c,
+                            |s| {
+                                let ok = s.tuple_in_static_set(a, rmembers, id)?;
+                                s.short(true, ok, |s| {
+                                    s.sorted_tuple_subset(&[b.clone(), c.clone()], rmembers, arity, id)
+                                })
+                            },
+                            |s| {
+                                let ok = s.tuple_in_static_set(c, rmembers, id)?;
+                                s.short(true, ok, |s| {
+                                    let ok = s.tuple_in_static_set(a, rmembers, id)?;
+                                    s.short(true, ok, |s| s.tuple_in_static_set(b, rmembers, id))
+                                })
+                            },
+                        )
+                    },
+                    |s| {
+                        let b_le_c = s.tuple_le(b, c, arity, id)?;
+                        s.cond(
+                            b_le_c,
+                            |s| {
+                                let ok = s.tuple_in_static_set(b, rmembers, id)?;
+                                s.short(true, ok, |s| {
+                                    s.sorted_tuple_subset(&[a.clone(), c.clone()], rmembers, arity, id)
+                                })
+                            },
+                            |s| {
+                                let ok = s.tuple_in_static_set(c, rmembers, id)?;
+                                s.short(true, ok, |s| {
+                                    let ok = s.tuple_in_static_set(b, rmembers, id)?;
+                                    s.short(true, ok, |s| s.tuple_in_static_set(a, rmembers, id))
+                                })
+                            },
+                        )
+                    },
+                )
+            }
+            _ => unreachable!("guarded by xs.len() <= 3"),
+        }
+    }
+
+    fn tuple_in_static_set(
+        &mut self,
+        x: &CoreVal,
+        rmembers: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let mut found = self.bool(false);
+        for m in rmembers {
+            found = self.short(false, found, |s| {
+                s.tuple_eq(x.clone(), CoreVal::Static(m.clone()), id)
+            })?;
+        }
+        Ok(found)
+    }
+
+    fn tuple_le(&mut self, a: &CoreVal, b: &CoreVal, arity: usize, id: Option<ExprId>) -> R<CoreVal> {
+        let mut tail = self.bool(true);
+        for i in (1..=arity).rev() {
+            let idx = self.int(i)?;
+            let ea = self.apply(a.clone(), idx.clone(), id)?;
+            let eb = self.apply(b.clone(), idx, id)?;
+            let lt = match sorts::of(&ea) {
+                Sort::Int => self.compare(CoreBinOp::Lt, ea.clone(), eb.clone(), id)?,
+                Sort::Bool => {
+                    let na = self.not(ea.clone());
+                    self.short(true, na, |_| Ok(eb.clone()))?
+                }
+                _ => return super::unsupported("tuple comparison of non-scalar elements"),
+            };
+            let eq = self.eq(ea, eb, id)?;
+            let eq_and_tail = self.short(true, eq, |_| Ok(tail))?;
+            tail = self.short(false, lt, |_| Ok(eq_and_tail))?;
+        }
+        Ok(tail)
+    }
+}
+
+fn tuple_elem_sorts(v: &CoreVal) -> Option<Vec<Sort>> {
+    match v {
+        CoreVal::Static(c) => match c.node() {
+            Node::Seq(xs) if !xs.is_empty() => Some(
+                xs.iter()
+                    .map(|e| sorts::of(&CoreVal::Static(e.clone())))
+                    .collect(),
+            ),
+            _ => None,
+        },
+        CoreVal::Dynamic(_, Sort::Tuple(es)) if !es.is_empty() => Some(es.clone()),
+        _ => None,
+    }
+}
+
+impl<'a> Spec<'a> {
+
     /// Whether the value of `x` is in the set `s` denotes, `x` evaluated first and the set's
     /// parts once. A powerset (`SubsetValue.member`) walks `x`'s members in the order TLC
     /// lists them until the first outside its base, as `\subseteq` does
@@ -1195,6 +1406,14 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(s.id());
         let shape = member_shape(self.input, s, env.clone());
+        if let MemberShape::Subsets(base) = &shape
+            && let MemberShape::Whole(base_expr, base_env) = base.as_ref()
+            && let ExprKind::SetEnum(xs) = &x.kind
+            && (1..=3).contains(&xs.len())
+            && let Some(res) = self.try_listed_tuple_subset(xs, base_expr, base_env, st, id)?
+        {
+            return Ok(res);
+        }
         let known = !self.tests_subsets(&shape) || self.computed(x, env);
         let xv = self.value(x, env, st)?;
         let sv = match shape {
@@ -1290,6 +1509,7 @@ impl<'a> Spec<'a> {
             )),
             ExprKind::Builtin(BuiltinId::Nat, args) if args.is_empty() => Ok(SetVal::Nat),
             ExprKind::Builtin(BuiltinId::IntSet, args) if args.is_empty() => Ok(SetVal::Int),
+            ExprKind::Builtin(BuiltinId::Strings, args) if args.is_empty() => Ok(SetVal::Strings),
             ExprKind::Builtin(BuiltinId::Range, args) if args.len() == 2 => {
                 let lo = self.value(&args[0], env, st)?;
                 let lo = self.integer(lo, FaultCause::EvalError, id)?;
@@ -1455,6 +1675,7 @@ impl<'a> Spec<'a> {
                         self.compare(CoreBinOp::Ge, i, zero, id)
                     }
                     SetVal::Int
+                    | SetVal::Strings
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
                     | SetVal::Doubtful(_)
@@ -1468,6 +1689,32 @@ impl<'a> Spec<'a> {
                     | SetVal::Filter { .. } => Ok(self.bool(true)),
                 }
             }
+            SetVal::Strings if varies(&x) => self.unless_model(&x.clone(), id, |sp| {
+                let label = "Attempted to check if a value that is no string is in STRING";
+                let x = sp.of_kind(x, Sort::Str, (FaultCause::ModuleError, label.into()), id);
+                sp.member(x, s, st, id)
+            }),
+            SetVal::Strings => match (&x, sorts::of(&x)) {
+                (_, Sort::Str) => Ok(self.bool(true)),
+                (_, Sort::Model) => match model_member(&x, self.types.typed()) {
+                    Some(false) => Ok(self.bool(false)),
+                    Some(true) => self.fail(
+                        FaultCause::ModuleError,
+                        "Attempted to check if a typed model value is in STRING".into(),
+                        id,
+                    ),
+                    None => Err(Halt::from(DeclineReason::IdentitySensitive {
+                        op: None,
+                        expr: id,
+                        why: "membership of a model value that may be typed in STRING".into(),
+                    })),
+                },
+                _ => self.fail(
+                    FaultCause::ModuleError,
+                    "Attempted to check if a value that is no string is in STRING".into(),
+                    id,
+                ),
+            },
             SetVal::Interval(lo, hi) => {
                 // TLC's IntervalValue.member returns FALSE for any value when hi < lo
                 let non_empty = self.compare(CoreBinOp::Le, lo.clone(), hi.clone(), id)?;
@@ -1546,6 +1793,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Listed(_)
                     | SetVal::Nat
                     | SetVal::Int
+                    | SetVal::Strings
                     | SetVal::Sequences(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)

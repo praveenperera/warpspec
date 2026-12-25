@@ -183,7 +183,10 @@ impl Region {
             | Region::Witness => stage == FaultStage::Next,
             Region::InitJudge => stage == FaultStage::Constraint,
             Region::NextJudge => {
-                matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
+                matches!(
+                    stage,
+                    FaultStage::Next | FaultStage::Constraint | FaultStage::ActionConstraint
+                )
             }
         }
     }

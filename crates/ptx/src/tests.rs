@@ -340,7 +340,9 @@ fn entry_points_match_the_interpreter() {
     let mut failed = Vec::new();
     let mut checked = 0;
     for (name, m) in models() {
-        let it = Interp::new(&m).expect("an interpreter");
+        let it = Interp::new(&m)
+            .expect("an interpreter")
+            .with_stack_budget(1 << 20);
         let p = ptx(&m);
         for s in sample(&m, &it, 60) {
             let (want, got) = (
@@ -977,11 +979,39 @@ fn targets_parse_to_the_nearest_known_arch() {
     assert_eq!(t("gfx90a"), None);
 }
 
-/// A model that packs a variable into 128 bits emits PTX whose 128-bit arithmetic goes
-/// through register pairs; the fixture keeps the model tests above covering them
+/// A model with 128-bit integer arithmetic emits PTX whose wide shifts lower through
+/// register pairs
 #[test]
 fn wide_integer_models_emit() {
-    let m = model("variant_msgs");
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Pass, Ty},
+    };
+    let mut m = warpspec_gen::fixtures::width(2).into_module();
+    let mut b = ModuleBuilder::new();
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 2);
+    let u32t = Ty::Int(Int::U32);
+    b.func("build", u32t, false, |f| {
+        let s = f.param("s", state_ty.clone(), Pass::Ref)?;
+        let t = f.param("t", state_ty, Pass::RefMut)?;
+        let k = f.param("k", Ty::Int(Int::U32), Pass::Value)?;
+        let mut b = f.body();
+        let lo = s.get().index(V::u64(0))?.cast(Int::U128)?;
+        let hi = s.get().index(V::u64(1))?.cast(Int::U128)?;
+        let wide = lo.bit_or(hi.shift_left(V::u32(64))?)?;
+        let amt = k.get().bit_and(V::u32(127))?;
+        let shifted = wide.shift_left(amt)?;
+        b.assign(t.place().index(V::u64(0))?, shifted.clone().cast(Int::U64)?)?;
+        b.assign(
+            t.place().index(V::u64(1))?,
+            shifted.shift_right(V::u32(64))?.cast(Int::U64)?,
+        )?;
+        b.ret(V::u32((1 << warpspec_abi::COUNT_SHIFT) | warpspec_abi::BUILT))
+    })
+    .unwrap();
+    m.funcs.retain(|f| f.name != "build");
+    m.funcs.extend(b.finish().unwrap().funcs);
+    let m = verify(m).unwrap();
     assert_eq!(m.widest_int(), 128);
     let ptx = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
     assert!(ptx.contains("shl.b64"), "128-bit shifts of both halves");

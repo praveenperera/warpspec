@@ -83,6 +83,12 @@ impl<'a> Spec<'a> {
         // order. An interval and a product stay unlisted: TLC tests each member by its bounds
         // and by its components
         if let (B::Subseteq, [left, right]) = (b, args) {
+            if let ExprKind::SetEnum(xs) = &left.kind
+                && (1..=3).contains(&xs.len())
+                && let Some(res) = self.try_listed_tuple_subset(xs, right, env, st, id)?
+            {
+                return Ok(res);
+            }
             let shape = member_shape(self.input, right, env.clone());
             if matches!(
                 right.kind,

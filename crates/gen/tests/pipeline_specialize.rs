@@ -2926,6 +2926,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         cause: SiteCause::Fault(FaultKind::ModuleError),
         label: "The second argument of \\div is 0.".into(),
         expr: None,
+        composed: false,
     };
     // Next binds x from the state, then does `body`, then keeps `x`
     let program = |body: Vec<Stmt>, temps: Vec<Sort>, last: Action| CoreProgram {

@@ -945,7 +945,6 @@ impl<'m> Ctx<'m> {
             }
             self.assign(b, &t, (var, None), (field, rep), v)?;
         }
-        self.count_generated(b)?;
         self.generated = true;
         Ok(())
     }
@@ -1063,8 +1062,10 @@ impl<'m> Ctx<'m> {
                 };
                 if keyed {
                     self.view_checks(b)?;
+                    self.count_generated(b)?;
                     return Ok(b.sink_emit(t.get())?);
                 }
+                self.count_generated(b)?;
                 let Some(checks) = sink.pruned else {
                     return Ok(());
                 };
@@ -1280,31 +1281,37 @@ impl<'m> Ctx<'m> {
 
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
-        let kind = match site {
+        let (kind, composed) = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
-                Some(fs) => fs.fault(),
+                Some(fs) => (fs.fault(), fs.composed),
                 None => return bug("a check at an unknown site"),
             },
-            None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+            None => (FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next), false),
         };
-        self.fail_kind(b, kind)
+        self.fail_kind(b, kind, composed)
     }
 
     /// Stops the walk with `kind`
-    fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
+    fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, composed: bool) -> LR<()> {
         // the overflow site `build` leaves names no generator site table, which this model
-        // has none of: an encoding check names no site, and a TLC error is told apart only
-        // by whether it was raised before the successor was generated (0) or on it
+        // has none of: an encoding check names no site, and a TLC error is told apart by
+        // whether it was raised inside composition, before the successor was generated (0), or on it
         let at = if kind.is_encoding_limit() {
             warpspec_abi::NO_SITE
+        } else if composed {
+            warpspec_abi::COMPOSED_SITE
         } else if self.generated || kind.stage() != FaultStage::Next {
             warpspec_abi::GENERATED_SITE
         } else {
             0
         };
         match self.role {
-            // a successor generated before the stop was counted where it was generated
+            // a raised fault after successor completion counts that successor as generated,
+            // matching GENERATED_SITE; an encoding limit (NO_SITE) does not
             Role::Search => {
+                if self.generated && !kind.is_encoding_limit() {
+                    self.count_generated(b)?;
+                }
                 b.sink_overflow()?;
                 self.leave_search(b)
             }
@@ -1369,14 +1376,15 @@ impl<'m> Ctx<'m> {
             // it stops only where a check of its own fails, so the code is always 0
             return self.fail(b, None);
         };
-        // these answer alike whatever the fault is
-        if !matches!(self.role, Role::Search | Role::Atom(_)) {
+        // these answer alike whatever the fault is (except a post-generation search check,
+        // where an encoding limit does not count the successor generated)
+        if !(matches!(self.role, Role::Atom(_)) || (self.role == Role::Search && !self.generated)) {
             for kind in others {
                 let hit = code.clone().eq(StagedVal::u32(kind.to_code()))?;
-                carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, *kind))))?;
+                carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, *kind, false))))?;
             }
         }
-        self.fail_kind(b, *last)
+        self.fail_kind(b, *last, false)
     }
 
     // operands and expressions
@@ -2998,7 +3006,7 @@ impl<'m> Ctx<'m> {
                     // verify_core precedes every Apply with a domain check that always fails
                     // for an empty domain; emit an evaluation fault here too so this dead
                     // branch can never fabricate a zero if reached directly
-                    self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next))?;
+                    self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next), false)?;
                     return Ok(rep.zero(u)?);
                 }
                 let (_, idx) = self.key_position(b, k, *kind)?;

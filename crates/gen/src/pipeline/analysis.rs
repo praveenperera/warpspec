@@ -439,16 +439,13 @@ pub(crate) fn application<'p>(
                 Ok(Application::Walk)
             }
         }
-        // TLC walks `<<A>>_v` as A followed by the test that v changed, in Next as in ENABLED
-        ExprKind::AngleAct(..) => match entry {
+        // TLC walks `<<A>>_v` and `A \cdot B` as actions in Next as in ENABLED
+        ExprKind::AngleAct(..) | ExprKind::Compose(..) => match entry {
             Entry::PartialNext | Entry::EnumerateNext => Ok(Application::Walk),
             Entry::Value | Entry::BoundInit | Entry::BoundNext => Ok(Application::Value),
             Entry::Init => gap("an unsupported action entry"),
         },
-        ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
-        | ExprKind::Temporal(..)
-        | ExprKind::Fresh(_) => {
+        ExprKind::Enabled(_) | ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
             if entry.evaluates_value() {
                 Ok(Application::Value)
             } else {
