@@ -12,7 +12,7 @@ use warpspec_interp::{
     Report, RunConfig, StartupOutcome, Stop, TableauError, Verdict, check, startup,
 };
 use warpspec_sema::startup::{ActionCheck, CheckKind, TemporalTest};
-use warpspec_value::{ArithmeticFault, EvalErrorKind, TlcError};
+use warpspec_value::{ArithmeticFault, FaultClass, TlcError};
 
 struct Model(PathBuf);
 
@@ -165,8 +165,8 @@ fn stutters(formula: &str, at: i64) {
     assert_eq!(lasso.json["back_to"]["action"], "Stuttering");
 }
 
-fn graph_error(formula: &str, atom: &str, raised: EvalErrorKind) {
-    let exit = if raised == EvalErrorKind::Assert {
+fn graph_error(formula: &str, atom: &str, raised: FaultClass) {
+    let exit = if raised == FaultClass::Assert {
         14
     } else {
         255
@@ -179,7 +179,7 @@ fn graph_error(formula: &str, atom: &str, raised: EvalErrorKind) {
         panic!("{formula}: {verdict:?}");
     };
     assert_eq!(
-        (at.as_str(), error.eval_error_kind()),
+        (at.as_str(), error.class()),
         (format!("Prop: {atom}").as_str(), raised),
         "{formula}"
     );
@@ -619,19 +619,19 @@ fn weak_fairness_checks_the_witness_before_the_subscript() {
         r"WF_(1 \div (1-x))(A)",
         r#"WF_Bad(A) /\ WF_x(Assert(FALSE, "later"))"#,
     ] {
-        graph_error(f, "WF: ENABLED <<A>>_v", EvalErrorKind::Module);
+        graph_error(f, "WF: ENABLED <<A>>_v", FaultClass::Module);
     }
     graph_error(
         "WF_(<<10,20>>[x+3])(TRUE)",
         "WF: ENABLED <<A>>_v",
-        EvalErrorKind::Core,
+        FaultClass::Core,
     );
     for f in [
         r#"WF_Bad(Assert(FALSE, "act"))"#,
         r#"WF_x(Assert(FALSE, "first")) /\ WF_Bad(A)"#,
         r#"WF_(IF Assert(FALSE, "v") THEN x ELSE x)(A)"#,
     ] {
-        graph_error(f, "WF: ENABLED <<A>>_v", EvalErrorKind::Assert);
+        graph_error(f, "WF: ENABLED <<A>>_v", FaultClass::Assert);
     }
 }
 
@@ -644,15 +644,15 @@ fn strong_fairness_and_angle_steps_compare_subscripts_independently() {
         r#"SF_Bad(Assert(FALSE, "act"))"#,
         r#"SF_Bad(Off) /\ WF_x(Assert(FALSE, "later"))"#,
     ] {
-        graph_error(f, "SF: <<A>>_v", EvalErrorKind::Module);
+        graph_error(f, "SF: <<A>>_v", FaultClass::Module);
     }
     graph_error(
         r#"SF_(IF Assert(FALSE, "v") THEN x ELSE x)(Off)"#,
         "SF: <<A>>_v",
-        EvalErrorKind::Assert,
+        FaultClass::Assert,
     );
-    graph_error("[]<><<Off>>_Bad", "<<A>>_v", EvalErrorKind::Module);
-    graph_error("<>[][A]_Bad", "[A]_v", EvalErrorKind::Module);
+    graph_error("[]<><<Off>>_Bad", "<<A>>_v", FaultClass::Module);
+    graph_error("<>[][A]_Bad", "[A]_v", FaultClass::Module);
     passes("<>[][TRUE]_Bad");
     passes("[][TRUE]_Bad");
     stutters(r"[]<><<x' = x /\ Bad = 0>>_x", 1);
@@ -692,7 +692,7 @@ fn tableau_checks_constant_operands_before_folding_boolean_expressions() {
     graph_error(
         r"<>(LET F(a) == a \/ 1 \div 0 = 0 IN F(x = 0))",
         "state predicate 0",
-        EvalErrorKind::Module,
+        FaultClass::Module,
     );
 }
 
@@ -712,17 +712,17 @@ fn particle_order_controls_which_errors_init_and_expansion_reach() {
     graph_error(
         r"(x = 0) \/ <>(Bad = 1)",
         "state predicate 1",
-        EvalErrorKind::Module,
+        FaultClass::Module,
     );
     graph_error(
         r"(x = 0) \/ <>(ENABLED <<A>>_Bad)",
         "ENABLED <<A>>_v",
-        EvalErrorKind::Module,
+        FaultClass::Module,
     );
     graph_error(
         r"<>(1 \div (1-x) = 1)",
         "state predicate 0",
-        EvalErrorKind::Module,
+        FaultClass::Module,
     );
 }
 
@@ -754,12 +754,12 @@ fn four_workers_follow_the_temporal_schedule_on_wide_levels() {
     assert_eq!(lasso.json["back_to"]["action"], "Stuttering");
 
     for (formula, exit, raised) in [
-        (r"(x = 0) \/ <>(Bad = 1)", 255, EvalErrorKind::Module),
-        (r#"WF_x(Assert(FALSE,"bad"))"#, 14, EvalErrorKind::Assert),
+        (r"(x = 0) \/ <>(Bad = 1)", 255, FaultClass::Module),
+        (r#"WF_x(Assert(FALSE,"bad"))"#, 14, FaultClass::Assert),
     ] {
         let r = cycle(formula, BFS).with_workers(exit, 4).unwrap();
         assert!(
-            matches!(r.verdict, Verdict::LivenessError { error, .. } if error.eval_error_kind() == raised)
+            matches!(r.verdict, Verdict::LivenessError { error, .. } if error.class() == raised)
         );
         assert_eq!(
             (r.stats.generated, r.stats.distinct, r.stats.queue),
@@ -792,7 +792,7 @@ fn view_and_safety_particles_short_circuit_on_initial_and_reached_states() {
     graph_error(
         r"[][](x >= 0) /\ ((x = 0) \/ <>(Bad = 1))",
         "state predicate 2",
-        EvalErrorKind::Module,
+        FaultClass::Module,
     );
     // TLC runs the solution after the safety hit, whose `Bad` raises: it exits 12 but reports
     // the `\div` error as well as the violation
@@ -1332,7 +1332,7 @@ fn a_liveness_error_prints_next_once() {
         .run(255)
         .unwrap();
     assert!(
-        matches!(r.verdict, Verdict::LivenessError { ref error, .. } if error.eval_error_kind() == EvalErrorKind::Module),
+        matches!(r.verdict, Verdict::LivenessError { ref error, .. } if error.class() == FaultClass::Module),
         "{r:?}"
     );
     assert_eq!(

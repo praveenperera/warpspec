@@ -145,7 +145,7 @@ impl PcalArgs {
                 )
             })?;
         }
-        params.finish_fairness(self.nof);
+        params.finish_fairness();
         Ok(params)
     }
 
