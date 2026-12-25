@@ -299,8 +299,8 @@ Last == x # 1
                 "--json",
             ]);
             let v = json(&out);
-            // the compiler has no application proof for the division in Bad
-            if matches!(b, "jit" | "rustc") {
+            // constrained continued checks still decline on compiled backends
+            if matches!(b, "jit" | "rustc") && constraint.is_some() {
                 refused(&v, out.status.code());
                 continue;
             }

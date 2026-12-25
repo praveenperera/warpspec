@@ -773,6 +773,14 @@ fn shown(v: &Value) -> Vec<Value> {
     steps.iter().map(|s| s["vars"]["x"].clone()).collect()
 }
 
+/// Totals from a completed search or from where a search stopped
+fn totals(v: &Value) -> &Value {
+    [&v["stopped_bfs"], &v["compiled_bfs"]]
+        .into_iter()
+        .find(|t| !t.is_null())
+        .unwrap_or(&v["stats"])
+}
+
 #[test]
 fn lasso_recovery_and_view_successors_follow_tlc() {
     for case in CASES {
@@ -785,13 +793,20 @@ fn lasso_recovery_and_view_successors_follow_tlc() {
         for backend in ["interp", "jit", "rustc", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{} on {backend}", case.name);
-            let Some(want) = case.answer.as_ref() else {
+            // every case uses ToString, PrintT, TLCSet, TLCGet, ALIAS, or POSTCONDITION,
+            // which compiled searches decline while AUTO_COLD answers on tier 0
+            let Some(want) = case
+                .answer
+                .as_ref()
+                .filter(|_| !matches!(backend, "jit" | "rustc"))
+            else {
                 super::tableau_constants::refused(code, &v, &at);
                 continue;
             };
             assert_eq!(code, Some(want.exit), "{at}: {v}");
-            assert_eq!(v["stats"]["generated"], want.counts.0, "{at}: {v}");
-            assert_eq!(v["stats"]["distinct"], want.counts.1, "{at}: {v}");
+            let bfs = totals(&v);
+            assert_eq!(bfs["generated"], want.counts.0, "{at}: {v}");
+            assert_eq!(bfs["distinct"], want.counts.1, "{at}: {v}");
             assert_eq!(v["prints"], json!(want.prints), "{at}: {v}");
             let states: Value = serde_json::from_str(want.states).unwrap();
             assert_eq!(json!(shown(&v)), states, "{at}: {v}");
