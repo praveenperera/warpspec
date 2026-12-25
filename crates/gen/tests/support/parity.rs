@@ -12,8 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use warpspec_cranelift::bfs::{self, Stop as FirstStop};
-use warpspec_cranelift::{Arena, CompiledModel, Hosts, StateBuf, TracedModel};
+use warpspec_abi::wire::claim::UnkeyedInit;
+use warpspec_abi::{
+    FaultCause, FaultKind, FaultStage, InvFailureKind, RaisedKind, decode_inv_code,
+};
+use warpspec_cranelift::bfs::{self, Model as BfsModel, Stop as FirstStop};
+use warpspec_cranelift::{Arena, CompiledModel, FirstFailure, Hosts, StateBuf, TracedModel};
 use warpspec_gen::pipeline::control::{CompileControl, ControlledError};
 use warpspec_gen::pipeline::core_ir::verify_core;
 use warpspec_gen::pipeline::lower::{LowerError, lower_raw};
@@ -21,19 +25,21 @@ use warpspec_gen::pipeline::passes::{analyze, finish, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    DeclineReason, EffectGrant, TrapReason,
+    DeclineReason, EffectGrant, LayoutPlan, TrapReason,
 };
 use warpspec_interp::{
-    InitStep, InitTotals, InvariantErrorAt, Limits, Options, Report, RunConfig, StartupOutcome,
-    StartupSnapshot, Stop, Verdict, startup,
+    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Options, Pruner, Report, RunConfig,
+    StartupOutcome, StartupSnapshot, Stop, Verdict, startup,
 };
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{ArenaFn, HostFn, Int, Ty};
 use warpspec_lir::meta::Liveness;
+use warpspec_lir::traced::TRACE_FAULT_FN;
 use warpspec_lir::{Dialect, RunnerSource, VerifiedModule, emit_runner};
 use warpspec_sema::IntegerPolicy;
 use warpspec_sema::hir::IdSpace;
 use warpspec_sema::startup::CompilerInput;
+use warpspec_value::TlcException;
 
 /// The CPU verdict request every case compiles for, with the checker's runtime granted
 pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
@@ -293,8 +299,9 @@ impl Case {
         model.outcome(reference)
     }
 
-    /// Runs the check on the reference interpreter and compiles its startup
-    pub fn run(&self) -> Ran {
+    /// Runs the check on the reference interpreter and compiles its startup, returning the raw
+    /// interpreter verdict alongside [`Ran`]
+    pub fn run_with_verdict(&self) -> (Ran, Option<Verdict>) {
         let started = startup(
             &self.spec,
             &self.cfg,
@@ -303,12 +310,13 @@ impl Case {
                 let ready = match outcome {
                     StartupOutcome::Ready(ready) => ready,
                     StartupOutcome::Settled(report) => {
+                        let verdict = report.verdict.clone();
                         let settled = Reference {
                             end: End::from(&report.verdict),
                             counts: None,
                             prints: report.prints.into_values(),
                         };
-                        return Ok((settled, None));
+                        return Ok((settled, Some(verdict), None));
                     }
                 };
                 let snapshot = ready.snapshot().map(Arc::clone).ok();
@@ -316,16 +324,23 @@ impl Case {
                     .search()
                     .and_then(|(searched, exit)| searched.finish(exit))
                     .map(|r| r.report);
-                Ok((Reference::from(report), snapshot))
+                let verdict = report.as_ref().ok().map(|r| r.verdict.clone());
+                Ok((Reference::from(report), verdict, snapshot))
             },
         );
-        let (reference, snapshot) =
-            started.unwrap_or_else(|stop| (Reference::from(Err(stop)), None));
-        Ran {
+        let (reference, verdict, snapshot) =
+            started.unwrap_or_else(|stop| (Reference::from(Err(stop)), None, None));
+        let ran = Ran {
             name: self.name.clone(),
             reference,
             compiled: snapshot.map(|s| compile(&self.name, &s, self.compile)),
-        }
+        };
+        (ran, verdict)
+    }
+
+    /// Runs the check on the reference interpreter and compiles its startup
+    pub fn run(&self) -> Ran {
+        self.run_with_verdict().0
     }
 
     /// The reference answer `end` with `counts`, and a compiled model that agrees with it
@@ -509,6 +524,15 @@ pub struct Ran {
     pub reference: Reference,
     /// None when startup settled or refused the check
     pub compiled: Option<Result<Compiled, Decline>>,
+}
+
+/// Result of compiling and verifying a model under `misguess` wrong hints
+#[derive(Debug)]
+pub struct MisguessRun {
+    pub outcome: Outcome,
+    /// Whether the mutated hints produced a different [`LayoutPlan`] (state or `VIEW` schema)
+    /// than the baseline compile
+    pub changed_layout: bool,
 }
 
 /// How a compiled run compares with the reference
@@ -704,12 +728,18 @@ impl Compiled {
                 Some(FirstStop::Encoding) => End::NextError,
                 // TLC checks a successor before the CONSTRAINT prunes it, and names the same check
                 Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
-                    let k = code & !(m.meta.inv_eval_error | m.meta.inv_overflow);
-                    let failed = m.meta.invariant_names[k as usize - 1].clone();
-                    if code & (m.meta.inv_eval_error | m.meta.inv_overflow) != 0 {
-                        End::InvariantError(failed)
-                    } else {
-                        End::Violated(failed)
+                    let decoded = decode_inv_code(code)
+                        .unwrap_or_else(|| panic!("{name}: invalid invariant code {code:#x}"));
+                    let failed = m.meta.invariant_names[decoded.index].clone();
+                    match decoded.kind {
+                        InvFailureKind::Violated => End::Violated(failed),
+                        InvFailureKind::EvalError => End::InvariantError(failed),
+                        InvFailureKind::Overflow => {
+                            panic!(
+                                "{name}: invariant `{failed}` stopped without an answer (code={code:#x}, trap={:?})",
+                                decoded.trap
+                            );
+                        }
                     }
                 }
             };
@@ -726,6 +756,64 @@ impl Compiled {
                 );
             }
         }
+    }
+
+    /// Recompiles this check's frozen startup snapshot with wrong hints `seed` and checks
+    /// raw LIR, optimized LIR, LIR interpreter, Cranelift, counts, and error classes, also
+    /// reporting whether the mutated hints changed the compiled [`LayoutPlan`]
+    pub fn misguessed_strict(
+        &self,
+        reference: &Reference,
+        verdict: Option<&Verdict>,
+        seed: u64,
+    ) -> MisguessRun {
+        misguessed_from_snapshot(
+            &self.name,
+            &self.snapshot,
+            self.options,
+            self.package.plan(),
+            reference,
+            verdict,
+            seed,
+        )
+    }
+
+    /// How the model compares with `reference` and `verdict`, checking raw LIR, optimized LIR,
+    /// LIR interpreter, Cranelift, exact counts, and fault error classes (core eval vs standard
+    /// module vs pruning stage vs init VIEW)
+    pub fn strict_outcome(&self, reference: &Reference, verdict: Option<&Verdict>) -> Outcome {
+        let short = reference
+            .counts
+            .is_none_or(|(n, ..)| n <= STATE_LIMIT as u64);
+        let mut any_stopped = false;
+        let mut raw_steps: Option<Vec<Step>> = None;
+        for (stage, m) in [("raw", &self.raw), ("opt", self.lir())] {
+            let (outcome, walked) =
+                check_module_strict(&self.name, stage, m, reference, verdict, short);
+            match outcome {
+                Outcome::Agrees => {
+                    if let Some(walked) = walked {
+                        if let Some(prev) = &raw_steps {
+                            if prev != &walked {
+                                return Outcome::Wrong(format!(
+                                    "{}: raw vs opt LIR walk diverged",
+                                    self.name
+                                ));
+                            }
+                        } else {
+                            raw_steps = Some(walked);
+                        }
+                    }
+                }
+                Outcome::Stopped => any_stopped = true,
+                Outcome::Declined(d) => return Outcome::Declined(d),
+                Outcome::Wrong(why) => return Outcome::Wrong(why),
+            }
+        }
+        if any_stopped {
+            return Outcome::Stopped;
+        }
+        Outcome::Agrees
     }
 
     /// How the model compares with `reference`. The engines are compared state by state only
@@ -1345,6 +1433,505 @@ fn main() {{
         assert_eq!(a, b, "{}: distinct, generated, failed, overflow", c.name);
     }
     assert_eq!(found.lines().count(), models.len());
+}
+
+fn misguessed_from_snapshot(
+    name: &str,
+    snapshot: &Arc<StartupSnapshot>,
+    options: CompileOptions,
+    baseline_plan: &LayoutPlan,
+    reference: &Reference,
+    verdict: Option<&Verdict>,
+    seed: u64,
+) -> MisguessRun {
+    let input = compiler_input(name, snapshot);
+    let facts = analyze(&input, options).expect("an analysis");
+    let package = match finish(facts.misguess(seed)) {
+        Ok(package) => package,
+        Err(LowerError::Declined(why)) => {
+            return MisguessRun {
+                outcome: Outcome::Declined(Decline::from(&why)),
+                changed_layout: false,
+            };
+        }
+        Err(other) => {
+            return MisguessRun {
+                outcome: Outcome::Wrong(format!("{other}")),
+                changed_layout: false,
+            };
+        }
+    };
+    let changed_layout = package.plan() != baseline_plan;
+    let raw = match analyze(&input, options)
+        .map_err(|e| format!("analyze: {e}"))
+        .and_then(|f| infer_schema(f.misguess(seed)).map_err(|e| format!("infer_schema: {e}")))
+        .and_then(|l| specialize(l).map_err(|e| format!("specialize: {e}")))
+        .and_then(|c| verify_core(c).map_err(|e| format!("verify_core: {e}")))
+        .and_then(|c| lower_raw(&c).map_err(|e| format!("lower_raw: {e}")))
+        .and_then(|(artifact, _)| match artifact {
+            CompiledArtifact::Verdict(m) => Ok(m),
+            CompiledArtifact::Probe(_) => Err("lower_raw returned a Probe artifact".into()),
+        }) {
+        Ok(raw) => raw,
+        Err(why) => {
+            return MisguessRun {
+                outcome: Outcome::Wrong(format!(
+                    "{name} (seed={seed}): raw compilation failed after finish() succeeded: {why}"
+                )),
+                changed_layout,
+            };
+        }
+    };
+    let model = Compiled {
+        name: name.into(),
+        raw,
+        package,
+        snapshot: Arc::clone(snapshot),
+        options,
+    };
+    MisguessRun {
+        outcome: model.strict_outcome(reference, verdict),
+        changed_layout,
+    }
+}
+
+/// Records the last expanded state while delegating [`BfsModel`] to a [`CompiledModel`]
+struct RecordingModel<'a> {
+    inner: &'a CompiledModel,
+    last_overflow: RefCell<Option<Vec<u64>>>,
+}
+
+impl BfsModel for RecordingModel<'_> {
+    fn words(&self) -> usize {
+        self.inner.words()
+    }
+    fn init(&self) -> &[u64] {
+        self.inner.init()
+    }
+    fn init_generated(&self) -> u64 {
+        self.inner.init_generated()
+    }
+    fn check_deadlock(&self) -> bool {
+        self.inner.check_deadlock()
+    }
+    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+        let n = self.inner.successors(s, out);
+        if out.overflowed() {
+            *self.last_overflow.borrow_mut() = Some(s.to_vec());
+        }
+        n
+    }
+    fn invariants_hold(&self, s: &[u64]) -> u32 {
+        self.inner.invariants_hold(s)
+    }
+    fn fingerprint(&self, s: &[u64]) -> u64 {
+        self.inner.fingerprint(s)
+    }
+    fn init_pruned(&self) -> &[u32] {
+        self.inner.init_pruned()
+    }
+    fn init_at(&self) -> &[u32] {
+        self.inner.init_at()
+    }
+}
+
+/// Walks `m` on the LIR interpreter against `hosts`, reusing the caller's arena
+fn walk_interp_with(m: &VerifiedModule, hosts: &Hosts, limit: usize) -> Vec<Step> {
+    let it = Interp::new(m)
+        .expect("an interpretable module")
+        .with_stack_budget(1 << 20);
+    let call = |name: &str, s: &[u64], sink: &mut Collect| {
+        it.call(name, &mut [words(s)], Some(sink))
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .bits()
+            .expect("a scalar")
+    };
+    expand(m, limit, |s| {
+        let mut sink = Collect::new(hosts);
+        let fingerprint = (
+            call("fingerprint", s, &mut sink) as u64,
+            call("fingerprint_hi", s, &mut sink) as u64,
+        );
+        let invariants = call("invariants_hold", s, &mut sink) as u32;
+        let returned = call("successors", s, &mut sink) as u32;
+        Step {
+            state: s.to_vec(),
+            fingerprint,
+            invariants,
+            returned,
+            generated: sink.generated,
+            overflow: sink.overflow,
+            kept: sink.kept,
+            pruned: sink.pruned,
+        }
+    })
+}
+
+/// Walks `m` on an already-compiled Cranelift [`CompiledModel`], checking `traced_successors`
+/// replay parity on states where trace walks apply
+fn walk_cranelift_with(
+    m: &VerifiedModule,
+    hosts: &Hosts,
+    jit: &CompiledModel,
+    limit: usize,
+) -> Vec<Step> {
+    let traced = (!m.meta.runtime && m.intern.is_none())
+        .then(|| TracedModel::compile_with(m, hosts).expect("the trace walks compile"));
+    expand(m, limit, |s| {
+        let mut buf = StateBuf::new(jit.words());
+        let fingerprint = (
+            jit.fingerprint(s),
+            jit.fingerprint_hi(s)
+                .expect("a verdict module keys states twice"),
+        );
+        let invariants = jit.invariants_hold(s);
+        let returned = jit.successors(s, &mut buf);
+        let kept: Vec<Vec<u64>> = buf.states().map(<[_]>::to_vec).collect();
+        // a failed check on a pruned successor ends the search there, and so does a state
+        // that fails an invariant, whose successors may leave the range the invariant gives
+        // a variable, so a trace walks neither
+        if let Some(traced) = &traced
+            && invariants == 0
+            && buf.pruned().is_empty()
+        {
+            if buf.overflow_count() == 0 {
+                let mut edges = Vec::new();
+                traced.traced_successors(s, &mut |_, t| edges.push(t.to_vec()));
+                assert_eq!(
+                    edges, kept,
+                    "the trace walk replays the search's successors"
+                );
+            } else {
+                // `traced_successors` uses `TraceWalk::Builds` and walks past `Event::Overflow`
+                // to later slots, while `successors` stops at the first overflow; confirm the
+                // trace walk agrees that this state overflows
+                assert!(
+                    matches!(
+                        traced.first_failure(s, None),
+                        Some(FirstFailure::Overflow { .. })
+                    ),
+                    "the trace walk replays the search's overflow"
+                );
+            }
+        }
+        Step {
+            state: s.to_vec(),
+            fingerprint,
+            invariants,
+            returned,
+            generated: buf.generated_count(),
+            overflow: buf.overflow_count(),
+            kept,
+            pruned: buf.pruned().iter().map(|p| p.code).collect(),
+        }
+    })
+}
+
+/// Verifies one compiled LIR module against the reference interpreter's verdict, error class,
+/// and `(distinct, generated, depth)` counts, and (when `walk_engines` is true) compares the LIR
+/// interpreter against the already-compiled Cranelift model step by step
+fn check_module_strict(
+    name: &str,
+    stage: &str,
+    m: &VerifiedModule,
+    reference: &Reference,
+    verdict: Option<&Verdict>,
+    walk_engines: bool,
+) -> (Outcome, Option<Vec<Step>>) {
+    let check = std::panic::AssertUnwindSafe(|| {
+        with_runtime(m, |hosts| {
+            let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
+            let outcome = verify_compiled_bfs(name, stage, m, hosts, &jit, reference, verdict);
+            if !matches!(outcome, Outcome::Agrees) || !walk_engines || m.meta.runtime {
+                return (outcome, None);
+            }
+            let jit_steps = walk_cranelift_with(m, hosts, &jit, STATE_LIMIT);
+            let interp_steps = walk_interp_with(m, hosts, STATE_LIMIT);
+            if jit_steps != interp_steps {
+                return (
+                    Outcome::Wrong(format!(
+                        "{name} ({stage}): LIR interp vs Cranelift step mismatch"
+                    )),
+                    None,
+                );
+            }
+            (Outcome::Agrees, Some(jit_steps))
+        })
+        .0
+    });
+    match std::panic::catch_unwind(check) {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("panicked");
+            (
+                Outcome::Wrong(format!("{name} ({stage}): panicked: {msg}")),
+                None,
+            )
+        }
+    }
+}
+
+fn verify_compiled_bfs(
+    name: &str,
+    stage: &str,
+    m: &VerifiedModule,
+    hosts: &Hosts,
+    jit: &CompiledModel,
+    reference: &Reference,
+    verdict: Option<&Verdict>,
+) -> Outcome {
+    if let Some(counts) = init_view_stop(m, jit) {
+        if reference.end != End::InitError {
+            return Outcome::Wrong(format!(
+                "{name} ({stage}): init VIEW error, reference gave {:?}",
+                reference.end
+            ));
+        }
+        if reference.counts != Some(counts) {
+            return Outcome::Wrong(format!(
+                "{name} ({stage}): init VIEW counts {counts:?}, reference gave {:?}",
+                reference.counts
+            ));
+        }
+        if let Some(Verdict::InitError { message, .. }) = verdict
+            && let Some(UnkeyedInit::View { fault, .. }) = m
+                .meta
+                .unkeyed_init
+                .iter()
+                .find(|u| matches!(u, UnkeyedInit::View { .. }))
+            && let Some(exc) = message.exception()
+        {
+            let matches_class = match exc {
+                TlcException::Eval => {
+                    matches!(fault.raised, RaisedKind::Module | RaisedKind::Assert)
+                }
+                TlcException::Runtime | TlcException::Fingerprint => {
+                    matches!(fault.raised, RaisedKind::Core | RaisedKind::Undefined)
+                }
+            };
+            if !matches_class {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): init VIEW error class {:?} != reference {exc:?}",
+                    fault.raised
+                ));
+            }
+        }
+        return Outcome::Agrees;
+    }
+
+    let recording = RecordingModel {
+        inner: jit,
+        last_overflow: RefCell::new(None),
+    };
+    let found = bfs::search(&recording);
+    if hosts
+        .arena
+        .as_ref()
+        .is_some_and(|a| a.unanswered().is_some())
+    {
+        return Outcome::Stopped;
+    }
+
+    match found.stop {
+        None => {
+            if reference.end != End::Pass {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): compiled Pass, reference gave {:?}",
+                    reference.end
+                ));
+            }
+            let got = (found.distinct, found.generated, found.depth);
+            if reference.counts != Some(got) {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): Pass counts {got:?} != reference {:?}",
+                    reference.counts
+                ));
+            }
+            Outcome::Agrees
+        }
+        Some(FirstStop::Deadlock) => {
+            if reference.end != End::Deadlock {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): compiled Deadlock, reference gave {:?}",
+                    reference.end
+                ));
+            }
+            if let Some((d, g, depth)) = reference.counts {
+                let got = (found.distinct, found.generated, found.depth);
+                let want = (d, g, depth.max(1));
+                if got != want {
+                    return Outcome::Wrong(format!(
+                        "{name} ({stage}): Deadlock counts {got:?} != reference {want:?}"
+                    ));
+                }
+            }
+            Outcome::Agrees
+        }
+        Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
+            let Some(decoded) = decode_inv_code(code) else {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): invalid invariant code {code:#x}"
+                ));
+            };
+            let failed = m.meta.invariant_names[decoded.index].clone();
+            let end = match decoded.kind {
+                InvFailureKind::Overflow => return Outcome::Stopped,
+                InvFailureKind::EvalError => End::InvariantError(failed),
+                InvFailureKind::Violated => End::Violated(failed),
+            };
+            if end != reference.end {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): compiled {end:?} != reference {:?}",
+                    reference.end
+                ));
+            }
+            if let Some((d, g, depth)) = reference.counts {
+                let got = (found.distinct, found.generated, found.depth);
+                let want = (d, g, depth.max(1));
+                if got != want {
+                    return Outcome::Wrong(format!(
+                        "{name} ({stage}): {end:?} counts {got:?} != reference {want:?}"
+                    ));
+                }
+            }
+            Outcome::Agrees
+        }
+        Some(FirstStop::Encoding) => {
+            let Some(failing_state) = recording.last_overflow.into_inner() else {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): Encoding stop without recorded failing state"
+                ));
+            };
+            let traced = TracedModel::compile_with(m, hosts)
+                .expect("TracedModel compiles for verdict module");
+            let Some(FirstFailure::Overflow {
+                slot,
+                fault,
+                site,
+                it,
+            }) = traced.first_failure(&failing_state, None)
+            else {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): Encoding stop without traced Overflow failure"
+                ));
+            };
+
+            if site == warpspec_abi::INCOMPLETE_SITE && fault == FaultKind::EncodingLimit {
+                if !matches!(
+                    verdict,
+                    Some(Verdict::NextError {
+                        cause: NextCause::Incomplete,
+                        ..
+                    })
+                ) {
+                    return Outcome::Wrong(format!(
+                        "{name} ({stage}): compiled Incomplete != reference {verdict:?}"
+                    ));
+                }
+                if let Some((d, g, depth)) = reference.counts {
+                    let got = (found.distinct, found.generated + 1, found.depth);
+                    let want = (d, g, depth.max(1));
+                    if got != want {
+                        return Outcome::Wrong(format!(
+                            "{name} ({stage}): Incomplete counts {got:?} != reference {want:?}"
+                        ));
+                    }
+                }
+                return Outcome::Agrees;
+            }
+
+            if matches!(
+                fault.cause(),
+                FaultCause::EncodingLimit | FaultCause::Trap(_) | FaultCause::UnknownError
+            ) {
+                return Outcome::Stopped;
+            }
+
+            // confirm the LIR interpreter's trace_fault matches Cranelift's fault code
+            if m.func(TRACE_FAULT_FN).is_some()
+                && let Some(shape) = m.shape()
+            {
+                let mut cursor = it.clone();
+                cursor.resize(shape.famw as usize, 0);
+                let lir_interp = Interp::new(m)
+                    .expect("an interpretable module")
+                    .with_stack_budget(1 << 20);
+                let mut sink = Collect::new(hosts);
+                let got_code = lir_interp
+                    .call(
+                        TRACE_FAULT_FN,
+                        &mut [
+                            words(&failing_state),
+                            Value::int(Int::U32, i128::from(slot)),
+                            words(&cursor),
+                        ],
+                        Some(&mut sink),
+                    )
+                    .expect("trace_fault runs on LIR interp")
+                    .bits()
+                    .expect("scalar fault code") as u32;
+                if got_code != fault.to_code() {
+                    return Outcome::Wrong(format!(
+                        "{name} ({stage}): LIR interp trace_fault {got_code} != Cranelift {}",
+                        fault.to_code()
+                    ));
+                }
+            }
+
+            let Some(Verdict::NextError { cause, .. }) = verdict else {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): compiled NextError({fault:?}) != reference {:?}",
+                    reference.end
+                ));
+            };
+
+            let compiled_raised = match fault.raised().expect("TLC fault has raised class") {
+                RaisedKind::Undefined => RaisedKind::Core,
+                other => other,
+            };
+            let ref_raised = cause.raised();
+            if compiled_raised != ref_raised {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): fault class {compiled_raised:?} ({fault:?}) != reference {ref_raised:?} ({cause:?})"
+                ));
+            }
+
+            let ref_stage = match cause.pruner() {
+                None => FaultStage::Next,
+                Some(Pruner::Constraint) => FaultStage::Constraint,
+                Some(Pruner::ActionConstraint) => FaultStage::ActionConstraint,
+            };
+            if fault.stage() != ref_stage {
+                return Outcome::Wrong(format!(
+                    "{name} ({stage}): fault stage {:?} != reference {ref_stage:?} ({cause:?})",
+                    fault.stage()
+                ));
+            }
+
+            let counted = matches!(
+                site,
+                warpspec_abi::INCOMPLETE_SITE | warpspec_abi::GENERATED_SITE
+            ) || (fault.stage().is_pruning() && fault.raised().is_some());
+            if let Some((d, g, depth)) = reference.counts {
+                let got = (
+                    found.distinct,
+                    found.generated + u64::from(counted),
+                    found.depth,
+                );
+                let want = (d, g, depth.max(1));
+                if got != want {
+                    return Outcome::Wrong(format!(
+                        "{name} ({stage}): NextError counts {got:?} != reference {want:?} (fault={fault:?}, site={site})"
+                    ));
+                }
+            }
+            Outcome::Agrees
+        }
+    }
 }
 
 /// Runs `test` on a stack of the size the checker's own thread compiles on
