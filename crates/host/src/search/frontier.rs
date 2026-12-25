@@ -15,7 +15,7 @@ use warpspec_store::spill::{Config, Pages};
 use crate::generated::Spec;
 
 /// States a block holds at most: the piece of work a worker takes
-const BLOCK: usize = 256;
+pub(crate) const BLOCK: usize = 256;
 /// Rows between two counts a search notes as it goes, at least a block, so that a block holds
 /// one of them at most
 pub(crate) const SPACING: usize = 256;
@@ -56,15 +56,20 @@ impl Packed {
         }
     }
 
-    fn append(&mut self, blocks: Vec<Block>) {
+    fn append(&mut self, blocks: Vec<Block>) -> Result<()> {
         self.end_block();
         for block in blocks {
+            ensure!(block.n as usize <= BLOCK, "packed frontier block of {} states exceeds {BLOCK}", block.n);
+            if block.n == 0 {
+                continue;
+            }
             self.first.push(self.ended);
             self.ended += block.n as usize;
             self.packer.bytes = self.packer.bytes.saturating_add(block.bytes());
             self.packer.blocks.push(block);
         }
         self.len = self.ended;
+        Ok(())
     }
 
     /// The finished block that holds state `id`, None for the one being filled
@@ -142,10 +147,7 @@ impl<P: Spec> Discovered<P> {
     /// Appends blocks workers packed, in order
     pub(crate) fn append(&mut self, blocks: Vec<Block>) -> Result<()> {
         let pages = match &mut self.kept {
-            Kept::Packed(packed) => {
-                packed.append(blocks);
-                return Ok(());
-            }
+            Kept::Packed(packed) => return packed.append(blocks),
             Kept::Paged(pages) => pages,
         };
         let mut state = vec![0; P::W];
@@ -235,5 +237,37 @@ impl<P: Spec> Discovered<P> {
     /// Discoveries `ids` in order
     pub(crate) fn range(&self, ids: Range<usize>) -> impl Iterator<Item = Result<P::St>> + '_ {
         ids.map(|id| self.get(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_append_rejects_blocks_larger_than_block_limit() {
+        let mut packer = Packer::new(1);
+        for i in 0..=BLOCK as u64 {
+            packer.push(&[i]);
+        }
+        packer.seal();
+        let oversized = std::mem::take(&mut packer.blocks);
+        assert_eq!(oversized.len(), 1);
+        assert_eq!(oversized[0].n as usize, BLOCK + 1);
+
+        let mut packed = Packed::new(1);
+        let err = packed.append(oversized).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err:#}");
+
+        let mut exact = Packer::new(1);
+        for i in 0..BLOCK as u64 {
+            exact.push(&[i]);
+        }
+        exact.seal();
+        let blocks = std::mem::take(&mut exact.blocks);
+        assert_eq!(blocks.len(), 1);
+        packed.append(blocks).unwrap();
+        assert_eq!(packed.len, BLOCK);
+        assert_eq!(packed.block(0), 0..BLOCK);
     }
 }

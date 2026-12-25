@@ -28,6 +28,7 @@ use warpspec_abi::wire::{LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
 pub(crate) use route::RouteRefusal;
+pub(crate) use row::EncodingOrigin;
 pub(crate) use span::Sizes;
 pub(crate) use visited::{Numbering, Visited};
 
@@ -50,8 +51,20 @@ pub(crate) struct Discoveries<P: Spec> {
     pub(crate) liveness: Option<LivenessStats>,
     /// The search's checkpoints: those the caller opened, else those of the request's claim
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
+    /// What left the compiled encoding when the search ended with `Stop::Encoding`
+    pub(crate) encoding: Option<EncodingOrigin>,
     pub(crate) tally: Tally,
     states: Discovered<P>,
+}
+
+/// Whether Init's passing pruned states must appear in the claim history
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitEvidence {
+    /// Every Init occurrence must be carried in the claim
+    Strict,
+    /// Passing pruned initial states omitted from the model's tables may be represented as
+    /// pruned placeholders, for runners that do not emit a claim history
+    AllowOmittedPruned,
 }
 
 /// What a breadth-first search counts beside TLC's totals
@@ -104,7 +117,14 @@ impl Properties {
 
 impl<P: Spec> Discoveries<P> {
     pub(crate) fn new(storage: &Storage) -> Result<Self> {
-        Ok(Self { states: Discovered::new(storage.state_spill().as_ref())?, index: None, liveness: None, checkpoint: None, tally: Tally::default() })
+        Ok(Self {
+            states: Discovered::new(storage.state_spill().as_ref())?,
+            index: None,
+            liveness: None,
+            checkpoint: None,
+            encoding: None,
+            tally: Tally::default(),
+        })
     }
 
     pub(crate) fn into_words(self) -> Result<Vec<Vec<u64>>> {
@@ -136,17 +156,20 @@ fn is_walk(request: &Request) -> bool {
 /// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
 /// depends on the workers `storage` asks for
 pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
-    run_sized(seen, request, storage, Properties::Checked, None)
+    run_sized(seen, request, storage, Properties::Checked, InitEvidence::Strict, None)
 }
 
-/// [`run`] checking `properties`, with the spans of a parallel search sized as `sizes` says
+/// [`run`] checking `properties`, with Init evidence as `evidence` asks and the spans of a
+/// parallel search sized as `sizes` says
 pub(crate) fn run_sized<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &Request,
     storage: &Storage,
     properties: Properties,
+    evidence: InitEvidence,
     sizes: Option<Sizes>,
 ) -> Result<SearchExit> {
+    seen.encoding = None;
     let route = Route::of::<P>(request, storage);
     let numbering =
         if request.liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
@@ -154,17 +177,19 @@ pub(crate) fn run_sized<P: Spec>(
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
     };
-    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), route, sizes)?;
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes)?;
     seen.index = Some(table.summary());
     Ok(exit)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin<P: Spec>(
     seen: &mut Discoveries<P>,
     table: &mut Visited,
     request: &Request,
     storage: &Storage,
     checked: &'static LiveMeta,
+    evidence: InitEvidence,
     route: Option<Route>,
     sizes: Option<Sizes>,
 ) -> Result<SearchExit> {
@@ -214,7 +239,7 @@ fn begin<P: Spec>(
         bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
     };
     let mut history = History { roots: vec![], rows: vec![] };
-    if let Some(exit) = init::admit(seen, table, request, &mut rows, live.as_mut(), &mut history.roots)? {
+    if let Some(exit) = init::admit(seen, table, request, evidence, &mut rows, live.as_mut(), &mut history.roots)? {
         return Ok(exit);
     }
     if meta.runtime.is_some() {
@@ -241,7 +266,8 @@ fn begin<P: Spec>(
     let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == history.roots.len() as u64) else {
         return Ok(refusal("missing search evidence after Init", progress));
     };
-    seen.tally = Tally { roots: seen.states.len() as u64, kept: meta.init_generated, widest: seen.states.len() as u64 };
+    let kept_roots = history.roots.iter().filter(|c| c.admission.kept()).count() as u64;
+    seen.tally = Tally { roots: seen.states.len() as u64, kept: kept_roots, widest: seen.states.len() as u64 };
     let prefix = InitPrefix { emitted: meta.init_generated, inserted: seen.states.len() as u64 };
     let workers = match route {
         Route::Parallel(_) | Route::Ordered { ahead: Some(_), .. } => storage.workers.unwrap_or(NonZeroUsize::MIN),

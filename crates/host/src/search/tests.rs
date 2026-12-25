@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use warpspec_abi::wire::claim::{BfsExit, Encoding, ExecutionId, Request, Search, SearchExit, StartupId};
 
-use super::{Discoveries, Properties, Sizes, run_sized};
+use super::{Discoveries, InitEvidence, Properties, Sizes, run_sized};
 use crate::generated::{BuildOutcome, GenSink, Models, OrderedWalk, Registry, Spec, WithModel};
 use crate::{BucketCount, Storage, StorageTable as Table};
 
@@ -57,7 +57,7 @@ impl WithModel for Ask<'_> {
             search: self.search,
         };
         let mut seen = Discoveries::<P>::new(self.storage).unwrap();
-        let exit = run_sized(&mut seen, &request, self.storage, Properties::Checked, self.sizes).map_err(|e| e.to_string());
+        let exit = run_sized(&mut seen, &request, self.storage, Properties::Checked, InitEvidence::Strict, self.sizes).map_err(|e| e.to_string());
         Answer { exit, states: seen.into_words().unwrap() }
     }
 }

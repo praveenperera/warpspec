@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use super::CheckMode;
 use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal};
 use crate::search::pool::Pool;
-use crate::search::row::{RowStop, failed_build, invariant_check, pruned_failure, violations};
+use crate::search::row::{EncodingOrigin, RowStop, failed_build, invariant_check, pruned_failure, violations};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::WalkStats;
@@ -169,7 +169,7 @@ fn behavior<P: Spec>(
                     BuildOutcome::Failed { fault, site } => {
                         Some(failed_build(fault, site, c.step.occurrence))
                     }
-                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE)),
+                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next)),
                 };
                 if let Some(stop) = stop {
                     let end = match stop {
@@ -177,7 +177,7 @@ fn behavior<P: Spec>(
                             predicate: Predicate::EncodingOverflow {},
                             ..
                         }))
-                        | RowStop::Encoding(_) => {
+                        | RowStop::Encoding { .. } => {
                             End::Declined("walk exceeds the compiled encoding")
                         }
                         // the replay of a walk supplies no class

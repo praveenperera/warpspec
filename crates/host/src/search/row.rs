@@ -125,13 +125,22 @@ pub(crate) fn invariant_check(
 
 pub(crate) const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
 
+/// Which part of the model left the compiled encoding
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncodingOrigin {
+    /// Generating or building a successor in Next
+    Next,
+    /// Evaluating a PROPERTY predicate or temporal atom
+    Property,
+}
+
 /// What stops a claim's expansion row at an ordered build
 pub(crate) enum RowStop {
     Storage(IndexStop),
     /// A failure the claim states as TLC's answer
     Fault(ExpansionFault),
-    /// A value outside the state encoding, at its site
-    Encoding(std::num::NonZeroU64),
+    /// A value outside the state encoding, at its site and stage
+    Encoding { site: std::num::NonZeroU64, origin: EncodingOrigin },
     /// A new kept successor whose invariant left the encoding in a continued search, which
     /// has no exit that ends at it
     Unchecked,
@@ -142,8 +151,9 @@ pub(crate) enum RowStop {
 }
 
 impl RowStop {
-    pub(crate) fn encoding(site: u64) -> Self {
-        std::num::NonZeroU64::new(site).map_or(Self::Damaged("invalid encoding site"), Self::Encoding)
+    pub(crate) fn encoding(site: u64, origin: EncodingOrigin) -> Self {
+        std::num::NonZeroU64::new(site)
+            .map_or(Self::Damaged("invalid encoding site"), |site| Self::Encoding { site, origin })
     }
 }
 
@@ -179,7 +189,7 @@ pub(crate) fn failed_step<P: Spec>(
         ActionFail::Violated(k) => (k, Predicate::Violated {}),
         ActionFail::Error(k) => match raised_predicate(fault()) {
             Ok(Some(p)) => (k, p),
-            Ok(None) => return RowStop::encoding(warpspec_abi::NO_SITE),
+            Ok(None) => return RowStop::encoding(warpspec_abi::NO_SITE, EncodingOrigin::Property),
             Err(why) => return RowStop::Refusal(why),
         },
     };
@@ -209,7 +219,7 @@ pub(crate) fn initial_property<P: Spec>(
             };
             match raised_predicate(Fault::from_code(P::atom_fault(state, state, code - 1))) {
                 Ok(Some(p)) => (k, p),
-                Ok(None) => return Err(RowStop::encoding(warpspec_abi::NO_SITE)),
+                Ok(None) => return Err(RowStop::encoding(warpspec_abi::NO_SITE, EncodingOrigin::Property)),
                 Err(why) => return Err(RowStop::Refusal(why)),
             }
         }
@@ -227,7 +237,7 @@ pub(crate) fn raised_atom<P: Spec>(
         .ok_or(RowStop::Damaged("missing temporal atom"))?;
     match raised_predicate(raised.fault::<P>()) {
         Ok(Some(Predicate::Raised { fault })) => Ok((which, fault)),
-        Ok(None) => Err(RowStop::encoding(warpspec_abi::NO_SITE)),
+        Ok(None) => Err(RowStop::encoding(warpspec_abi::NO_SITE, EncodingOrigin::Property)),
         Ok(Some(_)) => Err(RowStop::Damaged("invalid temporal atom fault")),
         Err(why) => Err(RowStop::Refusal(why)),
     }
@@ -241,7 +251,7 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         return RowStop::Damaged("invalid pruned check code");
     };
     let code = match check {
-        PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE),
+        PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE, EncodingOrigin::Next),
         PrunedCheck::Property { index, error } => {
             let fail = if error.is_some() { ActionFail::Error(index) } else { ActionFail::Violated(index) };
             return failed_step::<P>(fail, Fate::Pruned, || error.map(pruned_fault));
@@ -281,7 +291,7 @@ pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> Row
     let classified = classify_site(site);
     match (kind.raised(), classified) {
         (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
-        (None, SiteRef::Table(_) | SiteRef::None) => RowStop::encoding(site),
+        (None, SiteRef::Table(_) | SiteRef::None) => RowStop::encoding(site, EncodingOrigin::Next),
         (
             None,
             SiteRef::EvalError
@@ -608,7 +618,7 @@ pub(super) fn ordered_row<P: Spec>(
                 true
             }
             BuildOutcome::Fork => {
-                stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE));
+                stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next));
                 true
             }
         }

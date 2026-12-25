@@ -28,7 +28,7 @@ use crate::generated::{
 };
 use crate::init_order::{Gate, stop_first};
 use crate::liveness::LiveSpill;
-use crate::search::{self, Discoveries, Properties, Tally};
+use crate::search::{self, Discoveries, EncodingOrigin, InitEvidence, Properties, Tally};
 use crate::spill::{SpillArgs, parse_bytes};
 use crate::trace::PrunedChecks;
 use crate::{HostStop, Totals};
@@ -209,14 +209,20 @@ impl CpuBfs<'_> {
                 };
                 Ok(reported(done(totals, totals.diameter), true))
             }
-            exit => match Failure::of::<P>(exit)? {
+            exit => match Failure::of::<P>(exit, properties, seen.encoding, self.args.fp128)? {
                 // the pass runs the model again and reports the PROPERTY as it always has
-                Failure::Property => {
+                Failure::Property(prop) => {
                     let mut out = self.property_pass::<P>()?;
-                    place(&mut out, cutoff(&claim, tally), "the search stopped with no totals")?;
+                    if prop.matches(&out) {
+                        place(&mut out, cutoff(&claim, tally), "the search stopped with no totals")?;
+                    } else {
+                        place(&mut out, None, OTHER)?;
+                    }
                     Ok(out)
                 }
-                Failure::Init => Err(init_failure::<P>().unwrap_or_else(|| eyre!("checker error: Init passes when it is walked again"))),
+                Failure::Init => {
+                    Err(init_failure_for::<P>(self.args.fp128).unwrap_or_else(|| eyre!("checker error: Init passes when it is walked again")))
+                }
                 Failure::Stop(cause) => Err(stopped(cause, cutoff(&claim, tally))),
             },
         }
@@ -325,15 +331,35 @@ fn answer<P: Spec>(seen: &mut Discoveries<P>, args: &GenArgs, storage: &Storage,
         seen_states: false,
         search: Search::Bfs,
     };
-    let exit = search::run_sized(seen, &request, storage, properties, None)?;
+    let exit = search::run_sized(seen, &request, storage, properties, InitEvidence::AllowOmittedPruned, None)?;
     Ok(ExitClaim::new(request, exit)?)
+}
+
+/// Which PROPERTY failure stopped the search
+#[derive(Debug, PartialEq, Eq)]
+enum PropertyFailure {
+    /// A `[][A]_v` step failure on `property` (`errored` distinguishes error from violation)
+    Action { errored: bool, property: String },
+    /// An initial property, temporal atom, safety-temporal, lasso, or property encoding failure
+    Other,
+}
+
+impl PropertyFailure {
+    fn matches(&self, out: &Value) -> bool {
+        match (self, PropertyStatus::action(out)) {
+            (Self::Action { errored, property }, Some((out_errored, out_property))) => {
+                *errored == out_errored && *property == out_property
+            }
+            _ => false,
+        }
+    }
 }
 
 /// How a search that neither finished nor paused ends the run
 #[derive(Debug)]
 enum Failure {
     /// A PROPERTY failed, or raised
-    Property,
+    Property(PropertyFailure),
     /// Init stopped the search
     Init,
     /// A state past Init did
@@ -342,21 +368,21 @@ enum Failure {
 
 impl Failure {
     /// Fails where the search gave no answer
-    fn of<P: Spec>(exit: &SearchExit) -> Result<Self> {
+    fn of<P: Spec>(exit: &SearchExit, properties: Properties, encoding: Option<EncodingOrigin>, fp128: bool) -> Result<Self> {
         let exit = match exit {
             SearchExit::Bfs(exit) => exit,
-            SearchExit::Stopped(stop) => return Self::engine::<P>(stop),
+            SearchExit::Stopped(stop) => return Self::engine::<P>(stop, properties, encoding, fp128),
             SearchExit::Startup(_) | SearchExit::Continue(_) | SearchExit::Dfid(_) | SearchExit::Simulate(_) => bail!("checker error: another search's answer"),
         };
         Ok(match exit {
             BfsExit::Finished { .. } | BfsExit::Recorded(_) | BfsExit::Paused(_) => bail!("checker error: a search that did not fail"),
             BfsExit::InitFailure(init) => match &init.failure {
-                InitFault::Check(InitialCheck::Property { .. } | InitialCheck::Atom { .. }) => Self::Property,
+                InitFault::Check(InitialCheck::Property { .. } | InitialCheck::Atom { .. }) => Self::Property(PropertyFailure::Other),
                 InitFault::Check(InitialCheck::Constraint { .. } | InitialCheck::View { .. } | InitialCheck::Invariant { .. })
                 | InitFault::Generation(_)
                 | InitFault::Incomplete(_) => Self::Init,
             },
-            BfsExit::TemporalNext(_) | BfsExit::SafetyTemporal(_) | BfsExit::Lasso(_) => Self::Property,
+            BfsExit::TemporalNext(_) | BfsExit::SafetyTemporal(_) | BfsExit::Lasso(_) => Self::Property(PropertyFailure::Other),
             BfsExit::ExpansionFailure(e) => match &e.failure {
                 ExpansionFault::Deadlock => Self::Stop(Cause::Deadlock),
                 ExpansionFault::Next { .. }
@@ -365,7 +391,10 @@ impl Failure {
                 | ExpansionFault::Check(
                     SuccessorCheck::View { .. } | SuccessorCheck::Constraint { .. } | SuccessorCheck::ActionConstraint { .. },
                 ) => Self::Stop(Cause::Overflow),
-                ExpansionFault::Check(SuccessorCheck::ActionProperty { .. }) => Self::Property,
+                ExpansionFault::Check(SuccessorCheck::ActionProperty { which, predicate, .. }) => Self::Property(PropertyFailure::Action {
+                    errored: !matches!(predicate, Predicate::Violated {}),
+                    property: which.name.as_str().to_owned(),
+                }),
                 ExpansionFault::Check(SuccessorCheck::Invariant { which, predicate, .. }) => {
                     invariant::<P>(which.index, match predicate {
                         Predicate::Violated {} => 0,
@@ -379,7 +408,7 @@ impl Failure {
     }
 
     /// A search the engine stopped with no answer of TLC's
-    fn engine<P: Spec>(stop: &EngineStop) -> Result<Self> {
+    fn engine<P: Spec>(stop: &EngineStop, properties: Properties, encoding: Option<EncodingOrigin>, fp128: bool) -> Result<Self> {
         match &stop.reason {
             // Init's own error is TLC's answer, which the search has no evidence to state
             Stop::Refusal { .. } if P::meta().init_error.is_some() => Ok(Self::Init),
@@ -389,19 +418,21 @@ impl Failure {
                 if matches!(stop.progress, Progress::BeforeInit | Progress::InitPrefix(_))
                     && P::unkeyed_init().is_empty()
                     && P::meta().init_pruned.iter().all(|&code| !matches!(PrunedCheck::parse(code), PrunedCheck::Property { .. }))
-                    && init_failure::<P>().is_some() =>
+                    && init_failure_for::<P>(fp128).is_some() =>
             {
                 Ok(Self::Init)
             }
-            Stop::Encoding { .. } => Ok(match stop.progress {
-                Progress::WorkerStop(_) => Self::Stop(Cause::Overflow),
-                Progress::BeforeInit
-                | Progress::InitPrefix(_)
-                | Progress::InitBatch(_)
-                | Progress::BfsFrontier(_)
-                | Progress::DfidIteration(_)
-                | Progress::Unavailable => Self::Property,
-            }),
+            Stop::Encoding { .. } => match encoding {
+                Some(EncodingOrigin::Property) if properties == Properties::Checked && P::LIVE => {
+                    Ok(Self::Property(PropertyFailure::Other))
+                }
+                Some(EncodingOrigin::Property) => Err(HostStop::unsupported(
+                    "the model's build has no liveness pass to check a PROPERTY that left the compiled encoding",
+                )
+                .into()),
+                Some(EncodingOrigin::Next) => Ok(Self::Stop(Cause::Overflow)),
+                None => Err(eyre!("checker error: missing encoding overflow origin")),
+            },
             Stop::Capacity { limit } => {
                 let what = match limit {
                     CapacityKind::TableFull => "table full",
@@ -469,6 +500,13 @@ fn init_failure<P: Spec>() -> Option<Report> {
     crate::progress::quiet(|| exploring_again::<P, _>(1, |_| walk())).err()
 }
 
+/// [`init_failure`] using 128-bit keys when `--fp128` is set
+fn init_failure_for<P: Spec>(fp128: bool) -> Option<Report> {
+    if fp128 { init_failure::<Wide<P>>() } else { init_failure::<P>() }
+}
+
+const OTHER: &str = "TLC meets another failure first, which warpspec ranks below this one";
+
 /// Gives a PROPERTY's failure on a step TLC's totals at it, or `why` there are none
 fn place(out: &mut Value, cutoff: Option<Cutoff>, why: &str) -> Result<()> {
     if PropertyStatus::action(out).is_none() || warpspec_abi::wire::cutoff(out).map_err(|why| eyre!(why))?.is_some() {
@@ -490,17 +528,18 @@ fn place_pass<P: Spec>(run: Result<Value>, bfs: &CpuBfs<'_>, storage: &Storage) 
             exploring_again::<P, _>(bfs.threads.get(), |_| {
                 let mut seen = Discoveries::<P>::new(storage)?;
                 let claim = answer::<P>(&mut seen, bfs.args, storage, Properties::Checked)?;
-                Ok((Failure::of::<P>(claim.outcome())?, cutoff(&claim, seen.tally)))
+                Ok((Failure::of::<P>(claim.outcome(), Properties::Checked, seen.encoding, bfs.args.fp128)?, cutoff(&claim, seen.tally)))
             })
         })
     };
-    const OTHER: &str = "TLC meets another failure first, which warpspec ranks below this one";
     match run {
         Ok(mut out) => {
             if PropertyStatus::action(&out).is_some() {
                 match again() {
-                    Ok((Failure::Property, at)) => place(&mut out, at, "the search placing TLC's stop gave no totals at it")?,
-                    Ok((Failure::Init | Failure::Stop(_), _)) => place(&mut out, None, OTHER)?,
+                    Ok((Failure::Property(prop), at)) if prop.matches(&out) => {
+                        place(&mut out, at, "the search placing TLC's stop gave no totals at it")?;
+                    }
+                    Ok((Failure::Property(_) | Failure::Init | Failure::Stop(_), _)) => place(&mut out, None, OTHER)?,
                     Err(e) => place(&mut out, None, &format!("the search placing TLC's stop failed: {e:#}"))?,
                 }
             }
@@ -553,5 +592,972 @@ pub(crate) mod test_support {
         static CHECKPOINT: CheckpointArgs = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: None };
         let threads = threads.try_into().expect("a worker");
         CpuBfs { args, threads, slots: None, compact: None, spill: &SPILL, auto: &AUTO, dense: true, live_dir: None, ck: &CHECKPOINT }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_abi::wire::{Property, PropertyError};
+    use warpspec_abi::wire::claim::UnkeyedInit;
+    use warpspec_abi::StopReason;
+
+    use super::test_support::{args, breadth_first};
+    use super::*;
+    use crate::generated::{
+        BuildOutcome, GenSink, InitReplay, InvFailure, LiveMeta, ModelCode, Narrow, OrderedBuild, OrderedWalk,
+        OverflowAction, SpecMeta,
+    };
+
+    /// `[][A]_v` hits `Fault::Overflow` on the step `0 -> 1`
+    struct ActionPropOverflow;
+
+    impl Spec for ActionPropOverflow {
+        const W: usize = 1;
+        const LIVE: bool = true;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "action_prop_overflow",
+                code: ModelCode::Generated(b"action_prop_overflow"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: true,
+                    state_atoms: 0,
+                    step_atoms: 1,
+                    atom_names: &["Prop"],
+                    fair: &[],
+                    init: &[],
+                    action: &[("Prop", 0)],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            if s[0] == 0 {
+                sink.generated();
+                sink.emit(&[1]);
+                1
+            } else {
+                0
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(s: &Self::St, t: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            u32::from(s[0] == 0 && t[0] == 1)
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(s: &Self::St, t: &Self::St) -> u32 {
+            if s[0] == 0 && t[0] == 1 { warpspec_abi::FAULT_OVERFLOW } else { 0 }
+        }
+
+        fn atom_fault(s: &Self::St, t: &Self::St, _: u32) -> u32 {
+            Self::step_fault(s, t)
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+            if s[0] == 0 {
+                f(0, &[1]);
+            }
+        }
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            if s[0] == 0 {
+                let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &[1] });
+                OrderedWalk::Walked(1)
+            } else {
+                OrderedWalk::Walked(0)
+            }
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn action_property_encoding_overflow_stops_as_liveness_atom_overflow() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let err = breadth_first(&args("action_prop_overflow"), 1).run::<ActionPropOverflow>().unwrap_err();
+        let stop = err.downcast_ref::<HostStop>().unwrap_or_else(|| panic!("expected HostStop, got {err:#}"));
+        assert_eq!(stop.reason, StopReason::LivenessAtomOverflow, "{stop:?}");
+        assert_eq!(stop.atom.as_deref(), Some("Prop"));
+    }
+
+    #[test]
+    fn encoding_origin_controls_next_vs_property_routing_regardless_of_progress() {
+        let unavailable = SearchExit::Stopped(EngineStop {
+            reason: Stop::Encoding { site: NonZeroU64::new(warpspec_abi::FORK_SITE).unwrap() },
+            progress: Progress::Unavailable,
+        });
+        assert!(matches!(
+            Failure::of::<ActionPropOverflow>(&unavailable, Properties::Skipped, Some(EncodingOrigin::Next), false).unwrap(),
+            Failure::Stop(Cause::Overflow)
+        ));
+        assert!(matches!(
+            Failure::of::<PrunedInit<false>>(&unavailable, Properties::Checked, Some(EncodingOrigin::Next), false).unwrap(),
+            Failure::Stop(Cause::Overflow)
+        ));
+        // property overflow with --skip-liveness or !P::LIVE refuses cleanly rather than entering property_pass
+        let skipped = Failure::of::<ActionPropOverflow>(&unavailable, Properties::Skipped, Some(EncodingOrigin::Property), false).unwrap_err();
+        assert_eq!(skipped.downcast_ref::<HostStop>().unwrap().reason, StopReason::Unsupported);
+        let no_live = Failure::of::<PrunedInit<false>>(&unavailable, Properties::Checked, Some(EncodingOrigin::Property), false).unwrap_err();
+        assert_eq!(no_live.downcast_ref::<HostStop>().unwrap().reason, StopReason::Unsupported);
+    }
+
+    /// Non-VIEW model where CONSTRAINT pruned passing initial states at ordinals 0 (before kept)
+    /// and 3 (after kept). When `FAIL` is true, state 2 transitions to 99 which violates `Inv`
+    struct PrunedInit<const FAIL: bool>;
+
+    impl<const FAIL: bool> Spec for PrunedInit<FAIL> {
+        const W: usize = 1;
+        const LIVE: bool = false;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "pruned_init",
+                code: ModelCode::Generated(b"pruned_init"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 4,
+                init_error: None,
+                view: false,
+                invariant_names: &["Inv"],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[1, 2]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 2] = [[1], [2]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            let next = match s[0] {
+                1 => Some(10u64),
+                2 => Some(if FAIL { 99 } else { 20 }),
+                _ => None,
+            };
+            if let Some(t) = next {
+                sink.generated();
+                sink.emit(&[t]);
+                1
+            } else {
+                0
+            }
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(FAIL && s[0] == 99)
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+            match s[0] {
+                1 => f(0, &[10]),
+                2 => f(0, &[if FAIL { 99 } else { 20 }]),
+                _ => {}
+            }
+        }
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            let next = match s[0] {
+                1 => Some(10u64),
+                2 => Some(if FAIL { 99 } else { 20 }),
+                _ => None,
+            };
+            if let Some(t) = next {
+                let state = [t];
+                let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &state });
+                OrderedWalk::Walked(1)
+            } else {
+                OrderedWalk::Walked(0)
+            }
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn gen_cpu_bfs_accepts_non_view_passing_pruned_initial_states() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        for threads in [1, 2] {
+            let out = breadth_first(&args("pruned_init"), threads).run::<PrunedInit<false>>().unwrap();
+            assert_eq!(out["init"], 2);
+            assert_eq!(out["generated_all"], 6);
+            assert_eq!(out["generated_in_model"], 4);
+            assert_eq!(out["distinct"], 4);
+
+            let err = breadth_first(&args("pruned_init"), threads).run::<PrunedInit<true>>().unwrap_err();
+            let stop = err.downcast_ref::<Stopped>().unwrap_or_else(|| panic!("expected Stopped, got {err:#}"));
+            assert_eq!(stop.cause, Cause::Invariant { code: 1, failure: InvFailure::Violated("Inv") });
+            let cut = stop.cutoff.expect("stopped_bfs cutoff").stopped_bfs();
+            assert_eq!(cut["init_generated"], 4);
+            assert_eq!(cut["init"], 2);
+            assert_eq!(cut["generated"], 6);
+            assert_eq!(cut["distinct"], 4);
+        }
+        // strict claim search keeps refusing missing Init occurrences
+        let storage = Storage::default();
+        let mut seen = Discoveries::<PrunedInit<false>>::new(&storage).unwrap();
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: "pruned_init".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let exit = search::run(&mut seen, &request, &storage).unwrap();
+        assert!(matches!(exit, SearchExit::Stopped(EngineStop { reason: Stop::Refusal { .. }, .. })), "{exit:?}");
+    }
+
+    /// VIEW model with 2 kept roots and 1 `UnkeyedInit::Pruned` root (`init_generated == 3`)
+    struct ViewPrunedInit;
+
+    impl Spec for ViewPrunedInit {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "view_pruned_init",
+                code: ModelCode::Generated(b"view_pruned_init"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 3,
+                init_error: None,
+                view: true,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[0, 2]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 2] = [[10], [20]];
+            &INIT
+        }
+
+        fn unkeyed_init() -> Vec<UnkeyedInit> {
+            vec![UnkeyedInit::Pruned { at: 1, state: vec![99] }]
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            sink.generated();
+            sink.emit(s);
+            1
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+            f(0, s);
+        }
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: s });
+            OrderedWalk::Walked(1)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn view_unkeyed_pruned_roots_do_not_inflate_generated_in_model() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let out = breadth_first(&args("view_pruned_init"), 1).run::<ViewPrunedInit>().unwrap();
+        assert_eq!(out["init"], 2);
+        assert_eq!(out["generated_all"], 5);
+        assert_eq!(out["generated_in_model"], 4);
+        assert_eq!(out["distinct"], 2);
+    }
+
+    /// Two action properties `P1` and `P2`: step `0 -> 1` violates `P1`, step `0 -> 2` violates `P2`
+    struct TwoActionProps;
+
+    impl Spec for TwoActionProps {
+        const W: usize = 1;
+        const LIVE: bool = true;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "two_action_props",
+                code: ModelCode::Generated(b"two_action_props"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: true,
+                    state_atoms: 0,
+                    step_atoms: 2,
+                    atom_names: &["P1", "P2"],
+                    fair: &[],
+                    init: &[],
+                    action: &[("P1", 0), ("P2", 1)],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            if s[0] == 0 {
+                sink.generated();
+                sink.emit(&[1]);
+                sink.generated();
+                sink.emit(&[2]);
+                2
+            } else {
+                0
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(s: &Self::St, t: &Self::St, _: bool, bits: &mut [u64]) -> u32 {
+            // bit 0 = P1 holds, bit 1 = P2 holds
+            bits[0] = match (s[0], t[0]) {
+                (0, 1) => 0b10,
+                (0, 2) => 0b01,
+                _ => 0b11,
+            };
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+            if s[0] == 0 {
+                f(0, &[1]);
+                f(0, &[2]);
+            }
+        }
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            if s[0] == 0 {
+                if !visit(OrderedBuild { slot: 0, copies: 1, cursor: &[0], outcome: BuildOutcome::Kept, state: &[1] }) {
+                    let _ = visit(OrderedBuild { slot: 0, copies: 1, cursor: &[1], outcome: BuildOutcome::Kept, state: &[2] });
+                    return OrderedWalk::Walked(2);
+                }
+                return OrderedWalk::Walked(1);
+            }
+            OrderedWalk::Walked(0)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn mismatched_action_property_does_not_inherit_unrelated_stopped_bfs() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let a = args("two_action_props");
+        let bfs = breadth_first(&a, 1);
+        let storage = Storage::default();
+
+        // search stops on P1 violated: matching P1 verdict gets stopped_bfs
+        let p1_violated = PropertyStatus::PropertyViolated { kind: Property::Action, property: "P1".into() }.record();
+        let placed = place_pass::<TwoActionProps>(Ok(p1_violated), &bfs, &storage).unwrap();
+        assert!(placed.get("stopped_bfs").is_some(), "{placed}");
+        assert!(placed.get("stopped_bfs_unknown").is_none(), "{placed}");
+
+        // different property name (P2) must NOT receive P1's stopped_bfs
+        let p2_violated = PropertyStatus::PropertyViolated { kind: Property::Action, property: "P2".into() }.record();
+        let placed = place_pass::<TwoActionProps>(Ok(p2_violated), &bfs, &storage).unwrap();
+        assert!(placed.get("stopped_bfs").is_none(), "{placed}");
+        assert_eq!(placed["stopped_bfs_unknown"], OTHER);
+
+        // different failure kind (error vs violated) on P1 must NOT receive P1 violated's stopped_bfs
+        let p1_error = PropertyStatus::PropertyError {
+            kind: PropertyError::Action,
+            property: "P1".into(),
+            raised: warpspec_abi::RaisedKind::Core,
+        }
+        .record();
+        let placed = place_pass::<TwoActionProps>(Ok(p1_error), &bfs, &storage).unwrap();
+        assert!(placed.get("stopped_bfs").is_none(), "{placed}");
+        assert_eq!(placed["stopped_bfs_unknown"], OTHER);
+
+        // non-action property failure (`PropertyFailure::Other`) never matches an action property
+        assert!(!PropertyFailure::Other.matches(&PropertyStatus::PropertyViolated { kind: Property::Action, property: "P1".into() }.record()));
+    }
+
+    /// Two initial states `[0, 0]` and `[0, 1]` with identical 64-bit fingerprints and distinct
+    /// 128-bit fingerprints; `[0, 1]` violates `Inv`
+    struct CollideInit;
+
+    impl Spec for CollideInit {
+        const W: usize = 2;
+        type St = [u64; 2];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "collide_init",
+                code: ModelCode::Generated(b"collide_init"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 2,
+                init_error: None,
+                view: false,
+                invariant_names: &["Inv"],
+                inv_one_code: true,
+                var_names: &["a", "b"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 2]; 2] = [[0, 0], [0, 1]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0], w[1]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
+            0
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(s[1] == 1)
+        }
+
+        fn fingerprint(_: &Self::St) -> u64 {
+            0x1234
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            s[1] + 1
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, i: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[i] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[i].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(_: &Self::St, _: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            OrderedWalk::Walked(0)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn fp128_init_failure_distinguishes_colliding_64_bit_initial_states() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        // under 64-bit keys, [0, 1] collides with [0, 0] so Init passes with 1 distinct state
+        let narrow = args("collide_init");
+        let out = breadth_first(&narrow, 1).run::<CollideInit>().unwrap();
+        assert_eq!(out["distinct"], 1);
+        // under --fp128, [0, 1] is distinct and must report its Init invariant violation
+        let wider = GenArgs { fp128: true, ..args("collide_init") };
+        let err = breadth_first(&wider, 1).run::<CollideInit>().unwrap_err();
+        let stop = err.downcast_ref::<Stopped>().unwrap_or_else(|| panic!("expected Stopped, got {err:#}"));
+        assert_eq!(stop.cause, Cause::Invariant { code: 1, failure: InvFailure::Violated("Inv") });
     }
 }

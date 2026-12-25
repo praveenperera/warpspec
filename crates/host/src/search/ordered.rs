@@ -297,6 +297,10 @@ impl<P: Spec> Search<'_, P> {
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
             if let Some(stop) = row.stop {
+                let stop = match stop {
+                    RowStop::Storage(stop) => return full(stop),
+                    stop => stop,
+                };
                 ensure!(stepped.is_none(), "checker error: a row the workers passed failed in order");
                 let step = |recorder: &mut Recorder<P>| liveness_step(recorder, &row.found, index, &state, initial, &row.kept);
                 let progress = |end| {
@@ -304,19 +308,22 @@ impl<P: Spec> Search<'_, P> {
                     delta.and_then(|delta| cursor.after(1, delta)).map(|(_, totals)| totals)
                 };
                 return match stop {
-                    RowStop::Storage(stop) => full(stop),
+                    RowStop::Storage(_) => unreachable!("handled above"),
                     RowStop::Fault(failure) => self.fail(failure, trail.as_ref(), last, &state, step),
                     // a new state is not queued before its invariants pass
                     RowStop::Unchecked => Ok(refusal(
                         "missing successor invariant evidence",
                         progress(VisitEnd::Inserted).map_or(Progress::Unavailable, Progress::WorkerStop),
                     )),
-                    RowStop::Encoding(site) => Ok(SearchExit::Stopped(EngineStop {
-                        reason: Stop::Encoding { site },
-                        progress: progress(VisitEnd::Settled)
-                            .filter(|counts| counts.reachable())
-                            .map_or(Progress::Unavailable, Progress::WorkerStop),
-                    })),
+                    RowStop::Encoding { site, origin } => {
+                        self.seen.encoding = Some(origin);
+                        Ok(SearchExit::Stopped(EngineStop {
+                            reason: Stop::Encoding { site },
+                            progress: progress(VisitEnd::Settled)
+                                .filter(|counts| counts.reachable())
+                                .map_or(Progress::Unavailable, Progress::WorkerStop),
+                        }))
+                    }
                     RowStop::Damaged(why) => Ok(damaged(why)),
                     RowStop::Refusal(why) => Ok(refusal(why, Progress::Unavailable)),
                 };
@@ -329,7 +336,7 @@ impl<P: Spec> Search<'_, P> {
                         let history = search_evidence(self.seen, self.table, trail.as_ref(), last, self.history, [])?;
                         let raised = match raised_step::<P>(&history, index, &state, &raised) {
                             Ok(raised) => raised,
-                            Err(stop) => return stopped(stop, Progress::Unavailable),
+                            Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
                         };
                         self.seen.liveness = Some(recorder.stats());
                         return Ok(SearchExit::Bfs(BfsExit::TemporalNext(TemporalNextExit { history, raised })));
@@ -350,8 +357,7 @@ impl<P: Spec> Search<'_, P> {
         }
         let totals = cursor.map_or(closed, |cursor| cursor.totals);
         if let Some(recorder) = self.live.take() {
-            let pruned = self.history.roots.iter().filter(|c| c.admission == Admission::Pruned).count() as u64;
-            let generated = Generated { all: totals.generated, kept: self.seen.tally.kept - pruned };
+            let generated = Generated { all: totals.generated, kept: self.seen.tally.kept };
             let threads = self.storage.workers.map_or(1, std::num::NonZeroUsize::get);
             let (cycle, stats) = match recorder.finish(threads, generated) {
                 Ok(finished) => finished,
@@ -417,7 +423,7 @@ impl<P: Spec> Search<'_, P> {
                     Next::Passed => StoppedStep::Passed,
                     Next::Atom(raised) => match raised_step::<P>(&history, last.row as usize, state, &raised) {
                         Ok(raised) => StoppedStep::Raised(raised),
-                        Err(stop) => return stopped(stop, Progress::Unavailable),
+                        Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
                     },
                     Next::Safety { .. } => {
                         return Ok(refusal(
@@ -595,5 +601,239 @@ mod tests {
             assert_eq!(ahead.walk::<Params>(&state, &mut |_| true), OrderedWalk::Walked(1));
             assert_eq!(ahead.walk::<Params>(&state, &mut |_| false), OrderedWalk::Malformed);
         });
+    }
+
+    /// Row 0 produces [1, 2]; row 1 has no successors; row 2 produces 300 distinct states (past a
+    /// 16-bucket compact set) and raises a tableau state atom on state 100 so `Spans::record`
+    /// stops with `End::Stepped` before `Commit` inserts row 2's successors
+    struct SteppedOverflow;
+
+    impl Spec for SteppedOverflow {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static crate::generated::SpecMeta {
+            use crate::generated::{InitReplay, LiveMeta, ModelCode, SpecMeta};
+            static META: SpecMeta = SpecMeta {
+                name: "stepped_overflow",
+                code: ModelCode::Generated(b"stepped_overflow"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: true,
+                    state_atoms: 1,
+                    step_atoms: 0,
+                    atom_names: &["A"],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[("Live", &[(true, &[1], &[0])], &[])],
+                    tableau: None,
+                    solutions: &[(&[], &[], 1, &[&[1]])],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: crate::generated::GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            match s[0] {
+                0 => {
+                    for x in [1u64, 2] {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    2
+                }
+                2 => {
+                    for x in 100..400u64 {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    300
+                }
+                _ => 0,
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(s: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            u32::from(s[0] == 100)
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            warpspec_abi::FAULT_EVAL
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            let mut count = 0u32;
+            let mut emit = |x: u64| {
+                let cursor = [u64::from(count)];
+                let state = [x];
+                count += 1;
+                visit(OrderedBuild { slot: 0, copies: 1, cursor: &cursor, outcome: BuildOutcome::Kept, state: &state })
+            };
+            match s[0] {
+                0 => {
+                    for x in [1u64, 2] {
+                        if emit(x) {
+                            break;
+                        }
+                    }
+                }
+                2 => {
+                    for x in 100..400u64 {
+                        if emit(x) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            OrderedWalk::Walked(count)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<crate::generated::OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn storage_stop_on_stepped_liveness_row_returns_capacity_not_internal_error() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let storage = Storage {
+            table: crate::storage::Table::Compact(crate::storage::BucketCount::try_from(16).unwrap()),
+            workers: NonZeroUsize::new(2),
+            ..Default::default()
+        };
+        let request = Request {
+            startup: claim::StartupId::fresh(),
+            execution: claim::ExecutionId::fresh(),
+            encoding: claim::Encoding::Scalar,
+            model: "stepped_overflow".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: true,
+            seen_states: false,
+            search: claim::Search::Bfs,
+        };
+        let sizes = Sizes { claims: 1 << 10, successors: 1 << 10, small: 0 };
+        let mut seen = Discoveries::<SteppedOverflow>::new(&storage).unwrap();
+        let exit = crate::search::run_sized(
+            &mut seen,
+            &request,
+            &storage,
+            crate::search::Properties::Checked,
+            crate::search::InitEvidence::Strict,
+            Some(sizes),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                exit,
+                SearchExit::Stopped(EngineStop {
+                    reason: Stop::Capacity { limit: warpspec_abi::CapacityKind::CompactSetFull },
+                    ..
+                })
+            ),
+            "expected CompactSetFull on Stepped liveness row, got {exit:?}"
+        );
     }
 }

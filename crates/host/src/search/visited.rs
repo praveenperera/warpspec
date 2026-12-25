@@ -25,6 +25,7 @@ const START: u64 = 1 << 12;
 const MOVED: usize = 1 << 14;
 
 /// Why a search can admit no state
+#[derive(Debug)]
 pub(crate) enum IndexStop {
     Full(CapacityKind),
     Error(Report),
@@ -424,9 +425,36 @@ impl Visited {
         }
     }
 
+    /// Whether reserving `more` keys would grow a table or move the store to files
+    pub(crate) fn needs_reserve(&self, more: u64) -> bool {
+        if more == 0 {
+            return false;
+        }
+        let peak = match &self.store {
+            Store::Bitmap { bits, numbers } => bits.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
+            Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
+            Store::Narrow(table) => table.peak(more),
+            Store::Wide(table) => table.peak(more),
+            Store::Runs(_) => return false,
+        };
+        if self.spill.as_ref().is_some_and(|cfg| peak >= cfg.ram) {
+            return true;
+        }
+        match &self.store {
+            Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => {
+                table.grown(more).is_some()
+            }
+            Store::Wide(table) => table.grown(more).is_some(),
+            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) => false,
+        }
+    }
+
     /// Makes room for `more` keys, which [`Self::insert`] then takes, or moves the keys of
     /// `states`, all it holds, to files where that would pass the budget
     pub(crate) fn reserve<P: Spec>(&mut self, pool: Option<&mut Pool<'_>>, states: &Discovered<P>, more: u64) -> Result<(), IndexStop> {
+        if more == 0 {
+            return Ok(());
+        }
         let peak = match &self.store {
             Store::Bitmap { bits, numbers } => bits.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
             Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),

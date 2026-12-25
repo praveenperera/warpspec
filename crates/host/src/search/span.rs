@@ -16,7 +16,7 @@ use warpspec_store::spill::{Entry as Filed, FindScratch};
 
 use super::claims::{Claim, MAX_ROWS, Pos, Slot, SpanClaims};
 use super::direct::Direct;
-use super::frontier::{Discovered, Packed, SPACING};
+use super::frontier::{BLOCK, Discovered, Packed, SPACING};
 use super::pool::Pool;
 use super::route::Quiet;
 use super::visited::{IndexStop, Room, Visited};
@@ -386,7 +386,6 @@ impl<P: Spec> Spans<P> {
         self.target = if full { (self.target / 2).max(1) } else { self.target.saturating_mul(2).min(self.sizes.successors) };
 
         let claimed: u64 = found.iter().map(|found| found.len() as u64).sum();
-        visited.reserve::<P>(Some(pool), states, claimed)?;
         let mut room = visited.room(states.len());
         if live.is_some() {
             // its states have 32-bit numbers, the last of which names none
@@ -413,16 +412,45 @@ impl<P: Spec> Spans<P> {
             (limit, end) = (row, End::Stepped(step));
         }
 
-        let first_ids: Vec<u64> = match &won {
-            None => vec![0; made.len()],
-            Some(won) => (made.iter().zip(won))
-                .scan(states.len() as u64, |next, ((owner, piece), won)| {
-                    let first = *next;
-                    *next += won.before(&found[*owner][piece.found.clone()], limit) as u64;
-                    Some(first)
-                })
-                .collect(),
+        // size growth or spill by the winning states before `limit`, never by losing claims or
+        // speculative rows past an earlier suspect
+        let (to_insert, first_ids): (u64, Vec<u64>) = match &won {
+            Some(won) => {
+                let mut total = 0u64;
+                let first_ids = (made.iter().zip(won))
+                    .map(|((owner, piece), won)| {
+                        let first = states.len() as u64 + total;
+                        total += won.before(&found[*owner][piece.found.clone()], limit) as u64;
+                        first
+                    })
+                    .collect();
+                (total, first_ids)
+            }
+            None if limit == 0 || !visited.needs_reserve(claimed) => (0, vec![0; made.len()]),
+            None => {
+                let claims = &self.claims;
+                let per_piece = pool.map(most, made.len(), &|_, i| {
+                    let (owner, piece) = &made[i];
+                    found[*owner][piece.found.clone()]
+                        .iter()
+                        .filter(|c| c.at.row() < limit && claims.winner(c.slot) == Some(c.at))
+                        .count() as u64
+                });
+                let mut total = 0u64;
+                let first_ids = per_piece
+                    .into_iter()
+                    .map(|n| {
+                        let first = states.len() as u64 + total;
+                        total += n;
+                        first
+                    })
+                    .collect();
+                (total, first_ids)
+            }
         };
+        if to_insert > 0 {
+            visited.reserve::<P>(Some(pool), states, to_insert)?;
+        }
         let commit = Commit { claims: &self.claims, visited, files: visited.files(), start: rows.start, limit };
         let kept: Vec<OnceLock<Kept>> = made.iter().map(|_| OnceLock::new()).collect();
         let taken: Vec<AtomicBool> = made.iter().map(|_| AtomicBool::new(false)).collect();
@@ -664,6 +692,7 @@ impl Commit<'_> {
             self.claims.expect_slot(ahead.slot);
             self.visited.expect::<P>(ahead.key);
         };
+        let mut in_block = 0usize;
         let mut keep = |c: &Candidate<P::St>| {
             self.claims.clear(c.slot);
             if c.at.row() >= self.limit {
@@ -676,6 +705,11 @@ impl Commit<'_> {
             }
             next += 1;
             packer.push(c.state.as_ref());
+            in_block += 1;
+            if in_block == BLOCK {
+                packer.seal();
+                in_block = 0;
+            }
             kept.inserted += 1;
             kept.marked += u64::from(c.at.row() < mark);
         };
@@ -699,7 +733,9 @@ impl Commit<'_> {
                 }
             }
         }
-        packer.seal();
+        if in_block > 0 {
+            packer.seal();
+        }
         kept.blocks = std::mem::take(&mut packer.blocks);
         kept
     }
@@ -900,5 +936,495 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
 
     fn pruned(&mut self, _: u32) {
         self.suspect = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use warpspec_abi::wire::claim::{BfsExit, Encoding, ExecutionId, ExpansionFault, Request, Search, SearchExit, StartupId, SuccessorCheck};
+    use warpspec_abi::wire::VisitedIndex;
+
+    use super::*;
+    use crate::generated::{
+        BuildOutcome, InitReplay, LiveMeta, ModelCode, Narrow, OrderedBuild, OrderedWalk, OverflowAction, SpecMeta,
+    };
+    use crate::search::{Discoveries, InitEvidence, Properties, run_sized};
+    use crate::storage::{Storage, Table};
+    use crate::trace::PrunedChecks;
+
+    /// Level 1 has rows 1..=64; row 1 produces a failing state (setting `limit == 0`), while rows
+    /// 2..=64 each produce 64 distinct passing states (> 4000 speculative candidates, past the
+    /// initial table's growth/spill threshold)
+    struct SpeculativeFail;
+
+    impl Spec for SpeculativeFail {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "speculative_fail",
+                code: ModelCode::Generated(b"speculative_fail"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &["Inv"],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            match s[0] {
+                0 => {
+                    for x in 1..=64u64 {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    64
+                }
+                1 => {
+                    sink.generated();
+                    sink.emit(&[999_999]);
+                    1
+                }
+                x if (2..=64).contains(&x) => {
+                    let base = x * 100;
+                    for k in 0..64u64 {
+                        sink.generated();
+                        sink.emit(&[base + k]);
+                    }
+                    64
+                }
+                _ => 0,
+            }
+        }
+
+        fn invariants_hold(s: &Self::St) -> u32 {
+            u32::from(s[0] == 999_999)
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            let mut count = 0u32;
+            let mut emit = |x: u64| {
+                let cursor = [u64::from(count)];
+                let state = [x];
+                count += 1;
+                visit(OrderedBuild { slot: 0, copies: 1, cursor: &cursor, outcome: BuildOutcome::Kept, state: &state })
+            };
+            match s[0] {
+                0 => {
+                    for x in 1..=64u64 {
+                        if emit(x) {
+                            break;
+                        }
+                    }
+                }
+                1 => {
+                    emit(999_999);
+                }
+                x if (2..=64).contains(&x) => {
+                    let base = x * 100;
+                    for k in 0..64u64 {
+                        if emit(base + k) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            OrderedWalk::Walked(count)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn failed_first_row_does_not_reserve_or_spill_speculative_later_rows() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        // initial Narrow table is 4096 * 16 = 64 KiB; `index_spill` gets half of `ram` (128 KiB),
+        // which fits the initial table (and 0 new states from limit == 0) but would spill
+        // (peak 192 KiB >= 128 KiB) if the ~4000 speculative candidates from rows 2..=64 triggered
+        // reserve before `limit` was applied. Using a regular file path as the spill directory
+        // ensures any spill attempt fails immediately with an I/O error
+        let sentinel = std::env::temp_dir().join(format!("warpspec-no-spill-{}", std::process::id()));
+        std::fs::write(&sentinel, b"not-a-dir").unwrap();
+        let storage = Storage {
+            table: Table::Exact,
+            workers: NonZeroUsize::new(2),
+            spill: Some((sentinel.clone(), 256 * 1024)),
+            ..Default::default()
+        };
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: "speculative_fail".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let sizes = Sizes { claims: 1 << 14, successors: 1 << 13, small: 0 };
+        let mut seen = Discoveries::<SpeculativeFail>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, Some(sizes)).unwrap();
+        let _ = std::fs::remove_file(&sentinel);
+        assert!(
+            matches!(
+                exit,
+                SearchExit::Bfs(BfsExit::ExpansionFailure(ref e))
+                    if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")
+            ),
+            "expected Inv violation from row 1 without spilling, got {exit:?}"
+        );
+        assert_eq!(seen.index, Some(VisitedIndex::Narrow));
+    }
+
+    /// Root 0 produces 2 states; row 1 produces 600 distinct states in one piece (> BLOCK = 256)
+    struct WidePiece;
+
+    impl Spec for WidePiece {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "wide_piece",
+                code: ModelCode::Generated(b"wide_piece"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            match s[0] {
+                0 => {
+                    for x in 1..=2u64 {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    2
+                }
+                1 => {
+                    for x in 10..610u64 {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    600
+                }
+                _ => 0,
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            let mut count = 0u32;
+            let mut emit = |x: u64| {
+                let cursor = [u64::from(count)];
+                let state = [x];
+                count += 1;
+                visit(OrderedBuild { slot: 0, copies: 1, cursor: &cursor, outcome: BuildOutcome::Kept, state: &state })
+            };
+            match s[0] {
+                0 => {
+                    for x in 1..=2u64 {
+                        if emit(x) {
+                            break;
+                        }
+                    }
+                }
+                1 => {
+                    for x in 10..610u64 {
+                        if emit(x) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            OrderedWalk::Walked(count)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn commit_seals_blocks_at_frontier_block_size() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let mut states = Discovered::<WidePiece>::new(None).unwrap();
+        let mut visited = Visited::new::<WidePiece>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
+        for x in 0..=2u64 {
+            assert_eq!(visited.admit::<WidePiece>(&states, &[x]).unwrap(), super::super::visited::Admitted::New);
+            states.push(&[x]).unwrap();
+        }
+        let quiet = Quiet::of::<WidePiece>().unwrap();
+        let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
+        let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes), quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+        std::thread::scope(|scope| {
+            let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
+            let settled = spans
+                .settle(
+                    &mut pool,
+                    Progress { states: &mut states, visited: &mut visited, live: None },
+                    1..3,
+                    300,
+                    checks,
+                    &mut |_, _| {},
+                )
+                .unwrap();
+            assert_eq!(settled.rows, 2);
+            assert_eq!(settled.counts.inserted, 600);
+        });
+        assert_eq!(states.len(), 603);
+        let packed = states.packed().unwrap();
+        let mut at = 3usize;
+        let mut blocks = 0usize;
+        while at < states.len() {
+            let range = packed.block(at);
+            assert!(range.len() <= BLOCK, "block {range:?} exceeds frontier::BLOCK ({BLOCK})");
+            blocks += 1;
+            at = range.end;
+        }
+        assert_eq!(blocks, 3, "600 new states must pack into 3 blocks of 256, 256, 88");
     }
 }

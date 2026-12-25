@@ -15,7 +15,7 @@ use warpspec_abi::wire::claim::{
 use super::evidence::{damaged, full, stopped};
 use super::row::{Rows, initial_property, kept_candidate, numbered, raised_atom, violations};
 use super::visited::{Admitted, Visited};
-use super::{Discoveries, is_walk};
+use super::{Discoveries, InitEvidence, is_walk};
 use crate::check_order::Item;
 use crate::generated::{InitStop, Spec, claim_refusal as refusal};
 use crate::init_order::{ClaimRoot, claim_progress, claim_roots};
@@ -26,6 +26,7 @@ pub(super) fn admit<P: Spec>(
     seen: &mut Discoveries<P>,
     table: &mut Visited,
     request: &Request,
+    evidence: InitEvidence,
     rows: &mut Rows,
     mut live: Option<&mut Recorder<P>>,
     roots: &mut Vec<Candidate>,
@@ -34,6 +35,7 @@ pub(super) fn admit<P: Spec>(
     let mode = rows.mode;
     let batch = mode.init_batch() == InitBatch::Whole;
     let walk = is_walk(request);
+    let allow_omitted = evidence == InitEvidence::AllowOmittedPruned && P::unkeyed_init().is_empty();
     let exits = |exit: Result<SearchExit>| exit.map(Some);
     let init_failure = |checked: Vec<Candidate>, earlier: Vec<Event>, ordinal: u64, failure: InitialCheck| -> Result<SearchExit> {
         let tail = if batch {
@@ -56,21 +58,32 @@ pub(super) fn admit<P: Spec>(
         })
     };
     let mut root_ids = HashMap::new();
-    for (position, (at, item)) in claim_roots::<P>(mode).enumerate() {
+    for (at, item) in claim_roots::<P>(mode) {
         let ordinal = u64::from(at);
         // histories require every root, but a walk names the failing state by its
         // original place in the batch, including any passing pruned states before it
-        if !walk && ordinal != position as u64 {
-            return Ok(Some(refusal(
-                "missing Init occurrence",
-                claim_progress::<P>(mode, position as u64, seen.states.len()),
-            )));
+        if !walk {
+            let listed = roots.len() as u64;
+            if ordinal < listed {
+                return Ok(Some(damaged("duplicate or out-of-order Init occurrence")));
+            }
+            if ordinal > listed {
+                if allow_omitted {
+                    let placeholder = Candidate { state: vec![0; P::words()], admission: Admission::Pruned };
+                    roots.resize(ordinal as usize, placeholder);
+                } else {
+                    return Ok(Some(refusal(
+                        "missing Init occurrence",
+                        claim_progress::<P>(mode, listed, seen.states.len()),
+                    )));
+                }
+            }
         }
         let (state, fate) = match item {
             ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Fate::Kept),
             ClaimRoot::Listed(Item::Pruned(_)) => return Ok(Some(refusal(
                 "missing pruned Init state",
-                claim_progress::<P>(mode, position as u64, seen.states.len()),
+                claim_progress::<P>(mode, roots.len() as u64, seen.states.len()),
             ))),
             ClaimRoot::Unkeyed(UnkeyedInit::Pruned { state, .. }) => {
                 if !meta.view || state.len() != P::words() {
@@ -123,7 +136,7 @@ pub(super) fn admit<P: Spec>(
             {
                 return exits(match raised_atom::<P>(&raised) {
                     Ok((which, fault)) => init_failure(take(roots), take(&mut rows.events), ordinal, InitialCheck::Atom { which, fault }),
-                    Err(stop) => stopped(stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
+                    Err(stop) => stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
                 });
             }
         }
@@ -172,8 +185,12 @@ pub(super) fn admit<P: Spec>(
         match initial_property::<P>(rows.properties, &state, fate, &mut rows.bits) {
             Ok(None) => {}
             Ok(Some(failure)) => return exits(init_failure(take(roots), take(&mut rows.events), ordinal, failure)),
-            Err(stop) => return exits(stopped(stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len()))),
+            Err(stop) => return exits(stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len()))),
         }
+    }
+    if !walk && allow_omitted && meta.init_error.is_none() && (roots.len() as u64) < meta.init_generated {
+        let placeholder = Candidate { state: vec![0; P::words()], admission: Admission::Pruned };
+        roots.resize(meta.init_generated as usize, placeholder);
     }
     Ok(None)
 }
