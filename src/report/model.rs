@@ -60,4 +60,33 @@ impl Model {
             build: Duration::ZERO,
         })
     }
+
+    /// `meta`, loaded from the warm JIT cache in `generate`
+    pub(super) fn of_meta(
+        meta: &warpspec_lir::meta::ModelMeta,
+        unkeyed_init: usize,
+        no_deadlock: bool,
+        generate: Duration,
+    ) -> Self {
+        let deadlock = match (meta.check_deadlock, no_deadlock) {
+            (_, true) => Deadlock::Skipped,
+            (true, false) => Deadlock::Checked,
+            (false, false) => Deadlock::Unchecked,
+        };
+        let words = meta.words as u64;
+        let initial = meta.init.len() as u64 / words.max(1) + unkeyed_init as u64;
+        let live = match &meta.liveness {
+            Some(warpspec_lir::meta::Liveness::Lowered(live)) => live.checks.len(),
+            Some(warpspec_lir::meta::Liveness::Unsupported(_)) | None => 0,
+        };
+        let slots = meta.tlc_action_ids.len();
+        Self {
+            summary: format!(
+                "{words} words, {slots} slots, {initial} initial states, \
+                 deadlock check {deadlock}, {live} liveness checks"
+            ),
+            generate,
+            build: Duration::ZERO,
+        }
+    }
 }

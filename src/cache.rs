@@ -2,18 +2,33 @@ pub(crate) mod eviction;
 pub(crate) mod key;
 use color_eyre::eyre::{Result, ensure, eyre};
 use key::Key;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+use warpspec_abi::wire::claim::{ArtifactId, ExitClaim, UnkeyedInit};
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_cranelift::{
     LiveImage, ModelImage,
     wscode::{Artifact, Compatibility},
 };
-use warpspec_interp::PackedModel;
-use warpspec_lir::VerifiedModule;
+use warpspec_gen::pipeline::{
+    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    types::StartupIdentity,
+};
+use warpspec_interp::{CompilerInput, PackedModel};
+use warpspec_lir::{
+    VerifiedModule,
+    cpu::lower_cpu_module,
+    ir::{InitStop, Intern, LayoutId},
+    meta::{Liveness, ModelMeta, Pruned},
+};
+use warpspec_trace::{Layout, Val};
+use warpspec_value::canon::{CanonValue, Tree};
 
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir =
@@ -57,6 +72,268 @@ pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<LayoutLock> {
     Ok(LayoutLock(lock))
 }
 
+/// Magic header for warm JIT metadata files in `v1/meta/{key}.wsmeta`
+pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
+/// Wire format version for `v1/meta/{key}.wsmeta`
+const META_FORMAT: u32 = 1;
+/// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
+/// + contract_hash (8) + payload_len (8) + sha256 (32)
+const META_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
+
+/// Validated metadata persisted alongside a `.wscode` image so warm JIT runs skip
+/// `pipeline::compile` while keeping exact model metadata, arena seeds, and claim binding
+#[derive(Serialize, Deserialize)]
+struct CachedJitMeta {
+    wscode_sha256: [u8; 32],
+    module_digest: String,
+    meta: ModelMeta,
+    layout: Layout,
+    intern: Option<Intern>,
+    init_stop: Option<InitStop>,
+    unkeyed_init: Vec<UnkeyedInit>,
+    checks_liveness: bool,
+    slot_famw: Option<u64>,
+}
+
+warpspec_intern::arena_reader!(cached_arena_val, Val, '_, str::to_owned);
+
+/// A validated warm-cached JIT model bound to the current run's startup identity
+pub(crate) struct CachedModel {
+    startup: StartupIdentity,
+    request: CompileRequest,
+    artifact_id: ArtifactId,
+    pub(crate) meta: ModelMeta,
+    pub(crate) layout: Layout,
+    pub(crate) intern: Option<Intern>,
+    pub(crate) init_stop: Option<InitStop>,
+    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
+    pub(crate) has_init_pruned: bool,
+    pub(crate) checks_liveness: bool,
+    pub(crate) module_digest: String,
+    slot_famw: Option<u64>,
+    arena: Option<Arc<warpspec_intern::gm::Model>>,
+}
+
+impl CachedModel {
+    pub(crate) fn install_arena(
+        &mut self,
+        bytes: Option<&[u8]>,
+    ) -> std::result::Result<(), String> {
+        match (self.intern.as_ref(), bytes) {
+            (None, None) => Ok(()),
+            (Some(seed), Some(bytes)) if self.arena.is_none() => {
+                let model = warpspec_intern::gm::Model::new(
+                    seed.order.clone(),
+                    seed.seed.clone(),
+                    seed.seed_strs.clone(),
+                    Default::default(),
+                );
+                model.install(bytes).map_err(|e| e.to_string())?;
+                self.arena = Some(Arc::new(model));
+                Ok(())
+            }
+            _ => Err("runner arena does not match the compiled model".into()),
+        }
+    }
+
+    pub(crate) fn resolve_handle(&self, id: u32) -> Option<Val> {
+        cached_arena_val(self.arena.as_ref()?.get(), id).ok()
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.startup.name
+    }
+}
+
+impl PackedModel for CachedModel {
+    fn startup(&self) -> &StartupIdentity {
+        &self.startup
+    }
+
+    fn projection(&self) -> CompileRequest {
+        self.request
+    }
+
+    fn artifact_id(&self) -> ArtifactId {
+        self.artifact_id
+    }
+
+    fn matches_slots(&self, claim: &ExitClaim) -> bool {
+        self.slot_famw
+            .is_some_and(|famw| claim.matches_slots(&self.meta.tlc_action_ids, famw))
+    }
+
+    fn words(&self) -> u64 {
+        self.meta.words as u64
+    }
+
+    fn decode(&self, tree: &Tree, state: &[u64]) -> std::result::Result<Vec<CanonValue>, String> {
+        self.layout
+            .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
+            .into_iter()
+            .map(|(_, v)| canon_val(v, tree))
+            .collect()
+    }
+}
+
+/// A value of the compiled layout as a canonical value of the projection's `tree`
+fn canon_val(v: Val, tree: &Tree) -> std::result::Result<CanonValue, String> {
+    let ranked = |s: &str| {
+        tree.names()
+            .get(s)
+            .ok_or_else(|| format!("unranked compiled name {s:?}"))
+    };
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match v {
+        Val::Int(i) => Ok(tree.int(i.try_into().map_err(|e| err(&e))?)),
+        Val::Bool(b) => Ok(tree.bool(b)),
+        Val::Str(s) => tree.str(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Model(s) => tree.model(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Set(xs) => {
+            let members = xs
+                .into_iter()
+                .map(|x| canon_val(x, tree))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            tree.set(members).map_err(|e| err(&e))
+        }
+        Val::Seq(xs) => {
+            let elems = xs
+                .into_iter()
+                .map(|x| canon_val(x, tree))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            tree.seq(elems).map_err(|e| err(&e))
+        }
+        Val::Rec(fs) => {
+            let fields = fs
+                .into_iter()
+                .map(|(k, x)| Ok((ranked(&k)?, canon_val(x, tree)?)))
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            tree.record(fields).map_err(|e| err(&e))
+        }
+        Val::Fun(kvs) => {
+            let graph = kvs
+                .into_iter()
+                .map(|(k, x)| Ok((canon_val(k, tree)?, canon_val(x, tree)?)))
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            tree.function(graph).map_err(|e| err(&e))
+        }
+    }
+}
+
+/// Everything a warm JIT check needs to skip `pipeline::compile`
+pub(crate) struct WarmJit {
+    pub(crate) artifact: Artifact,
+    pub(crate) model: CachedModel,
+    pub(crate) code: CodeUse,
+}
+
+fn meta_checksum(key: &Key, target_id: &str, payload: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"warpspec-jit-meta-v1");
+    hash.update(META_FORMAT.to_le_bytes());
+    hash.update(warpspec_cranelift::wscode::FORMAT.to_le_bytes());
+    hash.update(warpspec_host::HOST_VERSION.to_le_bytes());
+    hash.update(warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
+    for part in [
+        key::code_build().as_bytes(),
+        target_id.as_bytes(),
+        key.bytes(),
+        payload,
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
+
+fn encode_meta(key: &Key, meta: &CachedJitMeta) -> Result<Vec<u8>> {
+    let target = warpspec_cranelift::target_id().map_err(|e| eyre!(e))?;
+    let payload = serde_json::to_vec(meta)?;
+    let sum = meta_checksum(key, &target, &payload);
+    let mut out = Vec::with_capacity(META_HEADER_LEN + payload.len());
+    out.extend_from_slice(META_MAGIC);
+    out.extend_from_slice(&META_FORMAT.to_le_bytes());
+    out.extend_from_slice(&warpspec_cranelift::wscode::FORMAT.to_le_bytes());
+    out.extend_from_slice(&warpspec_host::HOST_VERSION.to_le_bytes());
+    out.extend_from_slice(&warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&sum);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn decode_meta(key: &Key, bytes: &[u8]) -> Option<CachedJitMeta> {
+    if bytes.len() < META_HEADER_LEN || &bytes[..8] != META_MAGIC {
+        return None;
+    }
+    let format = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let wscode_format = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let host_version = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let contract_hash = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    if format != META_FORMAT
+        || wscode_format != warpspec_cranelift::wscode::FORMAT
+        || host_version != warpspec_host::HOST_VERSION
+        || contract_hash != warpspec_trace::GENERATOR_CONTRACT_HASH
+    {
+        return None;
+    }
+    let payload_len = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
+    let payload = bytes.get(META_HEADER_LEN..)?;
+    if payload.len() != payload_len {
+        return None;
+    }
+    let target = warpspec_cranelift::target_id().ok()?;
+    let expected = meta_checksum(key, &target, payload);
+    if bytes[40..72] != expected {
+        return None;
+    }
+    serde_json::from_slice(payload).ok()
+}
+
+fn read_meta_bytes(root: &Path, key: &Key) -> Result<Vec<u8>> {
+    let file = CacheDir::under(root, "v1/meta").open_regular(format!("{key}.wsmeta"))?;
+    ensure!(file.metadata()?.len() <= 64 << 20, "oversized jit metadata");
+    let mut bytes = vec![];
+    (&file).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_bytes: &[u8]) -> bool {
+    if package.request() != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)) {
+        return false;
+    }
+    let Some(m) = package.lir() else {
+        return false;
+    };
+    let Ok(lowered) = lower_cpu_module(m.clone(), package.name()) else {
+        return false;
+    };
+    let Ok(module_digest) = warpspec_lir::wire::module_digest(m.module()) else {
+        return false;
+    };
+    let wscode_sha256: [u8; 32] = Sha256::digest(wscode_bytes).into();
+    let cached = CachedJitMeta {
+        wscode_sha256,
+        module_digest,
+        meta: lowered.meta,
+        layout: package.layout().clone(),
+        intern: m.intern.clone(),
+        init_stop: m.meta.init_stop.clone(),
+        unkeyed_init: m.meta.unkeyed_init.clone(),
+        checks_liveness: package.checks_liveness(),
+        slot_famw: m.shape().map(|s| s.famw),
+    };
+    let Ok(encoded) = encode_meta(key, &cached) else {
+        return false;
+    };
+    let dir = CacheDir::under(root, "v1/meta");
+    if dir.ensure_dir().is_err() {
+        return false;
+    }
+    dir.write_atomic(format!("{key}.wsmeta"), &encoded, Replace::Any)
+        .is_ok()
+}
+
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
     let file = CacheDir::under(root, "v1/code").open_regular(format!("{key}.wscode"))?;
     ensure!(file.metadata()?.len() <= 512 << 20, "oversized code image");
@@ -66,7 +343,10 @@ pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
 }
 
 enum Lookup {
-    Hit(Artifact),
+    Hit {
+        artifact: Artifact,
+        wrote_meta: bool,
+    },
     Written(Artifact),
 }
 
@@ -82,7 +362,7 @@ pub(crate) fn image(
     if !limits.keeps_images() {
         return compile(m);
     }
-    Ok(cached_image(root, key, m, limits)?.0)
+    Ok(cached_image(root, key, m, None, limits)?.0)
 }
 
 /// The code image of `m` under `key`, and whether the cache already held it
@@ -90,10 +370,19 @@ fn cached_image(
     root: &Path,
     key: &Key,
     m: &VerifiedModule,
+    package: Option<&CompiledPackage>,
     limits: Limits,
 ) -> Result<(Artifact, bool)> {
-    match lookup(root, key, m)? {
-        Lookup::Hit(a) => Ok((a, true)),
+    match lookup(root, key, m, package)? {
+        Lookup::Hit {
+            artifact,
+            wrote_meta,
+        } => {
+            if wrote_meta {
+                limits.trim(root);
+            }
+            Ok((artifact, true))
+        }
         Lookup::Written(a) => {
             limits.trim(root);
             Ok((a, false))
@@ -108,8 +397,8 @@ fn compile(m: &VerifiedModule) -> Result<Artifact> {
     })
 }
 
-/// The cached image of `m` under `key`, none on a miss, without compiling one
-fn hit(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Option<Artifact>> {
+/// The cached image of `m` under `key` and its raw bytes, none on a miss, without compiling one
+fn hit(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Option<(Artifact, Vec<u8>)>> {
     let _lock = lock(root, false)?;
     let code = CacheDir::under(root, "v1/code");
     code.ensure_dir()?;
@@ -119,24 +408,37 @@ fn hit(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Option<Artifact>> {
         && image.matches_module(m)
     {
         warpspec_cachefile::touch_if_stale(&code.open_regular(format!("{key}.wscode"))?);
-        return Ok(Some(image));
+        return Ok(Some((image, bytes)));
     }
     Ok(None)
 }
 
-fn lookup(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Lookup> {
-    if let Some(image) = hit(root, key, m)? {
-        return Ok(Lookup::Hit(image));
+fn lookup(
+    root: &Path,
+    key: &Key,
+    m: &VerifiedModule,
+    package: Option<&CompiledPackage>,
+) -> Result<Lookup> {
+    if let Some((artifact, bytes)) = hit(root, key, m)? {
+        let wrote_meta = package.is_some_and(|package| {
+            lock(root, false)
+                .ok()
+                .is_some_and(|_lock| write_jit_meta(root, key, package, &bytes))
+        });
+        return Ok(Lookup::Hit {
+            artifact,
+            wrote_meta,
+        });
     }
     let _lock = lock(root, false)?;
     let code = CacheDir::under(root, "v1/code");
     let name = format!("{key}.wscode");
     let image = compile(m)?;
-    code.write_atomic(
-        name,
-        &image.encode(key.bytes()).map_err(|e| eyre!(e))?,
-        Replace::Any,
-    )?;
+    let encoded = image.encode(key.bytes()).map_err(|e| eyre!(e))?;
+    code.write_atomic(name, &encoded, Replace::Any)?;
+    if let Some(package) = package {
+        let _ = write_jit_meta(root, key, package, &encoded);
+    }
     Ok(Lookup::Written(image))
 }
 
@@ -146,8 +448,6 @@ use crate::{
     request::{CacheLimit, CachePolicy, Request},
     runner::rustc,
 };
-use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
-use warpspec_interp::CompilerInput;
 
 pub(crate) const DEFAULT_LIMIT: CacheLimit = CacheLimit::Bytes(128 << 20);
 pub(crate) struct Store {
@@ -273,6 +573,16 @@ impl Store {
         digest: SourceDigest,
         _pinned: &Pinned,
     ) -> Result<Option<Self>> {
+        Self::for_model_unpinned(spec, cfg, options, cache, digest)
+    }
+
+    fn for_model_unpinned(
+        spec: &Path,
+        cfg: &Path,
+        options: &warpspec_interp::Options,
+        cache: &crate::request::Cache,
+        digest: SourceDigest,
+    ) -> Result<Option<Self>> {
         let Some((dir, limits)) = cache_policy_parts(cache) else {
             return Ok(None);
         };
@@ -392,6 +702,99 @@ impl<'s> InputKey<'s> {
         )
     }
 
+    /// Loads a validated warm JIT `.wscode` image and its paired metadata for `input`, returning
+    /// `None` if either file is missing, corrupt, mismatched, or incompatible so the caller
+    /// cleanly falls back to compiling
+    pub(crate) fn warm_jit(&self, input: &CompilerInput<'_>) -> Option<WarmJit> {
+        if !self.store.limits.keeps_images() {
+            return None;
+        }
+        if input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)) {
+            return None;
+        }
+        let _lock = lock(&self.store.root, false).ok()?;
+        let wscode_bytes = read(&self.store.root, &self.key).ok()?;
+        let meta_bytes = read_meta_bytes(&self.store.root, &self.key).ok()?;
+        let cached = decode_meta(&self.key, &meta_bytes)?;
+        let actual_sha: [u8; 32] = Sha256::digest(&wscode_bytes).into();
+        if cached.wscode_sha256 != actual_sha {
+            return None;
+        }
+        if cached.meta.name != input.identity.name
+            || cached.meta.words != cached.layout.words()
+            || cached.meta.tlc_action_ids.len() != cached.layout.slot_names().len()
+            || cached.meta.uses_intern != cached.intern.is_some()
+            || (cached.layout.uses_intern() && cached.intern.is_none())
+            || cached.meta.inv_eval_error != warpspec_abi::INV_EVAL_ERROR
+            || cached.meta.inv_overflow != warpspec_abi::INV_OVERFLOW
+            || cached.meta.dropped_checks
+            || matches!(cached.meta.pruned, Pruned::Skipped)
+            || cached.meta.runtime.is_some()
+        {
+            return None;
+        }
+        match &cached.meta.liveness {
+            Some(Liveness::Lowered(live)) => live.check().ok()?,
+            Some(Liveness::Unsupported(_)) => return None,
+            None => {}
+        }
+        let artifact_id = ArtifactId::from_hex(&cached.module_digest).ok()?;
+        // SAFETY: only load this user's compiler cache for the freshly computed key after
+        // verifying the paired metadata checksum and `.wscode` SHA-256
+        let artifact = unsafe { Artifact::decode(&wscode_bytes, self.key.bytes()) }.ok()?;
+        let img_meta = artifact.model.meta();
+        let expected_layout_id = LayoutId::for_model(&cached.layout, cached.intern.as_ref());
+        if img_meta.words as usize != cached.meta.words
+            || img_meta.check_deadlock != cached.meta.check_deadlock
+            || img_meta.view != cached.meta.view
+            || img_meta.symmetry != cached.meta.symmetry
+            || img_meta.init != cached.meta.init
+            || img_meta.init_generated != cached.meta.init_generated
+            || img_meta.init_at != cached.meta.init_at
+            || img_meta.tlc_action_ids != cached.meta.tlc_action_ids
+            || img_meta.init_stop != cached.init_stop
+            || img_meta.unkeyed_init != cached.unkeyed_init
+            || img_meta.runtime
+            || img_meta.layout != Some(expected_layout_id)
+            || artifact.live.is_some() != matches!(cached.meta.liveness, Some(Liveness::Lowered(_)))
+        {
+            return None;
+        }
+        let code_dir = CacheDir::under(&self.store.root, "v1/code");
+        if let Ok(file) = code_dir.open_regular(format!("{}.wscode", self.key)) {
+            warpspec_cachefile::touch_if_stale(&file);
+        }
+        let meta_dir = CacheDir::under(&self.store.root, "v1/meta");
+        if let Ok(file) = meta_dir.open_regular(format!("{}.wsmeta", self.key)) {
+            warpspec_cachefile::touch_if_stale(&file);
+        }
+        let model = CachedModel {
+            startup: input.identity.clone(),
+            request: input.request,
+            artifact_id,
+            meta: cached.meta,
+            layout: cached.layout,
+            intern: cached.intern,
+            init_stop: cached.init_stop,
+            unkeyed_init: cached.unkeyed_init,
+            has_init_pruned: !img_meta.init_pruned.is_empty(),
+            checks_liveness: cached.checks_liveness,
+            module_digest: cached.module_digest,
+            slot_famw: cached.slot_famw,
+            arena: None,
+        };
+        let code = CodeUse {
+            key: self.key.clone(),
+            hit: true,
+            dir: code_dir.path(),
+        };
+        Some(WarmJit {
+            artifact,
+            model,
+            code,
+        })
+    }
+
     /// Binds this pre-compile key to `package` once it is verified against `input`, reusing
     /// the key without rereading source files
     pub(crate) fn bind<'p>(
@@ -412,6 +815,7 @@ impl<'s> InputKey<'s> {
             code_key: self.key,
             runner_key,
             module,
+            package,
         })
     }
 }
@@ -429,6 +833,7 @@ pub(crate) struct CodeUse {
 /// One check's compiled package under its cache keys
 pub(crate) struct Keyed<'s> {
     module: &'s VerifiedModule,
+    package: &'s CompiledPackage,
     store: &'s Store,
     /// Pre-compile key for JIT `.wscode` images (verified against `module` on decode)
     code_key: Key,
@@ -453,7 +858,13 @@ impl Keyed<'_> {
         if !store.limits.keeps_images() {
             return None;
         }
-        let artifact = hit(&store.root, &self.code_key, self.module).ok()??;
+        let (artifact, wscode_bytes) = hit(&store.root, &self.code_key, self.module).ok()??;
+        let wrote_meta = lock(&store.root, false).ok().is_some_and(|_lock| {
+            write_jit_meta(&store.root, &self.code_key, self.package, &wscode_bytes)
+        });
+        if wrote_meta {
+            store.limits.trim(&store.root);
+        }
         Some((artifact, self.image_use(true)))
     }
 
@@ -472,8 +883,14 @@ impl Keyed<'_> {
         if !store.limits.keeps_images() {
             return None;
         }
-        let (artifact, hit) =
-            cached_image(&store.root, &self.code_key, self.module, store.limits).ok()?;
+        let (artifact, hit) = cached_image(
+            &store.root,
+            &self.code_key,
+            self.module,
+            Some(self.package),
+            store.limits,
+        )
+        .ok()?;
         Some((artifact, self.image_use(hit)))
     }
 
@@ -641,7 +1058,7 @@ impl Limits {
                     entries.retain(|e| {
                         !e.old
                             && if only_jit {
-                                e.key.is_some()
+                                e.key.is_some() || e.jit_meta
                             } else {
                                 e.area != eviction::Area::Nvrtc
                                     && (self.limit.is_some() || e.area != eviction::Area::Target)
@@ -722,6 +1139,42 @@ impl RunnerDir {
 pub(crate) struct ScratchRunner {
     pub(crate) runner: rustc::Runner,
     _scratch: tempfile::TempDir,
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Result, SourceDigest, Store};
+    use crate::request::Request;
+    use std::path::Path;
+
+    /// Constructs a cache store for unit tests without holding the process-wide upgrade lock
+    /// on the test binary directory, which `install::tests` acquires exclusively
+    pub(crate) fn store_for_check(
+        request: &Request,
+        digest: SourceDigest,
+    ) -> Result<Option<Store>> {
+        let digest = if Store::wants_digest(request) {
+            digest
+        } else {
+            SourceDigest::Known(None)
+        };
+        Store::for_model_unpinned(
+            &request.spec,
+            &request.cfg,
+            &request.options,
+            &request.effects.cache,
+            digest,
+        )
+    }
+
+    pub(crate) fn store_for_model(
+        spec: &Path,
+        cfg: &Path,
+        options: &warpspec_interp::Options,
+        cache: &crate::request::Cache,
+    ) -> Result<Option<Store>> {
+        Store::for_model_unpinned(spec, cfg, options, cache, SourceDigest::ReadNow)
+    }
 }
 
 #[cfg(test)]
@@ -837,7 +1290,6 @@ mod tests {
         std::fs::write(&tla, original).unwrap();
         std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
 
-        let pinned = crate::install::Pinned::acquire().unwrap();
         let cache = crate::request::Cache {
             policy: CachePolicy::Directory {
                 dir: root.join("cache"),
@@ -846,7 +1298,7 @@ mod tests {
             },
             code_limit: None,
         };
-        let store = Store::for_model(&tla, &cfg, &Options::default(), &cache, &pinned)
+        let store = test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
             .unwrap()
             .expect("cache enabled");
         let effects = crate::dispatch::CheckEffects::new().unwrap();
@@ -908,7 +1360,6 @@ mod tests {
         .unwrap();
         std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
 
-        let pinned = crate::install::Pinned::acquire().unwrap();
         let cache = crate::request::Cache {
             policy: CachePolicy::Directory {
                 dir: root.join("cache"),
@@ -917,7 +1368,7 @@ mod tests {
             },
             code_limit: None,
         };
-        let store = Store::for_model(&tla, &cfg, &Options::default(), &cache, &pinned)
+        let store = test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
             .unwrap()
             .expect("cache enabled");
         let effects = crate::dispatch::CheckEffects::new().unwrap();
@@ -1094,5 +1545,108 @@ mod tests {
         // default JIT / Automatic(Auto) with cache enabled wants a digest
         let default_req = make_request(&[], &[]);
         assert!(Store::wants_digest(&default_req));
+    }
+
+    #[test]
+    fn warm_jit_validates_metadata_checksum_and_wscode_hash() {
+        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tla = root.join("M.tla");
+        let cfg = root.join("M.cfg");
+        std::fs::write(
+            &tla,
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\n====\n",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+        let cache = crate::request::Cache {
+            policy: CachePolicy::Directory {
+                dir: root.join("cache"),
+                dir_origin: crate::request::CacheOrigin::Flag,
+                limit: None,
+            },
+            code_limit: None,
+        };
+        let store = test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
+            .unwrap()
+            .expect("cache enabled");
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Options::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                let key_hex = key.key.to_string();
+                assert!(key.warm_jit(&input).is_none());
+
+                // writing the JIT image also writes its paired validated metadata
+                let keyed = key.bind(&input, &package).unwrap();
+                let (_, used) = keyed.image().unwrap();
+                assert!(!used.hit);
+                let meta_path = root.join(format!("cache/v1/meta/{key_hex}.wsmeta"));
+                let code_path = root.join(format!("cache/v1/code/{key_hex}.wscode"));
+                assert!(meta_path.is_file());
+                assert!(code_path.is_file());
+
+                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+                let warm = key2.warm_jit(&input).expect("warm JIT cache hit");
+                assert!(warm.code.hit);
+                assert_eq!(warm.model.words(), package.words());
+                assert_eq!(warm.model.artifact_id(), package.artifact_id());
+
+                // corrupting the metadata bytes makes warm_jit return None
+                let good_meta = std::fs::read(&meta_path).unwrap();
+                let mut bad_meta = good_meta.clone();
+                let last = bad_meta.len() - 1;
+                bad_meta[last] ^= 0xff;
+                std::fs::write(&meta_path, &bad_meta).unwrap();
+                assert!(key2.warm_jit(&input).is_none());
+
+                // restoring metadata and removing it makes warm_jit return None
+                std::fs::remove_file(&meta_path).unwrap();
+                assert!(key2.warm_jit(&input).is_none());
+                std::fs::write(&meta_path, &good_meta).unwrap();
+                assert!(key2.warm_jit(&input).is_some());
+
+                // corrupting .wscode breaks the wscode_sha256 binding
+                let good_code = std::fs::read(&code_path).unwrap();
+                std::fs::write(&code_path, b"corrupt").unwrap();
+                assert!(key2.warm_jit(&input).is_none());
+                std::fs::write(&code_path, &good_code).unwrap();
+                assert!(key2.warm_jit(&input).is_some());
+
+                // eviction::scan tracks v1/meta/*.wsmeta under Area::Code with jit_meta = true
+                // and key = None so doctor skips it while clean/prune removes it
+                let entries = eviction::scan(&root.join("cache")).unwrap();
+                let meta_entry = entries
+                    .iter()
+                    .find(|e| e.path == meta_path)
+                    .expect("meta file scanned");
+                assert_eq!(meta_entry.area, eviction::Area::Code);
+                assert!(meta_entry.jit_meta);
+                assert!(meta_entry.key.is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

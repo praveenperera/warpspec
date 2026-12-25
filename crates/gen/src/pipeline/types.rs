@@ -15,7 +15,7 @@ use warpspec_lir::ir::LayoutId;
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
-use warpspec_sema::startup::{PackedModel, StartupIdentity};
+use warpspec_sema::startup::PackedModel;
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::Tree;
 use warpspec_value::canon::{AdmissionError, CanonValue};
@@ -24,7 +24,7 @@ use warpspec_value::error::ResourceStop;
 use super::lower::LowerError;
 
 pub use warpspec_sema::startup::{
-    CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform,
+    CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform, StartupIdentity,
 };
 
 /// Knobs governing schema selection and integer widths. What the model is for and where it

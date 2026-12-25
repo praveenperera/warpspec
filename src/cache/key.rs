@@ -7,6 +7,11 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 
+/// Build-time fingerprint of the compiler and runtime code used to key cache files
+pub(crate) fn code_build() -> &'static str {
+    CODE_BUILD
+}
+
 pub(crate) struct Sources(Sha256);
 
 #[derive(Clone)]

@@ -362,3 +362,273 @@ fn gen_wscode_warms_jit_cache_for_subsequent_check() {
         "gen --target wscode must populate the same cache key that check --cpu-backend jit looks up: {report}"
     );
 }
+
+#[test]
+fn warm_jit_skips_compile_preserves_metadata_and_produces_exact_violation_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let spec = root.join("Counter.tla");
+    let cfg = root.join("Counter.cfg");
+    fs::write(
+        &spec,
+        "\
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 10 /\\ x' = x + 1
+Small == x < 4
+====
+",
+    )
+    .unwrap();
+    fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Small\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "Counter.tla",
+                "Counter.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // cold run compiles and reports the invariant violation with exact trace
+    let (code_cold, cold) = run(&[]);
+    assert_eq!(code_cold, Some(12), "{cold}");
+    assert_eq!(cold["result"], "violation", "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    assert!(
+        cold["timings"]["generate_s"].as_f64().unwrap() > 0.0,
+        "{cold}"
+    );
+    assert_eq!(cold["trace"].as_array().unwrap().len(), 5, "{cold}");
+    assert_eq!(cold["trace"][4]["vars"]["x"], 4, "{cold}");
+
+    // warm run skips pipeline::compile (generate_s == 0.0) and lazily compiles the trace
+    let (code_warm, warm) = run(&[]);
+    assert_eq!(code_warm, Some(12), "{warm}");
+    assert_eq!(warm["result"], "violation", "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(
+        warm["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{warm}"
+    );
+    assert_eq!(warm["model"], cold["model"], "{warm}");
+    assert_eq!(warm["stats"], cold["stats"], "{warm}");
+    assert_eq!(warm["violation"], cold["violation"], "{warm}");
+    assert_eq!(warm["trace"], cold["trace"], "{warm}");
+
+    // corrupting the metadata file cleanly falls back to recompiling without error
+    let key = warm["cache"]["key"].as_str().unwrap();
+    let meta_path = cache.join(format!("v1/meta/{key}.wsmeta"));
+    assert!(meta_path.is_file());
+    fs::write(&meta_path, b"corrupt wsmeta bytes").unwrap();
+    let (code_recover, recover) = run(&[]);
+    assert_eq!(code_recover, Some(12), "{recover}");
+    assert_eq!(recover["trace"], cold["trace"], "{recover}");
+    assert_eq!(recover["model"], cold["model"], "{recover}");
+
+    // next warm run hits the freshly rewritten metadata again
+    let (code_warm2, warm2) = run(&[]);
+    assert_eq!(code_warm2, Some(12), "{warm2}");
+    assert_eq!(warm2["cache"]["hit"], true, "{warm2}");
+    assert_eq!(
+        warm2["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{warm2}"
+    );
+    assert_eq!(warm2["trace"], cold["trace"], "{warm2}");
+
+    // doctor stays healthy with v1/meta present
+    let doctor = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["doctor", "--json", "--cache-dir"])
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(doctor.status.success(), "{doctor:?}");
+    let doc_json: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true, "{doc_json}");
+}
+
+#[test]
+fn auto_compact_encoding_limit_stops_with_capacity_not_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let spec = root.join("Overflow.tla");
+    let cfg = root.join("Overflow.cfg");
+    fs::write(
+        &spec,
+        "\
+---- MODULE Overflow ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+====
+",
+    )
+    .unwrap();
+    fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env("WARPSPEC_TIER0", "off")
+        .args([
+            "check",
+            "Overflow.tla",
+            "Overflow.cfg",
+            "--cpu",
+            "--cpu-backend",
+            "auto",
+            "--compact",
+            "64",
+            "--int-bits",
+            "4",
+            "--no-auto-widen",
+            "--no-cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let json: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+    assert_eq!(json["result"], "stopped", "{json}");
+    assert_eq!(
+        json["error"]["kind"], "capacity",
+        "encoding limit under auto + --compact must report capacity, not unsupported: {json}"
+    );
+    assert_ne!(json["error"]["reason"], "unsupported", "{json}");
+}
+
+#[test]
+fn warm_jit_skips_compile_for_liveness_and_interned_arena_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+
+    // 1. Liveness violation producing a lasso trace on a warm cache hit
+    let live_spec = root.join("LiveFail.tla");
+    let live_cfg = root.join("LiveFail.cfg");
+    fs::write(
+        &live_spec,
+        "\
+---- MODULE LiveFail ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+AlwaysSmall == <>(x = 5)
+====
+",
+    )
+    .unwrap();
+    fs::write(&live_cfg, "SPECIFICATION Spec\nPROPERTY AlwaysSmall\n").unwrap();
+
+    let run = |tla: &str, cfg: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args(["check", tla, cfg, "--cpu", "--cpu-backend", "jit", "--json"])
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    let assert_same_counts = |warm: &Value, cold: &Value| {
+        for field in [
+            "generated",
+            "distinct",
+            "depth",
+            "queue",
+            "init",
+            "init_generated",
+            "widest_level",
+        ] {
+            assert_eq!(
+                warm["stats"][field], cold["stats"][field],
+                "{field}: {warm}"
+            );
+        }
+    };
+
+    let (code_cold, cold_live) = run("LiveFail.tla", "LiveFail.cfg");
+    assert_eq!(code_cold, Some(13), "{cold_live}");
+    assert_eq!(cold_live["cache"]["hit"], false, "{cold_live}");
+    assert!(!cold_live["lasso_trace"].is_null(), "{cold_live}");
+
+    let (code_warm, warm_live) = run("LiveFail.tla", "LiveFail.cfg");
+    assert_eq!(code_warm, Some(13), "{warm_live}");
+    assert_eq!(warm_live["cache"]["hit"], true, "{warm_live}");
+    assert_eq!(
+        warm_live["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{warm_live}"
+    );
+    assert_eq!(warm_live["model"], cold_live["model"], "{warm_live}");
+    assert_same_counts(&warm_live, &cold_live);
+    assert_eq!(
+        warm_live["lasso_trace"], cold_live["lasso_trace"],
+        "{warm_live}"
+    );
+
+    // 2. Interned-value arena model with a violation trace on a warm cache hit
+    let dyn_spec = root.join("DynArena.tla");
+    let dyn_cfg = root.join("DynArena.cfg");
+    fs::write(
+        &dyn_spec,
+        "\
+---- MODULE DynArena ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"set\", v |-> {1, 2}])
+        \\/ (x.tag = \"set\" /\\ x' = [tag |-> \"num\", v |-> 0])
+NoSet == x.tag # \"set\"
+====
+",
+    )
+    .unwrap();
+    fs::write(&dyn_cfg, "INIT Init\nNEXT Next\nINVARIANT NoSet\n").unwrap();
+
+    let (code_cold, cold_dyn) = run("DynArena.tla", "DynArena.cfg");
+    assert_eq!(code_cold, Some(12), "{cold_dyn}");
+    assert_eq!(cold_dyn["cache"]["hit"], false, "{cold_dyn}");
+
+    let (code_warm, warm_dyn) = run("DynArena.tla", "DynArena.cfg");
+    assert_eq!(code_warm, Some(12), "{warm_dyn}");
+    assert_eq!(warm_dyn["cache"]["hit"], true, "{warm_dyn}");
+    assert_eq!(
+        warm_dyn["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{warm_dyn}"
+    );
+    assert_eq!(warm_dyn["model"], cold_dyn["model"], "{warm_dyn}");
+    assert_same_counts(&warm_dyn, &cold_dyn);
+    assert_eq!(warm_dyn["trace"], cold_dyn["trace"], "{warm_dyn}");
+}

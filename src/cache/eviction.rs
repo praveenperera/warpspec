@@ -25,6 +25,25 @@ pub(crate) struct Entry {
     pub used: SystemTime,
     /// Only a native image can be inspected by the JIT or charged to its separate limit
     pub key: Option<Key>,
+    /// Warm JIT metadata paired with a `.wscode` image under `v1/meta`
+    pub jit_meta: bool,
+}
+
+fn owned_jit_meta(dir: &CacheDir, name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".wsmeta") else {
+        return false;
+    };
+    if Key::parse(stem).is_none() {
+        return false;
+    }
+    let mut head = Vec::new();
+    dir.open_regular(name)
+        .and_then(|file| {
+            file.take(super::META_MAGIC.len() as u64)
+                .read_to_end(&mut head)
+        })
+        .is_ok()
+        && head == super::META_MAGIC
 }
 
 fn owned_kernel(dir: &CacheDir, name: &str) -> bool {
@@ -148,6 +167,7 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                     size,
                     used,
                     key,
+                    jit_meta: false,
                 });
             }
         }
@@ -182,8 +202,37 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                     size,
                     used,
                     key: None,
+                    jit_meta: false,
                 });
             }
+        }
+    }
+    let meta_dir = CacheDir::under(root, "v1/meta");
+    if matches!(
+        probe_real_dir_under(root, meta_dir.rel())?,
+        ExistingDir::Real
+    ) {
+        for item in fs::read_dir(meta_dir.path())? {
+            let item = item?;
+            if !item.file_type()?.is_file()
+                || !item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| owned_jit_meta(&meta_dir, name))
+            {
+                continue;
+            }
+            let path = item.path();
+            let (size, used) = measure(&path)?;
+            entries.push(Entry {
+                path,
+                area: Area::Code,
+                old: false,
+                size,
+                used,
+                key: None,
+                jit_meta: true,
+            });
         }
     }
     entries.sort_by(|a, b| (a.used, &a.path).cmp(&(b.used, &b.path)));

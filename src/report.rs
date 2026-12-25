@@ -358,6 +358,20 @@ impl Output {
         self.model = model::Model::of(package, self.no_deadlock, generate);
     }
 
+    /// Records the model loaded from the warm JIT cache without invoking `pipeline::compile`
+    pub(crate) fn generated_cached(
+        &mut self,
+        meta: &warpspec_lir::meta::ModelMeta,
+        unkeyed_init: usize,
+    ) {
+        self.model = Some(model::Model::of_meta(
+            meta,
+            unkeyed_init,
+            self.no_deadlock,
+            Duration::ZERO,
+        ));
+    }
+
     /// Records that `build` went into the model's native code, which is no part of a search
     /// already started
     pub(crate) fn spent_building(&mut self, build: Duration) {
