@@ -12,7 +12,7 @@ use warpspec_sema::plan::{
     StartupStep,
 };
 use warpspec_sema::projection::ViewProjection;
-use warpspec_sema::resolve::{AppliedParameters, Resolver};
+use warpspec_sema::resolve::{AppliedParameters, Resolver, ThreadedAliases};
 use warpspec_syntax::cfg::{self, Config};
 use warpspec_syntax::lower::{self, Ast};
 
@@ -116,6 +116,7 @@ pub(super) struct Checked<'a> {
     pub(super) const_names: Vec<String>,
     pub(super) fresh_names: Vec<String>,
     pub(super) applied: AppliedParameters,
+    pub(super) threaded_aliases: ThreadedAliases,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
     pub(super) ops: Vec<OpDef>,
@@ -869,6 +870,7 @@ impl<'a> Resolved<'a> {
             const_names,
             fresh_names,
             applied,
+            threaded_aliases,
             java_operators,
             locations,
             ops,
@@ -883,6 +885,7 @@ impl<'a> Resolved<'a> {
             const_names,
             fresh_names,
             applied,
+            threaded_aliases,
             java_operators,
             locations,
             ops,

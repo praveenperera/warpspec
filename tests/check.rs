@@ -1939,6 +1939,8 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     for (spec, cfg, want) in [
         ("NestFwd", "NestFwd", (13, 30, 5)),
         ("NestParam", "NestParam", (35, 59, 8)),
+        ("ParamNest", "ParamNest", (18, 43, 6)),
+        ("ParamStateInst", "ParamStateInst", (648, 2224, 17)),
         ("AssumeOnly", "AssumeOnly", (0, 0, 0)),
         ("SubSeqFun", "SubSeqFun", (64, 96, 2)),
         ("SubSeqConst", "SubSeqConst", (7, 11, 2)),
@@ -1962,18 +1964,33 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     }
     let out = run(&[
         "check",
+        "specs/regress/ParamStateInst.tla",
+        "specs/regress/ParamStateTrace.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "ParamStateTrace: {}",
+        stdout(&out)
+    );
+    let v = json(&out);
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "NotBothFull", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(6), "{v}");
+    let out = run(&[
+        "check",
         "specs/regress/AssumeOnly.tla",
         "specs/regress/AssumeOnlyFalse.cfg",
         "--cpu",
+        "--json",
     ]);
-    assert_eq!(out.status.code(), Some(10));
-    assert!(
-        stdout(&out).contains(
-            "Error: Assumption line 7, col 8 to line 7, col 46 of module AssumeOnly is false."
-        ),
-        "{}",
-        stdout(&out)
-    );
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["error"]["kind"], "assumption", "{v}");
+    assert!(v["stats"].is_null(), "{v}");
     // TLC evaluates the set a filter ranges over though the subset tested is empty, builds a
     // filter over a set it can list, and stops on an ASSUME it fails to evaluate in a spec
     // with behaviors too, so none of these passes
@@ -1983,6 +2000,8 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
         "AssumeNext",
         "AssumeAssert",
         "AssumeNonBool",
+        "QualWrapper",
+        "QualNative",
     ] {
         let out = run(&[
             "check",
@@ -1996,37 +2015,19 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
         assert_eq!(v["error"]["kind"], "assumption", "{spec}: {v}");
         assert!(v["stats"].is_null(), "{v}");
     }
-    // TLC computes Bitwise's shiftR in Java through a named instance, also of a module that
-    // instantiates Bitwise without a name, which the generator does not, so the check is
-    // refused rather than pass without the ASSUME or report a failure TLC decides
-    for spec in ["QualWrapper", "QualNative"] {
-        let out = run(&[
-            "check",
-            &format!("specs/regress/{spec}.tla"),
-            &format!("specs/regress/{spec}.cfg"),
-            "--cpu",
-        ]);
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
-        assert!(
-            text.contains("unsupported: the generator cannot evaluate the ASSUME")
-                && text.contains("Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance"),
-            "{spec}: {text}"
-        );
-    }
     // the set a filter over Nat ranges over is evaluated though no element is tested
     let out = run(&[
         "check",
         "specs/regress/SubsetBaseCheck.tla",
         "specs/regress/SubsetBaseCheck.cfg",
         "--cpu",
+        "--json",
     ]);
-    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
-    assert!(
-        stdout(&out).contains("Error: Evaluating invariant Inv failed on an initial state."),
-        "{}",
-        stdout(&out)
-    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{v}");
 }
 
 /// Generator gaps found against TLC, each now checked as TLC checks it: IF over a singleton

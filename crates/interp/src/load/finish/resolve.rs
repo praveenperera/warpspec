@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
 use warpspec_sema::level::{Level, LevelSemantics};
 use warpspec_sema::resolve::{
-    AppliedParameters, FreshScopes, Globals, References, Resolver, Scope,
+    AppliedParameters, FreshScopes, Globals, References, Resolver, Scope, ThreadedAliases,
 };
 use warpspec_sema::shadow::STANDARD;
 use warpspec_syntax::lower::{self, Def};
@@ -28,11 +28,13 @@ pub(super) struct Resolved<'a> {
     pub(super) orig_index: HashMap<String, OpId>,
     pub(super) copies: Vec<Substitution>,
     pub(super) op_params: Vec<Vec<u32>>,
+    pub(super) op_threaded_params: Vec<Option<Vec<String>>>,
     pub(super) natives: HashMap<OpId, BuiltinId>,
     pub(super) const_names: Vec<String>,
     pub(super) fresh_scopes: FreshScopes,
     pub(super) fresh_names: Vec<String>,
     pub(super) applied: AppliedParameters,
+    pub(super) threaded_aliases: ThreadedAliases,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
     pub(super) ops: Vec<OpDef>,
@@ -50,6 +52,7 @@ impl Resolved<'_> {
             cfg_overrides: &self.loader.cfg_overrides,
             ops: &self.loader.index,
             op_params: &self.op_params,
+            op_threaded_params: &self.op_threaded_params,
             ambiguous: &self.loader.ambiguous,
             natives: &self.natives,
             skipped: &self.loader.skipped,
@@ -57,6 +60,7 @@ impl Resolved<'_> {
             names: &self.loader.names,
             fresh: &self.fresh_scopes,
             applied: &self.applied,
+            threaded_aliases: &self.threaded_aliases,
         }
     }
 }
@@ -73,6 +77,7 @@ impl<'a> Indexed<'a> {
             java_index,
             java_clean_ids,
             op_params,
+            op_threaded_params,
             natives,
             const_names,
             fresh_scopes,
@@ -88,6 +93,7 @@ impl<'a> Indexed<'a> {
         // the Java helpers read their modules' text, which no cfg binding changes
         let java_refs = References::new(var_ids);
         let applied = AppliedParameters::default();
+        let threaded_aliases = ThreadedAliases::default();
         let mut locations = locations::Locations::default();
         let java_operators: HashSet<OpId>;
         let mut ops: Vec<OpDef>;
@@ -99,6 +105,7 @@ impl<'a> Indexed<'a> {
                 cfg_overrides: &empty_cfg_overrides,
                 ops: &java_index,
                 op_params: &op_params,
+                op_threaded_params: &op_threaded_params,
                 ambiguous: &loader.ambiguous,
                 natives: &natives,
                 skipped: &loader.skipped,
@@ -106,6 +113,7 @@ impl<'a> Indexed<'a> {
                 names: &loader.names,
                 fresh: &fresh_scopes,
                 applied: &applied,
+                threaded_aliases: &threaded_aliases,
             };
             let g = Globals {
                 references: &loader.references,
@@ -114,6 +122,7 @@ impl<'a> Indexed<'a> {
                 cfg_overrides: &loader.cfg_overrides,
                 ops: &loader.index,
                 op_params: &op_params,
+                op_threaded_params: &op_threaded_params,
                 ambiguous: &loader.ambiguous,
                 natives: &natives,
                 skipped: &loader.skipped,
@@ -121,6 +130,7 @@ impl<'a> Indexed<'a> {
                 names: &loader.names,
                 fresh: &fresh_scopes,
                 applied: &applied,
+                threaded_aliases: &threaded_aliases,
             };
             // the operators TLC computes in Java, their copies included
             java_operators = (0..loader.defs.len())
@@ -311,11 +321,13 @@ impl<'a> Indexed<'a> {
             orig_index,
             copies,
             op_params,
+            op_threaded_params,
             natives,
             const_names,
             fresh_scopes,
             fresh_names,
             applied,
+            threaded_aliases,
             java_operators,
             locations: RefCell::new(locations),
             ops,

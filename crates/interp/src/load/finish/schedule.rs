@@ -13,7 +13,7 @@ use warpspec_sema::plan::{
     StartupPlan, StartupStep, SubstituteFailure,
 };
 use warpspec_sema::projection::ViewProjection;
-use warpspec_sema::resolve::AppliedParameters;
+use warpspec_sema::resolve::{AppliedParameters, ThreadedAliases};
 use warpspec_syntax::cfg::Config;
 use warpspec_syntax::lower::Ast;
 
@@ -49,6 +49,7 @@ pub(super) struct Scheduled<'a> {
     pub(super) const_names: Vec<String>,
     pub(super) fresh_names: Vec<String>,
     pub(super) applied: AppliedParameters,
+    pub(super) threaded_aliases: ThreadedAliases,
     pub(super) java_operators: HashSet<OpId>,
     pub(super) locations: RefCell<locations::Locations>,
     pub(super) ops: Vec<OpDef>,
@@ -93,6 +94,7 @@ impl<'a> Checked<'a> {
             const_names,
             fresh_names,
             applied,
+            threaded_aliases,
             java_operators,
             locations,
             mut ops,
@@ -234,6 +236,7 @@ impl<'a> Checked<'a> {
             const_names,
             fresh_names,
             applied,
+            threaded_aliases,
             java_operators,
             locations,
             ops,

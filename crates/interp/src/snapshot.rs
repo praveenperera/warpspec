@@ -54,13 +54,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_abi::effect_gate::EffectCount;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef};
 use warpspec_sema::jvm::EnumerableRandom;
+use warpspec_sema::startup::{
+    ActiveChecks, CompilerView, Permutation, StartupAction, StartupIdentity, StartupSource,
+    TemporalAtom, TemporalPlan, TemporalTest, UnderSymmetry,
+};
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
     ProbePlatform, StartupOutput, StartupRegister,
-};
-use warpspec_sema::startup::{
-    CompilerView, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
 };
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
@@ -98,6 +100,9 @@ pub enum CompileDecline {
     UnresolvedCheck,
     /// A member of the evaluated symmetry group has no canonical model-value mapping
     Permutation(Decline),
+    /// An action, Init predicate or ENABLED form resolves a variable alias through a
+    /// parameterized instance call, which compiled backends do not unfold as an assignment target
+    ThreadedAlias,
 }
 
 impl std::fmt::Display for CompileDecline {
@@ -124,6 +129,10 @@ impl std::fmt::Display for CompileDecline {
                 "a check, temporal atom or action names an expression the frozen program does not hold"
             }
             Self::Permutation(why) => return write!(f, "cannot project SYMMETRY: {why}"),
+            Self::ThreadedAlias => {
+                "a parameterized instance assigns or keeps a variable through a parameterized \
+                 substitution call"
+            }
         })
     }
 }
@@ -647,6 +656,9 @@ unsafe impl StartupSource for StartupSnapshot {
             self.checks.thaw(&self.program, &exprs, admit)
         });
         let (checks, actions, temporal) = thawed?;
+        if has_uncompilable_threaded_alias(&self.program, &checks, &actions, temporal.as_ref()) {
+            return Err(CompileDecline::ThreadedAlias);
+        }
         let permutations = self
             .permutations
             .iter()
@@ -670,6 +682,163 @@ unsafe impl StartupSource for StartupSnapshot {
             request,
         })
     }
+}
+
+/// Whether `program` can reach a threaded parameterized-instance alias inside an Init
+/// predicate, ENABLED form, or action assignment/UNCHANGED context where compiled backends do
+/// not unfold parameterized calls as variable aliases
+fn has_uncompilable_threaded_alias<'s>(
+    program: &'s FrozenProgram,
+    checks: &ActiveChecks<'s>,
+    actions: &[StartupAction<'s>],
+    temporal: Option<&TemporalPlan<'s>>,
+) -> bool {
+    if program.threaded_aliases.is_empty() {
+        return false;
+    }
+    let ops = program.hir.ops.as_slice();
+    fn walk<'s>(roots: &[&'s Expr], ops: &'s [OpDef], visit: &mut dyn FnMut(&'s Expr)) {
+        let mut seen = vec![false; ops.len()];
+        fn go<'s>(
+            e: &'s Expr,
+            ops: &'s [OpDef],
+            seen: &mut [bool],
+            visit: &mut dyn FnMut(&'s Expr),
+        ) {
+            visit(e);
+            if let ExprKind::Call(op, _) | ExprKind::OpRef(op) = &e.kind
+                && !std::mem::replace(&mut seen[op.index()], true)
+            {
+                go(&ops[op.index()].body, ops, seen, visit);
+            }
+            e.each_child(&mut |c| go(c, ops, seen, visit));
+        }
+        for &r in roots {
+            go(r, ops, &mut seen, visit);
+        }
+    }
+    let is_var_tuple = |e: &Expr| -> bool {
+        fn ok(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Var(_) => true,
+                ExprKind::Tuple(xs) => xs.iter().all(ok),
+                _ => false,
+            }
+        }
+        ok(e)
+    };
+    let may_resolve_alias = |e: &Expr| {
+        matches!(
+            e.kind,
+            ExprKind::Call(..)
+                | ExprKind::CallLocal(..)
+                | ExprKind::Local(_)
+                | ExprKind::Label(_)
+                | ExprKind::Let(..)
+                | ExprKind::Fresh(_)
+                | ExprKind::Prime(_)
+        )
+    };
+    fn temporal_atoms<'a, 's>(plan: &'a TemporalPlan<'s>) -> Vec<&'a TemporalAtom<'s>> {
+        let mut out: Vec<&'a TemporalAtom<'s>> = plan.state.iter().chain(&plan.step).collect();
+        if let Some(replay) = &plan.replay {
+            out.extend(replay.state.iter().chain(&replay.step));
+        }
+        out
+    }
+    // any threaded alias reachable from Init or ENABLED/Fresh can assign or prime a variable
+    let mut init_and_enabled: Vec<&'s Expr> = program.plan.init.iter().collect();
+    let mut all_roots: Vec<&'s Expr> = program
+        .plan
+        .checked_exprs()
+        .chain(actions.iter().map(|a| a.expr))
+        .chain(checks.all().map(|(_, c)| c.expr))
+        .chain(checks.constraints.iter().map(|c| c.expr))
+        .chain(checks.action_constraints.iter().map(|c| c.expr))
+        .collect();
+    if let Some(plan) = temporal {
+        for atom in temporal_atoms(plan) {
+            match atom.test {
+                TemporalTest::Pred(e) => all_roots.push(e),
+                TemporalTest::Enabled { act, sub } => {
+                    init_and_enabled.push(act);
+                    init_and_enabled.push(sub);
+                    all_roots.push(act);
+                    all_roots.push(sub);
+                }
+                TemporalTest::Angle { act, sub, .. }
+                | TemporalTest::Square { act, sub }
+                | TemporalTest::Implied { act, sub } => {
+                    all_roots.push(act);
+                    all_roots.push(sub);
+                }
+            }
+        }
+    }
+    let needs_threaded_alias = |roots: &[&'s Expr]| -> bool {
+        let mut saw_threaded = false;
+        let mut saw_alias_form = false;
+        walk(roots, ops, &mut |e| {
+            if program.threaded_aliases.contains(&e.id()) {
+                saw_threaded = true;
+            }
+            match &e.kind {
+                ExprKind::Prime(_) | ExprKind::Fresh(_) => saw_alias_form = true,
+                ExprKind::Unchanged(x) | ExprKind::SquareAct(_, x) | ExprKind::AngleAct(_, x)
+                    if !is_var_tuple(x) =>
+                {
+                    saw_alias_form = true;
+                }
+                ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) if may_resolve_alias(lhs) => {
+                    saw_alias_form = true;
+                }
+                ExprKind::Builtin(BuiltinId::Subseteq, args)
+                    if args.len() == 2 && may_resolve_alias(&args[0]) =>
+                {
+                    saw_alias_form = true;
+                }
+                _ => {}
+            }
+        });
+        saw_threaded && saw_alias_form
+    };
+    let mut enabled_roots: Vec<&'s Expr> = Vec::new();
+    walk(&all_roots, ops, &mut |e| match &e.kind {
+        ExprKind::Enabled(inner) => enabled_roots.push(inner),
+        ExprKind::Fresh(f) => enabled_roots.push(&f.sub),
+        _ => {}
+    });
+    init_and_enabled.extend(enabled_roots);
+    if needs_threaded_alias(&init_and_enabled) {
+        return true;
+    }
+    // in action contexts, a threaded alias can only enter alias/UNCHANGED resolution when a
+    // prime wrapper, non-variable UNCHANGED/action subscript, or alias-shaped assignment LHS
+    // is reachable alongside it
+    let mut action_roots: Vec<&'s Expr> = program
+        .plan
+        .next
+        .iter()
+        .chain(&program.plan.fairness)
+        .chain(actions.iter().map(|a| a.expr))
+        .chain(checks.action.iter().map(|c| c.expr))
+        .chain(checks.action_constraints.iter().map(|c| c.expr))
+        .collect();
+    if let Some(plan) = temporal {
+        for atom in temporal_atoms(plan) {
+            match atom.test {
+                TemporalTest::Pred(_) => {}
+                TemporalTest::Enabled { act, sub }
+                | TemporalTest::Angle { act, sub, .. }
+                | TemporalTest::Square { act, sub }
+                | TemporalTest::Implied { act, sub } => {
+                    action_roots.push(act);
+                    action_roots.push(sub);
+                }
+            }
+        }
+    }
+    needs_threaded_alias(&action_roots)
 }
 
 #[cfg(test)]

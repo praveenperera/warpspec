@@ -38,6 +38,7 @@ pub(super) struct Indexed<'a> {
     pub(super) java_index: HashMap<String, OpId>,
     pub(super) java_clean_ids: HashSet<OpId>,
     pub(super) op_params: Vec<Vec<u32>>,
+    pub(super) op_threaded_params: Vec<Option<Vec<String>>>,
     pub(super) natives: HashMap<OpId, BuiltinId>,
     pub(super) const_names: Vec<String>,
     pub(super) fresh_scopes: FreshScopes,
@@ -175,6 +176,14 @@ impl<'a> Loader<'a> {
             .defs
             .iter()
             .map(|d| d.op_arity.iter().map(|&a| a as u32).collect())
+            .collect();
+        let op_threaded_params: Vec<Option<Vec<String>>> = self
+            .defs
+            .iter()
+            .map(|d| {
+                (!d.params.is_empty() && d.params.iter().all(|p| p.contains("!/")))
+                    .then(|| d.params.clone())
+            })
             .collect();
         // TLC binds a Java override by the module and name of the definition, wherever the
         // module's source comes from, and a cfg replacement `Op <- R` calls R, as TLC does.
@@ -387,6 +396,7 @@ impl<'a> Loader<'a> {
             java_index,
             java_clean_ids,
             op_params,
+            op_threaded_params,
             natives,
             const_names,
             fresh_scopes,

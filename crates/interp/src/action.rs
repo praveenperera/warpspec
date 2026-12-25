@@ -754,17 +754,51 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         Ok(self.next[i as usize].is_none().then_some(i))
     }
 
-    /// Follows zero-argument definitions, local LET aliases, `LET ... IN` wrappers, and
-    /// operator arguments to the underlying expression in its own frame, stopping at the
-    /// evaluator's depth limit so a cycle or deep chain is refused rather than misreported as
-    /// a TLC evaluation error
+    /// Follows zero-argument definitions, threaded zero-written-arity calls inside
+    /// parameterized instances, local LET aliases, `LET ... IN` wrappers, and operator
+    /// arguments to the underlying expression in its own frame, stopping at the evaluator's
+    /// depth limit so a cycle or deep chain is refused rather than misreported as a TLC
+    /// evaluation error
     fn resolve_alias(&self, e: &'p Expr, env: Env<'p>) -> R<(&'p Expr, Env<'p>)> {
         let _g = self.m.enter()?;
+        let threaded = self.m.prog.threaded_aliases.contains(&e.id());
         match &e.kind {
             ExprKind::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.hir.ops[*id];
                 if op.params.is_empty() && !self.m.kept(*id)? {
                     return self.resolve_alias(&op.body, None);
+                }
+            }
+            ExprKind::Call(id, args) if threaded => {
+                let op = &self.m.prog.hir.ops[*id];
+                if args.len() == op.params.len() && !self.m.kept(*id)? {
+                    let slots = self.lazy_args(args, Some(&op.params), &env)?;
+                    let fenv = push(&None, slots);
+                    return self.resolve_alias(&op.body, fenv);
+                }
+            }
+            ExprKind::CallLocal(s, args) if threaded => {
+                let (b, frame) = lookup(&env, *s);
+                match b {
+                    Binding::Let(d, ..) if args.len() == d.params.len() => {
+                        let slots = self.lazy_args(args, Some(&d.params), &env)?;
+                        let fenv = push(&Some(frame.clone()), slots);
+                        return self.resolve_alias(&d.body, fenv);
+                    }
+                    Binding::Op(Closure::Global(id)) => {
+                        let op = &self.m.prog.hir.ops[*id];
+                        if args.len() == op.params.len() && !self.m.kept(*id)? {
+                            let slots = self.lazy_args(args, Some(&op.params), &env)?;
+                            let fenv = push(&None, slots);
+                            return self.resolve_alias(&op.body, fenv);
+                        }
+                    }
+                    Binding::Op(Closure::Let(d, f)) if args.len() == d.params.len() => {
+                        let slots = self.lazy_args(args, Some(&d.params), &env)?;
+                        let fenv = push(&Some(f.clone()), slots);
+                        return self.resolve_alias(&d.body, fenv);
+                    }
+                    _ => {}
                 }
             }
             ExprKind::Local(s) => {

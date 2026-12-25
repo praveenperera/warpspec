@@ -193,6 +193,9 @@ pub struct FrozenProgram {
     pub(crate) locations: locations::Locations,
     /// The operator parameter each application names, as TLC names an undefined operator
     pub(crate) applied_parameters: HashMap<ExprId, Arc<str>>,
+    /// Calls to zero-written-arity operators parameterized solely by enclosing parameterized
+    /// `INSTANCE` parameters, which action alias resolution unfolds like nullary definitions
+    pub(crate) threaded_aliases: HashSet<ExprId>,
     /// The operators TLC computes in Java, by a method that casts each argument to a value
     pub(crate) java_operators: HashSet<OpId>,
     pub(crate) has_specification: bool,

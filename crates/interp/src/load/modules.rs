@@ -559,17 +559,17 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
             continue;
         }
         scope.bindings.implicit(&mut inst, &group);
-        // a parameterized instance's definitions take its parameters first; one of a module
-        // with variables is left unexpanded, as a parameter may then stand for a variable,
-        // which the substitutions here do not thread through
-        let expanded = scope
-            .let_overrides
-            .check_context(&inst, &group)
+        // a parameterized instance's definitions take its parameters first; variable parameters
+        // become implicit substitutions before expansion so explicit WITH overrides keep their
+        // place and substitution helpers thread through the instance's parameters
+        let expanded = lower::pinst::variable_params(&inst, &group)
+            .and_then(|with_vars| {
+                inst = with_vars;
+                scope.let_overrides.check_context(&inst, &group)
+            })
             .and_then(|_| {
                 if inst.params.is_empty() {
                     lower::expand(&inst, &group)
-                } else if group.iter().any(|g| !g.variables.is_empty()) {
-                    Err(format!("INSTANCE {} declares variables", inst.module))
                 } else {
                     lower::pinst::expand(&inst, &group)
                 }

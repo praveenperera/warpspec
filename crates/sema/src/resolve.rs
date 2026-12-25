@@ -315,6 +315,9 @@ pub struct Globals<'a> {
     pub ops: &'a HashMap<String, OpId>,
     /// Each operator's parameter arities, by its id's index
     pub op_params: &'a [Vec<u32>],
+    /// For each zero-written-arity operator parameterized solely by enclosing parameterized
+    /// `INSTANCE` parameters, those parameter names (`P!/c`, ...), by its id's index
+    pub op_threaded_params: &'a [Option<Vec<String>>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
     /// Java methods keyed by the definition id selected by lexical lookup
@@ -329,6 +332,22 @@ pub struct Globals<'a> {
     pub fresh: &'a FreshScopes,
     /// The operator parameter each application names, recorded as the resolver meets it
     pub applied: &'a AppliedParameters,
+    /// Calls to zero-written-arity operators (such as `P!__sub_v(P!/c)`) whose arguments are
+    /// solely the enclosing parameterized `INSTANCE` parameters threaded by expansion
+    pub threaded_aliases: &'a ThreadedAliases,
+}
+
+/// Calls that stand for zero-written-arity definitions inside parameterized `INSTANCE`s,
+/// recorded as the resolver meets them so action alias resolution unfolds only these calls
+/// and never arbitrary parameterized operator applications
+#[derive(Debug, Default)]
+pub struct ThreadedAliases(RefCell<HashSet<ExprId>>);
+
+impl ThreadedAliases {
+    /// The call ids recorded so far, for the resolved program to keep
+    pub fn into_set(self) -> HashSet<ExprId> {
+        self.0.into_inner()
+    }
 }
 
 /// The name of the operator parameter each `f(...)` applies, by the application's id, as TLC
@@ -445,8 +464,12 @@ enum Entry {
     Val,
     /// An operator parameter
     OpParam,
-    /// A LET definition with these parameter arities
-    LetDef(Rc<[u32]>),
+    /// A LET definition with these parameter arities and, when parameterized solely by
+    /// enclosing parameterized `INSTANCE` parameters, those parameter names
+    LetDef {
+        arities: Rc<[u32]>,
+        threaded_params: Option<Rc<[String]>>,
+    },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
     /// [`Globals::natives`]
     LetNative {
@@ -695,6 +718,25 @@ impl<'a> Resolver<'a> {
         Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
     }
 
+    /// The parameterized substitution `name(args...)` (such as `P!__sub_v(P!/c)`) that an
+    /// enclosing ENABLED primes apart, when it is one
+    fn fresh_var_apply(&mut self, name: &Name, args: &[Ast]) -> Option<Expr> {
+        let f = self.fresh.as_ref()?;
+        if !f.contains(name.as_str()) {
+            return None;
+        }
+        let Some(&slot) = self.g.fresh.slots.get(name.as_str()) else {
+            return Some(unsupported(format!(
+                "{name}, a variable an ENABLED primes apart that has no slot"
+            )));
+        };
+        // the substitution is the instantiating module's, where no ENABLED primes apart
+        let was = self.fresh.take();
+        let sub = self.apply(name, args);
+        self.fresh = was;
+        Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
+    }
+
     /// A definition's body, its parameters in one frame; one without parameters opens none.
     /// A reference the binding pass refused refuses the definition
     pub fn def(&mut self, d: &Def) -> Result<Expr, ReferenceError> {
@@ -840,8 +882,8 @@ impl<'a> Resolver<'a> {
                 Entry::LetRefused(refusal) => mark_var(mk(ExprKind::Unsupported(refusal))),
                 // an operator named without arguments is an OpArgNode, never an OpApplNode
                 Entry::OpParam => mk(ExprKind::Local(slot)),
-                Entry::LetDef(arities) if !arities.is_empty() => mk(ExprKind::Local(slot)),
-                Entry::Val | Entry::LetDef(_) => mark_var(mk(ExprKind::Local(slot))),
+                Entry::LetDef { arities, .. } if !arities.is_empty() => mk(ExprKind::Local(slot)),
+                Entry::Val | Entry::LetDef { .. } => mark_var(mk(ExprKind::Local(slot))),
             };
         }
         if let Some(fresh) = self.fresh_var(name) {
@@ -1079,7 +1121,7 @@ impl<'a> Resolver<'a> {
     /// Whether the occurrence `name`, which finds the local `e`, only passes on a constant no
     /// cfg value reaches, as a LET INSTANCE's substitution does
     fn passes_undefined(&self, name: &Name, e: &Entry) -> bool {
-        matches!(e, Entry::LetDef(_))
+        matches!(e, Entry::LetDef { .. })
             && self.g.references.occurrence(name) == Ok(Occurrence::Undefined)
     }
 
@@ -1109,13 +1151,23 @@ impl<'a> Resolver<'a> {
                     return mark_var(mk(ExprKind::Unsupported(refusal)));
                 }
                 Entry::LetRefused(refusal) => return mark_var(mk(ExprKind::Unsupported(refusal))),
-                Entry::LetDef(arities) => {
+                Entry::LetDef {
+                    arities,
+                    threaded_params,
+                } => {
+                    let is_threaded = threaded_params
+                        .as_deref()
+                        .is_some_and(|ps| is_threaded_call(ps, args));
                     let args = args
                         .iter()
                         .enumerate()
                         .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
                         .collect();
-                    return mark_var(mk(ExprKind::CallLocal(slot, args)));
+                    let call = mark_var(mk(ExprKind::CallLocal(slot, args)));
+                    if is_threaded {
+                        self.g.threaded_aliases.0.borrow_mut().insert(call.id());
+                    }
+                    return call;
                 }
                 _ => {
                     let args = args.iter().map(|a| self.arg_guess(a)).collect();
@@ -1130,6 +1182,9 @@ impl<'a> Resolver<'a> {
                     return applied;
                 }
             }
+        }
+        if let Some(fresh) = self.fresh_var_apply(name, args) {
+            return fresh;
         }
         let found = match self.found(name) {
             Ok(Occurrence::Undefined) => {
@@ -1211,12 +1266,22 @@ impl<'a> Resolver<'a> {
                     args.len()
                 )));
             }
+            let is_threaded = self
+                .g
+                .op_threaded_params
+                .get(id.index())
+                .and_then(Option::as_deref)
+                .is_some_and(|ps| is_threaded_call(ps, args));
             let args = args
                 .iter()
                 .zip(arities)
                 .map(|(a, &k)| self.arg(a, k))
                 .collect();
-            return mark_var(mk(ExprKind::Call(here, args)));
+            let call = mark_var(mk(ExprKind::Call(here, args)));
+            if is_threaded {
+                self.g.threaded_aliases.0.borrow_mut().insert(call.id());
+            }
+            return call;
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");
@@ -1240,7 +1305,7 @@ impl<'a> Resolver<'a> {
                 match self.lookup(n) {
                     Some((_, e)) if self.passes_undefined(n, &e) => return undefined(n),
                     Some((slot, Entry::OpParam)) => return mk(ExprKind::Local(slot)),
-                    Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => {
+                    Some((slot, Entry::LetDef { arities: ar, .. })) if !ar.is_empty() => {
                         return mk(ExprKind::Local(slot));
                     }
                     Some((_, Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal))) => {
@@ -1550,6 +1615,9 @@ impl<'a> Resolver<'a> {
         let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
+            let threaded_params: Option<Rc<[String]>> = (!d.params.is_empty()
+                && d.params.iter().all(|p| p.contains("!/")))
+            .then(|| Rc::from(d.params.as_slice()));
             let (entry, override_body) = match &d.origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
@@ -1604,11 +1672,29 @@ impl<'a> Resolver<'a> {
                                 (Entry::LetRefused(why), Some(Expr::bool(false)))
                             }
                         }
-                        Some(body) => (Entry::LetDef(arities), Some(body)),
-                        None => (Entry::LetDef(arities), None),
+                        Some(body) => (
+                            Entry::LetDef {
+                                arities,
+                                threaded_params,
+                            },
+                            Some(body),
+                        ),
+                        None => (
+                            Entry::LetDef {
+                                arities,
+                                threaded_params,
+                            },
+                            None,
+                        ),
                     }
                 }
-                _ => (Entry::LetDef(arities), None),
+                _ => (
+                    Entry::LetDef {
+                        arities,
+                        threaded_params,
+                    },
+                    None,
+                ),
             };
             names.push((d.name.clone(), entry));
             overrides.push(override_body);
@@ -1686,6 +1772,19 @@ fn param_entry(arity: usize) -> Entry {
     } else {
         Entry::OpParam
     }
+}
+
+/// Whether `args` passes every synthetic instance parameter in `params` verbatim (up to the
+/// `$<digits>` hygiene suffix added when closing a SPECIFICATION part), identifying a call
+/// synthesized by parameterized `INSTANCE` expansion for a zero-written-arity reference
+fn is_threaded_call(params: &[String], args: &[Ast]) -> bool {
+    params.len() == args.len()
+        && params.iter().zip(args).all(|(p, a)| {
+            matches!(
+                a,
+                Ast::Ident(id) if warpspec_syntax::lower::strip_hygiene_suffix(id.as_str()) == p
+            )
+        })
 }
 
 /// The operator a qualified name names past its instance path, so `I! !!` is `!!`
@@ -1888,7 +1987,7 @@ mod tests {
 
     use super::{
         AppliedParameters, DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References,
-        Resolver, SiteBinding, Target,
+        Resolver, SiteBinding, Target, ThreadedAliases,
     };
     use crate::binding::Meaning;
     use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
@@ -1979,6 +2078,7 @@ mod tests {
         cfg_overrides: HashSet<(Option<String>, String)>,
         ops: HashMap<String, OpId>,
         op_params: Vec<Vec<u32>>,
+        op_threaded_params: Vec<Option<Vec<String>>>,
         ambiguous: HashMap<String, String>,
         natives: HashMap<OpId, crate::hir::BuiltinId>,
         skipped: HashSet<String>,
@@ -1986,6 +2086,7 @@ mod tests {
         names: NameTable,
         fresh: FreshScopes,
         applied: AppliedParameters,
+        threaded_aliases: ThreadedAliases,
     }
 
     impl Namespace {
@@ -1997,6 +2098,7 @@ mod tests {
                 cfg_overrides: &self.cfg_overrides,
                 ops: &self.ops,
                 op_params: &self.op_params,
+                op_threaded_params: &self.op_threaded_params,
                 ambiguous: &self.ambiguous,
                 natives: &self.natives,
                 skipped: &self.skipped,
@@ -2004,6 +2106,7 @@ mod tests {
                 names: &self.names,
                 fresh: &self.fresh,
                 applied: &self.applied,
+                threaded_aliases: &self.threaded_aliases,
             }
         }
     }
