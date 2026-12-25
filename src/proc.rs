@@ -7,16 +7,17 @@
 //! before `warpspec` dies of the signal itself
 
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 
 /// A running child that is killed, with everything it started on Unix, unless waited for
-struct Group {
+pub(crate) struct Group {
     child: Child,
     reaped: bool,
 }
 
 impl Group {
-    fn spawn(cmd: &mut Command) -> io::Result<Self> {
+    /// Spawns `cmd` in a tracked process group (Unix) or kill-on-close job object (Windows)
+    pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Self> {
         #[cfg(unix)]
         unix::prepare(cmd);
         let child = cmd.spawn()?;
@@ -30,12 +31,54 @@ impl Group {
         })
     }
 
-    fn wait(&mut self) -> io::Result<ExitStatus> {
+    /// Takes the child's piped stdout handle
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Takes the child's piped stderr handle
+    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Waits for the child to exit and removes its process group from the active set
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait()?;
         self.reaped = true;
         #[cfg(unix)]
         unix::unregister(self.child.id());
         Ok(status)
+    }
+
+    /// Drains piped stdout and stderr concurrently and waits for the child to exit
+    pub(crate) fn wait_with_output(mut self) -> io::Result<Output> {
+        let out = self.take_stdout();
+        let err = self.take_stderr();
+        // drain stdout and stderr concurrently so a child that fills either pipe never deadlocks;
+        // use an unscoped thread for stderr so an error reading stdout drops `self` immediately
+        // and kills the child group instead of blocking on stderr EOF
+        let stderr = err.map(|mut err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                err.read_to_end(&mut buf).map(|_| buf)
+            })
+        });
+        let mut stdout = Vec::new();
+        if let Some(mut out) = out {
+            out.read_to_end(&mut stdout)?;
+        }
+        let stderr = match stderr {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| io::Error::other("the stderr reader panicked"))??,
+            None => Vec::new(),
+        };
+        let status = self.wait()?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 }
 
@@ -61,25 +104,7 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut group = Group::spawn(command)?;
-    let mut out = group.child.stdout.take().expect("stdout is piped");
-    let mut err = group.child.stderr.take().expect("stderr is piped");
-    // drain stdout and stderr concurrently so a child that fills either pipe never deadlocks
-    let stderr = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        err.read_to_end(&mut buf).map(|_| buf)
-    });
-    let mut stdout = Vec::new();
-    out.read_to_end(&mut stdout)?;
-    let stderr = stderr
-        .join()
-        .map_err(|_| io::Error::other("the stderr reader panicked"))??;
-    let status = group.wait()?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    Group::spawn(command)?.wait_with_output()
 }
 
 /// Kills every currently tracked child process group (async-signal-safe on Unix, no-op off Unix)

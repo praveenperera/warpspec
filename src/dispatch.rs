@@ -710,6 +710,7 @@ fn deadline_from_gpu(
         }
         tier0::DeadlineOutcome::FallbackToInterp => {
             output.compile_deadline(report::CompileDeadline::Fallback);
+            output.decline = Some(eligibility::compile_deadline(backend));
             interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output)
         }
         tier0::DeadlineOutcome::RetryCompiled => {
