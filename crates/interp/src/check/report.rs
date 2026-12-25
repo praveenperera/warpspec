@@ -240,6 +240,8 @@ impl PrintAt {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrintLog {
     entries: Vec<PrintEntry>,
+    /// Where Init finished and Search began, including any initial-phase recovery prints
+    initial_end: Option<PrintAt>,
 }
 
 impl PrintLog {
@@ -287,11 +289,16 @@ impl PrintLog {
     /// Where the prints of startup and Init end, whose failures TLC reports before its count of
     /// the initial states
     pub fn initial_end(&self) -> PrintAt {
-        let last = self
-            .entries
-            .iter()
-            .rposition(|e| e.phase <= PrintPhase::Initial);
-        PrintAt(last.map_or(0, |i| i + 1))
+        if let Some(end) = self.initial_end {
+            return end;
+        }
+        let first_after = self.entries.iter().position(|e| {
+            matches!(
+                e.phase,
+                PrintPhase::Search | PrintPhase::Liveness | PrintPhase::Replay | PrintPhase::Checks
+            )
+        });
+        PrintAt(first_after.unwrap_or(self.entries.len()))
     }
 
     /// The values startup printed
@@ -305,6 +312,7 @@ impl FromIterator<PrintEntry> for PrintLog {
     fn from_iter<I: IntoIterator<Item = PrintEntry>>(entries: I) -> Self {
         Self {
             entries: entries.into_iter().collect(),
+            initial_end: None,
         }
     }
 }
@@ -351,6 +359,11 @@ impl Printing {
 
     /// Moves the check to `phase`, and gives the one it leaves
     pub(crate) fn enter(&self, phase: PrintPhase) -> PrintPhase {
+        if phase == PrintPhase::Search {
+            let mut log = self.log.borrow_mut();
+            let end = PrintAt(log.entries.len());
+            log.initial_end.get_or_insert(end);
+        }
         self.phase.replace(phase)
     }
 
@@ -364,18 +377,34 @@ impl Printing {
 
     /// Drops the prints from `n` on, which an evaluation TLC never makes printed
     pub(crate) fn truncate(&self, n: usize) {
-        self.log.borrow_mut().entries.truncate(n);
+        let mut log = self.log.borrow_mut();
+        log.entries.truncate(n);
+        if let Some(end) = &mut log.initial_end {
+            end.0 = end.0.min(n);
+        }
     }
 
     /// Takes the prints from `n` on out of the log
     pub(crate) fn split_off(&self, n: usize) -> Vec<Vec<String>> {
-        let entries = self.log.borrow_mut().entries.split_off(n);
+        let mut log = self.log.borrow_mut();
+        let entries = log.entries.split_off(n);
+        if let Some(end) = &mut log.initial_end {
+            end.0 = end.0.min(n);
+        }
         entries.into_iter().map(|e| e.values).collect()
     }
 
     /// Drops the prints in `range`, none of which a trace names
     pub(crate) fn drain(&self, range: Range<usize>) {
-        self.log.borrow_mut().entries.drain(range);
+        let mut log = self.log.borrow_mut();
+        let start = range.start;
+        let removed_end = range.end.min(log.entries.len());
+        log.entries.drain(range);
+        if let Some(end) = &mut log.initial_end
+            && end.0 > start
+        {
+            end.0 = start + end.0.saturating_sub(removed_end);
+        }
     }
 }
 
@@ -445,7 +474,7 @@ mod tests {
 
         let log = printing.take();
         assert_eq!(after_init.index(), 3);
-        assert_eq!(log.initial_end().index(), 3);
+        assert_eq!(log.initial_end().index(), 4);
         assert_eq!(
             log.startup().collect::<Vec<_>>(),
             vec![&vec!["c".to_owned()], &vec!["a".to_owned()]]
@@ -481,5 +510,35 @@ mod tests {
                 (4, PrintPhase::Search, "s"),
             ]
         );
+    }
+
+    #[test]
+    fn print_log_keeps_explicit_initial_end_across_recovery_and_mutations() {
+        // recovery prints before Search stay inside Init; recovery prints after entering Search
+        // stay outside Init even when Search prints nothing first
+        let printing = Printing::default();
+        printing.enter(PrintPhase::Initial);
+        printing.record(vec!["i".into()]);
+        printing.within(PrintPhase::Recovery, || printing.record(vec!["ir".into()]));
+        printing.enter(PrintPhase::Search);
+        printing.within(PrintPhase::Recovery, || printing.record(vec!["sr".into()]));
+        let log = printing.take();
+        assert_eq!(log.initial_end().index(), 2);
+
+        // truncate, split_off and drain keep the recorded boundary valid
+        let printing = Printing::default();
+        printing.enter(PrintPhase::Initial);
+        printing.record(vec!["i0".into()]);
+        printing.record(vec!["i1".into()]);
+        printing.within(PrintPhase::Recovery, || printing.record(vec!["ir".into()]));
+        printing.enter(PrintPhase::Search);
+        printing.record(vec!["s0".into()]);
+        printing.drain(0..1);
+        assert_eq!(printing.log().initial_end().index(), 2);
+        let tail = printing.split_off(2);
+        assert_eq!(tail, vec![vec!["s0"]]);
+        assert_eq!(printing.log().initial_end().index(), 2);
+        printing.truncate(1);
+        assert_eq!(printing.log().initial_end().index(), 1);
     }
 }
