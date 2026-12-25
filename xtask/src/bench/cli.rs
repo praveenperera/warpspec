@@ -27,7 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use crate::bench::host::{self, IdleGate, LoadAvg, RepoRoot, Tag};
+use crate::bench::host::{self, IdleGate, LoadSample, RepoRoot, Tag};
 use crate::util;
 
 /// The release every candidate is held to
@@ -221,25 +221,56 @@ pub struct Answer {
     pub trace: Option<TraceDigest>,
 }
 
-impl fmt::Display for Answer {
+/// The verdict, exit code, violation and state counts compared across checks in `jit-coverage`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AnswerSummary {
+    pub result: Verdict,
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violation: Option<Violation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<Totals>,
+}
+
+impl fmt::Display for AnswerSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?} (exit {})", self.result, self.exit_code)?;
         if let Some(v) = &self.violation {
             write!(f, " of {}", v.property)?;
+            if let Some(kind) = &v.kind {
+                write!(f, " ({kind})")?;
+            }
         }
 
         match &self.totals {
             Some(Totals::Search(t)) => {
-                write!(f, ", {}/{}/{}", t.distinct, t.generated, t.depth)?;
+                write!(f, ", {}/{}/{}", t.distinct, t.generated, t.depth)
             }
             Some(Totals::Walks(t)) => write!(
                 f,
                 ", {} traces to depth {}",
                 t.traces_completed, t.max_depth_reached
-            )?,
-            None => f.write_str(", no totals")?,
+            ),
+            None => f.write_str(", no totals"),
         }
+    }
+}
 
+impl Answer {
+    /// Drops the exact trace digest, keeping the verdict, exit code, violation and counts
+    pub fn summary(&self) -> AnswerSummary {
+        AnswerSummary {
+            result: self.result,
+            exit_code: self.exit_code,
+            violation: self.violation.clone(),
+            totals: self.totals,
+        }
+    }
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.summary())?;
         if let Some(t) = &self.trace {
             write!(f, ", {}-state trace {}", t.states, t.sha256)?;
         }
@@ -284,7 +315,20 @@ pub struct CliRun {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Stop {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub message: String,
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.kind)?;
+        if let Some(reason) = &self.reason {
+            write!(f, ":{reason}")?;
+        }
+
+        write!(f, ": {}", util::first_chars(&self.message, 160))
+    }
 }
 
 /// One parsed `warpspec check --json` report
@@ -366,6 +410,8 @@ struct RawState {
 #[derive(Deserialize)]
 struct RawError {
     kind: String,
+    #[serde(default)]
+    reason: Option<String>,
     message: String,
 }
 
@@ -416,6 +462,7 @@ impl CheckReport {
                     .ok_or_else(|| eyre!("a stopped report without an error"))?;
                 return Ok(Self::Stopped(Stop {
                     kind: e.kind,
+                    reason: e.reason,
                     message: e.message,
                 }));
             }
@@ -775,7 +822,7 @@ enum Side {
 
 /// A process that ended by itself, or was killed at its limit
 #[derive(Debug)]
-enum Waited {
+pub enum Waited {
     Exited(Exited),
     TimedOut,
 }
@@ -799,6 +846,7 @@ fn joined(handle: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<String> {
 }
 
 /// Waits for `child` to end and leaves it unreaped, so its pid still names it
+#[cfg(not(target_os = "linux"))]
 fn await_exit(pid: libc::pid_t) -> io::Result<()> {
     loop {
         // SAFETY: an all-zero siginfo_t is a valid value for waitid to overwrite
@@ -823,6 +871,140 @@ fn await_exit(pid: libc::pid_t) -> io::Result<()> {
     }
 }
 
+/// Parses the `VmHWM` peak resident size from Linux `/proc/<pid>/status`
+#[cfg(any(target_os = "linux", test))]
+fn parse_vmhwm(status_text: &str) -> Result<Bytes> {
+    for line in status_text.lines() {
+        let Some(rest) = line.strip_prefix("VmHWM:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let kib: u64 = parts
+            .next()
+            .ok_or_else(|| eyre!("missing VmHWM value in {line:?}"))?
+            .parse()
+            .wrap_err_with(|| format!("bad VmHWM value in {line:?}"))?;
+        let unit = parts
+            .next()
+            .ok_or_else(|| eyre!("missing VmHWM unit in {line:?}"))?;
+        ensure!(
+            unit == "kB" && parts.next().is_none(),
+            "unexpected VmHWM format in {line:?}"
+        );
+        let bytes = kib
+            .checked_mul(1024)
+            .ok_or_else(|| eyre!("VmHWM overflow in {line:?}"))?;
+        return Ok(Bytes(bytes));
+    }
+
+    bail!("VmHWM not found in /proc status")
+}
+
+#[cfg(target_os = "linux")]
+fn read_vmhwm(pid: libc::pid_t) -> Result<Bytes> {
+    let path = format!("/proc/{pid}/status");
+    let text = fs::read_to_string(&path).wrap_err_with(|| format!("could not read {path}"))?;
+    parse_vmhwm(&text).wrap_err_with(|| format!("bad VmHWM in {path}"))
+}
+
+#[cfg(target_os = "linux")]
+fn waitid_retry(pid: libc::pid_t, flags: libc::c_int) -> io::Result<libc::siginfo_t> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid value for waitid to overwrite
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` outlives the call and the pid is this process's own child
+        let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        if rc == 0 {
+            return Ok(info);
+        }
+
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Traces `pid` until it exits (leaving it unreaped so its process group stays pinned) and reads
+/// its post-exec `VmHWM` at `PTRACE_EVENT_EXIT`, avoiding Linux's parent `ru_maxrss` floor
+#[cfg(target_os = "linux")]
+fn await_exit_traced(pid: libc::pid_t) -> Result<Option<Bytes>> {
+    let mut options_set = false;
+    let mut vmhwm = None;
+    loop {
+        let info = waitid_retry(pid, libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT)
+            .wrap_err("could not wait for the check")?;
+        if matches!(
+            info.si_code,
+            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+        ) {
+            return Ok(vmhwm);
+        }
+
+        // consume only the stop event without ever reaping an exit
+        let stop = waitid_retry(pid, libc::WSTOPPED | libc::WNOHANG)
+            .wrap_err("could not read ptrace stop")?;
+        // SAFETY: `stop` was filled by `waitid` on Linux
+        let stop_pid = unsafe { stop.si_pid() };
+        if stop_pid == 0 {
+            continue;
+        }
+
+        // SAFETY: `stop` was filled by `waitid` for a stopped child on Linux
+        let raw_status = unsafe { stop.si_status() };
+        let sig = raw_status & 0xff;
+        let event = raw_status >> 8;
+
+        let forward_sig = if !options_set && sig == libc::SIGTRAP {
+            let opts = (libc::PTRACE_O_TRACEEXIT | libc::PTRACE_O_TRACEEXEC) as usize;
+            // SAFETY: `pid` is stopped under our trace and `opts` is a valid ptrace option mask
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_SETOPTIONS,
+                    pid,
+                    std::ptr::null_mut::<libc::c_void>(),
+                    opts as *mut libc::c_void,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                return Err(err).wrap_err("could not configure ptrace options");
+            }
+            options_set = true;
+            0
+        } else if sig == libc::SIGTRAP && event == libc::PTRACE_EVENT_EXIT {
+            if let Ok(bytes) = read_vmhwm(pid) {
+                vmhwm = Some(bytes);
+            }
+            0
+        } else if sig == libc::SIGTRAP && event == libc::PTRACE_EVENT_EXEC {
+            0
+        } else {
+            sig
+        };
+
+        // SAFETY: `pid` is stopped under our trace and `forward_sig` is a signal number or 0
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_CONT,
+                pid,
+                std::ptr::null_mut::<libc::c_void>(),
+                (forward_sig as usize) as *mut libc::c_void,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(err).wrap_err("could not resume traced check");
+        }
+    }
+}
+
 /// Reaps an ended child for its wait status and its peak resident memory
 fn reap(pid: libc::pid_t) -> io::Result<(libc::c_int, Bytes)> {
     let mut status = 0;
@@ -843,14 +1025,33 @@ fn reap(pid: libc::pid_t) -> io::Result<(libc::c_int, Bytes)> {
     }
 }
 
-/// Runs `cmd` in its own process group, killing the group after `limit`
-fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
+/// Runs `cmd` in its own process group, killing the group after `limit`, and measures wall time
+/// and the child's own peak resident memory
+pub fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
     let start = Instant::now();
-    let mut child: Child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
+        .process_group(0);
+    #[cfg(target_os = "linux")]
+    // SAFETY: `ptrace(PTRACE_TRACEME, ...)` is async-signal-safe and stops the child at `execve`
+    // so the parent can read `/proc/<pid>/status` `VmHWM` at `PTRACE_EVENT_EXIT` without Linux's
+    // parent `ru_maxrss` floor contamination
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::ptrace(
+                libc::PTRACE_TRACEME,
+                0,
+                std::ptr::null_mut::<libc::c_void>(),
+                std::ptr::null_mut::<libc::c_void>(),
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child: Child = cmd
         .spawn()
         .wrap_err_with(|| format!("could not start {cmd:?}"))?;
     let pid = libc::pid_t::try_from(child.id())?;
@@ -865,14 +1066,28 @@ fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
         }
         late
     });
+    #[cfg(target_os = "linux")]
+    let traced_rss = await_exit_traced(pid);
+    #[cfg(not(target_os = "linux"))]
     let waited = await_exit(pid);
     let wall = start.elapsed();
     drop(ended);
     let late = watchdog
         .join()
         .map_err(|_| eyre!("the timeout watchdog panicked"))?;
+    #[cfg(target_os = "linux")]
+    let traced_rss = match traced_rss {
+        Ok(rss) => rss,
+        Err(err) => {
+            // SAFETY: `pid` has not been reaped yet, so its process group is still ours
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            let _ = reap(pid);
+            return Err(err);
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     waited.wrap_err("could not wait for the check")?;
-    let (status, peak_rss) = reap(pid).wrap_err("could not reap the check")?;
+    let (status, rusage_rss) = reap(pid).wrap_err("could not reap the check")?;
     let (stdout, stderr) = (joined(stdout)?, joined(stderr)?);
     if late {
         return Ok(Waited::TimedOut);
@@ -885,6 +1100,15 @@ fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
             util::last_chars(&stderr, 300)
         );
     }
+
+    #[cfg(target_os = "linux")]
+    let peak_rss = traced_rss.ok_or_else(|| {
+        eyre!("could not read VmHWM for child {pid} at exit before measuring peak RSS")
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    let peak_rss = rusage_rss;
+    #[cfg(target_os = "linux")]
+    let _ = rusage_rss;
 
     Ok(Waited::Exited(Exited {
         code: libc::WEXITSTATUS(status),
@@ -912,30 +1136,52 @@ impl fmt::Display for EngineOutcome {
         match self {
             Self::Ran(engine) => write!(f, "{engine:?}"),
             Self::Settled => f.write_str("no engine"),
-            Self::Stopped(s) => write!(
-                f,
-                "a stop ({}: {})",
-                s.kind,
-                util::first_chars(&s.message, 160)
-            ),
+            Self::Stopped(s) => write!(f, "a stop ({s})"),
             Self::TimedOut => f.write_str("a timeout"),
             Self::Faulted(why) => write!(f, "a fault ({why})"),
         }
     }
 }
 
-/// A check's run on the JIT, or what happened in its place
+/// What one `warpspec check` produced, keeping any answer alongside its engine
 #[derive(Clone, Debug)]
 pub enum Observed {
+    /// The JIT ran and answered
     Jit(Box<CliRun>),
-    Other(EngineOutcome),
+    /// Another CPU engine answered
+    OtherEngine {
+        engine: CpuEngine,
+        answer: Box<Answer>,
+    },
+    /// Startup settled the check before any engine searched
+    Settled(Box<Answer>),
+    /// The check stopped without producing an answer
+    Stopped(Stop),
+    /// The check exceeded its wall-clock limit
+    TimedOut,
+    /// A crash, wrong thread count or malformed report
+    Faulted(String),
 }
 
 impl Observed {
-    fn engine(&self) -> EngineOutcome {
+    /// The engine or stop outcome without the answer payload
+    pub fn engine(&self) -> EngineOutcome {
         match self {
             Self::Jit(_) => EngineOutcome::Ran(CpuEngine::Jit),
-            Self::Other(e) => e.clone(),
+            Self::OtherEngine { engine, .. } => EngineOutcome::Ran(*engine),
+            Self::Settled(_) => EngineOutcome::Settled,
+            Self::Stopped(stop) => EngineOutcome::Stopped(stop.clone()),
+            Self::TimedOut => EngineOutcome::TimedOut,
+            Self::Faulted(why) => EngineOutcome::Faulted(why.clone()),
+        }
+    }
+
+    /// The answer produced by a non-stopped check, if any
+    pub fn answer(&self) -> Option<&Answer> {
+        match self {
+            Self::Jit(run) => Some(&run.answer),
+            Self::OtherEngine { answer, .. } | Self::Settled(answer) => Some(answer),
+            Self::Stopped(_) | Self::TimedOut | Self::Faulted(_) => None,
         }
     }
 }
@@ -970,24 +1216,23 @@ impl Check<'_> {
     fn observe(&self, cmd: &mut Command) -> Observed {
         let report = match measure(cmd, self.limit) {
             Ok(Waited::Exited(process)) => CheckReport::parse(&process),
-            Ok(Waited::TimedOut) => return Observed::Other(EngineOutcome::TimedOut),
+            Ok(Waited::TimedOut) => return Observed::TimedOut,
             Err(e) => Err(e),
         };
-        Observed::Other(match report {
-            Ok(CheckReport::Ran(run)) if run.engine != CpuEngine::Jit => {
-                EngineOutcome::Ran(run.engine)
-            }
-            Ok(CheckReport::Ran(run)) if run.threads != self.threads => {
-                EngineOutcome::Faulted(format!(
-                    "it reports {} threads, not the {} asked for",
-                    run.threads, self.threads
-                ))
-            }
-            Ok(CheckReport::Ran(run)) => return Observed::Jit(run),
-            Ok(CheckReport::Settled(_)) => EngineOutcome::Settled,
-            Ok(CheckReport::Stopped(stop)) => EngineOutcome::Stopped(stop),
-            Err(e) => EngineOutcome::Faulted(format!("{e:#}")),
-        })
+        match report {
+            Ok(CheckReport::Ran(run)) if run.engine != CpuEngine::Jit => Observed::OtherEngine {
+                engine: run.engine,
+                answer: Box::new(run.answer),
+            },
+            Ok(CheckReport::Ran(run)) if run.threads != self.threads => Observed::Faulted(format!(
+                "it reports {} threads, not the {} asked for",
+                run.threads, self.threads
+            )),
+            Ok(CheckReport::Ran(run)) => Observed::Jit(run),
+            Ok(CheckReport::Settled(answer)) => Observed::Settled(Box::new(answer)),
+            Ok(CheckReport::Stopped(stop)) => Observed::Stopped(stop),
+            Err(e) => Observed::Faulted(format!("{e:#}")),
+        }
     }
 }
 
@@ -1112,14 +1357,14 @@ pub fn settle(
 ) -> Result<ControlFlow<Comparison, Pair<CliRun>>> {
     let baseline = match round.baseline {
         Observed::Jit(run) => *run,
-        Observed::Other(e) => bail!("the baseline gave {e}, not a run on the JIT"),
+        other => bail!("the baseline gave {}, not a run on the JIT", other.engine()),
     };
     let candidate = match round.candidate {
         Observed::Jit(run) => *run,
-        Observed::Other(now) => {
+        other => {
             return Ok(ControlFlow::Break(Comparison::EngineLost {
                 was: baseline.engine,
-                now,
+                now: other.engine(),
             }));
         }
     };
@@ -1377,6 +1622,128 @@ pub struct CliBenchArgs {
     /// Exit with a failure when a case is over a limit. Without it the failures are only listed
     #[arg(long)]
     pub gate: bool,
+    /// Allow `--gate` to proceed even when the host load exceeds the idle threshold (debugging only)
+    #[arg(long)]
+    pub allow_busy: bool,
+}
+
+/// When host load exceeded the idle threshold
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusyPhase {
+    BeforeRun,
+    AfterRun,
+}
+
+/// How the benchmark runner should respond to a host load reading
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostIdleDecision {
+    /// Host load is under the threshold
+    Idle,
+    /// Host is busy, but the run is exploratory or `--allow-busy` was explicitly passed
+    BusyAllowed {
+        phase: BusyPhase,
+        load_one: f64,
+        max_load: f64,
+    },
+    /// Host is busy and `--gate` refuses to produce a timing verdict
+    RefuseGate {
+        phase: BusyPhase,
+        load_one: f64,
+        max_load: f64,
+    },
+}
+
+/// Decides whether `sample` allows starting or gating a benchmark run
+pub fn check_host_idle(
+    phase: BusyPhase,
+    sample: &LoadSample,
+    gate: bool,
+    allow_busy: bool,
+) -> HostIdleDecision {
+    if sample.idle {
+        HostIdleDecision::Idle
+    } else if gate && !allow_busy {
+        HostIdleDecision::RefuseGate {
+            phase,
+            load_one: sample.load.one,
+            max_load: sample.max_load,
+        }
+    } else {
+        HostIdleDecision::BusyAllowed {
+            phase,
+            load_one: sample.load.one,
+            max_load: sample.max_load,
+        }
+    }
+}
+
+/// Tracks post-stage host load readings against each stage's `2 + threads` threshold, keeping
+/// the reading with the worst margin (`load.one - max_load`) across the run
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunLoadTracker {
+    worst: Option<LoadSample>,
+}
+
+impl RunLoadTracker {
+    /// Creates an empty load tracker
+    pub fn new() -> Self {
+        Self { worst: None }
+    }
+
+    /// Records a stage reading, keeping whichever has the higher margin `load.one - max_load`
+    pub fn observe(&mut self, sample: LoadSample) {
+        let replace = match &self.worst {
+            None => true,
+            Some(cur) => (sample.load.one - sample.max_load) > (cur.load.one - cur.max_load),
+        };
+        if replace {
+            self.worst = Some(sample);
+        }
+    }
+
+    /// The worst stage reading recorded so far
+    pub fn worst(&self) -> Option<&LoadSample> {
+        self.worst.as_ref()
+    }
+}
+
+/// Completes a run after all cases finished, reporting both case failures and busy-host refusals
+pub fn finish_after_run(
+    failed: usize,
+    gate: bool,
+    before: &LoadSample,
+    after: &LoadSample,
+    after_decision: HostIdleDecision,
+) -> Result<()> {
+    match after_decision {
+        HostIdleDecision::Idle => finish(failed, gate),
+        HostIdleDecision::BusyAllowed {
+            load_one, max_load, ..
+        } => {
+            println!(
+                "warning: host load spiked during the run: 1-minute load {load_one:.2} >= {max_load:.2} (worst post-stage load: {})",
+                after.load.three_text()
+            );
+            finish(failed, gate)
+        }
+        HostIdleDecision::RefuseGate {
+            load_one, max_load, ..
+        } => {
+            if failed > 0 {
+                bail!(
+                    "refusing --gate verdict: {failed} case failure(s) occurred and host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                    before.load.three_text(),
+                    after.load.three_text()
+                );
+            }
+
+            bail!(
+                "refusing --gate verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                before.load.three_text(),
+                after.load.three_text()
+            );
+        }
+    }
 }
 
 /// A resolved comparison, ready to run
@@ -1392,8 +1759,13 @@ struct CliBench {
     work: PathBuf,
 }
 
-/// Compares the candidate with the baseline on each case
+/// Compares the candidate with the baseline on each case using [`IdleGate::LOAD_UNDER_2`]
 pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
+    run_with_idle_gate(root, args, IdleGate::LOAD_UNDER_2)
+}
+
+/// Compares the candidate with the baseline on each case against `pre_gate`
+pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGate) -> Result<()> {
     let file = args.cases_file.unwrap_or_else(|| root.join(CASES));
     let cases = CaseSet::load(root.path(), &file)?.select(&args.cases, args.quick)?;
     let out = root.join("target/bench-cli");
@@ -1413,28 +1785,85 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
         work: scratch.path().to_path_buf(),
     };
 
+    let candidate_sha256 = Digest::of_file(&bench.candidate)?;
     let poll = Duration::from_secs(10);
     let attempts = u32::try_from(args.idle_wait.div_ceil(poll.as_secs()))?;
-    let gate = IdleGate::LOAD_UNDER_2;
-    let idle = gate.is_idle()? || gate.wait_bounded(attempts, poll)?;
-    let load = LoadAvg::read()?;
-    println!(
-        "{} against {}, load {}{}",
-        bench.candidate.display(),
-        bench.baseline.tag,
-        load.three_text(),
-        if idle {
-            ""
-        } else {
-            " (busy machine: do not trust small differences)"
+    let before = pre_gate.wait_until_idle(attempts, poll)?;
+    let write_report = |after: Option<&LoadSample>,
+                        busy_host_refused: bool,
+                        failed: usize,
+                        rows: &[serde_json::Value]|
+     -> Result<()> {
+        let host_idle = before.idle && after.is_none_or(|a| a.idle);
+        let report = json!({
+            "schema_version": 1,
+            "date": host::chicago_date("%F %I:%M %p CT")?,
+            "host": host::hostname()?,
+            "baseline": {"tag": bench.baseline.tag.to_string(), "sha256": bench.baseline.sha256},
+            "candidate": {"path": bench.candidate, "sha256": candidate_sha256},
+            "idle": host_idle,
+            "idle_before": before.idle,
+            "idle_after": after.map(|a| a.idle),
+            "load": before.load.three_text(),
+            "load_before": before.load.three_text(),
+            "load_after": after.map(|a| a.load.three_text()),
+            "max_load_before": before.max_load,
+            "max_load_after": after.map(|a| a.max_load),
+            "busy_host_refused": busy_host_refused,
+            "threads": bench.threads,
+            "rounds": bench.rounds,
+            "cold_rounds": bench.cold_rounds,
+            "limits": args.limits,
+            "gate_passed": failed == 0 && !busy_host_refused,
+            "cases": rows,
+        });
+        write_json(&json_out, &report)?;
+        println!("measurements: {}", json_out.display());
+        Ok(())
+    };
+
+    match check_host_idle(BusyPhase::BeforeRun, &before, args.gate, args.allow_busy) {
+        HostIdleDecision::Idle => {
+            println!(
+                "{} against {}, load {}",
+                bench.candidate.display(),
+                bench.baseline.tag,
+                before.load.three_text()
+            );
         }
-    );
+        HostIdleDecision::BusyAllowed {
+            load_one, max_load, ..
+        } => {
+            let reason = if args.gate {
+                "busy host overridden by --allow-busy: do not trust timing verdicts"
+            } else {
+                "busy machine: do not trust small differences"
+            };
+            println!(
+                "{} against {}, load {} (warning: 1-minute load {load_one:.2} >= {max_load:.2}; {reason})",
+                bench.candidate.display(),
+                bench.baseline.tag,
+                before.load.three_text()
+            );
+        }
+        HostIdleDecision::RefuseGate {
+            load_one, max_load, ..
+        } => {
+            write_report(None, true, 0, &[])?;
+            bail!(
+                "refusing --gate on a busy host before starting: 1-minute load {load_one:.2} >= {max_load:.2} (load {}; waited up to {} s); re-run on an idle host or pass --allow-busy for debugging",
+                before.load.three_text(),
+                args.idle_wait
+            );
+        }
+    }
 
     let mut rows = Vec::new();
     let mut failed = 0;
+    let mut run_load = RunLoadTracker::new();
     for case in &cases {
         let outcome = bench
-            .compare(case)
+            .compare(case, pre_gate, &mut run_load)
             .wrap_err_with(|| format!("case {}", case.name))?;
         let failures = judge(case, &outcome, &args.limits);
         print_case(case, &outcome, &failures);
@@ -1442,24 +1871,14 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
         rows.push(json!({"case": case.name.as_str(), "outcome": outcome, "failures": failures}));
     }
 
-    let report = json!({
-        "schema_version": 1,
-        "date": host::chicago_date("%F %I:%M %p CT")?,
-        "host": host::hostname()?,
-        "baseline": {"tag": bench.baseline.tag.to_string(), "sha256": bench.baseline.sha256},
-        "candidate": {"path": bench.candidate, "sha256": Digest::of_file(&bench.candidate)?},
-        "idle": idle,
-        "load": load.three_text(),
-        "threads": bench.threads,
-        "rounds": bench.rounds,
-        "cold_rounds": bench.cold_rounds,
-        "limits": args.limits,
-        "gate_passed": failed == 0,
-        "cases": rows,
-    });
-    write_json(&json_out, &report)?;
-    println!("measurements: {}", json_out.display());
-    finish(failed, args.gate)
+    let after = run_load
+        .worst()
+        .cloned()
+        .ok_or_else(|| eyre!("no post-stage load samples were recorded"))?;
+    let after_decision = check_host_idle(BusyPhase::AfterRun, &after, args.gate, args.allow_busy);
+    let busy_host_refused = matches!(after_decision, HostIdleDecision::RefuseGate { .. });
+    write_report(Some(&after), busy_host_refused, failed, &rows)?;
+    finish_after_run(failed, args.gate, &before, &after, after_decision)
 }
 
 fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
@@ -1482,7 +1901,12 @@ fn finish(failed: usize, gate: bool) -> Result<()> {
 }
 
 impl CliBench {
-    fn compare(&self, case: &Case) -> Result<Comparison> {
+    fn compare(
+        &self,
+        case: &Case,
+        pre_gate: IdleGate,
+        run_load: &mut RunLoadTracker,
+    ) -> Result<Comparison> {
         let dir = self.work.join(case.name.as_str());
         fs::create_dir_all(&dir)?;
         let most = *self
@@ -1500,7 +1924,10 @@ impl CliBench {
                 candidate: dir.join(format!("candidate-{round}")),
             };
             match self.round(case, round, most, &caches)? {
-                ControlFlow::Break(outcome) => return Ok(outcome),
+                ControlFlow::Break(outcome) => {
+                    run_load.observe(pre_gate.allowing_threads(most).sample()?);
+                    return Ok(outcome);
+                }
                 ControlFlow::Continue(runs) => {
                     for run in [&runs.baseline, &runs.candidate] {
                         ensure!(
@@ -1513,6 +1940,7 @@ impl CliBench {
                 }
             }
         }
+        run_load.observe(pre_gate.allowing_threads(most).sample()?);
 
         // the last cold round left each binary's cache warm
         let mut warm = Vec::new();
@@ -1520,11 +1948,15 @@ impl CliBench {
             let mut runs = Vec::new();
             for round in 0..self.rounds.get() {
                 match self.round(case, round, threads, &caches)? {
-                    ControlFlow::Break(outcome) => return Ok(outcome),
+                    ControlFlow::Break(outcome) => {
+                        run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+                        return Ok(outcome);
+                    }
                     ControlFlow::Continue(pair) => runs.push(pair),
                 }
             }
 
+            run_load.observe(pre_gate.allowing_threads(threads).sample()?);
             warm.push(WarmRuns {
                 threads,
                 search: spreads(&runs, |r| r.search)?,
@@ -1701,43 +2133,130 @@ pub struct JitCoverageArgs {
     /// One check's limit in seconds
     #[arg(long, default_value = "60")]
     pub timeout: NonZeroU64,
-    /// Exit with a failure when a model left the JIT. Without it the models are only listed
+    /// Exit with a failure when a model left the JIT or disagreed on its answer. Without it
+    /// the models are only listed
     #[arg(long)]
     pub gate: bool,
+    /// Also fail the gate when a previously stopped model is newly answered (requires TLC check)
+    #[arg(long)]
+    pub fail_on_newly_answered: bool,
 }
 
-/// What became of one model's engine
+/// What became of one model's engine and answer
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Coverage {
+    /// Both binaries ran on the JIT and gave the same answer summary
     Kept,
-    /// Only the candidate runs it on the JIT
+    /// Only the candidate runs it on the JIT (and matched the baseline's answer when it had one)
     Gained,
-    /// Neither binary runs it on the JIT
+    /// The baseline stopped without a verdict and the candidate now produces an answer
+    NewlyAnswered {
+        was: Stop,
+        engine: EngineOutcome,
+        answer: Box<AnswerSummary>,
+    },
+    /// Neither binary runs it on the JIT (and any answers agreed)
     Never,
+    /// Both binaries answered, but their verdict, exit code, violation or counts differ
+    AnswerMismatch {
+        baseline_engine: EngineOutcome,
+        baseline: Box<AnswerSummary>,
+        candidate_engine: EngineOutcome,
+        candidate: Box<AnswerSummary>,
+    },
+    /// The baseline answered off-JIT and the candidate stopped, timed out or faulted
+    AnswerLost {
+        baseline_engine: EngineOutcome,
+        baseline: Box<AnswerSummary>,
+        now: EngineOutcome,
+    },
+    /// The baseline stopped cleanly, but the candidate timed out or faulted
+    Faulted { was: Stop, now: EngineOutcome },
+    /// The baseline ran on the JIT and the candidate no longer does
     Lost(EngineOutcome),
-    /// It left the JIT for a written reason
+    /// It left the JIT for a written reason (and any answer still agreed)
     Excused(String),
     /// The baseline timed out or crashed, so nothing shows whether the JIT was lost
     Unknown(EngineOutcome),
 }
 
-/// Compares which engine answered, whatever the answers were
+/// Compares which engine answered and whether both answers agree
 pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
+    if let (Some(base_ans), Some(cand_ans)) = (round.baseline.answer(), round.candidate.answer()) {
+        let base_summary = base_ans.summary();
+        let cand_summary = cand_ans.summary();
+        if base_summary != cand_summary {
+            return Coverage::AnswerMismatch {
+                baseline_engine: round.baseline.engine(),
+                baseline: Box::new(base_summary),
+                candidate_engine: round.candidate.engine(),
+                candidate: Box::new(cand_summary),
+            };
+        }
+    }
+
     match (&round.baseline, &round.candidate) {
         (Observed::Jit(_), Observed::Jit(_)) => Coverage::Kept,
-        (Observed::Jit(_), Observed::Other(now)) => match exception {
-            Some(why) if excused(exception, now) => Coverage::Excused(why.to_owned()),
-            _ => Coverage::Lost(now.clone()),
-        },
-        (Observed::Other(_), Observed::Jit(_)) => Coverage::Gained,
-        (Observed::Other(was @ (EngineOutcome::TimedOut | EngineOutcome::Faulted(_))), _) => {
-            Coverage::Unknown(was.clone())
+        (Observed::Jit(_), other) => {
+            let now = other.engine();
+            match exception {
+                Some(why) if excused(exception, &now) => Coverage::Excused(why.to_owned()),
+                _ => Coverage::Lost(now),
+            }
         }
-        (Observed::Other(_), Observed::Other(_)) => Coverage::Never,
+        (Observed::Stopped(stop), cand) => match cand {
+            Observed::Jit(run) => Coverage::NewlyAnswered {
+                was: stop.clone(),
+                engine: EngineOutcome::Ran(CpuEngine::Jit),
+                answer: Box::new(run.answer.summary()),
+            },
+            Observed::OtherEngine { engine, answer } => Coverage::NewlyAnswered {
+                was: stop.clone(),
+                engine: EngineOutcome::Ran(*engine),
+                answer: Box::new(answer.summary()),
+            },
+            Observed::Settled(answer) => Coverage::NewlyAnswered {
+                was: stop.clone(),
+                engine: EngineOutcome::Settled,
+                answer: Box::new(answer.summary()),
+            },
+            Observed::Stopped(_) => Coverage::Never,
+            Observed::TimedOut | Observed::Faulted(_) => Coverage::Faulted {
+                was: stop.clone(),
+                now: cand.engine(),
+            },
+        },
+        (
+            Observed::OtherEngine { .. }
+            | Observed::Settled(_)
+            | Observed::TimedOut
+            | Observed::Faulted(_),
+            Observed::Jit(_),
+        ) => Coverage::Gained,
+        (Observed::TimedOut, _) => Coverage::Unknown(EngineOutcome::TimedOut),
+        (Observed::Faulted(why), _) => Coverage::Unknown(EngineOutcome::Faulted(why.clone())),
+        (
+            Observed::OtherEngine { .. } | Observed::Settled(_),
+            Observed::OtherEngine { .. } | Observed::Settled(_),
+        ) => Coverage::Never,
+        (
+            base @ (Observed::OtherEngine { .. } | Observed::Settled(_)),
+            cand @ (Observed::Stopped(_) | Observed::TimedOut | Observed::Faulted(_)),
+        ) => {
+            let answer = base
+                .answer()
+                .expect("OtherEngine and Settled always carry an answer");
+            Coverage::AnswerLost {
+                baseline_engine: base.engine(),
+                baseline: Box::new(answer.summary()),
+                now: cand.engine(),
+            }
+        }
     }
 }
 
-/// Runs a manifest with both binaries and lists the models that stopped running on the JIT
+/// Runs a manifest with both binaries and lists engine losses, answer mismatches and newly
+/// answered models
 pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     let root = root.path();
     let baseline = args.baseline.pin()?;
@@ -1797,30 +2316,101 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     found.sort_by_key(|(cfg, ..)| *cfg);
-    let (mut kept, mut gained, mut never, mut excused, mut failed) = (0, 0, 0, 0, 0);
-    for (cfg, now, coverage) in &found {
-        match coverage {
+    let (
+        mut kept,
+        mut gained,
+        mut newly_answered,
+        mut never,
+        mut excused,
+        mut mismatched,
+        mut answer_lost,
+        mut faulted,
+        mut lost,
+        mut unknown,
+    ) = (
+        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+    );
+    for (cfg, now, cov) in &found {
+        match cov {
             Coverage::Kept => kept += 1,
             Coverage::Gained => gained += 1,
+            Coverage::NewlyAnswered {
+                was,
+                engine,
+                answer,
+            } => {
+                newly_answered += 1;
+                println!("NEWLY_ANSWERED {cfg}: {engine} answered {answer} (was stopped: {was})");
+            }
             Coverage::Never => never += 1,
             Coverage::Excused(why) => {
                 excused += 1;
                 println!("ALLOWED {cfg} ({why}): {now}");
             }
+            Coverage::AnswerMismatch {
+                baseline_engine,
+                baseline,
+                candidate_engine,
+                candidate,
+            } => {
+                mismatched += 1;
+                println!(
+                    "DIFF {cfg}: baseline ({baseline_engine}) gave {baseline}; candidate ({candidate_engine}) gave {candidate}"
+                );
+            }
+            Coverage::AnswerLost {
+                baseline_engine,
+                baseline,
+                now,
+            } => {
+                answer_lost += 1;
+                println!(
+                    "ANSWER_LOST {cfg}: baseline ({baseline_engine}) answered {baseline}; candidate gave {now}"
+                );
+            }
+            Coverage::Faulted { was, now } => {
+                faulted += 1;
+                println!("FAULTED {cfg}: candidate gave {now} (baseline stopped: {was})");
+            }
             Coverage::Lost(now) => {
-                failed += 1;
+                lost += 1;
                 println!("LOST {cfg}: {now}");
             }
             Coverage::Unknown(was) => {
-                failed += 1;
+                unknown += 1;
                 println!("UNKNOWN {cfg}: the baseline gave {was}");
             }
         }
     }
 
+    let failed = mismatched
+        + answer_lost
+        + faulted
+        + lost
+        + unknown
+        + if args.fail_on_newly_answered {
+            newly_answered
+        } else {
+            0
+        };
     println!(
-        "{} models: {kept} kept the JIT, {gained} gained it, {never} never had it, {excused} allowed off it, {failed} lost or unknown",
+        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {never} never had it, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown",
         found.len()
     );
     finish(failed, args.gate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vmhwm_reads_linux_proc_status() {
+        let status =
+            "Name:\ttrue\nVmPeak:\t    5120 kB\nVmHWM:\t    1704 kB\nVmRSS:\t    1536 kB\n";
+        assert_eq!(parse_vmhwm(status).unwrap(), Bytes(1704 * 1024));
+        assert!(parse_vmhwm("Name:\ttrue\nVmRSS:\t1536 kB\n").is_err());
+        assert!(parse_vmhwm("VmHWM:\t1704 MB\n").is_err());
+        assert!(parse_vmhwm("VmHWM:\tnotanumber kB\n").is_err());
+    }
 }
