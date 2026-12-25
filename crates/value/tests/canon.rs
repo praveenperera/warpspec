@@ -809,3 +809,75 @@ fn interval_keyed_functions_decline_against_untyped_model_keys() {
     assert_eq!(t.eq(&f_empty_set, &f_int_set), Ok(false));
     assert_eq!(t.eq(&f_model_set, &f_int_set), Ok(false));
 }
+
+/// Probing a set or function whose members or keys have the same outer kind as the probe
+/// must never inspect the container as if it were a member: non-clashing nested probes
+/// decline cleanly instead of reporting a spurious `KindClash`, while true top-level kind
+/// clashes still raise `OpFault::KindClash`
+#[test]
+fn probe_checks_member_sort_without_misreading_container_as_member() {
+    let t = tree();
+    let v = V(&t);
+
+    // `{1, 2} \in {{"a"}, {"b"}}` (TLC: FALSE), `{{1}, {2}} \in {{{"a"}}}` (TLC: FALSE),
+    // and `{1, 2} \in {{}, {"a"}}` (TLC: FALSE)
+    let set_12 = v.set(vec![v.int(1), v.int(2)]);
+    let set_a_b = v.set(vec![v.set(vec![v.str("a")]), v.set(vec![v.str("b")])]);
+    let set_empty_a = v.set(vec![v.set(vec![]), v.set(vec![v.str("a")])]);
+    let nested_12 = v.set(vec![v.set(vec![v.int(1)]), v.set(vec![v.int(2)])]);
+    let nested_a = v.set(vec![v.set(vec![v.set(vec![v.str("a")])])]);
+    for (x, s) in [
+        (&set_12, &set_a_b),
+        (&nested_12, &nested_a),
+        (&set_12, &set_empty_a),
+    ] {
+        assert!(
+            matches!(
+                ops::mem::<_, OpError>(&t, x, s),
+                Err(OpError::Decline(Decline::Incomparable { .. }))
+            ),
+            "{x} \\in {s}"
+        );
+    }
+
+    // `[((0 :> 10) :> "ok") EXCEPT ![(2 :> "bad")] = "z"]` (TLC: unchanged),
+    // `((0 :> 10) :> "ok")[(2 :> "bad")]` (TLC: NotInDomain),
+    // and `(0 :> "a") \in {(1 :> 2)}` (TLC: FALSE)
+    let ok = v.str("ok");
+    let z = v.str("z");
+    let f_key = v.fun(vec![(v.int(0), v.int(10))]);
+    let outer = v.fun(vec![(f_key, ok)]);
+    let probe_key = v.fun(vec![(v.int(2), v.str("bad"))]);
+    assert!(matches!(
+        ops::except::<_, OpError>(&t, &outer, &probe_key, &z),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+    assert!(matches!(
+        ops::apply::<_, OpError>(&t, &outer, &probe_key),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+    let fun_0a = v.fun(vec![(v.int(0), v.str("a"))]);
+    let set_fun_12 = v.set(vec![v.fun(vec![(v.int(1), v.int(2))])]);
+    assert!(matches!(
+        ops::mem::<_, OpError>(&t, &fun_0a, &set_fun_12),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+
+    // true top-level kind clashes still raise `OpFault::KindClash`
+    assert!(matches!(
+        ops::mem::<_, OpError>(&t, &v.int(1), &v.set(vec![v.str("a")])),
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+    assert!(matches!(
+        ops::mem::<_, OpError>(&t, &v.set(vec![v.int(1)]), &v.set(vec![v.int(1)])),
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+    assert!(matches!(
+        ops::except::<_, OpError>(&t, &outer, &v.int(1), &z),
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+    assert!(matches!(
+        ops::apply::<_, OpError>(&t, &outer, &v.int(1)),
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+}

@@ -143,7 +143,7 @@ impl<'s, S: Store + ?Sized> ComparablePair<'s, S> {
                 b,
                 joined,
             }),
-            None => Err(unjoined(store, op, (sa, a), (sb, b))),
+            None => Err(unjoined(store, op, a, b)),
         }
     }
 
@@ -170,10 +170,10 @@ impl<'s, S: Store + ?Sized> ComparablePair<'s, S> {
 fn unjoined<'s, S: Store + ?Sized>(
     store: &'s S,
     op: &'static str,
-    (sa, a): (SortId, S::Ref<'s>),
-    (sb, b): (SortId, S::Ref<'s>),
+    a: S::Ref<'s>,
+    b: S::Ref<'s>,
 ) -> CheckError {
-    let clashes = structural_clash(store, (sa, a), (sb, b));
+    let clashes = structural_clash(store, a, b);
     let (a, b) = (
         node_string(store, store.node(a)),
         node_string(store, store.node(b)),
@@ -189,12 +189,8 @@ fn unjoined<'s, S: Store + ?Sized>(
 /// at top level via [`super::Sorts::clash`], or at the first non-identical element, key, or
 /// value of two same-class collections of equal length (matching `SetEnumValue`, `TupleValue`,
 /// `RecordValue`, and listed `FcnRcdValue` walk order)
-fn structural_clash<'s, S: Store + ?Sized>(
-    store: &'s S,
-    (sa, a): (SortId, S::Ref<'s>),
-    (sb, b): (SortId, S::Ref<'s>),
-) -> bool {
-    if store.sorts().clash(sa, sb) {
+fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> bool {
+    if store.sorts().clash(store.sort(a), store.sort(b)) {
         return true;
     }
     let child_clash = |x: &S::Child, y: &S::Child| -> Option<bool> {
@@ -202,11 +198,7 @@ fn structural_clash<'s, S: Store + ?Sized>(
         if store.identical(rx, ry) {
             None
         } else {
-            Some(structural_clash(
-                store,
-                (store.sort(rx), rx),
-                (store.sort(ry), ry),
-            ))
+            Some(structural_clash(store, rx, ry))
         }
     };
     match (store.node(a), store.node(b)) {
@@ -393,24 +385,64 @@ pub(crate) struct Probe<'s, S: Store + ?Sized> {
 }
 
 impl<'s, S: Store + ?Sized> Probe<'s, S> {
-    /// `x` as a probe of a collection whose members join to `members`; when `x` is not
-    /// comparable with them, TLC's error naming `op` and the collection `of` if their kinds
-    /// clash, since TLC compares `x` with a member whatever form it holds the collection in,
-    /// and a decline otherwise
-    pub(crate) fn new(
+    /// `x` as a probe of the nonempty set `set`
+    pub(crate) fn for_set(
+        store: &'s S,
+        op: &'static str,
+        x: S::Ref<'s>,
+        set: S::Ref<'s>,
+    ) -> Result<Self, CheckError> {
+        if !store.owns(x) || !store.owns(set) {
+            return Err(Decline::Layout("a part of another store".into()).into());
+        }
+        let members = store
+            .sorts()
+            .elem(store.sort(set))
+            .expect("a set's sort is a set sort");
+        Self::check(store, op, x, members, set)
+    }
+
+    /// `x` as a probe of the keys of the nonempty function graph `fun`
+    pub(crate) fn for_fun_keys(
+        store: &'s S,
+        op: &'static str,
+        x: S::Ref<'s>,
+        fun: S::Ref<'s>,
+    ) -> Result<Self, CheckError> {
+        if !store.owns(x) || !store.owns(fun) {
+            return Err(Decline::Layout("a part of another store".into()).into());
+        }
+        let keys = store
+            .sorts()
+            .fun_key(store.sort(fun))
+            .expect("a graph's sort is a function sort");
+        Self::check(store, op, x, keys, fun)
+    }
+
+    /// `x` as a probe of a collection `of` whose members or keys join to `members`; when `x`
+    /// is not comparable with them, TLC's error naming `op` and `of` only if their top-level
+    /// kinds clash (`Sorts::clash`), since TLC compares `x` with a member whatever form it
+    /// holds `of` in, and a decline otherwise
+    fn check(
         store: &'s S,
         op: &'static str,
         x: S::Ref<'s>,
         members: SortId,
         of: S::Ref<'s>,
     ) -> Result<Self, CheckError> {
-        if !store.owns(x) || !store.owns(of) {
-            return Err(Decline::Layout("a part of another store".into()).into());
-        }
         let sx = store.sort(x);
-        match store.sorts().join(sx, members) {
-            Some(_) => Ok(Probe { store, x }),
-            None => Err(unjoined(store, op, (sx, x), (members, of))),
+        if store.sorts().join(sx, members).is_some() {
+            return Ok(Probe { store, x });
+        }
+        let clashes = store.sorts().clash(sx, members);
+        let (a, b) = (
+            node_string(store, store.node(x)),
+            node_string(store, store.node(of)),
+        );
+        if clashes {
+            Err(CheckError::Tlc(OpFault::KindClash { op, a, b }))
+        } else {
+            Err(CheckError::Decline(Decline::Incomparable { op, a, b }))
         }
     }
 

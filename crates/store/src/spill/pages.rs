@@ -101,9 +101,13 @@ impl Pages {
             return Ok(());
         };
         while self.pages.len() >= filed.resident
-            && let Some(page) = self.pages.pop_front()
+            && let Some(page) = self.pages.front()
         {
-            filed.file.write_all_at(as_bytes(&page), filed.pages as u64 * bytes)?;
+            let offset = (filed.pages as u64)
+                .checked_mul(bytes)
+                .ok_or_else(|| eyre!("page file offset overflow"))?;
+            filed.file.write_all_at(as_bytes(page), offset)?;
+            self.pages.pop_front();
             filed.pages += 1;
         }
         Ok(())
@@ -172,5 +176,53 @@ mod tests {
                 std::fs::remove_dir(cfg.dir).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn failed_spill_write_preserves_resident_pages() {
+        let record = |id: u64| [id, !id];
+        let root = dir("write-failure");
+        let _ = std::fs::remove_dir_all(&root);
+        // width 2 gives 256 records (4096 bytes) per page; ram = 6 pages leaves resident = 2
+        let cfg = Config { dir: root.clone(), ram: 6 * 4096 };
+        let mut pages = Pages::new(2, Some(&cfg)).unwrap();
+        let per_page = 1u64 << pages.shift;
+        assert_eq!(pages.filed.as_ref().unwrap().resident, 2);
+
+        // fill three pages so page 0 is on disk and pages 1 and 2 stay resident
+        let initial = 3 * per_page;
+        for id in 0..initial {
+            pages.push(&record(id)).unwrap();
+        }
+        assert_eq!(pages.filed.as_ref().unwrap().pages, 1);
+        assert_eq!(pages.pages.len(), 2);
+
+        // swap in a read-only handle so the next spill write fails deterministically
+        let ro_path = root.join("readonly.bin");
+        File::create(&ro_path).unwrap();
+        let ro = File::open(&ro_path).unwrap();
+        let saved = std::mem::replace(&mut pages.filed.as_mut().unwrap().file, ro);
+
+        assert!(pages.push(&record(initial)).is_err());
+        assert_eq!(pages.len(), initial);
+        assert_eq!(pages.filed.as_ref().unwrap().pages, 1);
+        assert_eq!(pages.pages.len(), 2);
+        for id in per_page..initial {
+            assert_eq!(pages.with(id, |w| [w[0], w[1]]).unwrap(), record(id), "resident record {id}");
+        }
+
+        // restoring the writable file leaves earlier spilled pages intact and allows retry
+        pages.filed.as_mut().unwrap().file = saved;
+        pages.push(&record(initial)).unwrap();
+        assert_eq!(pages.len(), initial + 1);
+        assert_eq!(pages.filed.as_ref().unwrap().pages, 2);
+        for id in 0..=initial {
+            assert_eq!(pages.with(id, |w| [w[0], w[1]]).unwrap(), record(id), "record {id}");
+        }
+
+        drop(pages);
+        std::fs::remove_file(&ro_path).unwrap();
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+        std::fs::remove_dir(&root).unwrap();
     }
 }
