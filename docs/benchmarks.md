@@ -256,7 +256,7 @@ Every run is `warpspec check SPEC CFG --json --cpu --cpu-backend jit --threads N
 | Peak memory | The largest resident size the kernel recorded for the process |
 | Cold compile time | `timings.total_s` minus `run_s`, with an empty cache |
 
-`timings.search_s` is not compared. In v0.4.0 it starts with the compiled search, but from v0.5 it starts before the model is compiled. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. The kernel's peak for a process also covers the benchmark tool that started it, so a peak of a few MiB can read high.
+`timings.search_s` is not compared. In v0.4.0 it starts with the compiled search, but from v0.5 it starts before the model is compiled. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. On Linux, peak memory is read from the child's post-exec `/proc/<pid>/status` `VmHWM` at exit rather than `wait4`'s `ru_maxrss`, so the benchmark tool's own memory never raises small models' peaks.
 
 The cases and their expected answers are in `specs/bench/cases.toml`. A case whose files are missing is an error.
 
@@ -279,9 +279,9 @@ With `--gate` the command fails when:
 - peak memory passes 1.10x (`--max-rss-ratio`)
 - cold compile time passes 1.25x (`--max-compile-ratio`)
 
-A time fails only outside the spread of the runs: neither median may lie in the other's range, and they must differ by more than 5 ms. Without `--gate` the same failures are listed and the command exits 0. The measurements go to `target/bench-cli/report.json`. The command waits up to 10 minutes for a load under 2 and says so if the machine stayed busy.
+A time fails only outside the spread of the runs: neither median may lie in the other's range, and they must differ by more than 5 ms. Without `--gate` the same failures are listed and the command exits 0. The measurements go to `target/bench-cli/report.json`. The command waits up to 10 minutes (`--idle-wait`) for a 1-minute load under 2 before starting and checks post-run load against `2 + max_threads` after finishing, recording both in `report.json`. With `--gate`, a busy host refuses the run instead of emitting a noisy timing verdict (pass `--allow-busy` only for debugging); without `--gate`, it warns and continues.
 
-`cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries and lists the models that stopped running on the JIT.
+`cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries, compares verdicts, exit codes, violations and counts across answered runs (`DIFF`), highlights models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`, which `--fail-on-newly-answered` turns into a gate failure), and lists models that left the JIT (`LOST`).
 
 The `CLI benchmark` workflow runs the small case set on pull requests that touch the CPU search or its code generation, with a 1.5x time limit because shared runners are noisy. It fails the pull request when the gate does.
 

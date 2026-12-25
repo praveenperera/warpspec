@@ -267,8 +267,16 @@ impl FromStr for LoadAvg {
     }
 }
 
+/// One load reading evaluated against an [`IdleGate`]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadSample {
+    pub load: LoadAvg,
+    pub max_load: f64,
+    pub idle: bool,
+}
+
 /// When the shared box counts as idle enough to time a run on it
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IdleGate {
     /// The 1-minute load must be under this
     pub max_load: f64,
@@ -278,23 +286,47 @@ impl IdleGate {
     /// The gate every timing script used: a 1-minute load under 2
     pub const LOAD_UNDER_2: Self = Self { max_load: 2.0 };
 
-    /// Whether the box is idle now
-    pub fn is_idle(&self) -> Result<bool> {
-        Ok(LoadAvg::read()?.one < self.max_load)
+    /// The post-run gate allowing the benchmark's own `threads` on top of the idle threshold
+    pub fn allowing_threads(self, threads: NonZeroU32) -> Self {
+        Self {
+            max_load: self.max_load + f64::from(threads.get()),
+        }
     }
 
-    /// Checks up to `attempts` times, sleeping `poll` after each busy check, and reports
-    /// whether the box went idle; past the last attempt the caller goes ahead anyway
-    pub fn wait_bounded(&self, attempts: u32, poll: Duration) -> Result<bool> {
+    /// Evaluates a load reading against this gate
+    pub fn evaluate(&self, load: LoadAvg) -> LoadSample {
+        let idle = load.one < self.max_load;
+        LoadSample {
+            load,
+            max_load: self.max_load,
+            idle,
+        }
+    }
+
+    /// Reads the current load and evaluates it against this gate
+    pub fn sample(&self) -> Result<LoadSample> {
+        Ok(self.evaluate(LoadAvg::read()?))
+    }
+
+    /// Whether the box is idle now
+    pub fn is_idle(&self) -> Result<bool> {
+        Ok(self.sample()?.idle)
+    }
+
+    /// Checks immediately, then sleeps `poll` up to `attempts` times while the box is busy,
+    /// returning the final load reading
+    pub fn wait_until_idle(&self, attempts: u32, poll: Duration) -> Result<LoadSample> {
+        let mut sample = self.sample()?;
         for _ in 0..attempts {
-            if self.is_idle()? {
-                return Ok(true);
+            if sample.idle {
+                return Ok(sample);
             }
 
             thread::sleep(poll);
+            sample = self.sample()?;
         }
 
-        Ok(false)
+        Ok(sample)
     }
 }
 
@@ -444,6 +476,29 @@ mod tests {
         let load: LoadAvg = "10.63 18.77 20.46 15/2578 1997151\n".parse().unwrap();
         assert_eq!(load.one, 10.63);
         assert_eq!(load.three_text(), "10.63 18.77 20.46");
+    }
+
+    #[test]
+    fn idle_gate_evaluates_load_and_thread_allowance() {
+        let pre = IdleGate::LOAD_UNDER_2;
+        let idle = pre.evaluate("1.99 1.50 1.00 1/100 1\n".parse().unwrap());
+        assert!(idle.idle);
+        assert_eq!(idle.max_load, 2.0);
+
+        let at_limit = pre.evaluate("2.00 1.50 1.00 1/100 1\n".parse().unwrap());
+        assert!(!at_limit.idle);
+
+        let post = pre.allowing_threads(NonZeroU32::new(8).unwrap());
+        assert_eq!(post.max_load, 10.0);
+        assert!(
+            post.evaluate("9.50 4.00 2.00 8/100 1\n".parse().unwrap())
+                .idle
+        );
+        assert!(
+            !post
+                .evaluate("10.00 4.00 2.00 10/100 1\n".parse().unwrap())
+                .idle
+        );
     }
 
     #[test]

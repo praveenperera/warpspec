@@ -15,10 +15,12 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use xtask::bench::cli::{
-    Bytes, CaseSet, CheckReport, CliRun, Comparison, Coverage, CpuEngine, EngineOutcome, Exited,
-    GateFailure, Limits, Metric, Observed, Pair, Ratios, SearchTotals, Spread, Stop, Totals,
-    TraceDigest, Verdict, Violation, WalkTotals, WarmRuns, coverage, judge, settle,
+    BusyPhase, Bytes, CaseSet, CheckReport, CliRun, Comparison, Coverage, CpuEngine, EngineOutcome,
+    Exited, GateFailure, HostIdleDecision, Limits, Metric, Observed, Pair, Ratios, SearchTotals,
+    Spread, Stop, Totals, TraceDigest, Verdict, Violation, Waited, WalkTotals, WarmRuns,
+    check_host_idle, coverage, judge, measure, settle,
 };
+use xtask::bench::host::{IdleGate, LoadAvg};
 
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
@@ -197,6 +199,7 @@ fn other_engines_and_stops_are_not_jit_runs() {
     match CheckReport::parse(&exited(&fixture("master-stopped.json"))).unwrap() {
         CheckReport::Stopped(stop) => {
             assert_eq!(stop.kind, "runner");
+            assert_eq!(stop.reason.as_deref(), Some("unsupported"));
             assert!(!stop.message.is_empty());
         }
         other => panic!("not a stop: {other:?}"),
@@ -292,11 +295,23 @@ fn jit(report: &Value) -> Observed {
     Observed::Jit(Box::new(ran(report)))
 }
 
-fn stop() -> EngineOutcome {
-    EngineOutcome::Stopped(Stop {
+fn interp(report: &Value) -> Observed {
+    Observed::OtherEngine {
+        engine: CpuEngine::Interp,
+        answer: Box::new(ran(report).answer),
+    }
+}
+
+fn stop_data() -> Stop {
+    Stop {
         kind: "runner".into(),
+        reason: Some("unsupported".into()),
         message: "unsupported".into(),
-    })
+    }
+}
+
+fn stop() -> EngineOutcome {
+    EngineOutcome::Stopped(stop_data())
 }
 
 #[test]
@@ -337,16 +352,16 @@ fn a_round_is_timed_only_when_both_give_the_expected_answer_on_the_jit() {
         ControlFlow::Break(Comparison::AnswerDiffers { .. })
     ));
 
-    let interp = EngineOutcome::Ran(CpuEngine::Interp);
-    match settle(&expect, round(Observed::Other(interp.clone()))).unwrap() {
+    let interp_outcome = EngineOutcome::Ran(CpuEngine::Interp);
+    match settle(&expect, round(interp(&new))).unwrap() {
         ControlFlow::Break(Comparison::EngineLost { was, now }) => {
-            assert_eq!((was, now), (CpuEngine::Jit, interp));
+            assert_eq!((was, now), (CpuEngine::Jit, interp_outcome));
         }
         other => panic!("{other:?}"),
     }
 
     let no_baseline = Pair {
-        baseline: Observed::Other(stop()),
+        baseline: Observed::Stopped(stop_data()),
         candidate: jit(&new),
     };
     assert!(settle(&expect, no_baseline).is_err());
@@ -511,9 +526,11 @@ fn an_exception_covers_a_refusal_but_no_crash_timeout_or_wrong_answer() {
 }
 
 #[test]
-fn coverage_tells_a_lost_engine_from_one_never_had() {
-    let on = || jit(&fixture("master-pass.json"));
-    let off = || Observed::Other(stop());
+fn coverage_checks_engines_answers_and_newly_answered_models() {
+    let pass = fixture("master-pass.json");
+    let on = || jit(&pass);
+    let interp_pass = || interp(&pass);
+    let stopped = || Observed::Stopped(stop_data());
     let of = |baseline, candidate, why| {
         coverage(
             &Pair {
@@ -523,22 +540,199 @@ fn coverage_tells_a_lost_engine_from_one_never_had() {
             why,
         )
     };
+
+    // same answer on JIT -> Kept
     assert_eq!(of(on(), on(), None), Coverage::Kept);
-    assert_eq!(of(off(), on(), None), Coverage::Gained);
-    assert_eq!(of(off(), off(), None), Coverage::Never);
-    assert_eq!(of(on(), off(), None), Coverage::Lost(stop()));
+    // same answer moving from interpreter to JIT -> Gained
+    assert_eq!(of(interp_pass(), on(), None), Coverage::Gained);
+    // neither ran on JIT, both stopped or both same answer off-JIT -> Never
+    assert_eq!(of(stopped(), stopped(), None), Coverage::Never);
+    assert_eq!(of(interp_pass(), interp_pass(), None), Coverage::Never);
+    // baseline JIT -> candidate stopped or interpreter with matching answer -> Lost / Excused
+    assert_eq!(of(on(), stopped(), None), Coverage::Lost(stop()));
     assert_eq!(
-        of(on(), off(), Some("known")),
+        of(on(), stopped(), Some("known")),
         Coverage::Excused("known".into())
     );
     assert_eq!(
-        of(
-            Observed::Other(EngineOutcome::TimedOut),
-            off(),
-            Some("known")
-        ),
+        of(on(), interp_pass(), Some("known")),
+        Coverage::Excused("known".into())
+    );
+    // baseline timed out -> Unknown
+    assert_eq!(
+        of(Observed::TimedOut, stopped(), Some("known")),
         Coverage::Unknown(EngineOutcome::TimedOut)
     );
+
+    // baseline stopped -> candidate answered (JIT or Interp) -> NewlyAnswered
+    let expected_summary = ran(&pass).answer.summary();
+    assert_eq!(
+        of(stopped(), on(), None),
+        Coverage::NewlyAnswered {
+            was: stop_data(),
+            engine: EngineOutcome::Ran(CpuEngine::Jit),
+            answer: Box::new(expected_summary.clone()),
+        }
+    );
+    assert_eq!(
+        of(stopped(), interp_pass(), None),
+        Coverage::NewlyAnswered {
+            was: stop_data(),
+            engine: EngineOutcome::Ran(CpuEngine::Interp),
+            answer: Box::new(expected_summary.clone()),
+        }
+    );
+
+    // both JIT with different generated count -> AnswerMismatch
+    let mut wrong_count = pass.clone();
+    wrong_count["stats"]["generated"] = json!(896_763);
+    assert_eq!(
+        of(on(), jit(&wrong_count), None),
+        Coverage::AnswerMismatch {
+            baseline_engine: EngineOutcome::Ran(CpuEngine::Jit),
+            baseline: Box::new(expected_summary.clone()),
+            candidate_engine: EngineOutcome::Ran(CpuEngine::Jit),
+            candidate: Box::new(ran(&wrong_count).answer.summary()),
+        }
+    );
+
+    // different verdict / exit code -> AnswerMismatch even when an exception covers leaving JIT
+    let viol = fixture("master-violation.json");
+    assert_eq!(
+        of(on(), interp(&viol), Some("known")),
+        Coverage::AnswerMismatch {
+            baseline_engine: EngineOutcome::Ran(CpuEngine::Jit),
+            baseline: Box::new(expected_summary),
+            candidate_engine: EngineOutcome::Ran(CpuEngine::Interp),
+            candidate: Box::new(ran(&viol).answer.summary()),
+        }
+    );
+
+    // two violations with the same verdict/counts/property but different traces agree in summary
+    let mut other_trace = viol.clone();
+    other_trace["trace"][1]["tla"]["lane"] = json!("99");
+    assert_eq!(of(jit(&viol), jit(&other_trace), None), Coverage::Kept);
+}
+
+#[test]
+fn busy_host_refuses_gate_and_warns_without_gate() {
+    let pre = IdleGate::LOAD_UNDER_2;
+    let post = pre.allowing_threads(NonZeroU32::new(8).unwrap());
+    let idle_load: LoadAvg = "1.20 1.00 0.80 1/200 1\n".parse().unwrap();
+    let busy_before_load: LoadAvg = "4.50 3.20 2.10 5/200 1\n".parse().unwrap();
+    let ok_after_load: LoadAvg = "6.50 3.20 2.10 8/200 1\n".parse().unwrap();
+    let spiked_after_load: LoadAvg = "12.50 6.00 4.00 14/200 1\n".parse().unwrap();
+
+    let before_idle = pre.evaluate(idle_load);
+    let before_busy = pre.evaluate(busy_before_load);
+    let after_ok = post.evaluate(ok_after_load);
+    let after_spiked = post.evaluate(spiked_after_load);
+
+    assert_eq!(
+        check_host_idle(BusyPhase::BeforeRun, &before_idle, true, false),
+        HostIdleDecision::Idle
+    );
+    assert_eq!(
+        check_host_idle(BusyPhase::BeforeRun, &before_busy, true, false),
+        HostIdleDecision::RefuseGate {
+            phase: BusyPhase::BeforeRun,
+            load_one: 4.50,
+            max_load: 2.0,
+        }
+    );
+    assert_eq!(
+        check_host_idle(BusyPhase::BeforeRun, &before_busy, false, false),
+        HostIdleDecision::BusyAllowed {
+            phase: BusyPhase::BeforeRun,
+            load_one: 4.50,
+            max_load: 2.0,
+        }
+    );
+    assert_eq!(
+        check_host_idle(BusyPhase::BeforeRun, &before_busy, true, true),
+        HostIdleDecision::BusyAllowed {
+            phase: BusyPhase::BeforeRun,
+            load_one: 4.50,
+            max_load: 2.0,
+        }
+    );
+
+    assert_eq!(
+        check_host_idle(BusyPhase::AfterRun, &after_ok, true, false),
+        HostIdleDecision::Idle
+    );
+    assert_eq!(
+        check_host_idle(BusyPhase::AfterRun, &after_spiked, true, false),
+        HostIdleDecision::RefuseGate {
+            phase: BusyPhase::AfterRun,
+            load_one: 12.50,
+            max_load: 10.0,
+        }
+    );
+    assert_eq!(
+        check_host_idle(BusyPhase::AfterRun, &after_spiked, false, false),
+        HostIdleDecision::BusyAllowed {
+            phase: BusyPhase::AfterRun,
+            load_one: 12.50,
+            max_load: 10.0,
+        }
+    );
+}
+
+#[test]
+fn measure_peak_rss_ignores_parent_allocation() {
+    if let Ok(raw) = std::env::var("XTASK_MEASURE_CHILD_ALLOC_MIB") {
+        let mib: usize = raw.parse().unwrap();
+        let mut buf = vec![0u8; mib << 20];
+        for byte in buf.iter_mut().step_by(4096) {
+            *byte = 1;
+        }
+        std::hint::black_box(&buf);
+        return;
+    }
+
+    // Touch 96 MiB in the parent process and keep it live across both child measurements
+    let mut parent_buf = vec![0u8; 96 << 20];
+    for byte in parent_buf.iter_mut().step_by(4096) {
+        *byte = 0x5a;
+    }
+    std::hint::black_box(&parent_buf);
+
+    let tiny = match measure(&mut Command::new("true"), Duration::from_secs(10)).unwrap() {
+        Waited::Exited(exited) => exited,
+        Waited::TimedOut => panic!("`true` timed out"),
+    };
+    assert_eq!(tiny.code, 0);
+    assert!(
+        tiny.peak_rss > Bytes(0) && tiny.peak_rss < Bytes(16 << 20),
+        "tiny child peak RSS {} bytes was contaminated by parent 96 MiB allocation",
+        tiny.peak_rss.0
+    );
+
+    let exe = std::env::current_exe().unwrap();
+    let mut alloc_cmd = Command::new(&exe);
+    alloc_cmd.env("XTASK_MEASURE_CHILD_ALLOC_MIB", "32").args([
+        "--exact",
+        "measure_peak_rss_ignores_parent_allocation",
+        "--test-threads=1",
+    ]);
+    let child = match measure(&mut alloc_cmd, Duration::from_secs(30)).unwrap() {
+        Waited::Exited(exited) => exited,
+        Waited::TimedOut => panic!("32 MiB child timed out"),
+    };
+    assert_eq!(child.code, 0);
+    assert!(
+        child.peak_rss >= Bytes(32 << 20) && child.peak_rss < Bytes(80 << 20),
+        "32 MiB child peak RSS {} bytes outside expected [32 MiB, 80 MiB) range",
+        child.peak_rss.0
+    );
+    eprintln!(
+        "measured peak RSS with 96 MiB live in parent: true={} KiB, 32MiB-child={} KiB",
+        tiny.peak_rss.0 / 1024,
+        child.peak_rss.0 / 1024
+    );
+
+    std::hint::black_box(&parent_buf);
 }
 
 /// A scratch checkout with one case and two fake warpspec binaries
@@ -598,8 +792,9 @@ impl Bench {
             .arg("--root")
             .arg(self.dir.path())
             .args(["bench", "cli", "--rounds", "2", "--cold-rounds", "1"])
-            // both fakes are the same script, so only the clocks in their reports may count
-            .args(["--idle-wait", "0", "--max-rss-ratio", "100"])
+            // both fakes are the same script, so only the clocks in their reports may count;
+            // allow-busy keeps these unit tests independent of host background load
+            .args(["--idle-wait", "0", "--allow-busy", "--max-rss-ratio", "100"])
             .arg("--baseline")
             .arg(baseline)
             .args(["--baseline-sha256", &sha])
@@ -633,7 +828,15 @@ fn the_gate_passes_an_equal_candidate_and_fails_one_that_threads_slow_down() {
     // a busy test machine can stretch one fake's process time, so allow for it
     let out = bench.run(&old, &good, &["--gate", "--max-search-ratio", "20"]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(bench.report()["gate_passed"], true);
+    let report = bench.report();
+    assert_eq!(report["gate_passed"], true);
+    assert!(report["idle_before"].is_boolean());
+    assert!(report["idle_after"].is_boolean());
+    assert!(report["load_before"].is_string());
+    assert!(report["load_after"].is_string());
+    assert_eq!(report["idle_threshold_before"], 2.0);
+    assert_eq!(report["idle_threshold_after"], 10.0);
+    assert_eq!(report["busy_host_refused"], false);
 
     // one cold round, then two warm ones that alternate which binary goes first
     let calls = fs::read_to_string(bench.dir.path().join("good.calls")).unwrap();
@@ -739,4 +942,143 @@ fn a_check_past_its_limit_is_killed_and_fails() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("the candidate gave a timeout"));
     assert!(start.elapsed() < Duration::from_secs(300));
+}
+
+#[test]
+fn jit_coverage_cli_checks_answers_and_flags_newly_answered() {
+    let bench = Bench::new();
+    let models = ["Kept", "Diff", "Newly", "Lost", "Allowed"];
+    let mut modules = Vec::new();
+    for name in models {
+        let tla = format!("specs/regress/{name}.tla");
+        let cfg = format!("specs/regress/{name}.cfg");
+        fs::create_dir_all(bench.dir.path().join("specs/regress")).unwrap();
+        fs::write(bench.dir.path().join(&tla), "").unwrap();
+        fs::write(bench.dir.path().join(&cfg), "").unwrap();
+        modules.push(json!({
+            "path": tla,
+            "models": [{"path": cfg, "result": "success"}]
+        }));
+    }
+    fs::write(
+        bench.dir.path().join("specs/bench/cases.toml"),
+        format!(
+            "{ONE_CASE}[[jit_exception]]\ncfg = \"specs/regress/Allowed.cfg\"\nreason = \"documented\"\n"
+        ),
+    )
+    .unwrap();
+    let manifest = bench.dir.path().join("manifest.json");
+    fs::write(&manifest, json!({"modules": modules}).to_string()).unwrap();
+
+    // Fake binary dispatching JSON report by cfg basename (`check SPEC CFG ...`)
+    let script = r#"#!/bin/sh
+cfg="$3"
+name=$(basename "$cfg" .cfg)
+cat "$0.$name.json"
+exit "$(cat "$0.$name.exit")"
+"#;
+    let write_bin = |bin_name: &str, reports: &[(&str, Value)]| -> PathBuf {
+        let bin = bench.dir.path().join(bin_name);
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        for (model, report) in reports {
+            let mut report = report.clone();
+            if report["threads"].is_number() {
+                report["threads"] = json!(1);
+            }
+            fs::write(
+                bench.dir.path().join(format!("{bin_name}.{model}.json")),
+                report.to_string(),
+            )
+            .unwrap();
+            fs::write(
+                bench.dir.path().join(format!("{bin_name}.{model}.exit")),
+                report["exit_code"].to_string(),
+            )
+            .unwrap();
+        }
+        bin
+    };
+
+    let pass = fixture("master-pass.json");
+    let stopped = fixture("master-stopped.json");
+    let mut wrong_count = pass.clone();
+    wrong_count["stats"]["generated"] = json!(896_763);
+
+    let baseline = write_bin(
+        "base-cov",
+        &[
+            ("Kept", pass.clone()),
+            ("Diff", pass.clone()),
+            ("Newly", stopped.clone()),
+            ("Lost", pass.clone()),
+            ("Allowed", pass.clone()),
+        ],
+    );
+    let candidate = write_bin(
+        "cand-cov",
+        &[
+            ("Kept", pass.clone()),
+            ("Diff", wrong_count),
+            ("Newly", pass.clone()),
+            ("Lost", stopped.clone()),
+            ("Allowed", stopped),
+        ],
+    );
+    let sha = format!("{:x}", Sha256::digest(fs::read(&baseline).unwrap()));
+
+    let run_cov = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .env_remove("XTASK_REPO_ROOT")
+            .arg("--root")
+            .arg(bench.dir.path())
+            .args(["bench", "jit-coverage", "--jobs", "2"])
+            .arg("--baseline")
+            .arg(&baseline)
+            .args(["--baseline-sha256", &sha])
+            .arg("--candidate")
+            .arg(&candidate)
+            .arg("--manifest")
+            .arg(&manifest)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // Full manifest fails --gate because of DIFF and LOST
+    let out = run_cov(&["--gate"]);
+    let shown = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("DIFF specs/regress/Diff.cfg:"), "{shown}");
+    assert!(
+        shown.contains("NEWLY_ANSWERED specs/regress/Newly.cfg:"),
+        "{shown}"
+    );
+    assert!(shown.contains("LOST specs/regress/Lost.cfg:"), "{shown}");
+    assert!(
+        shown.contains("ALLOWED specs/regress/Allowed.cfg (documented):"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("5 models: 1 kept the JIT, 0 gained it, 1 newly answered, 0 never had it, 1 allowed off it, 1 mismatched, 1 lost, 0 unknown"),
+        "{shown}"
+    );
+
+    // Newly answered alone passes --gate by default, and fails with --fail-on-newly-answered
+    let ok = run_cov(&["--filter", "Newly", "--gate"]);
+    let ok_shown = text(&ok);
+    assert!(ok.status.success(), "{ok_shown}");
+    assert!(
+        ok_shown.contains("NEWLY_ANSWERED specs/regress/Newly.cfg:"),
+        "{ok_shown}"
+    );
+    assert!(ok_shown.contains("gate: passed"), "{ok_shown}");
+
+    let strict = run_cov(&["--filter", "Newly", "--gate", "--fail-on-newly-answered"]);
+    let strict_shown = text(&strict);
+    assert_eq!(strict.status.code(), Some(1), "{strict_shown}");
+    assert!(
+        strict_shown.contains("the gate failed with 1 failure(s)"),
+        "{strict_shown}"
+    );
 }
