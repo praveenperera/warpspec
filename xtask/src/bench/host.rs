@@ -243,11 +243,6 @@ impl LoadAvg {
         }
     }
 
-    /// The 1-minute average as `/proc/loadavg` prints it
-    pub fn one_text(&self) -> &str {
-        &self.fields[0]
-    }
-
     /// The 1-, 5- and 15-minute averages, space-separated
     pub fn three_text(&self) -> String {
         self.fields.join(" ")
@@ -272,49 +267,20 @@ impl FromStr for LoadAvg {
     }
 }
 
-/// Available memory in whole GiB, as the `available` column of `free -g` reports it
-pub fn mem_available_gib() -> Result<u64> {
-    let text = fs::read_to_string("/proc/meminfo").wrap_err("could not read /proc/meminfo")?;
-    parse_mem_available_gib(&text)
-}
-
-fn parse_mem_available_gib(meminfo: &str) -> Result<u64> {
-    let kib: u64 = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|rest| rest.split_whitespace().next())
-        .ok_or_else(|| eyre!("no MemAvailable in /proc/meminfo"))?
-        .parse()
-        .wrap_err("bad MemAvailable in /proc/meminfo")?;
-    Ok(kib / (1 << 20))
-}
-
 /// When the shared box counts as idle enough to time a run on it
 #[derive(Debug, Clone, Copy)]
 pub struct IdleGate {
     /// The 1-minute load must be under this
     pub max_load: f64,
-    /// At least this much memory must be available, when set
-    pub min_available_gib: Option<u64>,
 }
 
 impl IdleGate {
     /// The gate every timing script used: a 1-minute load under 2
-    pub const LOAD_UNDER_2: Self = Self {
-        max_load: 2.0,
-        min_available_gib: None,
-    };
+    pub const LOAD_UNDER_2: Self = Self { max_load: 2.0 };
 
     /// Whether the box is idle now
     pub fn is_idle(&self) -> Result<bool> {
-        if LoadAvg::read()?.one >= self.max_load {
-            return Ok(false);
-        }
-
-        match self.min_available_gib {
-            Some(min) => Ok(mem_available_gib()? >= min),
-            None => Ok(true),
-        }
+        Ok(LoadAvg::read()?.one < self.max_load)
     }
 
     /// Checks up to `attempts` times, sleeping `poll` after each busy check, and reports
@@ -329,15 +295,6 @@ impl IdleGate {
         }
 
         Ok(false)
-    }
-
-    /// Waits for as long as it takes
-    pub fn wait(&self, poll: Duration) -> Result<()> {
-        while !self.is_idle()? {
-            thread::sleep(poll);
-        }
-
-        Ok(())
     }
 }
 
@@ -483,13 +440,10 @@ mod tests {
     }
 
     #[test]
-    fn loadavg_and_meminfo_parse() {
+    fn loadavg_parses() {
         let load: LoadAvg = "10.63 18.77 20.46 15/2578 1997151\n".parse().unwrap();
         assert_eq!(load.one, 10.63);
-        assert_eq!(load.one_text(), "10.63");
         assert_eq!(load.three_text(), "10.63 18.77 20.46");
-        let meminfo = "MemTotal:       65000000 kB\nMemAvailable:   50447324 kB\n";
-        assert_eq!(parse_mem_available_gib(meminfo).unwrap(), 48);
     }
 
     #[test]

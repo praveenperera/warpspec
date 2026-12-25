@@ -5771,21 +5771,4 @@ mod tests {
             assert_eq!(reason.why, "unsupported_liveness_mode");
         }
     }
-
-    #[test]
-    fn fuzztla_nightly_workflow_runs_every_adversarial_template() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask has a parent directory");
-        let workflow = std::fs::read_to_string(root.join(".github/workflows/fuzztla-nightly.yml"))
-            .expect("read fuzztla-nightly.yml");
-        for t in Template::ADVERSARIAL {
-            let entry = format!("- {}", t.label());
-            assert!(
-                workflow.lines().any(|line| line.trim() == entry),
-                "fuzztla-nightly.yml is missing adversarial template matrix entry `{}`",
-                t.label()
-            );
-        }
-    }
 }

@@ -469,8 +469,10 @@ pub(crate) fn compile_deadline(backend: Platform) -> Decline {
     Decline {
         backend,
         outcome: Outcome::CpuFallback,
-        blockers: [cpu_blocker(Kind::Mode, super::COMPILE_DEADLINE_REASON)
-            .about(SubjectKind::Env, "WARPSPEC_COMPILE_MAX_MS")],
+        blockers: [or_cpu(
+            cpu_blocker(Kind::Mode, super::COMPILE_DEADLINE_REASON)
+                .about(SubjectKind::Env, "WARPSPEC_COMPILE_MAX_MS"),
+        )],
         stage: Stage::Run,
     }
 }
@@ -815,7 +817,7 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
             Kind::UnsupportedConstruct,
             format!("GPU encoding overflow at site {site}"),
         )),
-        ClaimStop::Refusal { reason } => {
+        ClaimStop::Refusal { reason } | ClaimStop::Unsettled { reason } => {
             Attempt::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
         }
         ClaimStop::Internal { message } => {

@@ -103,6 +103,23 @@ fn assert_strict_tool_frames(text: &str) {
     assert!(frames > 0, "no -tool frames found:\n{text}");
 }
 
+/// Resolves a repository-relative path in this checkout or its shared git worktree root
+fn repo_checkout(rel: &str) -> Option<PathBuf> {
+    let local = repo().join(rel);
+    if local.exists() {
+        return Some(local);
+    }
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(repo())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let candidate = common.parent()?.join(rel);
+    candidate.exists().then_some(candidate)
+}
+
 fn tla2tools_jar() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
         let path = PathBuf::from(p);
@@ -110,11 +127,7 @@ fn tla2tools_jar() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let candidates = [
-        repo().join("tools/tla2tools.jar"),
-        PathBuf::from("/home/praveen/code/warpspec/tools/tla2tools.jar"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
 }
 
 fn run_real_tlc(cwd: &Path, args: &[&str]) -> Option<Output> {
@@ -1239,14 +1252,8 @@ fn generate_postcondition_liveness_and_soundness_guards() {
 
     // DiningPhilosophers without TLCGet("config") / TLCSet: verify 1 + 10 * 20 = 201 states
     // generated under -generate, matching TLC's DiningPhilosophers_stats state count
-    let dp_dir = [
-        repo().join("corpus/examples/specifications/DiningPhilosophers"),
-        PathBuf::from(
-            "/home/praveen/code/warpspec/corpus/examples/specifications/DiningPhilosophers",
-        ),
-    ]
-    .into_iter()
-    .find(|p| p.join("DiningPhilosophers.tla").is_file());
+    let dp_dir = repo_checkout("corpus/examples/specifications/DiningPhilosophers")
+        .filter(|p| p.join("DiningPhilosophers.tla").is_file());
     if let Some(dp_dir) = dp_dir {
         let generate = [
             "-workers",

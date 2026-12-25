@@ -320,11 +320,21 @@ impl TextCase {
 
 impl Shrink for TextCase {
     fn size(&self) -> usize {
-        self.module
+        let chars: usize = self
+            .module
             .iter()
             .chain(&self.cfg)
             .map(|l| l.len() + 1)
-            .sum()
+            .sum();
+        // include numeric values so same-digit shrinks (`40 -> 20`, `9 -> 0`) are strictly smaller
+        let numbers: usize = self.module[self.body()]
+            .iter()
+            .flat_map(|line| NUMBER.find_iter(line))
+            .filter_map(|m| m.as_str().parse::<u64>().ok())
+            .fold(0usize, |acc, n| {
+                acc.saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+            });
+        chars.saturating_add(numbers)
     }
 
     fn key(&self) -> String {
@@ -502,18 +512,33 @@ mod tests {
 
     #[test]
     fn text_case_drops_lines_and_halves_numbers() {
+        // same-digit reductions must strictly decrease size
+        assert!(
+            TextCase::new("---- MODULE M ----\nX == 20\n====\n", "").size()
+                < TextCase::new("---- MODULE M ----\nX == 40\n====\n", "").size()
+        );
+        assert!(
+            TextCase::new("---- MODULE M ----\nX == 0\n====\n", "").size()
+                < TextCase::new("---- MODULE M ----\nX == 9\n====\n", "").size()
+        );
         let module = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\nBad == x \\div 0 = 1\nOther == x < 40\n====\n";
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Other\nINVARIANT Bad\n";
         let case = TextCase::new(module, cfg);
-        // the failure: the module still defines Bad as written and the cfg still checks it
+        // keep Bad and a bound of at least 15 on Other so unrelated lines drop and 40 halves to 20
         let keeps = |c: &TextCase| {
-            Ok(c.module.iter().any(|l| l == "Bad == x \\div 0 = 1")
-                && c.cfg.iter().any(|l| l == "INVARIANT Bad"))
+            let has_bad = c.module.iter().any(|l| l == "Bad == x \\div 0 = 1");
+            let has_bound = c.module.iter().any(|l| {
+                l.strip_prefix("Other == x < ")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n >= 15)
+            });
+            let has_cfg = c.cfg.iter().any(|l| l == "INVARIANT Bad");
+            Ok(has_bad && has_bound && has_cfg)
         };
         let m = minimize(case, 500, keeps).unwrap();
         assert_eq!(
             m.value.module_text(),
-            "---- MODULE M ----\nBad == x \\div 0 = 1\n====\n"
+            "---- MODULE M ----\nBad == x \\div 0 = 1\nOther == x < 20\n====\n"
         );
         assert_eq!(m.value.cfg_text(), "INIT Init\nNEXT Next\nINVARIANT Bad\n");
         assert!(!m.exhausted);

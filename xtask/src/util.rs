@@ -458,24 +458,8 @@ pub fn last_chars(text: &str, n: usize) -> &str {
     &text[i..]
 }
 
-/// Python's `repr(round(x, digits))` for an ordinary float: at most `digits` decimals,
-/// trailing zeros dropped but one kept after the point
-pub fn py_round(x: f64, digits: usize) -> String {
-    let s = format!("{x:.digits$}");
-    if !s.contains('.') {
-        return format!("{s}.0");
-    }
-
-    let trimmed = s.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        format!("{trimmed}0")
-    } else {
-        trimmed.to_string()
-    }
-}
-
 /// Python's `str()` of a JSON value, as the scripts printed manifest fields
-fn py_str(v: &Value) -> String {
+pub fn py_str(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),

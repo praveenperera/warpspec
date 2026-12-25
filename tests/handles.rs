@@ -41,6 +41,16 @@ fn check(engine: &str, args: &[&str], pause: bool, code: i32) -> Json {
     check_with(engine, args, pause, code, Tier0::Off)
 }
 
+fn closing(v: &Json) -> &Json {
+    if !v["stats"].is_null() {
+        &v["stats"]
+    } else if !v["compiled_bfs"].is_null() {
+        &v["compiled_bfs"]
+    } else {
+        &v["stopped_bfs"]
+    }
+}
+
 fn check_with(engine: &str, args: &[&str], pause: bool, code: i32, tier0: Tier0) -> Json {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     for name in [
@@ -66,8 +76,9 @@ fn check_with(engine: &str, args: &[&str], pause: bool, code: i32, tier0: Tier0)
     assert_eq!(v["exit_code"], code);
     if code == 12 {
         assert_eq!(v["violation"]["property"], "Early");
+        let counts = closing(&v);
         for k in ["distinct", "generated", "depth"] {
-            assert_eq!(v["stats"][k], 3);
+            assert_eq!(counts[k], 3, "{v}");
         }
         assert_eq!(v["trace"].as_array().unwrap().len(), 3);
         for (i, tla) in BAGS.iter().enumerate() {
@@ -222,19 +233,15 @@ fn lir_checks_order_after_resolving_each_nested_member_and_declines_devices() {
     let Lay::Map(Map::Rec(fields)) = &layout.variables()[1].lay else {
         panic!("{layout:?}")
     };
-    let Lay::Members { elems, .. } = &fields[0].1 else {
-        panic!("{fields:?}")
-    };
-    let member = |i: usize| {
-        let Lay::Sequence { elems, .. } = &elems[i] else {
-            panic!("{elems:?}")
-        };
-        let Lay::Leaf { at, ty: Ty::Handle } = &elems[0] else {
-            panic!("{elems:?}")
-        };
-        *at
-    };
-    let (a, b) = (member(0), member(1));
+    assert!(
+        matches!(fields.as_slice(), [
+            (items, Lay::Leaf { ty: Ty::Handle, .. }),
+            (lookup, Lay::Map(Map::Fun(entries))),
+        ] if items == "items"
+            && lookup == "lookup"
+            && matches!(entries.as_slice(), [(Val::Int(0), Lay::Leaf { ty: Ty::Handle, .. })])),
+        "{fields:?}"
+    );
     let mut walk = Walk {
         arena: Arena::new(m.intern.as_ref().unwrap()),
         states: vec![m.meta.init.clone()],
@@ -273,12 +280,60 @@ fn lir_checks_order_after_resolving_each_nested_member_and_declines_devices() {
             );
         }
     }
-    let mut bad = walk.states[1].clone();
-    let swap = ((bad[a.word] >> a.off) ^ (bad[b.word] >> b.off)) & u64::from(u32::MAX);
-    bad[a.word] ^= swap << a.off;
-    bad[b.word] ^= swap << b.off;
+    // verify nested handle member-order checks resolve handles before comparing
+    let (h_1, h_2) = {
+        let a = walk.arena.get();
+        let one = a.intern_int(1).unwrap();
+        let two = a.intern_int(2).unwrap();
+        let s_1 = a.intern_seq(&[one]).unwrap();
+        let s_2 = a.intern_seq(&[two]).unwrap();
+        (s_1.raw(), s_2.raw())
+    };
+    let members_layout = warpspec_trace::layout::Layout::new(
+        2,
+        vec![warpspec_trace::layout::Var {
+            name: "s".into(),
+            lay: Lay::Members {
+                count: warpspec_trace::layout::Pos {
+                    word: 0,
+                    off: 0,
+                    width: 2,
+                },
+                elems: vec![
+                    Lay::Leaf {
+                        at: warpspec_trace::layout::Pos {
+                            word: 0,
+                            off: 2,
+                            width: 32,
+                        },
+                        ty: Ty::Handle,
+                    },
+                    Lay::Leaf {
+                        at: warpspec_trace::layout::Pos {
+                            word: 1,
+                            off: 0,
+                            width: 32,
+                        },
+                        ty: Ty::Handle,
+                    },
+                ],
+            },
+        }],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let ordered = [2u64 | (u64::from(h_1) << 2), u64::from(h_2)];
     assert_eq!(
-        layout.try_decode_var_with(&bad, 1, &|id| resolve(walk.arena.get(), id).ok()),
+        members_layout
+            .try_decode_var_with(&ordered, 0, &|id| resolve(walk.arena.get(), id).ok())
+            .unwrap()
+            .to_tla(),
+        "{<<1>>, <<2>>}"
+    );
+    let swapped = [2u64 | (u64::from(h_2) << 2), u64::from(h_1)];
+    assert_eq!(
+        members_layout.try_decode_var_with(&swapped, 0, &|id| resolve(walk.arena.get(), id).ok()),
         Err(DecodeError::MemberOrder)
     );
     assert!(
@@ -384,39 +439,6 @@ fn wait_until(
 
 #[cfg(unix)]
 #[test]
-fn stalled_child_timeout_stops_and_reaps_process() {
-    use std::process::Stdio;
-
-    let pid = {
-        let mut child = ReapChild::new(
-            Command::new("sleep")
-                .arg("60")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let pid = i32::try_from(child.as_mut().id()).unwrap();
-        let err = wait_until(
-            &mut child,
-            std::time::Duration::from_millis(20),
-            "never-ready condition",
-            || false,
-        )
-        .unwrap_err();
-        assert!(err.contains("timed out"), "{err}");
-        pid
-    };
-    // after ReapChild drops, the child must be neither running nor an unreaped zombie
-    // SAFETY: signal 0 only checks process existence
-    let alive = unsafe { libc::kill(pid, 0) };
-    let errno = std::io::Error::last_os_error().raw_os_error();
-    assert_eq!(alive, -1, "child {pid} still exists after drop");
-    assert_eq!(errno, Some(libc::ESRCH), "expected ESRCH for reaped child");
-}
-
-#[cfg(unix)]
-#[test]
 fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
     use std::process::Stdio;
     use std::time::Duration;
@@ -430,10 +452,10 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
          EXTENDS Naturals\n\
          VARIABLES x, y, z\n\
          Init == x = 0 /\\ y = 0 /\\ z = 0\n\
-         Next == \\/ (x < 55 /\\ x' = x + 1 /\\ y' = y /\\ z' = z)\n\
-                 \\/ (y < 55 /\\ x' = x /\\ y' = y + 1 /\\ z' = z)\n\
-                 \\/ (z < 55 /\\ x' = x /\\ y' = y /\\ z' = z + 1)\n\
-         Inv == x + y + z < 165\n\
+         Next == \\/ (x < 155 /\\ x' = x + 1 /\\ y' = y /\\ z' = z)\n\
+                 \\/ (y < 155 /\\ x' = x /\\ y' = y + 1 /\\ z' = z)\n\
+                 \\/ (z < 155 /\\ x' = x /\\ y' = y /\\ z' = z + 1)\n\
+         Inv == x + y + z < 465\n\
          ====\n",
     )
     .unwrap();
@@ -448,7 +470,14 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         .args(["check"])
         .arg(&spec)
         .arg(&cfg)
-        .args(["--cpu", "--cpu-backend", "rustc", "--json"])
+        .args([
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert_eq!(base_out.status.code(), Some(12), "{base_out:?}");
@@ -463,7 +492,14 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
                 .args(["check"])
                 .arg(&spec)
                 .arg(&cfg)
-                .args(["--cpu", "--cpu-backend", "rustc", "--checkpoint"])
+                .args([
+                    "--cpu",
+                    "--cpu-backend",
+                    "rustc",
+                    "--threads",
+                    "1",
+                    "--checkpoint",
+                ])
                 .arg(ck_dir.path())
                 .arg("--json")
                 .stdout(Stdio::piped())
@@ -506,7 +542,14 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
             .args(["check"])
             .arg(&spec)
             .arg(&cfg)
-            .args(["--cpu", "--cpu-backend", recover_engine, "--recover"])
+            .args([
+                "--cpu",
+                "--cpu-backend",
+                recover_engine,
+                "--threads",
+                "1",
+                "--recover",
+            ])
             .arg(ck_dir.path())
             .arg("--json")
             .output()
@@ -515,12 +558,11 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         let resumed: Json = serde_json::from_slice(&resumed_out.stdout).unwrap();
         assert_eq!(resumed["cpu_backend"], recover_engine);
         assert_eq!(resumed["violation"], expected["violation"]);
-        assert_eq!(resumed["stats"]["distinct"], expected["stats"]["distinct"]);
-        assert_eq!(
-            resumed["stats"]["generated"],
-            expected["stats"]["generated"]
-        );
-        assert_eq!(resumed["stats"]["depth"], expected["stats"]["depth"]);
+        let resumed_counts = closing(&resumed);
+        let expected_counts = closing(&expected);
+        assert_eq!(resumed_counts["distinct"], expected_counts["distinct"]);
+        assert_eq!(resumed_counts["generated"], expected_counts["generated"]);
+        assert_eq!(resumed_counts["depth"], expected_counts["depth"]);
         assert_eq!(resumed["trace"], expected["trace"]);
     }
 

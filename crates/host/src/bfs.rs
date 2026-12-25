@@ -455,6 +455,7 @@ impl Failure {
             }
             Stop::Internal { message } => Err(eyre!("checker error: {}", message.as_str())),
             Stop::Refusal { reason } => Err(HostStop::unsupported(reason.as_str()).into()),
+            Stop::Unsettled { reason } => Err(HostStop::unsettled(reason.as_str()).into()),
         }
     }
 }

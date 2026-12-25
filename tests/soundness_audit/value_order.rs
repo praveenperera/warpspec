@@ -494,10 +494,10 @@ Inv == {inv}
 /// tuple `<<1>>` it equals and orders it against `0 :> 1` by converting either receiver, and
 /// finds `(0 :> 1 @@ 1 :> 2)` unequal to `<<1, 2>>` the same way, while the value core keeps
 /// tuples and other functions in sorts it does not prove comparable; and TLC compares a
-/// `SUBSET` of 21 members without listing it, which the arena will not build. The compiled
-/// code sees only that the operation failed and raises it, so a compiled run must give no
-/// verdict rather than TLC's evaluation error, and the default backend hands the check to the
-/// interpreter. Each case holds TLC 2026.11.28's answer (`-workers 1`)
+/// `SUBSET` of 21 members without listing it, which compiled runs bound before listing. The
+/// compiled code must give no verdict rather than TLC's evaluation error, and the default
+/// backend hands the check to the interpreter. Each case holds TLC 2026.11.28's answer
+/// (`-workers 1`)
 #[test]
 fn an_arena_operation_with_no_proven_answer_gives_no_verdict() {
     let spec = |steps: u32, next: &str, inv: &str| {
@@ -515,13 +515,18 @@ Inv == {inv}
     };
     let cases = [
         // a union the value core declines
-        (spec(3, "(n :> 1)", "Cardinality(s) >= 0"), (4, 4, 4)),
+        (
+            spec(3, "(n :> 1)", "Cardinality(s) >= 0"),
+            (4, 4, 4),
+            "runner",
+        ),
         // an equality the value core declines
         (
             spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>"),
             (2, 2, 2),
+            "runner",
         ),
-        // a resource stop: the arena lists no SUBSET past 20 members
+        // a compiled size stop: compiled code traps before listing SUBSET past its room
         (
             spec(
                 21,
@@ -529,25 +534,27 @@ Inv == {inv}
                 r"LET p == SUBSET s IN \E q \in {p} : q # {}",
             ),
             (22, 22, 22),
+            "encoding_overflow",
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for (tla, counts) in &cases {
+    for (tla, counts, stop_kind) in &cases {
         for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
             let at = format!("{run:?} {tla}");
             let want = match run {
                 Run::Interp | Run::AutoCold | Run::AutoWarm => Tlc::Passed(*counts),
-                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => Tlc::Stopped("runner"),
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => Tlc::Stopped(stop_kind),
             };
             let report = assert_report(&at, code, v, &want);
             if matches!(want, Tlc::Stopped(_)) {
-                assert_eq!(report["error"]["reason"], "unsettled", "{at}");
                 assert!(
-                    report["stats"].is_null()
-                        && report["trace"].is_null()
-                        && report["violation"].is_null(),
+                    report["stats"].is_null() && report["violation"].is_null(),
                     "{at}"
                 );
+                if *stop_kind == "runner" {
+                    assert_eq!(report["error"]["reason"], "unsettled", "{at}");
+                    assert!(report["trace"].is_null(), "{at}");
+                }
             }
         }
     }
@@ -746,14 +753,12 @@ Inv == ~({1, 2} \in s)
     for (run, code, v) in check_every_run(runtime_set_probe, cfg, &[], &[]) {
         let at = format!("{run:?} runtime set probe");
         match run {
-            Run::Interp | Run::AutoCold => {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => {
                 assert_report(&at, code, v, &Tlc::Passed((2, 2, 2)));
             }
-            Run::AutoWarm if code == Some(0) => {
-                assert_report(&at, code, v, &Tlc::Passed((2, 2, 2)));
-            }
-            Run::AutoWarm | Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
                 let report = assert_report(&at, code, v, &Tlc::Stopped("runner"));
+                assert_eq!(report["error"]["reason"], "unsettled", "{at}: {report}");
                 let msg = report["error"]["message"].as_str().unwrap_or_default();
                 assert!(
                     msg.contains("the value core declined an operation: cannot test membership of"),

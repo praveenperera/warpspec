@@ -2969,6 +2969,19 @@ pub(crate) fn claim_refusal(
     })
 }
 
+pub(crate) fn claim_unsettled(
+    why: impl Into<String>,
+    progress: warpspec_abi::wire::claim::Progress,
+) -> warpspec_abi::wire::claim::SearchExit {
+    use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop};
+    SearchExit::Stopped(EngineStop {
+        reason: Stop::Unsettled {
+            reason: why.into().try_into().expect("nonempty unsettled reason"),
+        },
+        progress,
+    })
+}
+
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a> {
     /// The installed model the search runs, by name: the request's own model for a runner
@@ -2986,7 +2999,7 @@ impl WithModel for ClaimSearch<'_> {
     fn run<P: Spec>(self) -> Self::Out {
         use crate::search::{Discoveries, RouteRefusal};
         use crate::{HostExit, Registers, SeenStates};
-        use warpspec_abi::wire::claim::{ExitClaim, Progress, SearchExit};
+        use warpspec_abi::wire::claim::{EngineStop, ExitClaim, Progress, SearchExit, Stop};
         let request = self.request;
         let meta = P::meta();
         if request.words.get() != P::words() as u64 || self.model != meta.name {
@@ -2996,6 +3009,18 @@ impl WithModel for ClaimSearch<'_> {
         let outcome = match RouteRefusal::of::<P>() {
             Some(RouteRefusal(why)) => claim_refusal(why, Progress::BeforeInit),
             None => crate::search::run::<P>(&mut seen, request, self.storage)?,
+        };
+        // any non-unsettled, non-internal outcome reached after a declined value-core operation
+        // cannot prove TLC's verdict, counts, or fault; replace it before admitting the claim
+        let outcome = match outcome {
+            SearchExit::Stopped(EngineStop {
+                reason: Stop::Unsettled { .. } | Stop::Internal { .. },
+                ..
+            }) => outcome,
+            other => match meta.intern.and_then(|h| (h.unanswered)()) {
+                Some(why) => claim_unsettled(why, Progress::Unavailable),
+                None => other,
+            },
         };
         let claim = ExitClaim::new(request.clone(), outcome)?;
         if matches!(claim.outcome(), SearchExit::Stopped(_)) {
@@ -3024,9 +3049,6 @@ impl WithModel for ClaimSearch<'_> {
             SeenStates::Verify {}
         };
         let arena = meta.intern.map(|h| (h.export)());
-        if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
-            bail!("unanswered arena operation: {why}");
-        }
         Ok(HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)

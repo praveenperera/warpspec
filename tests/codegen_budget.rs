@@ -26,7 +26,7 @@ fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usag
     let start = Instant::now();
     let child = cmd
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn warpspec");
     let pid = child.id() as libc::pid_t;
@@ -95,8 +95,8 @@ fn budget(spec: &Path, flag: &str, n: &str, expected: Option<(u64, u64, u64)>) {
 #[test]
 fn temporary_limit_is_inclusive_and_zero_removes_it() {
     let spec = Path::new("tests/specs/WidenCount.tla");
-    budget(spec, "--max-temps", "5", None);
-    for n in ["6", "0"] {
+    budget(spec, "--max-temps", "2", None);
+    for n in ["3", "0"] {
         budget(spec, "--max-temps", n, Some((101, 101, 101)));
     }
 }

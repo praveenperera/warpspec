@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use super::tlc_suite::{self, Model, Run};
 use crate::fuzz::adapter::{ReportError, Stopped};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
-use crate::util::{Waited, absolute, capture};
+use crate::util::{Waited, absolute, capture, first_chars};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
 const PSTACK_CORPUS_SUBPATH: &str = "skills/statechart/scripts/test/corpus";
@@ -475,7 +475,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
     let kind = v["error"]["kind"].as_str();
     let error = v["error"]["message"]
         .as_str()
-        .map(|m| clip(m.lines().next().unwrap_or_default(), 160).to_string())
+        .map(|m| first_chars(m.lines().next().unwrap_or_default(), 160).to_string())
         .unwrap_or_default();
     let violation = v["violation"]["property"]
         .as_str()
@@ -510,13 +510,6 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
         trace: v["trace"].as_array().map(Vec::len),
         error,
         unreduced_symmetry_liveness,
-    }
-}
-
-fn clip(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
     }
 }
 

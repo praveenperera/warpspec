@@ -433,7 +433,7 @@ pub fn canon_tla(text: &str) -> String {
             xs
         }
 
-        fn value(&mut self) -> String {
+        fn term(&mut self) -> String {
             self.skip();
             if self.i >= self.bytes.len() {
                 return String::new();
@@ -506,13 +506,21 @@ pub fn canon_tla(text: &str) -> String {
                 members.sort();
                 return format!("{{{}}}", members.join(", "));
             }
-            for arrow in ["|->", ":>"] {
-                if self.starts_with(arrow) {
-                    self.i += arrow.len();
-                    return format!("{atom} {arrow} {}", self.value());
+            atom.to_string()
+        }
+
+        fn value(&mut self) -> String {
+            let lhs = self.term();
+            self.skip();
+            if !lhs.is_empty() {
+                for arrow in ["|->", ":>"] {
+                    if self.starts_with(arrow) {
+                        self.i += arrow.len();
+                        return format!("{lhs} {arrow} {}", self.value());
+                    }
                 }
             }
-            atom.to_string()
+            lhs
         }
     }
 
@@ -948,6 +956,53 @@ mod tests {
         assert_eq!(canon_tla("9..11"), canon_tla("{9, 10, 11}"));
         assert_eq!(canon_tla("<<1..1000000>>"), "<<1..1000000>>");
         assert_ne!(canon_tla("0..2"), canon_tla("{0, 2}"));
+    }
+
+    #[test]
+    fn canon_tla_keeps_compound_keys_bound_to_their_mapping_values() {
+        // tuple keys
+        assert_eq!(
+            canon_tla("(<<1, 2>> :> 3 @@ <<3, 4>> :> 5)"),
+            canon_tla("(<<3, 4>> :> 5 @@ <<1, 2>> :> 3)")
+        );
+        assert_ne!(
+            canon_tla("(<<1, 2>> :> 3 @@ <<3, 4>> :> 5)"),
+            canon_tla("(<<1, 2>> :> 5 @@ <<3, 4>> :> 3)")
+        );
+
+        // set keys
+        assert_eq!(
+            canon_tla(r#"({1, 2} :> "a" @@ {3} :> "b")"#),
+            canon_tla(r#"({3} :> "b" @@ {2, 1} :> "a")"#)
+        );
+        assert_ne!(
+            canon_tla(r#"({1, 2} :> "a" @@ {3} :> "b")"#),
+            canon_tla(r#"({1, 2} :> "b" @@ {3} :> "a")"#)
+        );
+
+        // record keys
+        assert_eq!(
+            canon_tla("([a |-> 1] :> 10 @@ [a |-> 2] :> 20)"),
+            canon_tla("([a |-> 2] :> 20 @@ [a |-> 1] :> 10)")
+        );
+        assert_ne!(
+            canon_tla("([a |-> 1] :> 10 @@ [a |-> 2] :> 20)"),
+            canon_tla("([a |-> 1] :> 20 @@ [a |-> 2] :> 10)")
+        );
+
+        // interval keys
+        assert_eq!(
+            canon_tla("(1..2 :> 10 @@ 3..4 :> 20)"),
+            canon_tla("(3..4 :> 20 @@ 1..2 :> 10)")
+        );
+        assert_eq!(
+            canon_tla("(1..2 :> 10 @@ 3..4 :> 20)"),
+            canon_tla("({2, 1} :> 10 @@ {4, 3} :> 20)")
+        );
+        assert_ne!(
+            canon_tla("(1..2 :> 10 @@ 3..4 :> 20)"),
+            canon_tla("(1..2 :> 20 @@ 3..4 :> 10)")
+        );
     }
 
     #[test]

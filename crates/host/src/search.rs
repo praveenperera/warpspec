@@ -37,7 +37,9 @@ pub(crate) use visited::{Numbering, Visited};
 
 use crate::Storage;
 use crate::check_order::walk;
-use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
+use crate::generated::{
+    InitEffects, LiveMeta, Spec, claim_refusal as refusal, claim_unsettled as unsettled, rt_begin,
+};
 use crate::init_order::claim_progress;
 use crate::liveness::claim::Recorder;
 use evidence::refused;
@@ -209,7 +211,7 @@ fn begin<P: Spec>(
     let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
-        return Err(eyre!("cannot initialize the model arena: {why}"));
+        return Ok(unsettled(why, Progress::BeforeInit));
     }
     if request.liveness != checked.checks_temporal() {
         return Err(eyre!("the request and the model disagree about temporal checks"));
