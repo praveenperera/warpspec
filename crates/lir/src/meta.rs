@@ -23,6 +23,8 @@ pub enum ChecksRefusal {
     PrunedLiveness,
     /// The GPU liveness pass cannot check temporal properties under `SYMMETRY`
     SymmetryLiveness,
+    /// The GPU liveness pass cannot check temporal properties under `VIEW`
+    ViewLiveness,
     /// The GPU liveness pass searches the finished graph for cycles, and TLC stops the search at
     /// the first state where a safety-temporal property fails
     SafetyTemporal,
@@ -49,6 +51,9 @@ impl ChecksRefusal {
             Self::SymmetryLiveness => format!(
                 "the {backend} liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state"
             ),
+            Self::ViewLiveness => format!(
+                "the {backend} liveness pass does not support temporal PROPERTIES under VIEW"
+            ),
             Self::SafetyTemporal => format!(
                 "the {backend} liveness pass cannot stop the search where a temporal PROPERTY that a finite behavior violates first fails, as TLC does"
             ),
@@ -66,13 +71,14 @@ impl ChecksRefusal {
         match self {
             Self::Init(_) | Self::DroppedChecks => crate::gpu::Blocker::construct(backend, reason),
             Self::SkippedPruned => crate::gpu::Blocker::pruned_checks(backend),
-            Self::MissingLiveness(_) | Self::SymmetryLiveness | Self::SafetyTemporal => {
-                crate::gpu::Blocker::new(
-                    crate::gpu::Kind::Liveness,
-                    reason,
-                    "check liveness on the CPU",
-                )
-            }
+            Self::MissingLiveness(_)
+            | Self::SymmetryLiveness
+            | Self::ViewLiveness
+            | Self::SafetyTemporal => crate::gpu::Blocker::new(
+                crate::gpu::Kind::Liveness,
+                reason,
+                "check liveness on the CPU",
+            ),
             Self::PrunedLiveness => crate::gpu::Blocker::pruned_checks_in_liveness(backend),
         }
     }
@@ -159,9 +165,7 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
             return Err(ChecksRefusal::SymmetryLiveness);
         }
         Some(Liveness::Lowered(_)) if meta.view => {
-            return Err(ChecksRefusal::MissingLiveness(
-                "the GPU liveness pass does not support PROPERTIES under VIEW".into(),
-            ));
+            return Err(ChecksRefusal::ViewLiveness);
         }
         Some(Liveness::Lowered(_)) if P::VERDICT && pruned.is_some() => {
             return Err(ChecksRefusal::PrunedLiveness);
@@ -1385,14 +1389,10 @@ mod tests {
             safety_sinks: Vec::new(),
         }));
         let refusal = check_model_checks(&m).unwrap_err();
-        assert_eq!(
-            refusal,
-            ChecksRefusal::MissingLiveness(
-                "the GPU liveness pass does not support PROPERTIES under VIEW".into()
-            )
-        );
+        assert_eq!(refusal, ChecksRefusal::ViewLiveness);
         let blocker = refusal.into_blocker("Metal");
         assert_eq!(blocker.kind, crate::gpu::Kind::Liveness);
         assert_eq!(blocker.hint, "check liveness on the CPU");
+        assert!(blocker.reason.contains("Metal"), "{}", blocker.reason);
     }
 }

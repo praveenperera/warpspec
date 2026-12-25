@@ -2903,14 +2903,7 @@ pub fn default_test_model(root: &Path) -> PathBuf {
     if own.is_dir() {
         return own;
     }
-    let common = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    match common.as_deref().and_then(Path::parent) {
+    match crate::util::main_worktree_root(root) {
         Some(main) if main.join(CHECKOUT).join(TEST_MODEL).is_dir() => {
             main.join(CHECKOUT).join(TEST_MODEL)
         }

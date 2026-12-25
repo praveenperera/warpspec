@@ -215,6 +215,26 @@ fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check(
         check_model_checks(&meta),
         Err(ChecksRefusal::SymmetryLiveness)
     );
+
+    let mut view_live = fixtures::live_increment().into_module();
+    view_live.meta.view = true;
+    let verified = verify(view_live).unwrap();
+    for target in TARGETS {
+        let expected = ChecksRefusal::ViewLiveness
+            .into_blocker(target.backend())
+            .reason;
+        let err = lower_module(verified.clone(), "view_live", target).unwrap_err();
+        assert_eq!(err.kind, Kind::Liveness);
+        assert_eq!(err.reason, expected);
+        let probe_err =
+            lower_module_skipping_pruned_checks(verified.clone().into(), "view_live", target)
+                .unwrap_err();
+        assert_eq!(probe_err.kind, Kind::Liveness);
+        assert_eq!(probe_err.reason, expected);
+    }
+    meta.symmetry = false;
+    meta.view = true;
+    assert_eq!(check_model_checks(&meta), Err(ChecksRefusal::ViewLiveness));
 }
 
 /// TLC stops its search where a finite behavior violates a PROPERTY, which no pass over the

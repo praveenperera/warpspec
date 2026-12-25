@@ -674,7 +674,7 @@ pub fn resolve_pstack_dir(root: &Path, explicit: Option<&Path>) -> Result<PathBu
     if own.is_dir() {
         return Ok(own);
     }
-    if let Some(main) = main_checkout_root(root) {
+    if let Some(main) = crate::util::main_worktree_root(root) {
         let shared = main.join(PSTACK_DEFAULT_REL).join(PSTACK_CORPUS_SUBPATH);
         if shared.is_dir() {
             return Ok(shared);
@@ -698,17 +698,6 @@ pub fn resolve_test_model_dir(dir: &Path) -> Result<PathBuf> {
         return Ok(abs);
     }
     bail!("TLC test-model directory {} does not exist", abs.display())
-}
-
-fn main_checkout_root(root: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let common = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    common.parent().map(Path::to_path_buf)
 }
 
 /// Run all requested conformance suites and write JSON, Markdown, and TSV reports.

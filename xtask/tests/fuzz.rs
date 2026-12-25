@@ -3,43 +3,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
 
+#[path = "support/warpspec_bin.rs"]
+mod warpspec_bin;
+
+use warpspec_bin::warpspec;
 use xtask::fuzz::adapter::{self, AdapterOpts, Outcome, Refusal, TlcViolation, WarpspecBin};
 use xtask::fuzz::corpus::{Basis, Class, Corpus, Mismatch, Verdict, archived_check, classify};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fuzz")
-}
-
-/// A release warpspec from this checkout, or `$WARPSPEC_BIN`
-fn warpspec() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        if let Some(bin) = std::env::var_os("WARPSPEC_BIN") {
-            return PathBuf::from(bin);
-        }
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let target = repo.join("target");
-        let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "--quiet",
-                "-p",
-                "warpspec",
-            ])
-            .arg("--manifest-path")
-            .arg(repo.join("Cargo.toml"))
-            .arg("--target-dir")
-            .arg(&target)
-            .status()
-            .expect("run cargo build for warpspec");
-        assert!(status.success(), "building warpspec failed");
-        target.join("release/warpspec")
-    })
 }
 
 /// Runs the adapter on a copy of `<dir>/<name>.tla` and its cfg, as FuzzTLA would on its

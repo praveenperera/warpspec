@@ -3,10 +3,13 @@
 //! it needs java, so PR CI leaves it out and the nightly FuzzTLA workflow runs it
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
+#[path = "support/warpspec_bin.rs"]
+mod warpspec_bin;
+
+use warpspec_bin::warpspec;
 use xtask::fuzz::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
 use xtask::fuzz::diff::{self, Case, Check, CheckResult, Field, Oracles, Session};
 use xtask::fuzz::minimize;
@@ -25,35 +28,6 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fuzz/diff")
 }
 
-/// A release warpspec from this checkout, or `$WARPSPEC_BIN`
-fn warpspec() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        if let Some(bin) = std::env::var_os("WARPSPEC_BIN") {
-            return PathBuf::from(bin);
-        }
-        let target = root().join("target");
-        let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "--quiet",
-                "-p",
-                "warpspec",
-            ])
-            .arg("--manifest-path")
-            .arg(root().join("Cargo.toml"))
-            .arg("--target-dir")
-            .arg(&target)
-            .status()
-            .expect("run cargo build for warpspec");
-        assert!(status.success(), "building warpspec failed");
-        target.join("release/warpspec")
-    })
-    .clone()
-}
-
 fn oracles(cache: &Path) -> Oracles {
     // a fresh checkout installs the verified jar on the first call
     static SETUP: Mutex<()> = Mutex::new(());
@@ -62,7 +36,7 @@ fn oracles(cache: &Path) -> Oracles {
     let java = std::env::var_os("JAVA").unwrap_or_else(|| "java".into());
     let mut oracles = diff::oracles(
         &root(),
-        Some(&warpspec()),
+        Some(warpspec()),
         jar.as_deref(),
         Path::new(&java),
         cache.to_path_buf(),
@@ -406,7 +380,7 @@ fn module_overrides_need_the_community_jar() {
     for jar in [&oracles.tlc.jar, &link] {
         let error = diff::oracles(
             &root(),
-            Some(&warpspec()),
+            Some(warpspec()),
             Some(jar),
             &oracles.tlc.java,
             dir.join("cache"),

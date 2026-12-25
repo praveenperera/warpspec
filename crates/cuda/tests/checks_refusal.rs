@@ -206,10 +206,7 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
     let err = warpspec_ptx::emit_live(&view, target).expect_err("VIEW liveness refused");
     assert_eq!(
         err,
-        ChecksRefusal::MissingLiveness(
-            "the GPU liveness pass does not support PROPERTIES under VIEW".into()
-        )
-        .into_blocker(warpspec_ptx::BACKEND)
+        ChecksRefusal::ViewLiveness.into_blocker(warpspec_ptx::BACKEND)
     );
 
     let pruned = minimal_gpu_module_with(
