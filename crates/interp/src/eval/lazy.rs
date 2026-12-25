@@ -9,7 +9,7 @@ use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
 use crate::eval::filter::LazyFilterEntry;
-use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry, TlcFunctionForm};
+use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
@@ -161,7 +161,6 @@ impl<'p> Machine<'p> {
                             env,
                             cx,
                             FunctionBuild::Construct(self.effects()),
-                            TlcFunctionForm::Eager,
                         )
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
@@ -432,7 +431,6 @@ impl<'p> value::LazyEval for Machine<'p> {
                 &entry.env,
                 &cx,
                 FunctionBuild::Force,
-                TlcFunctionForm::Lazy,
             )?;
             for ex in entry.excepts {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;

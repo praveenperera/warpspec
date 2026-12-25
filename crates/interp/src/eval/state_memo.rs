@@ -148,10 +148,6 @@ impl StateMemo {
         }
     }
 
-    pub(super) fn clear(&self) {
-        self.last.borrow_mut().take();
-    }
-
     pub(super) fn lookup(&self, key: &MemoKey) -> Option<StateResult> {
         let borrow = self.last.borrow();
         let (kept, val) = borrow.as_ref()?;

@@ -287,12 +287,6 @@ impl Value {
         self.order().is_some_and(Order::is_written)
     }
 
-    /// Whether TLC already holds this container's entries sorted or normalized (true only for
-    /// [`Order::Sorted`] and normalized [`Order::Written`])
-    pub fn is_sorted_or_normalized(&self) -> bool {
-        self.order().is_some_and(Order::is_sorted_or_normalized)
-    }
-
     /// The storage positions of the entries in the order TLC visits them now, None where it
     /// visits them in storage order (see [`Order::visiting`])
     pub fn visiting_slots(&self) -> Option<&[usize]> {

@@ -9,7 +9,6 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Closure, Env, lookup, push};
-use crate::eval::function::TlcFunctionForm;
 use crate::eval::lazy::Callable;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::{EntryState, RecursiveFunction};
@@ -46,14 +45,8 @@ impl<'p> Machine<'p> {
                         env: lenv,
                         state,
                     }) => {
-                        let v = self.build_func_cons(
-                            binds,
-                            &sets,
-                            body,
-                            &lenv,
-                            state.context(cx),
-                            TlcFunctionForm::Lazy,
-                        )?;
+                        let v =
+                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                         memo.put(cx, &v);
                         return Ok(v);
                     }
@@ -80,14 +73,8 @@ impl<'p> Machine<'p> {
                             env: lenv,
                             state,
                         }) => {
-                            let v = self.build_func_cons(
-                                binds,
-                                &sets,
-                                body,
-                                &lenv,
-                                state.context(cx),
-                                TlcFunctionForm::Lazy,
-                            )?;
+                            let v =
+                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                             memo.put(cx, &v);
                             return Ok(v);
                         }
@@ -143,25 +130,19 @@ impl<'p> Machine<'p> {
             } else {
                 mode
             };
-            // use `subst` when already cached; never force an uncached function constructor
-            // eagerly under KeepLazy, as TLC evaluates only the applied entry
+            // use `subst` / `state_memo` only when already cached; never force an uncached
+            // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
                     return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
-                match &res {
-                    Callable::Val(v, _) => memo.put(cx, v),
-                    Callable::Lambda { .. } => self.note_unbuilt_function(),
+                if let Callable::Val(v, _) = &res {
+                    memo.put(cx, v);
                 }
                 return Ok(res);
             }
-            // TLC does not memoize ordinary state-level definitions, so under KeepLazy a
-            // function-application target stays a fresh lazy FcnLambdaValue rather than reusing
-            // a previously built FcnRcdValue from `state_memo`
-            if body_mode != FunctionTarget::KeepLazy
-                && let Some(memo) = &cache.state_memo
-            {
+            if let Some(memo) = &cache.state_memo {
                 let key = match memo.get(self, op, cx)? {
                     Memoized::Hit(v) => {
                         return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
@@ -302,7 +283,6 @@ impl<'p> Machine<'p> {
                         }
                         Fault::eval(reason)
                     })
-                    .inspect_err(|f| self.raised_on_with(&fv, &[&k], f))
                     .map(|v| Callable::Val(v, ValueSource::Unknown));
             }
             Callable::Lambda {
@@ -321,9 +301,7 @@ impl<'p> Machine<'p> {
             let mut ks = String::new();
             key.write_tla(&mut ks);
             let ppr_k = crate::formats::ppr(&ks);
-            if let Ok(fv) =
-                self.build_func_cons(binds, &sets, body, &fenv, cx, TlcFunctionForm::Lazy)
-            {
+            if let Ok(fv) = self.build_func_cons(binds, &sets, body, &fenv, cx) {
                 let mut fs = String::new();
                 fv.write_tla(&mut fs);
                 let ppr_f = crate::formats::ppr(&fs);
@@ -424,14 +402,7 @@ impl<'p> Machine<'p> {
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
-                return self.build_func_cons(
-                    binds,
-                    &sets,
-                    body,
-                    &None,
-                    state.context(cx),
-                    TlcFunctionForm::Lazy,
-                );
+                return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
             }
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {

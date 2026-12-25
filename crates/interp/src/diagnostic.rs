@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId};
-use warpspec_tlc_value::RuntimeClass;
 
 use crate::{
     CheckError,
@@ -128,9 +127,6 @@ pub(crate) struct CallStack {
     built: RefCell<Vec<ValueSource>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
-    /// Whether this diagnostic pass built or observed a function that TLC holds lazily as a
-    /// `FcnLambdaValue` whose domain may hold a source
-    unbuilt_function: Cell<bool>,
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
@@ -141,61 +137,17 @@ fn is_scalar(v: &Value) -> bool {
     )
 }
 
-/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records,
-/// sets and lazy functions it builds, while scalars and built `FcnRcdValue`s never receive one.
-/// When `allow_fcn_rcd` is false (because the pass built or observed a function that TLC holds
-/// as a `FcnLambdaValue`), `FcnRcd` values are treated as potentially sourced
-fn holds_no_source(v: &Value, allow_fcn_rcd: bool) -> bool {
-    match v.runtime_class() {
-        RuntimeClass::Bool | RuntimeClass::Int | RuntimeClass::String | RuntimeClass::Model => true,
-        RuntimeClass::FcnRcd if allow_fcn_rcd => match v {
-            Value::Fun(kv, _) => kv.iter().all(|(k, x)| {
-                holds_no_source(k, allow_fcn_rcd) && holds_no_source(x, allow_fcn_rcd)
-            }),
-            Value::Seq(xs, _) => xs.iter().all(|x| holds_no_source(x, allow_fcn_rcd)),
-            Value::Rec(fs, _) => fs.iter().all(|(_, x)| holds_no_source(x, allow_fcn_rcd)),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Whether comparing or normalizing `v` as a secondary operand of an operation on an unsourced
-/// receiver cannot raise through any source held inside `v`
-fn compares_without_source(v: &Value, allow_fcn_rcd: bool) -> bool {
-    if !formats_without_source(v) {
-        return false;
-    }
-    match v.runtime_class() {
-        RuntimeClass::FcnLambda => return false,
-        RuntimeClass::FcnRcd if !allow_fcn_rcd => return false,
-        _ => {}
-    }
+/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records
+/// and sets it builds, but a function it builds never keeps one
+fn holds_no_source(v: &Value) -> bool {
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => {
-            xs.iter().all(|x| compares_without_source(x, allow_fcn_rcd))
-        }
-        Value::Rec(fs, _) => fs
+        Value::Fun(kv, _) => kv
             .iter()
-            .all(|(_, x)| compares_without_source(x, allow_fcn_rcd)),
-        Value::Fun(kv, _) => {
-            (v.is_sorted_or_normalized()
-                || kv.iter().all(|(k, _)| holds_no_source(k, allow_fcn_rcd)))
-                && kv.iter().all(|(k, x)| {
-                    compares_without_source(k, allow_fcn_rcd)
-                        && compares_without_source(x, allow_fcn_rcd)
-                })
+            .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
+        Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => {
+            false
         }
-        Value::Lazy(l) => match &**l {
-            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
-            Lazy::Seq(s) => compares_without_source(s, allow_fcn_rcd),
-            Lazy::Unreduced(xs, _, Origin::Enum) if xs.len() <= 1 => {
-                xs.iter().all(|x| compares_without_source(x, allow_fcn_rcd))
-            }
-            _ => false,
-        },
-        Value::LazyFun(_) => false,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
     }
 }
 
@@ -241,24 +193,13 @@ impl Machine<'_> {
         self.calls.failure.take();
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
-        self.calls.unbuilt_function.set(false);
-        self.prog.clear_eval_caches();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
         self.calls.pass.set(None);
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
-        self.calls.unbuilt_function.set(false);
         self.calls.failure.take().map(|f| f.diagnostic)
-    }
-
-    /// Records that this diagnostic pass built or observed a function that TLC holds lazily as
-    /// a `FcnLambdaValue`, so `FcnRcd` values may stand for a sourced `FcnLambdaValue` in TLC
-    pub(crate) fn note_unbuilt_function(&self) {
-        if self.calls.pass.get().is_some() {
-            self.calls.unbuilt_function.set(true);
-        }
     }
 
     /// Records that the walk building the pass's state assigned variable `var` a value from
@@ -352,9 +293,7 @@ impl Machine<'_> {
     /// leaves as it is keeps, so an error is raised where it is only where no part of the
     /// state can hold one
     pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value]) -> Fault {
-        let allow_fcn_rcd = !self.calls.unbuilt_function.get();
-        if self.calls.pass.get() == Some(DiagnosticPass::Init)
-            && built.iter().all(|v| holds_no_source(v, allow_fcn_rcd))
+        if self.calls.pass.get() == Some(DiagnosticPass::Init) && built.iter().all(holds_no_source)
         {
             self.raised_here(&fault);
         }
@@ -529,10 +468,9 @@ impl Machine<'_> {
     }
 
     /// Holds `fault`, raised by an operation on `receiver`, unless a frame inside the
-    /// operation already holds it: as raised where it is when neither `receiver` nor its
-    /// parts can hold a source in TLC's call-stack tool (scalars and built `FcnRcdValue`s)
-    /// and every secondary operand in `formatted` can be formatted and compared without
-    /// raising through a source, and as of unknown source otherwise
+    /// operation already holds it: as raised where it is when `receiver` is a scalar, which
+    /// TLC's call-stack tool never gives a source, and as of unknown source otherwise, since
+    /// the value TLC holds may carry the source of the expression that built it
     pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
         self.raised_on_with(receiver, &[], fault);
     }
@@ -542,56 +480,14 @@ impl Machine<'_> {
             return;
         }
         if let Ok(fault) = CheckError::raised(fault.clone()) {
-            let unknown = if is_scalar(receiver) {
-                !formatted.iter().all(|v| formats_without_source(v))
-            } else {
-                let allow_fcn_rcd = !self.calls.unbuilt_function.get();
-                !holds_no_source(receiver, allow_fcn_rcd)
-                    || !formatted
-                        .iter()
-                        .all(|v| compares_without_source(v, allow_fcn_rcd))
-            };
+            let unknown = !matches!(
+                receiver,
+                Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+            ) || !formatted.iter().all(|v| formats_without_source(v));
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, None, unknown)));
         }
-    }
-
-    /// Holds `fault`, raised by `EXCEPT` on `receiver` along `keys`: TLC's
-    /// `FcnRcdValue.takeExcept` compares `key.equals(domain[i])` with each key as receiver,
-    /// so an error stays unsourced only when neither `receiver` nor any key can hold a source
-    pub(crate) fn raised_on_except(&self, receiver: &Value, keys: &[Value], fault: &Fault) {
-        if self.calls.pass.get().is_none() || self.calls.failure.borrow().is_some() {
-            return;
-        }
-        if let Ok(fault) = CheckError::raised(fault.clone()) {
-            let allow_fcn_rcd = !self.calls.unbuilt_function.get();
-            let unknown = !holds_no_source(receiver, allow_fcn_rcd)
-                || !keys.iter().all(|k| holds_no_source(k, allow_fcn_rcd));
-            self.calls
-                .failure
-                .replace(Some(self.capture(fault, None, unknown)));
-        }
-    }
-
-    /// Normalizes `v`, attributing any normalization error to `v`'s source provenance
-    pub(crate) fn normalize_diagnostic(
-        &self,
-        v: Value,
-        budget: crate::value::Budget<'_>,
-    ) -> R<Value> {
-        let allow_fcn_rcd = !self.calls.unbuilt_function.get();
-        let unsourced = !self.in_diagnostic() || holds_no_source(&v, allow_fcn_rcd);
-        v.normalized(budget).inspect_err(|f| {
-            if self.calls.pass.get().is_some()
-                && self.calls.failure.borrow().is_none()
-                && let Ok(fault) = CheckError::raised(f.clone())
-            {
-                self.calls
-                    .failure
-                    .replace(Some(self.capture(fault, None, !unsourced)));
-            }
-        })
     }
 
     fn capture(&self, fault: CheckError, source: Option<ExprId>, unknown_source: bool) -> Frozen {

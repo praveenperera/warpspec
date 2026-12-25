@@ -27,14 +27,6 @@ pub(super) enum FunctionBuild {
     Force,
 }
 
-/// Whether TLC builds this function eagerly as an unsourced `FcnRcdValue` or holds it lazily as
-/// a `FcnLambdaValue` whose domain may carry a source during diagnostic replay
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TlcFunctionForm {
-    Eager,
-    Lazy,
-}
-
 /// One deferred `EXCEPT` update on a lazy function (`FcnLambdaValue.excepts`)
 #[derive(Clone)]
 pub(crate) struct LazyExcept {
@@ -69,7 +61,6 @@ impl<'p> Machine<'p> {
         body: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
-        tlc_form: TlcFunctionForm,
     ) -> R<Value> {
         if !sets.iter().all(value::is_reducible) {
             let budget = self.budget();
@@ -108,12 +99,10 @@ impl<'p> Machine<'p> {
             env,
             cx,
             FunctionBuild::Construct(Effects::Deferred(Deferral::FunctionEntries)),
-            tlc_form,
         )
     }
 
     /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function value
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_func_cons_eager(
         &self,
         binds: &'p [Bind],
@@ -122,11 +111,7 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
         build: FunctionBuild,
-        tlc_form: TlcFunctionForm,
     ) -> R<Value> {
-        if tlc_form == TlcFunctionForm::Lazy {
-            self.note_unbuilt_function();
-        }
         let mut kv = Vec::new();
         let single = binds.len() == 1;
         let mut keys: Vec<Value> = Vec::new();
@@ -272,7 +257,7 @@ impl<'p> Machine<'p> {
             // TLC applies the update through the function it changes, `takeExcept`
             v = self
                 .except(&v, &keys, x, env, cx)
-                .inspect_err(|f| self.raised_on_except(&v, &keys, f))?;
+                .inspect_err(|f| self.raised_on(&v, f))?;
         }
         Ok(v)
     }
@@ -345,8 +330,7 @@ impl<'p> Machine<'p> {
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
-            let val = self.eval(x, &env2, cx)?;
-            self.normalize_diagnostic(val, self.budget())?
+            self.eval(x, &env2, cx)?.normalized(self.budget())?
         } else {
             self.except(&old, rest, x, env, cx)?
         };
@@ -406,7 +390,7 @@ impl<'p> Machine<'p> {
         };
         let budget = self.budget();
         let updated = if rest.is_empty() {
-            self.normalize_diagnostic(new, budget)?
+            new.normalized(budget)?
         } else {
             self.take_except_val(&old, rest, new)?
         };

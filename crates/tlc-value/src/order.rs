@@ -204,16 +204,6 @@ impl Order {
         }
     }
 
-    /// Whether TLC already holds the entries sorted or normalized, so normalizing does not
-    /// compare keys
-    pub fn is_sorted_or_normalized(&self) -> bool {
-        match self {
-            Order::Sorted => true,
-            Order::Written(w) => w.normalized(),
-            Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_) => false,
-        }
-    }
-
     /// The error TLC raises normalizing the entries
     pub fn sort_fault(&self) -> Option<&TlcError> {
         match self {
@@ -1292,17 +1282,5 @@ mod tests {
         }
         assert!(decode_order(&mut bad.as_slice(), 3, b).is_err());
         assert!(decode_order(&mut [9u8].as_slice(), 0, b).is_err());
-    }
-
-    #[test]
-    fn order_is_sorted_or_normalized_covers_all_variants() {
-        let slots = Slots::visiting(vec![1, 0]).unwrap();
-        let written = Order::written(slots.clone());
-        assert!(Order::Sorted.is_sorted_or_normalized());
-        assert!(Order::written_normalized(2).is_sorted_or_normalized());
-        assert!(!written.is_sorted_or_normalized());
-        assert!(!Order::Observed(slots).is_sorted_or_normalized());
-        assert!(!Order::Unbuilt.is_sorted_or_normalized());
-        assert!(!Order::Unsortable(TlcError::Eval("clash".into())).is_sorted_or_normalized());
     }
 }
