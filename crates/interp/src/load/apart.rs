@@ -1,0 +1,284 @@
+//! Tracking substituted variables that `ENABLED`, `WF`, and `SF` inside `INSTANCE` copies
+//! prime apart from the enclosing module's state variables
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use warpspec_sema::hir::OpId;
+use warpspec_sema::resolve::{DefScope, FreshScopes, Scope};
+use warpspec_syntax::lower::{self, Ast, Def, Module};
+
+use super::Loader;
+
+/// The substituted variables an `ENABLED` stated in a definition an INSTANCE copied primes as
+/// variables of their own, by the module holding the copy and its name there: those of each
+/// instance that encloses the statement, as TLC primes an instantiated module's own variables
+/// apart from what the instance substitutes for them (`gen`'s `Uses::fresh`). A variable an
+/// instance substitutes is named by its substitution's definition, `I!__sub_x`, and one it
+/// substitutes implicitly by a definition or constant of the same name by that name
+pub(super) type Apart = HashMap<(String, String), BTreeSet<String>>;
+
+/// Records in `apart` the variables an ENABLED stated in each definition instance `inst` of
+/// the modules `group` copies into module `m` primes apart (see [`Apart`]): the instance's
+/// own substituted variables, and those of the instances the copied definition's module
+/// made, renamed as the copy names them. The substitutions' definitions are stated in `m`,
+/// so none is recorded for them
+pub(super) fn record_apart(
+    inst: &lower::Instance,
+    group: &[Module],
+    m: &Module,
+    out: &[Module],
+    copies: &[Arc<Def>],
+    apart: &mut Apart,
+) {
+    let owner = if inst.name.is_empty() {
+        &inst.module
+    } else {
+        &inst.name
+    };
+    let prefix = if inst.name.is_empty() {
+        String::new()
+    } else {
+        format!("{}!", inst.name)
+    };
+    // the modules whose names the instance sees: `m` and those it extends
+    let mut here: Vec<&Module> = vec![m];
+    let mut k = 0;
+    while k < here.len() {
+        for e in &here[k].extends {
+            if let Some(x) = out.iter().find(|x| x.name == *e)
+                && !here.iter().any(|h| h.name == x.name)
+            {
+                here.push(x);
+            }
+        }
+        k += 1;
+    }
+    let vars: BTreeSet<&String> = group.iter().flat_map(|g| &g.variables).collect();
+    let mut direct = BTreeSet::new();
+    for v in vars {
+        if inst.subs.iter().any(|(x, _)| x == v) {
+            direct.insert(format!("{owner}!__sub_{v}"));
+        } else if here.iter().any(|h| {
+            h.constants.contains(v) || h.defs.iter().any(|d| d.name == *v && d.params.is_empty())
+        }) {
+            // substituted implicitly by a constant or definition of the same name; one by a
+            // variable of the same name is that variable, primed as it is anyway
+            direct.insert(v.clone());
+        }
+    }
+    let own: HashSet<String> = inst
+        .subs
+        .iter()
+        .map(|(x, _)| format!("{owner}!__sub_{x}"))
+        .collect();
+    for d in copies {
+        let Some(inner) = d.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if own.contains(&d.name) {
+            continue;
+        }
+        let carried = group
+            .iter()
+            .find(|g| g.defs.iter().any(|gd| gd.name == inner))
+            .and_then(|g| apart.get(&(g.name.clone(), inner.to_string())))
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{prefix}{v}"));
+        let set: BTreeSet<String> = direct.iter().cloned().chain(carried).collect();
+        if !set.is_empty() {
+            apart.insert((m.name.clone(), d.name.clone()), set);
+        }
+    }
+}
+
+impl Loader<'_> {
+    /// Binds the scope of each definition, before any copy a substitution makes: where two
+    /// modules define a name alike inside different instances, whose ENABLEDs would prime
+    /// different variables apart, neither is read there ([`DefScope::Ambiguous`])
+    pub(super) fn bind_scopes(&mut self, apart: &Apart) {
+        let mut scopes: Vec<Option<DefScope>> = vec![None; self.defs.len()];
+        for m in self.modules {
+            for d in &m.defs {
+                let Some(&id) = self.index.get(&d.name) else {
+                    continue;
+                };
+                if *self.defs[id.index()] != **d {
+                    continue;
+                }
+                let scope = match apart.get(&(m.name.clone(), d.name.clone())) {
+                    Some(vs) => DefScope::Inside(Rc::new(vs.clone())),
+                    None => DefScope::Outside,
+                };
+                let at = &mut scopes[id.index()];
+                *at = match at.take() {
+                    Some(was) if was != scope => Some(DefScope::Ambiguous),
+                    _ => Some(scope),
+                };
+            }
+        }
+        self.scopes = scopes
+            .into_iter()
+            .map(|s| s.unwrap_or(DefScope::Outside))
+            .collect();
+    }
+
+    /// The variables the instances' ENABLEDs prime apart, each with its slot past the state's
+    /// variables, the scope of each definition and of each ENABLED, WF and SF in one, and the
+    /// copies of the definitions such an ENABLED reaches that read one of them: a definition
+    /// `h` reached where the variables `f` are primed apart is read as its copy under those of
+    /// `f` its own scope holds, where it or a definition it reaches reads one. Each copy is
+    /// listed with the definition it copies and the variables it reads apart, its id the
+    /// definitions' count plus its place in the list
+    pub(super) fn fresh_scopes(&self) -> (FreshScopes, Vec<(OpId, Scope)>) {
+        let first = self.var_names.len() as u32;
+        let names: BTreeSet<&String> = self
+            .scopes
+            .iter()
+            .filter_map(|s| match s {
+                DefScope::Inside(vs) => Some(vs.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let slots: HashMap<String, u32> = names
+            .into_iter()
+            .enumerate()
+            .map(|(k, n)| (n.clone(), first + k as u32))
+            .collect();
+        let mut at = Vec::new();
+        let mut roots: Vec<(&Ast, Scope)> = Vec::new();
+        for (d, scope) in self.defs.iter().zip(&self.scopes) {
+            if *scope != DefScope::Outside {
+                stated_apart(&d.body, scope, &mut at, &mut roots);
+            }
+        }
+        let mut reach = ApartReach {
+            loader: self,
+            pairs: Vec::new(),
+            index: HashMap::new(),
+            reads: Vec::new(),
+            calls: Vec::new(),
+            todo: Vec::new(),
+        };
+        for (a, f) in &roots {
+            for c in lower::children(a) {
+                reach.visit(c, f, None);
+            }
+        }
+        while let Some(j) = reach.todo.pop() {
+            let (h, f) = reach.pairs[j].clone();
+            reach.visit(&self.defs[h.index()].body, &f, Some(j));
+        }
+        // a copy reads a variable apart where its body does or a copy it calls does
+        let mut reads = reach.reads.clone();
+        loop {
+            let mut changed = false;
+            for i in 0..reads.len() {
+                if !reads[i] && reach.calls[i].iter().any(|&j| reads[j]) {
+                    reads[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut specials = Vec::new();
+        let mut special = HashMap::new();
+        for (i, (h, f)) in reach.pairs.iter().enumerate() {
+            let id = if reads[i] {
+                specials.push((*h, f.clone()));
+                OpId::from_index(self.defs.len() + specials.len() - 1)
+            } else {
+                *h
+            };
+            special.insert((*h, (**f).clone()), id);
+        }
+        let mut scopes = FreshScopes::new(slots, self.scopes.clone(), special);
+        for (a, scope) in &at {
+            scopes.place(a, scope);
+        }
+        (scopes, specials)
+    }
+}
+
+/// Lists each ENABLED, WF and SF in `a`, a body stated in `scope`, with the scope, and those
+/// inside an instance with the variables they prime apart
+fn stated_apart<'b>(
+    a: &'b Ast,
+    scope: &DefScope,
+    at: &mut Vec<(&'b Ast, DefScope)>,
+    roots: &mut Vec<(&'b Ast, Scope)>,
+) {
+    if FreshScopes::primes_apart(a) {
+        at.push((a, scope.clone()));
+        if let DefScope::Inside(f) = scope {
+            roots.push((a, f.clone()));
+        }
+    }
+    for c in lower::children(a) {
+        stated_apart(c, scope, at, roots);
+    }
+}
+
+/// The definitions an ENABLED that primes variables apart reaches, each with the variables of
+/// its own scope it primes apart, which the compiler reads as a copy of the definition
+struct ApartReach<'l, 'a> {
+    loader: &'l Loader<'a>,
+    /// Each definition reached, with those variables
+    pairs: Vec<(OpId, Scope)>,
+    index: HashMap<(OpId, BTreeSet<String>), usize>,
+    /// Whether each one's body names one of its variables
+    reads: Vec<bool>,
+    /// The ones each one's body reaches
+    calls: Vec<Vec<usize>>,
+    /// The ones whose bodies are still to walk
+    todo: Vec<usize>,
+}
+
+impl ApartReach<'_, '_> {
+    /// Walks `a`, where the variables `f` are primed apart, in the body of the definition
+    /// `from` lists, or in the ENABLED itself where `from` is none. A nested ENABLED, which
+    /// the compiler refuses, is not walked
+    fn visit(&mut self, a: &Ast, f: &Scope, from: Option<usize>) {
+        if FreshScopes::primes_apart(a) {
+            return;
+        }
+        if let Ast::Ident(n) | Ast::Apply(n, _) = a {
+            if f.contains(n.as_str()) {
+                if let Some(i) = from
+                    && let Some(read) = self.reads.get_mut(i)
+                {
+                    *read = true;
+                }
+            // a refused occurrence stops loading where its definition is compiled
+            } else if let Ok(Some(h)) = self.loader.resolve_op(n)
+                && let Some(both) = self.loader.scopes[h.index()].narrowed(f)
+            {
+                let j = match self.index.get(&(h, both.clone())) {
+                    Some(&j) => j,
+                    None => {
+                        let j = self.pairs.len();
+                        self.pairs.push((h, Rc::new(both.clone())));
+                        self.index.insert((h, both), j);
+                        self.reads.push(false);
+                        self.calls.push(Vec::new());
+                        self.todo.push(j);
+                        j
+                    }
+                };
+                if let Some(i) = from
+                    && let Some(calls) = self.calls.get_mut(i)
+                {
+                    calls.push(j);
+                }
+            }
+        }
+        for c in lower::children(a) {
+            self.visit(c, f, from);
+        }
+    }
+}
