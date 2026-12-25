@@ -403,10 +403,20 @@ pub(crate) fn application<'p>(
         }
         ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
         // the operand's checks precede the source body, which gives the result
-        ExprKind::Builtin(b @ BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function), args) => {
-            Ok(Application::Builtin(*b, args))
-        }
+        ExprKind::Builtin(
+            b @ BuiltinId::BagMethod(
+                BagCheck::Set | BagCheck::Function | BagCheck::Union | BagCheck::Subset,
+            ),
+            args,
+        ) => Ok(Application::Builtin(*b, args)),
         ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(bag_method(*check))),
+        ExprKind::Builtin(
+            b @ BuiltinId::Java(
+                warpspec_sema::hir::JavaNative::BagCardinality
+                | warpspec_sema::hir::JavaNative::CopiesIn,
+            ),
+            args,
+        ) => Ok(Application::Builtin(*b, args)),
         ExprKind::Builtin(BuiltinId::Java(j), _) => gap(&unplanned(j.id())),
         ExprKind::Builtin(
             BuiltinId::SortSeq

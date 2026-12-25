@@ -1156,6 +1156,12 @@ impl Verifier<'_> {
                 v.loops -= 1;
                 res
             }),
+            Action::Repeat { copies, body } => {
+                if self.operand(copies)? != Sort::Int {
+                    return Err(CoreVerifyError::Plan("non-integer repeat copies".into()));
+                }
+                self.scoped(|v| v.action(body, r))
+            }
             Action::Generate(Generated::Incomplete { assigned, site }) => {
                 if assigned.len() != self.p.vars || assigned.iter().all(Option::is_some) {
                     return Err(CoreVerifyError::Candidate(format!(

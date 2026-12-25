@@ -396,7 +396,7 @@ impl Finder<'_> {
                 self.action(then, copies);
                 self.action(els, copies);
             }
-            Action::ForEach { body, .. } => self.action(body, copies),
+            Action::ForEach { body, .. } | Action::Repeat { body, .. } => self.action(body, copies),
             Action::Generate(Generated::Complete { judge, .. }) => self.judge(judge, copies),
         }
     }
@@ -630,6 +630,10 @@ impl Names<'_> {
                 self.plan(plan);
                 self.action(body);
             }
+            Action::Repeat { copies, body } => {
+                self.val(copies);
+                self.action(body);
+            }
         }
     }
 
@@ -715,7 +719,7 @@ impl Size<'_> {
                 .iter()
                 .try_fold(0usize, |n, x| Some(n + self.action(x)?))?,
             Action::If { then, els, .. } => 3 + self.action(then)? + self.action(els)?,
-            Action::ForEach { body, .. } => 15 + self.action(body)?,
+            Action::ForEach { body, .. } | Action::Repeat { body, .. } => 15 + self.action(body)?,
             Action::Generate(_) => return None,
         })
     }

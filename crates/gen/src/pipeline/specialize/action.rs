@@ -102,7 +102,7 @@ pub(super) fn one_path(a: &Action) -> bool {
         Action::Disabled | Action::Raise(_) | Action::Found | Action::Generate(_) => true,
         Action::Do(_, rest) => one_path(rest),
         Action::If { then, els, .. } => one_path(then) && one_path(els),
-        Action::Choose(_) | Action::ForEach { .. } => false,
+        Action::Choose(_) | Action::ForEach { .. } | Action::Repeat { .. } => false,
     }
 }
 
@@ -414,15 +414,11 @@ impl<'a> Spec<'a> {
                                         &src_env,
                                         id,
                                     )?;
-                                    let ok =
-                                        sp.truth(p, &benv, &st, "a set filter's predicate")?;
+                                    let ok = sp.truth(p, &benv, &st, "a set filter's predicate")?;
                                     match static_bool(&ok) {
-                                        Some(true) => sp.assign(
-                                            v,
-                                            CoreVal::Static(m),
-                                            k.clone(),
-                                            st.clone(),
-                                        ),
+                                        Some(true) => {
+                                            sp.assign(v, CoreVal::Static(m), k.clone(), st.clone())
+                                        }
                                         Some(false) => Ok(Action::Disabled),
                                         None => {
                                             let then = sp.branch(|sp| {
@@ -736,6 +732,16 @@ impl<'a> Spec<'a> {
             let sets = self.bind_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
+        if st.mode == Mode::Next
+            && !self.searching
+            && self.only_tests(body, env)
+            && !self.facts.effects.at(body.id()).any()
+            && self.should_repeat_exists(&domains)
+            && let Some(repeated) =
+                self.try_repeat_exists(binds, &domains, body, env, &k, &st, id)?
+        {
+            return Ok(repeated);
+        }
         let statics = if st.mode == Mode::Next {
             self.unrolled(&domains)
         } else {
@@ -765,6 +771,136 @@ impl<'a> Spec<'a> {
                     plan,
                     body: Box::new(body),
                 })
+            }
+        }
+    }
+
+    /// Whether a pure-guard existential over `domains` is wide enough to count matches into
+    /// [`Action::Repeat`] instead of unrolling or running the continuation per matching element
+    fn should_repeat_exists(&self, domains: &[Domain]) -> bool {
+        let mut total = 1usize;
+        for d in domains {
+            match d {
+                Domain::Interval { .. } => return true,
+                Domain::Set(CoreVal::Dynamic(..)) => return true,
+                Domain::Set(CoreVal::Static(c)) => {
+                    let n = members(c).map_or(usize::MAX, |m| m.len());
+                    total = total.saturating_mul(n);
+                    if total > 16 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Collapses a pure, non-raising existential guard `\E x \in D : P(x)` into a saturating
+    /// match-count fold (`<= MULT_CAP_I64`) wrapping the continuation in [`Action::Repeat`]
+    #[allow(clippy::too_many_arguments)]
+    fn try_repeat_exists(
+        &mut self,
+        binds: &'a [Bind],
+        domains: &[Domain],
+        body: &'a Expr,
+        env: &Env<'a>,
+        k: &Rc<Cont<'a>>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<Action>> {
+        let fold_domains: Vec<Domain> = domains
+            .iter()
+            .map(|d| match d {
+                Domain::Set(CoreVal::Static(c)) => {
+                    if let Some(ms) = members(c)
+                        && let Some((lo, hi)) = contiguous_int_range(&ms)
+                    {
+                        Domain::Interval {
+                            lo: CoreVal::Static(self.tree.int(lo)),
+                            hi: CoreVal::Static(self.tree.int(hi)),
+                        }
+                    } else {
+                        d.clone()
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect();
+        let mark = self.b.mark();
+        let entries = self.entries;
+        self.open();
+        let attempt = (|| -> R<Option<CoreVal>> {
+            let (plan, bound_vals) = self.plan(fold_domains);
+            let zero = CoreVal::Static(self.tree.int(0));
+            let one = CoreVal::Static(self.tree.int(1));
+            let cap = CoreVal::Static(self.tree.int(warpspec_abi::MULT_CAP_I64 as i32));
+            // trial-check the predicate block first so raising or stateful bodies fall back
+            let pure = std::cell::Cell::new(true);
+            let copies =
+                self.fold_loop(zero.clone(), FoldSource::Members(plan), id, |s, acc| {
+                    let benv = s.bind_members(binds, bound_vals.clone(), env, id)?;
+                    s.open();
+                    let pred = s.truth(body, &benv, st, "an existential action")?;
+                    let pstmts = s.close();
+                    if stmts_may_raise(&pstmts)
+                        || crate::pipeline::core_ir::stmts_need_runtime(&pstmts)
+                    {
+                        pure.set(false);
+                    }
+                    for stmt in pstmts {
+                        s.b.push(stmt);
+                    }
+                    s.cond(
+                        pred,
+                        |s| {
+                            let room = s.compare(CoreBinOp::Lt, acc.clone(), cap.clone(), id)?;
+                            s.cond(
+                                room,
+                                |s| s.arith(CoreBinOp::Add, acc.clone(), one.clone(), id),
+                                |_| Ok(acc.clone()),
+                            )
+                        },
+                        |_| Ok(acc.clone()),
+                    )
+                })?;
+            if !pure.get() {
+                return Ok(None);
+            }
+            Ok(Some(copies))
+        })();
+        match attempt {
+            Ok(Some(copies)) => {
+                let stmts = self.close();
+                for stmt in stmts {
+                    self.b.push(stmt);
+                }
+                let zero = CoreVal::Static(self.tree.int(0));
+                let has_any = self.compare(CoreBinOp::Gt, copies.clone(), zero, id)?;
+                let rest = self.branch(|s| s.next_conj(k.clone(), st.clone()))?;
+                Ok(Some(Action::If {
+                    cond: has_any,
+                    then: Box::new(Action::Repeat {
+                        copies,
+                        body: Box::new(rest),
+                    }),
+                    els: Box::new(Action::Disabled),
+                }))
+            }
+            Ok(None) => {
+                self.close();
+                self.entries = entries;
+                self.forget(mark);
+                Ok(None)
+            }
+            Err(h @ Halt::Halted(_)) => {
+                self.close();
+                Err(h)
+            }
+            Err(_) => {
+                self.close();
+                self.entries = entries;
+                self.forget(mark);
+                Ok(None)
             }
         }
     }
@@ -1054,9 +1190,7 @@ impl<'a> Spec<'a> {
             ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::Union, args) if args.len() == 2 => {
                 true
             }
-            ExprKind::Call(op, args)
-                if args.is_empty() && !self.input.program.ops[*op].rec_fn =>
-            {
+            ExprKind::Call(op, args) if args.is_empty() && !self.input.program.ops[*op].rec_fn => {
                 self.is_lazy_set_expr(&self.input.program.ops[*op].body, &None, depth + 1)
             }
             ExprKind::Local(slot) => match lookup(env, *slot) {
@@ -1116,8 +1250,8 @@ impl<'a> Spec<'a> {
                 };
                 if fa.is_some() || fb.is_some() {
                     if is_set(&va) && is_set(&vb) {
-                        let empty = self
-                            .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                        let empty =
+                            self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
                         return Ok((CoreVal::Static(empty), fa.or(fb)));
                     }
                     let fault = fa.or(fb).expect("checked deferred fault");
@@ -1132,8 +1266,8 @@ impl<'a> Spec<'a> {
                     return match res {
                         Ok(v) => Ok((CoreVal::Static(v), None)),
                         Err(OpError::Tlc(f)) if members(ca).is_some() && members(cb).is_some() => {
-                            let empty = self
-                                .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                            let empty =
+                                self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
                             Ok((
                                 CoreVal::Static(empty),
                                 Some(DeferredFault {
@@ -1148,12 +1282,12 @@ impl<'a> Spec<'a> {
                             if let (Some(xs), Some(ys)) = (members(ca), members(cb))
                                 && !xs.is_empty()
                                 && !ys.is_empty()
-                                && xs.iter().all(|x| {
-                                    ys.iter().all(|y| always_incomparable_in_set(x, y))
-                                })
+                                && xs
+                                    .iter()
+                                    .all(|x| ys.iter().all(|y| always_incomparable_in_set(x, y)))
                             {
-                                let empty = self
-                                    .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
+                                let empty =
+                                    self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
                                 return Ok((
                                     CoreVal::Static(empty),
                                     Some(DeferredFault {
@@ -1233,6 +1367,25 @@ impl<'a> Spec<'a> {
         self.entries = entries;
         j.map(|j| judge_prefix(check_stmts, j))
     }
+}
+
+/// If `ms` is a non-empty contiguous ascending sequence of integers `lo..=hi`, returns `(lo, hi)`
+fn contiguous_int_range(ms: &[CanonValue]) -> Option<(i32, i32)> {
+    let first = match ms.first()?.node() {
+        Node::Int(i) => i,
+        _ => return None,
+    };
+    let mut prev = first;
+    for m in &ms[1..] {
+        let Node::Int(i) = m.node() else {
+            return None;
+        };
+        if i != prev.checked_add(1)? {
+            return None;
+        }
+        prev = i;
+    }
+    Some((first, prev))
 }
 
 /// Whether TLC's `compareTo` (called during set normalization) always raises an evaluation

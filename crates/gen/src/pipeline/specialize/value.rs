@@ -251,6 +251,13 @@ impl<'a> Spec<'a> {
                 for x in xs {
                     vs.push(self.value(x, env, st)?);
                 }
+                if self.set_elements_always_clash(xs, &vs) {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        "Attempted to construct a set with incomparable elements".into(),
+                        id,
+                    );
+                }
                 self.members_compared(xs, &vs, env, id)?;
                 self.make_set(vs, id)?
             }
@@ -440,12 +447,9 @@ impl<'a> Spec<'a> {
         match st.mode {
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
-            Mode::Next if st.current.is_some() => Ok(st
-                .current
-                .as_ref()
-                .expect("checked current")
-                [v.index()]
-                .clone()),
+            Mode::Next if st.current.is_some() => {
+                Ok(st.current.as_ref().expect("checked current")[v.index()].clone())
+            }
             Mode::View if self.input.plan.symmetry.is_some() => {
                 let sort = self.var_sort(v);
                 Ok(self.bind(CoreExpr::ReadVar(v), sort))
@@ -719,6 +723,7 @@ impl<'a> Spec<'a> {
             | Action::Choose(_)
             | Action::If { .. }
             | Action::ForEach { .. }
+            | Action::Repeat { .. }
             | Action::Generate(_) => None,
         };
         match (known, seek) {
@@ -1012,6 +1017,11 @@ impl<'a> Spec<'a> {
     /// TLC's `a = b`
     pub(super) fn eq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
+            if let (Node::Set(xs), Node::Set(ys)) = (x.node(), y.node())
+                && xs.len() != ys.len()
+            {
+                return Ok(self.bool(false));
+            }
             let equal = self.op(self.tree.eq(x, y), FaultCause::EvalError, id)?;
             return Ok(self.bool(equal));
         }
@@ -1020,8 +1030,7 @@ impl<'a> Spec<'a> {
             Compared::Sometimes => {}
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
-                if let (Some(ca), Some(cb)) =
-                    (disjoint_value_class(&sa), disjoint_value_class(&sb))
+                if let (Some(ca), Some(cb)) = (disjoint_value_class(&sa), disjoint_value_class(&sb))
                     && ca != cb
                 {
                     return self.fail(
@@ -1832,6 +1841,40 @@ impl<'a> Spec<'a> {
     }
 
     // construction
+
+    /// Whether two elements of a set literal certainly fail TLC's `compareTo` on normalization:
+    /// distinct non-model classes, or two non-empty sets whose element classes are distinct
+    fn set_elements_always_clash(&self, xs: &[Expr], vs: &[CoreVal]) -> bool {
+        let non_empty_set = |e: &Expr, v: &CoreVal| match v {
+            CoreVal::Static(c) => super::members(c).is_some_and(|m| !m.is_empty()),
+            CoreVal::Dynamic(_, Sort::Set(_)) => {
+                matches!(&e.kind, ExprKind::SetEnum(inner) if !inner.is_empty())
+            }
+            CoreVal::Dynamic(..) => false,
+        };
+        for i in 0..vs.len() {
+            let si = sorts::of(&vs[i]);
+            let ci = disjoint_value_class(&si);
+            for j in (i + 1)..vs.len() {
+                let sj = sorts::of(&vs[j]);
+                let cj = disjoint_value_class(&sj);
+                if let (Some(a), Some(b)) = (ci, cj)
+                    && a != b
+                {
+                    return true;
+                }
+                if let (Sort::Set(ea), Sort::Set(eb)) = (&si, &sj)
+                    && non_empty_set(&xs[i], &vs[i])
+                    && non_empty_set(&xs[j], &vs[j])
+                    && let (Some(a), Some(b)) = (disjoint_value_class(ea), disjoint_value_class(eb))
+                    && a != b
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 
     /// A set of the values `vs`, which TLC preallocates, so building it charges nothing
     /// against `-maxSetSize`

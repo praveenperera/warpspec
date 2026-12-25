@@ -1517,19 +1517,14 @@ fn a_failed_wide_build_reports_only_its_check() {
     let m = model("fork_fault");
     let it = Interp::new(&m).expect("an interpreter");
     let s = &m.meta.init;
-    let mut args = [
-        state(s),
-        state(&[0]),
-        Value::Int(Int::U32, 0),
-        state(&[0]),
-    ];
+    let mut args = [state(s), state(&[0]), Value::Int(Int::U32, 0), state(&[0])];
     let raw = it.call("build", &mut args, None).unwrap();
     assert_eq!(scalar(&raw) as u32, warpspec_abi::OVERFLOW);
     let mut sink = Rec::default();
     interp_call(&it, "successors", s, Some(&mut sink)).unwrap();
     assert!(matches!(
         sink.events.as_slice(),
-        [RecEvent::Overflow { at_gen: 1 }]
+        [RecEvent::Overflow { at_gen: 0 }]
     ));
     let got = ptx_traced(&ptx(&m), m.meta.words, 1, s).expect("no trap");
     assert_eq!(Some(&got), interp_traced(&m, &it, s).as_ref());

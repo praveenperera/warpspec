@@ -1232,10 +1232,7 @@ impl<'a> Spec<'a> {
             let Some(rmembers) = super::members(&rc) else {
                 return Ok(None);
             };
-            if !rmembers
-                .iter()
-                .all(|m| matches!(m.node(), Node::Seq(_)))
-            {
+            if !rmembers.iter().all(|m| matches!(m.node(), Node::Seq(_))) {
                 return Ok(None);
             }
             let res = self.sorted_tuple_subset(&vs, &rmembers, elem_sorts.len(), id)?;
@@ -1303,7 +1300,12 @@ impl<'a> Spec<'a> {
                             |s| {
                                 let ok = s.tuple_in_static_set(a, rmembers, id)?;
                                 s.short(true, ok, |s| {
-                                    s.sorted_tuple_subset(&[b.clone(), c.clone()], rmembers, arity, id)
+                                    s.sorted_tuple_subset(
+                                        &[b.clone(), c.clone()],
+                                        rmembers,
+                                        arity,
+                                        id,
+                                    )
                                 })
                             },
                             |s| {
@@ -1322,7 +1324,12 @@ impl<'a> Spec<'a> {
                             |s| {
                                 let ok = s.tuple_in_static_set(b, rmembers, id)?;
                                 s.short(true, ok, |s| {
-                                    s.sorted_tuple_subset(&[a.clone(), c.clone()], rmembers, arity, id)
+                                    s.sorted_tuple_subset(
+                                        &[a.clone(), c.clone()],
+                                        rmembers,
+                                        arity,
+                                        id,
+                                    )
                                 })
                             },
                             |s| {
@@ -1355,7 +1362,13 @@ impl<'a> Spec<'a> {
         Ok(found)
     }
 
-    fn tuple_le(&mut self, a: &CoreVal, b: &CoreVal, arity: usize, id: Option<ExprId>) -> R<CoreVal> {
+    fn tuple_le(
+        &mut self,
+        a: &CoreVal,
+        b: &CoreVal,
+        arity: usize,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         let mut tail = self.bool(true);
         for i in (1..=arity).rev() {
             let idx = self.int(i)?;
@@ -1393,7 +1406,6 @@ fn tuple_elem_sorts(v: &CoreVal) -> Option<Vec<Sort>> {
 }
 
 impl<'a> Spec<'a> {
-
     /// Whether the value of `x` is in the set `s` denotes, `x` evaluated first and the set's
     /// parts once. A powerset (`SubsetValue.member`) walks `x`'s members in the order TLC
     /// lists them until the first outside its base, as `\subseteq` does

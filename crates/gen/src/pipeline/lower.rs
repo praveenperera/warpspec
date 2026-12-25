@@ -71,8 +71,8 @@ pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::{
-    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore,
-    each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
+    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
+    invariant_needs_runtime, needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,

@@ -69,7 +69,7 @@ impl<'a> Spec<'a> {
 
     /// Whether `e` reads no part of a successor, so it assigns no variable: false also where
     /// what a name stands for is not followed
-    fn only_tests(&self, e: &'a Expr, env: &Env<'a>) -> bool {
+    pub(super) fn only_tests(&self, e: &'a Expr, env: &Env<'a>) -> bool {
         let mut seen = Seen::default();
         self.unprimed(e, &mut seen) && self.unprimed_names(env, &mut seen)
     }
@@ -150,6 +150,6 @@ fn ends(a: &Action) -> usize {
         Action::Do(_, rest) => ends(rest),
         Action::If { then, els, .. } => ends(then).saturating_add(ends(els)),
         Action::Choose(xs) => xs.iter().map(ends).fold(0, usize::saturating_add),
-        Action::ForEach { body, .. } => ends(body),
+        Action::ForEach { body, .. } | Action::Repeat { body, .. } => ends(body),
     }
 }

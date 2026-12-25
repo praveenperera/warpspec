@@ -1006,7 +1006,9 @@ fn wide_integer_models_emit() {
             t.place().index(V::u64(1))?,
             shifted.shift_right(V::u32(64))?.cast(Int::U64)?,
         )?;
-        b.ret(V::u32((1 << warpspec_abi::COUNT_SHIFT) | warpspec_abi::BUILT))
+        b.ret(V::u32(
+            (1 << warpspec_abi::COUNT_SHIFT) | warpspec_abi::BUILT,
+        ))
     })
     .unwrap();
     m.funcs.retain(|f| f.name != "build");

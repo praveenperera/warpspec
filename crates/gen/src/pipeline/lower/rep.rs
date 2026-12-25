@@ -1053,6 +1053,10 @@ fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
             visit_plan(plan, f);
             visit_action(body, f);
         }
+        Action::Repeat { copies, body } => {
+            f(Seen::Val(copies, false));
+            visit_action(body, f);
+        }
         Action::Generate(Generated::Incomplete { assigned, .. }) => assigned
             .iter()
             .flatten()

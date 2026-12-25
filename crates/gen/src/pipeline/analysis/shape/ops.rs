@@ -2,7 +2,7 @@
 //! shapes, where it has one, is in the shape it gives
 
 use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, joined, text};
-use warpspec_sema::hir::BuiltinId;
+use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 impl Shapes<'_> {
@@ -156,8 +156,16 @@ impl Shapes<'_> {
                 };
                 self.int(Span { lo: Some(0), hi })
             }
-            (B::Head, [x]) => self.run(*x).0,
+            (B::Head, [x]) => {
+                if *x == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
+                self.run(*x).0
+            }
             (B::Tail, [x]) => {
+                if *x == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq {
                     elem,
@@ -165,10 +173,16 @@ impl Shapes<'_> {
                 })
             }
             (B::SubSeq, [x, ..]) => {
+                if xs.contains(&Shapes::BOTTOM) {
+                    return Shapes::BOTTOM;
+                }
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq { elem, len })
             }
             (B::Append, [x, y]) => {
+                if *x == Shapes::BOTTOM || *y == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
                 let (elem, len) = self.run(*x);
                 let elem = self.join(elem, *y);
                 self.add(Shape::Seq {
@@ -177,6 +191,9 @@ impl Shapes<'_> {
                 })
             }
             (B::Concat, [x, y]) => {
+                if *x == Shapes::BOTTOM || *y == Shapes::BOTTOM {
+                    return Shapes::BOTTOM;
+                }
                 let ((a, n), (b, m)) = (self.run(*x), self.run(*y));
                 let elem = self.join(a, b);
                 self.add(Shape::Seq {
@@ -215,6 +232,15 @@ impl Shapes<'_> {
             }
             // the definition's own body gives a bag operation's result
             (B::Print, [_, v]) | (B::TlcEval, [v]) | (B::BagMethod(_), [.., v]) => *v,
+            (B::Java(JavaNative::BagCardinality | JavaNative::CopiesIn), _) => {
+                if xs.contains(&Shapes::BOTTOM) {
+                    return Shapes::BOTTOM;
+                }
+                self.int(Span {
+                    lo: Some(0),
+                    hi: None,
+                })
+            }
             (B::TlcGet, _) => self.int(Span::OPEN),
             (
                 B::Lt

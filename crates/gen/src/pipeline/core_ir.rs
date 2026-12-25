@@ -262,6 +262,8 @@ pub enum Action {
     },
     /// The body once per context of the plan, in its order
     ForEach { plan: IterPlan, body: Box<Action> },
+    /// The body repeated `copies` times (pure-guard existential multiplicity, `copies >= 1`)
+    Repeat { copies: CoreVal, body: Box<Action> },
     /// One generated successor, which ends the path
     Generate(Generated),
     /// A witness of the [`Stmt::Witness`] this region belongs to
@@ -475,7 +477,7 @@ fn walk_init(
             }
             return each_context(&domains, &mut p, &mut |p| walk_init(body, p.clone(), emit));
         }
-        Action::Found => return Err(dynamic_init()),
+        Action::Found | Action::Repeat { .. } => return Err(dynamic_init()),
         Action::Generate(Generated::Complete { state, judge }) => {
             let values = state
                 .iter()
@@ -1118,7 +1120,7 @@ pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
             each_action_stmt(then, f);
             each_action_stmt(els, f);
         }
-        Action::ForEach { body, .. } => each_action_stmt(body, f),
+        Action::ForEach { body, .. } | Action::Repeat { body, .. } => each_action_stmt(body, f),
         Action::Generate(Generated::Incomplete { .. }) => {}
         Action::Generate(Generated::Complete { judge, .. }) => each_judge_stmt(judge, f),
     }
@@ -1154,7 +1156,7 @@ pub fn prunes(a: &Action) -> bool {
         Action::Do(_, rest) => prunes(rest),
         Action::Choose(xs) => xs.iter().any(prunes),
         Action::If { then, els, .. } => prunes(then) || prunes(els),
-        Action::ForEach { body, .. } => prunes(body),
+        Action::ForEach { body, .. } | Action::Repeat { body, .. } => prunes(body),
         Action::Generate(Generated::Incomplete { .. }) => false,
         Action::Generate(Generated::Complete { judge: j, .. }) => judge(j),
     }
@@ -1249,7 +1251,7 @@ impl Raises<'_> {
             Action::Do(xs, rest) => self.stmts(xs) || self.action(rest),
             Action::Choose(xs) => xs.iter().any(|x| self.action(x)),
             Action::If { then, els, .. } => self.action(then) || self.action(els),
-            Action::ForEach { body, .. } => self.action(body),
+            Action::ForEach { body, .. } | Action::Repeat { body, .. } => self.action(body),
         }
     }
 }

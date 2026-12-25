@@ -385,6 +385,8 @@ pub struct Ctx<'m> {
     generated: bool,
     /// What the innermost region of witnesses being walked has found
     found: Option<Witnesses>,
+    /// Multiplicity from enclosing [`Action::Repeat`] regions, saturating at `MULT_CAP_I64`
+    copies: Option<StagedLocal>,
     pub(super) temps: HashMap<TempId, Held>,
     /// How a shared statement that may stop does
     pub(super) ending: Option<Ending>,
@@ -425,6 +427,7 @@ impl<'m> Ctx<'m> {
             sink: None,
             generated: false,
             found: None,
+            copies: None,
             temps: HashMap::new(),
             ending: None,
             domains: HashMap::new(),
@@ -883,6 +886,24 @@ impl<'m> Ctx<'m> {
                 let mut inner = cx.clone();
                 cx.searching(b, &mut |b| inner.action(b, body))
             }),
+            Action::Repeat { copies, body } => {
+                let cap = u64v(warpspec_abi::MULT_CAP_I64 as u64);
+                let c = self.int(copies)?.cast(Int::U64)?;
+                let c = b.let_val("rep_c", c)?;
+                let clamped = StagedVal::select(c.get().gt(cap.clone())?, cap.clone(), c.get())?;
+                let next_copies = if let Some(prev) = &self.copies {
+                    // prev <= MULT_CAP (2^30) and clamped <= MULT_CAP (2^30), so product <= 2^60
+                    let prod = prev.get().wrapping_mul(clamped)?;
+                    let p = b.let_val("rep_p", prod)?;
+                    let sat = StagedVal::select(p.get().gt(cap.clone())?, cap, p.get())?;
+                    b.let_val("rep_n", sat)?
+                } else {
+                    b.let_val("rep_n", clamped)?
+                };
+                let mut inner = self.clone();
+                inner.copies = Some(next_copies);
+                inner.action(b, body)
+            }
             Action::Found => match &self.found {
                 Some(Witnesses::Any(found)) => Ok(b.assign_typed(found, TypedVal::lit(true))?),
                 Some(Witnesses::Count(n)) => {
@@ -1062,22 +1083,66 @@ impl<'m> Ctx<'m> {
                 };
                 if keyed {
                     self.view_checks(b)?;
+                    if let Some(copies) = &self.copies {
+                        let wide = copies.get().gt(u64v(u64::from(warpspec_abi::MULT_MAX)))?;
+                        return carry(|k| {
+                            b.if_else(
+                                wide,
+                                |b| {
+                                    k.hold(self.count_generated(b))?;
+                                    b.sink_emit(t.get())?;
+                                    // a failing representative settles the verdict before the wide fork overflows
+                                    let inv =
+                                        b.call("invariants_hold", vec![StagedArg::local_ref(t)])?;
+                                    b.if_then(inv.eq(StagedVal::u32(0))?, |b| b.sink_overflow())?;
+                                    k.hold(self.leave_search(b))
+                                },
+                                |b| {
+                                    let i = b.let_val("copy", u64v(0))?;
+                                    b.while_loop(i.get().lt(copies.get())?, |b| {
+                                        k.hold(self.count_generated(b))?;
+                                        b.sink_emit(t.get())?;
+                                        b.assign_local(&i, i.get().wrapping_add(u64v(1))?)
+                                    })
+                                },
+                            )
+                        });
+                    }
                     self.count_generated(b)?;
                     return Ok(b.sink_emit(t.get())?);
                 }
                 self.count_generated(b)?;
-                let Some(checks) = sink.pruned else {
-                    return Ok(());
-                };
-                // TLC checks the invariants on a successor the constraints prune, and stops
-                // at the first it breaks
-                let code = checks.code(b, self.state()?, t)?;
-                carry(|k| {
-                    b.if_then(code.clone().ne(StagedVal::u32(0))?, |b| {
-                        b.sink_pruned(code)?;
-                        k.hold(self.leave_search(b))
-                    })
-                })
+                if let Some(checks) = sink.pruned {
+                    // TLC checks the invariants on a successor the constraints prune, and stops
+                    // at the first it breaks
+                    let code = checks.code(b, self.state()?, t)?;
+                    carry(|k| {
+                        b.if_then(code.clone().ne(StagedVal::u32(0))?, |b| {
+                            b.sink_pruned(code)?;
+                            k.hold(self.leave_search(b))
+                        })
+                    })?;
+                }
+                if let Some(copies) = &self.copies {
+                    let wide = copies.get().gt(u64v(u64::from(warpspec_abi::MULT_MAX)))?;
+                    return carry(|k| {
+                        b.if_else(
+                            wide,
+                            |b| {
+                                b.sink_overflow()?;
+                                k.hold(self.leave_search(b))
+                            },
+                            |b| {
+                                let i = b.let_val("copy", u64v(1))?;
+                                b.while_loop(i.get().lt(copies.get())?, |b| {
+                                    k.hold(self.count_generated(b))?;
+                                    b.assign_local(&i, i.get().wrapping_add(u64v(1))?)
+                                })
+                            },
+                        )
+                    });
+                }
+                Ok(())
             }
             Role::Build | Role::BuildValue => {
                 let Some(c) = &self.cursor else {
@@ -1094,7 +1159,18 @@ impl<'m> Ctx<'m> {
                             it.place().index(u64v(0))?,
                             c.at.get().wrapping_add(u64v(1))?,
                         )?;
-                        k.hold(self.ret_build(b, u64v(one(outcome).into())))
+                        let ended = if let Some(copies) = &self.copies {
+                            let cnt = TypedVal::from_val(copies.get().cast(Int::U32)?)?;
+                            let packed = warpspec_lir::build::abi::pack_build(
+                                b,
+                                TypedVal::lit(outcome),
+                                cnt,
+                            )?;
+                            packed.into_val().cast(Int::U64)?
+                        } else {
+                            u64v(one(outcome).into())
+                        };
+                        k.hold(self.ret_build(b, ended))
                     })
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
@@ -1286,7 +1362,10 @@ impl<'m> Ctx<'m> {
                 Some(fs) => (fs.fault(), fs.composed),
                 None => return bug("a check at an unknown site"),
             },
-            None => (FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next), false),
+            None => (
+                FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+                false,
+            ),
         };
         self.fail_kind(b, kind, composed)
     }
@@ -1326,7 +1405,21 @@ impl<'m> Ctx<'m> {
                     None => b.assign(t.place().index(u64v(0))?, u64v(at))?,
                 }
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
-                self.ret_build(b, stopped(kind.to_code()))
+                let ended = if let Some(copies) = &self.copies {
+                    let cnt = TypedVal::from_val(copies.get().cast(Int::U32)?)?;
+                    let packed = warpspec_lir::build::abi::pack_build(
+                        b,
+                        TypedVal::lit(warpspec_abi::OVERFLOW),
+                        cnt,
+                    )?;
+                    packed
+                        .into_val()
+                        .cast(Int::U64)?
+                        .bit_or(u64v(u64::from(kind.to_code()) << FAULT_SHIFT))?
+                } else {
+                    stopped(kind.to_code())
+                };
+                self.ret_build(b, ended)
             }
             Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
             Role::Region => self.leave_region(b, StagedVal::u32(kind.to_code()), &[kind]),
@@ -1439,14 +1532,10 @@ impl<'m> Ctx<'m> {
         match (from, rep) {
             (_, Rep::Handle) => self.interned(b, from, val),
             (Rep::Handle, _) => self.typed(b, val, rep, None),
-            (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..))
-                if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) =>
-            {
+            (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(u)?)
             }
-            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..))
-                if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) =>
-            {
+            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..)) if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(u)?)
             }
             (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
@@ -1782,7 +1871,9 @@ impl<'m> Ctx<'m> {
             (ra, _) => ra,
         };
         match (a, b) {
-            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => Ok(meet(self.rep_of(a)?, self.rep_of(b)?)),
+            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
+                Ok(meet(self.rep_of(a)?, self.rep_of(b)?))
+            }
             (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
                 let (ra, rb) = (self.rep_of(a)?, self.rep_of(b)?);
                 match (&ra, &rb) {
@@ -3006,7 +3097,11 @@ impl<'m> Ctx<'m> {
                     // verify_core precedes every Apply with a domain check that always fails
                     // for an empty domain; emit an evaluation fault here too so this dead
                     // branch can never fabricate a zero if reached directly
-                    self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next), false)?;
+                    self.fail_kind(
+                        b,
+                        FaultKind::new(FaultCause::EvalError, FaultStage::Next),
+                        false,
+                    )?;
                     return Ok(rep.zero(u)?);
                 }
                 let (_, idx) = self.key_position(b, k, *kind)?;

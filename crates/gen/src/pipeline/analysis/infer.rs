@@ -13,6 +13,7 @@ use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Lambda, LetDef, LetGroup, Literal, LocalSlot, OpId,
     PathEl, VarId,
 };
+use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -1148,6 +1149,26 @@ impl<'a> Infer<'a, '_> {
             let (elem, len) = self.s.run(s);
             return self.s.add(Shape::Seq { elem, len });
         }
+        if let (B::BigUnion, [arg0]) = (b, args)
+            && let ExprKind::SetEnum(elems) = &arg0.kind
+            && elems.iter().any(|x| {
+                matches!(
+                    x.kind,
+                    ExprKind::Builtin(B::Nat | B::IntSet | B::Real | B::Strings | B::Seq, _)
+                )
+            })
+        {
+            return Shapes::BOTTOM;
+        }
+        if let (B::BagMethod(BagCheck::Union), [operand, _]) = (b, args) {
+            let op_shape = self.eval(operand, cx);
+            if let Some(Node::Set(bags)) = self.s.known(op_shape).map(CanonValue::node)
+                && bags.len() >= 2
+                && bag_union_has_non_int_overlap(self.s.tree, bags)
+            {
+                return Shapes::BOTTOM;
+            }
+        }
         let xs: Vec<ShapeId> = args.iter().map(|a| self.eval(a, cx)).collect();
         self.s.builtin(b, &xs)
     }
@@ -2037,4 +2058,44 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether combining static bags in `BagUnion` collides on a key with a non-integer count
+fn bag_union_has_non_int_overlap(tree: &warpspec_value::canon::Tree, bags: &[CanonValue]) -> bool {
+    let mut seen: Vec<(CanonValue, bool)> = Vec::new();
+    for bag in bags {
+        let entries: Vec<(CanonValue, bool)> = match bag.node() {
+            Node::Seq(xs) => xs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    Some((
+                        tree.int(i32::try_from(i + 1).ok()?),
+                        matches!(v.node(), Node::Int(_)),
+                    ))
+                })
+                .collect(),
+            Node::Rec(fs) => fs
+                .iter()
+                .filter_map(|(k, v)| {
+                    Some((tree.str(k.clone()).ok()?, matches!(v.node(), Node::Int(_))))
+                })
+                .collect(),
+            Node::Fun(kvs) => kvs
+                .iter()
+                .map(|(k, v)| (k.clone(), matches!(v.node(), Node::Int(_))))
+                .collect(),
+            _ => return false,
+        };
+        for (k, is_int) in entries {
+            if let Some((_, prev_int)) = seen.iter().find(|(sk, _)| sk == &k) {
+                if !*prev_int || !is_int {
+                    return true;
+                }
+            } else {
+                seen.push((k, is_int));
+            }
+        }
+    }
+    false
 }
