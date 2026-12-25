@@ -4183,7 +4183,8 @@ fn view_specs_match_tlc_on_every_backend() {
         assert_eq!(steps, want, "{backend}: {v}");
 
         // an error evaluating the view stops where TLC does, after Init or on a successor; an
-        // invariant an initial state before the failing view violates comes first
+        // invariant an initial state before the failing view violates comes first. Forced --gpu
+        // declines cleanly without a wrong verdict because GPU records omit VIEW fault sites
         for (cfg, code, kind) in [
             ("ViewEvalErrorInit", 75, Some("init_evaluation")),
             ("ViewEvalError", 75, Some("next_evaluation")),
@@ -4201,21 +4202,26 @@ fn view_specs_match_tlc_on_every_backend() {
             ]
             .concat());
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(code), "{backend} {cfg}: {v}");
-            if let Some(kind) = kind {
-                assert_eq!(v["error"]["kind"], kind, "{backend} {cfg}: {v}");
-            }
-            // a successor's failing view names its action and the trace to the state it
-            // builds from, x = 3, on the GPU as on the CPU
-            if cfg == "ViewEvalError" {
-                assert_eq!(v["error"]["action"], "Next", "{backend}: {v}");
-                let xs: Vec<&str> = v["trace"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{backend}: a trace in {v}"))
-                    .iter()
-                    .map(|s| s["tla"]["x"].as_str().expect("a TLA+ value"))
-                    .collect();
-                assert_eq!(xs, ["0", "1", "2", "3"], "{backend}: {v}");
+            if backend == "metal" {
+                assert_eq!(out.status.code(), Some(1), "{backend} {cfg}: {v}");
+                assert_eq!(v["result"], "stopped", "{backend} {cfg}: {v}");
+                assert!(v["violation"].is_null(), "{backend} {cfg}: {v}");
+                assert!(v["stats"].is_null(), "{backend} {cfg}: {v}");
+            } else {
+                assert_eq!(out.status.code(), Some(code), "{backend} {cfg}: {v}");
+                if let Some(kind) = kind {
+                    assert_eq!(v["error"]["kind"], kind, "{backend} {cfg}: {v}");
+                }
+                if cfg == "ViewEvalError" {
+                    assert_eq!(v["error"]["action"], "Next", "{backend}: {v}");
+                    let xs: Vec<&str> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{backend}: a trace in {v}"))
+                        .iter()
+                        .map(|s| s["tla"]["x"].as_str().expect("a TLA+ value"))
+                        .collect();
+                    assert_eq!(xs, ["0", "1", "2", "3"], "{backend}: {v}");
+                }
             }
         }
 
@@ -4226,9 +4232,54 @@ fn view_specs_match_tlc_on_every_backend() {
         ]
         .concat());
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        if backend == "metal" {
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert!(v["violation"].is_null(), "{backend}: {v}");
+            assert!(v["stats"].is_null(), "{backend}: {v}");
+        } else {
+            assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        }
     }
+
+    // default auto mode falls back cleanly from the GPU and matches TLC on all four VIEW
+    // evaluation-error cases
+    for (cfg, code, kind) in [
+        ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+        ("ViewEvalError", 75, Some("next_evaluation")),
+        ("ViewEvalErrorInitInv", 12, None),
+    ] {
+        let cfg_path = format!("specs/regress/{cfg}.cfg");
+        let out = run(&[
+            "check",
+            "specs/regress/ViewEvalError.tla",
+            &cfg_path,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "auto {cfg}: {v}");
+        if let Some(kind) = kind {
+            assert_eq!(v["error"]["kind"], kind, "auto {cfg}: {v}");
+        }
+        if cfg == "ViewEvalError" {
+            assert_eq!(v["error"]["action"], "Next", "auto: {v}");
+            let xs: Vec<&str> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("auto: a trace in {v}"))
+                .iter()
+                .map(|s| s["tla"]["x"].as_str().expect("a TLA+ value"))
+                .collect();
+            assert_eq!(xs, ["0", "1", "2", "3"], "auto: {v}");
+        }
+    }
+    let out = run(&["check", "tests/specs/ViewInitGrow.tla", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(75), "auto ViewInitGrow: {v}");
+    assert_eq!(
+        v["error"]["kind"], "init_evaluation",
+        "auto ViewInitGrow: {v}"
+    );
 }
 
 #[test]

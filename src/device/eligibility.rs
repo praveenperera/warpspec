@@ -628,8 +628,12 @@ fn attempt<'a>(
         Ok(package) => package,
         Err(attempt) => return attempt,
     };
-    if package.lir().is_none() {
+    let Some(lir) = package.lir() else {
         return Attempt::Damaged(Mismatch::Package.to_string());
+    };
+    // initial VIEW evaluation errors have no fault record the GPU can report
+    if lir.meta.view_init_error() {
+        return Attempt::Uncompiled(unsupported(DeviceStop::InitView));
     }
     let Some(bound) = ready.bind_input(&input) else {
         return Attempt::Damaged("compiler input belongs to another run".into());

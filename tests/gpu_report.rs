@@ -614,4 +614,31 @@ fn a_view_error_on_an_initial_state_is_ineligible() {
         );
         assert_eq!(v["device"], no_device(), "{cfg}: {v}");
     }
+
+    // forced --gpu refuses initial VIEW errors before probing hardware, even with WARPSPEC_NO_GPU=1
+    let out = warpspec(&[
+        "check",
+        "specs/regress/ViewEvalError.tla",
+        "specs/regress/ViewEvalErrorInit.cfg",
+        "--gpu",
+        "--json",
+    ])
+    .env("WARPSPEC_NO_GPU", "1")
+    .env("CUDA_VISIBLE_DEVICES", "")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_ne!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("gpu_ineligible blockers");
+    assert!(
+        blockers.iter().any(|b| b["kind"] == "unsupported_construct"
+            && b["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("VIEW fails on an initial state"))),
+        "{v}"
+    );
 }
