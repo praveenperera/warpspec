@@ -252,7 +252,7 @@ fn execute(
             exit.end,
             WalkEnd::Init(WalkInit::Check {
                 failure: InitialCheck::Invariant {
-                    predicate: Predicate::EncodingOverflow {},
+                    predicate: Predicate::EncodingOverflow { .. },
                     ..
                 },
                 ..

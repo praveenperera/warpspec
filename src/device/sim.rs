@@ -217,7 +217,13 @@ where
                 fate,
                 predicate,
             },
-            Failure::Encoding { .. } => return Err(DeviceStop::Walk(WalkDecline::Encoding)),
+            Failure::Encoding {
+                reason: Some(reason),
+                ..
+            } => return Err(DeviceStop::Walk(WalkDecline::Trap(reason))),
+            Failure::Encoding { reason: None, .. } => {
+                return Err(DeviceStop::Walk(WalkDecline::Encoding));
+            }
         };
         let initial = Initial {
             ordinal: ordinal as u64,
@@ -448,7 +454,13 @@ impl End {
                     fate: Fate::Kept,
                     predicate,
                 })),
-                Failure::Encoding { .. } => Err(DeviceStop::Walk(WalkDecline::Encoding)),
+                Failure::Encoding {
+                    reason: Some(reason),
+                    ..
+                } => Err(DeviceStop::Walk(WalkDecline::Trap(reason))),
+                Failure::Encoding { reason: None, .. } => {
+                    Err(DeviceStop::Walk(WalkDecline::Encoding))
+                }
             },
             Self::Deadlock => Ok(ExpansionFault::Deadlock),
             Self::Raised(fault) => Ok(fault),

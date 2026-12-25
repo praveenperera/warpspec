@@ -65,11 +65,17 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                     panic!("expected an invariant failure: {outcome:?}");
                 };
                 assert_eq!(*predicate, Predicate::Violated {});
-                *predicate = Predicate::EncodingOverflow {};
+                *predicate = Predicate::EncodingOverflow {
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                };
                 let claim = &ExitClaim::new(request.clone(), outcome).unwrap();
-                let (which, path) =
-                    invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
+                let InvariantOverflow {
+                    which,
+                    reason,
+                    path,
+                } = invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
                 assert_eq!(which.name.as_str(), "Inv");
+                assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
                 assert_eq!(path.steps.len(), 1);
                 assert_eq!(path.states, [vec![0], vec![2]]);
                 assert!(path.pruned.is_none());

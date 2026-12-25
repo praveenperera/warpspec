@@ -105,7 +105,14 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         }
         StopExtras::Overflow(overflow) => {
             out["error"]["invariant"] = json!(overflow.name);
-            out["error"]["cause"] = Value::Null;
+            out["error"]["cause"] = match overflow.reason {
+                Some(trap) => json!({
+                    "kind": "limit",
+                    "at": trap.as_wire(),
+                    "detail": trap.description(),
+                }),
+                None => Value::Null,
+            };
             out["compiled_bfs"] = totals::at_stop(&overflow.stats);
             let display = overflow.display(output);
             if display == TraceDisplay::Shown {

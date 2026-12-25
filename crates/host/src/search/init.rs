@@ -169,7 +169,7 @@ pub(super) fn admit<P: Spec>(
             };
             match request.search {
                 // a continued search records no encoding limit that ends it
-                Search::Continue if predicate == (Predicate::EncodingOverflow {}) => {
+                Search::Continue if matches!(predicate, Predicate::EncodingOverflow { .. }) => {
                     return Ok(Some(refusal("missing initial invariant evidence", claim_progress::<P>(mode, ordinal + 1, seen.states.len()))));
                 }
                 // a walk's replay reads only a false invariant

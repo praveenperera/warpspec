@@ -1887,7 +1887,11 @@ pub mod claim {
         Violated {},
         /// Evaluation needed a value the compiled encoding cannot hold, so the run has no
         /// verdict of TLC's and stops at this state
-        EncodingOverflow {},
+        EncodingOverflow {
+            /// Specific encoding-limit trap reason when a typed compiler trap stopped the check
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            reason: Option<TrapReason>,
+        },
         /// Evaluation did not return a Boolean
         Raised {
             #[serde(deserialize_with = "object")]
@@ -2273,7 +2277,11 @@ pub mod claim {
             }
             match self {
                 Self::Violated {} => Ok(continuation_of(mode, violation)),
-                Self::EncodingOverflow {} | Self::Unclassified {} => Ok(SearchContinuation::Ending),
+                Self::EncodingOverflow { reason } => {
+                    require(reason.is_none_or(TrapReason::is_encoding_limit))?;
+                    Ok(SearchContinuation::Ending)
+                }
+                Self::Unclassified {} => Ok(SearchContinuation::Ending),
                 Self::Raised { fault } => fault
                     .admit(fault_context)
                     .map(|()| SearchContinuation::Ending),

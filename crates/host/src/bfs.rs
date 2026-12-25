@@ -409,7 +409,9 @@ impl Failure {
             ExpansionFault::Check(SuccessorCheck::Invariant { which, predicate, .. }) => {
                 invariant::<P>(which.index, match predicate {
                     Predicate::Violated {} => 0,
-                    Predicate::EncodingOverflow {} => INV_OVERFLOW,
+                    Predicate::EncodingOverflow { reason } => {
+                        INV_OVERFLOW | reason.map_or(0, warpspec_abi::TrapReason::to_inv_bits)
+                    }
                     Predicate::Raised { .. } | Predicate::Unclassified {} => INV_EVAL_ERROR,
                 })?
             }

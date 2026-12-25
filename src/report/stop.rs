@@ -284,6 +284,7 @@ fn shown<'a>(
 
 pub(crate) struct Overflow {
     pub(super) name: String,
+    pub(super) reason: Option<warpspec_abi::TrapReason>,
     pub(super) stats: warpspec_interp::Stats,
     pub(super) path: warpspec_trace::Rendered,
 }
@@ -302,6 +303,7 @@ pub(crate) struct OverflowPath<'a> {
 pub(crate) fn overflow(
     package: &warpspec_gen::pipeline::CompiledPackage,
     which: &warpspec_abi::wire::claim::Check,
+    reason: Option<warpspec_abi::TrapReason>,
     path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
@@ -345,6 +347,7 @@ pub(crate) fn overflow(
         .map_err(Stop::Fault)?;
     Ok(super::Completion::Overflow(Overflow {
         name,
+        reason,
         stats,
         path: rendered,
     }))
@@ -352,9 +355,16 @@ pub(crate) fn overflow(
 
 impl Overflow {
     pub(super) fn publish(&self, output: &Output, startup: &[Vec<String>]) -> ExitCode {
+        let message = match self.reason {
+            Some(trap) => format!(
+                "Encoding overflow evaluating invariant {} ({trap})",
+                self.name
+            ),
+            None => format!("Encoding overflow evaluating invariant {}", self.name),
+        };
         let stop = StopNotice {
             tag: StopTag::Kind(StopKind::EncodingOverflow),
-            message: &format!("Encoding overflow evaluating invariant {}", self.name),
+            message: &message,
             hint: None,
             cause: StopCause::Other,
         };
@@ -398,6 +408,7 @@ mod tests {
                 }),
                 Ok(Completion::Overflow(Overflow {
                     name: "Inv".into(),
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
                     stats: Default::default(),
                     path: warpspec_trace::Rendered {
                         text: String::new(),
@@ -445,6 +456,13 @@ mod tests {
             warpspec_abi::TrapReason::Capacity.description()
         );
         assert!(errors[4]["cause"].is_null());
+        assert_eq!(errors[5]["invariant"], "Inv");
+        assert_eq!(errors[5]["cause"]["kind"], "limit");
+        assert_eq!(errors[5]["cause"]["at"], "capacity");
+        assert_eq!(
+            errors[5]["cause"]["detail"],
+            warpspec_abi::TrapReason::Capacity.description()
+        );
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
         assert_eq!(lines.len(), 6, "{stderr}");
@@ -477,6 +495,7 @@ mod tests {
             };
             let run = Ok(Completion::Overflow(Overflow {
                 name: "Inv".into(),
+                reason: None,
                 stats: Default::default(),
                 path: warpspec_trace::Rendered {
                     text: String::new(),

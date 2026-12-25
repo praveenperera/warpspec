@@ -197,9 +197,12 @@ fn behavior<P: Spec>(
                 if let Some(stop) = stop {
                     let end = match stop {
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow {},
+                            predicate: Predicate::EncodingOverflow { reason },
                             ..
-                        })) => End::Declined("walk exceeds the compiled encoding"),
+                        })) => End::Declined(reason.map_or(
+                            "walk exceeds the compiled encoding",
+                            warpspec_abi::TrapReason::description,
+                        )),
                         RowStop::Encoding { reason, .. } => End::Declined(
                             reason.map_or(
                                 "walk exceeds the compiled encoding",

@@ -526,7 +526,7 @@ Inv == {inv}
             (2, 2, 2),
             "runner",
         ),
-        // a compiled size stop: compiled code traps before listing SUBSET past its room
+        // a compiled set-charge stop: compiled code traps before listing SUBSET past -maxSetSize
         (
             spec(
                 21,
@@ -534,7 +534,7 @@ Inv == {inv}
                 r"LET p == SUBSET s IN \E q \in {p} : q # {}",
             ),
             (22, 22, 22),
-            "encoding_overflow",
+            "runner",
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";

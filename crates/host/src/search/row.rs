@@ -93,9 +93,9 @@ pub(crate) fn violations<P: Spec>(
                 // a value past the compiled encoding is no verdict of TLC's: the run stops on it,
                 // while non-encoding traps report their typed refusal or unsettled stop
                 InvFailureKind::Overflow => match decoded.trap {
-                    None => Predicate::EncodingOverflow {},
+                    None => Predicate::EncodingOverflow { reason: None },
                     Some(trap) => match trap.class() {
-                        TrapClass::Encoding => Predicate::EncodingOverflow {},
+                        TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
                         TrapClass::Unsupported => return Err(RowStop::Refusal(trap.description())),
                         TrapClass::Unsettled => return Err(RowStop::Unsettled(trap.description())),
                     },
@@ -128,9 +128,9 @@ pub(crate) fn invariant_check(
 ) -> SuccessorCheck {
     match predicate {
         Predicate::Unclassified {} => SuccessorCheck::Unclassified { which, fate, later: Vec::new() },
-        Predicate::Violated {} | Predicate::EncodingOverflow {} | Predicate::Raised { .. } => {
-            SuccessorCheck::Invariant { which, fate, predicate }
-        }
+        Predicate::Violated {}
+        | Predicate::EncodingOverflow { .. }
+        | Predicate::Raised { .. } => SuccessorCheck::Invariant { which, fate, predicate },
     }
 }
 
@@ -320,12 +320,12 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
                 TrapClass::Encoding if mode == CheckMode::Continue => {
                     return RowStop::Refusal("missing continued pruned invariant evidence");
                 }
-                TrapClass::Encoding => Predicate::EncodingOverflow {},
+                TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
             },
             None if mode == CheckMode::Continue => {
                 return RowStop::Refusal("missing continued pruned invariant evidence");
             }
-            None => Predicate::EncodingOverflow {},
+            None => Predicate::EncodingOverflow { reason: None },
         },
         InvFailureKind::Violated => Predicate::Violated {},
         InvFailureKind::EvalError => Predicate::Unclassified {},
@@ -575,7 +575,7 @@ pub(super) fn ordered_row<P: Spec>(
                         vec![]
                     };
                     for (which, predicate) in checks {
-                        let overflow = predicate == (Predicate::EncodingOverflow {});
+                        let overflow = matches!(predicate, Predicate::EncodingOverflow { .. });
                         if overflow && mode == CheckMode::Continue {
                             // a continued search records no stop that ends it
                             stop = Some(RowStop::Unchecked);
@@ -717,7 +717,7 @@ pub(super) fn ordered_row<P: Spec>(
                                 Some((
                                     which,
                                     predicate @ (Predicate::Violated {}
-                                    | Predicate::EncodingOverflow {}),
+                                    | Predicate::EncodingOverflow { .. }),
                                 )) => Some((which, predicate)),
                                 Some(_) => {
                                     // `Unclassified` needs `later_successors` for replay, which a

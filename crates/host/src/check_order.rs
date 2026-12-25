@@ -3426,7 +3426,19 @@ mod tests {
                 ExpansionFault::Check(SuccessorCheck::Invariant {
                     which: Check { index: 0, name: "Inv".to_owned().try_into().unwrap() },
                     fate: Fate::Pruned,
-                    predicate: Predicate::EncodingOverflow {},
+                    predicate: Predicate::EncodingOverflow { reason: None },
+                })
+            );
+            let exit = pruned(1 | INV_OVF | warpspec_abi::TrapReason::Capacity.to_inv_bits());
+            let e = expansion(&exit);
+            assert_eq!(
+                e.failure,
+                ExpansionFault::Check(SuccessorCheck::Invariant {
+                    which: Check { index: 0, name: "Inv".to_owned().try_into().unwrap() },
+                    fate: Fate::Pruned,
+                    predicate: Predicate::EncodingOverflow {
+                        reason: Some(warpspec_abi::TrapReason::Capacity),
+                    },
                 })
             );
             assert_eq!(e.path.last.emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });

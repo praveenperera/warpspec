@@ -1202,19 +1202,35 @@ fn execute(
         let reason = claim_decline(engine, &stop.reason)?;
         return policy.decline(ready, plan, reason, tier0, output);
     }
-    if let Some((which, path)) = invariant_overflow(&claim, &exec_model)? {
+    if let Some(InvariantOverflow {
+        which,
+        reason,
+        path,
+    }) = invariant_overflow(&claim, &exec_model)?
+    {
         if policy.permits_fallback() {
-            let why = Retry::Limit("invariant encoding overflow".into());
+            let message = match reason {
+                Some(trap) => format!(
+                    "Encoding overflow evaluating invariant {} ({trap})",
+                    which.name.as_str()
+                ),
+                None => "invariant encoding overflow".into(),
+            };
+            let why = Retry::Encoding { message, reason };
             return policy.decline(ready, plan, why, tier0, output);
         }
         if matches!(claim.outcome(), SearchExit::Dfid(_)) {
-            return Ok(report::Completion::RunnerEncoding {
-                message: format!(
+            let message = match reason {
+                Some(trap) => format!(
+                    "Encoding overflow evaluating invariant {} ({trap})",
+                    which.name.as_str()
+                ),
+                None => format!(
                     "Encoding overflow evaluating invariant {}",
                     which.name.as_str()
                 ),
-                reason: None,
-            });
+            };
+            return Ok(report::Completion::RunnerEncoding { message, reason });
         }
         let package = match exec_model {
             ExecModel::Compiled(package) => package,
@@ -1229,7 +1245,7 @@ fn execute(
                 package
             }
         };
-        return report::overflow(&package, which, path, stats_at(&claim)?);
+        return report::overflow(&package, which, reason, path, stats_at(&claim)?);
     }
     let registers = match (registers, ready.prove_unused()) {
         (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
@@ -1403,12 +1419,18 @@ fn run(
     }
 }
 
-/// The invariant whose evaluation left the compiled encoding, and the claim's path to the
-/// state it failed on, when that is how the claim's search ended
+struct InvariantOverflow<'c> {
+    which: &'c Check,
+    reason: Option<warpspec_abi::TrapReason>,
+    path: report::OverflowPath<'c>,
+}
+
+/// The invariant whose evaluation left the compiled encoding, its optional typed trap reason,
+/// and the claim's path to the state it failed on, when that is how the claim's search ended
 fn invariant_overflow<'c>(
     claim: &'c ExitClaim,
     package: &dyn PackedModel,
-) -> Result<Option<(&'c Check, report::OverflowPath<'c>)>, Stop> {
+) -> Result<Option<InvariantOverflow<'c>>, Stop> {
     let broken = || Stop::Fault("a malformed encoding overflow claim".into());
     enum OverflowOutcome<'a> {
         Init(&'a InitExit),
@@ -1430,20 +1452,21 @@ fn invariant_overflow<'c>(
                 InitFault::Check(InitialCheck::Invariant {
                     which,
                     fate: Fate::Kept,
-                    predicate: Predicate::EncodingOverflow {},
+                    predicate: Predicate::EncodingOverflow { reason },
                 }),
             checked,
             ..
         }) => {
             let last = checked.last().ok_or_else(broken)?;
-            Ok(Some((
+            Ok(Some(InvariantOverflow {
                 which,
-                report::OverflowPath {
+                reason: *reason,
+                path: report::OverflowPath {
                     states: vec![last.state.clone()],
                     steps: vec![],
                     pruned: None,
                 },
-            )))
+            }))
         }
         OverflowOutcome::History(ExpansionExit {
             history,
@@ -1451,7 +1474,7 @@ fn invariant_overflow<'c>(
                 ExpansionFault::Check(SuccessorCheck::Invariant {
                     which,
                     fate,
-                    predicate: Predicate::EncodingOverflow {},
+                    predicate: Predicate::EncodingOverflow { reason },
                 }),
             ..
         }) => {
@@ -1499,14 +1522,15 @@ fn invariant_overflow<'c>(
                 // a seen state was checked when it was first found
                 Fate::Seen => return Err(broken()),
             };
-            Ok(Some((
+            Ok(Some(InvariantOverflow {
                 which,
-                report::OverflowPath {
+                reason: *reason,
+                path: report::OverflowPath {
                     states,
                     steps,
                     pruned,
                 },
-            )))
+            }))
         }
         OverflowOutcome::Stop(ExpansionStop {
             path,
@@ -1514,7 +1538,7 @@ fn invariant_overflow<'c>(
                 ExpansionFault::Check(SuccessorCheck::Invariant {
                     which,
                     fate,
-                    predicate: Predicate::EncodingOverflow {},
+                    predicate: Predicate::EncodingOverflow { reason },
                 }),
             ..
         }) => {
@@ -1539,14 +1563,15 @@ fn invariant_overflow<'c>(
                 // a seen state was checked when it was first found
                 Fate::Seen => return Err(broken()),
             };
-            Ok(Some((
+            Ok(Some(InvariantOverflow {
                 which,
-                report::OverflowPath {
+                reason: *reason,
+                path: report::OverflowPath {
                     states,
                     steps,
                     pruned,
                 },
-            )))
+            }))
         }
         _ => Ok(None),
     }
