@@ -205,8 +205,9 @@ fn expand_slice<P: Spec>(
     true
 }
 
-/// Finishes a plain bitmap BFS starting right after row 0 was expanded in order.
-/// Returns `Ok(None)` if any suspect condition requires falling back to exact ordered search.
+/// Runs a plain bitmap BFS starting from the current level's unexpanded rows (including row 0 on
+/// a fresh search). Returns `Ok(None)` if any suspect condition requires falling back to exact
+/// ordered search.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run<P: Spec>(
     pool: &mut Pool<'_>,
@@ -234,12 +235,12 @@ pub(super) fn run<P: Spec>(
     let aborted = AtomicBool::new(false);
     let mut expanded_rows = dequeued;
 
-    // seed level 1 remainder and level 2 states already discovered by row 0
+    // seed the current level's remaining states and any already-discovered next-level states
     if !remaining_in_level.is_empty() {
         cur_shards[0] = remaining_in_level;
         out_shards[0].get_mut().unwrap_or_else(PoisonError::into_inner).next = seeded_next_level;
     } else {
-        // level 1 had only row 0; advance directly into level 2
+        // the current level has no remaining rows; advance directly into the next level
         if totals.queue == 0 {
             return Ok(Some(FastTotals { totals, kept: kept_total, widest }));
         }

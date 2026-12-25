@@ -250,18 +250,19 @@ pub(crate) fn trim(mut entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Resu
         .iter()
         .filter_map(|e| e.key.as_ref().map(ToString::to_string))
         .collect();
-    // evict orphaned `.wsmeta` files (whose `.wscode` is absent) before live pairs
+    // evict optional `.wsmeta` files (orphaned first, then live metadata) before deleting live
+    // `.wscode` images or other managed entries, so a tight budget between `S` and `S + M`
+    // drops `.wsmeta` and preserves the `.wscode` image
+    let tier = |e: &Entry| -> u8 {
+        match &e.meta_key {
+            Some(k) if !live_codes.contains(&k.to_string()) => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    };
     entries.sort_by(|a, b| {
-        let a_orphan = a
-            .meta_key
-            .as_ref()
-            .is_some_and(|k| !live_codes.contains(&k.to_string()));
-        let b_orphan = b
-            .meta_key
-            .as_ref()
-            .is_some_and(|k| !live_codes.contains(&k.to_string()));
-        b_orphan
-            .cmp(&a_orphan)
+        tier(a)
+            .cmp(&tier(b))
             .then_with(|| (a.used, &a.path).cmp(&(b.used, &b.path)))
     });
     let meta_by_key: HashMap<String, usize> = entries

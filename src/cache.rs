@@ -713,9 +713,21 @@ pub(crate) enum WarmLookup {
 }
 
 impl<'s> InputKey<'s> {
+    /// Whether a cached model's temporary count exceeds `opts.max_temps`
+    fn exceeds_temp_budget(temps: usize, opts: CompileOptions) -> bool {
+        opts.max_temps.is_some_and(|limit| {
+            let ceiling = match limit {
+                warpspec_gen::pipeline::types::GenerationLimit::Automatic(n)
+                | warpspec_gen::pipeline::types::GenerationLimit::Requested(n) => n.get(),
+            };
+            temps as u64 > ceiling
+        })
+    }
+
     /// Whether the code cache already holds a valid current-target `.wscode` image for this key
-    pub(crate) fn has_cached_image(&self) -> bool {
-        if !self.store.limits.keeps_images() {
+    /// that fits within `opts` (not exceeding `opts.max_temps` and with no `max_code_bytes` limit)
+    pub(crate) fn has_cached_image(&self, opts: CompileOptions) -> bool {
+        if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return false;
         }
         let Ok(_lock) = lock(&self.store.root, false) else {
@@ -724,10 +736,23 @@ impl<'s> InputKey<'s> {
         let Ok(bytes) = read(&self.store.root, &self.key) else {
             return false;
         };
-        matches!(
+        if !matches!(
             Artifact::inspect(&bytes, self.key.bytes()),
             Ok(Compatibility::Native)
-        )
+        ) {
+            return false;
+        }
+        // if paired validated metadata reports more temporaries than `opts.max_temps` allows,
+        // do not treat this entry as a warm hit that cancels tier 0
+        if opts.max_temps.is_some()
+            && let Ok(meta_bytes) = read_meta_bytes(&self.store.root, &self.key)
+            && let Some(cached) = decode_meta(&self.key, &meta_bytes)
+            && cached.wscode_sha256 == <[u8; 32]>::from(Sha256::digest(&bytes))
+            && Self::exceeds_temp_budget(cached.temps, opts)
+        {
+            return false;
+        }
+        true
     }
 
     /// Loads a validated warm JIT `.wscode` image and its paired metadata for `input`, returning
@@ -757,14 +782,8 @@ impl<'s> InputKey<'s> {
         if cached.wscode_sha256 != actual_sha {
             return WarmLookup::Miss;
         }
-        if let Some(limit) = opts.max_temps {
-            let ceiling = match limit {
-                warpspec_gen::pipeline::types::GenerationLimit::Automatic(n)
-                | warpspec_gen::pipeline::types::GenerationLimit::Requested(n) => n.get(),
-            };
-            if cached.temps as u64 > ceiling {
-                return WarmLookup::BudgetExceeded;
-            }
+        if Self::exceeds_temp_budget(cached.temps, opts) {
+            return WarmLookup::BudgetExceeded;
         }
         if cached.meta.name != input.identity.name
             || cached.meta.words != cached.layout.words()
@@ -1446,21 +1465,21 @@ mod tests {
                     .unwrap();
                 let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                 let key = store.input_key(&input, CompileOptions::default()).unwrap();
-                assert!(!key.has_cached_image());
+                assert!(!key.has_cached_image(CompileOptions::default()));
 
                 // a corrupt or truncated .wscode file must not report as a valid warm image
                 let code_dir = root.join("cache/v1/code");
                 std::fs::create_dir_all(&code_dir).unwrap();
                 let path = code_dir.join(format!("{}.wscode", key.key));
                 std::fs::write(&path, b"corrupt truncated bytes").unwrap();
-                assert!(!key.has_cached_image());
+                assert!(!key.has_cached_image(CompileOptions::default()));
 
                 // writing a real image makes has_cached_image() return true
                 let keyed = key.bind(&input, &package).unwrap();
                 let (_, used) = keyed.image().unwrap();
                 assert!(!used.hit);
                 let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
-                assert!(key2.has_cached_image());
+                assert!(key2.has_cached_image(CompileOptions::default()));
                 Ok(())
             },
         )
@@ -1673,6 +1692,7 @@ mod tests {
                 assert_eq!(warm.model.artifact_id(), package.artifact_id());
 
                 // a tighter --max-temps limit than the cached model's temporaries refuses the warm hit
+                // and keeps `has_cached_image` false so tier 0 is not cancelled on automatic paths
                 if package.temps() > 1 {
                     let tighter = CompileOptions {
                         max_temps: Some(warpspec_gen::pipeline::types::GenerationLimit::Automatic(
@@ -1684,6 +1704,11 @@ mod tests {
                         key2.warm_jit(&input, tighter),
                         WarmLookup::BudgetExceeded
                     ));
+                    assert!(
+                        !key2.has_cached_image(tighter),
+                        "tighter max_temps must not treat cached image as a warm hit"
+                    );
+                    assert!(key2.has_cached_image(CompileOptions::default()));
                 }
 
                 // corrupting the metadata bytes makes warm_jit return Miss
@@ -1753,6 +1778,28 @@ mod tests {
                 );
                 assert!(code_path.is_file() && meta_path.is_file());
 
+                // a budget strictly between S (.wscode size) and S + M (.wscode + .wsmeta size)
+                // drops optional .wsmeta and preserves the live .wscode image
+                let entries = eviction::scan(&root.join("cache")).unwrap();
+                let code_size = entries
+                    .iter()
+                    .find(|e| e.path == code_path)
+                    .expect("code file scanned")
+                    .size;
+                let (evicted, _) =
+                    eviction::trim(entries, eviction::Limit::Bytes(code_size), false).unwrap();
+                assert_eq!(evicted, 1);
+                assert!(
+                    !meta_path.exists(),
+                    "optional .wsmeta must be evicted first when budget fits .wscode alone"
+                );
+                assert!(
+                    code_path.is_file(),
+                    ".wscode image must survive when dropping .wsmeta brings total within budget"
+                );
+
+                // restore .wsmeta and verify cap 0 evicts both files
+                std::fs::write(&meta_path, &good_meta).unwrap();
                 let entries = eviction::scan(&root.join("cache")).unwrap();
                 let (evicted, _) =
                     eviction::trim(entries, eviction::Limit::Bytes(0), false).unwrap();

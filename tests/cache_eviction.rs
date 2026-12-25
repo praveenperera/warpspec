@@ -550,3 +550,68 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
     );
     assert!(!target.exists());
 }
+
+/// A code-cache limit strictly between the `.wscode` image size `S` and `S + M` (`.wscode` plus
+/// `.wsmeta`) drops optional `.wsmeta` while preserving the `.wscode` image so the next check
+/// still gets a native image hit instead of wiping both files
+#[test]
+fn tight_code_cache_limit_drops_wsmeta_and_preserves_wscode() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe_cache = dir.path().join("probe");
+    let (code, probe) = check_cached(LOCK, &probe_cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{probe}");
+    let key = probe["cache"]["key"].as_str().expect("cache key");
+    let wscode_size = fs::metadata(probe_cache.join(format!("v1/code/{key}.wscode")))
+        .expect("wscode written")
+        .len();
+    let wsmeta_size = fs::metadata(probe_cache.join(format!("v1/meta/{key}.wsmeta")))
+        .expect("wsmeta written")
+        .len();
+    assert!(wscode_size > 0 && wsmeta_size > 1);
+    let tight_limit = wscode_size + wsmeta_size / 2;
+    assert!(tight_limit >= wscode_size && tight_limit < wscode_size + wsmeta_size);
+
+    let tight_cache = dir.path().join("tight");
+    let run_tight = || {
+        let out = harness::warpspec(&[
+            "check",
+            LOCK,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--json",
+            "--threads",
+            "1",
+        ])
+        .arg("--cache-dir")
+        .arg(&tight_cache)
+        .env("WARPSPEC_CODE_CACHE_MAX", tight_limit.to_string())
+        .output()
+        .unwrap();
+        (out.status.code(), harness::json(&out))
+    };
+
+    let (cold_code, cold) = run_tight();
+    assert_eq!(cold_code, Some(0), "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    assert!(
+        tight_cache.join(format!("v1/code/{key}.wscode")).is_file(),
+        "tight budget must preserve .wscode"
+    );
+    assert!(
+        !tight_cache.join(format!("v1/meta/{key}.wsmeta")).exists(),
+        "tight budget must drop optional .wsmeta to fit under limit"
+    );
+
+    let (warm_code, warm) = run_tight();
+    assert_eq!(warm_code, Some(0), "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert!(
+        tight_cache.join(format!("v1/code/{key}.wscode")).is_file(),
+        ".wscode must still survive after warm reuse under tight budget"
+    );
+    assert!(
+        !tight_cache.join(format!("v1/meta/{key}.wsmeta")).exists(),
+        "optional .wsmeta stays dropped under tight budget"
+    );
+}

@@ -958,7 +958,7 @@ fn execute(
             && tier0.is_running()
             && cache_key
                 .as_ref()
-                .is_some_and(crate::cache::InputKey::has_cached_image)
+                .is_some_and(|key| key.has_cached_image(opts))
         {
             tier0.give_up();
         }
@@ -1025,7 +1025,9 @@ fn execute(
                         GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
                     };
                 }
-                DeclineReason::ResourceLimit { stop, .. } if !policy.permits_fallback() => {
+                DeclineReason::ResourceLimit { stop, .. }
+                    if !policy.permits_fallback() || plan.needs_compiled().is_some() =>
+                {
                     return Err(Stop::Limit(stop.to_string()));
                 }
                 d @ (DeclineReason::UnsupportedEffect { .. }
