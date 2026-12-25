@@ -4,12 +4,13 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env};
+use crate::eval::function::LazyFunSlot;
 use crate::eval::memo::{Cached, CachedEnv, Memo};
 use crate::eval::state_memo::StateResult;
 use crate::live::ResolvedProps;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
-use std::ops::Index;
+use std::ops::{Index, IndexMut};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -63,6 +64,12 @@ impl<T> Index<usize> for Closures<T> {
 
     fn index(&self, index: usize) -> &T {
         self.slots[index].as_ref().expect("live closure handle")
+    }
+}
+
+impl<T> IndexMut<usize> for Closures<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        self.slots[index].as_mut().expect("live closure handle")
     }
 }
 
@@ -344,6 +351,9 @@ impl<'p> Machine<'p> {
         for op in &self.prog.caches {
             live.values(op.memo.borrow().value())?;
             live.values(op.rec_dom.borrow().value().into_iter().flatten())?;
+            if let super::unbuilt::ActionForm::Unbuilt(v) = &*op.action_form.borrow() {
+                live.value(v)?;
+            }
             if let Some(memo) = &op.subst {
                 for cell in &memo.0 {
                     if let Some(kept) = cell.borrow().as_ref() {
@@ -376,16 +386,19 @@ impl<'p> Machine<'p> {
         let filters = self.lazy.filters.borrow();
         while let Some(id) = live.pending.pop() {
             match id {
-                Handle::Function(id) => {
-                    let f = funs[id.0 as usize].entry();
-                    live.values(&f.sets)?;
-                    for update in &f.excepts {
-                        live.values(&update.path)?;
-                        live.value(&update.value)?;
+                Handle::Function(id) => match &funs[id.0 as usize] {
+                    LazyFunSlot::Pending(pending) => {
+                        let f = pending.entry();
+                        live.values(&f.sets)?;
+                        for update in &f.excepts {
+                            live.values(&update.path)?;
+                            live.value(&update.value)?;
+                        }
+                        live.context(&f.ctx)?;
+                        live.env(&f.env)?;
                     }
-                    live.context(&f.ctx)?;
-                    live.env(&f.env)?;
-                }
+                    LazyFunSlot::Built(v) => live.value(v)?,
+                },
                 Handle::Filter(id) => {
                     let f = &filters[id.0 as usize];
                     live.value(&f.set)?;

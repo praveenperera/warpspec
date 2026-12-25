@@ -4,13 +4,12 @@ use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, Expr, ExprKind};
 
 use crate::diagnostic::ValueSource;
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
 use crate::eval::filter::LazyFilterEntry;
-use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
-use crate::eval::members::Members;
+use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry, LazyFunSlot};
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Items, Lazy, LazySet, Value};
@@ -54,12 +53,18 @@ impl<'p> Machine<'p> {
                 .memory
                 .admit_value_growth(extra, || "lazy function closure".to_string())?;
         }
-        let id =
-            self.lazy
-                .funs
-                .borrow_mut()
-                .insert(pending, value::LazyFunId, &self.limits.memory)?;
+        let id = self.lazy.funs.borrow_mut().insert(
+            LazyFunSlot::Pending(pending),
+            value::LazyFunId,
+            &self.limits.memory,
+        )?;
         Ok(Value::LazyFun(id))
+    }
+
+    /// Clones a lazy function slot out of the arena before matching, releasing the `RefCell`
+    /// borrow before any nested evaluation, materialization, or allocation runs
+    pub(super) fn lazy_fun_slot(&self, id: value::LazyFunId) -> LazyFunSlot<'p> {
+        self.lazy.funs.borrow()[id.0 as usize].clone()
     }
 
     /// Stores a lazy filter closure in the arena and returns its opaque lazy set value
@@ -357,43 +362,21 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
-        let _g = self.enter()?;
-        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        let non_enum = match &entry.set {
-            Value::Set(_) => false,
-            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
-            _ => true,
-        };
-        if non_enum {
-            return Err(Fault::eval(format!(
-                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                entry.set
-            )));
-        }
-        let members = Members::of(&entry.set, budget)?;
-        let cx = entry.ctx.as_ctx();
-        for i in 0..members.len() {
-            budget.tick()?;
-            let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.filter_is_empty_walked(id)
+            .map_err(WalkFault::into_fault)
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
-        let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].entry();
-        if entry.sets.len() == 1 {
-            Ok(entry.sets[0].clone())
-        } else {
-            Ok(Value::Lazy(LazySet::new(Lazy::Product(entry.sets.clone()))))
+        match self.lazy_fun_slot(id) {
+            LazyFunSlot::Built(v) => v.domain(self.budget()),
+            LazyFunSlot::Pending(pending) => {
+                let entry = pending.entry();
+                if entry.sets.len() == 1 {
+                    Ok(entry.sets[0].clone())
+                } else {
+                    Ok(Value::Lazy(LazySet::new(Lazy::Product(entry.sets.clone()))))
+                }
+            }
         }
     }
 
@@ -403,8 +386,11 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
-        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        pending.materialize(|entry| {
+        let pending = match self.lazy_fun_slot(id) {
+            LazyFunSlot::Built(v) => return Ok(v),
+            LazyFunSlot::Pending(pending) => pending,
+        };
+        let built = pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -436,6 +422,8 @@ impl<'p> value::LazyEval for Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })
+        })?;
+        self.lazy.funs.borrow_mut()[id.0 as usize] = LazyFunSlot::Built(built.clone());
+        Ok(built)
     }
 }

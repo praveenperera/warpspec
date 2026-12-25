@@ -233,7 +233,7 @@ pub fn override_entries<T: Clone>(
 pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     if !crate::tlc_enumerable(v) {
         let value = crate::formats::ppr(
-            &v.to_tla_string(b)
+            &v.to_message_string(b)
                 .map_err(|f| Method::Cardinality.wrap(f))?,
         );
         return Err(Fault::module(format!(
@@ -259,12 +259,12 @@ pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
             let text = if let Value::LazyFun(id) = v {
                 let eval = b.lazy_eval()?;
                 if crate::tlc_enumerable(&eval.fun_domain(*id)?) {
-                    eval.fun_materialize(*id)?.to_tla_string(b)?
+                    eval.fun_materialize(*id)?.to_message_string(b)?
                 } else {
                     eval.fun_source(*id).unwrap_or_else(|| v.to_string())
                 }
             } else {
-                v.to_tla_string(b)?
+                v.to_message_string(b)?
             };
             Err(Method::IsFiniteSet.core(&format!(
                 "Attempted to check if the function:\n{}\nis a finite set.",

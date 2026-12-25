@@ -82,8 +82,8 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
 }
 
 /// `r`, a listing of an intersection or difference, or the set TLC holds unlisted, `lazy`, where
-/// a fold is computing one it keeps so and the listing failed. Whether the fold keeps a value
-/// turns on whether TLC meets that error, which only a later operation on the set decides
+/// TLC keeps one so and the listing failed. Whether TLC meets that error turns on whether some
+/// later operation lists the set
 fn listed_or_kept(r: R<Value>, lazy: Option<Lazy>) -> R<Value> {
     match (r, lazy) {
         (Err(Fault::MaybeEval(_)), Some(lazy)) => Ok(Value::Lazy(LazySet::new(lazy))),
@@ -807,14 +807,12 @@ impl<'p> Machine<'p> {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
                         self.check_java_operators(bi, [&op], None)?;
-                        return self.combine_bags(&values, Some(&op), cx);
+                        return self.combine_bags(&values, Some(&op), cx).map_err(in_method);
                     }
                     BagCheck::Difference | BagCheck::Subset => {
-                        return self.bag_difference(
-                            &values[0],
-                            &values[1],
-                            check == BagCheck::Subset,
-                        );
+                        return self
+                            .bag_difference(&values[0], &values[1], check == BagCheck::Subset)
+                            .map_err(in_method);
                     }
                     BagCheck::Function => {
                         if !values[0].is_fcn() {
@@ -832,12 +830,12 @@ impl<'p> Machine<'p> {
                                 "Expected a finite enumerable set",
                             ));
                         }
-                        let members = set.normalized_members(self.budget())?;
+                        let members = set.normalized_members(self.budget()).map_err(in_method)?;
                         if check == BagCheck::Union {
                             if members.len() == 1 {
                                 return Ok(members[0].clone());
                             }
-                            return self.combine_bags(&members, None, cx);
+                            return self.combine_bags(&members, None, cx).map_err(in_method);
                         }
                     }
                 }
@@ -1023,7 +1021,7 @@ impl<'p> Machine<'p> {
             BuiltinId::Append => {
                 let (s, x) = both()?;
                 let xs = seq_of(&s, "Append")?;
-                let x = x.normalized(self.budget())?;
+                let x = x.normalized(self.budget()).map_err(in_method)?;
                 let n = xs.len().saturating_add(1);
                 let appended = xs.iter().cloned().chain(std::iter::once(x));
                 Ok(Value::tuple(self.budget().items_from(n, appended)?))
@@ -1095,7 +1093,8 @@ impl<'p> Machine<'p> {
                 let mut out = Vec::new();
                 for x in xs.iter() {
                     if self
-                        .apply_closure(&test, vec![x.clone()], cx)?
+                        .apply_closure(&test, vec![x.clone()], cx)
+                        .map_err(in_method)?
                         .as_bool()
                         .map_err(|f| match f {
                             Fault::Eval(m) => Fault::Module(m),
@@ -1360,6 +1359,7 @@ impl<'p> Machine<'p> {
                 let (f, g) = (ev(0)?, ev(1)?);
                 // MethodValue wraps errors inside CombineFcn, not errors evaluating its arguments
                 warpspec_tlc_value::stdlib::override_function(&f, &g, self.budget())
+                    .map_err(in_method)
                     .inspect_err(|fault| self.raised_here(fault))
             }
             BuiltinId::Permutations => {
@@ -1370,7 +1370,7 @@ impl<'p> Machine<'p> {
                         "Permutations expects a finite set",
                     ));
                 }
-                let s = set.normalized_members(self.budget())?;
+                let s = set.normalized_members(self.budget()).map_err(in_method)?;
                 let n = s.len();
                 if n > 9 {
                     return Err(Fault::unsupported(format!(
@@ -1392,7 +1392,8 @@ impl<'p> Machine<'p> {
                     let mut j = i;
                     while j > 0
                         && self
-                            .apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?
+                            .apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)
+                            .map_err(in_method)?
                             .as_bool()
                             .map_err(|f| match f {
                                 Fault::Eval(m) => Fault::Module(m),
@@ -1407,9 +1408,8 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::ToString => {
                 let v = ev(0)?;
-                Ok(Value::Str(
-                    self.prog.interner.atom(&v.to_tla_string(self.budget())?),
-                ))
+                let text = v.to_tla_string(self.budget()).map_err(in_method)?;
+                Ok(Value::Str(self.prog.interner.atom(&text)))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
             BuiltinId::TlcEval => {
@@ -1937,8 +1937,8 @@ impl<'p> Machine<'p> {
 
     /// `S \cap T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
-        let lazy = (self.in_fold() && !is_reducible(&a) && !is_reducible(&b))
-            .then(|| Lazy::Cap(a.clone(), b.clone()));
+        let lazy =
+            (!is_reducible(&a) && !is_reducible(&b)).then(|| Lazy::Cap(a.clone(), b.clone()));
         listed_or_kept(self.list_intersect(a, b), lazy)
     }
 
@@ -1996,7 +1996,7 @@ impl<'p> Machine<'p> {
 
     /// `S \ T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
-        let lazy = (self.in_fold() && !is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
+        let lazy = (!is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
         listed_or_kept(self.list_minus(a, b), lazy)
     }
 
@@ -2245,8 +2245,18 @@ fn java_name(bi: BuiltinId) -> &'static str {
     }
 }
 
+/// An error raised while a Java override's method runs, its arguments evaluated. `MethodValue`
+/// lets the method's own `EvalException` through and raises any other error as one of its own,
+/// outside the source of every value the method read, so TLC's second pass over Init stops at it
+pub(crate) fn in_method(f: Fault) -> Fault {
+    match f {
+        Fault::Eval(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::Method(m),
+        other => other,
+    }
+}
+
 fn java_exception(bi: BuiltinId, message: &str) -> Fault {
-    Fault::eval(format!(
+    Fault::Method(format!(
         "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{message}",
         java_signature(bi)
     ))

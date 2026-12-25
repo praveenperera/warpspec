@@ -19,6 +19,7 @@ mod registers;
 mod startup;
 mod state;
 mod state_memo;
+mod unbuilt;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;

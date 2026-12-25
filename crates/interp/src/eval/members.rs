@@ -1,8 +1,9 @@
 //! The members of a set in TLC's enumeration orders, and the walks that bind them
 
 use warpspec_sema::hir::{Bind, Expr};
+use warpspec_tlc_value::tlc_enumerable;
 
-use crate::error::{Fault, R, WalkFault};
+use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Env, bind_slots, destructure_slots, push};
@@ -56,10 +57,11 @@ pub(crate) enum Members {
 /// The result of walking a set, which keeps a union's walk order apart from other faults
 pub(super) type Walked<T> = Result<T, WalkFault>;
 
-/// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup`/`Diff`
-/// leaf sets to [`value::tlc_is_empty`] so interval bounds, unreduced sets, and failed
-/// filters stay owned in one place, while checking `Cup` via `Members::walk_in` + element `0`
-/// (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`).
+/// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup` leaf sets
+/// to [`value::tlc_is_empty`] so interval bounds, intersections, differences, unreduced sets,
+/// and failed filters stay owned in one place, while checking `Cup` via `Members::walk_in` +
+/// element `0` (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`) and
+/// `Filter` through `filter_is_empty_walked` so `WalkFault::UnionOrder` is preserved.
 fn value_is_empty(
     v: &Value,
     budget: value::Budget<'_>,
@@ -102,16 +104,8 @@ fn value_is_empty(
             }
             Lazy::Filter(id) => {
                 if let Some(m) = machine {
-                    let out = m.walk_filter(*id, true)?;
-                    let Value::Set(xs) = Value::set_unsized(out, budget, false)? else {
-                        unreachable!("set_unsized returns a Set");
-                    };
-                    return Ok(xs.is_empty());
+                    return m.filter_is_empty_walked(*id);
                 }
-                return Ok(v.members_for_enum(budget)?.is_empty());
-            }
-            Lazy::Cap(..) | Lazy::Diff(..) => {
-                return Ok(v.members_for_enum(budget)?.is_empty());
             }
             _ => {}
         }
@@ -305,13 +299,20 @@ impl Members {
                     }
                     _ => {}
                 },
+                Lazy::Cap(a, b) if !value::is_unlisted(l) => {
+                    let (walked, other) = if tlc_enumerable(a) || !tlc_enumerable(b) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    return Self::walk_kept(walked, other, true, budget, machine);
+                }
+                Lazy::Diff(a, b) if !value::is_unlisted(l) => {
+                    return Self::walk_kept(a, b, false, budget, machine);
+                }
                 Lazy::Filter(id) => {
                     if let Some(m) = machine {
-                        let out = m.walk_filter(*id, true)?;
-                        let Value::Set(xs) = Value::set_unsized(out, budget, false)? else {
-                            unreachable!("set_unsized returns a Set");
-                        };
-                        return Ok(Self::Listed(xs));
+                        return m.filter_members(*id);
                     }
                 }
                 Lazy::FailedFilter(_, passed, err) => {
@@ -324,6 +325,64 @@ impl Members {
             }
         }
         Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// Walks `walked` in TLC's `elements()` order, keeping each member whose membership in
+    /// `other` matches `within` (`true` for `\cap`, `false` for `\`), stopping at the first
+    /// TLC error so callers (`x' \in S`, `x \in S`, or a lazy filter) see every prefix element
+    /// TLC yields before that error
+    fn walk_kept(
+        walked: &Value,
+        other: &Value,
+        within: bool,
+        budget: value::Budget<'_>,
+        machine: Option<&Machine<'_>>,
+    ) -> Walked<Self> {
+        let ms = Self::walk_in(walked, budget, false, machine)?;
+        let mut passed = Vec::new();
+        for i in 0..ms.len() {
+            budget.tick()?;
+            let x = match ms.get(i, budget) {
+                Ok(x) => x,
+                Err(f) => match TlcError::of(&f) {
+                    Some(err) => {
+                        return Ok(Self::PrefixFault(value::FilterPrefix::new(
+                            budget.items(passed)?,
+                            err,
+                        )));
+                    }
+                    None => return Err(f.into()),
+                },
+            };
+            match value::member(&x, other, budget).map_err(Fault::demote_module) {
+                Ok(inside) if inside == within => {
+                    if passed.len() as u64 >= value::LIST_LIMIT {
+                        return Err(Fault::unsupported(format!(
+                            "listing a set of more than {} members, more than the interpreter lists",
+                            value::LIST_LIMIT
+                        ))
+                        .into());
+                    }
+                    budget.push(&mut passed, x)?;
+                }
+                Ok(_) => {}
+                Err(f) => match TlcError::of(&f) {
+                    Some(err) => {
+                        return Ok(Self::PrefixFault(value::FilterPrefix::new(
+                            budget.items(passed)?,
+                            err,
+                        )));
+                    }
+                    None => return Err(f.into()),
+                },
+            }
+        }
+        let items = budget.items(passed)?;
+        Ok(if ms.sorted() {
+            Self::Listed(items)
+        } else {
+            Self::Walk(items)
+        })
     }
 
     /// SetOfTuplesValue.elements catches errors opening the factors, including
@@ -618,7 +677,7 @@ impl<'p> Machine<'p> {
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                _ => self.eval(&b.set, env, cx)?,
+                _ => self.beside_target(|| self.eval(&b.set, env, cx))?,
             };
             sets.push(s);
         }

@@ -513,7 +513,7 @@ impl Value {
 
 /// Construct a module exception only after TLC has printed the offending argument
 pub fn module_argument(op: &str, expected: &str, value: &Value, b: Budget<'_>) -> Fault {
-    match value.to_tla_string(b) {
+    match value.to_message_string(b) {
         Ok(s) => Fault::module(format!(
             "Applying {op} to the following value,\nwhich is not {expected}:\n{}",
             crate::formats::ppr(&s)
