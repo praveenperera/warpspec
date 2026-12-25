@@ -21,7 +21,7 @@ use warpspec_sema::hir::{
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
-use super::env::{Bound, Callable, Env, Named, NamedKey, Scoped, Source, lookup};
+use super::env::{Bound, Callable, Env, LookupCtx, Named, NamedKey, Scoped, Source, lookup};
 use super::sets::member_frames;
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
@@ -60,6 +60,23 @@ pub(super) enum Demand {
     /// A Boolean invariant, where a non-boolean result declines or traps because the packed
     /// invariant error bit cannot claim `NotBoolean` during replay
     Invariant,
+}
+
+impl Demand {
+    /// Whether a value already evaluated on a dominating path under `self` (yielding `val`)
+    /// satisfies a later use with demand `needed`
+    pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
+        match (self, needed) {
+            // assignment streams inspect set syntax rather than reusing a cached value
+            (Self::Assignment, _) | (_, Self::Assignment) => false,
+            // a dominating evaluation already produced the value and raised any errors
+            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            // once proven boolean on every reachable path, caller diagnostic text cannot fire
+            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
+                self == needed || sorts::of(val) == Sort::Bool
+            }
+        }
+    }
 }
 
 /// How an arm of a conditional ended: the statements it wrote and the value it yields, or the
@@ -365,11 +382,14 @@ impl<'a> Spec<'a> {
         if let Bound::Val(v) = b {
             return self.demand(v, d, None);
         }
-        let key = match (d, at.as_ref().and_then(|f| f.id)) {
+        let cache_frame = match (d, at.as_ref().and_then(|f| f.id)) {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment, _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(NamedKey {
+            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
+        };
+        if let Some(frame) = cache_frame {
+            let ctx = LookupCtx {
                 frame,
                 idx: slot.idx,
                 mode: st.mode,
@@ -377,35 +397,51 @@ impl<'a> Spec<'a> {
                 raising: self.raising,
                 stage: self.stage,
                 phase: self.phase,
-                searching: self.searching,
                 changing: self.changing,
-                unlisted: self.unlisted,
-                primed: st.primed.clone(),
-            }),
-        };
-        if let Some(key) = &key
-            && let Some(v) = (self.names.iter().rev().flatten())
-                .find(|n| n.key == *key)
+                st,
+            };
+            if let Some(v) = (self.names.iter().rev().flatten())
+                .find(|n| n.matches(&ctx))
                 .map(|n| n.value.clone())
-        {
-            return Ok(v);
+            {
+                return Ok(v);
+            }
         }
-        let v = match b {
+        let (v, dep_expr, dep_env) = match b {
             Bound::Val(_) => unreachable!("handled above"),
-            Bound::Lazy(scoped) => self.value_by(scoped.expr, &scoped.env, st, d)?,
+            Bound::Lazy(scoped) => {
+                let v = self.value_by(scoped.expr, &scoped.env, st, d)?;
+                (v, scoped.expr, scoped.env)
+            }
             Bound::Let(def) if def.params.is_empty() => {
                 self.no_let_effects(def)?;
-                self.unfold(|s| s.value_by(&def.body, &at, st, d))?
+                let v = self.unfold(|s| s.value_by(&def.body, &at, st, d))?;
+                (v, &def.body, at)
             }
             Bound::Let(_) | Bound::Op(_) => return unsupported("an operator used as a value"),
         };
-        // the name stands for one value on the rest of this path under this exact context,
-        // whose errors are raised by now
-        if let (Some(key), Some(scope)) = (key, self.names.last_mut()) {
-            scope.push(Named {
-                key,
-                value: v.clone(),
-            });
+        // the name stands for one value on the rest of this path wherever its context and any
+        // primed variables it can read still match
+        if let Some(frame) = cache_frame
+            && !self.names.is_empty()
+        {
+            let primed = self.primed_deps(dep_expr, &dep_env, st);
+            let key = NamedKey {
+                frame,
+                idx: slot.idx,
+                mode: st.mode,
+                demand: d,
+                raising: self.raising,
+                stage: self.stage,
+                phase: self.phase,
+                primed,
+            };
+            if let Some(scope) = self.names.last_mut() {
+                scope.push(Named {
+                    key,
+                    value: v.clone(),
+                });
+            }
         }
         Ok(v)
     }

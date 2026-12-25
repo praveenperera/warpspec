@@ -448,6 +448,23 @@ impl Raising {
             Self::Fingerprint => Self::Fingerprint,
         }
     }
+
+    /// Whether a value already evaluated on a dominating path under `self` satisfies a later
+    /// use under `needed`: exact raising modes match, and an outer evaluation that already
+    /// raised real faults (`Own` or `Fingerprint`) satisfies inner weakened contexts (`Entry`
+    /// or `Unordered`) without leaking weakened traps outward
+    pub(super) fn satisfies(self, needed: Self) -> bool {
+        match (self, needed) {
+            (Self::Own, Self::Own | Self::Entry | Self::Unordered)
+            | (Self::Fingerprint, Self::Fingerprint | Self::Entry | Self::Unordered)
+            | (Self::Entry, Self::Entry)
+            | (Self::Unordered, Self::Unordered) => true,
+            (Self::Own, Self::Fingerprint)
+            | (Self::Fingerprint, Self::Own)
+            | (Self::Entry, Self::Own | Self::Fingerprint | Self::Unordered)
+            | (Self::Unordered, Self::Own | Self::Fingerprint | Self::Entry) => false,
+        }
+    }
 }
 
 impl St {

@@ -1954,6 +1954,22 @@ Inv ==
     )
     .compiles(End::Pass, (2, 4, 1));
 
+    // LET evaluated across Mode::Next and Mode::Primed in the same scope must not alias
+    // `cur` with `cur'` (reusing the Mode::Next value would set y' = 2 and violate Inv)
+    case(
+        "LetNextAndPrimedModeDistinct",
+        r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next ==
+    LET cur == x
+    IN /\ x' = 1 - x
+       /\ y' = IF cur = 0 /\ cur' = 1 THEN 1 ELSE 2
+Inv == (x = 1 => y = 1) /\ (x = 0 => y \in {0, 2})"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+
     // LET evaluated across Raising::Own and Raising::Entry and Mode::Next / Mode::Primed
     case(
         "LetAcrossRaisingAndMode",
@@ -1971,6 +1987,38 @@ Inv ==
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
     .compiles(invariant_error("Inv"), (2, 2, 2));
+
+    // Unprimed LET reused across 16 primed assignments alongside a sibling primed LET in the
+    // same LET group must compile cleanly and keep exact parity with TLC
+    case(
+        "UnprimedLetSixteenAssignsParity",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES s, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, chk
+Init ==
+    /\ s \in SUBSET (1..3)
+    /\ v0 = 0 /\ v1 = 0 /\ v2 = 0 /\ v3 = 0
+    /\ v4 = 0 /\ v5 = 0 /\ v6 = 0 /\ v7 = 0
+    /\ v8 = 0 /\ v9 = 0 /\ v10 = 0 /\ v11 = 0
+    /\ v12 = 0 /\ v13 = 0 /\ v14 = 0 /\ v15 = 0
+    /\ chk = 0
+Next ==
+    LET m == Cardinality({k \in s : k % 2 = 1})
+           + Cardinality({k \in s : k >= 2})
+           + Cardinality(s)
+        ok == m <= 10
+        after_v0 == v0' + 1
+    IN /\ ok
+       /\ s' = s
+       /\ v0' = IF ok THEN m ELSE 0
+       /\ v1' = m /\ v2' = m /\ v3' = m
+       /\ v4' = m /\ v5' = m /\ v6' = m /\ v7' = m
+       /\ v8' = m /\ v9' = m /\ v10' = m /\ v11' = m
+       /\ v12' = m /\ v13' = m /\ v14' = m /\ v15' = m
+       /\ chk' = after_v0
+Inv == v0 = v15 /\ (v0 = 0 \/ chk = v0 + 1)"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (16, 24, 2));
 
     // Raising::Entry before Raising::Own on the same LET in one scope
     case(

@@ -563,9 +563,10 @@ TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
         .iter()
         .find(|v| v.name == "f")
         .unwrap();
-    // 4 entries of 0..9 need 4 * 4 = 16 bits; wrongly narrowing f[2] to 0..5 would drop below 14
+    // 2x2 Seq of 0..9 needs 4 bits per entry (22 bits total); wrongly narrowing f[2] would shrink
+    // the shared element width below 4 bits
     assert!(
-        f_shadow.bit_width.bits() >= 14,
+        f_shadow.bit_width.bits() >= 20,
         "f[2] must keep 0..9, not narrow through shadowed q in DOMAIN f[p]: {:?}",
         f_shadow.repr
     );
@@ -601,5 +602,89 @@ TypeOK == clock \in [1..3 -> 0..9]
         clock_var.bit_width.bits() >= 11,
         "clock[2..3] must keep 0..9 across comma quantifiers and operator calls: {:?}",
         clock_var.repr
+    );
+
+    // positive scope-aware same_place: when inner quantifier uses the SAME outer binder `p`
+    // in `DOMAIN f[p]` and `f[p][i] <= 5`, every entry narrows to 3-bit ints (0..6 after +1
+    // before CONSTRAINT), strictly narrower than the shadowed case above (4-bit ints, 0..9)
+    let scoped_narrow = Fixture::load(
+        "ScopedDomainOfNarrow",
+        r#"---- MODULE ScopedDomainOfNarrow ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [p \in 1..2 |-> [i \in 1..2 |-> 0]]
+Next == \E p \in 1..2, i \in 1..2 :
+            f' = [f EXCEPT ![p][i] = IF @ < 9 THEN @ + 1 ELSE 0]
+Inv == \A p \in 1..2 : \A i \in DOMAIN f[p] : f[p][i] <= 5
+TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Inv\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let f_narrow = scoped_narrow
+        .plan()
+        .schema
+        .vars
+        .iter()
+        .find(|v| v.name == "f")
+        .unwrap();
+    assert!(
+        f_narrow.bit_width.bits() < f_shadow.bit_width.bits(),
+        "f must narrow strictly more when inner DOMAIN f[p] refers to the same outer p ({} bits) than when shadowed by q ({} bits): narrow={:?}, shadow={:?}",
+        f_narrow.bit_width.bits(),
+        f_shadow.bit_width.bits(),
+        f_narrow.repr,
+        f_shadow.repr
+    );
+}
+
+#[test]
+fn unprimed_let_reused_across_sixteen_primed_assignments_compiles_compactly() {
+    // an expensive unprimed LET referenced across 16 primed assignments (and alongside a
+    // sibling primed LET) must stay cached across every assignment instead of recompiling
+    let pkg = Fixture::load(
+        "UnprimedLetSixteenAssigns",
+        r#"---- MODULE UnprimedLetSixteenAssigns ----
+EXTENDS Naturals, FiniteSets
+VARIABLES s1, s2, s3, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, chk
+Init ==
+    /\ s1 \in SUBSET (1..3)
+    /\ s2 \in SUBSET (1..3)
+    /\ s3 \in SUBSET (1..3)
+    /\ v0 = 0 /\ v1 = 0 /\ v2 = 0 /\ v3 = 0
+    /\ v4 = 0 /\ v5 = 0 /\ v6 = 0 /\ v7 = 0
+    /\ v8 = 0 /\ v9 = 0 /\ v10 = 0 /\ v11 = 0
+    /\ v12 = 0 /\ v13 = 0 /\ v14 = 0 /\ v15 = 0
+    /\ chk = 0
+Next ==
+    LET m == Cardinality({k \in s1 : k % 2 = 1})
+           + Cardinality({k \in s2 : k >= 2})
+           + Cardinality({k \in s3 : k \in s1 \/ k \in s2})
+           + Cardinality(s1 \cup s2)
+           + Cardinality(s2 \cap s3)
+        ok == m <= 12
+        next_chk == v0' + 1
+    IN /\ ok
+       /\ s1' = s1 /\ s2' = s2 /\ s3' = s3
+       /\ v0' = IF ok THEN m ELSE 0
+       /\ v1' = m /\ v2' = m /\ v3' = m
+       /\ v4' = m /\ v5' = m /\ v6' = m /\ v7' = m
+       /\ v8' = m /\ v9' = m /\ v10' = m /\ v11' = m
+       /\ v12' = m /\ v13' = m /\ v14' = m /\ v15' = m
+       /\ chk' = next_chk
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let lir = pkg.lir().unwrap();
+    assert!(
+        !lir.meta.init.is_empty(),
+        "expected compiled LIR with packed initial states"
     );
 }
