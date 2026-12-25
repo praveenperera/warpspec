@@ -213,7 +213,7 @@ fn an_unscoped_override_misses_a_local_instance_of_naturals() {
     .expect("checks");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(counts(&r), (1, 2, 1));
-    assert_eq!(r.prints, vec![vec!["<<FALSE, TRUE>>".to_string()]]);
+    assert_eq!(r.prints.values(), vec![vec!["<<FALSE, TRUE>>".to_string()]]);
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn an_unscoped_override_misses_a_local_copy_of_naturals_too() {
     .expect("checks");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(counts(&r), (1, 2, 1));
-    assert_eq!(r.prints, vec![vec!["<<FALSE, TRUE>>".to_string()]]);
+    assert_eq!(r.prints.values(), vec![vec!["<<FALSE, TRUE>>".to_string()]]);
 }
 
 #[test]
@@ -255,7 +255,10 @@ fn an_unscoped_override_reaches_naturals_extended_by_another_module() {
             invariant: "Inv".into()
         }
     );
-    assert_eq!(r.prints, vec![vec!["<<FALSE, FALSE>>".to_string()]]);
+    assert_eq!(
+        r.prints.values(),
+        vec![vec!["<<FALSE, FALSE>>".to_string()]]
+    );
 }
 
 #[test]
@@ -280,7 +283,10 @@ fn a_scoped_override_reaches_the_local_instance_it_names() {
             invariant: "Inv".into()
         }
     );
-    assert_eq!(r.prints, vec![vec!["<<FALSE, FALSE>>".to_string()]]);
+    assert_eq!(
+        r.prints.values(),
+        vec![vec!["<<FALSE, FALSE>>".to_string()]]
+    );
 }
 
 #[test]
@@ -297,7 +303,7 @@ fn without_an_override_every_module_reads_the_builtin_nat() {
     .expect("checks");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(counts(&r), (1, 2, 1));
-    assert_eq!(r.prints, vec![vec!["<<TRUE, TRUE>>".to_string()]]);
+    assert_eq!(r.prints.values(), vec![vec!["<<TRUE, TRUE>>".to_string()]]);
 }
 
 #[test]
@@ -626,7 +632,7 @@ ASSUME PrintT(<<Ballot, V!Ballot, V!Bs>>)
             .unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
         assert_eq!(r.verdict, Verdict::Passed, "{name}");
         assert_eq!(counts(&r), (1, 2, 1), "{name}");
-        assert_eq!(r.prints, vec![vec![want.to_string()]], "{name}");
+        assert_eq!(r.prints.values(), vec![vec![want.to_string()]], "{name}");
     }
 }
 

@@ -156,7 +156,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let placed = |message| {
             if let Some(diagnostic) = caught {
                 let fault = diagnostic.fault.clone();
-                self.m.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
+                self.m.output.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
                 if rebuilt { fault } else { message }
             } else {
                 message

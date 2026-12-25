@@ -229,7 +229,7 @@ fn lazy_subset_and_funset_membership_and_filtered_iteration() {
     .expect("Model_1 checks");
     assert_eq!(m1.verdict, Verdict::Passed);
     assert_eq!(
-        m1.prints,
+        m1.prints.values(),
         vec![vec!["<<\"$!@$!@$!@$!@$!\", <<242, 121>>>>"]]
     );
 
@@ -319,7 +319,12 @@ Next == x' = x
     )
     .expect("BagsOverrides checks");
     assert_eq!(r.verdict, Verdict::Passed);
-    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    let prints: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|p| p.join("  "))
+        .collect();
     assert_eq!(
         prints,
         vec![
@@ -376,7 +381,12 @@ Inv == PrintT(<<"InvTrace", x, Trace>>)
         (r.stats.distinct, r.stats.generated, r.stats.depth),
         (3, 3, 3)
     );
-    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    let prints: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|p| p.join("  "))
+        .collect();
     assert_eq!(
         prints,
         vec![
@@ -452,7 +462,12 @@ Next == x' = x
     let _ = std::fs::remove_dir_all(&io_dir);
     assert_eq!(r.verdict, Verdict::Passed);
     assert!(r.changed_world);
-    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    let prints: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|p| p.join("  "))
+        .collect();
     assert_eq!(
         prints,
         vec![
@@ -1027,7 +1042,12 @@ Next == x' = x
     )
     .expect("GetAndSetOrder checks");
     assert_eq!(r.verdict, Verdict::Passed);
-    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    let prints: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|p| p.join("  "))
+        .collect();
     assert_eq!(prints, vec!["10", "11"]);
 
     // AssertError rejects computed (non-literal) error string before evaluating exp
@@ -2428,7 +2448,12 @@ Next == x' = x
     .expect("IsInj checks");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
-    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    let prints: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|p| p.join("  "))
+        .collect();
     assert_eq!(
         prints,
         vec![

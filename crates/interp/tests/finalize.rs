@@ -8,8 +8,8 @@ use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{CheckKind, Disposition, OutputEvent, ResolutionFailure};
 use warpspec_interp::{
     CheckError, FinalReport, InitTotals, InvariantErrorAt, Limits, Options, PostconditionHeld,
-    PostconditionOutcome, Postconditions, Recorded, RunConfig, StartupOutcome, Stop, Verdict,
-    startup,
+    PostconditionOutcome, Postconditions, PrintPhase, Recorded, RunConfig, StartupOutcome, Stop,
+    Verdict, startup,
 };
 use warpspec_value::{ArithmeticFault, TlcError};
 
@@ -81,26 +81,8 @@ fn rows(r: &FinalReport) -> Vec<&str> {
 
 /// Each print as TLC writes it on one line: the search's, then the finalizers'
 fn prints(r: &FinalReport) -> Vec<String> {
-    let finalized = r
-        .finalized
-        .transcript
-        .events()
-        .iter()
-        .filter_map(|e| match e {
-            OutputEvent::Print(p) => Some(p),
-            OutputEvent::Header
-            | OutputEvent::Behavior
-            | OutputEvent::Row
-            | OutputEvent::Interrupted
-            | OutputEvent::Checking
-            | OutputEvent::Checked => None,
-        });
-    r.report
-        .prints
-        .iter()
-        .chain(finalized)
-        .map(|p| p.join("  "))
-        .collect()
+    let printed = r.report.prints.values();
+    printed.into_iter().map(|p| p.join("  ")).collect()
 }
 
 /// The finalizers' transcript, a print as `P:` and its line, a row as `Row`
@@ -110,7 +92,10 @@ fn transcript(r: &FinalReport) -> Vec<String> {
         .events()
         .iter()
         .map(|e| match e {
-            OutputEvent::Print(p) => format!("P:{}", p.join("  ")),
+            OutputEvent::Print(at) => {
+                let print = r.report.prints.get(*at).expect("a print of the log");
+                format!("P:{}", print.values.join("  "))
+            }
             OutputEvent::Header => "Header".into(),
             OutputEvent::Behavior => "Behavior".into(),
             OutputEvent::Row => "Row".into(),
@@ -303,8 +288,17 @@ fn the_witness_pass_evaluates_the_alias_again_after_the_display() {
             "Checked"
         ]
     );
-    // and the run's own prints hold only the search's
-    assert!(r.report.prints.is_empty());
+    // the search itself printed nothing
+    let phases = [
+        PrintPhase::Initial,
+        PrintPhase::Search,
+        PrintPhase::Recovery,
+        PrintPhase::Checks,
+    ];
+    assert_eq!(
+        phases.map(|phase| r.report.prints.in_phase(phase).len()),
+        [0, 0, 4, 1]
+    );
     assert_eq!(rows(&r), ["n = 0", "n = 1"]);
 }
 
@@ -417,24 +411,8 @@ fn tlc_spec(spec: &str, cfg: &str, workers: u32) -> Result<warpspec_interp::Repo
 
 /// What PrintT printed, one value a line: the search's, then the finalizers'
 fn printed(r: &warpspec_interp::Report) -> Vec<&str> {
-    let finalized = r
-        .finalized
-        .iter()
-        .flat_map(|f| f.transcript.events())
-        .filter_map(|e| match e {
-            OutputEvent::Print(p) => Some(p),
-            OutputEvent::Header
-            | OutputEvent::Behavior
-            | OutputEvent::Row
-            | OutputEvent::Interrupted
-            | OutputEvent::Checking
-            | OutputEvent::Checked => None,
-        });
-    r.prints
-        .iter()
-        .chain(finalized)
-        .map(|p| p[0].as_str())
-        .collect()
+    let printed = r.prints.entries().iter();
+    printed.map(|p| p.values[0].as_str()).collect()
 }
 
 /// `TLCGet("all:named")` in a POSTCONDITION gives each named register a tuple of its value on

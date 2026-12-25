@@ -21,8 +21,8 @@ use warpspec_abi::trace_recovery::{
 };
 
 use crate::action::Label;
+use crate::check::{PrintAt, PrintPhase};
 use crate::error::{Fault, R, TlcError};
-use crate::eval::Effects;
 use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
 use crate::list::List;
 use crate::value::Value;
@@ -42,7 +42,7 @@ pub(super) type Step = (List<Value>, Option<Label>, bool, Option<Value>);
 type PartialStep = (Rc<[Option<Value>]>, Option<Label>, bool);
 
 pub(super) struct CompletedDisplay {
-    pub(super) before: usize,
+    pub(super) before: PrintAt,
     pub(super) finalized: Finalized,
     pub(super) labels: BTreeMap<usize, Label>,
 }
@@ -103,7 +103,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let f = self.finalizing.as_ref()?;
         let done = f.done.take()?;
         f.interrupted.set(None);
-        let (display, stopped) = done.finalized.continued(self.m, done.before);
+        let (display, stopped) = done.finalized.continued(done.before);
         // the checks of the failure the search stops at end the run
         *f.done.borrow_mut() = stopped.map(|finalized| CompletedDisplay {
             before: display.before,
@@ -116,6 +116,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// TLC's recovery of the trace to the failure `from`, made before the call-stack replay reads
     /// the worker's registers
     pub(super) fn recover(&self, from: RecoverFrom<'_>) -> R<RecoveredTrace> {
+        // the finalizers name the recovery's prints among the rows of the trace they show;
+        // without finalizers, a stopping failure's recovery stands in Recovery while a
+        // continued violation's recovery stays in the phase where it ran
+        let prints = &self.m.output.prints;
+        let phase = match (&from, &self.finalizing) {
+            (RecoverFrom::Replayed(_), _) => PrintPhase::Replay,
+            (RecoverFrom::Verified(_), None) => PrintPhase::Recovery,
+            (RecoverFrom::Continued(..), None)
+            | (RecoverFrom::Verified(_) | RecoverFrom::Continued(..), Some(_)) => prints.phase(),
+        };
+        prints.within(phase, || self.recover_from(from))
+    }
+
+    fn recover_from(&self, from: RecoverFrom<'_>) -> R<RecoveredTrace> {
         match from {
             RecoverFrom::Verified(f) => {
                 let deadlock = match &**f {
@@ -134,10 +148,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 // the ALIAS prints with a continued violation's trace, before the rest of the
                 // claim is checked. A claim that fails later drops the report with the prints
-                let was = self.m.effects.replace(Effects::Run);
-                let recovered = recover();
-                self.m.effects.set(was);
-                recovered
+                let _run = self.m.run_effects();
+                recover()
             }
         }
     }
@@ -326,10 +338,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             display: tr::TraceDisplayPolicy::Full,
         });
         let m = self.m;
-        let level = m.level.get();
-        let next_level = m.next_level.get();
-        let writes = m.reg_writes.get();
-        let prints = m.prints.borrow().len();
+        let level = m.search.level.get();
+        let next_level = m.search.next_level.get();
+        let writes = m.registers.writes.get();
+        let prints = m.output.prints.next();
         // each pass fails on the same step, so the last error raised is TLC's
         let notes = RefCell::new(RecoveryNotes::default());
         let pass = |counterexample, printer: Option<&mut Printer<'_, '_>>| {
@@ -341,8 +353,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 printer,
                 &mut notes.borrow_mut(),
             );
-            m.level.set(level);
-            m.next_level.set(next_level);
+            m.search.level.set(level);
+            m.search.next_level.set(next_level);
             result
         };
         let counts = self.stop_counts();
@@ -378,8 +390,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
             RecoveryPasses::Twice(_) => display_pass()?.0,
         };
-        let effects = if writes + made.1 == m.reg_writes.get()
-            && prints + made.0 == m.prints.borrow().len()
+        let effects = if writes + made.1 == m.registers.writes.get()
+            && prints.index() + made.0 == m.output.prints.len()
         {
             tr::EffectEvidence::NoEffects
         } else {

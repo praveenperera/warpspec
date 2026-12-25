@@ -182,7 +182,7 @@ pub(crate) fn run_started<'a>(
     // every entry to matching comes through here, so what it cannot answer is refused here
     refusal(m.prog)?;
     let r = walk(m, started, opts, Instant::now());
-    if let Some(why) = m.memory.stopped() {
+    if let Some(why) = m.limits.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));
     }
     r.map_err(|e| match e {
@@ -201,7 +201,7 @@ fn walk<'a>(
     start: Instant,
 ) -> Result<Json, ConformStop> {
     let prog = m.prog;
-    let gate = Some(m.memory.as_ref());
+    let gate = Some(m.limits.memory.as_ref());
     let Started {
         init: init_expr,
         props,
@@ -294,7 +294,7 @@ fn walk<'a>(
     let mut limit_stop: Option<String> = None;
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
-    m.level.set(0);
+    m.search.level.set(0);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, known: &Known| {
             let Some(vals) = prepare(t, known, None, 1)? else {
@@ -573,7 +573,7 @@ fn walk<'a>(
                 let src = sources[from].entry.state.clone();
                 let level = sources[from].entry.level;
                 buf.fill(None);
-                m.level.set(level);
+                m.search.level.set(level);
                 let mut limit = None;
                 let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
                     explored = explored

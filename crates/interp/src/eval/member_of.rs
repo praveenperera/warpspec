@@ -1,0 +1,274 @@
+//! Membership tests, which read a set as TLC holds it, and UNCHANGED
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
+
+use crate::error::{Fault, R};
+use crate::eval::Machine;
+use crate::eval::context::Ctx;
+use crate::eval::env::{Binding, Env, Frame, LetFrom, lookup};
+use crate::eval::memo::Memo;
+use crate::eval::op_cache::Fold;
+use crate::value::{self, Value};
+
+/// A set enumeration a membership test reads as TLC holds it
+enum Written<'p, 'e> {
+    /// A definition or argument shares the set's current normalization state
+    Kept(Value),
+    /// The members to evaluate, where, and what keeps the set once it is built
+    Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e, 'p>>),
+}
+
+/// What keeps a set enumeration's value once it is built
+enum Keep<'e, 'p> {
+    /// A global definition's kept value, which TLC sorts as it pre-evaluates it
+    Global(&'e RefCell<Fold<Value>>),
+    /// A LET definition's kept value, which TLC keeps unsorted
+    Let(&'e Memo<'p>),
+}
+
+impl<'p> Machine<'p> {
+    /// Whether `x` is a member of the set `set` evaluates to. TLC tests a set it has just
+    /// enumerated, which it has not sorted, member by member in the order written, so it
+    /// compares `x` with each member until one equals it and fails only on a member it
+    /// reaches that it cannot compare, where sorting the set would fail before any. A set
+    /// enumeration named by a LET definition is one TLC has not sorted either, and so is one
+    /// named by a definition of no arguments that TLC pre-evaluates only when it can sort it
+    /// (`SpecProcessor.evalConstantDefn`'s `deepNormalize`), evaluating it again at each use
+    /// otherwise
+    pub(super) fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        if let ExprKind::Call(id, _) = &set.kind {
+            self.settle(*id)?;
+        }
+        if let Some(filter) = self.fresh_filter(set, env, cx) {
+            return filter.member(self, x);
+        }
+        let budget = self.budget();
+        // TLC keeps `A \ B` (when `A` is not Reducible), `A \cap B` (when neither is
+        // Reducible), and `UNION S` (when `S` is not a set enumeration of set enumerations)
+        // lazy, testing membership directly against their operands without materializing
+        // potentially millions of elements.
+        match &set.kind {
+            ExprKind::Builtin(BuiltinId::SetMinus, args) if args.len() == 2 => {
+                let a = self.eval(&args[0], env, cx)?;
+                let b = self.eval(&args[1], env, cx)?;
+                if !value::is_reducible(&a) {
+                    let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
+                    return Ok(in_a && !value::member(x, &b, budget).map_err(Fault::demote_module)?);
+                }
+                let s = self.builtin_set_minus_vals(a, b)?;
+                return value::member(x, &s, budget);
+            }
+            ExprKind::Builtin(BuiltinId::Intersect, args) if args.len() == 2 => {
+                let a = self.eval(&args[0], env, cx)?;
+                let b = self.eval(&args[1], env, cx)?;
+                if !value::is_reducible(&a) && !value::is_reducible(&b) {
+                    let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
+                    return Ok(in_a && value::member(x, &b, budget).map_err(Fault::demote_module)?);
+                }
+                let s = self.builtin_intersect_vals(a, b)?;
+                return value::member(x, &s, budget);
+            }
+            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
+                let s = self.eval(&args[0], env, cx)?;
+                let u = self.builtin_big_union_val(s)?;
+                return value::member(x, &u, budget);
+            }
+            _ => {}
+        }
+        let Some(written) = self.written_set(set, env, cx, budget) else {
+            let s = self.eval(set, env, cx)?;
+            return value::member(x, &s, budget).inspect_err(|f| {
+                // these native operators supply values without a source in TLC's diagnostic pass
+                if matches!(
+                    set.kind,
+                    ExprKind::Builtin(
+                        BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
+                        _
+                    )
+                ) {
+                    self.raised_here_formatting(&[x], f);
+                } else {
+                    self.raised_on_with(&s, &[x], f);
+                }
+            });
+        };
+        let (xs, xenv, xcx, keeps) = match written {
+            Written::Kept(v) => return value::member(x, &v, budget),
+            Written::Members(xs, xenv, xcx, keeps) => (xs, xenv, xcx, keeps),
+        };
+        // an effect that ran evaluating a set TLC keeps, but which is kept here only once it
+        // sorts, would run again at the next use
+        let before = keeps.is_some().then(|| {
+            (
+                self.output.prints.len(),
+                self.registers.values.borrow().clone(),
+            )
+        });
+        let ran = |m: &Self| {
+            before.as_ref().is_some_and(|(p, r)| {
+                m.output.prints.len() != *p || *m.registers.values.borrow() != *r
+            })
+        };
+        let members = xs
+            .iter()
+            .map(|e| self.eval(e, &xenv, &xcx))
+            .collect::<R<Vec<_>>>()?;
+        if let Some(keep) = keeps {
+            let built = match keep {
+                Keep::Global(_) => Value::set_unsized(members.clone(), budget, false),
+                Keep::Let(_) => Value::enumeration(members.clone(), budget),
+            };
+            match built {
+                Ok(v) => {
+                    let sorted = matches!(keep, Keep::Global(_));
+                    match keep {
+                        Keep::Global(memo) => {
+                            self.clear_sources(&v)?;
+                            *memo.borrow_mut() = Fold::Folded(v.clone());
+                        }
+                        Keep::Let(memo) => memo.put(&xcx, &v),
+                    }
+                    if sorted {
+                        return value::member(x, &v, budget);
+                    }
+                }
+                Err(Fault::MaybeEval(why)) if ran(self) => return Err(Fault::MaybeEval(why)),
+                // TLC leaves the set unsorted and tests it as written
+                Err(Fault::MaybeEval(_)) => {}
+                Err(f) => return Err(f),
+            }
+        }
+        // the set was built here, which TLC's replay of Init builds with its source
+        Self::scan(x, members.iter(), budget).map_err(Fault::sourced)
+    }
+
+    /// Whether `x` equals a member of `members`, compared in their order as TLC's unsorted
+    /// `ValueVec.search` compares them, each member asked to equal `x`
+    pub(super) fn scan<'v>(
+        x: &Value,
+        members: impl Iterator<Item = &'v Value>,
+        budget: value::Budget<'_>,
+    ) -> R<bool> {
+        for m in members {
+            if value::eq(m, x, budget).map_err(Fault::wrapped)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `set` when it is a set enumeration TLC may hold unsorted: written there, or named by a
+    /// global definition or a LET definition of no arguments whose body is one
+    fn written_set<'e>(
+        &'e self,
+        set: &'p Expr,
+        env: &'e Env<'p>,
+        cx: &Ctx<'e>,
+        budget: value::Budget<'_>,
+    ) -> Option<Written<'p, 'e>> {
+        match &set.kind {
+            ExprKind::SetEnum(xs) => Some(Written::Members(xs, env.clone(), *cx, None)),
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.hir.ops[*id];
+                let cache = self.prog.cache(*id);
+                let ExprKind::SetEnum(xs) = &op.body.kind else {
+                    return None;
+                };
+                if !op.params.is_empty() {
+                    return None;
+                }
+                if !self.may_keep(*id) {
+                    return Some(Written::Members(xs, None, *cx, None));
+                }
+                if let Some(v) = cache.memo.borrow().value() {
+                    return Some(Written::Kept(v.clone()));
+                }
+                Some(Written::Members(
+                    xs,
+                    None,
+                    Ctx::CONSTANT,
+                    Some(Keep::Global(&cache.memo)),
+                ))
+            }
+            ExprKind::Local(s) => match lookup(env, *s) {
+                // an argument TLC passes as a `LazyValue`, which keeps the set as enumerated
+                (
+                    Binding::Arg(
+                        Expr {
+                            kind: ExprKind::SetEnum(xs),
+                            ..
+                        },
+                        aenv,
+                        memo,
+                    ),
+                    _,
+                ) => {
+                    if let Some(v) = memo.get(cx, budget) {
+                        return Some(Written::Kept(v));
+                    }
+                    Some(Written::Members(
+                        xs,
+                        aenv.clone(),
+                        *cx,
+                        Some(Keep::Let(memo)),
+                    ))
+                }
+                (
+                    Binding::Thunk(
+                        Expr {
+                            kind: ExprKind::SetEnum(xs),
+                            ..
+                        },
+                        aenv,
+                    ),
+                    _,
+                ) => Some(Written::Members(xs, aenv.clone(), *cx, None)),
+                (Binding::Let(d, from, memo), frame) => {
+                    self.written_let(d, *from, memo, frame, cx, budget)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A LET definition of no arguments whose body is a set enumeration, which TLC keeps as
+    /// it enumerated it
+    fn written_let<'e>(
+        &'e self,
+        d: &'p LetDef,
+        from: LetFrom,
+        memo: &'e Memo<'p>,
+        frame: &'e Rc<Frame<'p>>,
+        cx: &Ctx<'e>,
+        budget: value::Budget<'_>,
+    ) -> Option<Written<'p, 'e>> {
+        let ExprKind::SetEnum(xs) = &d.body.kind else {
+            return None;
+        };
+        if !d.params.is_empty() {
+            return None;
+        }
+        let keep = d.memo || from.keeps_values();
+        if keep && let Some(v) = memo.get(cx, budget) {
+            return Some(Written::Kept(v));
+        }
+        Some(Written::Members(
+            xs,
+            Some(frame.clone()),
+            *cx,
+            keep.then_some(Keep::Let(memo)),
+        ))
+    }
+
+    /// Whether `v` is unchanged from the current state to the next
+    pub(super) fn unchanged_value(&self, v: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        let now = self.eval(v, env, cx)?;
+        let pcx = cx.primed();
+        let then = self.eval(v, env, &pcx)?;
+        value::eq(&now, &then, self.budget())
+    }
+}

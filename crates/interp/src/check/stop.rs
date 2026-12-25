@@ -1,5 +1,6 @@
 //! Why a check gave no answer
 
+use crate::check::PrintLog;
 use crate::error::Fault;
 use crate::eval::{Draws, Machine};
 
@@ -65,20 +66,11 @@ pub enum Stop {
     },
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills, with what it printed before then
-    TableFull(Printed),
+    TableFull(PrintLog),
     /// The search, or a value evaluation builds, would pass the memory its [`MemoryLimit`]
     /// lets it hold, or an allocation for either failed, or the interpreter's thread could not
     /// get its stack
     Memory(String),
-}
-
-/// The lines a search printed before it stopped, startup's first
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Printed {
-    /// Each print's values, in the order they printed
-    pub prints: Vec<Vec<String>>,
-    /// How many of `prints`, from the first, startup printed before any search
-    pub startup: usize,
 }
 
 impl Stop {
@@ -113,7 +105,7 @@ impl Stop {
                 prints: Vec::new(),
                 warned,
             },
-            Stop::TableFull(_) => Stop::TableFull(Printed::default()),
+            Stop::TableFull(_) => Stop::TableFull(PrintLog::default()),
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
@@ -132,9 +124,9 @@ impl Stop {
 
 /// Keep only the committed startup prefix. Capacity stops with a full table own their output
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
-    let n = m.startup_prints();
-    let messages = m.messages.borrow();
-    if (n == 0 && messages.constant_invariants.is_empty())
+    let prints: Vec<_> = m.output.prints.log().startup().cloned().collect();
+    let messages = m.output.messages.borrow();
+    if (prints.is_empty() && messages.constant_invariants.is_empty())
         || matches!(e, Stop::TableFull(_) | Stop::Startup { .. })
         || matches!(m.authority, crate::capability::Authority::NoEffects(_))
     {
@@ -142,7 +134,7 @@ pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
     }
     Stop::Startup {
         stop: Box::new(e),
-        prints: m.prints.borrow()[..n].to_vec(),
+        prints,
         warned: messages.constant_invariants.clone(),
     }
 }
@@ -153,7 +145,7 @@ pub(crate) fn settle_result<T>(
     limits: &Limits,
     result: Result<T, Stop>,
 ) -> Result<T, Stop> {
-    if let Some(why) = m.memory.stopped()
+    if let Some(why) = m.limits.memory.stopped()
         && !matches!(result, Err(Stop::TableFull(_) | Stop::Fault(_)))
     {
         return Err(after_startup(m, Stop::Memory(why)));
@@ -163,7 +155,7 @@ pub(crate) fn settle_result<T>(
             Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {
                 Stop::Limit(limits.passed())
             }
-            Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+            Stop::MaybeEval(why) if m.random.draws.get() != Draws::None => Stop::Unsupported(why),
             e => e,
         };
         after_startup(m, reason)

@@ -241,7 +241,7 @@ impl Case {
                         let settled = Reference {
                             end: End::from(&report.verdict),
                             counts: None,
-                            prints: report.prints,
+                            prints: report.prints.into_values(),
                         };
                         return Ok((settled, None));
                     }
@@ -362,7 +362,7 @@ impl From<Result<Report, Stop>> for Reference {
             Ok(r) => Self {
                 end: End::from(&r.verdict),
                 counts: totals(&r),
-                prints: r.prints,
+                prints: r.prints.into_values(),
             },
             Err(Stop::Startup { stop, .. }) => Self::from(Err(*stop)),
             Err(Stop::Unsupported(_)) => Self {

@@ -34,15 +34,15 @@ struct Mark {
 impl Mark {
     fn of(m: &Machine<'_>) -> Self {
         Mark {
-            prints: m.prints.borrow().len(),
-            files: m.pending_writes.borrow().len(),
-            regs: m.shared_log.borrow().as_ref().map_or(0, Vec::len),
+            prints: m.output.prints.len(),
+            files: m.output.pending_writes.borrow().len(),
+            regs: m.registers.shared_log.borrow().as_ref().map_or(0, Vec::len),
             rng: m.rng_state(),
-            enumerable: m.enumerable.get(),
-            draws: m.draws.get(),
-            models: m.made_models_order.borrow().len(),
+            enumerable: m.random.enumerable.get(),
+            draws: m.random.draws.get(),
+            models: m.startup.made_models_order.borrow().len(),
             interned: m.prog.interner.ranked(),
-            queue: m.queue.get(),
+            queue: m.search.queue.get(),
         }
     }
 }
@@ -73,9 +73,12 @@ impl Footprint {
     fn add(&mut self, m: &Machine<'_>, from: &Mark, counters: &[i64]) {
         let counter = |r: &Register| matches!(r, Register::Index(k) if counters.contains(k));
         let now = Mark::of(m);
-        self.prints
-            .extend(m.prints.borrow()[from.prints..now.prints].iter().cloned());
-        if let Some(log) = m.shared_log.borrow().as_ref() {
+        self.prints.extend(
+            m.output.prints.log().entries()[from.prints..now.prints]
+                .iter()
+                .map(|e| e.values.clone()),
+        );
+        if let Some(log) = m.registers.shared_log.borrow().as_ref() {
             for access in &log[from.regs..now.regs] {
                 match access {
                     Shared::FileRead => self.file_read = true,
@@ -200,7 +203,7 @@ impl Row {
     /// Starts logging a row on `m`, where `counters` are the registers the search bumps only as
     /// counters
     pub(super) fn start(m: &Machine<'_>, counters: &[i64]) -> Self {
-        let outer = m.shared_log.borrow_mut().replace(Vec::new());
+        let outer = m.registers.shared_log.borrow_mut().replace(Vec::new());
         Row {
             units: Vec::new(),
             current: None,
@@ -286,8 +289,8 @@ impl Row {
     }
 
     fn restore(&mut self, m: &Machine<'_>) {
-        let row = std::mem::replace(&mut *m.shared_log.borrow_mut(), self.outer.take());
-        if let (Some(outer), Some(row)) = (m.shared_log.borrow_mut().as_mut(), row) {
+        let row = std::mem::replace(&mut *m.registers.shared_log.borrow_mut(), self.outer.take());
+        if let (Some(outer), Some(row)) = (m.registers.shared_log.borrow_mut().as_mut(), row) {
             outer.extend(row);
         }
     }

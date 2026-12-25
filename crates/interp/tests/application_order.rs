@@ -2,8 +2,8 @@
 
 use std::fs;
 use warpspec_interp::{
-    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, Report, Stop, Verdict,
-    check,
+    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, PrintPhase, Report, Stop,
+    Verdict, check,
 };
 
 fn run(body: &str, after_assigned: AfterAssigned) -> Report {
@@ -34,6 +34,12 @@ fn run_configured(body: &str, after_assigned: AfterAssigned, config: &str) -> Re
     let result = check(&spec, &cfg, &opts, Limits::default());
     fs::remove_dir_all(dir).unwrap();
     result.unwrap()
+}
+
+/// How many prints startup made
+fn startup_prints(r: &Report) -> usize {
+    let startup = [PrintPhase::Constants, PrintPhase::Assumptions];
+    startup.map(|at| r.prints.in_phase(at).len()).iter().sum()
 }
 
 fn passed(body: &str) -> Report {
@@ -90,7 +96,7 @@ Next == /\ Ignore(Print("no", x))
         /\ x' = [i \in Print("domain",1..2) |-> Print("entry",i-1)][Print("key",1)]"#,
     );
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             vec![r#""domain""#, "1..2"],
             vec![r#""key""#, "1"],
@@ -110,8 +116,8 @@ fn recursive_calls_and_repeated_applications_share_the_startup_domain() {
 Init == x = F[2]
 Next == x' = F[2]"#,
     );
-    assert_eq!(r.startup_prints, 1);
-    assert_eq!(r.prints, [vec![r#""domain""#, "0..2"]]);
+    assert_eq!(startup_prints(&r), 1);
+    assert_eq!(r.prints.values(), [vec![r#""domain""#, "0..2"]]);
 }
 
 fn module_error(body: &str) {
@@ -139,7 +145,7 @@ fn java_distinguishes_values_callable_operators_and_literal_replacements() {
         r#"Init == x = 1
 Next == TLCSet(0, Print("value", x)) /\ x' = TLCGet(0)"#,
     );
-    assert_eq!(r.prints, [vec![r#""value""#, "1"]]);
+    assert_eq!(r.prints.values(), [vec![r#""value""#, "1"]]);
     passed(
         r"Op(a) == 1
 Init == x = <<>>
@@ -191,11 +197,11 @@ Next == F[Print("key",2)] /\ x' = x /\ F[Print("key",0)]"#,
     );
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(
-        (r.stats.generated, r.stats.distinct, r.startup_prints),
+        (r.stats.generated, r.stats.distinct, startup_prints(&r)),
         (4, 1, 1)
     );
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             vec![r#""domain""#, "{0, 1, 2}"],
             vec![r#""key""#, "2"],
@@ -222,10 +228,10 @@ Next == x' = F[x]"#,
         }
     ));
     assert_eq!(
-        (r.stats.generated, r.stats.distinct, r.startup_prints),
+        (r.stats.generated, r.stats.distinct, startup_prints(&r)),
         (1, 1, 1)
     );
-    assert_eq!(r.prints, [vec![r#""domain""#, "{0, 1, 2}"]]);
+    assert_eq!(r.prints.values(), [vec![r#""domain""#, "{0, 1, 2}"]]);
     assert_eq!(r.trace.unwrap().json["trace"][0]["vars"]["x"], 1);
 }
 
@@ -251,7 +257,7 @@ Init == Op([i \in {0, 1} |-> Print(i, TRUE)]) /\ x = 0
 Next == UNCHANGED x"#,
     );
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             vec!["0", "TRUE"],
             vec!["1", "TRUE"],
@@ -269,7 +275,7 @@ Init == F[Print("key",0)] /\ [i \in Nat |-> Print(i, TRUE)][Print("nat",1)] /\ x
 Next == UNCHANGED x"#,
     );
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             vec![r#""key""#, "0"],
             vec!["0", "TRUE"],
@@ -358,5 +364,19 @@ fn labeled_function_constructor_walks_as_action_target() {
     passed(
         r"Init == x = 0
 Next == (L :: [i \in {0} |-> x' = i])[0]",
+    );
+}
+
+#[test]
+fn subset_filter_fallback_restores_effects_after_member_error() {
+    let report = passed(
+        r#"Init == /\ x = 0
+        /\ {} \in {E \in SUBSET {0, 1} : \A e \in E : 1 \div e = 1}
+        /\ PrintT("after")
+Next == UNCHANGED x"#,
+    );
+    assert_eq!(
+        report.prints.in_phase(PrintPhase::Initial),
+        vec![vec!["\"after\""]]
     );
 }

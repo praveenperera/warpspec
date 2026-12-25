@@ -26,7 +26,7 @@ fn main() {
         .unwrap_or_else(|| spec.with_extension("cfg"));
     match check(&spec, &cfg, &opts, Limits::default()) {
         Ok(r) => {
-            for p in &r.prints {
+            for p in r.prints.values() {
                 println!("print: {}", p.join("  "));
             }
             println!("{:?}", r.verdict);

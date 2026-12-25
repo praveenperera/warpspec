@@ -24,6 +24,7 @@ use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
     Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
+use crate::check::{PrintLog, PrintPhase};
 use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
@@ -76,9 +77,7 @@ pub struct SimReport {
     pub verdict: Verdict,
     pub stats: SimStats,
     pub trace: Option<Trace>,
-    pub prints: Vec<Vec<String>>,
-    /// How many of `prints`, from the first, startup made before Init
-    pub startup_prints: usize,
+    pub prints: PrintLog,
     pub notes: Vec<String>,
     pub changed_world: bool,
     /// Choices an independent run may make differently
@@ -154,7 +153,11 @@ fn rows(path: &[(Vec<Value>, Option<Label>)]) -> Vec<List<Value>> {
 
 pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begun<'p>, Stop> {
     let prog = m.prog;
-    m.messages.borrow_mut().modules.clone_from(&prog.modules);
+    m.output
+        .messages
+        .borrow_mut()
+        .modules
+        .clone_from(&prog.modules);
     let settled = |e: StartupFail| {
         Ok(Begun::Settled {
             verdict: e.into_verdict()?,
@@ -173,9 +176,9 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
         Ok(plan) => plan,
         Err(e) => return settled(e.into()),
     };
-    m.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
-    m.diameter.set(Some(0));
-    m.messages.borrow_mut().before_assumptions = Some(m.prints.borrow().len());
+    m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
+    m.search.diameter.set(Some(0));
+    m.output.prints.enter(PrintPhase::Assumptions);
     if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
             verdict: Verdict::Assumption { message, error },
@@ -220,11 +223,10 @@ pub(crate) fn run<'p>(
         verdict: found.verdict,
         stats: found.stats,
         trace: found.trace,
-        startup_prints: m.startup_prints(),
-        prints: m.prints.take(),
+        prints: m.output.prints.take(),
         notes: found.notes,
-        changed_world: m.changed_world.get(),
-        draws: m.draws.get(),
+        changed_world: m.output.changed_world.get(),
+        draws: m.random.draws.get(),
         replay_inputs: m.take_replay_inputs(),
     })
 }
@@ -324,7 +326,7 @@ fn walk<'a>(
     let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
-    m.level.set(0);
+    m.search.level.set(0);
     let init_res = {
         let mut ordinal = 0;
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
@@ -338,10 +340,10 @@ fn walk<'a>(
                     return Err(mismatch());
                 }
             }
-            raw_init.push(t.iter().cloned().collect(), Some(&m.memory), || {
+            raw_init.push(t.iter().cloned().collect(), Some(&m.limits.memory), || {
                 "simulation initial states".into()
             })?;
-            m.level.set(0);
+            m.search.level.set(0);
             Ok(witness.is_none())
         };
         let mut sink = Sink::new(&mut emit);
@@ -531,7 +533,7 @@ fn walk<'a>(
         };
         if kept {
             init_states
-                .push(st_vals, Some(&m.memory), || {
+                .push(st_vals, Some(&m.limits.memory), || {
                     "simulation kept initial states".into()
                 })
                 .map_err(stop_without_verdict)?;
@@ -621,7 +623,7 @@ fn walk<'a>(
         let mut path: BudgetedVec<(Vec<Value>, Option<Label>)> = BudgetedVec::new();
         path.push(
             (init_states[init_idx].clone(), None),
-            Some(&m.memory),
+            Some(&m.limits.memory),
             || "simulation trace path".into(),
         )
         .map_err(stop_without_verdict)?;
@@ -630,13 +632,13 @@ fn walk<'a>(
         for step in 0..sim.depth {
             let cur_depth = step + 1;
             let cur = path.as_slice().last().expect("path non-empty").0.clone();
-            m.level.set(cur_depth);
+            m.search.level.set(cur_depth);
             buf.iter_mut().for_each(|x| *x = None);
 
-            let prints_before = m.prints.borrow().len();
-            let changed_before = m.changed_world.get();
+            let prints_before = m.output.prints.len();
+            let changed_before = m.output.changed_world.get();
             let regs_before = if sim.refuse_draws && multi_action {
-                Some(m.regs.borrow().clone())
+                Some(m.registers.values.borrow().clone())
             } else {
                 None
             };
@@ -732,13 +734,15 @@ fn walk<'a>(
                             }
                             return Ok(VisitStep::Failed);
                         }
-                        kept_succs.push((next_vals, label, position), Some(&m.memory), || {
-                            "simulation step successors".into()
-                        })?;
+                        kept_succs.push(
+                            (next_vals, label, position),
+                            Some(&m.limits.memory),
+                            || "simulation step successors".into(),
+                        )?;
                         Ok(VisitStep::Kept)
                     })();
                     // Always restore parent level before the next sibling action/branch runs.
-                    m.level.set(cur_depth);
+                    m.search.level.set(cur_depth);
                     out
                 };
                 if generate {
@@ -884,9 +888,9 @@ fn walk<'a>(
             }
 
             if let Some(before_regs) = regs_before
-                && (m.prints.borrow().len() != prints_before
-                    || m.changed_world.get() != changed_before
-                    || *m.regs.borrow() != before_regs)
+                && (m.output.prints.len() != prints_before
+                    || m.output.changed_world.get() != changed_before
+                    || *m.registers.values.borrow() != before_regs)
             {
                 return Err(Stop::Unsupported(
                     "warpspec does not reproduce the draws of TLC's simulator for -seed: a multi-action step with runtime effects whose order depends on TLC's RNG".into(),
@@ -955,7 +959,7 @@ fn walk<'a>(
                     .verify(m, position, &next_st)
                     .map_err(crate::check::stop)?;
             }
-            path.push((next_st, Some(next_label)), Some(&m.memory), || {
+            path.push((next_st, Some(next_label)), Some(&m.limits.memory), || {
                 "simulation trace path".into()
             })
             .map_err(stop_without_verdict)?;
@@ -1043,8 +1047,8 @@ fn walk<'a>(
 }
 
 fn start_behaviors(m: &Machine<'_>) {
-    m.diameter.set(None);
-    m.init_end.set(Some(m.prints.borrow().len()));
+    m.search.diameter.set(None);
+    m.output.prints.enter(PrintPhase::Search);
 }
 
 /// LiveCheck.checkTrace merges repeated states of this walk, not states from other walks
@@ -1127,7 +1131,7 @@ fn generate_one(
                     Ok(false)
                 }
             });
-            m.level.set(level);
+            m.search.level.set(level);
             let item = (state, act.clone(), cursor.advance(act.split())?);
             if matches!(eligible, Ok(true)) {
                 kept.push(item);
@@ -1425,7 +1429,7 @@ fn action_property_error(
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
 fn check_constraint(m: &Machine<'_>, next: &[Value], level: u64) -> Result<bool, (Pruner, Fault)> {
-    m.level.set(level);
+    m.search.level.set(level);
     for c in m.state_constraints() {
         match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
             Ok(Value::Bool(true)) => {}
@@ -1450,7 +1454,7 @@ fn check_action_constraint(
     next: &[Value],
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
-    m.level.set(level);
+    m.search.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
     for c in m.action_constraints(Asked::All) {
         match m.eval(c, &None, &cx) {
@@ -1474,7 +1478,7 @@ fn check_invariants<'a>(
     state: &[Value],
     level: u64,
 ) -> Result<Option<(usize, SimBreach)>, Fault> {
-    m.level.set(level);
+    m.search.level.set(level);
     for (idx, inv) in props.invariants.iter().enumerate() {
         match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
             Ok(Value::Bool(true)) => {}
@@ -1501,7 +1505,7 @@ fn check_action_props<'a>(
     next: &[Value],
     level: u64,
 ) -> Result<Option<(usize, PropBreach)>, Fault> {
-    m.level.set(level);
+    m.search.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
     for (idx, prop) in props.action_props.iter().enumerate() {
         match m.eval(prop.expr, &prop.env, &cx) {
@@ -1894,7 +1898,7 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Passed);
         assert_eq!(report.stats.traces_completed, 512);
         assert_eq!(report.stats.states_generated, 2049);
-        for size in [m.lazy_funs.borrow().len(), m.lazy_filters.borrow().len()] {
+        for size in [m.lazy.funs.borrow().len(), m.lazy.filters.borrow().len()] {
             assert!(
                 (3..=12).contains(&size),
                 "{size} slots for a constant, a property and at most two closures per state"

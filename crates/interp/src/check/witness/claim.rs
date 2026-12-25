@@ -8,7 +8,7 @@ use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 
 use crate::error::{Fault, R};
-use crate::eval::{Deferral, Effects, Machine, St};
+use crate::eval::{Deferral, Machine, St};
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::ResolvedProps;
@@ -46,17 +46,15 @@ impl Lookups {
         {
             return Ok(());
         }
-        let effects = m.effects.replace(Effects::Deferred(Deferral::Verification));
-        let result = states
+        let _deferred = m.defer_as(Deferral::Verification);
+        states
             .iter()
-            .try_for_each(|state| require(first_invariant(m, props, St::Full(state))?.is_none()));
-        m.effects.set(effects);
-        result
+            .try_for_each(|state| require(first_invariant(m, props, St::Full(state))?.is_none()))
     }
 
     pub(super) fn verify(self, s: &Search<'_, '_, Claimed>) -> R<()> {
         if let Some(regs) = &self.registers {
-            require(*regs == *s.m.regs.borrow())?;
+            require(*regs == *s.m.registers.values.borrow())?;
         }
         if let SeenInput::Supplied(seen) = self.seen {
             require(

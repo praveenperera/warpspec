@@ -644,7 +644,7 @@ fn a_let_keeps_its_values_only_where_tlc_reads_it_as_an_expression() {
     // an action-level LET re-evaluates `x' = x'` as a test of the x' already assigned
     assert_eq!(passed("LetPrimed"), (2, 2, 2));
     let r = run("LetPrint").expect("LetPrint checks");
-    assert_eq!(r.prints, vec![vec!["\"once\"".to_string()]]);
+    assert_eq!(r.prints.values(), vec![vec!["\"once\"".to_string()]]);
 }
 
 #[test]
@@ -670,7 +670,7 @@ fn an_argument_is_evaluated_as_often_as_tlc_evaluates_it() {
             want.push(vec!["<<\"next2\", 0>>".to_string()]);
         }
     }
-    assert_eq!(r.prints, want);
+    assert_eq!(r.prints.values(), want);
 }
 
 #[test]
@@ -1266,7 +1266,7 @@ fn a_kept_argument_or_let_value_is_never_read_in_another_successor_or_witness() 
     // is, so the argument's PrintT runs once (TLC: exit 0, one print)
     let r = run("NestedEnabledReuse").expect("NestedEnabledReuse checks");
     assert_eq!(r.verdict, Verdict::Passed);
-    assert_eq!(r.prints, vec![vec!["<<\"p\", 1>>".to_string()]]);
+    assert_eq!(r.prints.values(), vec![vec!["<<\"p\", 1>>".to_string()]]);
 }
 
 #[test]
@@ -2101,7 +2101,7 @@ fn startup_computes_operators_and_parameterized_instances_but_no_theorem() {
     // once, and passes (1 distinct, 2 generated)
     let r = run("ScopeTheorem").unwrap_or_else(|e| panic!("ScopeTheorem checks: {e:?}"));
     assert_eq!(r.verdict, Verdict::Passed);
-    assert_eq!(r.prints, vec![vec!["\"plain\"".to_string()]]);
+    assert_eq!(r.prints.values(), vec![vec!["\"plain\"".to_string()]]);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     // the ASSUME applies the parameterized instance P(c) for each c (TLC: 1 distinct, 2
     // generated)
@@ -2979,7 +2979,7 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
         check(&rec_spec, &rec_cfg, &Options::default(), Limits::default()).expect("check RecDom");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         vec![
             vec!["\"dom\"".to_string(), "0..3".to_string()],
             vec!["\"self_param\"".to_string(), "0..3".to_string()],
@@ -3207,7 +3207,12 @@ fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
         std::fs::write(&c, cfg).expect("write cfg");
         let r = check(&p, &c, &Options::default(), Limits::default()).expect("check");
         assert_eq!(r.verdict, Verdict::Passed, "{name}");
-        let got: Vec<String> = r.prints.into_iter().map(|line| line.join(" ")).collect();
+        let got: Vec<String> = r
+            .prints
+            .into_values()
+            .into_iter()
+            .map(|line| line.join(" "))
+            .collect();
         assert_eq!(got, want_prints, "{name}");
     }
 
@@ -3301,7 +3306,12 @@ fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
     .expect("write F2AC cfg");
     let r = check(&ac_p, &ac_c, &Options::default(), Limits::default()).expect("check F2AC");
     assert_eq!(r.verdict, Verdict::Passed, "F2AC");
-    let got: Vec<String> = r.prints.into_iter().map(|line| line.join(" ")).collect();
+    let got: Vec<String> = r
+        .prints
+        .into_values()
+        .into_iter()
+        .map(|line| line.join(" "))
+        .collect();
     assert_eq!(
         got,
         vec![
@@ -3677,7 +3687,7 @@ Inv == f[2] = 2
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     let domain = vec!["\"domain\"".to_string(), "0..2".to_string()];
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             domain.clone(),
             domain.clone(),
@@ -3730,7 +3740,7 @@ Next == x' = x
     assert_eq!(r.verdict, Verdict::Passed);
     let domain = vec!["\"domain\"".to_string(), "0..2".to_string()];
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             domain.clone(),
             domain.clone(),
@@ -4285,7 +4295,7 @@ fn ordered_startup_distinguishes_declaration_and_root_writes() {
     let r = run_text("domain", rec, "INIT Init NEXT Next", &opts).unwrap();
     assert!(matches!(r.verdict, Verdict::InitError { .. }), "{r:?}");
     assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
-    assert_eq!(r.prints, [["\"assume\""]]);
+    assert_eq!(r.prints.values(), [["\"assume\""]]);
 }
 
 /// TLC keeps the root write of `D` beside the later substitution's write to `B`'s table, and
@@ -4337,7 +4347,7 @@ fn ordered_startup_validates_symmetry_before_assumptions() {
     );
     let r = run_text("twice", &m.replace("{1}", "Print(\"sym\", {})"), cfg, &opts).unwrap();
     assert_eq!(
-        r.prints,
+        r.prints.values(),
         [
             vec!["\"sym\"", "{}"],
             vec!["\"sym\"", "{}"],
@@ -4353,7 +4363,7 @@ fn ordered_startup_requires_only_the_effective_behavior() {
     for field in ["INVARIANT", "PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT"] {
         let m = "---- MODULE M ----\nEXTENDS TLC\nGood == TRUE\nASSUME PrintT(\"assume\")\n====\n";
         let r = run_text("absent", m, &format!("{field} Good"), &opts).unwrap();
-        assert_eq!(r.prints, [["\"assume\""]]);
+        assert_eq!(r.prints.values(), [["\"assume\""]]);
         assert_eq!(counts(Ok(r)), (0, 0));
     }
     let folded = STARTUP_MODEL.replace("====", "Inv == Act\n====");
@@ -4364,11 +4374,11 @@ fn ordered_startup_requires_only_the_effective_behavior() {
         &opts,
     )
     .unwrap();
-    assert_eq!(r.prints, [["\"boot\""]]);
+    assert_eq!(r.prints.values(), [["\"boot\""]]);
     assert_eq!(counts(Ok(r)), (1, 2));
     let r = run_text("missing_next", STARTUP_MODEL, "INIT Init", &opts).unwrap();
     assert_eq!(r.verdict, Verdict::NoNextAction);
-    assert_eq!(r.prints, [["\"boot\""]]);
+    assert_eq!(r.prints.values(), [["\"boot\""]]);
     let m = "---- MODULE M ----\nEXTENDS Z\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\nF(i) == i\nG == IF TRUE THEN TRUE ELSE x = 0\n====\n";
     let z = [(
         "Z",
@@ -4393,7 +4403,7 @@ fn ordered_startup_requires_only_the_effective_behavior() {
         &opts,
     )
     .unwrap();
-    assert_eq!(r.prints, [["\"dep\""]]);
+    assert_eq!(r.prints.values(), [["\"dep\""]]);
     assert_eq!(counts(Ok(r)), (1, 2));
 }
 
@@ -4749,7 +4759,7 @@ fn a_second_draw_never_reaches_the_root_table() {
         &seeded(3),
     )
     .expect("a pass");
-    assert_eq!(r.prints, [["TRUE"], ["FALSE"]]);
+    assert_eq!(r.prints.values(), [["TRUE"], ["FALSE"]]);
     assert_eq!(r.verdict, Verdict::Passed);
 }
 

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use warpspec_interp::{
     CapturedInputs, CompileDecline, CompileRequest, CompileTarget, EffectGrant, FinalReport,
-    Limits, NoEffects, Options, Postconditions, ProbePlatform, Recorded, RunConfig, RunGrant,
-    StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
+    Limits, NoEffects, Options, Postconditions, PrintPhase, ProbePlatform, Recorded, RunConfig,
+    RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----
@@ -116,8 +116,15 @@ fn startup_runs_once_and_the_run_continues_on_its_machine() {
     assert_eq!(startup_prints, [line.clone(), line.clone()]);
     assert!(compiler.expect("a compiler input") > 0);
     assert_eq!(report.report.verdict, Verdict::Passed);
-    assert_eq!(report.report.prints, [line.clone(), line]);
-    assert_eq!(report.report.startup_prints, 2);
+    assert_eq!(report.report.prints.values(), [line.clone(), line]);
+    assert_eq!(
+        [PrintPhase::Constants, PrintPhase::Assumptions].map(|phase| report
+            .report
+            .prints
+            .in_phase(phase)
+            .len()),
+        [1, 1]
+    );
     // the register startup set is the search's and the POSTCONDITION's
     assert!(matches!(
         &report.finalized.postconditions,
@@ -157,7 +164,7 @@ fn a_settled_startup_keeps_what_it_printed() {
                 verdict: Verdict::Assumption { .. },
                 prints,
                 ..
-            } => assert_eq!(prints, [vec!["\"before\"".to_string()]]),
+            } => assert_eq!(prints.values(), [vec!["\"before\"".to_string()]]),
             s => panic!("settled otherwise: {:?}", s.verdict),
         },
         Ok(Ran::Finished { .. }) => panic!("a false ASSUME let the search start"),
@@ -285,7 +292,7 @@ fn a_compiler_reads_the_value_startup_drew() {
             let StartupOutcome::Ready(ready) = outcome else {
                 panic!("expected ready run");
             };
-            assert_eq!(ready.startup_prints(), [vec!["3"]]);
+            assert_eq!(ready.startup_prints().values(), [vec!["3"]]);
             let snap = ready.snapshot().expect("snapshot");
             for platform in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
                 let input = snap
@@ -690,7 +697,7 @@ Bounded == \A k \in {2} : [](x <= k)"#;
     assert_eq!(report.report.verdict, Verdict::Passed);
     assert_eq!(report.report.stats.distinct, 3);
     assert_eq!(report.report.stats.generated, 3);
-    assert_eq!(report.report.prints, [vec!["\"once\""]]);
+    assert_eq!(report.report.prints.values(), [vec!["\"once\""]]);
 }
 
 #[test]
@@ -836,7 +843,7 @@ Visits == \A k \in {1} : []<>(x = k)"#;
     assert_eq!(report.report.verdict, Verdict::Passed);
     assert_eq!(report.report.stats.distinct, 2);
     assert_eq!(report.report.stats.generated, 3);
-    assert_eq!(report.report.prints, [vec!["42"]]);
+    assert_eq!(report.report.prints.values(), [vec!["42"]]);
 }
 
 #[test]
@@ -861,7 +868,7 @@ Bounded == \A k \in {{1}} : [](x <= k)"#
                 let output = ready.startup_output().clone();
                 assert_eq!(output.prints.len(), 2);
                 assert_eq!(output.notes.len(), 1);
-                assert_eq!(ready.startup_prints(), output.prints);
+                assert_eq!(ready.startup_prints().values(), output.prints);
                 if cache.is_empty() {
                     let snap = ready.snapshot().unwrap();
                     for platform in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
@@ -874,8 +881,8 @@ Bounded == \A k \in {{1}} : [](x <= k)"#
                 assert_eq!(ready.startup_output(), &output);
                 let (searched, exit) = ready.search()?;
                 let report = searched.finish(exit)?.report;
-                assert_eq!(report.prints, output.prints);
-                assert_eq!(report.startup_prints, 2);
+                assert_eq!(report.prints.values(), output.prints);
+                assert_eq!(report.prints.in_phase(PrintPhase::Assumptions).len(), 2);
                 assert_eq!(report.notes, output.notes);
                 assert_eq!(report.draws, warpspec_interp::Draws::Startup);
                 let draws = report
@@ -1011,7 +1018,7 @@ fn exact_runtime_witness_bypasses_the_limit() {
                 "{:?}",
                 report.verdict
             );
-            assert_eq!(report.prints, [["17"]]);
+            assert_eq!(report.prints.values(), [["17"]]);
             assert_eq!(
                 (
                     report.stats.generated,

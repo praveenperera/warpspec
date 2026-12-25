@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use warpspec_interp::{Limits, Options, Report, Stop, Verdict, check};
+use warpspec_interp::{Limits, Options, PrintPhase, Report, Stop, Verdict, check};
 
 /// A directory under the system temp dir, removed when dropped
 struct Scratch(PathBuf);
@@ -180,9 +180,12 @@ fn startup_runs_definitions_then_checks_then_assumes() {
     let r = check_spec("print_order", body, INV_CFG).expect("checks");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(counts(&r), (2, 3, 2));
-    let prints: Vec<&str> = r.prints.iter().flatten().map(String::as_str).collect();
-    assert_eq!(prints, ["\"def\"", "\"inv\"", "\"def2\"", "\"assume\""]);
-    assert_eq!(r.startup_prints, 4);
+    assert_eq!(
+        r.prints.in_phase(PrintPhase::Constants),
+        [["\"def\""], ["\"inv\""], ["\"def2\""]]
+    );
+    assert_eq!(r.prints.in_phase(PrintPhase::Assumptions), [["\"assume\""]]);
+    assert_eq!(r.prints.len(), 4);
 
     // tla2tools.jar exits 151 on the false invariant before it reaches the false ASSUME
     let body = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n\

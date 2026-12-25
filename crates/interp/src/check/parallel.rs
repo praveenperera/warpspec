@@ -602,7 +602,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let key = derived_key.as_ref();
                 Some(self.keep_wire(w, parent, wire, (&state, key, hash), action, next_level)?)
             }
-            Err(e) if self.m.memory.stopped().is_some() || self.out_of_time() => return Err(e),
+            Err(e) if self.m.limits.memory.stopped().is_some() || self.out_of_time() => {
+                return Err(e);
+            }
             Err(e) => return Ok(Some(EarlyStop::Fault(e))),
         };
         if let Some(id) = new {
@@ -653,7 +655,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         action: ActionId,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<u32> {
-        let gate = &self.m.memory;
+        let gate = &self.m.limits.memory;
         let pool = &mut self.pool;
         let mut intern = |v: Value| pool.intern_budgeted(v, gate);
         let pooled = par::decode_state_pooled(
@@ -776,7 +778,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
 
     fn apply_send_fault(&mut self, sf: SendFault) -> Fault {
         match sf {
-            SendFault::Memory(why) => self.m.memory.refuse(why),
+            SendFault::Memory(why) => self.m.limits.memory.refuse(why),
             SendFault::Limit => {
                 let why = self.limits.passed();
                 self.limit = Some(why.clone());

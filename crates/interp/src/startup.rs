@@ -28,10 +28,11 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 use warpspec_value::error::TlcException;
 
 use crate::action::LabelArgs;
+use crate::check::PrintPhase;
 use crate::check::{CheckError, Permutations, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
-use crate::eval::{Binding, Ctx, Deferral, Effects, Env, Machine, RootEntry};
+use crate::eval::{Binding, Ctx, Deferral, Env, Machine, RootEntry};
 use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
 use crate::par::{encode_value, value_holds_opaque};
@@ -143,10 +144,10 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     for step in &prog.plan.startup.steps {
         match step {
             StartupStep::Substitute(c) => {
-                m.startup_at.set(Some(c.at));
+                m.startup.at.set(Some(c.at));
                 let result =
                     m.compute_startup(c.op, DefinitionSlot::Replacement, Destination::Declaration);
-                m.startup_at.set(None);
+                m.startup.at.set(None);
                 match (result, c.on_failure) {
                     (Err(f), _) if f.is_refusal() => return Err(stop(f).into()),
                     (Ok(()), _) | (Err(_), SubstituteFailure::Dropped) => {}
@@ -165,9 +166,9 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::Define(d, on_refusal) => {
-                m.startup_at.set(Some(d.at));
+                m.startup.at.set(Some(d.at));
                 let result = m.compute_startup(d.op, d.slot, d.destination);
-                m.startup_at.set(None);
+                m.startup.at.set(None);
                 if let Err(f) = result
                     && f.is_refusal()
                     && *on_refusal == DefinitionRefusal::Stops
@@ -191,11 +192,17 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     }
                     props.invariant(name, expr);
                 } else {
-                    record_once(&mut m.messages.borrow_mut().constant_invariants, &r.name);
+                    record_once(
+                        &mut m.output.messages.borrow_mut().constant_invariants,
+                        &r.name,
+                    );
                 }
             }
             StartupStep::ConstantInvariant(name) => {
-                record_once(&mut m.messages.borrow_mut().constant_invariants, name);
+                record_once(
+                    &mut m.output.messages.borrow_mut().constant_invariants,
+                    name,
+                );
             }
             StartupStep::Behavior(selection) => match selection {
                 BehaviorSelection::Specification(r) => {
@@ -220,7 +227,10 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             StartupStep::Property(r, range) => {
                 if predicate(m, r, "property")? {
                     if r.level == Level::State {
-                        record_once(&mut m.messages.borrow_mut().state_properties, &r.name);
+                        record_once(
+                            &mut m.output.messages.borrow_mut().state_properties,
+                            &r.name,
+                        );
                     }
                     props.property(m, range.clone())?;
                 }
@@ -301,9 +311,10 @@ fn split_actions(m: &Machine<'_>) -> Result<(), StartupFail> {
     // decides and TLC does not compute it, so an effect it would have fails it. a limit that
     // passed here is reported as one (`settle_result`)
     if let Some(reached) = &m.prog.spec_split {
-        let was = m.effects.replace(Effects::Deferred(Deferral::Verification));
-        let found = m.bool(reached, &None, &Ctx::CONSTANT);
-        m.effects.set(was);
+        let found = {
+            let _deferred = m.defer_as(Deferral::Verification);
+            m.bool(reached, &None, &Ctx::CONSTANT)
+        };
         match found {
             Ok(true) => {}
             Err(f @ Fault::Internal(_)) => return Err(stop(f).into()),
@@ -426,7 +437,11 @@ pub(crate) enum Begun<'p> {
 /// caller that runs startup runs it here, so a snapshot of it is the check's own
 pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Result<Begun<'a>, Stop> {
     let prog = m.prog;
-    m.messages.borrow_mut().modules.clone_from(&prog.modules);
+    m.output
+        .messages
+        .borrow_mut()
+        .modules
+        .clone_from(&prog.modules);
     let Prepared { init, props, perms } = match prepare(m) {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -461,7 +476,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             });
         }
     };
-    m.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
+    m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
     let under_symmetry = prog
         .plan
         .symmetry
@@ -472,10 +487,10 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         });
     // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
     // TLCGet("distinct") starts at 0
-    m.diameter.set(Some(1));
-    m.queue.set(crate::eval::Queue::Running);
-    m.distinct.set(Some(0));
-    m.messages.borrow_mut().before_assumptions = Some(m.prints.borrow().len());
+    m.search.diameter.set(Some(1));
+    m.search.queue.set(crate::eval::Queue::Running);
+    m.search.distinct.set(Some(0));
+    m.output.prints.enter(PrintPhase::Assumptions);
     if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
             verdict: Verdict::Assumption { message, error },

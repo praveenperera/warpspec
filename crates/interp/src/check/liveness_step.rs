@@ -7,6 +7,7 @@ use warpspec_abi::finalization::{self, CheckEnd};
 use warpspec_sema::hir::Expr;
 
 use crate::action::{Label, Sink, Succ};
+use crate::check::PrintPhase;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Machine, St};
@@ -83,18 +84,16 @@ pub(super) fn unreduced_liveness<'p>(
         evidence: Live,
         dfid: None,
     };
-    let was = m.effects.replace(crate::eval::Effects::Deferred(
-        crate::eval::Deferral::Unreduced,
-    ));
-    let was_distinct = m.distinct.replace(None);
-    let regs = m.regs.borrow().clone();
-    let prev_diameter = m.diameter.replace(None);
-    m.level.set(0);
+    let deferred = m.defer_as(crate::eval::Deferral::Unreduced);
+    let was_distinct = m.search.distinct.replace(None);
+    let regs = m.registers.values.borrow().clone();
+    let prev_diameter = m.search.diameter.replace(None);
+    m.search.level.set(0);
     let r = s.search(&mut |_| {});
-    *m.regs.borrow_mut() = regs;
-    m.distinct.set(was_distinct);
-    m.diameter.set(prev_diameter);
-    m.effects.set(was);
+    *m.registers.values.borrow_mut() = regs;
+    m.search.distinct.set(was_distinct);
+    m.search.diameter.set(prev_diameter);
+    drop(deferred);
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
@@ -201,7 +200,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let counts = self.stop_counts();
         match finalizing {
             Some(f) => {
-                let prints = m.prints.borrow().len();
+                let prints = m.output.prints.next();
                 let finalized =
                     f.finalizers
                         .print_liveness(m, lasso, (&states, trace), counts, recovery)?;
@@ -211,7 +210,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     labels: BTreeMap::new(),
                 });
             }
-            None => recover_liveness(lasso, &states, recovery)?,
+            None => m.output.prints.within(PrintPhase::Recovery, || {
+                recover_liveness(lasso, &states, recovery)
+            })?,
         }
         let kind = PropertyKind::SafetyTemporal;
         let trace = self.render(&steps, Head::Property(kind, &property))?;
@@ -269,13 +270,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
-                let before = m.prints.borrow().len();
-                let expanded = self.liveness_step(from)?;
-                // TLC prints them after the trace and its finalizers, before the call-stack
-                // replay
-                m.liveness_prints
-                    .replace(m.prints.borrow_mut().split_off(before));
-                expanded
+                let step = || self.liveness_step(from);
+                m.output.prints.within(PrintPhase::Liveness, step)?
             }
         };
         Ok(match expanded {
@@ -356,7 +352,7 @@ impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
         level: u64,
     ) -> R<Vec<(List<Value>, Label)>> {
         let (m, prog) = (self.search.m, self.search.prog);
-        m.level.set(level);
+        m.search.level.set(level);
         if prog.uses_random_search {
             m.seed_state_rng(s);
         }

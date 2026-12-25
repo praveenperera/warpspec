@@ -107,7 +107,9 @@ impl Machine<'_> {
             ));
         }
         x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
-            Err(Fault::Unsupported(_)) if !self.expired() && self.memory.stopped().is_none() => {
+            Err(Fault::Unsupported(_))
+                if !self.expired() && self.limits.memory.stopped().is_none() =>
+            {
                 Ok(x.to_string())
             }
             result => result,
@@ -139,10 +141,10 @@ impl Machine<'_> {
     /// directory, any other field and the record as a whole are refused, as tier 0 does not
     /// know every field's value
     pub(crate) fn config_field(&self, name: &str) -> R<Value> {
-        if self.splitting_actions.get() {
+        if self.startup.splitting_actions.get() {
             return Err(Fault::eval("TLCGet(config) was undefined."));
         }
-        match self.effects.get() {
+        match self.effects() {
             Effects::Run => {}
             Effects::Deferred(at) => {
                 return Err(Fault::unsupported(format!(
@@ -163,6 +165,7 @@ impl Machine<'_> {
             match name {
                 "mode"
                     if self
+                        .search
                         .walk
                         .get()
                         .is_some_and(|w| w.kind == crate::WalkKind::Generate) =>
@@ -170,7 +173,7 @@ impl Machine<'_> {
                     Ok(Value::Str(i.atom("generate")))
                 }
                 "mode" => Ok(Value::Str(i.atom("simulate"))),
-                "depth" if let Some(w) = self.walk.get() => {
+                "depth" if let Some(w) = self.search.walk.get() => {
                     // TLC's Simulator reports Integer.MAX_VALUE (unbounded depth) as -1
                     let depth = if w.depth >= i32::MAX as u64 {
                         -1
@@ -179,7 +182,7 @@ impl Machine<'_> {
                     };
                     Ok(Value::Int(depth))
                 }
-                "traces" if let Some(w) = self.walk.get() => {
+                "traces" if let Some(w) = self.search.walk.get() => {
                     Ok(Value::Int(i64::from(w.traces as i32)))
                 }
                 "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
@@ -276,7 +279,7 @@ impl Machine<'_> {
                 "TLCGet(\"stats\").{name}, a field the interpreter does not report"
             )));
         };
-        if let Some(walk) = self.walk.get() {
+        if let Some(walk) = self.search.walk.get() {
             if name == "traces"
                 && let Some(n) = walk.completed
             {
@@ -319,7 +322,7 @@ impl Machine<'_> {
     /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's
     /// `AbstractChecker.getStatistics` field order
     pub(crate) fn stats_record(&self) -> R<Value> {
-        if self.walk.get().is_some()
+        if self.search.walk.get().is_some()
             && let Some((_, role)) = self.context().finalizer_totals()
         {
             return Err(Fault::unsupported(format!(
@@ -361,7 +364,7 @@ impl Machine<'_> {
     fn frame_level(&self, cx: &Ctx) -> u64 {
         match &*self.context() {
             Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
-            Context::Running | Context::Alias(_) => self.level.get(),
+            Context::Running | Context::Alias(_) => self.search.level.get(),
             Context::Postcondition(_) => 0,
         }
     }
@@ -371,31 +374,37 @@ impl Machine<'_> {
     /// checked lands only on the worker that took the step
     fn note_named_write(&self, r: &Register, name: &Atom, v: &Value) {
         if let Some((slots, role)) = self.context().finalizer_slots() {
-            self.post_named.borrow_mut().insert(r.clone(), v.clone());
+            self.registers
+                .post_named
+                .borrow_mut()
+                .insert(r.clone(), v.clone());
             match slots.writer() {
                 SlotWriter::All => {
-                    self.post_caller_only.borrow_mut().remove(r);
+                    self.registers.post_caller_only.borrow_mut().remove(r);
                 }
                 SlotWriter::CallerOnly => {
-                    self.post_caller_only.borrow_mut().insert(r.clone(), role);
+                    self.registers
+                        .post_caller_only
+                        .borrow_mut()
+                        .insert(r.clone(), role);
                 }
             }
             return;
         }
         if matches!(&*self.context(), Context::Running) {
             // a later search write supersedes any prior mid-search finalizer write
-            self.post_named.borrow_mut().remove(r);
-            self.post_caller_only.borrow_mut().remove(r);
-            if self.init_regs.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER {
-                self.named_after_init.set(true);
+            self.registers.post_named.borrow_mut().remove(r);
+            self.registers.post_caller_only.borrow_mut().remove(r);
+            if self.registers.after_init.borrow().is_some() && name.as_str() != POSSIBLE_REGISTER {
+                self.registers.named_after_init.set(true);
             }
         }
     }
 
     /// Worker copies of one named register `r` (`name`), shared by `TLCGet("all:named")` and
     /// `_Possible!_Counts`: a main-thread finalizer write lands on every worker; a failing
-    /// worker's finalizer write is racy with multiple workers; otherwise worker 0 holds `regs`
-    /// and the other `workers - 1` workers hold `idle` (`init_regs`, or `regs` when the search
+    /// worker's finalizer write is racy with multiple workers; otherwise worker 0 holds `values`
+    /// and the other `workers - 1` workers hold `idle` (`after_init`, or `values` when the search
     /// stopped before finishing Init)
     pub(crate) fn named_register_copies(
         &self,
@@ -406,7 +415,7 @@ impl Machine<'_> {
     ) -> R<Vec<(Value, u32)>> {
         self.log_shared(|| crate::eval::Shared::Read(None));
         let workers = self.prog.tlc_workers.max(1);
-        let caller_only = self.post_caller_only.borrow();
+        let caller_only = self.registers.post_caller_only.borrow();
         // the failing worker's thread wrote only its own copy, and which of TLC's
         // workers failed is the race's to decide
         if workers > 1
@@ -418,17 +427,17 @@ impl Machine<'_> {
                 name = name.as_str()
             )));
         }
-        let post = self.post_named.borrow();
+        let post = self.registers.post_named.borrow();
         if let Some(v) = post.get(r) {
             return Ok(vec![(v.clone(), workers)]);
         }
-        let regs = self.regs.borrow();
+        let regs = self.registers.values.borrow();
         let Some(explorer) = regs.get(r) else {
             return Ok(Vec::new());
         };
         let mut out = vec![(explorer.clone(), 1)];
         if workers > 1 {
-            let init = self.init_regs.borrow();
+            let init = self.registers.after_init.borrow();
             // a search that stopped before Init's states were all checked took no step
             let idle = init.as_ref().unwrap_or(&*regs);
             if let Some(other) = idle.get(r) {
@@ -455,15 +464,15 @@ impl Machine<'_> {
         let context_label = format!("TLCGet(\"all:named\") in {}", role.label());
         let unknown = |why: &str| Fault::unsupported(format!("{context_label}: {why}"));
         let workers = self.prog.tlc_workers.max(1);
-        if workers > 1 && self.named_after_init.get() {
+        if workers > 1 && self.registers.named_after_init.get() {
             return Err(unknown(&format!(
                 "the spec writes a named register as it explores, whose value on each of TLC's {workers} workers depends on which took the step"
             )));
         }
         let budget = self.budget();
         let named: Vec<(Register, Atom)> = {
-            let regs = self.regs.borrow();
-            let post = self.post_named.borrow();
+            let regs = self.registers.values.borrow();
+            let post = self.registers.post_named.borrow();
             regs.iter()
                 .filter_map(|(r, v)| match r {
                     Register::Named(name) => Some((r, name, v)),
@@ -508,10 +517,10 @@ impl Machine<'_> {
     /// Field `name` of `TLCGet("spec")`, matching `TLCGetSet.TLCGetStringValue` (`SPEC`).
     /// Without `--coverage`, each entry carries `[name, location]` (no `coverage` field).
     pub(crate) fn spec_field(&self, name: &str) -> R<Value> {
-        if self.splitting_actions.get() {
+        if self.startup.splitting_actions.get() {
             return Err(Fault::eval("TLCGet(spec) was undefined."));
         }
-        match self.effects.get() {
+        match self.effects() {
             Effects::Run => {}
             Effects::Deferred(at) => {
                 return Err(Fault::unsupported(format!(
@@ -751,7 +760,7 @@ impl<'p> Machine<'p> {
                 | BuiltinId::PrintT
                 | BuiltinId::JavaTime
         ) {
-            match self.effects.get() {
+            match self.effects() {
                 Effects::Run => {}
                 Effects::Deferred(at) => {
                     return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
@@ -1132,11 +1141,13 @@ impl<'p> Machine<'p> {
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
             BuiltinId::TlcGet => match ev(0)? {
-                Value::Str(s) if self.splitting_actions.get() && s.as_str() == "duration" => {
+                Value::Str(s)
+                    if self.startup.splitting_actions.get() && s.as_str() == "duration" =>
+                {
                     Ok(Value::Int(0))
                 }
                 Value::Str(s)
-                    if self.splitting_actions.get()
+                    if self.startup.splitting_actions.get()
                         && !matches!(s.as_str(), "level" | "action" | "revision")
                         && !s.as_str().starts_with("-D") =>
                 {
@@ -1149,13 +1160,18 @@ impl<'p> Machine<'p> {
                 // TLC names a register by the string itself, without quotes, when it is unset
                 k @ (Value::Int(_) | Value::Str(_)) if let Some(r) = Register::of(&k) => {
                     self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
-                    self.regs.borrow().get(&r).cloned().ok_or_else(|| {
-                        let name = match &k {
-                            Value::Str(s) => s.as_str().to_string(),
-                            k => k.to_string(),
-                        };
-                        Fault::Method(format!("TLCGet({name}) was undefined."))
-                    })
+                    self.registers
+                        .values
+                        .borrow()
+                        .get(&r)
+                        .cloned()
+                        .ok_or_else(|| {
+                            let name = match &k {
+                                Value::Str(s) => s.as_str().to_string(),
+                                k => k.to_string(),
+                            };
+                            Fault::Method(format!("TLCGet({name}) was undefined."))
+                        })
                 }
                 Value::Str(s) if s.as_str() == "level" => {
                     self.log_shared(|| crate::eval::Shared::Level);
@@ -1190,7 +1206,7 @@ impl<'p> Machine<'p> {
                 // no checker exists while SpecProcessor computes the constants, so the counters it
                 // keeps raise EvalException(2145)
                 Value::Str(s)
-                    if self.startup_at.get().is_some()
+                    if self.startup.at.get().is_some()
                         && matches!(
                             s.as_str(),
                             "distinct" | "generated" | "queue" | "diameter"
@@ -1204,7 +1220,7 @@ impl<'p> Machine<'p> {
                 // DFIDModelChecker inherits AbstractChecker's counter sentinels, even in ASSUME
                 Value::Str(s)
                     if self.prog.dfid.is_some()
-                        && self.diameter.get().is_some()
+                        && self.search.diameter.get().is_some()
                         && matches!(
                             s.as_str(),
                             "distinct" | "generated" | "queue" | "diameter"
@@ -1243,14 +1259,14 @@ impl<'p> Machine<'p> {
                 // BFS has a checker during ASSUME, before Init generates or queues any states
                 Value::Str(s)
                     if self.stage.get() == crate::eval::Stage::Startup
-                        && self.diameter.get().is_some()
+                        && self.search.diameter.get().is_some()
                         && matches!(s.as_str(), "generated" | "queue") =>
                 {
                     Ok(Value::Int(0))
                 }
                 // TLC's `TLCGet("distinct")` reads `TLCGlobals.mainChecker.getDistinctStatesGenerated()`
                 // (`theFPSet.size()`), which is only available during a BFS model check
-                Value::Str(s) if s.as_str() == "distinct" => match self.distinct.get() {
+                Value::Str(s) if s.as_str() == "distinct" => match self.search.distinct.get() {
                     Some(n) => int(i64::try_from(n).ok(), &|| {
                         "the value of TLCGet(\"distinct\")".to_string()
                     }),
@@ -1258,7 +1274,7 @@ impl<'p> Machine<'p> {
                 },
                 // TLC's ConcurrentTLCTrace.getLevelForReporting: 1 once the model checker exists,
                 // then max(1, max kept state level)
-                Value::Str(s) if s.as_str() == "diameter" => match self.diameter.get() {
+                Value::Str(s) if s.as_str() == "diameter" => match self.search.diameter.get() {
                     Some(d) => int(i64::try_from(d).ok(), &|| {
                         "the value of TLCGet(\"diameter\")".to_string()
                     }),
@@ -1276,11 +1292,11 @@ impl<'p> Machine<'p> {
                 match k {
                     Value::Str(ref name) if name.as_str() == "exit" => {
                         if matches!(v, Value::Bool(true))
-                            && self.startup_at.get().is_none()
-                            && !self.splitting_actions.get()
+                            && self.startup.at.get().is_none()
+                            && !self.startup.splitting_actions.get()
                         {
                             use crate::eval::Queue;
-                            if self.queue.get() == Queue::Absent {
+                            if self.search.queue.get() == Queue::Absent {
                                 return Err(Fault::unsupported(
                                     "TLCSet(\"exit\", TRUE) outside breadth-first search",
                                 ));
@@ -1288,7 +1304,7 @@ impl<'p> Machine<'p> {
                             // ending the search is the run's own effect: a run with no
                             // effects refuses it, and a recorded one keeps it in its ledger
                             self.observe(EffectEvent::RegisterWrite)?;
-                            self.queue.set(Queue::Finished);
+                            self.search.queue.set(Queue::Finished);
                         }
                         Ok(Value::TRUE)
                     }
@@ -1307,7 +1323,7 @@ impl<'p> Machine<'p> {
                         // SpecProcessor computes definitions before a checker or simulator
                         // exists. TLCSet skips a named write then, but a numeric write needs
                         // the missing simulator and leaves the definition to run at each use
-                        if self.startup_at.get().is_some() || self.splitting_actions.get() {
+                        if self.startup.at.get().is_some() || self.startup.splitting_actions.get() {
                             return match r {
                                 Register::Named(_) => Ok(Value::TRUE),
                                 Register::Index(_) => Err(Fault::eval(
@@ -1321,8 +1337,10 @@ impl<'p> Machine<'p> {
                             self.note_named_write(&r, name, &v);
                         }
                         self.log_shared(|| crate::eval::Shared::Write(r.clone()));
-                        self.regs.borrow_mut().insert(r, v);
-                        self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
+                        self.registers.values.borrow_mut().insert(r, v);
+                        self.registers
+                            .writes
+                            .set(self.registers.writes.get().wrapping_add(1));
                         Ok(Value::TRUE)
                     }
                     v => Err(arg_error(
@@ -1405,7 +1423,7 @@ impl<'p> Machine<'p> {
             // during the search, whose draws would make other states than TLC's
             BuiltinId::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
                 let s = ev(0)?;
-                let mut stream = self.enumerable.get();
+                let mut stream = self.random.enumerable.get();
                 if self.prog.seed.is_some() {
                     match &s {
                         Value::Set(_)
@@ -1421,7 +1439,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 let value = self.draw_random(&s, &mut stream)?;
-                self.enumerable.set(stream);
+                self.random.enumerable.set(stream);
                 if self.prog.seed.is_none() {
                     self.record_choice(match self.stage.get() {
                         crate::eval::Stage::Startup => crate::eval::Draws::Startup,
@@ -2352,7 +2370,8 @@ impl<'p> Machine<'p> {
     /// afresh
     fn tlc_eval_caches(&self, e: &'p Expr, env: &Env<'p>) -> bool {
         let level = *self
-            .tlc_cache_levels
+            .tlc_cache
+            .levels
             .borrow_mut()
             .entry(e.id())
             .or_insert_with(|| {

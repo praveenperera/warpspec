@@ -33,10 +33,10 @@ pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
 pub use limits::{Limits, Progress};
 pub use report::{
-    CheckMessages, InitCount, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintGroups,
-    RecoveredTrace, Report, Stats, Trace,
+    CheckMessages, InitCount, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintAt, PrintEntry,
+    PrintLog, PrintPhase, RecoveredTrace, Report, Stats, Trace,
 };
-pub use stop::{NumeralSite, Printed, Stop};
+pub use stop::{NumeralSite, Stop};
 pub use verdict::{
     CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
     InvariantErrorAt, Lasso, NextCause, PropertyKind, Pruner, Replay, Verdict,
@@ -45,6 +45,7 @@ pub use warpspec_sema::startup::UnderSymmetry;
 
 pub(crate) use judge::{Breach, Checks, InModel, first_invariant};
 pub(crate) use recovery::{Ending, Finalizing};
+pub(crate) use report::Printing;
 use report::possible_registers;
 pub(crate) use search::{SearchInput, TraceRequest, run_started};
 pub(crate) use stop::{after_startup, settle_result, stop, stop_without_verdict};
@@ -61,7 +62,7 @@ pub(crate) fn run<'p, F: FnMut(Progress)>(
     authority: crate::capability::Authority<'p>,
     limits: Limits,
     stack: usize,
-    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
 ) -> Result<Report, Stop> {
     let cutoff = Cutoff {
         deadline: Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
@@ -89,6 +90,7 @@ pub(crate) fn conclude<T>(
         settle_result(m, limits, r)?;
     // the finalizers' writes follow the trace TLC printed, once each
     let searched = m
+        .output
         .pending_writes
         .borrow()
         .iter()
@@ -100,7 +102,8 @@ pub(crate) fn conclude<T>(
         ));
     }
     let regs = m
-        .regs
+        .registers
+        .values
         .borrow()
         .iter()
         .filter_map(|(k, v)| match k {
@@ -113,20 +116,17 @@ pub(crate) fn conclude<T>(
         })
         .collect();
     let report = Report {
-        messages: m.messages.take(),
+        messages: m.output.messages.take(),
         pending_writes: m.prepare_writes().map_err(|f| after_startup(m, stop(f)))?,
         verdict,
         stats,
         trace,
-        startup_prints: m.startup_prints(),
-        init_end: m.init_end.get(),
-        prints: m.prints.take(),
+        prints: m.output.prints.take(),
         notes,
-        changed_world: m.changed_world.get(),
+        changed_world: m.output.changed_world.get(),
         under_symmetry,
-        draws: m.draws.get(),
-        init_diagnostic: m.init_diagnostic.take(),
-        liveness_prints: m.liveness_prints.take(),
+        draws: m.random.draws.get(),
+        init_diagnostic: m.output.init_diagnostic.take(),
         replay_inputs: m.take_replay_inputs(),
         coverage,
         dump,
@@ -151,7 +151,7 @@ fn run_with<'a, F: FnMut(Progress)>(
     prog: &'a Program,
     limits: Limits,
     notes: &mut Vec<String>,
-    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
 ) -> Result<(Found, Option<Finalized>), Stop> {
     let start = Instant::now();
     let finalizers = match prog.finalizes {

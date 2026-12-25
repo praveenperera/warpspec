@@ -21,6 +21,7 @@ ASSUME P("assume")
 Init == P("init") /\ x = 0
 InitRaise == P("init") /\ x = <<1>>[4]
 Step == x < 2 /\ P(<<"next", x>>) /\ x' = x + 1
+StepRaise == P(<<"next", x>>) /\ x' = IF x = 1 THEN 1 \div 0 ELSE x + 1
 Inv == P(<<"inv", x>>)
 InvTwo == P(<<"inv", x>>) /\ x < 2
 InvOne == P(<<"inv", x>>) /\ x # 1
@@ -29,6 +30,7 @@ Shown == [x |-> x, seen |-> P(<<"alias", x>>)]
 Done == P("post") /\ TLCGet("diameter") > 0
 Fails == P("post") /\ TLCGet("diameter") < 0
 Live == <>[](x = 0)
+LiveShown == <>[](P(<<"live", x>>))
 LiveRaise == <>(<<1>>[x + 5] = 1)
 ====
 "#;
@@ -36,6 +38,7 @@ LiveRaise == <>(<<1>>[x + 5] = 1)
 /// One check, with the flags `check` and `warpspec tlc` name it by
 struct Case {
     init: &'static str,
+    next: &'static str,
     cfg: &'static str,
     check: &'static [&'static str],
     tlc: &'static [&'static str],
@@ -45,6 +48,7 @@ struct Case {
 
 const PLAIN: Case = Case {
     init: "Init",
+    next: "Step",
     cfg: "",
     check: &[],
     tlc: &[],
@@ -97,8 +101,8 @@ fn files(dir: &Path, case: &Case) -> Files {
         user: at("user.txt"),
     };
     let cfg = format!(
-        "CONSTANT C <- Named\nCHECK_DEADLOCK FALSE\nINIT {}\nNEXT Step\n{}\n",
-        case.init, case.cfg
+        "CONSTANT C <- Named\nCHECK_DEADLOCK FALSE\nINIT {}\nNEXT {}\n{}\n",
+        case.init, case.next, case.cfg
     );
     std::fs::write(&files.spec, SPEC).expect("write the spec");
     std::fs::write(&files.cfg, cfg).expect("write the cfg");
@@ -252,6 +256,54 @@ fn a_continued_failure_prints_its_recovery_where_it_was_met() {
         &[
             "constant", "assume", "init", "inv 0", "next 0", "inv 1", "alias 0", "next 0",
             "alias 1", "next 1", "inv 2", "post",
+        ],
+    );
+}
+
+/// TLC evaluates a step that raised again, to say where, after everything else it prints
+#[test]
+fn an_error_in_a_step_prints_its_second_evaluation_last() {
+    let raising = Case {
+        next: "StepRaise",
+        cfg: "PROPERTY LiveShown\nALIAS Shown",
+        exits: (255, 255),
+        ..PLAIN
+    };
+    assert_order(
+        &raising,
+        &[
+            "constant", "assume", "init", "next 0", "live 0", "next 1", //
+            "init", "alias 0", "next 0", "alias 1", "live 1", "next 1",
+        ],
+    );
+    let invariant = Case {
+        cfg: "INVARIANT InvRaise\nALIAS Shown",
+        exits: (76, 76),
+        ..PLAIN
+    };
+    assert_order(
+        &invariant,
+        &[
+            "constant", "assume", "init", "inv 0", "next 0", "inv 1", //
+            "alias 0", "next 0", "alias 1", "next 0",
+        ],
+    );
+}
+
+/// `check` reports a kind of failure once and TLC's tool each time, and both print the same
+#[test]
+fn a_continued_error_prints_its_second_evaluation_before_it_is_repeated() {
+    let case = Case {
+        next: "StepRaise",
+        cfg: "INVARIANT InvOne\nPOSTCONDITION Done",
+        exits: (255, 255),
+        ..CONTINUED
+    };
+    assert_order(
+        &case,
+        &[
+            "constant", "assume", "init", "inv 0", "next 0", "inv 1", //
+            "next 0", "next 1", "init", "next 0", "next 1", "init", "next 0",
         ],
     );
 }
@@ -458,4 +510,57 @@ fn a_view_shows_only_the_states_tlc_could_rebuild() {
         let [spec, cfg] = &case.files(dir.path(), "VIEW Key");
         case.assert_framed(&["-view", "-config", cfg, spec], "0");
     }
+}
+
+/// Under `-continue`, a raising invariant repeats the error trace four times, and each copy
+/// evaluates and prints its ALIAS as TLC does on stdout and in `-userFile`
+#[test]
+fn tlc_continue_repeats_alias_prints_on_raising_invariant() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spec = dir.path().join("Br.tla");
+    let cfg = dir.path().join("Br.cfg");
+    let user = dir.path().join("user.txt");
+    std::fs::write(
+        &spec,
+        "---- MODULE Br ----\nEXTENDS Naturals, TLC\nVARIABLE x, y\n\
+         P(v) == PrintT(<<\"@\", v>>)\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == x < 3 /\\ x' = x + 1 /\\ y' \\in 0..1\n\
+         Inv == x < 2 \\/ <<1>>[x] = 1\n\
+         Shown == [x |-> x, seen |-> P(x)]\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        &cfg,
+        "CHECK_DEADLOCK FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Shown\n",
+    )
+    .expect("write cfg");
+    let [spec, cfg, user_arg] = [&spec, &cfg, &user].map(|p| p.to_str().expect("UTF-8 path"));
+    let expected = ["0", "1", "2", "0", "1", "2", "0", "1", "2", "0", "1", "2"];
+
+    let plain = run(&["tlc", "-continue", "-workers", "1", "-config", cfg, spec]);
+    let text = stdout(&plain);
+    assert_eq!(plain.status.code(), Some(75), "{text}");
+    assert_eq!(printed(&text), expected, "stdout: {text}");
+
+    let logged = run(&[
+        "tlc",
+        "-continue",
+        "-workers",
+        "1",
+        "-userFile",
+        user_arg,
+        "-config",
+        cfg,
+        spec,
+    ]);
+    let logged_stdout = stdout(&logged);
+    assert_eq!(logged.status.code(), Some(75), "{logged_stdout}");
+    assert_eq!(
+        printed(&logged_stdout),
+        Vec::<String>::new(),
+        "{logged_stdout}"
+    );
+    let user_text = std::fs::read_to_string(&user).expect("read -userFile");
+    assert_eq!(printed(&user_text), expected, "-userFile: {user_text}");
 }

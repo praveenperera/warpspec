@@ -3,12 +3,11 @@ use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
 use std::process::ExitCode;
 use warpspec_abi::{
-    finalization::OutputEvent,
     stop::StopKind,
     wire::{StopDisposition, StopTag},
 };
 use warpspec_gen::pipeline::types::EncodingLimit;
-use warpspec_interp::{Postconditions, Stop};
+use warpspec_interp::{Postconditions, PrintLog, Stop};
 use warpspec_syntax::cfg::ErrorKind;
 
 /// Why a check stopped
@@ -57,15 +56,15 @@ pub(super) enum StopExtras<'a> {
     Overflow(&'a Overflow),
     /// Everything a search that filled its table had printed, startup's prints first
     FullTable {
-        printed: &'a [Vec<String>],
+        printed: &'a PrintLog,
     },
 }
 
-/// What the checks after the search found and printed
+/// What the checks after the search found, and the log that holds what they printed
 #[derive(Clone, Copy)]
 pub(super) struct FinalChecks<'a> {
     pub(super) post: &'a Postconditions,
-    pub(super) events: &'a [OutputEvent<Vec<String>>],
+    pub(super) prints: &'a PrintLog,
 }
 
 pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
@@ -239,7 +238,7 @@ fn shown<'a>(
         Stop::ConfigFile(kind, _) => config(ConfigFault::File(*kind)),
         Stop::Config(_) => config(ConfigFault::Other),
         Stop::TableFull(p) => {
-            allowed = StopExtras::FullTable { printed: &p.prints };
+            allowed = StopExtras::FullTable { printed: p };
             (StopTag::Kind(StopKind::Capacity), StopCause::Other)
         }
         Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), StopCause::Other),

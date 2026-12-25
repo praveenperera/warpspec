@@ -10,7 +10,8 @@ use warpspec_abi::trace_recovery::{
 };
 use warpspec_interp::{
     CheckMessages, FinalReport, HeldWrite, PendingWrites, PostconditionHeld, PostconditionOutcome,
-    Postconditions, PropertyKind, StartupReport, Stats, Stop, Trace, TraceDump, Verdict,
+    Postconditions, PrintAt, PrintLog, PropertyKind, StartupReport, Stats, Stop, Trace, TraceDump,
+    Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -52,10 +53,18 @@ impl Answer {
         }
     }
 
-    pub(crate) fn events(&self) -> &[OutputEvent<Vec<String>>] {
+    pub(crate) fn events(&self) -> &[OutputEvent<PrintAt>] {
         match self {
             Self::Settled(_) => &[],
             Self::Finished(r) => r.finalized.transcript.events(),
+        }
+    }
+
+    /// Everything the check printed
+    pub(super) fn prints(&self) -> &PrintLog {
+        match self {
+            Self::Settled(r) => &r.prints,
+            Self::Finished(r) => &r.report.prints,
         }
     }
 
@@ -77,7 +86,7 @@ impl Answer {
     pub(super) fn final_checks(&self) -> FinalChecks<'_> {
         FinalChecks {
             post: self.post(),
-            events: self.events(),
+            prints: self.prints(),
         }
     }
 

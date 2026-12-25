@@ -27,8 +27,9 @@ fn run<C: RunGrant + Send>(name: &str, grant: C) -> Result<Report, Stop> {
 /// The lines PrintT printed, each one value
 fn printed(r: &Report) -> Vec<&str> {
     r.prints
+        .entries()
         .iter()
-        .map(|p| match p.as_slice() {
+        .map(|p| match p.values.as_slice() {
             [v] => v.as_str(),
             other => panic!("expected PrintT's one value, got {other:?}"),
         })
@@ -590,7 +591,7 @@ Next == x' = N"#,
     model.compare_tlc(counts, counts);
     let r = model.check(Recorded::default()).unwrap();
     assert_eq!(r.verdict, Verdict::Passed);
-    assert_eq!(r.prints, vec![vec!["\"effect\"", "1"]; 3]);
+    assert_eq!(r.prints.values(), vec![vec!["\"effect\"", "1"]; 3]);
     assert_eq!(
         (r.stats.generated, r.stats.distinct, r.stats.depth),
         (2, 1, 1)

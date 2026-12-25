@@ -95,7 +95,7 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                     let damaged = ExitClaim::new(request.clone(), outcome).unwrap();
                     assert!(invariant_overflow(&damaged, &package).is_err());
                 }
-                assert_eq!(ready.startup_prints(), [vec!["\"start\""]]);
+                assert_eq!(ready.startup_prints().values(), [vec!["\"start\""]]);
             }
             Ok(())
         },

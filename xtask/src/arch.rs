@@ -471,7 +471,12 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
     SingleOwner {
         job: "finalizer-call",
         scope: Scope::Crate("crates/interp"),
-        owners: &["crates/interp/src/eval.rs", "crates/interp/src/finalize.rs"],
+        owners: &[
+            "crates/interp/src/eval/call.rs",
+            "crates/interp/src/eval/node.rs",
+            "crates/interp/src/eval/startup.rs",
+            "crates/interp/src/finalize.rs",
+        ],
         patterns: &[Pattern::Ident("call_global")],
         why: "the evaluator calls definitions, and the finalizer alone calls the ALIAS and \
               POSTCONDITION definitions, when and where TLC's executor does",
@@ -498,7 +503,7 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
     SingleOwner {
         job: "print-order",
         scope: Scope::Crate("."),
-        owners: &["src/report.rs"],
+        owners: &["src/report/transcript.rs"],
         patterns: &[Pattern::Method {
             receiver: "prints",
             methods: &[
@@ -512,8 +517,8 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
                 "truncate",
             ],
         }],
-        why: "the report places every print by TLC's output events; the CLI never splices \
-              print lists to reorder them",
+        why: "the transcript places every print by its phase and TLC's output events; the CLI never \
+              splices print lists to reorder them",
     },
     SingleOwner {
         job: "host-access",
@@ -2732,13 +2737,19 @@ mod tests {
             );
             f.write(
                 "crates/interp/src/eval.rs",
+                "pub mod call;\nmod node;\nmod startup;\n",
+            );
+            f.write("crates/interp/src/eval/node.rs", "pub fn eval() {}\n");
+            f.write("crates/interp/src/eval/startup.rs", "pub fn compute() {}\n");
+            f.write(
+                "crates/interp/src/eval/call.rs",
                 "pub fn call_global(id: u32) -> u32 { if id > 0 { call_global(id - 1) } else { 0 } }\n",
             );
             f.write(
                 "crates/interp/src/finalize.rs",
                 r#"
                 pub fn finalize(plan: &crate::Plan) -> u32 {
-                    let alias = plan.alias.map(crate::eval::call_global);
+                    let alias = plan.alias.map(crate::eval::call::call_global);
                     let posts: Vec<u32> = plan.postconditions.iter().map(|p| *p).collect();
                     alias.unwrap_or(0) + posts.len() as u32
                 }
@@ -2806,8 +2817,9 @@ mod tests {
                 fn successors(m: &M) { m.traced.walk(1) }
                 "#,
             );
+            f.write("src/report.rs", "pub mod transcript;\n");
             f.write(
-                "src/report.rs",
+                "src/report/transcript.rs",
                 r#"
                 pub struct Report { pub prints: Vec<String> }
                 impl Report {
@@ -2817,7 +2829,7 @@ mod tests {
             );
             f.write(
                 "src/interp.rs",
-                "pub fn count(r: &crate::report::Report) -> usize { r.prints.len() }\n",
+                "pub fn count(r: &crate::report::transcript::Report) -> usize { r.prints.len() }\n",
             );
             f.write("crates/abi/src/lib.rs", "pub mod trace_recovery;");
             f.write(

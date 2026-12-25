@@ -1,6 +1,8 @@
 //! What a check counted, printed and recorded, as its caller reads it
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use serde_json::Value as Json;
 use warpspec_abi::trace_recovery::{self as tr, TraceFailure};
@@ -107,10 +109,6 @@ pub struct CheckMessages {
     /// Constant-level invariants that evaluated to TRUE and were dropped, each once in the
     /// cfg's order, as far as startup got: TLC warns of each as it finds it
     pub constant_invariants: Vec<String>,
-    /// How many of startup's prints came before TLC checked the ASSUMEs, which it warns of
-    /// the cfg's checks and counts the tableau's branches before; none where startup ended
-    /// before the ASSUMEs, after all of them
-    pub before_assumptions: Option<usize>,
     /// State predicates supplied as properties
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
@@ -136,13 +134,8 @@ pub struct Report {
     /// What the search counted; for a failure, up to where it stopped
     pub stats: Stats,
     pub trace: Option<Trace>,
-    /// What Print and PrintT printed, in order: each print's values as TLC writes them on one
-    /// line, `Print(out, val)`'s two and `PrintT(out)`'s one, which TLC prints joined by two
-    /// spaces after it pretty-prints each
-    pub prints: Vec<Vec<String>>,
-    /// How many of `prints`, from the first, startup made before Init
-    pub startup_prints: usize,
-    pub(super) init_end: Option<usize>,
+    /// What Print and PrintT printed, the finalizers' prints included
+    pub prints: PrintLog,
     /// How the cfg's checks were read, as the generator notes them
     pub notes: Vec<String>,
     /// Whether the check wrote a file or started a process, as the startup definitions and
@@ -155,9 +148,6 @@ pub struct Report {
     pub draws: Draws,
     /// Additional messages from TLC's replay of an initial-state error
     pub init_diagnostic: Option<InitDiagnostic>,
-    /// What TLC's liveness step on the state the search stopped expanding printed, which
-    /// TLC prints after the trace and its finalizers
-    pub liveness_prints: Vec<Vec<String>>,
     /// Inputs for finalizers or the reason replay is unavailable
     pub replay_inputs: Result<crate::ReplayInputs, String>,
     /// Per-action coverage counts when `Options::coverage` was set
@@ -194,25 +184,235 @@ pub enum PossibleRegisters {
 /// The register TLC's `_Possible` module counts its predicates in
 pub const POSSIBLE_REGISTER: &str = "s:_possible";
 
-/// Values the check printed, by the part of the check that printed them
-pub struct PrintGroups<'a> {
-    /// Startup definitions and assumptions
-    pub startup: &'a [Vec<String>],
-    /// Initial state generation and checks
-    pub initial: &'a [Vec<String>],
-    /// Exploration before trace recovery
-    pub search: &'a [Vec<String>],
+/// The part of a check that printed a value, in the order the parts begin
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrintPhase {
+    /// Computing the constants and reading the cfg, before TLC warns of the cfg's checks
+    #[default]
+    Constants,
+    /// Checking the ASSUMEs
+    Assumptions,
+    /// Generating and checking the initial states
+    Initial,
+    /// Exploring the states after them
+    Search,
+    /// Recovering a failure's trace, its ALIAS included
+    Recovery,
+    /// Checking the `_POSSIBLE` predicates and the POSTCONDITIONs
+    Checks,
+    /// The liveness step on the state the search stopped expanding, which the check takes
+    /// before the trace's recovery and TLC prints after the trace and its finalizers
+    Liveness,
+    /// Expanding the state the search stopped at again to place an error, which TLC prints
+    /// before the call stack it reports
+    Replay,
 }
 
-impl Report {
-    /// Output by stage, absent if the recorded boundaries disagree with the print log
-    pub fn print_groups(&self) -> Option<PrintGroups<'_>> {
-        let end = self.init_end.unwrap_or(self.prints.len());
-        Some(PrintGroups {
-            startup: self.prints.get(..self.startup_prints)?,
-            initial: self.prints.get(self.startup_prints..end)?,
-            search: self.prints.get(end..)?,
-        })
+impl PrintPhase {
+    /// Whether TLC prints it whatever the check after startup gives
+    fn startup(self) -> bool {
+        self < Self::Initial
+    }
+}
+
+/// One `Print` or `PrintT`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintEntry {
+    pub phase: PrintPhase,
+    /// The values as TLC writes them on one line, `Print(out, val)`'s two and `PrintT(out)`'s
+    /// one, which TLC prints joined by two spaces after it pretty-prints each
+    pub values: Vec<String>,
+}
+
+/// Where a print stands in its check's [`PrintLog`], or where the next one would
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PrintAt(usize);
+
+impl PrintAt {
+    /// How many prints come before it
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Everything a check printed, in the order it ran. Nothing moves an entry, so a trace's
+/// events name the prints made among its rows by their [`PrintAt`]
+#[derive(Clone, Debug, Default)]
+pub struct PrintLog {
+    entries: Vec<PrintEntry>,
+    /// Where Init finished and Search began, including any initial-phase recovery prints
+    initial_end: Option<PrintAt>,
+}
+
+impl PartialEq for PrintLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.initial_end() == other.initial_end()
+    }
+}
+
+impl Eq for PrintLog {}
+
+impl PrintLog {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[PrintEntry] {
+        &self.entries
+    }
+
+    /// The print that stands at `at`
+    pub fn get(&self, at: PrintAt) -> Option<&PrintEntry> {
+        self.entries.get(at.0)
+    }
+
+    /// The prints that stand in `range`, each with its place, none where the log is shorter
+    pub fn within(&self, range: Range<usize>) -> impl Iterator<Item = (PrintAt, &PrintEntry)> {
+        let start = range.start;
+        let entries = self.entries.get(range).unwrap_or_default().iter();
+        let placed = entries.enumerate();
+        placed.map(move |(i, entry)| (PrintAt(start + i), entry))
+    }
+
+    /// Every print's values, in the order the check ran
+    pub fn values(&self) -> Vec<&[String]> {
+        self.entries.iter().map(|e| e.values.as_slice()).collect()
+    }
+
+    /// The values `phase` printed
+    pub fn in_phase(&self, phase: PrintPhase) -> Vec<&[String]> {
+        let entries = self.entries.iter().filter(|e| e.phase == phase);
+        entries.map(|e| e.values.as_slice()).collect()
+    }
+
+    /// Every print's values, without the phases
+    pub fn into_values(self) -> Vec<Vec<String>> {
+        self.entries.into_iter().map(|e| e.values).collect()
+    }
+
+    /// Where the prints of startup and Init end, whose failures TLC reports before its count of
+    /// the initial states
+    pub fn initial_end(&self) -> PrintAt {
+        if let Some(end) = self.initial_end {
+            return end;
+        }
+        let first_after = self.entries.iter().position(|e| {
+            matches!(
+                e.phase,
+                PrintPhase::Search | PrintPhase::Liveness | PrintPhase::Replay | PrintPhase::Checks
+            )
+        });
+        PrintAt(first_after.unwrap_or(self.entries.len()))
+    }
+
+    /// The values startup printed
+    pub(crate) fn startup(&self) -> impl Iterator<Item = &Vec<String>> {
+        let startup = self.entries.iter().take_while(|e| e.phase.startup());
+        startup.map(|e| &e.values)
+    }
+}
+
+impl FromIterator<PrintEntry> for PrintLog {
+    fn from_iter<I: IntoIterator<Item = PrintEntry>>(entries: I) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
+            initial_end: None,
+        }
+    }
+}
+
+/// The log as the check writes it, with the phase it is in
+#[derive(Default)]
+pub(crate) struct Printing {
+    log: RefCell<PrintLog>,
+    phase: Cell<PrintPhase>,
+}
+
+impl Printing {
+    /// Adds a print of the current phase
+    pub(crate) fn record(&self, values: Vec<String>) {
+        let phase = self.phase.get();
+        (self.log.borrow_mut().entries).push(PrintEntry { phase, values });
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.log.borrow().len()
+    }
+
+    /// Where the next print will stand
+    pub(crate) fn next(&self) -> PrintAt {
+        PrintAt(self.len())
+    }
+
+    /// The places of the prints made since `from`
+    pub(crate) fn since(&self, from: PrintAt) -> impl Iterator<Item = PrintAt> + use<> {
+        (from.0..self.len()).map(PrintAt)
+    }
+
+    pub(crate) fn log(&self) -> std::cell::Ref<'_, PrintLog> {
+        self.log.borrow()
+    }
+
+    pub(crate) fn take(&self) -> PrintLog {
+        self.log.take()
+    }
+
+    pub(crate) fn phase(&self) -> PrintPhase {
+        self.phase.get()
+    }
+
+    /// Moves the check to `phase`, and gives the one it leaves
+    pub(crate) fn enter(&self, phase: PrintPhase) -> PrintPhase {
+        if phase == PrintPhase::Search {
+            let mut log = self.log.borrow_mut();
+            let end = PrintAt(log.entries.len());
+            log.initial_end.get_or_insert(end);
+        }
+        self.phase.replace(phase)
+    }
+
+    /// Runs `f` in `phase`, then puts back the phase it replaced
+    pub(crate) fn within<T>(&self, phase: PrintPhase, f: impl FnOnce() -> T) -> T {
+        let was = self.enter(phase);
+        let out = f();
+        self.enter(was);
+        out
+    }
+
+    /// Drops the prints from `n` on, which an evaluation TLC never makes printed
+    pub(crate) fn truncate(&self, n: usize) {
+        let mut log = self.log.borrow_mut();
+        log.entries.truncate(n);
+        if let Some(end) = &mut log.initial_end {
+            end.0 = end.0.min(n);
+        }
+    }
+
+    /// Takes the prints from `n` on out of the log
+    pub(crate) fn split_off(&self, n: usize) -> Vec<Vec<String>> {
+        let mut log = self.log.borrow_mut();
+        let entries = log.entries.split_off(n);
+        if let Some(end) = &mut log.initial_end {
+            end.0 = end.0.min(n);
+        }
+        entries.into_iter().map(|e| e.values).collect()
+    }
+
+    /// Drops the prints in `range`, none of which a trace names
+    pub(crate) fn drain(&self, range: Range<usize>) {
+        let mut log = self.log.borrow_mut();
+        let start = range.start;
+        let removed_end = range.end.min(log.entries.len());
+        log.entries.drain(range);
+        if let Some(end) = &mut log.initial_end
+            && end.0 > start
+        {
+            end.0 = start + end.0.saturating_sub(removed_end);
+        }
     }
 }
 
@@ -240,10 +440,10 @@ pub(super) fn possible_registers(m: &Machine<'_>) -> PossibleRegisters {
         }
         Ok(Some(counts))
     };
-    let Ok(explorer) = extract(&m.regs.borrow()) else {
+    let Ok(explorer) = extract(&m.registers.values.borrow()) else {
         return PossibleRegisters::Foreign;
     };
-    let idle = match &*m.init_regs.borrow() {
+    let idle = match &*m.registers.after_init.borrow() {
         Some(regs) => match extract(regs) {
             Ok(m) => m,
             Err(()) => return PossibleRegisters::Foreign,
@@ -251,4 +451,150 @@ pub(super) fn possible_registers(m: &Machine<'_>) -> PossibleRegisters {
         None => explorer.clone(),
     };
     PossibleRegisters::Counts { explorer, idle }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_log_tracks_phases_boundaries_and_restores_phase_on_error() {
+        let printing = Printing::default();
+        assert_eq!(printing.phase(), PrintPhase::Constants);
+        printing.record(vec!["c".into()]);
+        printing.enter(PrintPhase::Assumptions);
+        printing.record(vec!["a".into()]);
+        printing.enter(PrintPhase::Initial);
+        printing.record(vec!["i".into()]);
+        let after_init = printing.next();
+        let failed: Result<(), &str> = printing.within(PrintPhase::Recovery, || {
+            printing.record(vec!["ir".into()]);
+            Err("stop")
+        });
+        assert_eq!(failed, Err("stop"));
+        assert_eq!(printing.phase(), PrintPhase::Initial);
+        printing.enter(PrintPhase::Search);
+        printing.record(vec!["s".into()]);
+        printing.within(PrintPhase::Liveness, || printing.record(vec!["l".into()]));
+        printing.within(PrintPhase::Replay, || printing.record(vec!["rp".into()]));
+        printing.enter(PrintPhase::Checks);
+        printing.record(vec!["p".into()]);
+
+        let log = printing.take();
+        assert_eq!(after_init.index(), 3);
+        assert_eq!(log.initial_end().index(), 4);
+        assert_eq!(
+            log.startup().collect::<Vec<_>>(),
+            vec![&vec!["c".to_owned()], &vec!["a".to_owned()]]
+        );
+        assert_eq!(log.in_phase(PrintPhase::Initial), vec![vec!["i"]]);
+        assert_eq!(log.in_phase(PrintPhase::Recovery), vec![vec!["ir"]]);
+        assert_eq!(log.in_phase(PrintPhase::Search), vec![vec!["s"]]);
+        assert_eq!(log.in_phase(PrintPhase::Liveness), vec![vec!["l"]]);
+        assert_eq!(log.in_phase(PrintPhase::Replay), vec![vec!["rp"]]);
+        assert_eq!(log.in_phase(PrintPhase::Checks), vec![vec!["p"]]);
+        assert_eq!(
+            log.values(),
+            vec![
+                vec!["c"],
+                vec!["a"],
+                vec!["i"],
+                vec!["ir"],
+                vec!["s"],
+                vec!["l"],
+                vec!["rp"],
+                vec!["p"],
+            ]
+        );
+        let slice: Vec<_> = log
+            .within(2..5)
+            .map(|(at, e)| (at.index(), e.phase, e.values[0].as_str()))
+            .collect();
+        assert_eq!(
+            slice,
+            vec![
+                (2, PrintPhase::Initial, "i"),
+                (3, PrintPhase::Recovery, "ir"),
+                (4, PrintPhase::Search, "s"),
+            ]
+        );
+    }
+
+    #[test]
+    fn print_log_keeps_explicit_initial_end_across_recovery_and_mutations() {
+        // recovery prints before Search stay inside Init; recovery prints after entering Search
+        // stay outside Init even when Search prints nothing first
+        let printing = Printing::default();
+        printing.enter(PrintPhase::Initial);
+        printing.record(vec!["i".into()]);
+        printing.within(PrintPhase::Recovery, || printing.record(vec!["ir".into()]));
+        printing.enter(PrintPhase::Search);
+        printing.within(PrintPhase::Recovery, || printing.record(vec!["sr".into()]));
+        let log = printing.take();
+        assert_eq!(log.initial_end().index(), 2);
+
+        // truncate, split_off and drain keep the recorded boundary valid
+        let printing = Printing::default();
+        printing.enter(PrintPhase::Initial);
+        printing.record(vec!["i0".into()]);
+        printing.record(vec!["i1".into()]);
+        printing.within(PrintPhase::Recovery, || printing.record(vec!["ir".into()]));
+        printing.enter(PrintPhase::Search);
+        printing.record(vec!["s0".into()]);
+        printing.drain(0..1);
+        assert_eq!(printing.log().initial_end().index(), 2);
+        let tail = printing.split_off(2);
+        assert_eq!(tail, vec![vec!["s0"]]);
+        assert_eq!(printing.log().initial_end().index(), 2);
+        printing.truncate(1);
+        assert_eq!(printing.log().initial_end().index(), 1);
+    }
+
+    #[test]
+    fn print_log_equality_compares_effective_initial_end() {
+        // an empty log that entered Search compares equal to PrintLog::default()
+        let empty = Printing::default();
+        empty.enter(PrintPhase::Initial);
+        empty.enter(PrintPhase::Search);
+        assert_eq!(empty.take(), PrintLog::default());
+
+        // a non-empty log whose explicit boundary matches the fallback compares equal to a
+        // log built without an explicit boundary
+        let with_search = Printing::default();
+        with_search.enter(PrintPhase::Initial);
+        with_search.record(vec!["i".into()]);
+        with_search.within(PrintPhase::Recovery, || {
+            with_search.record(vec!["ir".into()])
+        });
+        with_search.enter(PrintPhase::Search);
+        with_search.record(vec!["s".into()]);
+        let with_search = with_search.take();
+        let from_iter: PrintLog = with_search.entries().iter().cloned().collect();
+        assert_eq!(with_search, from_iter);
+
+        // logs with the same entries but different effective initial_end stay distinct
+        let init_recovery = Printing::default();
+        init_recovery.enter(PrintPhase::Initial);
+        init_recovery.record(vec!["i".into()]);
+        init_recovery.within(PrintPhase::Recovery, || {
+            init_recovery.record(vec!["r".into()])
+        });
+        init_recovery.enter(PrintPhase::Search);
+        let init_recovery = init_recovery.take();
+
+        let search_recovery = Printing::default();
+        search_recovery.enter(PrintPhase::Initial);
+        search_recovery.record(vec!["i".into()]);
+        search_recovery.enter(PrintPhase::Search);
+        search_recovery.within(PrintPhase::Recovery, || {
+            search_recovery.record(vec!["r".into()])
+        });
+        let search_recovery = search_recovery.take();
+
+        assert_eq!(init_recovery.entries(), search_recovery.entries());
+        assert_ne!(init_recovery, search_recovery);
+        let fallback_only: PrintLog = init_recovery.entries().iter().cloned().collect();
+        assert_eq!(init_recovery, fallback_only);
+        assert_ne!(search_recovery, fallback_only);
+    }
 }

@@ -365,7 +365,7 @@ Next == x' = x"#,
     .unwrap();
     assert_eq!(report.verdict, Verdict::Passed);
     assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
-    assert_eq!(report.prints, [vec![r#""captured""#]]);
+    assert_eq!(report.prints.values(), [vec![r#""captured""#]]);
     assert!(!report.changed_world);
 }
 
@@ -393,7 +393,12 @@ Next == x' = x /\ PrintT(x)"#,
             let (run, exit) = ready.search()?;
             let report = run.finish(exit)?.report;
             assert_eq!(snapshot.draw_position().get(), 2);
-            assert_eq!(snapshot.output().prints, report.prints[..2]);
+            assert_eq!(
+                snapshot.output().prints,
+                report
+                    .prints
+                    .in_phase(warpspec_interp::PrintPhase::Assumptions)
+            );
             Ok(report)
         })
         .unwrap()
@@ -403,8 +408,11 @@ Next == x' = x /\ PrintT(x)"#,
     assert_eq!(live.prints, recorded.prints);
     assert_eq!(recorded.verdict, Verdict::Passed);
     assert_eq!((recorded.stats.generated, recorded.stats.distinct), (2, 1));
-    assert_eq!(recorded.startup_prints, 2);
-    assert_eq!(recorded.prints[2..], [vec!["7"]]);
+    let startup = recorded
+        .prints
+        .in_phase(warpspec_interp::PrintPhase::Assumptions);
+    let searched = warpspec_interp::PrintPhase::Search;
+    assert_eq!(recorded.prints.in_phase(searched), [vec!["7"]]);
     let call = |n| {
         let value = Value::Lazy(Lazy::Interval(1, n).into());
         DrawCall::RandomElement(DrawInput::new(&value, Budget::TLC32_TEST).unwrap())
@@ -412,7 +420,7 @@ Next == x' = x /\ PrintT(x)"#,
     let inputs = recorded.replay_inputs.unwrap();
     assert_eq!(
         inputs.clone().replay_draws([call(3), call(3)]).unwrap(),
-        [recorded.prints[0][0].clone(), recorded.prints[1][0].clone()]
+        [startup[0][0].clone(), startup[1][0].clone()]
     );
     assert_eq!(
         inputs.clone().replay_draws([call(3), call(4)]),

@@ -235,7 +235,7 @@ impl Search<'_, '_, Claimed> {
             pos += 1;
             Ok(true)
         };
-        self.m.level.set(0);
+        self.m.search.level.set(0);
         enumerate_init(
             self.m,
             self.init,
@@ -282,7 +282,7 @@ impl Search<'_, '_, Claimed> {
             found = Some((act.label(), state));
             Ok(false)
         };
-        self.m.level.set(level);
+        self.m.search.level.set(level);
         enumerate_named(self.m, from, &mut next, &mut Sink::new(&mut emit)).map_err(unmatched)?;
         found.ok_or_else(mismatch)
     }
@@ -306,7 +306,7 @@ impl Search<'_, '_, Claimed> {
         let id = parent.ok_or_else(mismatch)?;
         let depth = self.nodes[id as usize].level;
         self.stats.generated = depth;
-        *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         if let claim::Search::Dfid { bound, .. } = self.evidence.0.claim.request().search {
             return self
                 .dfid_parent(id, depth, depth + 1 < bound.get())?
@@ -337,7 +337,7 @@ impl Search<'_, '_, Claimed> {
     /// Init, Next and the tableau of its safety part
     pub(in crate::check) fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
         let path = self.finite_path()?;
-        self.m.effects.set(Effects::Run);
+        self.m.set_effects(Effects::Run);
         self.safety_temporal(path.property, &path.nodes, Some(&path.actions))
     }
 
@@ -396,7 +396,7 @@ impl Search<'_, '_, Claimed> {
             .clone();
         self.stats = self.evidence.0.stats();
         self.install_counts();
-        *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         self.evidence.0.confirm_lookups(self)?;
         Ok(FinitePath {
             property,

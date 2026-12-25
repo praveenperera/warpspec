@@ -1,0 +1,144 @@
+//! The frames of local names, what a name is bound to, and operator values
+
+use std::rc::Rc;
+
+use warpspec_sema::hir::{Bind, Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
+
+use crate::error::{Fault, R};
+use crate::eval::memo::Memo;
+use crate::eval::recursion::Activation;
+use crate::value::{Dom, Value};
+
+/// The frames of local names, innermost first
+pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
+
+pub(crate) struct Frame<'p> {
+    pub slots: Vec<Binding<'p>>,
+    pub(super) activation: Option<Rc<Activation<'p>>>,
+    pub next: Env<'p>,
+}
+
+impl<'p> Frame<'p> {
+    pub(crate) fn new(slots: Vec<Binding<'p>>, next: Env<'p>) -> Self {
+        Self {
+            slots,
+            next,
+            activation: None,
+        }
+    }
+}
+
+/// What a local name is bound to
+pub(crate) enum Binding<'p> {
+    Val(Value),
+    /// An argument not yet evaluated, as an action's operator gets one: it may read primed
+    /// variables that only later conjuncts assign
+    Thunk(&'p Expr, Env<'p>),
+    /// An argument an expression passes to an operator, evaluated where the body first uses
+    /// it, as TLC passes a `LazyValue`, so one the body never reads never runs; its value is
+    /// kept for the states it was computed in
+    Arg(&'p Expr, Env<'p>, Memo<'p>),
+    /// An operator argument
+    Op(Closure<'p>),
+    /// A LET definition of the group whose frame holds it, with how the frame was entered,
+    /// and the value it keeps for the states it was computed in
+    Let(&'p LetDef, LetFrom, Memo<'p>),
+}
+
+/// How a LET's frame was entered, which decides whether TLC keeps the values of its
+/// zero-argument definitions
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LetFrom {
+    /// Evaluated as an expression: TLC keeps each definition's value once computed in the
+    /// frame, so an effect in it (`TLCSet`, `Print`, `TLCGet`) runs once however often it is
+    /// read
+    Expression,
+    /// Walked as part of Init or an action: TLC evaluates a definition again at each use
+    Action,
+    /// Walked while searching an ENABLED's witness, which TLC's `enabled` does with the
+    /// definitions in its context, as an expression's; each is evaluated again at each use,
+    /// as an action's
+    Enabled,
+}
+
+impl LetFrom {
+    /// Whether the frame keeps each definition's value once computed
+    pub(crate) fn keeps_values(self) -> bool {
+        match self {
+            LetFrom::Expression => true,
+            LetFrom::Action | LetFrom::Enabled => false,
+        }
+    }
+
+    /// Whether TLC holds the frame's definitions in its `Context`: its walk of Init and of
+    /// an action (`getInitStates`, `getNextStates`, `getActions`) takes a LET's body without
+    /// them, which keeps `TLCEval`'s cache of a constant there
+    pub(crate) fn in_tlc_context(self) -> bool {
+        match self {
+            LetFrom::Expression | LetFrom::Enabled => true,
+            LetFrom::Action => false,
+        }
+    }
+}
+
+/// An operator value
+#[derive(Clone)]
+pub(crate) enum Closure<'p> {
+    Global(OpId),
+    Lambda(&'p Lambda, Env<'p>),
+    /// A LET definition, with the LET's frame
+    Let(&'p LetDef, Rc<Frame<'p>>),
+    /// An operator constant no cfg value reaches, which fails only where it is applied
+    Undefined,
+}
+
+/// Looks a slot up: its binding and the frame holding it
+pub(crate) fn lookup<'e, 'p>(
+    env: &'e Env<'p>,
+    s: LocalSlot,
+) -> (&'e Binding<'p>, &'e Rc<Frame<'p>>) {
+    let mut f = env.as_ref().expect("a compiled slot is in scope");
+    for _ in 0..s.depth {
+        f = f.next.as_ref().expect("a compiled slot is in scope");
+    }
+    (&f.slots[s.idx as usize], f)
+}
+
+pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
+    Some(Rc::new(Frame::new(slots, env.clone())))
+}
+
+/// The frame of a LET's definitions
+pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> Env<'p> {
+    push(
+        env,
+        g.defs
+            .iter()
+            .map(|d| Binding::Let(d, from, Memo::default()))
+            .collect(),
+    )
+}
+
+/// The slots one bound binds for member `x`: the member, or a tuple's parts
+pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
+    // ContextEnumerator requires a TupleValue even when a function has keys 1..n
+    if b.tuple && !matches!(x, Value::Seq(_, Dom::Tuple)) {
+        return Err(Fault::eval("Argument mismatch in operator application.%1"));
+    }
+    destructure_slots(b, x)
+}
+
+pub(super) fn destructure_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
+    if !b.tuple {
+        return Ok(vec![Binding::Val(x.clone())]);
+    }
+    match x {
+        Value::Seq(xs, _) if xs.len() == b.n as usize => {
+            Ok(xs.iter().cloned().map(Binding::Val).collect())
+        }
+        _ => Err(Fault::eval(format!(
+            "Attempted to bind a tuple of {} names to {x}",
+            b.n
+        ))),
+    }
+}

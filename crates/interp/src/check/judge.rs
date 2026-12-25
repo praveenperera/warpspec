@@ -89,7 +89,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
     pub(super) fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
-        self.m.level.set(level);
+        self.m.search.level.set(level);
         first_invariant(self.m, self.props, t)
     }
 
@@ -131,7 +131,7 @@ impl<'p> Machine<'p> {
         props: &ResolvedProps<'p>,
         t: St<'_>,
     ) -> R<Option<(usize, Breach)>> {
-        self.level.set(1);
+        self.search.level.set(1);
         let cx = Ctx::succ(None, t);
         for (k, p) in props.init_props.iter().enumerate() {
             let breach = match self.eval(p.expr, &p.env, &cx) {
@@ -161,7 +161,7 @@ impl<'p> Machine<'p> {
         level: u64,
     ) -> R<Option<(usize, Breach)>> {
         let (parts, cx) = (&props.action_props, Ctx::succ(Some(s), t));
-        self.level.set(level);
+        self.search.level.set(level);
         for (k, prop) in parts.iter().enumerate() {
             let breach = match self.eval(prop.expr, &prop.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
@@ -220,7 +220,7 @@ impl<'p> Machine<'p> {
             Checks::All => Asked::All,
         };
         let conjuncts = self.constraints().conjuncts(asked);
-        self.level.set(level);
+        self.search.level.set(level);
         let cx = Ctx::succ(None, t);
         for c in &conjuncts[known.held.min(conjuncts.len())..] {
             match early::holds(self, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
@@ -238,11 +238,15 @@ impl<'p> Machine<'p> {
             // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
             // as it evaluates Next, and with `Trace` ending at the source state `s`
             let popped = if self.prog.uses_trace {
-                self.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
+                self.search
+                    .trace_prefix
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(Vec::pop)
             } else {
                 None
             };
-            self.level.set(level.saturating_sub(1));
+            self.search.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(s), t);
             let mut out = None;
             for c in self.action_constraints(asked) {
@@ -259,7 +263,7 @@ impl<'p> Machine<'p> {
                 }
             }
             if let Some(rec) = popped
-                && let Some(p) = self.trace_prefix.borrow_mut().as_mut()
+                && let Some(p) = self.search.trace_prefix.borrow_mut().as_mut()
             {
                 p.push(rec);
             }

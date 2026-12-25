@@ -320,9 +320,9 @@ impl<'p> Machine<'p> {
             _ => return Ok(self.actions.get_or_init(Vec::new)),
         };
         let mut host = Host { m: self, sites };
-        self.splitting_actions.set(true);
+        self.startup.splitting_actions.set(true);
         let actions = self.with_levels(1, None, || actions::split(&mut host, root, &None, name));
-        self.splitting_actions.set(false);
+        self.startup.splitting_actions.set(false);
         let actions = actions.map_err(|e| match e {
             actions::SplitError::Throws(t) => match t {
                 actions::Thrown::NotDefinition { name } => SplitFailure::Refused(

@@ -896,7 +896,7 @@ mod interrupted {
                     matches!(&err, LowerError::Declined(_)),
                     "expected a decline, got {err:?}"
                 );
-                assert_eq!(ready.startup_prints(), [vec![r#""startup""#]]);
+                assert_eq!(ready.startup_prints().values(), [vec![r#""startup""#]]);
                 Ok(())
             },
         )

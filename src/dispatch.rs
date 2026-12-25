@@ -400,7 +400,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             StartupOutcome::Settled(done) => {
                 if let Backend::Gpu { cuda } = r.backend {
                     let found = output.settled_message(&done);
-                    startup_prints = done.prints;
+                    startup_prints = done.prints.into_values();
                     Err(eligibility::mode(
                         cuda,
                         &format!("startup settled the check before the GPU search: {found}"),
@@ -412,7 +412,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
             StartupOutcome::Ready(ready) => {
                 output.reached(report::Stage::Search);
-                startup_prints = ready.startup_prints();
+                startup_prints = ready.startup_prints().into_values();
                 if let Some(why) = plan.refuses(&ready) {
                     race.give_up();
                     return Ok(report::Completion::declined(why));

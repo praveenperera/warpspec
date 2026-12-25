@@ -1,0 +1,586 @@
+//! Calling definitions, operator values and functions
+
+use warpspec_sema::evaluation::{Defer, FunctionTarget};
+use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
+use warpspec_tlc_value::{RuntimeClass, SelectMiss};
+
+use crate::diagnostic::ValueSource;
+use crate::error::{Fault, R, TlcError};
+use crate::eval::Machine;
+use crate::eval::context::Ctx;
+use crate::eval::env::{Binding, Closure, Env, lookup, push};
+use crate::eval::lazy::Callable;
+use crate::eval::memo::Memo;
+use crate::eval::recursion::{EntryState, RecursiveFunction};
+use crate::eval::state_memo::Memoized;
+use crate::value::Value;
+
+/// The refusal of an undefined operator passed to an operator TLC computes in Java: the JVM
+/// fails to cast it to a value before the method runs, applied or not
+pub(crate) fn undefined_java_operand() -> Fault {
+    Fault::unsupported(
+        "a constant with no value passed as an operator to one TLC computes in Java, which fails on it by a Java cast",
+    )
+}
+
+/// An action application either tests a built entry or walks a lambda's body
+pub(crate) enum ActionApplication<'p> {
+    Value(Value),
+    Walk(&'p Expr, Env<'p>),
+}
+
+impl<'p> Machine<'p> {
+    pub(crate) fn local(&self, s: LocalSlot, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let (b, frame) = lookup(env, s);
+        match b {
+            Binding::Val(v) => Ok(v.clone()),
+            Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
+            Binding::Arg(x, tenv, memo) => {
+                match memo.get_callable(cx, self.budget(), None) {
+                    Some(Callable::Val(v, _)) => return Ok(v),
+                    Some(Callable::Lambda {
+                        binds,
+                        sets,
+                        body,
+                        env: lenv,
+                        state,
+                    }) => {
+                        let v =
+                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                        memo.put(cx, &v);
+                        return Ok(v);
+                    }
+                    None => {}
+                }
+                let v = self.eval(x, tenv, cx)?;
+                memo.put(cx, &v);
+                Ok(v)
+            }
+            Binding::Let(d, from, memo) => {
+                if !d.params.is_empty() {
+                    return Err(Fault::unsupported("an operator used as a value"));
+                }
+                // an expression's LET keeps every value, as TLC keeps it, effects and all;
+                // one an action walks keeps only a value that cannot differ between uses
+                let keep = d.memo || from.keeps_values();
+                if keep {
+                    match memo.get_callable(cx, self.budget(), Some(frame)) {
+                        Some(Callable::Val(v, _)) => return Ok(v),
+                        Some(Callable::Lambda {
+                            binds,
+                            sets,
+                            body,
+                            env: lenv,
+                            state,
+                        }) => {
+                            let v =
+                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                            memo.put(cx, &v);
+                            return Ok(v);
+                        }
+                        None => {}
+                    }
+                }
+                let fenv = Some(frame.clone());
+                let v = self.eval(&d.body, &fenv, cx)?;
+                if keep {
+                    memo.put(cx, &v);
+                }
+                Ok(v)
+            }
+            Binding::Op(c) => match c {
+                Closure::Global(id) if self.prog.hir.ops[*id].params.is_empty() => {
+                    self.call_global(*id, &[], env, cx)
+                }
+                _ => Err(Fault::unsupported("an operator used as a value")),
+            },
+        }
+    }
+
+    pub(super) fn call_global_lazy(
+        &self,
+        id: OpId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        mode: FunctionTarget,
+    ) -> R<Callable<'p>> {
+        let op = &self.prog.hir.ops[id];
+        check_arity(op, args)?;
+        let cache = self.prog.cache(id);
+        if op.params.is_empty() {
+            // a definition SpecProcessor failed to compute is left to the caller's EvalControl
+            if let Some(v) = self.folded(id)? {
+                return Ok(Callable::Val(v, ValueSource::Unsourced));
+            }
+            if op.rec_fn
+                && let ExprKind::FuncCons(binds, body) = &op.body.kind
+            {
+                let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
+                return Ok(Callable::Lambda {
+                    binds,
+                    sets,
+                    body,
+                    env: None,
+                    state,
+                });
+            }
+            let body_mode = if op.rec_fn {
+                FunctionTarget::KeepLazy
+            } else {
+                mode
+            };
+            // use `subst` / `state_memo` only when already cached; never force an uncached
+            // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
+            if let Some(memo) = &cache.subst {
+                if let Some(v) = memo.get(cx) {
+                    return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
+                }
+                let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
+                if let Callable::Val(v, _) = &res {
+                    memo.put(cx, v);
+                }
+                return Ok(res);
+            }
+            if let Some(memo) = &cache.state_memo {
+                let key = match memo.get(self, op, cx)? {
+                    Memoized::Hit(v) => {
+                        return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
+                    }
+                    Memoized::Miss(key) => key,
+                };
+                let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
+                if let (Some(key), Callable::Val(v, _)) = (key, &res) {
+                    memo.put(key, v);
+                }
+                return Ok(res);
+            }
+            return self.eval_lazy_mode(&op.body, &None, cx, body_mode);
+        }
+        if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
+            let entry = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
+        }
+        let slots = self.global_args(id, args, env, cx)?;
+        let fenv = push(&None, slots);
+        let mode = if op.rec_fn {
+            FunctionTarget::KeepLazy
+        } else {
+            mode
+        };
+        self.eval_lazy_mode(&op.body, &fenv, cx, mode)
+    }
+
+    /// [`Machine::call_closure`], leaving a function the call gives unbuilt
+    pub(super) fn call_closure_lazy(
+        &self,
+        c: &Closure<'p>,
+        applied: &'p Expr,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        mode: FunctionTarget,
+    ) -> R<Callable<'p>> {
+        match c {
+            Closure::Global(id) => self.call_global_lazy(*id, args, env, cx, mode),
+            Closure::Lambda(l, lenv) => {
+                let slots = args
+                    .iter()
+                    .map(|a| self.arg_binding(a, 0, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                if slots.len() != l.params as usize {
+                    return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
+                }
+                let fenv = push(lenv, slots);
+                self.eval_lazy_mode(&l.body, &fenv, cx, mode)
+            }
+            Closure::Let(d, frame) => {
+                let fenv = Some(frame.clone());
+                if d.params.is_empty() {
+                    return self.eval_lazy_mode(&d.body, &fenv, cx, mode);
+                }
+                let slots = args
+                    .iter()
+                    .zip(&d.params)
+                    .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                let fenv = push(&fenv, slots);
+                self.eval_lazy_mode(&d.body, &fenv, cx, mode)
+            }
+            Closure::Undefined => Err(self.undefined_application(applied)),
+        }
+    }
+
+    /// Evaluates the entry `body` of a function used in `cx`, whose entries read `state`. A
+    /// function the entry returns unbuilt was built on that state too, and keeps it
+    pub(super) fn eval_entry(
+        &self,
+        body: &'p Expr,
+        env: &Env<'p>,
+        state: EntryState,
+        cx: &Ctx,
+        mode: FunctionTarget,
+    ) -> R<Callable<'p>> {
+        let mut result = self.eval_lazy_mode(body, env, state.context(cx), mode)?;
+        if let (EntryState::Startup, Callable::Lambda { state: kept, .. }) = (state, &mut result) {
+            *kept = EntryState::Startup;
+        }
+        Ok(result)
+    }
+
+    /// Applies `target` to `args`, evaluating the body lazily under `result_mode` when `Some`
+    pub(super) fn apply_callable(
+        &self,
+        target: Callable<'p>,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        result_mode: Option<FunctionTarget>,
+    ) -> R<Callable<'p>> {
+        let (binds, sets, body, fenv, state) = match target {
+            Callable::Val(fv, source) => {
+                // TLC checks it applies a function before it evaluates the argument
+                if !fv.is_fcn() {
+                    let reason = format!(
+                        "A non-function ({} {fv}) was applied as a function.",
+                        fv.describe()
+                    );
+                    // Tool.evalAppl raises this itself, never through a value's source
+                    self.freeze(
+                        crate::CheckError::Raised(TlcError::Eval(reason.clone())),
+                        None,
+                    );
+                    return Err(Fault::eval(reason));
+                }
+                let k = self.function_key(args, env, cx)?;
+                if let Value::LazyFun(id) = fv {
+                    return self
+                        .lazy_fun_apply(id, &k)
+                        .map(|v| Callable::Val(v, ValueSource::Unknown));
+                }
+                return fv
+                    .select_placing_miss(&k, self.budget(), |miss, reason| {
+                        // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
+                        // on a wrong-kind key, and only the receiver on a missing index or field
+                        let formatted: &[&Value] = match miss {
+                            SelectMiss::WrongKeyKind => &[&k],
+                            SelectMiss::OutOfDomain => &[&fv],
+                        };
+                        match source {
+                            ValueSource::Built(at) => self.freeze_formatting(
+                                crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
+                                Some(at),
+                                formatted,
+                            ),
+                            ValueSource::Unsourced => self.freeze_formatting(
+                                crate::CheckError::Raised(TlcError::Eval(reason.clone())),
+                                None,
+                                formatted,
+                            ),
+                            // only tuple and record misses reach this callback; the expression
+                            // frame keeps their source unknown unless we can place it above
+                            ValueSource::Unknown => {}
+                        }
+                        Fault::eval(reason)
+                    })
+                    .map(|v| Callable::Val(v, ValueSource::Unknown));
+            }
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state,
+            } => (binds, sets, body, env, state),
+        };
+        let key = self.function_key(args, env, cx)?;
+        let use_cx = cx;
+        let cx = state.context(cx);
+        let _domain = self.early_domain(body, &sets);
+        let domain_miss = |key: &Value| -> Fault {
+            let mut ks = String::new();
+            key.write_tla(&mut ks);
+            let ppr_k = crate::formats::ppr(&ks);
+            if let Ok(fv) = self.build_func_cons(binds, &sets, body, &fenv, cx) {
+                let mut fs = String::new();
+                fv.write_tla(&mut fs);
+                let ppr_f = crate::formats::ppr(&fs);
+                let fault = fv.select_fault(key,
+                    Fault::eval(format!(
+                        "In applying the function\n{ppr_f},\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+                    )),
+                );
+                self.raised_here_formatting(&[key, &fv], &fault);
+                fault
+            } else {
+                let fault = Fault::eval(format!(
+                    "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+                ));
+                self.raised_here_formatting(&[key], &fault);
+                fault
+            }
+        };
+        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
+        let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
+        if let Some(mode) = result_mode {
+            self.eval_entry(body, &inner, state, use_cx, mode)
+        } else {
+            self.eval(body, &inner, cx)
+                .map(|v| Callable::Val(v, ValueSource::Unknown))
+        }
+    }
+
+    /// The bindings of the arguments `args` of the global operator `id`
+    fn global_args(
+        &self,
+        id: OpId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Binding<'p>>> {
+        let op = &self.prog.hir.ops[id];
+        args.iter()
+            .zip(&op.params)
+            .zip(&op.read_once)
+            .map(|((a, &k), &once)| {
+                let b = self.arg_binding(a, k, env, cx, Defer::value(once))?;
+                // the method fails before it runs, though the body here may never apply it
+                if matches!(b, Binding::Op(Closure::Undefined))
+                    && self.prog.java_operators.contains(&id)
+                {
+                    return Err(undefined_java_operand());
+                }
+                Ok(b)
+            })
+            .collect()
+    }
+
+    /// The binding an argument expression passes for a parameter of arity `arity`
+    pub(crate) fn arg_binding(
+        &self,
+        a: &'p Expr,
+        arity: u32,
+        env: &Env<'p>,
+        _cx: &Ctx,
+        defer: Defer,
+    ) -> R<Binding<'p>> {
+        if arity > 0 {
+            return self.operator_argument(a, env).map(Binding::Op);
+        }
+        Ok(match (defer, &a.kind) {
+            (Defer::EachUse | Defer::Once, _) => Binding::Thunk(a, env.clone()),
+            // a literal or a variable reads the same value at each use as the one a kept
+            // value would hold, and fails alike, so keeping it saves nothing; a bound value
+            // is that value already
+            (
+                Defer::FirstUse,
+                ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Var(_) | ExprKind::Primed(_),
+            ) => Binding::Thunk(a, env.clone()),
+            (Defer::FirstUse, ExprKind::Local(s)) => match lookup(env, *s).0 {
+                Binding::Val(v) => Binding::Val(v.clone()),
+                _ => Binding::Arg(a, env.clone(), Memo::default()),
+            },
+            (Defer::FirstUse, _) => Binding::Arg(a, env.clone(), Memo::default()),
+        })
+    }
+
+    pub(super) fn call_global(
+        &self,
+        id: OpId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let op = &self.prog.hir.ops[id];
+        check_arity(op, args)?;
+        let cache = self.prog.cache(id);
+        if op.params.is_empty() {
+            if let Some(v) = self.folded(id)? {
+                return Ok(v);
+            }
+            if op.rec_fn
+                && let ExprKind::FuncCons(binds, body) = &op.body.kind
+            {
+                let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
+                return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
+            }
+            if let Some(memo) = &cache.subst {
+                if let Some(v) = memo.get(cx) {
+                    return Ok(v);
+                }
+                let v = self.eval(&op.body, &None, cx)?;
+                memo.put(cx, &v);
+                return Ok(v);
+            }
+            if let Some(memo) = &cache.state_memo {
+                let key = match memo.get(self, op, cx)? {
+                    Memoized::Hit(v) => return Ok(v),
+                    Memoized::Miss(key) => key,
+                };
+                let v = self.eval(&op.body, &None, cx)?;
+                if let Some(key) = key {
+                    memo.put(key, &v);
+                }
+                return Ok(v);
+            }
+            return self.eval(&op.body, &None, cx);
+        }
+        if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
+            let entry = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval(entry.body, &entry.env, entry.state.context(cx));
+        }
+        let slots = self.global_args(id, args, env, cx)?;
+        let fenv = push(&None, slots);
+        self.eval(&op.body, &fenv, cx)
+    }
+
+    /// The value of the application `applied` of the operator value `c` to `args`
+    pub(crate) fn call_closure(
+        &self,
+        c: &Closure<'p>,
+        applied: &'p Expr,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        match c {
+            Closure::Global(id) => self.call_global(*id, args, env, cx),
+            Closure::Lambda(l, lenv) => {
+                let slots = args
+                    .iter()
+                    .map(|a| self.arg_binding(a, 0, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                if slots.len() != l.params as usize {
+                    return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
+                }
+                let fenv = push(lenv, slots);
+                self.eval(&l.body, &fenv, cx)
+            }
+            Closure::Let(d, frame) => {
+                let fenv = Some(frame.clone());
+                if d.params.is_empty() {
+                    return self.eval(&d.body, &fenv, cx);
+                }
+                let slots = args
+                    .iter()
+                    .zip(&d.params)
+                    .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                let fenv = push(&fenv, slots);
+                self.eval(&d.body, &fenv, cx)
+            }
+            Closure::Undefined => Err(self.undefined_application(applied)),
+        }
+    }
+
+    /// TLC's error for the application `applied` of an operator nothing defines, raised before
+    /// any argument is evaluated: it names the parameter applied, whatever was passed for it
+    fn undefined_application(&self, applied: &Expr) -> Fault {
+        match self.prog.applied_parameters.get(&applied.id()) {
+            Some(f) => self.eval_error(
+                &format!(
+                    "In evaluation, the identifier {f} is either undefined or not an operator."
+                ),
+                applied,
+            ),
+            None => Fault::Internal("an applied operator parameter without a name".into()),
+        }
+    }
+
+    /// Calls an operator value on argument values
+    pub(crate) fn apply_closure(&self, c: &Closure<'p>, args: Vec<Value>, cx: &Ctx) -> R<Value> {
+        let _g = self.enter()?;
+        let slots: Vec<Binding<'p>> = args.into_iter().map(Binding::Val).collect();
+        match c {
+            Closure::Global(id) => {
+                let op = &self.prog.hir.ops[*id];
+                if op.params.len() != slots.len() || op.params.iter().any(|&k| k > 0) {
+                    return Err(Fault::unsupported(format!(
+                        "{} applied as an operator argument",
+                        op.name
+                    )));
+                }
+                let fenv = push(&None, slots);
+                self.eval(&op.body, &fenv, cx)
+            }
+            Closure::Lambda(l, lenv) => {
+                if slots.len() != l.params as usize {
+                    return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
+                }
+                let fenv = push(lenv, slots);
+                self.eval(&l.body, &fenv, cx)
+            }
+            Closure::Let(d, frame) => {
+                if d.params.len() != slots.len() || d.params.iter().any(|&k| k > 0) {
+                    return Err(Fault::unsupported(format!(
+                        "{} applied as an operator argument",
+                        d.name
+                    )));
+                }
+                let fenv = push(&Some(frame.clone()), slots);
+                self.eval(&d.body, &fenv, cx)
+            }
+            Closure::Undefined => Err(undefined_java_operand()),
+        }
+    }
+
+    /// Tool.getInitStatesAppl builds reducible constructors before the key
+    /// while getNextStatesApplSwitch requests KeepLazy on the target alone
+    pub(crate) fn action_application(
+        &self,
+        f: &'p Expr,
+        control: FunctionTarget,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<ActionApplication<'p>> {
+        let _lazy = self.enter_lazy();
+        let target = match control {
+            FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
+            FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
+        };
+        let Callable::Lambda {
+            binds,
+            sets,
+            body,
+            env: fenv,
+            // an action walks the entry on the step being built, not on the function's state
+            state: _,
+        } = target
+        else {
+            if matches!(
+                target,
+                Callable::Val(ref v, _) if v.runtime_class() == RuntimeClass::FcnLambda
+            ) {
+                return Err(Fault::unsupported(
+                    "an action through a stored unbuilt function",
+                ));
+            }
+            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+                unreachable!("a built function returns a value")
+            };
+            return Ok(ActionApplication::Value(v));
+        };
+        let arg = self.function_key(args, env, cx)?;
+        let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
+            Fault::eval(format!(
+                "In applying a function, the argument {k} is not in its domain"
+            ))
+        })?;
+        let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
+        Ok(ActionApplication::Walk(body, inner))
+    }
+}
+
+/// Refuses a call the resolver built with another number of arguments than the operator takes,
+/// before a cached, folded or saved value could answer it
+pub(super) fn check_arity(op: &OpDef, args: &[Expr]) -> R<()> {
+    match args.len() == op.params.len() {
+        true => Ok(()),
+        false => Err(Fault::unsupported(format!(
+            "{} applied to {} arguments",
+            op.name,
+            args.len()
+        ))),
+    }
+}

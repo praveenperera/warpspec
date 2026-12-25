@@ -7,7 +7,9 @@
 mod tlc_out;
 
 use warpspec_abi::finalization::OutputEvent;
-use warpspec_interp::{FinalReport, Limits, Options, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_interp::{
+    FinalReport, Limits, Options, PrintPhase, RunConfig, StartupOutcome, Stop, startup,
+};
 use warpspec_tlc_value::formats::print_text;
 
 /// The fixture `name` checked through the typed run
@@ -32,15 +34,20 @@ fn run(name: &str) -> Result<FinalReport, Stop> {
 /// of the prints and the printed states
 fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
     let first = |p: &Vec<String>| print_text(p).lines().next().unwrap_or_default().to_string();
-    let mut order: Vec<String> = r
-        .report
-        .prints
+    let log = &r.report.prints;
+    let finalizers = [PrintPhase::Recovery, PrintPhase::Checks];
+    let mut order: Vec<String> = log
+        .entries()
         .iter()
-        .map(|p| format!("P:{}", first(p)))
+        .filter(|p| !finalizers.contains(&p.phase))
+        .map(|p| format!("P:{}", first(&p.values)))
         .collect();
     for e in r.finalized.transcript.events() {
         match e {
-            OutputEvent::Print(p) => order.push(format!("P:{}", first(p))),
+            OutputEvent::Print(at) => {
+                let print = log.get(*at).expect("a print of the log");
+                order.push(format!("P:{}", first(&print.values)));
+            }
             OutputEvent::Row => order.push("S".into()),
             OutputEvent::Header
             | OutputEvent::Behavior

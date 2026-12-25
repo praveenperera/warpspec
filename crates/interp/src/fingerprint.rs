@@ -141,7 +141,7 @@ pub(crate) fn state_key<'p>(
         for v in t.values() {
             order::settle(v.clone(), budget)?;
         }
-        m.level.set(level);
+        m.search.level.set(level);
         return Ok(StateKey {
             key: Some(view_key(m, view, t.st())?),
             state: None,
@@ -177,10 +177,10 @@ pub(crate) fn state_key<'p>(
         // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
         // and `Trace`) and on `new TLCStateMut(minvals)` otherwise, whose `TLCState.level`
         // is 1 and whose `TLCExt!Trace` is a singleton of `minvals`
-        m.level.set(if orbit.changed { 1 } else { level });
+        m.search.level.set(if orbit.changed { 1 } else { level });
         let saved_trace = if orbit.changed && prog.uses_trace {
             let rec = m.state_record(&orbit.state)?;
-            Some(m.trace_prefix.replace(Some(vec![rec])))
+            Some(m.search.trace_prefix.replace(Some(vec![rec])))
         } else {
             None
         };
@@ -190,9 +190,9 @@ pub(crate) fn state_key<'p>(
             false => evaluate(),
         };
         if let Some(prev) = saved_trace {
-            *m.trace_prefix.borrow_mut() = prev;
+            *m.search.trace_prefix.borrow_mut() = prev;
         }
-        m.level.set(level);
+        m.search.level.set(level);
         return Ok(StateKey {
             key: Some(key?),
             state: Some(built),

@@ -14,6 +14,7 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::value::Value;
 
+use crate::check::PrintPhase;
 use crate::check::failure::{At, Failure, recovery};
 use crate::check::judge::{Breach, InModel};
 use crate::check::recovery::render::Head;
@@ -78,8 +79,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok((met, caught))
     }
 
-    // both checkers replay against the states admitted before the original error, and what the
-    // pass prints follows the trace in TLC's output, with -continue and without it
+    /// Expands state `i` again as TLC's call-stack tool does, against the states admitted
+    /// before the original error. What the pass prints follows the trace in TLC's output, with
+    /// `-continue` and without it
     pub(in crate::check) fn replay_actions(
         &mut self,
         i: u32,
@@ -89,8 +91,21 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         failure: &VerifiedFailure,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
+        let replay = || self.expand_again(i, s, depth, buf, failure);
+        m.output.prints.within(PrintPhase::Replay, replay)
+    }
+
+    fn expand_again(
+        &mut self,
+        i: u32,
+        s: &List<Value>,
+        depth: u64,
+        buf: &mut Vec<Option<Value>>,
+        failure: &VerifiedFailure,
+    ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
+        let m = self.m;
         let rng = m.rng_state();
-        m.level.set(depth);
+        m.search.level.set(depth);
         if self.prog.uses_random_search {
             m.seed_state_rng(s);
         }
@@ -109,7 +124,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     if states.len() == states.capacity() {
                         let growth = states.len().max(4);
-                        m.memory
+                        m.limits
+                            .memory
                             .admit((growth * std::mem::size_of_val(vars)) as u64, || {
                                 "diagnostic successors".into()
                             })?;
@@ -156,7 +172,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     if let Some(r) = saved {
                         m.set_rng_state(r);
                     }
-                    m.level.set(depth);
+                    m.search.level.set(depth);
                     self.within_limits()?;
                     if let Some(stop) = stop {
                         break 'actions stop;

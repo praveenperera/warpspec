@@ -16,13 +16,14 @@ use crate::startup::Started;
 use crate::value::Cancel;
 
 use crate::check::Found;
+use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::{Stats, Trace};
-use crate::check::stop::{Printed, Stop, stop};
+use crate::check::stop::{Stop, stop};
 use crate::check::store::{Node, Pool, Seen};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{NextCause, PropertyKind, Verdict};
@@ -98,7 +99,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     started: Started<'a>,
     limits: Limits,
     start: Instant,
-    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
     let finalizing = request.finalizing;
@@ -173,7 +174,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     started: Started<'a>,
     limits: Limits,
     start: Instant,
-    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+    progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     run: Run<E, impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Explored>>,
 ) -> Result<(Found, Option<Ending>), Stop> {
     let Run {
@@ -217,7 +218,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     };
     // what TLC computes once at startup is done; what follows it computes for each state
     m.enter_stage(crate::eval::Stage::Search);
-    m.distinct.set(Some(0));
+    m.search.distinct.set(Some(0));
     let mut s = Search {
         init_rng: m.rng_state(),
         m,
@@ -247,9 +248,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     };
     if !E::LIVE {
         // verification cannot publish a search effect
-        m.effects.set(Effects::Deferred(Deferral::Verification));
+        m.set_effects(Effects::Deferred(Deferral::Verification));
     }
-    let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
+    let mut publish = progress(&m.output.prints.log(), under_symmetry.as_ref());
     let r = explore(&mut s, &mut publish);
     // a full table stops the search as the compiled checker's does, which keeps what it
     // printed before then
@@ -257,11 +258,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         if !E::LIVE {
             return Err(stop(mismatch()));
         }
-        let startup = m.startup_prints();
-        return Err(Stop::TableFull(Printed {
-            prints: m.prints.take(),
-            startup,
-        }));
+        return Err(Stop::TableFull(m.output.prints.take()));
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {
@@ -281,7 +278,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     if prog.plan.alias.is_some()
         && let Some(actions) = m.actions.get()
     {
-        let mut messages = m.messages.borrow_mut();
+        let mut messages = m.output.messages.borrow_mut();
         for action in actions {
             let at = prog
                 .locations
@@ -308,12 +305,15 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     )) && let Some([action]) = prog.spec_info.actions.as_deref()
     {
-        m.messages
+        m.output
+            .messages
             .borrow_mut()
             .diagnostic_actions
             .insert(action.name.clone(), Some(action.loc.location()));
     }
-    if m.queue.get() == crate::eval::Queue::Finished && (s.live.is_some() || unreduced.is_some()) {
+    if m.search.queue.get() == crate::eval::Queue::Finished
+        && (s.live.is_some() || unreduced.is_some())
+    {
         return Err(Stop::Unsupported(
             "liveness on a graph stopped by TLCSet before the next dequeue".into(),
         ));
@@ -377,8 +377,8 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn install_counts(&self) {
-        self.m.distinct.set(Some(self.stats.distinct));
-        self.m.diameter.set(Some(self.stats.depth));
+        self.m.search.distinct.set(Some(self.stats.distinct));
+        self.m.search.diameter.set(Some(self.stats.depth));
     }
 
     /// Whether the search ran past its time limit, or was given up
@@ -413,7 +413,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
 
     /// Whether a limit or the memory gate stopped the search, so no count it reached is TLC's
     pub(super) fn stopped_short(&self) -> bool {
-        self.limit.is_some() || self.m.memory.stopped().is_some()
+        self.limit.is_some() || self.m.limits.memory.stopped().is_some()
     }
 
     /// Stops the search past its limits
