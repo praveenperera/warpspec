@@ -13,7 +13,7 @@ use warpspec_bin::warpspec;
 use xtask::fuzz::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
 use xtask::fuzz::diff::{self, Case, Check, CheckResult, Field, Oracles, Session};
 use xtask::fuzz::minimize;
-use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, Walk, WsMode};
+use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, Unanswered, Walk, WsMode};
 use xtask::fuzz::spec::{Action, Cmp, Expr, Init, Kind, Spec, Update, Var};
 use xtask::fuzz::templates::Template;
 
@@ -498,6 +498,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 | (Template::SetQuantifier, 1) => Some((2, 1, 1)),
                 // the interpreter walks both occurrences of 1 in the mixed UNION
                 (Template::Multiplicity, 0) => Some((13, 3, 2)),
+                (Template::InfiniteCompare, 1) => Some((12, 6, 4)),
                 _ => None,
             };
             if let Some((generated, distinct, depth)) = counts {
@@ -549,12 +550,9 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         | Template::Subseq,
                         1,
                     ) => result == CheckResult::Agree,
-                    (_, Template::LazyFunction, _)
-                    | (
-                        _,
-                        Template::Override | Template::InfiniteCompare | Template::RuntimeClassSet,
-                        1,
-                    ) => result.terminal() == Terminal::Refused,
+                    (_, Template::LazyFunction | Template::RuntimeClassSet, 1) => {
+                        result.terminal() == Terminal::Refused
+                    }
                     _ => result.terminal() == Terminal::Unsupported,
                 };
                 if !expected {
@@ -564,6 +562,33 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     interpreted.record(result.terminal());
                 }
             }
+            // these runs reach a trap in a function entry or on an infinite set value
+            // spill compares against bfs, so its reference alone could mask a missing trap
+            let outcome = match (t, seed) {
+                (Template::Override, 1) => Outcome::EvalError(Some(76)),
+                (Template::LazyFunction, 0) => Outcome::EvalError(Some(75)),
+                (Template::InfiniteCompare, 1) => Outcome::Pass,
+                _ => continue,
+            };
+            assert_eq!(reference.outcome, outcome, "{t:?} {seed}");
+            for mode in [WsMode::Bfs, WsMode::Spill, WsMode::Backend(CpuBackend::Jit)] {
+                let run = s.made(mode).expect("each forced runner was checked");
+                assert_eq!(
+                    run.backend.as_deref(),
+                    Some(mode.backend().name()),
+                    "{t:?} {seed} {mode:?}"
+                );
+                assert_eq!(
+                    run.outcome,
+                    Outcome::Unanswered(Unanswered::Backend),
+                    "{t:?} {seed} {mode:?}"
+                );
+            }
+            let auto = s.check(Check::ColdAuto).unwrap();
+            assert!(
+                declined_auto_agrees(&mut s, &auto),
+                "{t:?} {seed}: {auto:?}"
+            );
         }
         match t {
             Template::TlcgetKey => assert_eq!(interpreted.matched(), 1),
