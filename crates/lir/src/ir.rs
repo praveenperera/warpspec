@@ -564,13 +564,15 @@ pub enum ArenaFn {
     RecOfVec,
     /// `fun_of_vec(v: u64) -> (u32, bool)`: the function of the buffer's (key, value) pairs
     FunOfVec,
+    /// `is_a_bag(x: u32) -> (bool, bool)`
+    IsABag,
 }
 
 impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 43] = [
+    pub const ALL: [ArenaFn; 44] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -614,6 +616,7 @@ impl ArenaFn {
         ArenaFn::SeqOfVec,
         ArenaFn::RecOfVec,
         ArenaFn::FunOfVec,
+        ArenaFn::IsABag,
     ];
 
     /// Its name after `gm::`: the generated model's own for the operations it calls by name,
@@ -663,6 +666,7 @@ impl ArenaFn {
             ArenaFn::SeqOfVec => "seq_of_vec",
             ArenaFn::RecOfVec => "rec_of_vec",
             ArenaFn::FunOfVec => "fun_of_vec",
+            ArenaFn::IsABag => "is_a_bag",
         }
     }
 
@@ -681,7 +685,7 @@ impl ArenaFn {
             ArenaFn::Int => (vec![i], ok(h)),
             ArenaFn::Interval => (vec![i.clone(), i], ok(h)),
             ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len => (vec![h], ok(i)),
-            ArenaFn::GetBool => (vec![h], ok(b)),
+            ArenaFn::GetBool | ArenaFn::IsABag => (vec![h], ok(b)),
             ArenaFn::Eq | ArenaFn::Mem | ArenaFn::Subseteq => (vec![h.clone(), h], ok(b)),
             ArenaFn::MemLazy | ArenaFn::SubseteqLazy => (vec![h.clone(), h], ok(b)),
             ArenaFn::Union

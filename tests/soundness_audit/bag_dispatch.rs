@@ -1,8 +1,10 @@
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
-use crate::harness::AUTO_COLD;
-use crate::support::{Tlc, assert_report, check, modes, write_module, write_spec};
+use crate::harness::{AUTO_COLD, counts, repo};
+use crate::support::{BACKENDS, Tlc, assert_report, check, modes, write_module, write_spec};
 
 /// The report of each run of module `M`, which checks `x = 0 /\ invariant`, with the run's
 /// name and backend
@@ -153,22 +155,31 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
     let trace = [json!({"x": 0})];
     let sum = r"[e \in {0} |-> 2147483647 - x] (+) SetToBag({0})";
     let total = "BagCardinality(<<2147483647 - x, 1>>)";
-    for (name, condition, wrapped) in [
+    enum Overflow {
+        Addition,
+        Cardinality,
+        FunctionEntry,
+    }
+    for (name, condition, site) in [
         (
             "BagSum",
             format!("CopiesIn(0, ({sum})) - 1 = 2147483647"),
-            false,
+            Overflow::Addition,
         ),
-        ("BagTotal", format!("{total} - 1 = 2147483647"), false),
+        (
+            "BagTotal",
+            format!("{total} - 1 = 2147483647"),
+            Overflow::Cardinality,
+        ),
         (
             "WrappedSum",
             format!(r"DOMAIN [k \in {{1}} |-> {sum}] = {{1}}"),
-            true,
+            Overflow::FunctionEntry,
         ),
         (
             "WrappedTotal",
             format!(r"DOMAIN [k \in {{1}} |-> {total}] = {{1}}"),
-            true,
+            Overflow::FunctionEntry,
         ),
     ] {
         let spec = format!(
@@ -184,7 +195,8 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
             for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);
-                if past_i64 || matches!(backend, "jit" | "rustc") {
+                let compiled = matches!(site, Overflow::Cardinality) && !flags.is_empty();
+                if past_i64 || forces_compiled(backend) && !compiled {
                     assert_eq!(code, Some(1), "{at}: {report}");
                     assert_eq!(report["result"], "stopped", "{at}: {report}");
                     assert_eq!(report["error"]["reason"], "unsupported", "{at}: {report}");
@@ -198,10 +210,11 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
                     assert_report(&at, code, report, &Tlc::Passed((1, 2, 1)));
                     continue;
                 }
-                let expected = if wrapped {
-                    Tlc::Successor(75, "next_evaluation", &trace)
-                } else {
-                    Tlc::Successor(255, "int_overflow", &trace)
+                let expected = match site {
+                    Overflow::FunctionEntry => Tlc::Successor(75, "next_evaluation", &trace),
+                    Overflow::Addition | Overflow::Cardinality => {
+                        Tlc::Successor(255, "int_overflow", &trace)
+                    }
                 };
                 let report = assert_report(&at, code, report, &expected);
                 let counts = crate::harness::closing(&report);
@@ -245,12 +258,11 @@ fn nested_modules_keep_their_definitions() {
 
 #[test]
 fn bare_instances_keep_their_java_owner() {
-    verify_declined(
+    verify(
         "EXTENDS Integers\nINSTANCE Bags",
         "~IsABag([a |-> 1])",
         &[("Bags", "IsABag(B) == FALSE")],
-        Decline::JavaMethod("Bags!IsABag"),
-        Answer::violated_initially("Inv", &[json!({"x": "0"})]),
+        Tlc::Violated("Inv", &[json!({"x": 0})]),
     );
     verify_declined(
         "EXTENDS Integers\nINSTANCE Bitwise",
@@ -288,11 +300,6 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, report) = check(&tla, &conf, backend, &[]);
-        if forces_compiled(backend) {
-            let why = Decline::JavaMethod("Bags!BagCardinality");
-            assert_declined(backend, code, &report, why);
-            continue;
-        }
         let trace = [json!({"x": "0"}), json!({"x": "1"})];
         let want = Answer::invariant_error(255, "Inv", (2, 2, 2), &trace);
         assert_answer(backend, code, &report, &want);
@@ -351,6 +358,120 @@ fn bag_cup_compares_from_the_right_key() {
                 &want
             };
             assert_report(&format!("{expr} on {backend}"), code, v, expected);
+        }
+    }
+}
+
+fn passes(spec: &Path, cfg: &Path, expected: (u64, u64, u64), extra: &[String]) {
+    for backend in BACKENDS {
+        let (code, report) = check(spec, cfg, backend, extra);
+        let v = assert_report(backend, code, report, &Tlc::Passed(expected));
+        assert_eq!(v["result"], "ok", "{v}");
+        if forces_compiled(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+        }
+        assert!(v["trace"].is_null(), "{v}");
+    }
+}
+
+#[test]
+fn function_graphs_match_tlc() {
+    let dir = repo().join("specs/regress");
+    for (spec, cfg) in [
+        ("BagNonFunction", "BagNonFunction"),
+        ("BagRuntime", "BagRuntimeRecord"),
+        ("BagRuntime", "BagRuntimeRtFun"),
+        ("BagRuntime", "BagRuntimeValue"),
+        ("BagSparse", "BagSparse"),
+        ("BagValue", "BagValue"),
+        ("BagVarRecord", "BagVarRecord"),
+        ("BagVarRecord", "BagVarRecordValue"),
+    ] {
+        passes(
+            &dir.join(format!("{spec}.tla")),
+            &dir.join(format!("{cfg}.cfg")),
+            (2, 4, 1),
+            &[],
+        );
+    }
+    let base = repo().join("tests/specs/tier0/StandardReplaceBags");
+    passes(
+        &base.with_extension("tla"),
+        &base.with_extension("cfg"),
+        (3, 4, 3),
+        &[],
+    );
+}
+
+#[test]
+fn only_the_matching_count_matters_in_every_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"
+---- MODULE Counts ----
+EXTENDS Integers, Bags, TLC
+CONSTANT M
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+V == IF x = 0 THEN TRUE ELSE x
+B == IF x = 0 THEN [a |-> 2] ELSE <<x, x + 1>>
+Inv == /\ IsABag(<<>>) /\ IsABag([i \in {} |-> 0])
+       /\ ~IsABag(M) /\ ~IsABag(<<{1}>>) /\ ~IsABag(<<0>>)
+       /\ IsABag([a |-> V]) = (x > 0)
+       /\ IsABag(B) /\ BagCardinality(B) = (IF x = 0 THEN 2 ELSE 2 * x + 1)
+       /\ CopiesIn(IF x = 0 THEN "a" ELSE 1, B) = (IF x = 0 THEN 2 ELSE x)
+       /\ BagIn(IF x = 0 THEN "a" ELSE 1, B)
+       /\ CopiesIn(1, <<x-1, "bad">>) = x-1
+       /\ BagIn(1, <<x-1, "bad">>) = (x > 1)
+       /\ CopiesIn(3, <<V>>) = 0 /\ ~BagIn(3, <<V>>)
+       /\ CopiesIn(1, (1 :> 2) @@ (2 :> "bad")) = 2
+       /\ CopiesIn(3, (2 :> "bad")) = 0
+       /\ BagCardinality(<<>>) = 0 /\ CopiesIn("a", <<>>) = 0
+====
+"#;
+    let cfg = "CONSTANT M = M\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (spec, cfg) = write_spec(dir.path(), "Counts", body, cfg);
+    for mode in modes(dir.path(), "Counts") {
+        passes(&spec, &cfg, (3, 4, 3), &mode);
+    }
+}
+
+#[test]
+fn next_errors_keep_their_class_and_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\n";
+    for (guard, exit, kind) in [
+        ("BagIn(x+1, [a |-> 2])", 75, "next_evaluation"),
+        ("CopiesIn(x+1, <<FALSE>>) = 0", 255, "next_evaluation"),
+        ("BagCardinality(<<x>>) = 0", 255, "next_evaluation"),
+        (
+            "BagCardinality(<<2147483647,x+1>>) = 0",
+            255,
+            "int_overflow",
+        ),
+        (
+            r"BagCardinality([i \in 1..(x+2) |-> 1073741824]) = 0",
+            255,
+            "int_overflow",
+        ),
+    ] {
+        let spec = format!(
+            r"---- MODULE BadCount ----
+EXTENDS Integers, Bags
+VARIABLE x
+Init == x = 0
+Next == ({guard}) /\ x' = 1
+====
+"
+        );
+        let (tla, conf) = write_spec(dir.path(), "BadCount", &spec, cfg);
+        let trace = [json!({"x": 0})];
+        let want = Tlc::Successor(exit, kind, &trace);
+        for backend in BACKENDS {
+            let (code, report) = check(&tla, &conf, backend, &["--tlc-ints".into()]);
+            let v = assert_report(backend, code, report, &want);
+            assert_eq!(v["result"], "error", "{v}");
+            assert_eq!(counts(&v), (1, 1, 1), "{v}");
         }
     }
 }

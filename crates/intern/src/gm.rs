@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::arena::InternArena;
-use warpspec_value::canon::{Build, OpErrorClass, OpFault, ResourceStop};
+use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
 
 use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::{RestoreError, SeedIdentity, Snapshot};
@@ -357,6 +357,16 @@ pub fn get_int(a: &InternArena, x: u32) -> (i64, bool) {
 #[inline]
 pub fn get_bool(a: &InternArena, x: u32) -> (bool, bool) {
     on(a, [x], false, |[x]| a.rt_bool(x))
+}
+
+/// Whether a value is a finite function with strictly positive integer counts
+pub fn is_a_bag(a: &InternArena, x: u32) -> (bool, bool) {
+    on(a, [x], false, |[x]| {
+        let graph = Fcn::of(Read::node(a, a.checked(x)?));
+        Ok(graph.is_some_and(|g| {
+            (0..g.len()).all(|i| matches!(Read::node(a, g.val(a, i)), Node::Int(1..)))
+        }))
+    })
 }
 
 /// `x = y`, raising TLC's error on values it cannot compare. Two failed results are not equal

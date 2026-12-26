@@ -215,8 +215,7 @@ fn bags_whose_keys_come_from_next_match_tlc_in_every_store() {
     }
 }
 
-/// `(+)`, `(-)`, `BagIn` and `CopiesIn` run in Java on operands whose checks the compiler has
-/// no proven order for
+/// `(+)` and `(-)` still require a proven operand order
 #[test]
 fn bag_operators_without_a_proven_operand_order_decline() {
     Model::regress("MapBag").declines(&Answer::pass((85, 277, 7)));
@@ -377,9 +376,7 @@ Inv == TRUE"
     });
 }
 
-/// An invariant that fails to evaluate on a successor leaves the compiled search no evidence
-/// of the state, for a function of any domain, so it stops: at a key some other state has,
-/// and at one no state has
+/// A missing key reports the failing successor whether or not another state holds the key
 #[test]
 fn an_invariant_reading_an_absent_key_is_never_answered_wrongly() {
     let model = |name: &str, inv: &str| {
@@ -396,12 +393,12 @@ Inv == {inv}"
             CHECKED,
         )
     };
-    model("AbsentKey", r"DOMAIN f = {} \/ f[5] = 5").declines(&Answer {
+    model("AbsentKey", r"DOMAIN f = {} \/ f[5] = 5").compiles(&Answer {
         exit: 76,
         counts: (3, 2, 2),
         trace: &["f = <<>>", "f = (2 :> 2)"],
     });
-    model("NeverKey", r"DOMAIN f # {2, 5} \/ f[7] = 5").declines(&Answer {
+    model("NeverKey", r"DOMAIN f # {2, 5} \/ f[7] = 5").compiles(&Answer {
         exit: 76,
         counts: (4, 4, 3),
         trace: &["f = <<>>", "f = (2 :> 2)", "f = (2 :> 2 @@ 5 :> 5)"],
@@ -503,7 +500,7 @@ Inv == DOMAIN f # {{"a", "c d"}}"#
 }
 
 #[test]
-fn bag_conversions_of_another_kind_decline() {
+fn bag_conversions_of_another_kind_report_the_failing_state() {
     let model = |name: &str, inv: &str| {
         Model::new(
             name,
@@ -522,13 +519,13 @@ Inv == x = 0 \/ {inv}"
         counts: (2, 2, 2),
         trace: &["/\\ b = <<1>>\n/\\ x = 0", "/\\ b = <<1, 1>>\n/\\ x = 1"],
     };
-    model("SetToBagOfInt", "SetToBag(x) = b").declines(&want);
-    model("BagToSetOfInt", "BagToSet(x) = {1}").declines(&want);
+    model("SetToBagOfInt", "SetToBag(x) = b").compiles(&want);
+    model("BagToSetOfInt", "BagToSet(x) = {1}").compiles(&want);
 }
 
-/// A map's keys are packed as one presence bit each, up to 64 of them
+/// The arena holds maps whose presence bits would exceed one word
 #[test]
-fn a_map_of_more_keys_than_a_word_holds_declines() {
+fn a_map_of_more_keys_than_a_word_holds_compiles() {
     Model::new(
         "ManyKeys",
         r"EXTENDS Integers
@@ -538,7 +535,7 @@ Next == x < 70 /\ x' = x + 1 /\ f' = [y \in DOMAIN f \union {2 * x} |-> 1]
 Inv == TRUE",
         &format!("{CHECKED}CHECK_DEADLOCK FALSE\n"),
     )
-    .declines(&Answer::pass((71, 71, 71)));
+    .compiles(&Answer::pass((71, 71, 71)));
 }
 
 /// A VIEW that only reads a map compiles, and so does one of a function on compound keys
@@ -572,9 +569,9 @@ V == f"#,
     .compiles(&Answer::pass((4, 9, 3)));
 }
 
-/// `SYMMETRY` over a map and a `VIEW` of one stay with the interpreter
+/// A map can be permuted under symmetry but still requires the interpreter in a view
 #[test]
-fn symmetry_and_view_over_a_map_decline() {
+fn symmetry_over_a_map_compiles_and_view_declines() {
     let step = r"\/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]
            \/ DOMAIN f = {5, 7} /\ f' = [i \in {5} |-> 0]";
     Model::new(
@@ -589,7 +586,7 @@ Sym == Permutations(P)"
         ),
         "CONSTANT P = {p1, p2, p3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\n",
     )
-    .declines(&Answer::pass((2, 3, 2)));
+    .compiles(&Answer::pass((2, 3, 2)));
     Model::new(
         "ViewMap",
         &format!(
