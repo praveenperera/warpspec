@@ -1,6 +1,6 @@
 # Command line
 
-`warpspec --help` and `warpspec <command> --help` list every flag. This page covers what each command does and how it behaves.
+`warpspec --help` lists the commands. Use `warpspec <command> --help` for option names and this page for supported combinations.
 
 - [`warpspec check`](#warpspec-check)
 - [`warpspec gen`](#warpspec-gen)
@@ -91,16 +91,16 @@ If a `CONSTRAINT` removes an initial state, the GPU can lack the state values ne
 
 | Check | Needs |
 |---|---|
-| CPU (the default without a usable GPU) | Nothing else. A cold check of a small model runs in-process on the interpreter; a larger one is compiled in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain |
+| CPU (default when no GPU can run the model) | No extra software. The interpreter and Cranelift JIT are built in. Both can check temporal properties. |
 | Apple silicon GPU | macOS 15 or later. The model is lowered to Metal and compiled in-process, with no Rust toolchain or Xcode |
 | NVIDIA GPU | Only the NVIDIA driver. warpspec writes the kernels as PTX itself for `sm_70` and newer. A check on an older GPU, or of a model the PTX emitter refuses, runs on the CPU. `WARPSPEC_CUDA_BACKEND=nvrtc` compiles with an installed NVRTC instead |
-| `--cpu-backend rustc` | A stable Rust toolchain from [rustup.rs](https://rustup.rs); on Windows also the Visual Studio C++ build tools. The default backend never compiles with rustc ([below](#the-interpreter-and-the-cpu-backends)) |
+| `--cpu-backend rustc` | Stable Rust with Cargo from [rustup.rs](https://rustup.rs); on Windows also the Visual Studio C++ build tools. Automatic selection never invokes rustc. |
 
 <a id="tier-0-and-the-cpu-backends"></a>
 
 ### The interpreter and the CPU backends
 
-Simulation runs on the GPU or the CPU. Automatic selection tries the GPU, then the JIT for supported safety checks, and uses the interpreter when the compiler cannot check the model. Explicit compiled checks stop with exit 1 if a required check is unavailable. The TLC command uses the interpreter for checks that need its event stream.
+Automatic selection can use a GPU for simulation or generation. On the CPU it tries the JIT for supported safety checks and uses the interpreter when the model needs it. A forced compiler stops with exit 1 if it cannot perform a required check.
 
 On Linux, the generator checks the process address-space limit before it expands a set into action branches. If there is not enough space, it stops generation rather than return a partial set of successors.
 
@@ -141,8 +141,8 @@ With DFID, `TLCGet("distinct")`, `TLCGet("generated")`, `TLCGet("queue")` and `T
 ### Simulation and replay
 
 ```sh
-warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --traces 2000
-warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --traces 2000 --replay 141
+warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --num-traces 2000
+warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --num-traces 2000 --replay 141
 warpspec tlc -generate num=2,file=walk,stats=off -depth 30 tests/specs/Jugs
 ```
 
@@ -152,7 +152,7 @@ Behavior numbers start at zero. Keep the mode, seed, depth, trace count and opti
 
 Walks use a GPU when one is available and give the same behaviors, counts and counterexample there as on the CPU. `--gpu` requires the GPU: if it cannot walk the model, the command stops with exit 1 and gives the reason in `gpu_ineligible`. Without `--gpu` the walks start again on the CPU. Use `--cpu` to skip the GPU. Properties, `VIEW`, prints, behavior files, and initial states that a constraint excludes need the CPU. So can a model where evaluating one of several choices raises an error. See [simulating on the GPU](architecture.md#simulating-on-the-gpu).
 
-With automatic CPU selection, behavior files, TLC's `-seed`, and checks that need the TLC runtime use the interpreter. The compiled backends check initial, action and temporal `PROPERTIES`, fairness included. If you force `--cpu-backend jit` or `--cpu-backend rustc` for a case they do not support, the command stops with exit 1 and no verdict. The native `warpspec check --seed` option works with either compiled backend.
+Use automatic selection or `--cpu-backend interp` for walks that need temporal checks, behavior files, TLC's `-seed` or runtime operations. Compiled walks require a complete set of initial states, no `VIEW` and no liveness pass. The native `warpspec check --seed` option works with either CPU compiler.
 
 Compiled safety checks do not repeat successful behaviors in the interpreter. If a behavior fails, only that behavior is replayed to check the trace. The maximum and mean depths count steps after the initial state in completed behaviors only. Both are zero if no behavior completed.
 
@@ -160,10 +160,11 @@ For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one beha
 
 ### What runs where
 
-- Each variable needs a finite type, from a `TypeOK`-style `x \in S` invariant or inferred from its `Init` values and widened by `Next`. A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. A function can gain and lose keys as a bag does, and hold up to 64 different keys over the whole search. If updates preserve the sequence domain, sequence operations such as `Len` and `Append` still work. A value outside its type stops the run as an encoding overflow rather than being checked wrongly. The layout is chosen once, before the search. After an overflow in a compiled search, the default backend checks the spec on the interpreter.
-- Unsupported constructs stop at generation with the construct named, and full tables stop the run. The CPU can move the visited index and the states it keeps, the frontier's included, to disk with `--spill` or `--auto-ram`.
-- Liveness runs on the CPU, on Metal and on NVIDIA GPUs. On a GPU the state graph must fit in the device's memory. A cfg with a `SYMMETRY` or `VIEW`, a model that checks the states a `CONSTRAINT` prunes, a temporal property that a finite behavior can violate (such as `~<>P`) in a model without fairness, a graph the GPU cannot hold, and a failure other than a temporal cycle in a model with `PROPERTIES` go to the CPU, and `--gpu` stops with exit 1 for them. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and the liveness pass still runs direct PTX kernels.
-- The GPU runs the plain breadth-first search, including safety checks under a `SYMMETRY` or `VIEW` (using ordered initial seeding and span-ordered winner selection). On the GPU, `--compact`, `--spill`, and `--simulate` remain refused under a `VIEW`; on the CPU, `--spill` runs under a `VIEW` for liveness checks, `--compact` remains refused under a `VIEW`, and `--simulate` under a `VIEW` is refused only by explicitly compiled CPU backends (`--cpu-backend jit` or `--cpu-backend rustc`), while automatic CPU (`--cpu --simulate`) and `--cpu-backend interp --simulate` run safety specs under a `VIEW` (refusing only when temporal properties are also present). `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks.
+- Compiled checks need a finite layout for each variable. The compiler uses bounds from `Init`, `Next` and invariants such as `x \in S`. It selects the layout before the search. If a value does not fit, automatic selection can retry on the interpreter. A forced CPU compiler stops with an encoding overflow.
+- A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. A function can gain and lose keys as a bag does, and hold up to 64 different keys over the whole search.
+- Metal and NVIDIA GPUs can check liveness if the graph fits in device memory. Liveness needs the CPU with `VIEW` or `SYMMETRY`, or when the model must check states excluded by `CONSTRAINT` or `ACTION_CONSTRAINT`. The CPU also handles temporal properties that require the search to stop at the first finite violation. Automatic selection can fall back to the CPU. `--gpu` stops with exit 1 instead. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and direct PTX kernels check liveness.
+- A plain breadth-first safety check can use the GPU with `VIEW` or `SYMMETRY`. With `VIEW`, use the CPU interpreter for safety simulation and a compiled CPU backend for `--spill`. `--compact` does not support `VIEW`.
+- `--continue`, `--dfid`, checkpoints, coverage, state dumps and runtime operations such as `TLCGet`, `TLCSet` and `Print` need the CPU.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused. A `POSTCONDITION` reads the finished run's counters.
 - A constant definition that reads `TLCGetOrDefault` before the checker starts keeps the default value. A direct call in an `ASSUME` sees earlier register writes. A `POSTCONDITION` reads its own writes before the final search values. If a required final register is unavailable, the check stops without a verdict.
 - A startup definition such as `Dropped == TLCSet("s:k", 3)` can return `TRUE` before a checker exists. It leaves the named register unset. A direct `ASSUME TLCSet("s:k", 3)` writes the register. A numbered register write that cannot run at startup runs when the definition is used. With `CONSTANT C <- Dropped`, each use of `C` runs the write again. It does not read the saved value of `Dropped`. The same rule applies to register reads: a substituted `TLCGetOrDefault` reads the current value at each use. When a configuration entry selects a definition, it evaluates the written body. For example, after `C <- D`, `INVARIANT D` checks the body of `D` on each state. An invariant that refers to `D` inside its body still reads the saved value.
@@ -239,9 +240,9 @@ device: none usable: no NVIDIA GPU found (the CUDA driver sees none)
   to use a GPU here: check that CUDA_VISIBLE_DEVICES leaves a GPU visible and `nvidia-smi` lists it
 ```
 
-The report lists every reason the GPU cannot check the spec, each with its place in the spec where it has one and what to change, and then whether this machine has a GPU the backend can use. The two are separate: a spec can be GPU-eligible on a machine with no GPU, so a CI runner can check that a spec stays GPU-eligible. Blockers from the flags and settings come first, then those from the cfg, then those from the spec.
+The report separates model eligibility from device availability. For example, a CI runner without a GPU can still check that a model is eligible. The report lists known blockers from settings, the configuration and the spec, with source locations and suggested changes where available.
 
-The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or `--threads`, is a blocker of its own. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
+The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or an explicit thread count greater than one, is a blocker of its own. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
 
 Some blockers appear only after others are fixed, because the model cannot be prepared for the GPU until then. The report stops where a check would start compiling kernels. A model that the GPU compiler refuses, or a search that outgrows the GPU's memory, is therefore reported as eligible, and a check of it goes to the CPU with that reason.
 
@@ -249,7 +250,7 @@ If a model is over a size limit you can raise, the hint gives the value that adm
 
 The report never prints what the spec's `Print` calls print, writes its files or starts its processes. A spec whose `ASSUME`s or constants run a process or write a file cannot be judged without doing so, so the report stops with a usage error (exit 1) instead. A spec or cfg that stops a check, such as a parse error or a false `ASSUME`, stops the report with the same message and exit code, but without anything the spec printed (with `--json`, `prints` is empty); otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
 
-`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
+`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--auto-ram`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 
 ### Counterexamples, VIEW and SYMMETRY
 
@@ -277,19 +278,18 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | Flag | |
 |---|---|
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
-| `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on the interpreter and the rest on the GPU when one can run it, else on the Cranelift JIT ([the interpreter](#the-interpreter-and-the-cpu-backends)), `interp` runs the interpreter alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
+| `--cpu-backend auto\|jit\|interp\|rustc` | Select a backend (default `WARPSPEC_CPU_BACKEND` or `auto`). `auto` can use the interpreter, GPU or Cranelift JIT. Add `--cpu` to exclude the GPU. Each other choice selects that CPU engine directly. `cranelift` is an alias for `jit`. |
 | `--threads N\|auto` | CPU threads (default `auto`, one per core). Giving more than one also sets the number of TLC workers the spec sees and keeps the search on the CPU. The default leaves the GPU available, and the spec sees one worker on any machine |
-| `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the GPU when it can, or on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
+| `--simulate`, `--generate` | Sample behaviors instead of exploring all states. Use `--num-traces N` (alias `--traces`, default 10000), `--depth N` (default 100, `-1` for no bound), `--seed N` and `--aril N` (default 0). With a seed, `--replay N` selects one behavior by its zero-based number. See [simulation and replay](#simulation-and-replay). |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
-| `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects every `--checkpoint-interval` seconds (default 300) and on Ctrl-C or SIGTERM (exit 3). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
+| `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects on a timer and on Ctrl-C or SIGTERM (exit 3). Use `--checkpoint-interval N` for a minimum of N seconds between saves (default 300, zero saves every level). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
 | `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level, or per expanded state when `--spill` is given too. Without `--compact`, a check of an initial-state or `[][A]_v` property ignores `--slots` |
 | `--fp128` | Keep both fingerprint words, including when the index spills. Incompatible with `--compact`, `--no-dense-bitmap`, `--simulate` and `--generate` |
 | `--no-dense-bitmap` | Use a narrow fingerprint table even when a bitmap can represent every packed state. Incompatible with `--compact` |
 | `--spill DIR` | Move the visited index into sorted runs under DIR once the resident index reaches its share of the budget or a compact set fills, and the oldest states the search keeps into files there. `--spill-ram BYTES` sets the budget, which defaults to half the available memory |
 | `--auto-ram BYTES` | Set the same budget on a growing table and use the system temporary directory. Incompatible with `--slots`, `--compact` and `--spill` |
 | `--frontier N` | Limit discoveries on one CPU breadth-first level to N, including the initial level |
-| `--gpu-device N` | The NVIDIA GPU to check on, numbered as CUDA numbers them after `CUDA_VISIBLE_DEVICES` (default 0) |
 | `--coverage`, `--dump-dot PATH`, `--dump-states PATH` | Per-action generated and new state counts, as TLC's `-coverage` reports them, the state graph as Graphviz DOT, or every state as TLC's `-dump` writes them ([below](#dumps-and-coverage)) |
 | `--dump-trace-json PATH`, `--dump-trace-tla PATH` | Write the counterexample as TLC's `-dumpTrace json` or `-dumpTrace tla` does ([below](#dumps-and-coverage)) |
 | `--diff-trace` | Print each trace state after the first with only the variables that changed, as TLC's `-difftrace` does |
@@ -298,15 +298,23 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--no-trace`, `--trace-limit N` | Hide traces and suppress counterexample files, or omit each trace longer than N states from the report and say so in `notes`. Neither option skips recovery. |
 | `--lib DIR`, `--int-bits N` | Extra module directory (repeatable), or the bits for an integer no bound covers (1 to 32) |
 | `--seq-words N`, `--seq-cap-room` | Reserve N 64-bit words for an unbounded sequence (1 to 16). For a sequence with a known bound whose length a `CONSTRAINT` reads, `--seq-cap-room` reserves one extra element before search. |
-| `--no-auto-widen` | Stop before compiled search if a proven integer or sequence bound needs more room than the selected layout permits. Otherwise the compiler uses the proven bounds. Neither mode restarts the search to widen the layout. |
+| `--set-cap N` | Reserve room for 1 to 64 members of a sparse set with no proven bound (default 16). |
+| `--no-auto-widen` | Stop if a proven integer, sequence or sparse set bound needs more room than the selected limit permits. Otherwise the compiler uses the proven bounds. Neither mode changes the layout during search. |
 | `--max-code-mb MB`, `--max-temps N` | Stop before search if the generated Rust exceeds MB MiB or the compiler needs more than N temporaries. By default there is no code size limit. Above 4,000,000 temporaries, automatic selection uses the interpreter instead. An explicit limit of 0 removes that limit. The separate compiler expansion limit of 250,000 units always applies. If it is exceeded, automatic selection uses the interpreter. A forced compiled backend stops with exit 1 and no answer. |
-| `--tlc-ints` | Use TLC’s signed 32-bit range for literals, arithmetic and open integer bounds. `warpspec tlc` always uses this mode. |
-| `--install-nvrtc` | Download NVRTC without asking when an NVIDIA check needs it |
-| `--gpu-report` | Report whether the GPU can check the spec, and every reason it cannot, without checking it ([above](#can-it-run-on-the-gpu)) |
+| `--tlc-ints` | Use TLC’s signed 32-bit range for literals, arithmetic and open integer bounds. Cannot be combined with `--int-bits`. `warpspec tlc` always uses this mode. |
+| `--gpu-report` | Report [GPU eligibility and device availability](#can-it-run-on-the-gpu) without searching. A completed report exits 0 even if the model is ineligible. |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
-| `--build-only` | Compile the model for the CPU into the [cache](#warpspec-cache) without searching it, so that a later check starts at once. Startup runs, but makes no write and starts no process. It stops with exit 1 if the model does not compile, if startup needs one of those writes or processes, or with `--gpu`, `--simulate`, `--generate`, `--cpu-backend interp`, or `--cpu-backend rustc` when the cache limit is 0, as the runner is kept nowhere else. |
+| `--build-only` | Compile for the CPU without searching. See [building without a search](#building-without-a-search). |
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
+
+`--gpu-device` and `--install-nvrtc` appear in `check --help` but are not supported. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+
+### Building without a search
+
+`warpspec check Spec.tla --build-only` uses the JIT by default. Use `--cpu-backend rustc` to build a standalone runner instead. A later check can reuse cached code for the same model and settings. A successful build is not a verdict.
+
+Startup runs without file writes or external processes. If startup needs either, or the model cannot compile, the command exits 1. Do not combine `--build-only` with `--no-cache`, `--gpu`, `--gpu-report`, `--simulate`, `--generate` or `--cpu-backend interp`. With a cache limit of zero the JIT can compile but cannot keep its code. The rustc runner needs a cache and stops with exit 1.
 
 ## `warpspec gen`
 
@@ -326,7 +334,7 @@ The manifest gives the intermediate code format, `skip_liveness`, and each file'
 
 ## `warpspec tlc`
 
-Run a breadth-first check with TLC's command line and exit codes. Give the module name with or without `.tla`. The default configuration is the adjacent `.cfg` file. For a relative `-config` name, warpspec looks in the working directory first and then beside the spec.
+Use TLC's command line, signed 32-bit arithmetic and exit codes. This command runs on the CPU and defaults to breadth-first search. Give the module name with or without `.tla`. The default configuration is the adjacent `.cfg` file. For a relative `-config` name, warpspec looks in the working directory first and then beside the spec.
 
 ```bash
 warpspec tlc -workers auto -config MC.cfg MySpec.tla
@@ -336,7 +344,7 @@ warpspec tlc -help
 
 Set `WARPSPEC_TLC_STOP_TAG=1` to also write the stop reason or kind and message to standard error when a check stops with exit 1. This leaves the TLC transcript unchanged. The prefix is the JSON error reason when present, otherwise the error kind. An internal failure prints `fault:` (JSON kind `runner`, reason `fault`). A value outside the compiled encoding prints `encoding_overflow:` (JSON kind `encoding_overflow`).
 
-Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. In plain text and `-tool` output, the interpreter counts the new states found from each expanded state. The outdegree summary (2268) includes zero counts and groups counts of 31 or more at 31. Compiled searches omit this summary.
+Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. `--max-code-mb N` and `--max-temps N` set the same compiler limits as `check`; zero removes the corresponding limit. In plain text and `-tool` output, the interpreter counts the new states found from each expanded state. The outdegree summary (2268) includes zero counts and groups counts of 31 or more at 31. Compiled searches omit this summary.
 
 The state-level warning (2255) names each configured property once. A temporal property can include a state predicate without this warning. A stuttering counterexample can carry a warning (2257) after its last state. Use `-nowarning` to suppress both warnings.
 
@@ -360,7 +368,9 @@ The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` an
 - TLC would print an initial state that failed to evaluate
 - it is combined with `-continue`, `-dfid`, `-simulate`, `-generate` or `-dump`, or with both `-difftrace` and an `ALIAS`
 
-Unsupported requests exit with an error instead of running a different check. These include periodic checkpoints, recovery and `-metadir`. `-checkpoint 0` disables checkpoints. Liveness checks run at the end. Warpspec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
+For a compiled breadth-first safety search without runtime effects, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` with a positive interval to change the directory from `states`. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
+
+`-depth N` and `-aril N` apply only to `-simulate` and `-generate`. Both `-lncheck final` and `-lncheck seqfinal` check liveness at the end. WarpSpec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
 
 ## `warpspec sany`
 

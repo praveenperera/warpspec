@@ -93,12 +93,24 @@ fn check_modes(
     });
 }
 
-fn unsupported(v: &Value) {
+fn stopped_without_state(v: &Value) {
+    assert_eq!(v["exit_code"], 1, "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
     for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
         assert!(v[field].is_null(), "{v}");
     }
+}
+
+fn unsupported(v: &Value) {
+    stopped_without_state(v);
     assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+}
+
+fn next_encoding_overflow(v: &Value) {
+    stopped_without_state(v);
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert_eq!(v["error"]["cause"]["kind"], "limit", "{v}");
+    assert_eq!(v["error"]["cause"]["at"], "capacity", "{v}");
 }
 
 fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)) -> String {
@@ -264,13 +276,28 @@ fn numeral_failure(v: &Value, site: &str, n: &str) {
 
 #[test]
 fn dynamic_next_respects_the_requested_backend() {
-    check_modes(
+    each_mode(
         "---- MODULE Policy ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = IF x = 2147483647 THEN x + 1 ELSE x\nInv == x >= 2147483647\n====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        0,
         255,
-        Some((1, 255)),
-        |v| counts(v, 2),
+        |backend, compat, v| {
+            let forced = matches!(backend, "jit" | "rustc");
+            if forced {
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+            }
+            if compat {
+                assert_eq!(v["exit_code"], 255, "{v}");
+                assert_eq!(v["result"], "error", "{v}");
+                assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
+                assert_eq!(harness::continued_counts(v), (1, 1, 1), "{v}");
+                assert_eq!(v["trace"][0]["vars"]["x"], i32::MAX, "{v}");
+            } else if forced {
+                next_encoding_overflow(v);
+            } else {
+                assert_eq!(v["exit_code"], 0, "{v}");
+                counts(v, 2);
+            }
+        },
     );
 }
 
@@ -302,17 +329,16 @@ fn runtime_integer_limits_in_next_and_invariant() {
                     // a compile-time decline would leave the backend unset
                     assert_eq!(v["cpu_backend"], backend, "{v}");
                 }
-                if forced && (!compat || invariant) {
+                if forced && !compat {
                     assert_eq!(v["exit_code"], 1, "{v}");
-                    if invariant && !compat {
+                    if invariant {
                         assert_eq!(v["result"], "stopped", "{v}");
                         assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
                         assert_eq!(v["error"]["invariant"], "Inv", "{v}");
                         assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
                         assert_eq!(v["trace"][0]["vars"]["x"], i32::MAX, "{v}");
                     } else {
-                        // forced runners cannot replay an initial invariant evaluation error
-                        unsupported(v);
+                        next_encoding_overflow(v);
                     }
                     return;
                 }
@@ -328,12 +354,15 @@ fn runtime_integer_limits_in_next_and_invariant() {
                         },
                         "{v}"
                     );
-                    assert_eq!(harness::closing(v)["distinct"], 2, "{v}");
                     assert_eq!(
-                        harness::closing(v)["generated"],
-                        if invariant { 2 } else { 3 },
+                        harness::continued_counts(v),
+                        if invariant { (2, 2, 1) } else { (2, 3, 1) },
                         "{v}"
                     );
+                    assert_eq!(v["trace"][0]["vars"]["x"], i32::MAX, "{v}");
+                    if invariant {
+                        assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+                    }
                     return;
                 }
                 assert_eq!(v["exit_code"], 0, "{v}");
@@ -455,42 +484,42 @@ Next == UNCHANGED x
 
 #[test]
 fn bag_counts_and_set_sizes_use_the_selected_range() {
-    for (expr, tlc, math_stop, tlc_stop) in [
-        (
-            "BagCardinality(<<2147483647, 1>>)",
-            255,
-            "generation",
-            "generation",
-        ),
-        (
-            "CopiesIn(1, <<2147483647>> (+) <<1>>)",
-            255,
-            "generation",
-            "generation",
-        ),
-        ("Cardinality(0..2147483647)", 75, "generation", "capacity"),
-        ("Cardinality(SUBSET (1..31))", 75, "capacity", "capacity"),
-        (
-            "Cardinality([1..31 -> BOOLEAN])",
-            75,
-            "capacity",
-            "capacity",
-        ),
+    enum Query {
+        BagSum,
+        BagUnion,
+        LargeSet,
+        FunctionSet,
+    }
+    for (expr, query) in [
+        ("BagCardinality(<<2147483647, 1>>)", Query::BagSum),
+        ("CopiesIn(1, <<2147483647>> (+) <<1>>)", Query::BagUnion),
+        ("Cardinality(0..2147483647)", Query::LargeSet),
+        ("Cardinality(SUBSET (1..31))", Query::LargeSet),
+        ("Cardinality([1..31 -> BOOLEAN])", Query::FunctionSet),
     ] {
+        let tlc = match query {
+            Query::BagSum | Query::BagUnion => 255,
+            Query::LargeSet | Query::FunctionSet => 75,
+        };
         let tla = format!(
             "---- MODULE Policy ----\nEXTENDS Integers, Bags, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ ({expr}) - 1 = 2147483647\n====\n"
         );
         each_mode(&tla, "INIT Init\nNEXT Next\n", tlc, |backend, compat, v| {
             if matches!(backend, "jit" | "rustc") {
-                assert_eq!(v["exit_code"], 1, "{expr} {v}");
-                let kind = if compat { tlc_stop } else { math_stop };
-                assert_eq!(v["error"]["kind"], kind, "{v}");
-                assert_eq!(v["result"], "stopped", "{v}");
-                assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
-                if kind == "generation" {
-                    unsupported(v);
+                match query {
+                    Query::BagSum if compat => assert_eq!(v["cpu_backend"], backend, "{v}"),
+                    // the function set exceeds the set build limit before enumeration
+                    Query::BagSum | Query::BagUnion | Query::FunctionSet => {
+                        assert_eq!(v["error"]["kind"], "generation", "{expr} {v}");
+                        return unsupported(v);
+                    }
+                    Query::LargeSet => {
+                        assert_eq!(v["error"]["kind"], "capacity", "{expr} {v}");
+                        return stopped_without_state(v);
+                    }
                 }
-            } else if compat {
+            }
+            if compat {
                 assert_eq!(v["exit_code"], tlc, "{expr} {v}");
                 assert_eq!(v["result"], "error", "{v}");
                 assert_eq!(
@@ -502,8 +531,7 @@ fn bag_counts_and_set_sizes_use_the_selected_range() {
                     },
                     "{v}"
                 );
-                assert_eq!(v["stopped_bfs"]["generated"], 1, "{v}");
-                assert_eq!(v["stopped_bfs"]["distinct"], 1, "{v}");
+                assert_eq!(harness::continued_counts(v), (1, 1, 1), "{v}");
                 assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
             } else {
                 assert_eq!(v["exit_code"], 0, "{expr} {v}");

@@ -2,9 +2,9 @@
 //!
 //! Proves the core compiler soundness invariant across every `(context, probe)` cell: whenever
 //! `pipeline::compile` compiles a spec (with real hints or with `misguess` wrong hints), raw LIR,
-//! optimized LIR, the LIR interpreter, and Cranelift MUST either produce the exact same verdict,
-//! error class, and `(distinct, generated, depth)` counts as the reference interpreter, OR
-//! decline/stop cleanly without producing a wrong answer.
+//! optimized LIR, the LIR interpreter, and Cranelift must match the reference interpreter's
+//! verdict, error class and `(distinct, generated, depth)` counts or stop without an answer.
+//! For set operations the interpreter refuses, the compiled answer must match TLC directly
 //!
 //! Error-class coverage matches TLC's and the ABI's granularity: `Next`, `CONSTRAINT`,
 //! `ACTION_CONSTRAINT`, `VIEW`, and `Init` `VIEW` check exact `Core` vs `Module` fault class,
@@ -19,8 +19,8 @@ use std::fmt::Write as _;
 
 use parity::{Case, Counts, Decline, End, MisguessRun, Outcome, Reference, on_checker_stack};
 use warpspec_abi::RaisedKind;
-use warpspec_interp::{Pruner, Verdict};
-use warpspec_value::TlcException;
+use warpspec_interp::{CheckError, NextCause, Pruner, Verdict};
+use warpspec_value::{TlcError, TlcException};
 
 /// Helper module used by `INSTANCE` contexts so two operators share one substituted expression
 const HELPER_MODULE: &str = "\
@@ -1759,55 +1759,38 @@ fn diff_exact_declined(
     Some(lines.join("\n"))
 }
 
-fn diff_exact_wrong(
-    label: &str,
-    actual: &BTreeMap<String, String>,
-    expected: &[(&str, &str)],
-) -> Option<String> {
-    let mut expected_map: BTreeMap<String, String> = BTreeMap::new();
-    for &(cell, msg) in expected {
-        assert!(
-            expected_map
-                .insert(cell.to_string(), msg.to_string())
-                .is_none(),
-            "{label}: duplicate entry `{cell}` in expected known_wrong allowlist"
-        );
-    }
-    assert!(
-        expected.windows(2).all(|w| w[0].0 < w[1].0),
-        "{label}: expected known_wrong allowlist must be strictly sorted"
-    );
-    if actual == &expected_map {
+/// TLC's answer for the set errors the interpreter refuses. Check the refusal separately so
+/// it cannot stand in for the compiled verdict, error class or counts
+fn pinned_set_error(ctx: Context, probe: &Probe) -> Option<(Reference, Option<Verdict>)> {
+    if probe.expect != ProbeExpect::InterpRefused {
         return None;
     }
-    let mut lines = vec![format!(
-        "{label}: known_wrong map changed (expected {}, got {})",
-        expected_map.len(),
-        actual.len()
-    )];
-    for (cell, msg) in actual {
-        match expected_map.get(cell) {
-            None => lines.push(format!("  unexpectedly wrong: ({cell:?}, {msg:?})")),
-            Some(exp) if exp != msg => lines.push(format!(
-                "  wrong diagnostic changed for {cell:?}:\n    expected: {exp:?}\n    got:      {msg:?}"
-            )),
-            Some(_) => {}
-        }
-    }
-    for (cell, exp) in &expected_map {
-        if !actual.contains_key(cell) {
-            lines.push(format!("  no longer wrong: ({cell:?}, {exp:?})"));
-        }
-    }
-    let formatted: Vec<String> = actual
-        .iter()
-        .map(|(k, v)| format!("({k:?}, {v:?})"))
-        .collect();
-    lines.push(format!(
-        "  actual sorted:\n    {}",
-        formatted.join(",\n    ")
-    ));
-    Some(lines.join("\n"))
+    let (end, verdict) = match ctx {
+        Context::DirectInv | Context::IfMixed => (End::InvariantError("Inv".into()), None),
+        Context::DirectNext
+        | Context::InstanceTop
+        | Context::LetRepeated
+        | Context::OpRepeated
+        | Context::QuantCommaExists => (
+            End::NextError,
+            Some(Verdict::NextError {
+                action: Some("Next".into()),
+                message: CheckError::Raised(TlcError::Eval(probe.expr("x"))),
+                cause: NextCause::Eval,
+                keep_call_stack: Default::default(),
+                then_deadlocked: false,
+            }),
+        ),
+        _ => return None,
+    };
+    Some((
+        Reference {
+            end,
+            counts: Some((2, 2, 2)),
+            prints: Vec::new(),
+        },
+        verdict,
+    ))
 }
 
 impl MatrixStats {
@@ -1832,7 +1815,11 @@ impl MatrixStats {
                         self.declined.insert(cell, why.clone());
                     }
                     Some(Ok(model)) => {
-                        match model.strict_outcome(&ran.reference, verdict.as_ref()) {
+                        let outcome = match pinned_set_error(ctx, probe) {
+                            Some((answer, error)) => model.strict_outcome(&answer, error.as_ref()),
+                            None => model.strict_outcome(&ran.reference, verdict.as_ref()),
+                        };
+                        match outcome {
                             Outcome::Agrees => self.compiled_agreed += 1,
                             Outcome::Declined(why) => {
                                 self.declined.insert(cell, why);
@@ -1904,48 +1891,6 @@ impl MatrixStats {
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
         assert_eq!(
             self.compiled_agreed + self.declined.len() + self.stopped.len(),
-            self.total,
-            "{label}: outcome accounting mismatch ({line})"
-        );
-    }
-
-    fn assert_exact_with_known_wrong(
-        &self,
-        label: &str,
-        expected_interp_refusals: &[(&str, &str)],
-        expected_declined: &[(&str, Decline)],
-        expected_stopped: &[&str],
-    ) {
-        let line = self.summary_line(label);
-        println!("{line}");
-        assert!(
-            self.ref_mismatches.is_empty(),
-            "{label}: {} reference expectation mismatch(es):\n{}",
-            self.ref_mismatches.len(),
-            self.ref_mismatches.join("\n")
-        );
-        assert!(
-            self.settled.is_empty(),
-            "{label}: unexpected startup-settled cells: {:?}",
-            self.settled
-        );
-        assert!(
-            expected_interp_refusals.windows(2).all(|w| w[0].0 < w[1].0),
-            "{label}: expected_interp_refusals must be strictly sorted"
-        );
-        let mut diffs = Vec::new();
-        if let Some(d) = diff_exact_wrong(label, &self.wrong, expected_interp_refusals) {
-            diffs.push(d);
-        }
-        if let Some(d) = diff_exact_declined(label, &self.declined, expected_declined) {
-            diffs.push(d);
-        }
-        if let Some(d) = diff_exact_set(label, "stopped", &self.stopped, expected_stopped) {
-            diffs.push(d);
-        }
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
-        assert_eq!(
-            self.compiled_agreed + self.declined.len() + self.stopped.len() + self.wrong.len(),
             self.total,
             "{label}: outcome accounting mismatch ({line})"
         );
@@ -2096,13 +2041,7 @@ fn extra_context_variants_scoping_matrix() {
 
 #[test]
 fn extra_context_variants_control_view_matrix() {
-    const EXPECTED_DECLINED: &[(&str, Decline)] = &[
-        ("InInit_AndReachedError", Decline::Feature),
-        ("InInit_DivByZero", Decline::Feature),
-        ("InInit_FnApplyOutOfDomain", Decline::Feature),
-        ("InInit_HeadEmpty", Decline::Feature),
-        ("InInit_SubseteqWrongType", Decline::Feature),
-    ];
+    const EXPECTED_DECLINED: &[(&str, Decline)] = &[];
     const EXPECTED_STOPPED: &[&str] = &[
         "QuantCommaForall_AndReachedError",
         "QuantCommaForall_DivByZero",
@@ -2122,100 +2061,9 @@ fn extra_context_variants_control_view_matrix() {
     });
 }
 
-/// Regression lock for core set operator error-class and interpreter-refusal parity (see
-/// `KNOWN_MASTER_BUG_PROBES` doc comment for exact TLC, interpreter, and compiled verdicts).
-/// Every compiler error-class bug is resolved (0 compiler error-class bugs remain); only cells
-/// where the interpreter refuses while the compiled model already matches TLC remain listed
+/// The interpreter refuses three set probes. Require the compiled answers to match TLC
 #[test]
 fn known_master_bug_set_error_class_and_refusal_parity() {
-    /// Interpreter returns `End::Refused`, while the compiled model already matches TLC
-    /// (exit 76 `InvariantError("Inv")` on `DirectInv`/`IfMixed`, exit 75 `EvalError` on `Next`)
-    const EXPECTED_INTERP_REFUSAL_COMPILER_MATCHES_TLC: &[(&str, &str)] = &[
-        (
-            "DirectInv_BigUnionNonSetWrongType",
-            "DirectInv_BigUnionNonSetWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
-        ),
-        (
-            "DirectInv_BigUnionWrongType",
-            "DirectInv_BigUnionWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
-        ),
-        (
-            "DirectInv_SetCupWrongType",
-            "DirectInv_SetCupWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
-        ),
-        (
-            "DirectNext_BigUnionNonSetWrongType",
-            "DirectNext_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "DirectNext_BigUnionWrongType",
-            "DirectNext_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "DirectNext_SetCupWrongType",
-            "DirectNext_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "IfMixed_BigUnionNonSetWrongType",
-            "IfMixed_BigUnionNonSetWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
-        ),
-        (
-            "IfMixed_BigUnionWrongType",
-            "IfMixed_BigUnionWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
-        ),
-        (
-            "IfMixed_SetCupWrongType",
-            "IfMixed_SetCupWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
-        ),
-        (
-            "InstanceTop_BigUnionNonSetWrongType",
-            "InstanceTop_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "InstanceTop_BigUnionWrongType",
-            "InstanceTop_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "InstanceTop_SetCupWrongType",
-            "InstanceTop_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "LetRepeated_BigUnionNonSetWrongType",
-            "LetRepeated_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "LetRepeated_BigUnionWrongType",
-            "LetRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "LetRepeated_SetCupWrongType",
-            "LetRepeated_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "OpRepeated_BigUnionNonSetWrongType",
-            "OpRepeated_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "OpRepeated_BigUnionWrongType",
-            "OpRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "OpRepeated_SetCupWrongType",
-            "OpRepeated_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "QuantCommaExists_BigUnionNonSetWrongType",
-            "QuantCommaExists_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "QuantCommaExists_BigUnionWrongType",
-            "QuantCommaExists_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-        (
-            "QuantCommaExists_SetCupWrongType",
-            "QuantCommaExists_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
-        ),
-    ];
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[
         ("InNextPrimed_SetCupWrongType", Decline::Set),
         ("ViewMerge_BigUnionNonSetWrongType", Decline::Interned),
@@ -2235,12 +2083,8 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, KNOWN_MASTER_BUG_PROBES);
-        stats.assert_exact_with_known_wrong(
-            "known_master_bugs",
-            EXPECTED_INTERP_REFUSAL_COMPILER_MATCHES_TLC,
-            EXPECTED_DECLINED,
-            EXPECTED_STOPPED,
-        );
+        stats.assert_exact("known_master_bugs", EXPECTED_DECLINED, EXPECTED_STOPPED);
+        assert_eq!(stats.compiled_agreed, 28);
     });
 }
 
@@ -2471,15 +2315,10 @@ fn bag_queries_in_every_context() {
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::ALL, BAG_QUERY_PROBES);
-        // the runners cannot replay a fault after a partial Init. Universal actions
-        // over runtime domains stop when an error may depend on enumeration order
+        // universal actions over runtime domains stop when an error may depend on enumeration order
         stats.assert_exact(
             "bag_queries",
-            &[
-                ("InInit_BagCardinalityWrongType", Decline::Feature),
-                ("InInit_BagInWrongType", Decline::Feature),
-                ("InInit_CopiesInWrongType", Decline::Feature),
-            ],
+            &[],
             &[
                 "QuantCommaForall_BagCardinalityWrongType",
                 "QuantCommaForall_BagInWrongType",
