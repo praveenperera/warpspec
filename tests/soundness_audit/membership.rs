@@ -254,9 +254,8 @@ fn membership_tlc_can_compare_raises_nothing() {
 }
 
 /// Listed literals preserve TLC's written order (`1 \in {1, "a"}` matches first and passes;
-/// `"a" \notin {1, M}` compares `"a"` with `1` and stops with TLC's evaluation error); a
-/// variable whose function origin is unknown stops on warpspec's own limit (exit 1), where TLC
-/// exits 76
+/// `"a" \notin {1, M}` compares `"a"` with `1` and stops with TLC's evaluation error); `EXCEPT`
+/// at non-integer key `M` on an interval-domain function stored in `v` stops TLC with exit 75
 #[test]
 fn membership_tlc_decides_by_its_order_stops_the_run() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -271,6 +270,7 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
         assert_eq!(v["result"], "error", "MixedModel {b}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "MixedModel {b}: {v}");
 
+        // TLC stops on the initial state v = (0 :> 1 @@ 1 :> 1) with exit 75
         let (code, v) = check(
             dir.path(),
             "ExcVariable",
@@ -278,10 +278,11 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
             r"[v EXCEPT ![M] = 2] = v",
             b,
         );
-        assert_eq!(code, Some(1), "ExcVariable {b}: {v}");
-        assert_eq!(v["result"], "stopped", "ExcVariable {b}: {v}");
+        assert_eq!(code, Some(75), "ExcVariable {b}: {v}");
+        assert_eq!(v["result"], "error", "ExcVariable {b}: {v}");
         assert_eq!(
-            v["error"]["kind"], "encoding_overflow",
+            first(&v),
+            json!("(0 :> 1 @@ 1 :> 1)"),
             "ExcVariable {b}: {v}"
         );
     }
@@ -1081,15 +1082,37 @@ fn except_follows_tlc_domain_kind() {
                     Tlc::Errs,
                 )
             },
-            // a tuple in one arm and a listed function in the other: the run cannot tell
-            // which the EXCEPT updates, and stops where TLC does
-            Step::new(
-                "ExceptIfEmpty",
-                r"DOMAIN [(IF v = 1 THEN <<>> ELSE [i \in {} |-> i]) EXCEPT ![m] = 3] = {}",
-                Tlc::StopsUnsure,
-            ),
         ],
     );
+}
+
+/// A tuple in one arm of an `IF` and a listed empty function in the other: compiled backends
+/// stop unsettled (`runner` / `unsettled`) on `TrapReason::SetOrder` with no partial answer,
+/// while `auto` and `interp` match TLC (exit 76 evaluation error on `Inv` at `v = 1`)
+#[test]
+fn except_if_empty_stops_unsettled_and_falls_back_to_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let case = Step::new(
+        "ExceptIfEmpty",
+        r"DOMAIN [(IF v = 1 THEN <<>> ELSE [i \in {} |-> i]) EXCEPT ![m] = 3] = {}",
+        Tlc::StopsUnsure,
+    );
+    steps_follow_tlc(dir.path(), &[case]);
+
+    let tla = "---- MODULE ExceptIfEmptyFallback ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m, n, t\nVARIABLES v\nInit == v = 0\nNext == v' = 1\nInv == IF v = 0 THEN TRUE ELSE DOMAIN [(IF v = 1 THEN <<>> ELSE [i \\in {} |-> i]) EXCEPT ![m] = 3] = {}\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
+    let (spec, conf) = write_spec(dir.path(), "ExceptIfEmptyFallback", tla, cfg);
+    for backend in ["auto", "interp"] {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(76), "{backend}: {v}");
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], "interp", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{backend}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{backend}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{backend}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], "1", "{backend}: {v}");
+    }
 }
 
 /// Finite lazy unions, stored powersets, intersection/difference checks, lazy EXCEPT domains,

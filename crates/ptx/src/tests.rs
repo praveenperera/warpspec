@@ -619,6 +619,36 @@ fn searches_match_the_interpreter() {
     assert!(compared >= 30, "{compared} models");
 }
 
+/// Validates a model's declared `dense_key_bits` against `max_key` and returns the bitmap
+/// width to simulate, or `None` when the width exceeds the host simulator's 20-bit cap.
+/// Rejects an explicitly declared width (`declared > 0`) that cannot hold `max_key`
+fn dense_bitmap_bits(declared: u32, max_key: u64) -> Result<Option<u32>, String> {
+    const MAX_SIM_BITS: u32 = 20;
+    if declared != 0 {
+        if declared > 64 || (declared < 64 && max_key >= (1u64 << declared)) {
+            return Err(format!(
+                "declared dense_key_bits={declared} cannot hold reachable key {max_key:#x}"
+            ));
+        }
+        return Ok((declared <= MAX_SIM_BITS).then_some(declared));
+    }
+    let bits = (64 - max_key.leading_zeros()).max(1);
+    Ok((bits <= MAX_SIM_BITS).then_some(bits))
+}
+
+#[test]
+fn dense_bitmap_bits_rejects_narrow_declared_width() {
+    assert!(dense_bitmap_bits(4, 16).is_err());
+    assert_eq!(dense_bitmap_bits(4, 15), Ok(Some(4)));
+    assert!(dense_bitmap_bits(24, 1u64 << 24).is_err());
+    assert_eq!(dense_bitmap_bits(24, 100), Ok(None));
+    assert!(dense_bitmap_bits(65, 0).is_err());
+    assert_eq!(dense_bitmap_bits(64, u64::MAX), Ok(None));
+    assert_eq!(dense_bitmap_bits(0, 0), Ok(Some(1)));
+    assert_eq!(dense_bitmap_bits(0, 15), Ok(Some(4)));
+    assert_eq!(dense_bitmap_bits(0, 1u64 << 20), Ok(None));
+}
+
 /// Every one-word model without VIEW or SYMMETRY searched with `FLAG_DENSE` sets bits in a
 /// bitmap sized to its reachable keys in place of probing a fingerprint table, and must find
 /// the interpreter's levels state for state: the same counts, frontiers and errors. A bitmap
@@ -644,14 +674,14 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
         );
         // the simulator zeroes the bitmap word by word, so keep to widths it zeroes quickly
         let max_key = keys.iter().copied().max().unwrap_or(0);
-        let bits = if m.meta.dense_key_bits != 0 {
-            m.meta.dense_key_bits
-        } else {
-            (64 - max_key.leading_zeros()).max(1)
+        let bits = match dense_bitmap_bits(m.meta.dense_key_bits, max_key) {
+            Ok(Some(bits)) => bits,
+            Ok(None) => continue,
+            Err(msg) => {
+                failed.push(format!("{name}: {msg}"));
+                continue;
+            }
         };
-        if bits > 20 || max_key >= (1u64 << bits) {
-            continue;
-        }
         let distinct = want
             .last()
             .and_then(Option::as_ref)

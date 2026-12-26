@@ -179,10 +179,102 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
     }
 }
 
+fn run_check_cached(
+    tla: &str,
+    cfg: &str,
+    cpu_backend: &str,
+    cache_dir: &std::path::Path,
+    extra: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            tla,
+            cfg,
+            "--json",
+            "--cache-dir",
+            cache_dir.to_str().expect("UTF-8 cache dir"),
+            "--cpu-backend",
+            cpu_backend,
+        ])
+        .args(extra)
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_TIER0", "off")
+        .output()
+        .expect("run warpspec check")
+}
+
 #[test]
-fn invariant_traps_preserve_reason_in_bfs_and_dfid() {
+fn invariant_traps_preserve_reason_in_bfs_dfid_compact_and_spill() {
     let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("cache");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let assert_inv_trap = |name: &str,
+                           tla: &str,
+                           cfg_path: &str,
+                           base_args: &[&str],
+                           want_reason: &str,
+                           trap: TrapReason| {
+        let spill = dir.path().join(format!("spill-{name}"));
+        let spill_s = spill.to_str().expect("UTF-8 spill path").to_owned();
+        let mode_args: [(&str, Vec<&str>); 4] = [
+            ("bfs", base_args.to_vec()),
+            ("dfid", [base_args, &["--dfid", "10"]].concat()),
+            ("compact", [base_args, &["--compact", "16"]].concat()),
+            (
+                "spill",
+                [
+                    base_args,
+                    &["--compact", "16", "--spill", &spill_s, "--spill-ram", "0"],
+                ]
+                .concat(),
+            ),
+        ];
+
+        for backend in ["jit", "rustc"] {
+            for (mode, extra) in &mode_args {
+                if *mode == "spill" {
+                    let _ = std::fs::remove_dir_all(&spill);
+                }
+                let out = run_check_cached(tla, cfg_path, backend, &cache, extra);
+                assert_eq!(
+                    out.status.code(),
+                    Some(1),
+                    "{name} {backend} {mode}: {out:?}"
+                );
+                let v = json(&out);
+                assert_eq!(v["result"], "stopped", "{name} {backend} {mode}: {v}");
+                assert_eq!(v["error"]["kind"], "runner", "{name} {backend} {mode}: {v}");
+                assert_eq!(
+                    v["error"]["reason"], want_reason,
+                    "{name} {backend} {mode}: {v}"
+                );
+                assert!(
+                    v["stats"].is_null() && v["trace"].is_null(),
+                    "{name} {backend} {mode}: stopped report must carry no answer: {v}"
+                );
+                let msg = v["error"]["message"].as_str().unwrap();
+                assert!(
+                    !msg.contains("left the"),
+                    "non-encoding invariant trap blamed encoding: {name} {backend} {mode}: {msg}"
+                );
+                assert!(
+                    msg.contains(trap.description()),
+                    "{name} {backend} {mode}: {msg}"
+                );
+            }
+        }
+
+        // auto falls back to the interpreter and matches TLC (7 distinct, 7 generated, depth 7)
+        let auto = run_check_cached(tla, cfg_path, "auto", &cache, base_args);
+        assert!(auto.status.success(), "{name} auto: {auto:?}");
+        let v = json(&auto);
+        assert_eq!(v["result"], "ok", "{name} auto: {v}");
+        assert_eq!(v["stats"]["distinct"], 7, "{name} auto: {v}");
+        assert_eq!(v["stats"]["generated"], 7, "{name} auto: {v}");
+        assert_eq!(v["stats"]["depth"], 7, "{name} auto: {v}");
+    };
 
     // SetCharge trap inside INVARIANT
     let (charge_tla, charge_cfg) = write_case(
@@ -195,31 +287,14 @@ fn invariant_traps_preserve_reason_in_bfs_and_dfid() {
          Inv == x < 5 \\/ Cardinality(SUBSET s) > 1",
         cfg,
     );
-    for extra in [
-        &["--max-set-size", "16"][..],
-        &["--max-set-size", "16", "--dfid", "10"][..],
-    ] {
-        let out = run_check(&charge_tla, &charge_cfg, "jit", extra);
-        assert_eq!(out.status.code(), Some(1), "{extra:?}: {out:?}");
-        let v = json(&out);
-        assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
-        assert_eq!(v["error"]["kind"], "runner", "{extra:?}: {v}");
-        assert_eq!(v["error"]["reason"], "unsettled", "{extra:?}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap();
-        assert!(
-            !msg.contains("left the"),
-            "non-encoding invariant trap blamed encoding: {extra:?}: {msg}"
-        );
-        assert!(
-            msg.contains(TrapReason::SetCharge.description()),
-            "{extra:?}: {msg}"
-        );
-    }
-    let auto = run_check(&charge_tla, &charge_cfg, "auto", &["--max-set-size", "16"]);
-    assert!(auto.status.success(), "{auto:?}");
-    let v = json(&auto);
-    assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(v["stats"]["distinct"], 7, "{v}");
+    assert_inv_trap(
+        "TrapSetChargeInv",
+        &charge_tla,
+        &charge_cfg,
+        &["--max-set-size", "16"],
+        "unsettled",
+        TrapReason::SetCharge,
+    );
 
     // Unsupported trap inside INVARIANT
     let (unsup_tla, unsup_cfg) = write_case(
@@ -232,28 +307,14 @@ fn invariant_traps_preserve_reason_in_bfs_and_dfid() {
          Inv == x < 5 \\/ (\\E f \\in [s -> s] : f[1] = 1)",
         cfg,
     );
-    for extra in [&[][..], &["--dfid", "10"][..]] {
-        let out = run_check(&unsup_tla, &unsup_cfg, "jit", extra);
-        assert_eq!(out.status.code(), Some(1), "{extra:?}: {out:?}");
-        let v = json(&out);
-        assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
-        assert_eq!(v["error"]["kind"], "runner", "{extra:?}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap();
-        assert!(
-            !msg.contains("left the"),
-            "non-encoding invariant trap blamed encoding: {extra:?}: {msg}"
-        );
-        assert!(
-            msg.contains(TrapReason::Unsupported.description()),
-            "{extra:?}: {msg}"
-        );
-    }
-    let auto = run_check(&unsup_tla, &unsup_cfg, "auto", &[]);
-    assert!(auto.status.success(), "{auto:?}");
-    let v = json(&auto);
-    assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(v["stats"]["distinct"], 7, "{v}");
+    assert_inv_trap(
+        "TrapUnsupportedInv",
+        &unsup_tla,
+        &unsup_cfg,
+        &[],
+        "unsupported",
+        TrapReason::Unsupported,
+    );
 }
 
 #[test]
