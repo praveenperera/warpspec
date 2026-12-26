@@ -231,13 +231,25 @@ fn pc_a4_agrees_with_rustc() {
 
 #[test]
 fn voting_agrees_with_rustc() {
-    flipped("voting");
+    let package = source::package("voting", source::VERDICT).expect("compile voting");
+    let walked = agree("voting", &package, Reach::Flipped(1000));
+    let (reachable, _) = walked.log.split_once(FLIPPED).expect("flipped walk");
+    // TLC finds 77 distinct states, generates 451 states, and reaches depth 11.
+    assert_eq!(reachable.lines().last(), Some("77 451 11"));
+    assert_eq!(walked.flipped, 3 * 77, "compare every flipped probe");
+    assert!(walked.broken > 0, "no flipped state broke an invariant");
 }
 
 /// Trace slots without a family cursor
 #[test]
 fn trace_hanoi_agrees_with_rustc() {
-    first_states("trace_hanoi");
+    // Hanoi's compiler specialization needs a larger stack in debug builds.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(|| first_states("trace_hanoi"))
+        .expect("spawn Hanoi differential test")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 /// Trace slots with a family cursor
