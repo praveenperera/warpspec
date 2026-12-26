@@ -621,8 +621,8 @@ pub(crate) fn keep_call_stack_after<P: Spec>(
 pub(crate) enum InitialConformFail {
     /// A temporal tableau atom raised (0-based atom index).
     TemporalAtom(u32),
-    /// An invariant failed.
-    Invariant(InvFailure),
+    /// The raw ABI code from `invariants_hold`, including any trap reason.
+    Invariant(u32),
     /// Evaluating an initial-state property or remaining state atom raised (0-based atom index).
     PropertyError(u32),
     /// An initial-state `PROPERTY` conjunct evaluated to false.
@@ -639,20 +639,18 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     check_state_atoms: bool,
     init_props: &[(&'static str, u32)],
     state_bits: &mut [u64],
-) -> Result<Option<InitialConformFail>> {
+) -> Option<InitialConformFail> {
     if check_state_atoms {
         crate::rt::set_thread_level(Some(0));
         if let Some(failed) = temporal_init_error::<P>(state, state_bits) {
-            return Ok(Some(InitialConformFail::TemporalAtom(failed - 1)));
+            return Some(InitialConformFail::TemporalAtom(failed - 1));
         }
     }
     if check_invariants {
         crate::rt::set_thread_level(Some(0));
         let code = P::invariants_hold(state);
         if code != 0 {
-            return Ok(Some(InitialConformFail::Invariant(parse_inv_failure::<P>(
-                code,
-            )?)));
+            return Some(InitialConformFail::Invariant(code));
         }
     }
     if check_state_atoms {
@@ -661,17 +659,17 @@ pub(crate) fn check_initial_conformance<P: Spec>(
         let failed = P::live_state(state, true, state_bits);
         for &(p, a) in init_props {
             if failed == a + 1 {
-                return Ok(Some(InitialConformFail::PropertyError(a)));
+                return Some(InitialConformFail::PropertyError(a));
             }
             if (state_bits[a as usize / 64] >> (a % 64)) & 1 == 0 {
-                return Ok(Some(InitialConformFail::Property(p)));
+                return Some(InitialConformFail::Property(p));
             }
         }
         if failed != 0 {
-            return Ok(Some(InitialConformFail::PropertyError(failed - 1)));
+            return Some(InitialConformFail::PropertyError(failed - 1));
         }
     }
-    Ok(None)
+    None
 }
 
 // ---------------------------------------------------------------------------
