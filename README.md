@@ -10,15 +10,15 @@ An explicit-state model checker for TLA+ that runs on every CPU core, Apple sili
 
 `warpspec` matches TLC's distinct states, generated states, depth, traces, and exit codes except where documented in [docs/tlc-compatibility.md](docs/tlc-compatibility.md) and [docs/architecture.md](docs/architecture.md#exit-codes-and-tlcs-command-line). On `PaxosCommit`, with ~1.36 billion distinct states, search drops from 4 h 40 min in TLC to 74.9 s on a 24-core CPU and 3.65 s on an RTX 5090. See [docs/benchmarks.md](docs/benchmarks.md) for benchmarks and TLC parity results.
 
-A check prints only the output of the run that supplied its verdict. Startup runs once, on the interpreter, whichever engine searches after it: its writes and processes happen once, in TLC's order, and the compiled search or the interpreter's fallback starts from what startup left. If the state encoding must grow, the new run reuses startup observations and does not repeat startup writes or processes. If an invariant fails at the same search depth as an encoding overflow, the checker retries before it reports a counterexample. An encoding limit can show the path to the limit without repeating the effects of a TLC counterexample. A stopped check keeps output from the selected run's startup and discards buffered search prints, state dumps, and the raw runner report. Partial compiled search counts can appear in `compiled_bfs`. Files already written by an authoritative startup and processes already started cannot be undone.
+A check prints only the output of the run that supplied its verdict. Startup runs once, on the interpreter, whichever engine searches after it: its writes and processes happen once, in TLC's order, and the compiled search or the interpreter's fallback starts from what startup left. If a state does not fit the compiled layout, automatic selection can retry on the interpreter without repeating startup writes or processes. An encoding limit can show the path to the limit without repeating the effects of a TLC counterexample. A stopped check keeps output from the selected run's startup and discards buffered search prints, state dumps, and the raw runner report. Partial compiled search counts can appear in `compiled_bfs`. Files already written by an authoritative startup and processes already started cannot be undone.
 
-Arithmetic overflow and division by zero in a successor have TLC’s module exit code (255). An untaken branch cannot raise an arithmetic error. If warpspec cannot determine when TLC evaluates a function body that can fail, it stops without a verdict.
+By default, integer overflow stops the check without a verdict (exit 1). With `--tlc-ints`, overflow in `Next` is a TLC module error (exit 255). An untaken branch cannot raise an arithmetic error.
 
 For a temporal property, warpspec checks specification assumptions before it checks the property. A postcondition can read a numbered register set by an assumption if the search leaves it unchanged. See [Liveness](docs/architecture.md#liveness) for when each type of property runs.
 
-The interpreter checks temporal safety properties during the search, including when `VIEW` keeps each state distinct. It stops without a verdict if different states share a view during a safety check, or if successor order or an error retry could change the result or printed output.
+A `VIEW` lets the checker keep one state for each distinct view. If the view merges states with different successors, the search can miss a violation. See [counterexamples, VIEW and SYMMETRY](docs/cli.md#counterexamples-view-and-symmetry).
 
-Use `warpspec check --dfid N` or `warpspec tlc -dfid N` for a safety check up to N states on one CPU worker. The [CPU storage options](docs/cli.md#the-interpreter-and-the-cpu-backends) let a breadth-first search use compact buckets, wider fingerprints or a visited index that spills to disk.
+Use `warpspec check --dfid N` or `warpspec tlc -dfid N` to check safety along paths of up to N states each on one CPU worker. The [CPU storage options](docs/cli.md#the-interpreter-and-the-cpu-backends) let a breadth-first search use compact buckets, wider fingerprints or a visited index that spills to disk.
 
 With [depth-first search](docs/architecture.md#depth-first-iterative-deepening), TLC can select a different initial state on each run. If two paths fail for different reasons, the exit code depends on which path fails first. warpspec visits initial states in the order that `Init` generates them.
 
@@ -50,7 +50,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla
 ```
 
-No Java, Rust, or CUDA toolkit needed. Apple silicon GPUs require macOS 15+. Run `warpspec doctor` to check CPU support and cached code without writing files.
+The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
 
 For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
 
@@ -111,13 +111,14 @@ An `ALIAS` can write a file for each state in a counterexample. For example, `SV
 
 The CPU JIT also supports packed sets stored inside interned values, such as a sequence of sequences of sets. These models run on the CPU. With `SYMMETRY`, the checker compares interned values, not their allocation order. If it cannot determine whether TLC would reach a comparison error, it stops without a verdict.
 
-With `SYMMETRY`, WarpSpec checks temporal properties on the full state graph and reports reduced safety counts. With `VIEW`, it checks temporal predicates on merged states that remain in a temporal check and follows concrete steps until the cycle closes or it reaches the limit of 64 trips. With both `VIEW` and active `SYMMETRY`, it stops without a temporal verdict. Use `--skip-liveness` to check safety only. See [TLC compatibility](docs/tlc-compatibility.md).
+The GPU can check safety with `VIEW` or `SYMMETRY`. Temporal checks with either option use the CPU. With `SYMMETRY`, WarpSpec checks temporal properties on the full state graph and reports reduced safety counts. With `VIEW`, it checks that a reported cycle closes on a concrete state. With both `VIEW` and active `SYMMETRY`, it stops without a temporal verdict. Use `--skip-liveness` for safety only. See [TLC compatibility](docs/tlc-compatibility.md).
 
 ## Commands
 
 ```bash
 warpspec check Spec.tla                              # check a spec
-warpspec check Spec.tla --gpu-report                 # can the GPU check it, and if not, why
+warpspec check Spec.tla --gpu-report                 # report model eligibility and device availability
+warpspec check Spec.tla --build-only                 # compile for the CPU without searching
 warpspec tlc -workers auto -config MC.cfg Spec.tla   # TLC-compatible CLI
 warpspec sany Spec.tla                               # parse and check without Java
 warpspec pcal -wf Spec.tla                           # translate PlusCal without Java
@@ -148,7 +149,7 @@ See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, pl
 
 A set can have more than 64 members. A sparse set such as `{1, 1000000}` stores the two members in TLC order. A filter can reduce a larger temporary before storage. For example, `--set-cap 2` lets the compiled search keep a sparse set of two members. When the compiler proves how large a set variable can get, that bound sizes the state, as proven bounds do for `--int-bits` and `--seq-words`. With `--no-auto-widen`, `--set-cap` then limits the sets the search keeps: if a kept sparse set needs more space, the check stops before the search and names the variable, and a constraint can still discard a larger candidate after the checker tests its invariants. When no bound is proven, the state holds exactly `--set-cap` members, so any candidate past it, even one a constraint would discard, stops the check with an encoding overflow.
 
-Every variable needs a finite type, either from a `TypeOK`-style invariant or inferred from `Init` and `Next`. Anything outside the supported subset stops with an error instead of returning a wrong result. Checkpointing, coverage, and TLC runtime operators run on the CPU.
+Compiled checks need a finite storage layout for each variable. The compiler can infer it from a `TypeOK`-style invariant or from `Init` and `Next`. If it cannot, automatic selection can use the interpreter. Checkpointing, coverage, and TLC runtime operators run on the CPU.
 
 The CPU can store nested values in an arena. Keep the complete checkpoint directory when you move a saved search between the JIT and the standalone Rust runner. The state words need the saved arena to identify their values.
 
