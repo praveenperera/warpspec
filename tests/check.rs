@@ -2353,11 +2353,70 @@ Post == Print("command", TLCGet("level") < 0)
             assert_eq!(out.status.code(), Some(exit), "{text}");
             assert!(text.contains(totals), "{text}");
             assert_eq!(
+                text.contains("Model checking completed. No error has been found."),
+                exit == 0,
+                "{text}"
+            );
+            assert_eq!(
                 text.matches(r#""command"  FALSE"#).count(),
                 usize::from(exit == 10),
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn tlc_mode_dfid_announces_completion_only_when_tlc_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Deepen.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Deepen ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Empty == x = 0 /\ x = 1
+Inc == x' = x + 1
+Limited == x < 1 /\ Inc
+Loop == x' = x
+Disabled == x < 0 /\ Inc
+====",
+    )
+    .unwrap();
+    // identical counts can mean no actions or an action with no successors
+    let finite = "INIT Init NEXT Limited CHECK_DEADLOCK FALSE";
+    let disabled = "INIT Init NEXT Disabled CHECK_DEADLOCK FALSE";
+    for (cfg, bound, generated, distinct, exit, completed) in [
+        ("INIT Init", "2", 1, 1, 0, true),
+        ("INIT Init", "3", 1, 1, 0, true),
+        ("INIT Init NEXT Inc", "2", 2, 2, 0, false),
+        ("INIT Init NEXT Inc", "3", 4, 3, 0, false),
+        ("INIT Init NEXT Loop", "2", 2, 1, 0, false),
+        ("INIT Init NEXT Loop", "3", 2, 1, 0, true),
+        ("INIT Init NEXT Limited", "2", 2, 2, 0, false),
+        ("INIT Init NEXT Limited", "3", 3, 2, 11, false),
+        (finite, "3", 3, 2, 0, false),
+        (finite, "4", 3, 2, 0, true),
+        (disabled, "2", 1, 1, 0, false),
+        ("INIT Empty NEXT Inc", "2", 0, 0, 0, false),
+    ] {
+        std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        let out = warpspec(&["tlc", "-tool", "-workers", "1", "-dfid", bound])
+            .cpu_backend_env("interp")
+            .arg(&spec)
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        let at = format!("{cfg} -dfid {bound}: {text}");
+        assert_eq!(out.status.code(), Some(exit), "{at}");
+        let totals = format!("{generated} states generated, {distinct} distinct states found.");
+        assert!(text.lines().any(|line| line == totals), "{at}");
+        assert_eq!(
+            text.matches("@!@!@STARTMSG 2193:0 @!@!@").count(),
+            usize::from(completed),
+            "{at}"
+        );
     }
 }
 

@@ -115,29 +115,36 @@ pub(crate) struct Resolved<'a> {
     pub(crate) code: u8,
     pub(crate) message: String,
     pub(crate) stats: Option<Stats>,
+    pub(super) dfid: Option<super::Dfid>,
     pub(crate) warnings: Vec<String>,
-    /// How far a trace prints only what each step changed, none for whole states
-    pub(crate) diff: Option<Diff>,
+    pub(super) rows: Rows,
     /// How a search that went on past its failures reports them, none for any other
     pub(super) continued: Option<ContinueExitPolicy>,
     pub(super) result: AnswerKind,
     pub(super) disposition: Publication<'a>,
 }
 
-/// Which states TLC's `-difftrace` prints with only the variables that changed
+/// How TLC labels trace rows and applies `-difftrace`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Diff {
-    /// Each one after the first
-    Rest,
-    /// Each one between the first and the last, which its breadth-first checker prints whole
-    Between,
+pub(super) enum Rows {
+    /// Whole states without action labels, even under `-difftrace`
+    Bare,
+    Full,
+    /// Only changed variables after the first state
+    DiffRest,
+    /// The breadth-first checker also prints the last state whole
+    DiffBetween,
 }
 
-impl Diff {
-    /// How TLC diffs the trace of `verdict`: its liveness printer and its depth-first checker
-    /// diff the last state too, and the depth-first checker prints a deadlock's or an error's
-    /// states whole
-    fn of(verdict: &Verdict, dfid: bool) -> Option<Self> {
+impl Rows {
+    fn of(verdict: &Verdict, output: &Output) -> Self {
+        let dfid = output.dfid.is_some();
+        if dfid && matches!(verdict, Verdict::Deadlock | Verdict::NextError { .. }) {
+            return Self::Bare;
+        }
+        if !output.diff_trace {
+            return Self::Full;
+        }
         let liveness = matches!(
             verdict,
             Verdict::LivenessViolated { .. }
@@ -146,10 +153,10 @@ impl Diff {
                     ..
                 }
         );
-        match dfid {
-            true if matches!(verdict, Verdict::Deadlock | Verdict::NextError { .. }) => None,
-            false if !liveness => Some(Self::Between),
-            _ => Some(Self::Rest),
+        if dfid || liveness {
+            Self::DiffRest
+        } else {
+            Self::DiffBetween
         }
     }
 }
@@ -625,12 +632,10 @@ impl Answer {
             message,
             disposition,
             stats,
+            dfid: output.dfid,
             warnings: warnings(messages),
             continued: output.continued,
-            diff: output
-                .diff_trace
-                .then(|| Diff::of(self.verdict(), output.dfid.is_some()))
-                .flatten(),
+            rows: Rows::of(self.verdict(), output),
         })
     }
 

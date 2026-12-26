@@ -456,10 +456,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     return Ok(report::Completion::declined(why));
                 }
                 output.report_progress(&ready);
-                output.dfid = plan.depth.map(|bound| report::Dfid {
-                    bound,
-                    deadlock: ready.checks_deadlock(),
-                });
+                output.dfid = plan.depth.map(|bound| report::Dfid::new(bound, &ready));
                 if !matches!(r.backend, Backend::Gpu { .. }) && plan.depth.is_some() {
                     if ready.has_liveness() {
                         output.hint = Some("Use --skip-liveness to check only safety properties");

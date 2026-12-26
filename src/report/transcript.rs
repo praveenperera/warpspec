@@ -4,13 +4,13 @@
 //! finalizers' checks and the totals, as TLC does. Every renderer and the `-userFile` read that
 //! order and none computes its own, so no two can disagree. A check that stops with no answer
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
-use super::answer::{Answer, Diff, Resolved, covers_trace};
+use super::answer::{Answer, Resolved, Rows, covers_trace};
 use super::stop::{StopExtras, StopNotice};
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
 use warpspec_abi::finalization::OutputEvent;
-use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
+use warpspec_abi::trace_recovery::{EvalErrorSite, InvariantSite, TraceFailure};
 use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
     CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount, InitDiagnostic, InitReported,
@@ -621,11 +621,25 @@ impl<'a> Builder<'a> {
         if matches!(verdict, Verdict::LivenessViolated { .. }) {
             self.message(Message::LivenessChecked);
         }
-        if resolved.code == 0 {
+        if resolved.code == 0
+            && resolved
+                .dfid
+                .is_none_or(|dfid| dfid.tlc_completed(&report.stats))
+        {
             self.message(Message::Completed);
         }
         self.phase(PrintPhase::Replay)?;
-        self.placed(verdict, init, messages.evaluation.as_deref());
+        // DFID places an expansion error only on the next iteration. Other actions
+        // can already have discovered a deeper state than the failing parent
+        let last_expansion = resolved.dfid.is_some_and(|dfid| {
+            matches!(
+                report.trace.as_ref().and_then(Trace::failure),
+                Some(TraceFailure::EvalError(EvalErrorSite::Expansion(..)))
+            ) && !dfid.another_iteration(a.trace_states())
+        });
+        if !last_expansion {
+            self.placed(verdict, init, messages.evaluation.as_deref());
+        }
         if !self.placed.iter().all(|placed| *placed) {
             return Err(TranscriptError::UnplacedPrint);
         }
@@ -1263,8 +1277,8 @@ impl<'a> States<'a> {
             Answer::Settled(_) => None,
         };
         let mut states = Self::with_trace(resolved.answer, trace)?;
-        if let Some(diff) = resolved.diff {
-            let whole_last = diff == Diff::Between;
+        if matches!(resolved.rows, Rows::DiffBetween | Rows::DiffRest) {
+            let whole_last = resolved.rows == Rows::DiffBetween;
             let last = states.0.len().saturating_sub(1);
             let lines: Vec<_> = states.0.iter().map(|s| fields(&s.variables)).collect();
             for (i, state) in states.0.iter_mut().enumerate().skip(1) {

@@ -632,7 +632,7 @@ Live == <>(x \in {a,b})
 /// Runs `warpspec tlc -tool` on `args` to stdout and again with `-userFile`, asserting `exit`
 /// for both, and gives the stdout of the first run, the stdout of the second and the lines of
 /// its user file
-fn printed_once(args: &[&str], exit: i32) -> (String, String, Vec<String>) {
+fn with_and_without_user_file(args: &[&str], exit: i32) -> (String, String, Vec<String>) {
     let base = [&["tlc", "-tool", "-workers", "1"][..], args].concat();
     let out = run(&base);
     let text = String::from_utf8(out.stdout).unwrap();
@@ -670,16 +670,22 @@ Next == PrintT("next") /\ x' = 1 \div x
     )
     .unwrap();
     fs::write(spec.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
-    // TLC prints "next" again as its call-stack replay of the step runs Next again; that
-    // replay only places the error, so the print is published once
-    let (text, framed, logged) = printed_once(&[spec.to_str().unwrap()], 255);
-    let tail = [
-        "2179:1", "2121:1", "2217:4", "2103:1", "2200:0", "2199:0", "2194:0", "2186:0",
-    ];
-    assert_eq!(events(&text)[7], "\"next\"", "{text}");
-    assert_eq!(&events(&text)[8..], tail, "{text}");
-    assert_eq!(&events(&framed)[7..], tail, "{framed}");
-    assert_eq!(logged, ["\"next\""]);
+    // the worker prints before the error, then the call-stack replay prints after the trace
+    let (text, framed, logged) = with_and_without_user_file(&[spec.to_str().unwrap()], 255);
+    let trace = ["2179:1", "2121:1", "2217:4"];
+    let tail = ["2103:1", "2200:0", "2199:0", "2194:0", "2186:0"];
+    let print = &["\"next\""][..];
+    assert_eq!(
+        &events(&text)[7..],
+        [print, &trace, print, &tail].concat(),
+        "{text}"
+    );
+    assert_eq!(
+        &events(&framed)[7..],
+        [&trace[..], &tail].concat(),
+        "{framed}"
+    );
+    assert_eq!(logged, ["\"next\"", "\"next\""]);
     for text in [&text, &framed] {
         assert!(
             text.contains(r"The second argument of \div is 0."),
@@ -722,6 +728,85 @@ Next == PrintT("next") /\ x' = 1 \div x
     assert!(initial.contains("Invariant Inv is violated by the initial state:\nx = 5"));
     let assumed = compare(&["tests/specs/tlc/AssertAssume"], 10);
     assert_eq!(&events(&assumed)[5..], ["2105:1", "2132:0", "2186:0"]);
+}
+
+#[test]
+fn next_errors_end_at_the_expanded_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for (divisor, depth) in [("x", 1), ("(1 - x)", 2)] {
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                r"VARIABLE x
+Init == x = 0
+Next == x' = 1 \div {divisor}"
+            ),
+            "INIT Init NEXT Next",
+        );
+        let file = format!("{spec}.tla");
+        for dfid in [false, true] {
+            let mut check = vec!["check", &file, "--threads", "1"];
+            let mut tlc = vec!["tlc", "-workers", "1"];
+            if dfid {
+                check.extend(["--dfid", "3"]);
+                tlc.extend(["-dfid", "3"]);
+            }
+            let generated = if dfid && depth == 2 { 3 } else { depth };
+            let out = run(&[&check[..], &["--json"]].concat());
+            assert_eq!(out.status.code(), Some(255), "{out:?}");
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["result"], "error", "{v}");
+            assert_eq!(v["exit_code"], 255, "{v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+            let totals = if dfid { &v["stats"] } else { stopped_at(&v) };
+            assert_eq!(totals["generated"], generated, "{v}");
+            assert_eq!(totals["distinct"], depth, "{v}");
+            assert_eq!(totals["depth"], depth, "{v}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), depth, "{v}");
+            for (i, row) in trace.iter().enumerate() {
+                assert_eq!(row["vars"]["x"], i, "{v}");
+            }
+
+            let human = run(&check);
+            let text = std::str::from_utf8(&human.stdout).unwrap();
+            assert_eq!(human.status.code(), Some(255), "{text}");
+            assert!(
+                text.contains(&format!("successor of state {depth} with action Next.")),
+                "{text}"
+            );
+            assert_eq!(text.matches("State ").count(), depth, "{text}");
+
+            tlc.extend(["-tool", &spec]);
+            let out = run(&tlc);
+            let codes = frames(&out, 255);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let state = if dfid { (2216, 4) } else { (2217, 4) };
+            assert_eq!(
+                codes.iter().filter(|&&code| code == state).count(),
+                depth,
+                "{text}"
+            );
+            if dfid {
+                assert!(text.contains("1:\nx = 0\n\n@!@!@ENDMSG 2216"), "{text}");
+                assert!(
+                    codes.windows(2).any(|w| w == [(1000, 1), (2179, 0)]),
+                    "{text}"
+                );
+                assert_eq!(codes.contains(&(2103, 1)), depth == 1, "{text}");
+                assert!(!codes.contains(&(2194, 0)), "{text}");
+                assert!(
+                    text.contains(&format!(
+                        "{generated} states generated, {depth} distinct states found."
+                    )),
+                    "{text}"
+                );
+            } else {
+                assert!(codes.contains(&(2179, 1)), "{text}");
+                assert_totals(text, generated as u64, depth as u64, 0, depth as u64);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1676,7 +1761,7 @@ Post == PrintT(3)"#,
     );
     // TLC prints 1 and 2 again as its second pass over Init replays the failing check; that
     // pass only places the error, so each print is published once
-    let (text, framed, logged) = printed_once(&[&spec], 75);
+    let (text, framed, logged) = with_and_without_user_file(&[&spec], 75);
     let tail = [
         "2102:1", "2215:0", "2103:1", "2200:0", "2199:0", "2194:0", "2186:0",
     ];
