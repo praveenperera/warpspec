@@ -1556,35 +1556,14 @@ pub(crate) const REPLAY_OVERFLOW: &str = "a successor in TLC's replay left warps
 /// Why a replay's outcome is unknown when a `[][A]_v` conjunct on a pruned successor raised
 const PRUNED_PROPERTY: &str = "a PROPERTY's [][A]_v conjunct raised in TLC's replay, and the model does not name its error class";
 
-/// Where an expansion's first overflow falls beside a successor that failed an invariant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Beside {
-    /// None failed before it.
-    No,
-    /// One failed before it, which TLC meets first.
-    Before,
-    /// One failed at the same kept-successor index as a pruned successor, so either may come
-    /// first.
-    Tied,
-}
-
-impl Beside {
-    #[inline(always)]
-    pub(crate) fn of(overflow_at: Option<usize>, at: usize, pruned: bool) -> Self {
-        match overflow_at {
-            Some(o) if o < at || (o == at && !pruned) => Self::Before,
-            Some(o) if o == at => Self::Tied,
-            _ => Self::No,
-        }
+/// Stop on traps that a wider encoding cannot resolve, for both builds and checks
+pub(crate) fn classify_trap(trap: Option<warpspec_abi::TrapReason>) -> Result<()> {
+    let Some(trap) = trap else { return Ok(()) };
+    match trap.class() {
+        warpspec_abi::TrapClass::Unsupported => Err(crate::HostStop::unsupported(trap.description()).into()),
+        warpspec_abi::TrapClass::Unsettled => Err(crate::HostStop::unsettled(trap.description()).into()),
+        warpspec_abi::TrapClass::Encoding => Ok(()),
     }
-}
-
-/// Whether an earlier overflow outranks a later invariant failure: an error TLC raises too
-/// (`Eval`, `Module`, `Assert`) wins over the invariant, whereas an encoding limit lets the
-/// invariant stand (with `ERR_ENCODING` alongside so a wider layout can settle it).
-#[inline(always)]
-pub(crate) fn overflow_beats_invariant(fault: Option<Fault>) -> bool {
-    Raised::of(fault).is_some()
 }
 
 /// Generated-state count TLC reports when stopping at a build failure whose `generated()`
@@ -2768,16 +2747,6 @@ mod tests {
         assert_eq!(overflow_generated_at(5, true), 5);
         assert!(crate::generated::Stage::of_code(FAULT_CONSTRAINT).is_pruning());
         assert!(crate::generated::Stage::of_code(FAULT_ACTION_CONSTRAINT).is_pruning());
-
-        // DFID Beside and overflow-vs-invariant precedence:
-        assert_eq!(Beside::of(Some(0), 0, false), Beside::Before);
-        assert_eq!(Beside::of(Some(0), 0, true), Beside::Tied);
-        assert_eq!(Beside::of(Some(2), 1, false), Beside::No);
-        assert!(overflow_beats_invariant(Some(Fault::Eval)));
-        assert!(overflow_beats_invariant(Some(Fault::Assert)));
-        assert!(overflow_beats_invariant(Some(Fault::Module)));
-        assert!(!overflow_beats_invariant(Some(Fault::Overflow)));
-        assert!(!overflow_beats_invariant(None));
 
         // Unordered level precedence: Deadlock > Invariant > Overflow.
         assert_eq!(

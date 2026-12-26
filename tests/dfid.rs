@@ -1034,6 +1034,112 @@ Inv == x /= 15
     }
 }
 
+/// TLC splits the constant existential into two actions. A domain that reads
+/// x keeps both branches in one action and the assertion then comes first
+#[test]
+fn dfid_checks_pruned_successors_only_after_their_action_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, domain, keep, exit, generated) in [
+        ("SplitPruned", "{1, 2}", "x # 1", 12, 2),
+        (
+            "WholePruned",
+            "(IF x = 0 THEN {1, 2} ELSE {1})",
+            "x # 1",
+            255,
+            1,
+        ),
+        (
+            "WholeConstraint",
+            "(IF x = 0 THEN {1, 2} ELSE {1})",
+            r"IF x = 1 THEN 1 \div 0 = 0 ELSE TRUE",
+            255,
+            1,
+        ),
+    ] {
+        let spec = dir.path().join(format!("{name}.tla"));
+        std::fs::write(
+            &spec,
+            format!(
+                r#"---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == \E k \in {domain} :
+    IF k = 1 THEN x' = 1 ELSE Assert(FALSE, "next boom") /\ x' = 2
+Keep == {keep}
+Inv == x # 1
+===="#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            spec.with_extension("cfg"),
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        for backend in ["auto", "jit", "rustc"] {
+            let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 2);
+            if exit == 255 && backend != "auto" {
+                assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                for key in ["stats", "violation", "trace"] {
+                    assert!(v[key].is_null(), "{v}");
+                }
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
+            assert_eq!(v["stats"]["generated"], generated, "{v}");
+            assert_eq!(v["stats"]["distinct"], 1, "{v}");
+            let xs: Vec<_> = steps(&v).into_iter().map(|(_, s)| s["x"].clone()).collect();
+            if exit == 12 {
+                assert_eq!(v["violation"]["property"], "Inv");
+                assert_eq!(xs, [0, 1]);
+            } else {
+                assert_eq!(v["error"]["kind"], "assert");
+                assert_eq!(xs, [0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn dfid_counts_passing_pruned_copies_in_the_completed_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("PrunedCounts.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE PrunedCounts ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A == x' \in 1..2
+B == Assert(FALSE, "later") /\ x' = 3
+C == x' = 4
+Next == A \/ B \/ C
+Keep == x # 1 /\ x # 4
+Inv == x # 2 /\ x # 4
+===="#,
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in ["interp", "jit", "rustc"] {
+        let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 2);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv");
+        assert_eq!(v["stats"]["generated"], 3, "{v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{v}");
+        let trace = steps(&v);
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0].1["x"], 0);
+        assert_eq!(trace[1].1["x"], 2);
+    }
+}
+
 #[test]
 fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
     let dir = tempfile::tempdir().unwrap();
