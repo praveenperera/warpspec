@@ -345,6 +345,82 @@ fn except_selects_from_the_result_of_earlier_updates() {
 }
 
 #[test]
+fn stored_forms_follow_all_arguments_and_domains() {
+    use FormResult::{Interval, Pass, TupleKey};
+
+    let choose = r"t = (CHOOSE f \in (S \cap {[i \in 1..0 |-> 0]}) : TRUE)";
+    let from_domain = r"t = (CHOOSE f \in [DOMAIN S -> {0}] : TRUE)";
+    let from_set = r"t = (CHOOSE f \in [S -> {0}] : TRUE)";
+    let tuple = r"t = (CHOOSE f \in (S \cap {<<>>}) : TRUE)";
+    let lazy = "[{} -> {0}]";
+    let listed = r"{[i \in {} |-> 0]}";
+    let function = r"[j \in {} |-> 0]";
+    let converts = r"t \notin [a: {0}]";
+    let domain = r"[i \in t |-> x] \notin [a: {0}]";
+    let update = r#"[t EXCEPT !["a"] = x] = <<>>"#;
+    for (selection, argument, inv, expected) in [
+        (choose, lazy, converts, Interval),
+        (choose, listed, converts, Pass),
+        (
+            r"t \in (S \cap {[i \in 1..0 |-> 0]})",
+            lazy,
+            converts,
+            Interval,
+        ),
+        (
+            r"t = (CHOOSE f \in ((DOMAIN S) \cap {[i \in 1..0 |-> 0]}) : TRUE)",
+            r"[j \in [{} -> {0}] |-> 0]",
+            converts,
+            Interval,
+        ),
+        ("t = DOMAIN S", "<<>>", domain, Interval),
+        ("t = DOMAIN S", function, domain, Pass),
+        (from_domain, "<<>>", converts, Interval),
+        (from_domain, function, converts, Pass),
+        (from_set, "1..0", converts, Interval),
+        (from_set, "{}", converts, Pass),
+        (tuple, lazy, update, TupleKey),
+        (tuple, listed, update, Pass),
+    ] {
+        check_form(
+            &format!(
+                r"VARIABLES x, t
+Select(S) == {selection}
+Init == x = 0 /\ Select({argument})
+Next == x' = 1 /\ UNCHANGED t
+Inv == {inv}"
+            ),
+            expected,
+        );
+    }
+
+    // losing reducibility must propagate through both calls before trusting t
+    check_form(
+        &format!(
+            r"VARIABLES x, t
+Select(S) == {choose}
+Pass(T) == Select(T)
+Init == x = 0 /\ Pass({lazy})
+Next == x' = 1 /\ UNCHANGED t
+Inv == {converts}"
+        ),
+        Interval,
+    );
+
+    for (set, expected) in [(lazy, Interval), (listed, Pass)] {
+        check_form(
+            &format!(
+                r"VARIABLES x, s, t
+Init == x = 0 /\ s = {set} /\ t = (CHOOSE f \in (s \cap {{[i \in 1..0 |-> 0]}}) : TRUE)
+Next == x' = 1 /\ UNCHANGED <<s, t>>
+Inv == {converts}"
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
 fn stored_intersections_and_differences_keep_the_enumerated_members() {
     use FormResult::{EmptyChoice, Interval, Pass};
     for (set, expected) in [

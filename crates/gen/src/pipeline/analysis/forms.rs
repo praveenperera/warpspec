@@ -4,7 +4,9 @@
 //! members in an order of its own, repeats included. A definition, an argument and a LET
 //! name are followed to the expression they stand for; a state variable or a value taken out
 //! of one is a set TLC computed only where every assignment to it writes such sets. What the
-//! syntax does not tell is [`SetClass::Unknown`], never a guess
+//! syntax does not tell is [`SetClass::Unknown`], never a guess. Domains and intersections
+//! link different properties of variables and parameters, so the scan settles all the
+//! properties together before specialization reads any of them
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -670,19 +672,6 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    /// Whether every set in the value of `e` that a key may hold too, and every domain, is one
-    /// TLC computed, which `DOMAIN` then gives as it is
-    fn keyed<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
-        let forms = Forms {
-            asked: Asked::Keyed,
-            steps: Cell::new(self.steps.get()),
-            ..*self
-        };
-        let keyed = forms.settled(e, frames, depth);
-        self.steps.set(forms.steps.get());
-        keyed
-    }
-
     /// One node nearer to `depth`, or none once the question has visited enough
     fn next(&self, depth: u32) -> Option<u32> {
         self.steps.set(self.steps.get().checked_sub(1)?);
@@ -855,7 +844,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             FuncKind::Lazy | FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {
                 if self.settled_as(Asked::Listed, f, frames, next) {
                     SetClass::Enumerated
-                } else if self.keyed(f, frames, next) {
+                } else if self.settled_as(Asked::Keyed, f, frames, next) {
                     SetClass::Reduced
                 } else {
                     SetClass::Unknown
@@ -1092,7 +1081,8 @@ impl<'a, 'v> Forms<'a, 'v> {
     }
 
     /// TLC's Tool calls cap on the first reducible operand. Otherwise SetCapValue
-    /// enumerates the first Enumerable. Require both sources where that choice is unknown
+    /// enumerates the first Enumerable. Losing a proof of reducibility must expand
+    /// the possible sources to both operands, never imply that an operand is lazy
     fn intersection_sources<F: ShapeFrames<'a>>(
         &self,
         left: &'a Expr,
@@ -1159,7 +1149,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                 (B::Intersect, [a, b]) => self
                     .intersection_sources(a, b, frames, next)
                     .map(|x| self.member_func_kind(x, frames, next))
-                    .reduce(FuncKind::join)
+                    // adding a possible source must never turn a non-function into
+                    // evidence for a particular domain in an enclosing DOMAIN
+                    .reduce(|a, b| match (a, b) {
+                        (FuncKind::NotFunction, FuncKind::NotFunction) => FuncKind::NotFunction,
+                        (FuncKind::NotFunction, _) | (_, FuncKind::NotFunction) => {
+                            FuncKind::Unknown
+                        }
+                        _ => a.join(b),
+                    })
                     .unwrap_or(FuncKind::Unknown),
                 // `\` always keeps members from its left operand
                 (B::SetMinus, [a, _]) => self.member_func_kind(a, frames, next),
@@ -1753,7 +1751,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     } else if listed || non_interval {
                         of(&args[0])
                     } else {
-                        !tuples && self.keyed(&args[0], frames, next)
+                        !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
                     }
                 }
                 // the definition's own body gives a bag operation's result
@@ -2066,26 +2064,7 @@ pub(super) fn variables<'a>(
     if scan.indirect {
         (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
     }
-    let mut forms = VarForms {
-        computed: scan.unasked(),
-        keyed: scan.unasked(),
-        tuples: scan.unasked(),
-        listed: scan.unasked(),
-        enum_sets: scan.unasked(),
-        non_interval: scan.unasked(),
-    };
-    // a set of keys is computed only where the function is keyed; listed/enum_sets/non_interval
-    // settle independently before other queries read them
-    for asked in [
-        Asked::EnumSets,
-        Asked::NonInterval,
-        Asked::Listed,
-        Asked::Keyed,
-        Asked::Computed,
-        Asked::Tuples,
-    ] {
-        scan.settle(asked, &mut forms);
-    }
+    let forms = scan.settle();
     let holds: Vec<bool> = (scan.changed.iter().zip(&scan.escaped))
         .map(|(changed, escaped)| !changed && !escaped)
         .collect();
@@ -2327,38 +2306,67 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Leaves in the holders of `asked` those every assignment and every call gives a value
-    /// that has it
-    fn settle(&self, asked: Asked, all: &mut VarForms) {
+    /// Greatest fixed point over all variable and parameter forms. Losing a listed
+    /// domain can invalidate an enumeration, and losing reducibility can add another
+    /// source of intersection members. Either can affect an earlier question
+    fn settle(&self) -> VarForms {
+        let mut forms = VarForms {
+            computed: self.unasked(),
+            keyed: self.unasked(),
+            tuples: self.unasked(),
+            listed: self.unasked(),
+            enum_sets: self.unasked(),
+            non_interval: self.unasked(),
+        };
         loop {
-            let held = all.of(asked);
-            let forms = || Forms::new(self.input, all, None, asked);
-            let settled = |given: Given, e, scope| {
-                forms().settled(e, scope, DEPTH)
-                    || matches!(given, Given::Part) && forms().settled_parts(e, scope, DEPTH)
-            };
-            let vars: Vec<VarId> = (self.sites.iter())
-                .filter(|(v, given, e, scope)| held.vars[v.index()] && !settled(*given, e, scope))
-                .map(|(v, ..)| *v)
-                .collect();
-            let lost: Vec<_> = (self.passed.iter())
-                .filter(|(p, e, scope)| !held.lost.contains(p) && !settled(Given::Value, e, scope))
-                .map(|(p, ..)| *p)
-                .collect();
-            if vars.is_empty() && lost.is_empty() {
-                return;
+            let mut changed = false;
+            for asked in [
+                Asked::EnumSets,
+                Asked::NonInterval,
+                Asked::Listed,
+                Asked::Keyed,
+                Asked::Computed,
+                Asked::Tuples,
+            ] {
+                changed |= self.refine(asked, &mut forms);
             }
-            let held = match asked {
-                Asked::Computed => &mut all.computed,
-                Asked::Keyed => &mut all.keyed,
-                Asked::Tuples => &mut all.tuples,
-                Asked::Listed => &mut all.listed,
-                Asked::EnumSets => &mut all.enum_sets,
-                Asked::NonInterval => &mut all.non_interval,
-            };
-            vars.iter().for_each(|v| held.vars[v.index()] = false);
-            held.lost.extend(lost);
+            if !changed {
+                return forms;
+            }
         }
+    }
+
+    /// Remove claims contradicted by an assignment or argument. Each change removes
+    /// at least one of the finite set of claims still held
+    fn refine(&self, asked: Asked, all: &mut VarForms) -> bool {
+        let held = all.of(asked);
+        let forms = || Forms::new(self.input, all, None, asked);
+        let settled = |given: Given, e, scope| {
+            forms().settled(e, scope, DEPTH)
+                || matches!(given, Given::Part) && forms().settled_parts(e, scope, DEPTH)
+        };
+        let vars: Vec<VarId> = (self.sites.iter())
+            .filter(|(v, given, e, scope)| held.vars[v.index()] && !settled(*given, e, scope))
+            .map(|(v, ..)| *v)
+            .collect();
+        let lost: Vec<_> = (self.passed.iter())
+            .filter(|(p, e, scope)| !held.lost.contains(p) && !settled(Given::Value, e, scope))
+            .map(|(p, ..)| *p)
+            .collect();
+        if vars.is_empty() && lost.is_empty() {
+            return false;
+        }
+        let held = match asked {
+            Asked::Computed => &mut all.computed,
+            Asked::Keyed => &mut all.keyed,
+            Asked::Tuples => &mut all.tuples,
+            Asked::Listed => &mut all.listed,
+            Asked::EnumSets => &mut all.enum_sets,
+            Asked::NonInterval => &mut all.non_interval,
+        };
+        vars.iter().for_each(|v| held.vars[v.index()] = false);
+        held.lost.extend(lost);
+        true
     }
 
     fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
