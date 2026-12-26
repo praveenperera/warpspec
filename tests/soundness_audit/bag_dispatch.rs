@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, repo};
 use crate::support::{BACKENDS, Tlc, assert_report, check, modes, write_module, write_spec};
 
@@ -37,24 +37,6 @@ fn runs(
 fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc) {
     for (at, _, code, report) in runs(imports, invariant, files) {
         assert_report(&at, code, report, &expected);
-    }
-}
-
-/// Asserts the default backend and the interpreter give TLC's `want`, while the forced
-/// compiled backends decline for `why`
-fn verify_declined(
-    imports: &str,
-    invariant: &str,
-    files: &[(&str, &str)],
-    why: Decline,
-    want: Answer,
-) {
-    for (at, backend, code, report) in runs(imports, invariant, files) {
-        if forces_compiled(backend) {
-            assert_declined(&at, code, &report, why);
-        } else {
-            assert_answer(&at, code, &report, &want);
-        }
     }
 }
 
@@ -264,13 +246,13 @@ fn bare_instances_keep_their_java_owner() {
         &[("Bags", "IsABag(B) == FALSE")],
         Tlc::Violated("Inv", &[json!({"x": 0})]),
     );
-    verify_declined(
+    for (at, _, code, report) in runs(
         "EXTENDS Integers\nINSTANCE Bitwise",
         r"shiftR(8, 1) = 4 /\ Not(-1) = 0",
         &[],
-        Decline::JavaMethod("Bitwise!shiftR"),
-        Answer::passed((1, 2, 1)),
-    );
+    ) {
+        assert_answer(&at, code, &report, &Answer::passed((1, 2, 1)));
+    }
 }
 
 #[test]

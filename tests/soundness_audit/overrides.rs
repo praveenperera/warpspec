@@ -163,6 +163,9 @@ Inv == x = 0
 
 #[test]
 fn random_wrapper_uses_configured_draw() {
+    use crate::evaluation_order::{Answer as Expected, assert_answer};
+    use crate::support::{BACKENDS, check_modes};
+
     let spec = r#"---- MODULE M ----
 EXTENDS Naturals, Randomization, Bitwise
 VARIABLE x
@@ -173,23 +176,12 @@ Inv == /\ x = <<1, 1, 1, 1, 1>>
        /\ (3 & 2) = 2 /\ (3 | 4) = 7 /\ (3 ^^ 2) = 1
 ====
 "#;
-    assert_tlc_or_stop(
-        "source wrapper",
-        spec,
-        &format!("{CFG}CONSTANT RandomSetOfSubsets <- Draw\n"),
-        &[],
-        Answer::ForcedDecline(
-            "Bitwise!And, a Java method without a proven operand plan",
-            &Answer::Ok(1, 2),
-        ),
-    );
-    assert_answers(
-        "source wrapper",
-        spec,
-        &format!("{CFG}CONSTANT RandomSetOfSubsets <- Draw\n"),
-        &[],
-        &Whole::new(0, (1, 2, 1)),
-    );
+    let cfg = format!("{CFG}CONSTANT RandomSetOfSubsets <- Draw\n");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, report)) in check_modes(spec, &cfg, &[], backend) {
+            assert_answer(&at, code, &report, &Expected::passed((1, 2, 1)));
+        }
+    }
 }
 
 #[test]

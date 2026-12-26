@@ -21,7 +21,7 @@ use warpspec_value::{Fault, FaultClass};
 use super::env::{Bound, Env};
 use super::value::{SEQ_ROOM, all_static};
 use crate::pipeline::analysis::{
-    BagCall, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
+    BagCall, BitCall, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
 };
 
 use super::{
@@ -149,6 +149,23 @@ impl<'a> Spec<'a> {
         }
         let arg = |i: usize| vals[i].clone();
         match b {
+            B::Java(_) => {
+                // Java casts only after evaluating every argument, including the two
+                // recursion parameters its And, Or and Xor implementations ignore
+                let mut int = |v: &CoreVal| self.integer(v.clone(), FaultCause::EvalError, id);
+                let expr = match BitCall::of(b, &vals) {
+                    Some(BitCall::Not(x)) => CoreExpr::Unary(CoreUnOp::BitNot, int(x)?),
+                    Some(BitCall::Binary(op, x, y)) => {
+                        let expr = CoreExpr::Binary(CoreBinOp::Bit(op), int(x)?, int(y)?);
+                        for v in &vals[2..] {
+                            int(v)?;
+                        }
+                        expr
+                    }
+                    None => return unsupported(format!("the module operator {b:?}")),
+                };
+                Ok(self.bind(expr, Sort::Int))
+            }
             B::Plus => self.arith(CoreBinOp::Add, arg(0), arg(1), id),
             B::Minus => self.arith(CoreBinOp::Sub, arg(0), arg(1), id),
             B::Times => self.arith(CoreBinOp::Mul, arg(0), arg(1), id),
@@ -338,8 +355,7 @@ impl<'a> Spec<'a> {
             | B::RemoveFirstMatch
             | B::FoldBag
             | B::DotDiGraph
-            | B::BagMethod(_)
-            | B::Java(_) => unsupported(format!("the module operator {b:?}")),
+            | B::BagMethod(_) => unsupported(format!("the module operator {b:?}")),
         }
     }
 
@@ -1397,6 +1413,7 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Le
                 | CoreBinOp::Gt
                 | CoreBinOp::Ge
+                | CoreBinOp::Bit(_)
                 | CoreBinOp::Div
                 | CoreBinOp::Mod
                 | CoreBinOp::Pow
@@ -1599,8 +1616,8 @@ fn arity(b: BuiltinId) -> Option<usize> {
         | B::RemoveFirstMatch
         | B::FoldBag
         | B::DotDiGraph
-        | B::BagMethod(_)
-        | B::Java(_) => return None,
+        | B::BagMethod(_) => return None,
+        B::Java(method) => method.id().operator().arity,
     })
 }
 

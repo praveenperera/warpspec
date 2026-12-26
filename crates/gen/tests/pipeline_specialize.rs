@@ -865,6 +865,66 @@ fn hour_clock_counts_as_tlc() {
     );
 }
 
+#[test]
+fn java_bit_operations_agree_on_lir_and_cranelift() {
+    let ran = run(
+        "bitwise",
+        r"---- MODULE Bits ----
+EXTENDS Integers, Bitwise
+VARIABLE x
+Init == x = -1
+Next == x < 7 /\ x' = x + 1
+Inv == /\ ((-1) & x) = x /\ ((-1) | x) = -1 /\ ((-1) ^^ x) = -x - 1
+       /\ shiftR(x, 32) = x /\ shiftR(x, -1) = IF x < 0 THEN 1 ELSE 0
+       /\ shiftR(-1, x) = <<1, -1, 2147483647, 1073741823, 536870911,
+                             268435455, 134217727, 67108863, 33554431>>[x+2]
+       /\ Not(x) = <<0,0,0,1,0,3,2,1,0>>[x+2]
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        |_| vec![(Sort::Int, int(-1, 4))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (9, 9));
+    assert_eq!(
+        both(&ran),
+        Found {
+            distinct: 9,
+            generated: 9,
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn shift_evaluates_each_argument_once_in_order() {
+    let ran = run(
+        "bitwise_print",
+        r"---- MODULE Shift ----
+EXTENDS Integers, Bitwise, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = shiftR(Print(10,x+2), Print(20,1))
+Inv == x <= 1
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        |_| vec![(Sort::Int, int(0, 1))],
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (2, 2));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!(
+        found,
+        Found {
+            distinct: 2,
+            generated: 2,
+            stop: None
+        }
+    );
+    assert_eq!(prints, [vec!["10", "2"], vec!["20", "1"]]);
+}
+
 const DIE_HARD: &str = r#"---- MODULE DieHard ----
 EXTENDS Naturals
 VARIABLES big, small

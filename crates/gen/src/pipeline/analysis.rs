@@ -49,7 +49,7 @@ use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    Bounds, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ModelPurpose, Sort,
+    BitOp, Bounds, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ModelPurpose, Sort,
 };
 
 impl Sort {
@@ -109,6 +109,30 @@ pub(crate) enum Application<'p> {
     },
     /// A built-in with eager value operands
     Builtin(BuiltinId, &'p [Expr]),
+}
+
+/// The Java methods behind Bitwise, not the source operators that compare their arguments
+#[derive(Clone, Copy)]
+pub(super) enum BitCall<'a, T> {
+    Not(&'a T),
+    Binary(BitOp, &'a T, &'a T),
+}
+
+impl<'a, T> BitCall<'a, T> {
+    pub(super) fn of(b: BuiltinId, args: &'a [T]) -> Option<Self> {
+        use JavaNative as J;
+        let BuiltinId::Java(method) = b else {
+            return None;
+        };
+        Some(match (method, args) {
+            (J::BitNot, [x]) => Self::Not(x),
+            (J::BitShiftR, [x, y]) => Self::Binary(BitOp::ShiftRight, x, y),
+            (J::And, [x, y, _, _]) => Self::Binary(BitOp::And, x, y),
+            (J::Or, [x, y, _, _]) => Self::Binary(BitOp::Or, x, y),
+            (J::Xor, [x, y, _, _]) => Self::Binary(BitOp::Xor, x, y),
+            _ => return None,
+        })
+    }
 }
 
 /// The Java queries that read a function as a bag, with the key evaluated first
@@ -277,7 +301,9 @@ pub(crate) fn application<'p>(
             // of the built-in are the call's
             if entry == Entry::Value
                 && let ExprKind::Builtin(b, slots) = &op.body.kind
-                && (FoldMethod::of(*b).is_some() || BagCall::of(*b, args).is_some())
+                && (FoldMethod::of(*b).is_some()
+                    || BagCall::of(*b, args).is_some()
+                    || BitCall::of(*b, args).is_some())
                 && slots.len() == args.len()
                 && slots.iter().enumerate().all(|(i, slot)| {
                     matches!(
@@ -304,7 +330,9 @@ pub(crate) fn application<'p>(
             Ok(Application::Builtin(*b, args))
         }
         ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(bag_method(*check))),
-        ExprKind::Builtin(b @ BuiltinId::Java(j), args) if BagCall::of(*b, args).is_none() => {
+        ExprKind::Builtin(b @ BuiltinId::Java(j), args)
+            if BagCall::of(*b, args).is_none() && BitCall::of(*b, args).is_none() =>
+        {
             gap(&unplanned(j.id()))
         }
         ExprKind::Builtin(
