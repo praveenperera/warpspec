@@ -2198,6 +2198,8 @@ ASSUME PrintT("assume")
         for (selection, expected, (condition, outcome, printed)) in [
             ("SPECIFICATION Spec", passed, good),
             ("SPECIFICATION Spec", failed, bad),
+            ("SPECIFICATION Spec\nPROPERTY T", failed, bad),
+            ("SPECIFICATION Spec\nINVARIANT T", passed, good),
             ("NEXT RuntimeStep", failed, bad),
             ("NEXT RuntimeStep\nINVARIANT T", failed, bad),
         ] {
@@ -2225,14 +2227,29 @@ ASSUME PrintT("assume")
                 assert_eq!(v["prints"], serde_json::json!([r#""assume""#]));
             });
         }
-        check_post("NEXT RuntimeStep\n_POSSIBLE P", &[], failed, |v| {
-            assert_eq!(
-                v["violation"],
-                serde_json::json!({"kind":"possible","property":"P"})
-            );
-            assert_eq!(v["postcondition"]["checked"][0]["outcome"], "false");
-            assert_eq!(v["prints"], serde_json::json!([r#""assume""#, "<<>>"]));
-        });
+        for selection in [
+            "NEXT RuntimeStep",
+            "SPECIFICATION Spec\nINVARIANT T",
+            "SPECIFICATION Spec\nPROPERTY T",
+        ] {
+            check_post(&format!("{selection}\n_POSSIBLE P"), &[], failed, |v| {
+                assert_eq!(
+                    v["violation"],
+                    serde_json::json!({"kind":"possible","property":"P"})
+                );
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "false");
+                assert_eq!(v["prints"], serde_json::json!([r#""assume""#, "<<>>"]));
+            });
+        }
+        for cfg in [
+            "SPECIFICATION Spec\nINVARIANT Inv\nPOSTCONDITION Bad",
+            "SPECIFICATION Spec\nPROPERTY P\n_POSSIBLE P",
+        ] {
+            check_post(cfg, &[], (151, "stopped", Some("config"), None), |v| {
+                assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+                assert!(v["postcondition"].is_null(), "{v}");
+            });
+        }
     }
 
     fn check_post(cfg: &str, mode: &[&str], expected: Expected, verify: impl Fn(&Value)) {
@@ -4099,6 +4116,53 @@ fn recursion_walking_state_data_matches_tlc() {
     assert_eq!(v["result"], "ok");
     assert_eq!(counts(&v), (36, 469, 3));
 }
+#[test]
+fn initial_errors_show_only_the_state_attached_by_tlc() {
+    for (spec, cfg, totals, vars) in [
+        ("MapCmpErr", "MapCmpErrInSeq", (2, 2, 1), None),
+        (
+            "ViewEvalError",
+            "ViewEvalErrorNat",
+            (0, 1, 1),
+            Some(serde_json::json!({"x":0,"steps":0})),
+        ),
+    ] {
+        for backend in ["interp", AUTO_COLD] {
+            for display in [&[][..], &["--no-trace"]] {
+                let p = format!("specs/regress/{spec}.tla");
+                let c = format!("specs/regress/{cfg}.cfg");
+                let args = ["check", &p, &c, "--cpu", "--cpu-backend", backend];
+                let out = run(&[&args[..], display, &["--json"]].concat());
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(75), "{v}");
+                assert_eq!(counts(&v), totals, "{v}");
+                let text = run(&[&args[..], display].concat());
+                assert_eq!(text.status.code(), Some(75));
+                let text = stdout(&text);
+                assert!(!text.contains("State 1:"), "{text}");
+                if let Some(vars) = &vars
+                    && display.is_empty()
+                {
+                    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{v}");
+                    assert_eq!(&v["trace"][0]["vars"], vars, "{v}");
+                    assert!(
+                        text.contains("While working on the initial state:")
+                            && text.contains("steps = 0")
+                            && text.contains("x = 0"),
+                        "{text}"
+                    );
+                } else {
+                    assert!(v["trace"].is_null(), "{v}");
+                    assert!(
+                        !text.contains("While working on the initial state:"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The VIEW fails on Init's second state (ViewEvalErrorInit), or on its first, so that no
 /// initial state is kept (ViewEvalErrorNat): TLC's exit 75, message and counts
 #[test]

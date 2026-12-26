@@ -232,6 +232,38 @@ fn the_matching_action_sets_the_limit_of_recovery() {
 
 /// The backends `warpspec tlc -continue` and `check --continue` run a case on
 const CONTINUE: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const CONTINUED_EFFECTS: &str =
+    "continued checks with properties or runtime effects require the interpreter";
+
+/// The replay reaches a false invariant but does not replace the original error's path
+#[test]
+fn dfid_replay_changes_the_exit_but_keeps_the_first_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, c) = write_spec(
+        dir.path(),
+        "DfidReplay",
+        r"---- MODULE DfidReplay ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' \in 1..2
+Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
+====",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in ["interp", "jit", AUTO_COLD] {
+        for (depth, exit, totals) in [("2", 76, (2, 3, 2)), ("3", 12, (3, 5, 2))] {
+            let (code, v) = check(&p, &c, b, &["--dfid".into(), depth.into()]);
+            assert_eq!(code, Some(exit), "{b}: {v}");
+            assert_eq!(crate::harness::counts(&v), totals, "{v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), 2, "{v}");
+            assert_eq!(trace[0]["vars"]["x"], 0, "{v}");
+            assert_eq!(trace[1]["vars"]["x"], 1, "{v}");
+        }
+    }
+}
 
 /// TLC 2026.11.28 reads the old VIEW from its trace. After Inv changes the register,
 /// recovering x = 1 fails with exit 1. A changed initial view gives a null initial
@@ -253,7 +285,12 @@ fn recovery_uses_the_view_stored_before_the_register_changed() {
                 let (code, v) = check(&p, &c, b, &flags);
                 assert_eq!(code, Some(1), "{flags:?} {b}: {v}");
                 assert_eq!(v["result"], "stopped", "{b}: {v}");
-                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
+                assert_eq!(
+                    v["error"]["kind"],
+                    crate::harness::refusal_kind(&v),
+                    "{b}: {v}"
+                );
+                assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
                 assert!(v["trace"].is_null() && v["violation"].is_null(), "{b}: {v}");
             }
         }
@@ -699,6 +736,66 @@ fn tlc_holds_an_initial_state_it_prints_a_successor_s_trace_from() {
     }
 }
 
+/// The worker cannot recover x = 0. Only a pruned successor leaves the worker holding
+/// both states to rebuild Next again before it notices the missing initial row
+#[test]
+fn a_missing_worker_initial_state_skips_the_postcondition_and_dump() {
+    let dir = tempfile::tempdir().unwrap();
+    for (constraint, distinct, calls) in [("", 2, 2), ("CONSTRAINT Keep", 1, 3)] {
+        write_spec(
+            dir.path(),
+            "HeldPruned",
+            r#"---- MODULE HeldPruned ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == PrintT(<<"init", TLCGet(1)>>) /\ x = TLCGet(1) /\ TLCSet(1, TLCGet(1) + 1)
+Next == PrintT(<<"next", x>>) /\ x < 1 /\ x' = x + 1
+Inv == x # 1
+Post == PrintT(<<"POST", TLCGet(1)>>)
+Keep == x # 1
+===="#,
+            &format!("INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n{constraint}\n"),
+        );
+        for b in CONTINUE {
+            let (code, text) = tlc(
+                dir.path(),
+                b,
+                &["-dumpTrace", "json", "out.json", "HeldPruned"],
+            );
+            assert_eq!(code, Some(12), "{b}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "2 states generated, {distinct} distinct states found"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("State 1: <Initial predicate>\nx = 0")
+                    && text.contains("State 2: <Next>\nx = 1"),
+                "{text}"
+            );
+            let mut expected = vec![
+                r#"<<"init", 0>>"#,
+                r#"<<"next", 0>>"#,
+                r#"<<"next", 0>>"#,
+                r#"<<"init", 1>>"#,
+            ];
+            if calls == 3 {
+                expected.push(r#"<<"next", 0>>"#);
+            }
+            assert_eq!(
+                text.lines()
+                    .filter(|s| s.starts_with("<<"))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{text}"
+            );
+            assert!(!dir.path().join("out.json").exists(), "{text}");
+        }
+    }
+}
+
 /// TLC recovers a trace's first state among Init's states, with no CONSTRAINT, taking the
 /// first that fingerprints alike: under the SYMMETRY that is `y = a`, which the CONSTRAINT
 /// pruned, so TLC 2026.11.28 prints `x = 0, y = a` and `x = 1, y = a` before the failing
@@ -925,6 +1022,16 @@ fn the_last_step_s_rebuild_reads_its_level_and_repeats_prints() {
     );
     for b in CONTINUE {
         let (code, text) = tlc(d, b, &["-continue", level]);
+        if forced(b) {
+            for (code, text) in [(code, text), tlc(d, b, &["-continue", prints])] {
+                assert_eq!(code, Some(1), "{b}: {text}");
+                assert!(
+                    text.contains(CONTINUED_EFFECTS) && !text.contains("states generated"),
+                    "{b}: {text}"
+                );
+            }
+            continue;
+        }
         assert_eq!(code, Some(0), "{level} on {b}: {text}");
         assert!(
             text.contains("Error: Invariant Inv is violated.")
@@ -1151,6 +1258,10 @@ Inv == x # 1
             );
             for flags in [vec![], vec!["--no-trace".into()]] {
                 let (code, v) = check(&p, &c, b, &flags);
+                if forced(b) {
+                    Decline::Effects.assert(b, code, &v);
+                    continue;
+                }
                 assert_eq!(code, Some(12), "{name} {b}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{v}");
                 assert_eq!(v["trace"].is_null(), !flags.is_empty(), "{v}");
@@ -1323,6 +1434,10 @@ Inv == x # 2
             let mut flags = vec!["--threads".into(), "1".into()];
             flags.extend(display.iter().map(|s| s.to_string()));
             let (code, v) = check(&p, &c, backend, &flags);
+            if forced(backend) {
+                Decline::Effects.assert(backend, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(12), "{backend}: {v}");
             assert_eq!(v["prints"], serde_json::json!(stopped), "{v}");
             let totals = v["stopped_bfs"]
@@ -1448,7 +1563,7 @@ Keep == x < 2
     for backend in CONTINUE {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         if forced(backend) {
-            Decline::JavaText.assert(backend, code, &v);
+            Decline::Effects.assert(backend, code, &v);
             continue;
         }
         let pass = [r#""init""#, r#"<<"next", 0>>"#, r#"<<"next", 1>>"#].repeat(3);
@@ -1503,7 +1618,7 @@ Small == x < 3
 fn recovery_never_prints_past_a_raised_slot() {
     // TLC builds the whole action before a diagnostic check, but rebuilds
     // even an incomplete last state without a diagnostic check
-    for (body, cfg, exit, tlc, published, generated) in [
+    for (body, cfg, exit, tlc, generated) in [
         (
             r#"VARIABLE x
 Next == x = 0 /\ x' \in {1, 2, 3} /\ PrintT(<<"n", x'>>)
@@ -1512,7 +1627,6 @@ Init == x = 0"#,
             "CONSTRAINT Con",
             14,
             "con0 n1 con1 n2 con2 n1 n2 n3 n1 n2 n3 con1 con2",
-            "con0 n1 con1 n2 con2 n1 n2 n3",
             3,
         ),
         (
@@ -1522,7 +1636,6 @@ Next == x = 0 /\ \E i \in {x + 1, x + 2} : x' = 10 \div (2 - i)
 Con == PrintT(<<"con", x>>)"#,
             "CONSTRAINT Con",
             255,
-            "con0 con10",
             "con0 con10",
             2,
         ),
@@ -1534,7 +1647,6 @@ B == x = 0 /\ PrintT("b") /\ x' = 2
 Next == A \/ B"#,
             "",
             75,
-            "a b a b",
             "a b a b",
             3,
         ),
@@ -1552,13 +1664,13 @@ Next == A \/ B"#,
                 })
                 .collect::<Vec<_>>()
         };
-        let (tlc, prints) = (lines(tlc), lines(published));
+        let prints = lines(tlc);
         if let Some(text) = java_tlc(dir.path(), "DiagnosticOrder", false, exit) {
             assert_eq!(
                 text.lines()
                     .filter(|l| l.starts_with("<<") || matches!(*l, "\"a\"" | "\"b\""))
                     .collect::<Vec<_>>(),
-                tlc,
+                prints,
                 "{text}"
             );
         }
@@ -1663,22 +1775,19 @@ Inv == PrintT(x) /\ Assert(x # 1, "boom")
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &[]);
-            if extra && matches!(backend, "interp" | AUTO_COLD) {
+            if forced(backend) {
+                Decline::Effects.assert(backend, code, &v);
+            } else if extra {
                 assert_eq!(code, Some(76), "{backend}: {v}");
                 assert_eq!(v["prints"], serde_json::json!(["0", "1", "2"]), "{v}");
                 assert_eq!(crate::support::stopped_counts(&v), (3, 2, 2), "{v}");
                 assert_eq!(v["stopped_bfs"]["queue"], 1, "{v}");
                 assert_eq!(v["trace"][1]["vars"]["x"], 1, "{v}");
-            } else if !extra {
+            } else {
                 assert_eq!(code, Some(76), "{backend}: {v}");
                 assert_eq!(v["prints"], serde_json::json!(["0", "1"]), "{v}");
                 assert_eq!(v["trace"][1]["vars"]["x"], 1, "{v}");
                 assert_eq!(crate::support::stop_totals(&v)["distinct"], 2, "{v}");
-            } else {
-                assert_eq!(code, Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{v}");
-                assert_eq!(v["prints"], serde_json::json!([]), "{v}");
-                assert!(v["trace"].is_null(), "{v}");
             }
         }
     }
@@ -1696,8 +1805,12 @@ Con == PrintT(x) /\ Assert(x = 0, "stop")
 "#,
         "INIT Init\nNEXT Next\nCONSTRAINT Con\n",
     );
-    for backend in BACKENDS {
+    for backend in CONTINUE {
         let (code, v) = check(&p, &c, backend, &[]);
+        if forced(backend) {
+            Decline::Effects.assert(backend, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(14), "{backend}: {v}");
         assert_eq!(v["prints"], serde_json::json!(["0", "1", "1"]), "{v}");
         assert_eq!(crate::support::stopped_counts(&v), (1, 2, 1), "{v}");
@@ -1744,8 +1857,12 @@ Con == PrintT(<<"con", x>>)
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &[]);
-            assert_eq!(code, Some(14), "{backend}: {v}");
-            assert_eq!(v["prints"], serde_json::json!(prints), "{backend}: {v}");
+            if forced(backend) {
+                Decline::Effects.assert(backend, code, &v);
+            } else {
+                assert_eq!(code, Some(14), "{backend}: {v}");
+                assert_eq!(v["prints"], serde_json::json!(prints), "{backend}: {v}");
+            }
             let (code, text) = tlc(dir.path(), backend, &["ReplayCon"]);
             assert_eq!(code, Some(14), "{backend}: {text}");
             let (worker, replay) = text
@@ -1795,7 +1912,7 @@ Valid == IF x = 1 THEN Assert(FALSE, "boom") ELSE TRUE
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &[]);
-            if check_kind == "CONSTRAINT" || matches!(backend, "interp" | AUTO_COLD) {
+            if !forced(backend) {
                 assert_eq!(code, Some(exit), "{backend}: {v}");
                 let mut prints = vec![r#"<<"a", 0>>"#; 3];
                 let (distinct, depth, queue) = if check_kind == "INVARIANT" {
@@ -1814,12 +1931,7 @@ Valid == IF x = 1 THEN Assert(FALSE, "boom") ELSE TRUE
                 assert_eq!(v["trace"][1]["vars"]["x"], 1, "{v}");
                 continue;
             }
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{backend}: {v}");
-            assert!(
-                v["stats"].is_null() && v["trace"].is_null(),
-                "{backend}: {v}"
-            );
+            Decline::Effects.assert(backend, code, &v);
         }
     }
     // under -continue the call-stack pass can skip a seen invariant but not a constraint
@@ -1851,6 +1963,10 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
+            if forced(backend) {
+                crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
+                continue;
+            }
             assert_eq!(code, Some(14), "{kind} {backend}: {v}");
             let prints = steps.map(|x| format!(r#"<<"n", {x}>>"#));
             assert_eq!(v["prints"], serde_json::json!(prints), "{v}");
@@ -1913,6 +2029,10 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
+            if forced(backend) {
+                crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
+                continue;
+            }
             assert_eq!(code, Some(exit), "{backend}: {v}");
             assert_eq!(v["prints"], serde_json::json!(repeated), "{backend}: {v}");
         }
@@ -1922,6 +2042,10 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
                     continue;
                 }
                 let (code, v) = check(&p, &c, backend, &flags);
+                if forced(backend) {
+                    Decline::Effects.assert(backend, code, &v);
+                    continue;
+                }
                 assert_eq!(code, Some(14), "{backend}: {v}");
                 assert_eq!(v["prints"], serde_json::json!(prints), "{backend}: {v}");
                 assert_eq!(v["trace"][1]["tla"]["x"], "1", "{backend}: {v}");
@@ -1959,13 +2083,18 @@ Inv == x # 1
             "{text}"
         );
     }
-    for backend in ["jit", "rustc"] {
+    for backend in CONTINUE {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
+        if forced(backend) {
+            Decline::Effects.assert(backend, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(12), "{backend}: {v}");
         assert_eq!(v["prints"], serde_json::json!(expected), "{v}");
-        assert_eq!(v["runner"]["trace_rebuild"], "assert", "{v}");
-        assert_eq!(v["compiled_bfs"]["generated"], 2, "{v}");
-        assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
+        assert_eq!(v["trace_rebuild"], "assert", "{v}");
+        assert_eq!(crate::harness::counts(&v), (2, 2, 2), "{v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
     }
 }
 

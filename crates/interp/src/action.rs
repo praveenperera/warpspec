@@ -1068,13 +1068,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Sink::Succ(emit) => emit,
         };
         let Some(t) = Succ::complete(self.next) else {
-            let missing: Vec<&str> = self
-                .next
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.is_none())
-                .map(|(j, _)| self.m.prog.hir.vars[j].as_str())
-                .collect();
             self.partial = Some(Partial {
                 vars: self.next.clone(),
                 label: act.label(),
@@ -1082,14 +1075,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             if self.walk == Walk::Init {
                 return Err(Fault::eval("current state is not a legal state"));
             }
-            let (noun, verb) = match missing.len() {
-                1 => ("variable", "is"),
-                _ => ("variables", "are"),
-            };
-            return Err(Fault::eval(format!(
-                "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
-                missing.join(", ")
-            )));
+            return Err(Fault::eval(self.m.incomplete_successor(self.next, act)));
         };
         // a worker's walk before its choice: the coordinator emitted these
         if self.skipping {

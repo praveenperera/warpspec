@@ -214,20 +214,7 @@ impl<E: Evidence> Search<'_, '_, E> {
             for (values, act) in batch {
                 let Some(t) = Succ::complete(&values) else {
                     self.evidence.generated(Some(act.split()))?;
-                    let missing: Vec<&str> = values
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| v.is_none())
-                        .map(|(j, _)| self.prog.hir.vars[j].as_str())
-                        .collect();
-                    let (noun, verb) = match missing.len() {
-                        1 => ("variable", "is"),
-                        _ => ("variables", "are"),
-                    };
-                    let message = CheckError::Incomplete(format!(
-                        "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
-                        missing.join(", ")
-                    ));
+                    let message = CheckError::Incomplete(m.incomplete_successor(&values, &act));
                     let failure = Failure::Next(Broken {
                         from: id,
                         action: Some(act.name.clone()),

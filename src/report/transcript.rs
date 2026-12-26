@@ -10,7 +10,9 @@ use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
 use warpspec_abi::finalization::OutputEvent;
-use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
+use warpspec_abi::trace_recovery::{
+    InvariantSite, RecoveryFailureKind, TraceFailure, TraceRecoveryOutcome,
+};
 use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
     CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount, InitDiagnostic, InitReported,
@@ -80,6 +82,14 @@ pub(crate) enum TraceEnding<'a> {
     },
 }
 
+/// What stopped TLC's trace printer before the next state
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Interruption<'a> {
+    Raised(&'a TlcError),
+    TooManyNextStates,
+    MissingState,
+}
+
 /// What a check says besides its prints, its trace and its counts
 #[derive(Debug)]
 pub(crate) enum Message<'a> {
@@ -96,7 +106,7 @@ pub(crate) enum Message<'a> {
     /// Every kind of failure `check --continue` went on past
     Found(&'a [ContinueFailure]),
     /// The trace ends early, with the error that kept its next state from being rebuilt
-    Unrecovered(Option<&'a TlcError>),
+    Unrecovered(Interruption<'a>),
     /// A POSTCONDITION that could not be called
     Unresolved(&'a str),
     Walked(Walked<'a>),
@@ -917,7 +927,18 @@ impl<'a> Builder<'a> {
                 }
                 OutputEvent::Interrupted => {
                     let recovery = trace.and_then(|t| t.recovery.as_ref());
-                    let met = recovery.and_then(|r| r.rebuild_error.as_ref());
+                    let met = match recovery {
+                        Some(r) if let Some(error) = &r.rebuild_error => {
+                            Interruption::Raised(error)
+                        }
+                        Some(r)
+                            if let TraceRecoveryOutcome::FailedLikeTlc(f) = r.decided.outcome()
+                                && f.kind() == RecoveryFailureKind::TooManyNextStates =>
+                        {
+                            Interruption::TooManyNextStates
+                        }
+                        _ => Interruption::MissingState,
+                    };
                     self.message(Message::Unrecovered(met));
                     // TLC prints no state past the one it could not rebuild, though the trace the
                     // search found may hold more
@@ -1598,7 +1619,7 @@ mod tests {
                             Item::Message(Message::Failed(Failure::Invariant("Inv"))),
                             Item::Behavior(Behavior::Prefix),
                             Item::Row(TraceRow { number: 1, variables, .. }),
-                            Item::Message(Message::Unrecovered(None)),
+                            Item::Message(Message::Unrecovered(Interruption::MissingState)),
                             Item::Summary(_),
                         ] if variables == "shown = 0\n"
                     ),
