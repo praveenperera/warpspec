@@ -1002,7 +1002,8 @@ impl<'s> InputKey<'s> {
     }
 
     /// Whether the code cache already holds a valid current-target `.wscode` image for this key
-    /// that fits within `opts` (not exceeding `opts.max_temps` and with no `max_code_bytes` limit)
+    /// that fits within `opts` (with no `max_code_bytes` limit, and when `opts.max_temps` is set,
+    /// with paired validated `.wsmeta` proving the cached temporary count fits the budget)
     pub(crate) fn has_cached_image(&self, opts: CompileOptions) -> bool {
         if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return false;
@@ -1019,15 +1020,20 @@ impl<'s> InputKey<'s> {
         ) {
             return false;
         }
-        // if paired validated metadata reports more temporaries than `opts.max_temps` allows,
-        // do not treat this entry as a warm hit that cancels tier 0
-        if opts.max_temps.is_some()
-            && let Ok(meta_bytes) = read_meta_bytes(&self.store.root, &self.key)
-            && let Some(cached) = decode_meta(&self.key, &meta_bytes)
-            && cached.wscode_sha256 == <[u8; 32]>::from(Sha256::digest(&bytes))
-            && Self::exceeds_temp_budget(cached.temps, opts)
-        {
-            return false;
+        // when `opts.max_temps` is set, require paired validated metadata proving the cached
+        // image fits the budget; missing, corrupt, or mismatched metadata keeps tier 0 alive
+        if opts.max_temps.is_some() {
+            let Ok(meta_bytes) = read_meta_bytes(&self.store.root, &self.key) else {
+                return false;
+            };
+            let Some(cached) = decode_meta(&self.key, &meta_bytes) else {
+                return false;
+            };
+            if cached.wscode_sha256 != <[u8; 32]>::from(Sha256::digest(&bytes))
+                || Self::exceeds_temp_budget(cached.temps, opts)
+            {
+                return false;
+            }
         }
         true
     }
@@ -1795,6 +1801,107 @@ mod tests {
                 assert!(!used.hit);
                 let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
                 assert!(key2.has_cached_image(CompileOptions::default()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
+        use std::num::NonZeroU64;
+        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, types::GenerationLimit};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tla = root.join("M.tla");
+        let cfg = root.join("M.cfg");
+        std::fs::write(
+            &tla,
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\n====\n",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+        let cache = crate::request::Cache {
+            policy: CachePolicy::Directory {
+                dir: root.join("cache"),
+                dir_origin: crate::request::CacheOrigin::Flag,
+                limit: None,
+            },
+            code_limit: None,
+        };
+        let store = test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
+            .unwrap()
+            .expect("cache enabled");
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Options::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                let key_hex = key.key.to_string();
+                let keyed = key.bind(&input, &package).unwrap();
+                let (_, used) = keyed.image().unwrap();
+                assert!(!used.hit);
+
+                let meta_path = root.join(format!("cache/v1/meta/{key_hex}.wsmeta"));
+                let good_meta = std::fs::read(&meta_path).unwrap();
+                let ceiling = NonZeroU64::new((package.temps() as u64).max(1)).unwrap();
+                let within_auto = CompileOptions {
+                    max_temps: Some(GenerationLimit::Automatic(ceiling)),
+                    ..CompileOptions::default()
+                };
+                let within_requested = CompileOptions {
+                    max_temps: Some(GenerationLimit::Requested(ceiling)),
+                    ..CompileOptions::default()
+                };
+                let unbounded = CompileOptions {
+                    max_temps: None,
+                    ..CompileOptions::default()
+                };
+
+                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+
+                // valid .wscode + valid .wsmeta within budget returns true
+                assert!(key2.has_cached_image(within_auto));
+                assert!(key2.has_cached_image(within_requested));
+                assert!(key2.has_cached_image(unbounded));
+
+                // missing .wsmeta with max_temps = Some(_) returns false (keeps tier 0 alive),
+                // while max_temps = None still returns true
+                std::fs::remove_file(&meta_path).unwrap();
+                assert!(!key2.has_cached_image(within_auto));
+                assert!(!key2.has_cached_image(within_requested));
+                assert!(key2.has_cached_image(unbounded));
+
+                // corrupt .wsmeta with max_temps = Some(_) also returns false, while
+                // max_temps = None still returns true
+                std::fs::write(&meta_path, b"corrupt wsmeta").unwrap();
+                assert!(!key2.has_cached_image(within_auto));
+                assert!(!key2.has_cached_image(within_requested));
+                assert!(key2.has_cached_image(unbounded));
+
+                // restoring valid .wsmeta restores the within-budget hit
+                std::fs::write(&meta_path, &good_meta).unwrap();
+                assert!(key2.has_cached_image(within_auto));
+                assert!(key2.has_cached_image(within_requested));
                 Ok(())
             },
         )
