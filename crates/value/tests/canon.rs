@@ -686,7 +686,11 @@ fn string_ops_follow_tlc_utf16_units() {
     ));
     assert!(matches!(
         ops::subseq::<_, OpError>(&t, &emoji, 1, 3),
-        Err(OpError::Tlc(OpFault::IndexOutOfBounds { index: 3, len: 2 }))
+        Err(OpError::Tlc(OpFault::IndexOutOfBounds {
+            class: warpspec_value::canon::OpErrorClass::Module,
+            index: 3,
+            len: 2,
+        }))
     ));
 }
 

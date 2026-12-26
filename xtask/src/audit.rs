@@ -330,7 +330,20 @@ const RULES: &[(&str, &[&str])] = &[
             "tlc_module_errors",
             "maps",
             "bag_dispatch",
+            "op_error_class",
         ],
+    ),
+    (
+        "crates/gen/src/pipeline/specialize/varying",
+        &["op_error_class"],
+    ),
+    (
+        "crates/gen/src/pipeline/specialize/apply",
+        &["op_error_class"],
+    ),
+    (
+        "crates/gen/src/pipeline/lower/walk/varying",
+        &["op_error_class"],
     ),
     (
         "crates/gen/src/pipeline/specialize/sets",
@@ -418,6 +431,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["trace_validation", "invariant_replay", "trace_rebuild"],
     ),
     ("crates/intern/", &["intern_order"]),
+    ("crates/intern/src/gm", &["op_error_class"]),
     ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
     // the arena's side of the value crate's canonical operators and printing
     (
@@ -628,6 +642,7 @@ const RULES: &[(&str, &[&str])] = &[
             "sorted_domains",
             "maps",
             "bag_dispatch",
+            "op_error_class",
         ],
     ),
     ("crates/value/src/canon/fmt", RECORDS),

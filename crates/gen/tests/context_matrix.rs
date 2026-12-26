@@ -1202,33 +1202,32 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
     },
 ];
 
-/// Probes that expose confirmed pre-existing `master` bugs (verified against `tools/tla2tools.jar`):
+/// Probes covering core set operators (`SUBSET`, `\cup`, `UNION`) on non-set values (verified
+/// against `tools/tla2tools.jar`):
 ///
 /// 1. `SubsetWrongType` (`Cardinality(SUBSET (IF x = 0 THEN {} ELSE 1)) = 1`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core` `RuntimeException`), counts `(2, 2, 2)`.
 ///    - Interpreter (`warpspec-interp`): `NextError { cause: Eval }` (`RaisedKind::Core`), `(2, 2, 2)`.
-///    - Compiled (`warpspec-gen`): `NextError(FaultKind::ModuleError)` (`RaisedKind::Module`, exit 255)
-///      across `DirectNext`, `LetRepeated`, `OpRepeated`, `QuantCommaExists`, `InstanceTop` because
-///      `whole_power` calls `no_more_than` -> `cardinality` with hardcoded `FaultCause::ModuleError`
-///      before `ArenaOp::Power`.
+///    - Compiled (`warpspec-gen`): matches TLC and interpreter across all contexts via
+///      `ArenaOp::SetSize` (`EvalError`) + `ArenaOp::Power` (`EvalError`).
 ///
 /// 2. `SetCupWrongType` (`({0} \cup (IF x = 0 THEN {1} ELSE 2)) = {0, 1}`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core`) in `Next`, exit 76 (`InvariantError`) in `Inv`, `(2, 2, 2)`.
 ///    - Interpreter (`warpspec-interp`): `End::Refused`.
-///    - Compiled (`warpspec-gen`): `NextError(FaultKind::ModuleError)` (wrong vs both TLC exit 75 and
-///      interpreter refusal; same `no_more_than` -> `cardinality` `ModuleError` bug in `set_op`) in
-///      `Next`, and `InvariantError("Inv")` in `Inv` (disagrees with interpreter refusal).
+///    - Compiled (`warpspec-gen`): matches TLC (`NextError(EvalError)` in `Next`, `InvariantError("Inv")`
+///      in `Inv`), disagreeing only with the interpreter's refusal.
 ///
 /// 3. `BigUnionWrongType` (`(UNION (IF x = 0 THEN {{0}} ELSE {1})) = {0}`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core`) in `Next`, exit 76 (`InvariantError`) in `Inv`, `(2, 2, 2)`.
 ///    - Interpreter (`warpspec-interp`): `End::Refused`.
-///    - Compiled (`warpspec-gen`): `NextError(FaultKind::EvalError)` in `Next` and `InvariantError("Inv")`
-///      in `Inv` (disagrees with interpreter refusal).
+///    - Compiled (`warpspec-gen`): matches TLC (`NextError(EvalError)` in `Next`, `InvariantError("Inv")`
+///      in `Inv`), disagreeing only with the interpreter's refusal.
 ///
 /// 4. `BigUnionNonSetWrongType` (`(UNION (IF x = 0 THEN {{0}} ELSE 1)) = {0}`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core`) in `Next`, exit 76 (`InvariantError`) in `Inv`, `(2, 2, 2)`.
-///    - Compiled (`warpspec-gen`): `whole_union` calls `listed_most` -> `no_more_than` -> `cardinality`
-///      with hardcoded `FaultCause::ModuleError` before `ArenaOp::Flatten`.
+///    - Interpreter (`warpspec-interp`): `End::Refused`.
+///    - Compiled (`warpspec-gen`): matches TLC (`NextError(EvalError)` in `Next`, `InvariantError("Inv")`
+///      in `Inv`), disagreeing only with the interpreter's refusal.
 const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
     Probe {
         name: "SubsetWrongType",
@@ -1886,7 +1885,6 @@ impl MatrixStats {
         &self,
         label: &str,
         expected_interp_refusals: &[(&str, &str)],
-        expected_compiler_bugs: &[(&str, &str)],
         expected_declined: &[(&str, Decline)],
         expected_stopped: &[&str],
     ) {
@@ -1907,18 +1905,8 @@ impl MatrixStats {
             expected_interp_refusals.windows(2).all(|w| w[0].0 < w[1].0),
             "{label}: expected_interp_refusals must be strictly sorted"
         );
-        assert!(
-            expected_compiler_bugs.windows(2).all(|w| w[0].0 < w[1].0),
-            "{label}: expected_compiler_bugs must be strictly sorted"
-        );
-        let mut combined: Vec<(&str, &str)> = expected_interp_refusals
-            .iter()
-            .chain(expected_compiler_bugs)
-            .copied()
-            .collect();
-        combined.sort_by_key(|&(cell, _)| cell);
         let mut diffs = Vec::new();
-        if let Some(d) = diff_exact_wrong(label, &self.wrong, &combined) {
+        if let Some(d) = diff_exact_wrong(label, &self.wrong, expected_interp_refusals) {
             diffs.push(d);
         }
         if let Some(d) = diff_exact_declined(label, &self.declined, expected_declined) {
@@ -2147,12 +2135,10 @@ fn extra_context_variants_control_view_matrix() {
     });
 }
 
-/// Active regression lock for confirmed pre-existing `master` operator error-class and refusal
-/// gaps (see `KNOWN_MASTER_BUG_PROBES` doc comment for exact TLC, interpreter, and compiled
-/// verdicts). Separates the 11 cells where the interpreter refuses while the compiler already
-/// matches TLC from the 15 real compiler error-class bugs, locking every diagnostic string; the
-/// follow-up operator error-class PR will remove the compiler bug list and add
-/// `tests/soundness_audit/` regression cases
+/// Regression lock for core set operator error-class and interpreter-refusal parity (see
+/// `KNOWN_MASTER_BUG_PROBES` doc comment for exact TLC, interpreter, and compiled verdicts).
+/// Every compiler error-class bug is resolved (0 compiler error-class bugs remain); only cells
+/// where the interpreter refuses while the compiled model already matches TLC remain listed
 #[test]
 fn known_master_bug_set_error_class_and_refusal_parity() {
     /// Interpreter returns `End::Refused`, while the compiled model already matches TLC
@@ -2171,8 +2157,16 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
             "DirectInv_SetCupWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
         ),
         (
+            "DirectNext_BigUnionNonSetWrongType",
+            "DirectNext_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
             "DirectNext_BigUnionWrongType",
             "DirectNext_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "DirectNext_SetCupWrongType",
+            "DirectNext_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
         (
             "IfMixed_BigUnionNonSetWrongType",
@@ -2187,84 +2181,52 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
             "IfMixed_SetCupWrongType (raw): compiled InvariantError(\"Inv\") != reference Refused",
         ),
         (
+            "InstanceTop_BigUnionNonSetWrongType",
+            "InstanceTop_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
             "InstanceTop_BigUnionWrongType",
             "InstanceTop_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "InstanceTop_SetCupWrongType",
+            "InstanceTop_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "LetRepeated_BigUnionNonSetWrongType",
+            "LetRepeated_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
         (
             "LetRepeated_BigUnionWrongType",
             "LetRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
         (
+            "LetRepeated_SetCupWrongType",
+            "LetRepeated_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "OpRepeated_BigUnionNonSetWrongType",
+            "OpRepeated_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
             "OpRepeated_BigUnionWrongType",
             "OpRepeated_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "OpRepeated_SetCupWrongType",
+            "OpRepeated_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
+        ),
+        (
+            "QuantCommaExists_BigUnionNonSetWrongType",
+            "QuantCommaExists_BigUnionNonSetWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
         (
             "QuantCommaExists_BigUnionWrongType",
             "QuantCommaExists_BigUnionWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
-    ];
-    /// Real compiler error-class bugs: compiled model emits `ModuleError` (exit 255) instead of
-    /// TLC's `Core` `EvalError` (exit 75) via `no_more_than -> cardinality`
-    const EXPECTED_COMPILER_ERROR_CLASS_BUGS: &[(&str, &str)] = &[
-        (
-            "DirectNext_BigUnionNonSetWrongType",
-            "DirectNext_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "DirectNext_SetCupWrongType",
-            "DirectNext_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "DirectNext_SubsetWrongType",
-            "DirectNext_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
-        ),
-        (
-            "InstanceTop_BigUnionNonSetWrongType",
-            "InstanceTop_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "InstanceTop_SetCupWrongType",
-            "InstanceTop_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "InstanceTop_SubsetWrongType",
-            "InstanceTop_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
-        ),
-        (
-            "LetRepeated_BigUnionNonSetWrongType",
-            "LetRepeated_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "LetRepeated_SetCupWrongType",
-            "LetRepeated_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "LetRepeated_SubsetWrongType",
-            "LetRepeated_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
-        ),
-        (
-            "OpRepeated_BigUnionNonSetWrongType",
-            "OpRepeated_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "OpRepeated_SetCupWrongType",
-            "OpRepeated_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "OpRepeated_SubsetWrongType",
-            "OpRepeated_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
-        ),
-        (
-            "QuantCommaExists_BigUnionNonSetWrongType",
-            "QuantCommaExists_BigUnionNonSetWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
         (
             "QuantCommaExists_SetCupWrongType",
-            "QuantCommaExists_SetCupWrongType (raw): compiled NextError(ModuleError) != reference Refused",
-        ),
-        (
-            "QuantCommaExists_SubsetWrongType",
-            "QuantCommaExists_SubsetWrongType (raw): fault class Module (ModuleError) != reference Core (Eval)",
+            "QuantCommaExists_SetCupWrongType (raw): compiled NextError(EvalError) != reference Refused",
         ),
     ];
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[
@@ -2289,7 +2251,6 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
         stats.assert_exact_with_known_wrong(
             "known_master_bugs",
             EXPECTED_INTERP_REFUSAL_COMPILER_MATCHES_TLC,
-            EXPECTED_COMPILER_ERROR_CLASS_BUGS,
             EXPECTED_DECLINED,
             EXPECTED_STOPPED,
         );

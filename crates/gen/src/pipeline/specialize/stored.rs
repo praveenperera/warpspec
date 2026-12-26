@@ -495,7 +495,9 @@ impl Spec<'_> {
         use BuiltinId as B;
         let xs: Vec<ShapeId> = args.iter().map(|x| self.shape(x)).collect();
         let b = match op {
-            ArenaOp::Eq | ArenaOp::In | ArenaOp::SubsetEq => return self.shapes.booleans(),
+            ArenaOp::Eq | ArenaOp::In | ArenaOp::SubsetEq | ArenaOp::IsEmptySet => {
+                return self.shapes.booleans();
+            }
             ArenaOp::First => return self.shapes.elem(xs[0]),
             ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
             ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),
@@ -505,9 +507,9 @@ impl Spec<'_> {
             ArenaOp::Combine(SetOp::Difference) => B::SetMinus,
             ArenaOp::Flatten => B::BigUnion,
             ArenaOp::Power => B::Subset,
-            ArenaOp::Card => B::Cardinality,
-            ArenaOp::Domain => B::Domain,
-            ArenaOp::Len => B::Len,
+            ArenaOp::SetSize | ArenaOp::Card => B::Cardinality,
+            ArenaOp::Domain | ArenaOp::ModuleDomain => B::Domain,
+            ArenaOp::TupleLen | ArenaOp::Len => B::Len,
             ArenaOp::Head => B::Head,
             ArenaOp::Tail => B::Tail,
             ArenaOp::Append => B::Append,

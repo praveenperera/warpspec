@@ -2149,3 +2149,45 @@ Inv ==
     )
     .compiles(End::Pass, (3, 4, 3));
 }
+
+/// Unlike `\cup` and `\cap`, `S \ {}` still checks `S` and exits 75 (TLC core `EvalError`) when
+/// `S` is not a set (verified with `tools/tla2tools.jar`: exit 75, 2 distinct / 2 generated /
+/// depth 2). Checked directly on compiled raw/opt LIR + Cranelift because the reference
+/// interpreter currently refuses `listing S \ T` on non-reducible `S`.
+#[test]
+fn diff_right_empty_non_set_raises_core_eval_error() {
+    use warpspec_abi::FaultKind;
+
+    for (name, expr) in [
+        (
+            "DiffRightEmptyNonSet",
+            "((IF x = 0 THEN {1} ELSE 3) \\ {}) = {}",
+        ),
+        (
+            "DiffDynRightEmptyNonSet",
+            "((IF x = 0 THEN {1} ELSE 3) \\ (IF x = 0 THEN {2} ELSE {})) = {}",
+        ),
+    ] {
+        let body = format!(
+            "EXTENDS Integers\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ ({expr}) /\\ x' = 2)"
+        );
+        let ran = case(name, &body, "CHECK_DEADLOCK FALSE").run();
+        let compiled = ran
+            .compiled
+            .expect("startup succeeds")
+            .unwrap_or_else(|d| panic!("{name}: declined: {d:?}"));
+        compiled.checks(End::NextError, (2, 2, 2));
+        let faults: Vec<FaultKind> = compiled.lir().meta.sites.iter().map(|s| s.fault).collect();
+        assert!(
+            faults.contains(&FaultKind::EvalError),
+            "{name}: expected core EvalError fault site, got {faults:?}"
+        );
+        assert!(
+            !faults.contains(&FaultKind::ModuleError),
+            "{name}: unexpected ModuleError fault site: {faults:?}"
+        );
+    }
+}

@@ -17,8 +17,8 @@ use super::checked::CheckError;
 pub use super::checked::FunctionParts;
 use super::order::{Fcn, Key, Probe, cmp_key, cmp_proven};
 use super::{
-    Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpFault, Read, SortId,
-    Store, to_tlc_string,
+    Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpErrorClass, OpFault,
+    Read, SortId, Store, to_tlc_string,
 };
 use crate::error::{Refusal, ResourceStop};
 use crate::kind::MAX_SUBSET_BASE;
@@ -38,14 +38,28 @@ fn checked<E: From<OpFault> + From<Decline>>(e: CheckError) -> E {
 
 fn mismatch<'s, S: Read + ?Sized>(
     s: &'s S,
+    class: OpErrorClass,
     op: &'static str,
     expected: &'static str,
     v: S::Ref<'s>,
 ) -> OpFault {
     OpFault::TypeMismatch {
+        class,
         op,
         expected,
         got: to_tlc_string(s, v),
+    }
+}
+
+fn set_members_as<'s, S: Read + ?Sized>(
+    s: &'s S,
+    v: S::Ref<'s>,
+    op: &'static str,
+    class: OpErrorClass,
+) -> Result<&'s [S::Child], OpFault> {
+    match s.node(v) {
+        Node::Set(xs) => Ok(xs),
+        _ => Err(mismatch(s, class, op, "a set", v)),
     }
 }
 
@@ -55,9 +69,18 @@ pub fn set_members<'s, S: Read + ?Sized>(
     v: S::Ref<'s>,
     op: &'static str,
 ) -> Result<&'s [S::Child], OpFault> {
+    set_members_as(s, v, op, OpErrorClass::Core)
+}
+
+fn seq_elems_as<'s, S: Read + ?Sized>(
+    s: &'s S,
+    v: S::Ref<'s>,
+    op: &'static str,
+    class: OpErrorClass,
+) -> Result<&'s [S::Child], OpFault> {
     match s.node(v) {
-        Node::Set(xs) => Ok(xs),
-        _ => Err(mismatch(s, op, "a set", v)),
+        Node::Seq(xs) => Ok(xs),
+        _ => Err(mismatch(s, class, op, "a sequence", v)),
     }
 }
 
@@ -67,10 +90,16 @@ pub fn seq_elems<'s, S: Read + ?Sized>(
     v: S::Ref<'s>,
     op: &'static str,
 ) -> Result<&'s [S::Child], OpFault> {
-    match s.node(v) {
-        Node::Seq(xs) => Ok(xs),
-        _ => Err(mismatch(s, op, "a sequence", v)),
-    }
+    seq_elems_as(s, v, op, OpErrorClass::Core)
+}
+
+fn fcn_as<'s, S: Read + ?Sized>(
+    s: &'s S,
+    v: S::Ref<'s>,
+    op: &'static str,
+    class: OpErrorClass,
+) -> Result<Fcn<'s, S>, OpFault> {
+    Fcn::of(s.node(v)).ok_or_else(|| mismatch(s, class, op, "a function", v))
 }
 
 /// The graph of a function: a sequence, a record or another function
@@ -79,22 +108,38 @@ pub fn fcn<'s, S: Read + ?Sized>(
     v: S::Ref<'s>,
     op: &'static str,
 ) -> Result<Fcn<'s, S>, OpFault> {
-    Fcn::of(s.node(v)).ok_or_else(|| mismatch(s, op, "a function", v))
+    fcn_as(s, v, op, OpErrorClass::Core)
 }
 
-/// The integer a value is
-pub fn as_int<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<i32, OpFault> {
+/// The integer a value is, typed with the caller operator's TLC error class
+pub fn as_int_in<'s, S: Read + ?Sized>(
+    s: &'s S,
+    v: S::Ref<'s>,
+    op: &'static str,
+    class: OpErrorClass,
+) -> Result<i32, OpFault> {
     match s.node(v) {
         Node::Int(i) => Ok(i),
-        _ => Err(mismatch(s, "an integer operator", "an integer", v)),
+        _ => Err(mismatch(s, class, op, "an integer", v)),
     }
+}
+
+/// The integer a value is (TLC core cast error on non-integer)
+pub fn as_int<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<i32, OpFault> {
+    as_int_in(s, v, "an integer operator", OpErrorClass::Core)
 }
 
 /// The Boolean a value is
 pub fn as_bool<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<bool, OpFault> {
     match s.node(v) {
         Node::Bool(b) => Ok(b),
-        _ => Err(mismatch(s, "a Boolean operator", "a Boolean", v)),
+        _ => Err(mismatch(
+            s,
+            OpErrorClass::Core,
+            "a Boolean operator",
+            "a Boolean",
+            v,
+        )),
     }
 }
 
@@ -192,12 +237,12 @@ pub fn len<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFau
     if let Some(text) = as_str(s, v) {
         return Ok(text.encode_utf16().count());
     }
-    Ok(seq_elems(s, v, "Len")?.len())
+    Ok(seq_elems_as(s, v, "Len", OpErrorClass::Module)?.len())
 }
 
 /// `Head(s)`, an error on `<<>>`
 pub fn head<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Result<S::Child, E> {
-    match seq_elems(s, v, "Head")?.first() {
+    match seq_elems_as(s, v, "Head", OpErrorClass::Module)?.first() {
         Some(x) => Ok(x.clone()),
         None => Err(OpFault::EmptySeq { op: "Head" }.into()),
     }
@@ -218,7 +263,7 @@ pub fn tail<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Result<
         })?;
         return Ok(s.make_str(&sub)?);
     }
-    match seq_elems(s, v, "Tail")? {
+    match seq_elems_as(s, v, "Tail", OpErrorClass::Module)? {
         [] => Err(OpFault::EmptySeq { op: "Tail" }.into()),
         [_, rest @ ..] => seq(s, rest.to_vec()),
     }
@@ -230,7 +275,7 @@ pub fn append<'s, S: Build + ?Sized, E: OpErr>(
     v: S::Ref<'s>,
     x: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    let xs = seq_elems(s, v, "Append")?;
+    let xs = seq_elems_as(s, v, "Append", OpErrorClass::Module)?;
     let mut out = Vec::with_capacity(xs.len() + 1);
     out.extend_from_slice(xs);
     out.push(s.own(x));
@@ -244,10 +289,15 @@ pub fn concat<'s, S: Build + ?Sized, E: OpErr>(
     w: S::Ref<'s>,
 ) -> Result<S::Child, E> {
     if let Some(a) = as_str(s, v) {
-        let b = as_str(s, w).ok_or_else(|| mismatch(s, "\\o", "a string after a string", w))?;
+        let b = as_str(s, w).ok_or_else(|| {
+            mismatch(s, OpErrorClass::Module, "\\o", "a string after a string", w)
+        })?;
         return Ok(s.make_str(&format!("{a}{b}"))?);
     }
-    let (xs, ys) = (seq_elems(s, v, "\\o")?, seq_elems(s, w, "\\o")?);
+    let (xs, ys) = (
+        seq_elems_as(s, v, "\\o", OpErrorClass::Module)?,
+        seq_elems_as(s, w, "\\o", OpErrorClass::Module)?,
+    );
     if ys.is_empty() {
         return Ok(s.own(v));
     }
@@ -263,7 +313,11 @@ pub fn concat<'s, S: Build + ?Sized, E: OpErr>(
 fn check_bounds(m: i64, n: i64, len: usize) -> Result<(), OpFault> {
     for b in [m, n] {
         if b < 1 || b > len as i64 {
-            return Err(OpFault::IndexOutOfBounds { index: b, len });
+            return Err(OpFault::IndexOutOfBounds {
+                class: OpErrorClass::Module,
+                index: b,
+                len,
+            });
         }
     }
     Ok(())
@@ -291,7 +345,7 @@ pub fn subseq<'s, S: Build + ?Sized, E: OpErr>(
         })?;
         return Ok(s.make_str(&sub)?);
     }
-    let xs = seq_elems(s, v, "SubSeq")?;
+    let xs = seq_elems_as(s, v, "SubSeq", OpErrorClass::Module)?;
     if m > n {
         return seq(s, Vec::new());
     }
@@ -305,9 +359,10 @@ pub fn index<'s, S: Build + ?Sized, E: OpErr>(
     v: S::Ref<'s>,
     i: i64,
 ) -> Result<S::Child, E> {
-    let xs = seq_elems(s, v, "sequence index")?;
+    let xs = seq_elems_as(s, v, "sequence index", OpErrorClass::Core)?;
     if i < 1 || i > xs.len() as i64 {
         return Err(OpFault::IndexOutOfBounds {
+            class: OpErrorClass::Core,
             index: i,
             len: xs.len(),
         }
@@ -322,7 +377,7 @@ pub fn select_seq<'s, S: Build + ?Sized, E: OpErr>(
     v: S::Ref<'s>,
     mut test: impl FnMut(S::Ref<'s>) -> Result<bool, E>,
 ) -> Result<S::Child, E> {
-    let xs = seq_elems(s, v, "SelectSeq")?;
+    let xs = seq_elems_as(s, v, "SelectSeq", OpErrorClass::Module)?;
     let mut out = Vec::with_capacity(xs.len());
     for x in xs {
         if test(s.child(x))? {
@@ -534,7 +589,7 @@ pub fn is_subseteq<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
 
 /// `Cardinality(s)`
 pub fn cardinality<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<usize, OpFault> {
-    Ok(set_members(s, v, "Cardinality")?.len())
+    Ok(set_members_as(s, v, "Cardinality", OpErrorClass::Module)?.len())
 }
 
 /// `SUBSET s`, listed, for a set of at most [`MAX_SUBSET_BASE`] members; a larger one is
@@ -675,6 +730,7 @@ fn find<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
         return Err(foreign().into());
     }
     let wrong = |expected| OpFault::TypeMismatch {
+        class: OpErrorClass::Core,
         op,
         expected,
         got: format!("{} applied to {}", to_tlc_string(s, f), to_tlc_string(s, x)),
@@ -738,7 +794,14 @@ pub fn field<'s, S: Build + ?Sized, E: OpErr>(
             }
             .into()),
         },
-        _ => Err(mismatch(s, "record field access", "a record or function", r).into()),
+        _ => Err(mismatch(
+            s,
+            OpErrorClass::Core,
+            "record field access",
+            "a record or function",
+            r,
+        )
+        .into()),
     }
 }
 
@@ -824,7 +887,10 @@ pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
     f: S::Ref<'s>,
     g: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    let (a, b) = (fcn(s, f, "@@")?, fcn(s, g, "@@")?);
+    let (a, b) = (
+        fcn_as(s, f, "@@", OpErrorClass::Module)?,
+        fcn_as(s, g, "@@", OpErrorClass::Module)?,
+    );
     if b.is_empty() {
         return Ok(s.own(f));
     }
@@ -1007,5 +1073,126 @@ mod tests {
             sub(&s13, &foreign),
             Err(OpError::Decline(Decline::Layout(_)))
         ));
+    }
+
+    #[test]
+    fn op_faults_own_their_tlc_error_class() {
+        use crate::error::{FaultClass, TlcException};
+
+        let t = Tree::new(NameTable::new(["a", "b"]));
+        let one = t.int(1);
+        let two = t.int(2);
+        let str_a = t.str(t.names().name("a")).unwrap();
+        let empty_set = t.set(vec![]).unwrap();
+        let set_one = t.set(vec![one.clone()]).unwrap();
+        let set_str = t.set(vec![str_a.clone()]).unwrap();
+        let empty_seq = t.seq(vec![]).unwrap();
+        let seq_one = t.seq(vec![one.clone()]).unwrap();
+        let rec_a = t.record(vec![(t.names().name("a"), one.clone())]).unwrap();
+
+        let expect_class = |err: OpError, class: FaultClass, exc: TlcException| {
+            let OpError::Tlc(fault) = err else {
+                panic!("expected OpError::Tlc, got {err:?}");
+            };
+            assert_eq!(fault.fault_class(), class, "{fault:?}");
+            assert_eq!(fault.tlc_exception(), exc, "{fault:?}");
+        };
+
+        // core TLC evaluator errors (TLCRuntimeException, exit 75 in Next)
+        for err in [
+            mem::<_, OpError>(&t, &one, &one).unwrap_err(),
+            union::<_, OpError>(&t, &set_one, &one).unwrap_err(),
+            intersect::<_, OpError>(&t, &set_one, &one).unwrap_err(),
+            diff::<_, OpError>(&t, &set_one, &one).unwrap_err(),
+            is_subseteq::<_, OpError>(&t, &one, &set_one).unwrap_err(),
+            is_subseteq::<_, OpError>(&t, &set_one, &one).unwrap_err(),
+            subset::<_, OpError>(&t, &one).unwrap_err(),
+            big_union::<_, OpError>(&t, &one).unwrap_err(),
+            big_union::<_, OpError>(&t, &set_one).unwrap_err(),
+            choose_min::<_, OpError>(&t, &empty_set).unwrap_err(),
+            choose_min::<_, OpError>(&t, &one).unwrap_err(),
+            domain::<_, OpError>(&t, &one).unwrap_err(),
+            apply::<_, OpError>(&t, &one, &one).unwrap_err(),
+            apply::<_, OpError>(&t, &seq_one, &two).unwrap_err(),
+            apply::<_, OpError>(&t, &seq_one, &str_a).unwrap_err(),
+            field::<_, OpError>(&t, &rec_a, &t.names().name("b")).unwrap_err(),
+            field::<_, OpError>(&t, &one, &t.names().name("a")).unwrap_err(),
+            range::<_, OpError>(&t, &one).unwrap_err(),
+            except::<_, OpError>(&t, &one, &one, &two).unwrap_err(),
+            index::<_, OpError>(&t, &one, 1).unwrap_err(),
+            index::<_, OpError>(&t, &seq_one, 5).unwrap_err(),
+            add::<_, OpError>(&t, &one, &str_a).unwrap_err(),
+            mem::<_, OpError>(&t, &one, &set_str).unwrap_err(),
+            is_subseteq::<_, OpError>(&t, &set_one, &set_str).unwrap_err(),
+            t.eq(&one, &str_a).map_err(OpError::from).unwrap_err(),
+            t.record(vec![
+                (t.names().name("a"), one.clone()),
+                (t.names().name("a"), two.clone()),
+            ])
+            .unwrap_err(),
+            OpError::Tlc(as_int(&t, &str_a).unwrap_err()),
+            OpError::Tlc(as_bool(&t, &one).unwrap_err()),
+        ] {
+            expect_class(err, FaultClass::Core, TlcException::Runtime);
+        }
+
+        // standard module errors (EvalException, exit 255 in Next)
+        for err in [
+            OpError::Tlc(cardinality(&t, &one).unwrap_err()),
+            OpError::Tlc(len(&t, &one).unwrap_err()),
+            head::<_, OpError>(&t, &empty_seq).unwrap_err(),
+            head::<_, OpError>(&t, &one).unwrap_err(),
+            tail::<_, OpError>(&t, &empty_seq).unwrap_err(),
+            tail::<_, OpError>(&t, &one).unwrap_err(),
+            append::<_, OpError>(&t, &one, &two).unwrap_err(),
+            concat::<_, OpError>(&t, &one, &seq_one).unwrap_err(),
+            concat::<_, OpError>(&t, &seq_one, &one).unwrap_err(),
+            concat::<_, OpError>(&t, &str_a, &seq_one).unwrap_err(),
+            subseq::<_, OpError>(&t, &one, 1, 1).unwrap_err(),
+            subseq::<_, OpError>(&t, &seq_one, 1, 5).unwrap_err(),
+            select_seq::<_, OpError>(&t, &one, |_| Ok(true)).unwrap_err(),
+            merge_fcn::<_, OpError>(&t, &one, &seq_one).unwrap_err(),
+            merge_fcn::<_, OpError>(&t, &seq_one, &one).unwrap_err(),
+            OpError::Tlc(as_int_in(&t, &str_a, "SubSeq", OpErrorClass::Module).unwrap_err()),
+        ] {
+            expect_class(err, FaultClass::Module, TlcException::Eval);
+        }
+
+        // integer overflow errors (EvalException code 2178, exit 255 in Next)
+        let max_i32 = t.int(i32::MAX);
+        for err in [
+            int::<_, OpError>(&t, i64::from(i32::MAX) + 1).unwrap_err(),
+            add::<_, OpError>(&t, &max_i32, &one).unwrap_err(),
+        ] {
+            expect_class(err, FaultClass::Overflow, TlcException::Eval);
+        }
+    }
+
+    /// Canonical set ops do not know whether an empty canonical `{}` came from a TLC Reducible
+    /// (`{}`, `1..0`) or a lazy set (`[{1} -> {}]`), so they never silently swallow non-set
+    /// operands; callers that proved `SetClass::reduces() == Some(true)` short-circuit before
+    /// calling them
+    #[test]
+    fn canonical_empty_set_ops_still_reject_non_sets_as_core() {
+        use crate::{FaultClass, TlcException};
+
+        let t = Tree::new(NameTable::new([]));
+        let empty = t.set(vec![]).unwrap();
+        let three = t.int(3);
+
+        for err in [
+            union::<_, OpError>(&t, &empty, &three).unwrap_err(),
+            union::<_, OpError>(&t, &three, &empty).unwrap_err(),
+            intersect::<_, OpError>(&t, &empty, &three).unwrap_err(),
+            intersect::<_, OpError>(&t, &three, &empty).unwrap_err(),
+            diff::<_, OpError>(&t, &empty, &three).unwrap_err(),
+            diff::<_, OpError>(&t, &three, &empty).unwrap_err(),
+        ] {
+            let OpError::Tlc(fault) = err else {
+                panic!("expected core OpError::Tlc, got {err:?}");
+            };
+            assert_eq!(fault.fault_class(), FaultClass::Core, "{fault:?}");
+            assert_eq!(fault.tlc_exception(), TlcException::Runtime, "{fault:?}");
+        }
     }
 }

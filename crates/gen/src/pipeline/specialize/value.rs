@@ -1091,7 +1091,7 @@ impl<'a> Spec<'a> {
     /// TLC's `a = b`
     pub(super) fn eq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let equal = self.op(self.tree.eq(x, y), FaultCause::EvalError, id)?;
+            let equal = self.op(self.tree.eq(x, y), id)?;
             return Ok(self.bool(equal));
         }
         match self.compares(&a, &b) {
@@ -1112,7 +1112,7 @@ impl<'a> Spec<'a> {
                 }
                 if !comparable(&sa, &sb, self.types) {
                     if self.has_arena() {
-                        return self.on_arena(ArenaOp::Eq, [a, b], FaultCause::EvalError, id);
+                        return self.on_arena(ArenaOp::Eq, [a, b], id);
                     }
                     return mixed(
                         id,
@@ -1185,7 +1185,7 @@ impl<'a> Spec<'a> {
     pub(super) fn contains(&mut self, x: CoreVal, set: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(a), CoreVal::Static(b)) = (&x, &set) {
             let r = ops::mem::<_, OpError>(self.tree, a, b);
-            let r = self.op(r, FaultCause::EvalError, id)?;
+            let r = self.op(r, id)?;
             return Ok(self.bool(r));
         }
         if let CoreVal::Static(b) = &set
@@ -1201,7 +1201,7 @@ impl<'a> Spec<'a> {
             && (ss == Sort::Dynamic
                 || matches!(&ss, Sort::Set(e) if !comparable(&sorts::of(&x), e, self.types)))
         {
-            return self.on_arena(ArenaOp::In, [x, set], FaultCause::EvalError, id);
+            return self.on_arena(ArenaOp::In, [x, set], id);
         }
         if !matches!(ss, Sort::Set(_)) {
             return unsupported("membership in a value whose sort is no set");
@@ -1218,7 +1218,7 @@ impl<'a> Spec<'a> {
     pub(super) fn subseteq(&mut self, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
             let r = ops::is_subseteq::<_, OpError>(self.tree, x, y);
-            let r = self.op(r, FaultCause::EvalError, id)?;
+            let r = self.op(r, id)?;
             return Ok(self.bool(r));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
@@ -1245,7 +1245,7 @@ impl<'a> Spec<'a> {
                 || !matches!(sb, Sort::Set(_))
                 || !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types))
         {
-            return self.on_arena(ArenaOp::SubsetEq, [a, b], FaultCause::EvalError, id);
+            return self.on_arena(ArenaOp::SubsetEq, [a, b], id);
         }
         if !matches!(sa, Sort::Set(_))
             || !matches!(sb, Sort::Set(_))
@@ -1307,10 +1307,20 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         match &v {
-            CoreVal::Static(c) => {
-                self.op(ops::as_int(self.tree, c), cause, id)?;
-                Ok(v)
-            }
+            CoreVal::Static(c) => match c.node() {
+                Node::Int(_) => Ok(v),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => self.fail(
+                    cause,
+                    "A value that is no integer was used as an integer".into(),
+                    id,
+                ),
+            },
             CoreVal::Dynamic(_, Sort::Int) => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
                 let label = "A value that is no integer was used as an integer".to_owned();
@@ -1345,7 +1355,7 @@ impl<'a> Spec<'a> {
         let s = match &f {
             CoreVal::Static(c) => {
                 let r = ops::domain::<_, OpError>(self.tree, c);
-                return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
+                return self.op(r, id).map(CoreVal::Static);
             }
             CoreVal::Dynamic(_, s) => s.clone(),
         };
@@ -1361,9 +1371,7 @@ impl<'a> Spec<'a> {
                     return unsupported("a tuple past 32-bit indices");
                 };
                 let keys = (1..=n).map(|i| self.tree.int(i)).collect();
-                return self
-                    .op(self.tree.set(keys), FaultCause::EvalError, id)
-                    .map(CoreVal::Static);
+                return self.op(self.tree.set(keys), id).map(CoreVal::Static);
             }
             Sort::Record(fs) => {
                 let mut keys = Vec::with_capacity(fs.len());
@@ -1377,15 +1385,13 @@ impl<'a> Spec<'a> {
                             .map_err(|d| Halt::from(decline(d, id)))?,
                     );
                 }
-                return self
-                    .op(self.tree.set(keys), FaultCause::EvalError, id)
-                    .map(CoreVal::Static);
+                return self.op(self.tree.set(keys), id).map(CoreVal::Static);
             }
             Sort::Variants(_) => Sort::Str,
             Sort::Seq(_) => Sort::Int,
             Sort::Function { dom, .. } => (**dom).clone(),
             Sort::Dynamic if self.has_arena() => {
-                return self.on_arena(ArenaOp::Domain, [f], FaultCause::EvalError, id);
+                return self.on_arena(ArenaOp::Domain, [f], id);
             }
             Sort::Bottom
             | Sort::Bool
@@ -1405,7 +1411,7 @@ impl<'a> Spec<'a> {
     pub(super) fn apply(&mut self, f: CoreVal, k: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(x)) = (&f, &k) {
             let r = ops::apply::<_, OpError>(self.tree, g, x);
-            return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
+            return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
         if fs == Sort::Dynamic {
@@ -1512,7 +1518,7 @@ impl<'a> Spec<'a> {
         let (body, outer, literal) = self.method_operand(c);
         if let CoreVal::Static(v) = &value {
             // the method checks its sequence, and leaves an empty one as it is
-            let n = self.op(ops::len(self.tree, v), FaultCause::ModuleError, id)?;
+            let n = self.op(ops::len(self.tree, v), id)?;
             if n == 0 {
                 return Ok(value);
             }
@@ -1546,13 +1552,13 @@ impl<'a> Spec<'a> {
         let c = match s {
             CoreVal::Static(c) => c,
             CoreVal::Dynamic(_, Sort::Dynamic) => {
-                return self.on_arena(ArenaOp::Len, [s.clone()], FaultCause::ModuleError, id);
+                return self.on_arena(ArenaOp::Len, [s.clone()], id);
             }
             CoreVal::Dynamic(..) => {
                 return Ok(self.bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int));
             }
         };
-        let n = self.op(ops::len(self.tree, c), FaultCause::ModuleError, id)?;
+        let n = self.op(ops::len(self.tree, c), id)?;
         match i32::try_from(n) {
             Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
             Err(_) => unsupported("a length past 32 bits"),
@@ -1690,7 +1696,7 @@ impl<'a> Spec<'a> {
         };
         if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
             let old = ops::except_value::<_, OpError>(self.tree, g, key);
-            return match self.op(old, FaultCause::EvalError, id)? {
+            return match self.op(old, id)? {
                 Some(at) => update(self, CoreVal::Static(at)),
                 None => Ok(f),
             };
@@ -1778,7 +1784,7 @@ impl<'a> Spec<'a> {
     fn except_one(&mut self, f: CoreVal, k: CoreVal, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(key), CoreVal::Static(nv)) = (&f, &k, &v) {
             let r = ops::except::<_, OpError>(self.tree, g, key, nv);
-            return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
+            return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
         let sort = except_sort(&fs, &k, &sorts::of(&v));
@@ -1793,7 +1799,7 @@ impl<'a> Spec<'a> {
                 };
                 let mut parts = Vec::with_capacity(fields.len());
                 for name in fields.keys() {
-                    let at = self.op(ranked(self.tree, name), FaultCause::EvalError, id)?;
+                    let at = self.op(ranked(self.tree, name), id)?;
                     let part = match at == *key {
                         true => v.clone(),
                         false => self.apply(f.clone(), CoreVal::Static(at), id)?,
@@ -1839,7 +1845,7 @@ impl<'a> Spec<'a> {
                 (f, v, sort)
             }
             (Some(_), _) | (None, Sort::Dynamic | Sort::Variants(_)) if self.has_arena() => {
-                return self.on_arena(ArenaOp::Except, [f, k, v], FaultCause::EvalError, id);
+                return self.on_arena(ArenaOp::Except, [f, k, v], id);
             }
             (Some(_) | None, _) => {
                 return unsupported("an EXCEPT whose new value changes the function's shape");
@@ -1861,9 +1867,7 @@ impl<'a> Spec<'a> {
     /// against `-maxSetSize`
     pub(super) fn make_set(&mut self, vs: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {
         if let Some(cs) = all_static(&vs) {
-            return self
-                .op(self.tree.set(cs), FaultCause::EvalError, id)
-                .map(CoreVal::Static);
+            return self.op(self.tree.set(cs), id).map(CoreVal::Static);
         }
         if self.needs_arena(&vs.iter().collect::<Vec<_>>()) {
             let vs = vs.into_iter().map(|v| self.whole(v, id)).collect();
@@ -1884,9 +1888,7 @@ impl<'a> Spec<'a> {
 
     pub(super) fn make_seq(&mut self, vs: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {
         if let Some(cs) = all_static(&vs) {
-            return self
-                .op(self.tree.seq(cs), FaultCause::EvalError, id)
-                .map(CoreVal::Static);
+            return self.op(self.tree.seq(cs), id).map(CoreVal::Static);
         }
         let ss: Vec<Sort> = vs.iter().map(sorts::of).collect();
         Ok(self.bind(CoreExpr::MakeSeq(vs), Sort::Tuple(ss)))
@@ -1915,15 +1917,9 @@ impl<'a> Spec<'a> {
             })
             .collect::<Option<Vec<_>>>()
         {
-            return self
-                .op(self.tree.function(graph), FaultCause::EvalError, id)
-                .map(CoreVal::Static);
+            return self.op(self.tree.function(graph), id).map(CoreVal::Static);
         }
-        match self.op(
-            FunctionParts::new(self.tree, keyed),
-            FaultCause::EvalError,
-            id,
-        )? {
+        match self.op(FunctionParts::new(self.tree, keyed), id)? {
             FunctionParts::Sequence(xs) => self.make_seq(xs, id),
             FunctionParts::Record(fs) => {
                 // the IR uses lexical field order, independent of TLC's name ranks
@@ -2079,7 +2075,7 @@ impl<'a> Spec<'a> {
             }
             let elem = sorts::elem(&sorts::of(&chosen));
             if elem == Sort::Dynamic {
-                let site = self.site(FaultCause::EvalError, CHOOSE_NONE.into(), id);
+                let site = self.site(ArenaOp::First.fault_cause(), CHOOSE_NONE.into(), id);
                 let first = CoreExpr::Arena {
                     op: ArenaOp::First,
                     args: vec![chosen],
@@ -2223,7 +2219,7 @@ impl<'a> Spec<'a> {
             let key = match <[CanonValue; 1]>::try_from(ctx) {
                 Ok([k]) => k,
                 // several bounds key the function by the tuple of their members
-                Err(ks) => self.op(self.tree.seq(ks), FaultCause::EvalError, id)?,
+                Err(ks) => self.op(self.tree.seq(ks), id)?,
             };
             let v = self.built_entry(body, &benv, st)?;
             keyed.push((key, v));
@@ -2265,7 +2261,7 @@ impl<'a> Spec<'a> {
             return self.merged_cons(binds, vec![domain], body, env, st, at);
         }
         self.charge(keys.len())?;
-        let keys = self.op(self.tree.set(keys), FaultCause::EvalError, id)?;
+        let keys = self.op(self.tree.set(keys), id)?;
         let keys = self.set_members(&keys, id)?.to_vec();
         let mut present = Vec::with_capacity(keys.len());
         for key in &keys {
@@ -2468,13 +2464,13 @@ impl<'a> Spec<'a> {
             EffectPhase::Successor | EffectPhase::State => super::MAX_UNROLL,
         };
         let rows = ops::product_rows(factors, most, what);
-        let rows = self.op(rows, FaultCause::EvalError, id)?;
+        let rows = self.op(rows, id)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let graph = keys.iter().cloned().zip(row).collect();
-            out.push(self.op(self.tree.function(graph), FaultCause::EvalError, id)?);
+            out.push(self.op(self.tree.function(graph), id)?);
         }
-        self.op(self.tree.set(out), FaultCause::EvalError, id)
+        self.op(self.tree.set(out), id)
     }
 
     /// Builds a Cartesian product or record set whose factors include a dynamic set

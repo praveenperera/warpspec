@@ -14,7 +14,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
-use warpspec_value::canon::{CanonValue, Node, OpError, ops, to_tlc_string};
+use warpspec_value::canon::{CanonValue, Node, OpError, OpErrorClass, ops, to_tlc_string};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
@@ -121,8 +121,7 @@ impl<'a> Spec<'a> {
             B::Range => self.interval(&arg(0), &arg(1), id),
             B::Boolean => {
                 let xs = vec![self.tree.bool(false), self.tree.bool(true)];
-                self.op(self.tree.set(xs), FaultCause::EvalError, id)
-                    .map(CoreVal::Static)
+                self.op(self.tree.set(xs), id).map(CoreVal::Static)
             }
             B::Union | B::Intersect | B::SetMinus => {
                 let op = if b == B::Union {
@@ -132,15 +131,25 @@ impl<'a> Spec<'a> {
                 } else {
                     SetOp::Difference
                 };
-                let computed = args.iter().all(|a| self.computed(a, env));
+                let computed = args
+                    .iter()
+                    .zip(&vals)
+                    .all(|(a, v)| self.computed_val(a, env, v));
+                let reduces = [
+                    self.form(&args[0], env).reduces() == Some(true),
+                    self.form(&args[1], env).reduces() == Some(true),
+                ];
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
-                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), id))
+                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), reduces, id))
             }
             B::Subseteq => {
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |s| {
-                    !args.iter().all(|a| s.computed(a, env))
+                    !args
+                        .iter()
+                        .zip(&vals)
+                        .all(|(a, v)| s.computed_val(a, env, v))
                 })?;
                 self.subseteq(arg(0), arg(1), id)
             }
@@ -153,7 +162,7 @@ impl<'a> Spec<'a> {
                     let most = members(&s).map(|m| 1u64 << m.len());
                     self.lists(most, id)?;
                     let r = ops::subset::<_, OpError>(self.tree, &s);
-                    self.op(r, FaultCause::EvalError, id).map(CoreVal::Static)
+                    self.op(r, id).map(CoreVal::Static)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                     let most = self.most(&v).and_then(|n| 1u64.checked_shl(n));
@@ -172,7 +181,7 @@ impl<'a> Spec<'a> {
                     });
                     self.lists(listed.map(|n| n.max(self.entries)), id)?;
                     let r = ops::big_union::<_, OpError>(self.tree, &s);
-                    self.op(r, FaultCause::EvalError, id).map(CoreVal::Static)
+                    self.op(r, id).map(CoreVal::Static)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_))
                     if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
@@ -193,7 +202,7 @@ impl<'a> Spec<'a> {
             B::Cardinality => match arg(0) {
                 CoreVal::Static(s) => {
                     let n = ops::cardinality(self.tree, &s);
-                    let n = self.op(n, FaultCause::ModuleError, id)?;
+                    let n = self.op(n, id)?;
                     let Ok(n) = i32::try_from(n) else {
                         return unsupported("a cardinality past 32 bits");
                     };
@@ -223,7 +232,7 @@ impl<'a> Spec<'a> {
                     true => ArenaOp::Merge,
                     false => ArenaOp::Single,
                 };
-                self.on_arena(op, [arg(0), arg(1)], FaultCause::ModuleError, id)
+                self.on_arena(op, [arg(0), arg(1)], id)
             }
             B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
@@ -309,9 +318,9 @@ impl<'a> Spec<'a> {
             // counting the set or listing the keys fails on just the values TLC does not convert
             let op = match check == BagCheck::Set {
                 true => ArenaOp::Card,
-                false => ArenaOp::Domain,
+                false => ArenaOp::ModuleDomain,
             };
-            self.on_arena(op, [given], FaultCause::ModuleError, id)?;
+            self.on_arena(op, [given], id)?;
             return self.value(body, env, st);
         }
         if converts {
@@ -369,9 +378,9 @@ impl<'a> Spec<'a> {
             );
             let op = match sequence {
                 true => ArenaOp::Len,
-                false => ArenaOp::Domain,
+                false => ArenaOp::ModuleDomain,
             };
-            self.on_arena(op, [input.clone()], FaultCause::ModuleError, id)?;
+            self.on_arena(op, [input.clone()], id)?;
         } else if matches!(
             method,
             FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
@@ -895,10 +904,50 @@ impl<'a> Spec<'a> {
             return unsupported(format!("{what} of values known only at run time"));
         };
         let r = f(self, &cs);
-        self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static)
+        self.op(r, id).map(CoreVal::Static)
     }
 
-    fn set_op(&mut self, op: SetOp, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
+            CoreVal::Dynamic(_, Sort::Set(_)) => {
+                let n = self.bind(CoreExpr::Unary(CoreUnOp::Card, v.clone()), Sort::Int);
+                let zero = CoreVal::Static(self.tree.int(0));
+                self.eq(n, zero, id)
+            }
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+                self.on_arena(ArenaOp::IsEmptySet, [v.clone(), empty], id)
+            }
+            CoreVal::Dynamic(..) => Ok(self.bool(false)),
+        }
+    }
+
+    fn set_op(
+        &mut self,
+        op: SetOp,
+        a: CoreVal,
+        b: CoreVal,
+        reduces: [bool; 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        // TLC's Reducible (SetEnumValue / IntervalValue) cup/cap/diff short-circuit on empty
+        // sets without inspecting the other operand (`{} \cup 3 = 3`, `3 \cup {} = 3`,
+        // `{} \cap 3 = {}`, `3 \cap {} = {}`, `{} \ 3 = {}`; `3 \ {}` still fails with TLC's
+        // core error). Lazy empty sets (`[{1} -> {}]`, `{} \X {1}`, `[a : {}]`, ...) do not
+        // short-circuit, so only take the empty-set shortcut when the empty side is proven
+        // Reducible (`SetClass::reduces() == Some(true)`).
+        let is_static_empty = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()));
+        let static_a_empty = reduces[0] && is_static_empty(&a);
+        let static_b_empty = reduces[1] && is_static_empty(&b);
+        match op {
+            SetOp::Union if static_a_empty => return Ok(b),
+            SetOp::Union if static_b_empty => return Ok(a),
+            SetOp::Intersect if static_a_empty => return Ok(a),
+            SetOp::Intersect if static_b_empty => return Ok(b),
+            SetOp::Difference if static_a_empty => return Ok(a),
+            SetOp::Union | SetOp::Intersect | SetOp::Difference => {}
+        }
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
             let listed = members(x).zip(members(y)).map(|(x, y)| match op {
                 SetOp::Union => (x.len() + y.len()) as u64,
@@ -910,7 +959,7 @@ impl<'a> Spec<'a> {
                 SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
                 SetOp::Difference => ops::diff::<_, OpError>(self.tree, x, y),
             };
-            return self.op(r, FaultCause::EvalError, id).map(CoreVal::Static);
+            return self.op(r, id).map(CoreVal::Static);
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
         let sort = sorts::join(&sa, &sb);
@@ -919,10 +968,42 @@ impl<'a> Spec<'a> {
             && self.has_arena()
             && !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
         {
-            let (n, m) = (self.listed_most(&a, id)?, self.listed_most(&b, id)?);
-            let listed = n.zip(m).map(|(n, m)| n + m);
-            self.lists(listed.map(|n| n.max(self.entries)), id)?;
-            return self.on_arena(ArenaOp::Combine(op), [a, b], FaultCause::EvalError, id);
+            let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+            let combine = |s: &mut Self| {
+                let (n, m) = (s.listed_most(&a, id)?, s.listed_most(&b, id)?);
+                let listed = n.zip(m).map(|(n, m)| n + m);
+                s.lists(listed.map(|n| n.max(s.entries)), id)?;
+                s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id)
+            };
+            let a_empty = match reduces[0] {
+                true => self.is_empty_set(&a, id)?,
+                false => self.bool(false),
+            };
+            return match op {
+                SetOp::Union => self.cond(
+                    a_empty,
+                    |_| Ok(b.clone()),
+                    |s| {
+                        let b_empty = match reduces[1] {
+                            true => s.is_empty_set(&b, id)?,
+                            false => s.bool(false),
+                        };
+                        s.cond(b_empty, |_| Ok(a.clone()), combine)
+                    },
+                ),
+                SetOp::Intersect => self.cond(
+                    a_empty,
+                    |_| Ok(empty.clone()),
+                    |s| {
+                        let b_empty = match reduces[1] {
+                            true => s.is_empty_set(&b, id)?,
+                            false => s.bool(false),
+                        };
+                        s.cond(b_empty, |_| Ok(empty.clone()), combine)
+                    },
+                ),
+                SetOp::Difference => self.cond(a_empty, |_| Ok(empty.clone()), combine),
+            };
         }
         if !matches!(sa, Sort::Set(_))
             || !matches!(sb, Sort::Set(_))
@@ -952,12 +1033,12 @@ impl<'a> Spec<'a> {
             } else {
                 ops::tail::<_, OpError>(self.tree, c)
             };
-            return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
+            return self.op(r, id).map(CoreVal::Static);
         }
         let ss = sorts::of(&s);
         if ss == Sort::Dynamic {
             let op = if head { ArenaOp::Head } else { ArenaOp::Tail };
-            return self.on_arena(op, [s], FaultCause::ModuleError, id);
+            return self.on_arena(op, [s], id);
         }
         // the parts of a tuple have forms of their own
         if let Sort::Tuple(xs) = &ss
@@ -1006,8 +1087,10 @@ impl<'a> Spec<'a> {
         let vals = [s, m, n];
         if all_static(&vals).is_some() {
             return self.folded(&vals, "SubSeq", id, |s, v| {
-                let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
-                let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
+                let m = ops::as_int_in(s.tree, &v[1], "SubSeq", OpErrorClass::Module)
+                    .map_err(OpError::Tlc)?;
+                let n = ops::as_int_in(s.tree, &v[2], "SubSeq", OpErrorClass::Module)
+                    .map_err(OpError::Tlc)?;
                 ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
             });
         }
@@ -1015,7 +1098,7 @@ impl<'a> Spec<'a> {
         if sorts::of(&s) == Sort::Dynamic {
             let m = self.integer(m, FaultCause::ModuleError, id)?;
             let n = self.integer(n, FaultCause::ModuleError, id)?;
-            return self.on_arena(ArenaOp::SubSeq, [s, m, n], FaultCause::ModuleError, id);
+            return self.on_arena(ArenaOp::SubSeq, [s, m, n], id);
         }
         if !is_sequence(&sorts::of(&s)) {
             return unsupported("SubSeq of a value whose sort is no sequence");
@@ -1073,9 +1156,7 @@ impl<'a> Spec<'a> {
         let (a, b) = (self.range_of(&lo), self.range_of(&hi));
         let (least, most) = match (a.lo, b.hi) {
             (Some(l), Some(h)) if h < l => {
-                return self
-                    .op(self.tree.set(Vec::new()), FaultCause::EvalError, id)
-                    .map(CoreVal::Static);
+                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
             (Some(l), Some(h)) => (l, h.min(l.saturating_add(INTERVAL_ROOM - 1))),
             (Some(l), None) => (l, l.saturating_add(INTERVAL_ROOM - 1)),
@@ -1142,8 +1223,7 @@ impl<'a> Spec<'a> {
         let Ok(xs) = xs else {
             return super::too_large("an interval", None, id);
         };
-        self.op(self.tree.set(xs), FaultCause::EvalError, id)
-            .map(CoreVal::Static)
+        self.op(self.tree.set(xs), id).map(CoreVal::Static)
     }
 
     /// `Append(s, x)` (`append`) or `s \o t`
@@ -1160,7 +1240,7 @@ impl<'a> Spec<'a> {
             } else {
                 ops::concat::<_, OpError>(self.tree, p, q)
             };
-            return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
+            return self.op(r, id).map(CoreVal::Static);
         }
         let (sx, sy) = (sorts::of(&x), sorts::of(&y));
         if sx == Sort::Dynamic || (!append && sy == Sort::Dynamic) {
@@ -1169,7 +1249,7 @@ impl<'a> Spec<'a> {
             } else {
                 ArenaOp::Concat
             };
-            return self.on_arena(op, [x, y], FaultCause::ModuleError, id);
+            return self.on_arena(op, [x, y], id);
         }
         if !is_sequence(&sx) || (!append && !is_sequence(&sy)) {
             return unsupported("Append or \\o of a value whose sort is no sequence");

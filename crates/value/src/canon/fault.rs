@@ -4,11 +4,43 @@
 
 use std::fmt;
 
-use crate::error::{Failure, Fault, Refusal, ResourceStop, TlcError};
+use crate::error::{Failure, Fault, FaultClass, Refusal, ResourceStop, TlcError, TlcException};
+
+/// Which TLC error class an [`OpFault`] belongs to, determining TLC's Java exception and exit
+/// code without relying on callers to choose one
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpErrorClass {
+    /// Core TLC evaluator error (`util.Assert$TLCRuntimeException`, exit 75 in Next)
+    Core,
+    /// Standard-module operator error (`tlc2.tool.EvalException`, exit 255 in Next)
+    Module,
+    /// Standard-module 32-bit integer overflow (`tlc2.tool.EvalException` code 2178, exit 255 in Next)
+    Overflow,
+}
+
+impl OpErrorClass {
+    /// The corresponding [`FaultClass`]
+    pub const fn fault_class(self) -> FaultClass {
+        match self {
+            Self::Core => FaultClass::Core,
+            Self::Module => FaultClass::Module,
+            Self::Overflow => FaultClass::Overflow,
+        }
+    }
+
+    /// The Java exception TLC throws for this class
+    pub const fn tlc_exception(self) -> TlcException {
+        match self {
+            Self::Core => TlcException::Runtime,
+            Self::Module | Self::Overflow => TlcException::Eval,
+        }
+    }
+}
 
 /// An error TLC's evaluation raises too, from an operator on canonical values, whatever form
-/// TLC holds the operands in. It says what failed; which TLC exception it is, and so its exit
-/// code, is for the caller that compiled the operator to decide
+/// TLC holds the operands in. `OpFault` owns its TLC error class ([`OpFault::error_class`],
+/// [`OpFault::fault_class`], [`OpFault::tlc_exception`]) so callers do not hand-pick core vs
+/// standard-module exceptions
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum OpFault {
     /// An integer outside TLC's 32-bit range
@@ -16,8 +48,12 @@ pub enum OpFault {
         /// The operation, written out
         expr: String,
     },
-    /// A sequence indexed, or a `SubSeq` bound, outside `1..Len(s)`
-    IndexOutOfBounds { index: i64, len: usize },
+    /// A sequence indexed (`Core`), or a `SubSeq` bound (`Module`), outside `1..Len(s)`
+    IndexOutOfBounds {
+        class: OpErrorClass,
+        index: i64,
+        len: usize,
+    },
     /// `Head` or `Tail` of `<<>>`
     EmptySeq { op: &'static str },
     /// `CHOOSE x \in {} : ...`, or no member satisfying the predicate
@@ -31,6 +67,7 @@ pub enum OpFault {
     },
     /// An operator applied to a value of the wrong kind
     TypeMismatch {
+        class: OpErrorClass,
         op: &'static str,
         expected: &'static str,
         got: String,
@@ -48,13 +85,39 @@ pub enum OpFault {
     },
 }
 
+impl OpFault {
+    /// The typed TLC operator error class owned by this fault
+    pub const fn error_class(&self) -> OpErrorClass {
+        match self {
+            OpFault::IntOverflow { .. } => OpErrorClass::Overflow,
+            OpFault::EmptySeq { .. } => OpErrorClass::Module,
+            OpFault::IndexOutOfBounds { class, .. } => *class,
+            OpFault::ChooseEmpty
+            | OpFault::NotInDomain { .. }
+            | OpFault::DuplicateKey { .. }
+            | OpFault::KindClash { .. } => OpErrorClass::Core,
+            OpFault::TypeMismatch { class, .. } => *class,
+        }
+    }
+
+    /// The [`FaultClass`] owned by this fault
+    pub const fn fault_class(&self) -> FaultClass {
+        self.error_class().fault_class()
+    }
+
+    /// The Java exception TLC throws for this fault
+    pub const fn tlc_exception(&self) -> TlcException {
+        self.error_class().tlc_exception()
+    }
+}
+
 impl fmt::Display for OpFault {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             OpFault::IntOverflow { expr } => {
                 write!(f, "overflow computing {expr}: TLC's integers are 32-bit")
             }
-            OpFault::IndexOutOfBounds { index, len } => write!(
+            OpFault::IndexOutOfBounds { index, len, .. } => write!(
                 f,
                 "index {index} is out of the domain 1..{len} of a sequence of length {len}"
             ),
@@ -70,7 +133,9 @@ impl fmt::Display for OpFault {
                 f,
                 "attempted to apply function {func} to argument {arg}, which is not in its domain"
             ),
-            OpFault::TypeMismatch { op, expected, got } => {
+            OpFault::TypeMismatch {
+                op, expected, got, ..
+            } => {
                 write!(f, "{op} expects {expected}, but got {got}")
             }
             OpFault::DuplicateKey { key } => write!(f, "{key} is given twice"),

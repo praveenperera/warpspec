@@ -422,3 +422,6 @@ mod property_instances;
 
 #[path = "soundness_audit/liveness_schedule.rs"]
 mod liveness_schedule;
+
+#[path = "soundness_audit/op_error_class.rs"]
+mod op_error_class;

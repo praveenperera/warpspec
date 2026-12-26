@@ -42,7 +42,7 @@ use std::cmp::Ordering;
 pub use checked::{
     CheckError, CheckedFields, CheckedGraph, CheckedSeq, CheckedSet, Function, Sealed,
 };
-pub use fault::{AdmissionError, Decline, OpError, OpFault};
+pub use fault::{AdmissionError, Decline, OpError, OpErrorClass, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
 pub use name::{Name, NameTable, TableId};
 pub use order::{ComparablePair, Fcn, Key, cmp, eq};

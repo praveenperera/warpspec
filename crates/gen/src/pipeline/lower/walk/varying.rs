@@ -69,13 +69,21 @@ impl Ctx<'_> {
             ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,
             ArenaOp::Flatten => ArenaFn::BigUnion,
             ArenaOp::Power => ArenaFn::Powerset,
-            ArenaOp::Card => ArenaFn::Card,
+            ArenaOp::SetSize | ArenaOp::Card => ArenaFn::Card,
+            ArenaOp::IsEmptySet => {
+                self.needs_arena()?;
+                return Ok(xs[0].clone().eq(xs[1].clone())?);
+            }
             ArenaOp::First => {
                 let set = self.arena(b, ArenaFn::Members, xs, site)?;
                 self.guard_fail(b, set.clone().field(1)?.ne(u64v(0))?, site)?;
                 return Ok(StagedVal::arena(ArenaFn::At, vec![set.field(0)?, u64v(0)])?);
             }
-            ArenaOp::Domain => ArenaFn::Domain,
+            ArenaOp::Domain | ArenaOp::ModuleDomain => ArenaFn::Domain,
+            ArenaOp::TupleLen => {
+                let seq = self.arena(b, ArenaFn::Elems, xs, site)?;
+                return Ok(seq.field(1)?.cast(Int::I64)?);
+            }
             ArenaOp::Len => ArenaFn::Len,
             ArenaOp::Head => ArenaFn::Head,
             ArenaOp::Tail => ArenaFn::Tail,

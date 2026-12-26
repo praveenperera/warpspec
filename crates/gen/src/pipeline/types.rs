@@ -717,10 +717,22 @@ pub enum ArenaOp {
     Combine(SetOp),
     Flatten,
     Power,
+    /// Core set-size check used to bound sets for `SUBSET`, `UNION`, `\cup`/`\cap`/`\`, set maps,
+    /// set filters, and function constructors (raises TLC core `EvalError` on non-sets, never
+    /// `FiniteSets`)
+    SetSize,
+    /// Exact canonical handle check `v == {}` (true only for the empty set, never faults)
+    IsEmptySet,
     Card,
     /// The first member of a set in TLC's order, which an empty one fails to give
     First,
     Domain,
+    /// Function validation for standard-module operators (`Bags!BagToSet`, `FoldFunction`,
+    /// `FoldFunctionOnSet`, `FoldBag`), raising `ModuleError` on non-functions
+    ModuleDomain,
+    /// Core tuple length check for tuple-binder destructuring (`<<a, b>> \in S`), rejecting
+    /// strings and non-sequences with TLC core `EvalError`
+    TupleLen,
     Len,
     Head,
     Tail,
@@ -741,11 +753,15 @@ impl ArenaOp {
     pub fn sorts(self) -> (&'static [Sort], Sort) {
         const ANY: Sort = Sort::Dynamic;
         match self {
-            Self::Eq | Self::In | Self::SubsetEq => (&[ANY, ANY], Sort::Bool),
-            Self::Card | Self::Len => (&[ANY], Sort::Int),
-            Self::Flatten | Self::Power | Self::First | Self::Domain | Self::Head | Self::Tail => {
-                (&[ANY], ANY)
-            }
+            Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
+            Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
+            Self::Flatten
+            | Self::Power
+            | Self::First
+            | Self::Domain
+            | Self::ModuleDomain
+            | Self::Head
+            | Self::Tail => (&[ANY], ANY),
             Self::Combine(_)
             | Self::Append
             | Self::Concat
@@ -754,6 +770,35 @@ impl ArenaOp {
             | Self::Merge => (&[ANY, ANY], ANY),
             Self::Except => (&[ANY, ANY, ANY], ANY),
             Self::SubSeq => (&[ANY, Sort::Int, Sort::Int], ANY),
+        }
+    }
+
+    /// The TLC fault cause owned by this operator when it fails at run time
+    pub const fn fault_cause(self) -> FaultCause {
+        match self {
+            Self::Eq
+            | Self::In
+            | Self::SubsetEq
+            | Self::IsEmptySet
+            | Self::Combine(_)
+            | Self::Flatten
+            | Self::Power
+            | Self::SetSize
+            | Self::First
+            | Self::Domain
+            | Self::TupleLen
+            | Self::Apply
+            | Self::Except => FaultCause::EvalError,
+            Self::Card
+            | Self::ModuleDomain
+            | Self::Len
+            | Self::Head
+            | Self::Tail
+            | Self::Append
+            | Self::Concat
+            | Self::SubSeq
+            | Self::Single
+            | Self::Merge => FaultCause::ModuleError,
         }
     }
 }
