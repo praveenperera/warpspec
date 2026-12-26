@@ -37,8 +37,9 @@ use warpspec_value::canon::CanonValue;
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    FrozenVars, LazyForm, Origin, SetClass, ShapeFrames, VarForms, computed, lists_tuples,
-    over_interval, set_form,
+    ExceptUpdate, FrozenVars, FuncKind, LazyForm, Origin, SetClass, SetForm, ShapeFrames,
+    UnionOrder, VarForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
+    lists_tuples, member_func_kind, over_interval, set_form, unwrap_set,
 };
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
@@ -72,163 +73,6 @@ pub(super) fn first_member(bind: &Bind, body: &Expr) -> bool {
             body.kind,
             ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true))
         )
-}
-
-/// How TLC tests membership in a set expression where a record product or a powerset decides
-/// the order of its comparisons: `SetOfRcdsValue.member` walks the candidate's fields beside
-/// its own, both in their names' rank order, a lazy union tests its operands in
-/// [`UnionOrder`] until one holds the candidate, a function set tests each image, and a
-/// powerset (`SubsetValue.member`) each member of the candidate in the order TLC lists it,
-/// whatever its base
-pub(crate) enum MemberShape<'a, F> {
-    /// `[a : S, b : T, ...]`, its field sets in written order
-    Records(Vec<(warpspec_sema::hir::Name, MemberShape<'a, F>)>),
-    /// A union TLC keeps lazily, its operands in written order
-    Union(Vec<MemberShape<'a, F>>),
-    /// `[domain -> range]`
-    Functions(Box<MemberShape<'a, F>>, Box<MemberShape<'a, F>>),
-    /// `SUBSET base`
-    Subsets(Box<MemberShape<'a, F>>),
-    /// Any other set, tested as the value it evaluates to in these frames
-    Whole(&'a Expr, F),
-}
-
-impl<'a, F> MemberShape<'a, F> {
-    /// Whether testing membership walks a record product's fields
-    pub(crate) fn walks_fields(&self) -> bool {
-        match self {
-            MemberShape::Records(_) => true,
-            MemberShape::Union(parts) => parts.iter().any(Self::walks_fields),
-            MemberShape::Functions(_, range) => range.walks_fields(),
-            MemberShape::Subsets(base) => base.walks_fields(),
-            MemberShape::Whole(..) => false,
-        }
-    }
-
-    /// Whether TLC computes the set at once, as [`SetClass::reduces`] says of the class
-    /// `class` gives a set tested whole: a record product, a function set, a powerset and a
-    /// union of one never are
-    pub(crate) fn reduces(&self, class: impl Fn(&'a Expr, &F) -> SetClass) -> Option<bool> {
-        match self {
-            MemberShape::Whole(e, at) => class(e, at).reduces(),
-            MemberShape::Records(_)
-            | MemberShape::Union(_)
-            | MemberShape::Functions(..)
-            | MemberShape::Subsets(_) => Some(false),
-        }
-    }
-}
-
-/// The order a union TLC keeps lazily tests its operands in for membership. `Tool` hands
-/// `\cup` to a reducible operand where either is one, which keeps itself first, so the
-/// right operand comes first where only it is computed at once
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnionOrder {
-    Written,
-    Swapped,
-}
-
-impl UnionOrder {
-    /// The order for a left and right operand TLC computes at once or not as `left` and
-    /// `right` say; none where the order turns on a class the analysis does not know
-    pub(crate) fn of(left: Option<bool>, right: Option<bool>) -> Option<UnionOrder> {
-        match (left, right) {
-            (Some(false), Some(true)) => Some(UnionOrder::Swapped),
-            (Some(true), _) | (_, Some(false)) => Some(UnionOrder::Written),
-            (Some(false) | None, None) | (None, Some(true)) => None,
-        }
-    }
-
-    /// `parts`, written left then right, in this order
-    pub(crate) fn arrange<T>(self, mut parts: Vec<T>) -> Vec<T> {
-        if self == UnionOrder::Swapped {
-            parts.reverse();
-        }
-        parts
-    }
-}
-
-/// How membership in `e` is tested, following labels, LET groups, aliases and definitions
-/// of no arguments. A definition startup kept is followed only where startup performed no
-/// effect, since its field sets are evaluated again where they are tested
-pub(crate) fn member_shape<'a, F: ShapeFrames<'a>>(
-    input: &'a CompilerInput<'a>,
-    e: &'a Expr,
-    frames: F,
-) -> MemberShape<'a, F> {
-    shape_at(input, e, frames, 32)
-}
-
-fn shape_at<'a, F: ShapeFrames<'a>>(
-    input: &'a CompilerInput<'a>,
-    e: &'a Expr,
-    frames: F,
-    depth: u8,
-) -> MemberShape<'a, F> {
-    let Some(next) = depth.checked_sub(1) else {
-        return MemberShape::Whole(e, frames);
-    };
-    let whole = |frames| MemberShape::Whole(e, frames);
-    match &e.kind {
-        ExprKind::RecordSet(fields) => MemberShape::Records(
-            fields
-                .iter()
-                .map(|(n, x)| (*n, shape_at(input, x, frames.clone(), next)))
-                .collect(),
-        ),
-        ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
-            let parts: Vec<_> = args
-                .iter()
-                .map(|a| shape_at(input, a, frames.clone(), next))
-                .collect();
-            // a union with no record product tests membership as the value it builds
-            match parts.iter().any(MemberShape::walks_fields) {
-                true => MemberShape::Union(parts),
-                false => whole(frames),
-            }
-        }
-        ExprKind::FuncSet(d, r) => {
-            let range = shape_at(input, r, frames.clone(), next);
-            match range.walks_fields() {
-                true => {
-                    MemberShape::Functions(Box::new(MemberShape::Whole(d, frames)), Box::new(range))
-                }
-                false => whole(frames),
-            }
-        }
-        // a powerset walks the candidate's members in the order TLC lists them, whatever
-        // its base
-        ExprKind::Builtin(BuiltinId::Subset, args) if args.len() == 1 => {
-            MemberShape::Subsets(Box::new(shape_at(input, &args[0], frames, next)))
-        }
-        ExprKind::Label(x) => shape_at(input, x, frames, next),
-        ExprKind::Let(g, body) => {
-            let inner = frames.let_group(g);
-            match shape_at(input, body, inner, next) {
-                MemberShape::Whole(..) => whole(frames),
-                shape => shape,
-            }
-        }
-        ExprKind::Local(slot) => match frames.alias(*slot) {
-            Some((x, at)) => match shape_at(input, x, at, next) {
-                MemberShape::Whole(..) => whole(frames),
-                shape => shape,
-            },
-            None => whole(frames),
-        },
-        ExprKind::Call(op, args) if args.is_empty() => {
-            let def = &input.program.ops[*op];
-            let kept = matches!(input.startup.memos.get(op.index()), Some(Some(_)));
-            if def.rec_fn || !def.params.is_empty() || (kept && input.startup.had_effects) {
-                return whole(frames);
-            }
-            match shape_at(input, &def.body, F::global(), next) {
-                MemberShape::Whole(..) => whole(frames),
-                shape => shape,
-            }
-        }
-        _ => whole(frames),
-    }
 }
 
 /// Operator location and unevaluated actuals in their caller's frame
@@ -497,7 +341,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) effects: EffectFacts,
     pub(super) recursion: RecursionPlans,
     pub(super) forms: VarForms,
-    pub(super) frozen: FrozenVars,
+    pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
     symmetry: Option<Group>,
 }

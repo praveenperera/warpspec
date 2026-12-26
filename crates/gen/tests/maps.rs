@@ -418,7 +418,7 @@ Next == \E f \in {g \in [{v \in a : TRUE} -> b] : \A v \in a : g[v] \in b} :
 TypeOK == a \subseteq Nodes /\ b \subseteq Nodes",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
     )
-    .declines(End::Pass, (16, 52, 1), Decline::Feature);
+    .compiles(End::Pass, (16, 52, 1));
 }
 
 /// Varying-domain maps compile under SYMMETRY behind interned handles, while a fixed-domain

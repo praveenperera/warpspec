@@ -234,7 +234,10 @@ fn open_integers_take_room_from_the_integer_options() {
         )
     };
     let top = i64::from(i32::MAX);
-    assert_eq!(var(&plan_with(grow()), "x").repr, int(0, top, 31));
+    let VarRepr::Int { min: 0, max, bits } = var(&plan_with(grow()), "x").repr else {
+        panic!("an integer");
+    };
+    assert!(max > 0 && max < top && bits.bits() < 31, "{max} {bits:?}");
     assert_eq!(
         var(&plan_with(grow().tlc_ints()), "x").repr,
         int(0, top, 31)

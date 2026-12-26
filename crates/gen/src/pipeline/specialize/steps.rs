@@ -98,7 +98,7 @@ fn name<'a>(env: &Env<'a>, slot: LocalSlot) -> Name<'a> {
     let frame = (0..slot.depth).try_fold(env, |at, _| at.as_ref().map(|frame| &frame.next));
     match frame.and_then(Option::as_ref).map(|frame| &frame.from) {
         Some(Source::MemberOf(scoped)) => Name::Member(scoped.expr, scoped.env.clone()),
-        Some(Source::Startup | Source::PartOf(_) | Source::Unknown) | None => Name::Value,
+        Some(Source::Startup | Source::PartOf(..) | Source::Unknown) | None => Name::Value,
     }
 }
 

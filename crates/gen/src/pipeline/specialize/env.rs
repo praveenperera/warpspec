@@ -9,6 +9,7 @@ use std::rc::Rc;
 use warpspec_abi::FaultStage;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
+use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::value::Demand;
@@ -47,7 +48,7 @@ pub struct Frame<'a> {
     id: OnceCell<FrameId>,
     pub slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
-    pub from: Source<'a>,
+    pub(super) from: Source<'a>,
     pub next: Env<'a>,
 }
 
@@ -59,15 +60,15 @@ impl Frame<'_> {
 }
 
 /// Where the values of a frame come from
-pub enum Source<'a> {
+pub(crate) enum Source<'a> {
     /// The walk does not say
     Unknown,
     /// Startup, which normalized them
     Startup,
     /// Each is a member of the scoped set expression, or a part of one
     MemberOf(Scoped<'a>),
-    /// Each is a part of the value of the scoped expression
-    PartOf(Scoped<'a>),
+    /// The value selected before this EXCEPT clause
+    PartOf(ExceptUpdate<'a>, Env<'a>),
 }
 
 /// What a local name stands for
@@ -146,8 +147,8 @@ pub(super) fn let_frame_untracked<'a>(g: &'a LetGroup, env: &Env<'a>) -> Env<'a>
 }
 
 /// Assigns deterministic [`FrameId`]s to any untracked frames reachable from `env` so
-/// expressions compiled inside a `member_shape` reuse cached local evaluations across sibling
-/// fields and branches that share the same frame
+/// expressions compiled inside a [`SetForm`](crate::pipeline::analysis::SetForm) reuse cached
+/// local evaluations across sibling fields and branches that share the same frame
 pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
     let mut at = env.as_ref();
     while let Some(frame) = at {

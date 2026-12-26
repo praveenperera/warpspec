@@ -59,7 +59,7 @@ use warpspec_value::canon::{
 };
 
 use super::analysis::{
-    self, Capture, ProgramFacts, Scoped, SearchPlan, ShapeId, Shapes, kept_domain,
+    self, Capture, FrozenVars, ProgramFacts, Scoped, SearchPlan, ShapeId, Shapes, kept_domain,
 };
 use super::control::{self, ControlledError, Polling};
 use super::core_ir::{
@@ -425,6 +425,9 @@ pub(crate) struct St {
 enum Raising {
     /// TLC reports it there
     Own,
+    /// Inside a composite set or filter predicate where TLC wraps module and assert faults as
+    /// core evaluation errors
+    Demoted,
     /// In an entry of a function TLC may leave unbuilt or build later, where the point says
     /// nothing of when, or whether, TLC reports it: the run stops without an answer
     Entry,
@@ -437,10 +440,20 @@ enum Raising {
 }
 
 impl Raising {
+    /// Inside a composite set expression or filter predicate whose errors wrap as core faults
+    fn demoted(self) -> Self {
+        match self {
+            Self::Own | Self::Demoted => Self::Demoted,
+            Self::Entry => Self::Entry,
+            Self::Unordered => Self::Unordered,
+            Self::Fingerprint => Self::Fingerprint,
+        }
+    }
+
     /// Inside an entry of a function TLC builds here
     fn entry(self) -> Self {
         match self {
-            Self::Own | Self::Entry => Self::Entry,
+            Self::Own | Self::Demoted | Self::Entry => Self::Entry,
             Self::Unordered => Self::Unordered,
             Self::Fingerprint => Self::Fingerprint,
         }
@@ -448,18 +461,22 @@ impl Raising {
 
     /// Whether a value already evaluated on a dominating path under `self` satisfies a later
     /// use under `needed`: exact raising modes match, and an outer evaluation that already
-    /// raised real faults (`Own` or `Fingerprint`) satisfies inner weakened contexts (`Entry`
-    /// or `Unordered`) without leaking weakened traps outward
+    /// raised real faults (`Own`, `Demoted` or `Fingerprint`) satisfies inner weakened contexts
+    /// (`Entry` or `Unordered`) without leaking weakened traps outward
     pub(super) fn satisfies(self, needed: Self) -> bool {
         match (self, needed) {
             (Self::Own, Self::Own | Self::Entry | Self::Unordered)
+            | (Self::Demoted, Self::Demoted | Self::Entry | Self::Unordered)
             | (Self::Fingerprint, Self::Fingerprint | Self::Entry | Self::Unordered)
             | (Self::Entry, Self::Entry)
             | (Self::Unordered, Self::Unordered) => true,
-            (Self::Own, Self::Fingerprint)
-            | (Self::Fingerprint, Self::Own)
-            | (Self::Entry, Self::Own | Self::Fingerprint | Self::Unordered)
-            | (Self::Unordered, Self::Own | Self::Fingerprint | Self::Entry) => false,
+            (Self::Own, Self::Demoted | Self::Fingerprint)
+            | (Self::Demoted, Self::Own | Self::Fingerprint)
+            | (Self::Fingerprint, Self::Own | Self::Demoted)
+            | (Self::Entry, Self::Own | Self::Demoted | Self::Fingerprint | Self::Unordered)
+            | (Self::Unordered, Self::Own | Self::Demoted | Self::Fingerprint | Self::Entry) => {
+                false
+            }
         }
     }
 }
@@ -649,6 +666,14 @@ impl<'a> Spec<'a> {
         self.budget
             .charge(cost)
             .map_err(|e| DeclineReason::from(e).into())
+    }
+
+    /// The frozen variables' Init expressions once `Init` has agreed on them, except inside a
+    /// `VIEW` under `SYMMETRY` where variables carry the permuted state rather than Init's literal
+    pub(super) fn active_frozen(&self) -> Option<&FrozenVars<'a>> {
+        (!self.fixed.is_empty()
+            && !(self.raising == Raising::Fingerprint && self.input.plan.symmetry.is_some()))
+        .then_some(&self.facts.frozen)
     }
 
     /// Notes the value of each variable no step changes, where every initial state gives it
@@ -1103,6 +1128,14 @@ impl<'a> Spec<'a> {
         match self.raising {
             Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
             Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
+            Raising::Demoted => {
+                let cause = match cause {
+                    FaultCause::ModuleError | FaultCause::AssertFalse => FaultCause::EvalError,
+                    other => other,
+                };
+                let fault = FaultKind::new(cause, self.stage);
+                self.b.site(SiteCause::Fault(fault), label, expr)
+            }
             Raising::Own | Raising::Fingerprint => {
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
@@ -1289,7 +1322,7 @@ impl Spec<'_> {
                      tell: {label}"
                 ),
             }),
-            Raising::Own | Raising::Fingerprint => {
+            Raising::Own | Raising::Demoted | Raising::Fingerprint => {
                 Halt::Fails(Fails::Raise(self.site(cause, label, expr)))
             }
         }

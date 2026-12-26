@@ -381,7 +381,7 @@ fn init_reduction_depends_on_the_evaluated_domain() {
     }
     // the function stays unbuilt over a set TLC does not list, and only the entry applied runs
     accepts(&spec("SUBSET {0,1}", "{}"));
-    declines(&spec("Nat", "0"));
+    accepts(&spec("Nat", "0"));
 }
 
 #[test]

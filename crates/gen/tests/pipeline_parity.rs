@@ -801,7 +801,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymWalk",
-            Answer::Stops(End::NextError, (1, 2, 1), Some(TrapReason::SetOrder)),
+            Answer::Stops(End::NextError, (1, 2, 1), Some(TrapReason::OutsideUniverse)),
             "SymWalk",
         ),
         (
