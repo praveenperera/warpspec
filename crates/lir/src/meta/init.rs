@@ -142,15 +142,12 @@ impl InitEvidence {
                     Some(DecodedPrunedCode::Invariant(inv)) if inv.index < invariants => {
                         Ok(PrunedFail::Invariant(code))
                     }
-                    Some(DecodedPrunedCode::Property {
-                        index,
-                        eval_error,
-                        overflow,
-                        ..
-                    }) => Ok(PrunedFail::Property {
-                        index,
-                        error: eval_error || overflow,
-                    }),
+                    Some(DecodedPrunedCode::Property { index, error }) => {
+                        Ok(PrunedFail::Property {
+                            index,
+                            error: error.is_some(),
+                        })
+                    }
                     Some(DecodedPrunedCode::Truncated) => Ok(PrunedFail::Truncated),
                     _ => Err(invalid),
                 }

@@ -142,6 +142,7 @@ fn sources(name: &str) -> (&'static str, &'static str, &'static str, Case) {
         "normalized_fn" => paired(PTX, "NormalizedFn"),
         "varying_domain" => paired("crates/ptx/tests/fixtures", "VaryingDomain"),
         "pruned_cup" => paired(PTX, "PrunedCup"),
+        "pruned_module" => paired(PTX, "PrunedModule"),
         "pruned_family" => paired(PTX, "PrunedFamily"),
         "sim_pruned_copies" => paired(PTX, "SimPrunedCopies"),
         "swap_keys" => paired(PTX, "SwapKeys"),

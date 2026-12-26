@@ -521,10 +521,6 @@ cfg = "specs/regress/DyadicMsgs.cfg"
 reason = "Half and Add call the Java implementation of DyadicRationals!Reduce"
 
 [[jit_exception]]
-cfg = "specs/regress/JavaBits.cfg"
-reason = "The JIT cannot establish the Java argument evaluation order for Bitwise!shiftR"
-
-[[jit_exception]]
 cfg = "specs/regress/LcpSeq.cfg"
 reason = "The JIT cannot establish the Java argument evaluation order for SequencesExt!LongestCommonPrefix"
 

@@ -1,6 +1,8 @@
 //! Packed `build` results, successor step events, invariant/pruned codes, overflow site
 //! sentinels, and search error bitmasks.
 
+use crate::{FaultCause, TrapReason};
+
 /// Low 2-bit mask selecting the [`BuildOutcome`] from a packed `build` return value.
 pub const OUTCOME_MASK: u32 = 3;
 
@@ -61,17 +63,47 @@ pub const INV_OVERFLOW: u32 = 1 << 29;
 pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// Pruned-state failure code for a successor whose sequence was cut short at its capacity.
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
-/// Bit shift of the 4-bit [`crate::TrapReason`] field inside an `invariants_hold` or
-/// pruned-property code (valid only when [`INV_OVERFLOW`] is set and [`INV_EVAL_ERROR`] is clear).
+/// Shift of the four detail bits shared by traps and pruned property evaluation errors
 pub const INV_TRAP_SHIFT: u32 = 23;
-/// 4-bit mask selecting the [`crate::TrapReason`] field (`1..=8`, with `0` reserved for bare
-/// overflow) inside an `invariants_hold` or pruned-property code.
+/// With overflow alone, the detail is a [`TrapReason`] (1–8) or bare overflow (0)
 pub const INV_TRAP_MASK: u32 = 0xF << INV_TRAP_SHIFT;
+// property evaluation errors use distinct detail IDs even before checking the flags
+const MODULE: u32 = 9 << INV_TRAP_SHIFT;
+const UNDEFINED: u32 = 10 << INV_TRAP_SHIFT;
+const UNKNOWN: u32 = 11 << INV_TRAP_SHIFT;
 /// Mask extracting the 1-based invariant index from an `invariants_hold` code.
 pub const INV_CODE_MASK: u32 = !(INV_EVAL_ERROR | INV_OVERFLOW | INV_TRAP_MASK);
-/// Mask extracting the 1-based property index from a pruned-state `PRUNED_PROPERTY` code.
-pub const PRUNED_PROPERTY_INDEX_MASK: u32 =
-    !(INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED | INV_TRAP_MASK);
+/// Low bits holding a 1-based property index; bit 31 belongs to the host's event tag
+pub const PRUNED_PROPERTY_INDEX_MASK: u32 = (1 << INV_TRAP_SHIFT) - 1;
+
+impl FaultCause {
+    /// Adds this fault to a plain invariant or pruned property code
+    ///
+    /// Invariants keep their generic evaluation error. Only a property carries the
+    /// class needed to match the error on replay, with both flags reserved for Assert
+    ///
+    /// # Panics
+    /// If the input is not a nonzero one-based index with at most the property flag
+    pub const fn check_code(self, code: u32) -> u32 {
+        let index = code & !PRUNED_PROPERTY;
+        assert!(index != 0 && index <= PRUNED_PROPERTY_INDEX_MASK);
+        let property = code & PRUNED_PROPERTY != 0;
+        let flags = match self {
+            Self::EncodingLimit => INV_OVERFLOW,
+            Self::Trap(reason) => INV_OVERFLOW | reason.to_inv_bits(),
+            Self::AssertFalse if property => INV_EVAL_ERROR | INV_OVERFLOW,
+            Self::ModuleError if property => INV_EVAL_ERROR | MODULE,
+            Self::UndefinedIdent if property => INV_EVAL_ERROR | UNDEFINED,
+            Self::UnknownError if property => INV_EVAL_ERROR | UNKNOWN,
+            Self::EvalError
+            | Self::AssertFalse
+            | Self::ModuleError
+            | Self::UndefinedIdent
+            | Self::UnknownError => INV_EVAL_ERROR,
+        };
+        code | flags
+    }
+}
 
 const _: () = assert!(
     INV_TRAP_MASK & (INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED) == 0
@@ -489,31 +521,28 @@ impl PrunedCodes {
             let mask =
                 !(self.eval_error | self.overflow | self.property | self.truncated | trap_mask);
             let idx = code & mask;
-            if idx == 0 {
+            if idx == 0 || (self.property == PRUNED_PROPERTY && idx > PRUNED_PROPERTY_INDEX_MASK) {
                 return None;
             }
             let eval_error = self.eval_error != 0 && code & self.eval_error != 0;
             let overflow = self.overflow != 0 && code & self.overflow != 0;
-            let trap_id = if trap_mask != 0 {
-                (code & INV_TRAP_MASK) >> INV_TRAP_SHIFT
-            } else {
-                0
-            };
-            let trap = if trap_id == 0 {
-                None
-            } else if overflow && !eval_error {
-                match crate::TrapReason::from_code(trap_id) {
-                    Some(reason) => Some(reason),
+            let error = match (eval_error, overflow, code & trap_mask) {
+                (false, false, 0) => None,
+                (true, false, 0) => Some(FaultCause::EvalError),
+                (true, false, MODULE) => Some(FaultCause::ModuleError),
+                (true, false, UNDEFINED) => Some(FaultCause::UndefinedIdent),
+                (true, false, UNKNOWN) => Some(FaultCause::UnknownError),
+                (true, true, 0) => Some(FaultCause::AssertFalse),
+                (false, true, 0) => Some(FaultCause::EncodingLimit),
+                (false, true, bits) => match TrapReason::from_inv_bits(bits) {
+                    Some(reason) => Some(FaultCause::Trap(reason)),
                     None => return None,
-                }
-            } else {
-                return None;
+                },
+                _ => return None,
             };
             return Some(DecodedPrunedCode::Property {
                 index: (idx - 1) as usize,
-                eval_error,
-                overflow,
-                trap,
+                error,
             });
         }
         if self.truncated != 0 && code & self.truncated != 0 {
@@ -539,14 +568,10 @@ pub const fn decode_inv_code(code: u32) -> Option<DecodedInvCode> {
 pub enum DecodedPrunedCode {
     /// A sequence cut short at its capacity (`PRUNED_TRUNCATED`).
     Truncated,
-    /// A `PROPERTY` conjunct (`PRUNED_PROPERTY` set): 0-based index, whether it raised an
-    /// error (`INV_EVAL_ERROR` / `INV_OVERFLOW`) rather than evaluating to `FALSE`, and any
-    /// typed [`crate::TrapReason`] carried when `overflow && !eval_error`.
+    /// A property's zero-based index and cause, absent only when it evaluated to FALSE
     Property {
         index: usize,
-        eval_error: bool,
-        overflow: bool,
-        trap: Option<crate::TrapReason>,
+        error: Option<FaultCause>,
     },
     /// An invariant failure on a pruned state.
     Invariant(DecodedInvCode),

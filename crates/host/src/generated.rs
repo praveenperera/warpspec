@@ -493,21 +493,28 @@ impl Stage {
     }
 }
 
+impl From<warpspec_abi::FaultCause> for Fault {
+    fn from(cause: warpspec_abi::FaultCause) -> Self {
+        use warpspec_abi::FaultCause;
+        match cause {
+            FaultCause::EncodingLimit => Self::Overflow,
+            FaultCause::Trap(reason) => Self::Trap(reason),
+            FaultCause::EvalError => Self::Eval,
+            FaultCause::ModuleError => Self::Module,
+            FaultCause::UndefinedIdent => Self::Undefined,
+            FaultCause::UnknownError => Self::Unknown,
+            FaultCause::AssertFalse => Self::Assert,
+        }
+    }
+}
+
 impl Fault {
     /// The model's `FAULT_*` code, without its [`FAULT_PRUNING`] flag: 1 an overflow (with
     /// optional [`FAULT_TRAP_MASK`] bits naming a [`warpspec_abi::TrapReason`]), 2 an
     /// evaluation error (with [`FAULT_MODULE`] a standard module's), 3 a false Assert; `None`
     /// for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
-        match warpspec_abi::FaultCause::from_code(code)? {
-            warpspec_abi::FaultCause::EncodingLimit => Some(Self::Overflow),
-            warpspec_abi::FaultCause::Trap(reason) => Some(Self::Trap(reason)),
-            warpspec_abi::FaultCause::EvalError => Some(Self::Eval),
-            warpspec_abi::FaultCause::ModuleError => Some(Self::Module),
-            warpspec_abi::FaultCause::UndefinedIdent => Some(Self::Undefined),
-            warpspec_abi::FaultCause::UnknownError => Some(Self::Unknown),
-            warpspec_abi::FaultCause::AssertFalse => Some(Self::Assert),
-        }
+        warpspec_abi::FaultCause::from_code(code).map(Self::from)
     }
 
     /// The model's `FAULT_*` code, with no stage flag

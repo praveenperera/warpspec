@@ -1334,22 +1334,7 @@ impl<'m> Ctx<'m> {
             }
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Atom(code) => Ok(b.ret(StagedVal::u32(*code))?),
-            Role::Check(code) => {
-                let flag = match kind.cause() {
-                    FaultCause::EncodingLimit => warpspec_abi::INV_OVERFLOW,
-                    FaultCause::Trap(reason) => warpspec_abi::INV_OVERFLOW | reason.to_inv_bits(),
-                    // both flags mean Assert for a property, but overflow for an invariant
-                    FaultCause::AssertFalse if code & warpspec_abi::PRUNED_PROPERTY != 0 => {
-                        warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW
-                    }
-                    FaultCause::EvalError
-                    | FaultCause::AssertFalse
-                    | FaultCause::ModuleError
-                    | FaultCause::UndefinedIdent
-                    | FaultCause::UnknownError => warpspec_abi::INV_EVAL_ERROR,
-                };
-                Ok(b.ret(StagedVal::u32(*code | flag))?)
-            }
+            Role::Check(code) => Ok(b.ret(StagedVal::u32(kind.cause().check_code(*code)))?),
         }
     }
 

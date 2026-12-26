@@ -155,7 +155,9 @@ impl Ctx<'_> {
         if let Role::Check(code) = self.role {
             let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;
             b.guard(set, |b| {
-                b.ret(StagedVal::u32(code | warpspec_abi::INV_EVAL_ERROR))
+                b.ret(StagedVal::u32(
+                    warpspec_abi::FaultCause::EvalError.check_code(code),
+                ))
             })?;
         }
         Ok(StagedVal::host(

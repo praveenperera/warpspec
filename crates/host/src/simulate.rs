@@ -619,7 +619,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                             }
                             PrunedCheck::Property { index: k, error } if plan.props => {
                                 let fault = match error {
-                                    Some(f) => property_error::<P>(k, Some(crate::check_order::pruned_fault(f))),
+                                    Some(f) => property_error::<P>(k, Some(f.into())),
                                     None => Fault::Property(PropertyKind::Action, k),
                                 };
                                 return Walk::Failed(Failure {
@@ -757,7 +757,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                         }
                         PrunedCheck::Property { index: k, error } if plan.props => {
                             let fault = match error {
-                                Some(f) => property_error::<P>(k, Some(crate::check_order::pruned_fault(f))),
+                                Some(f) => property_error::<P>(k, Some(f.into())),
                                 None => Fault::Property(PropertyKind::Action, k),
                             };
                             tally.generated += first_gen;
