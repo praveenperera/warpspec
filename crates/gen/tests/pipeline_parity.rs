@@ -1250,10 +1250,7 @@ fn java_operators_that_read_the_run() {
 #[test]
 fn regression_specs() {
     let cases = [
-        (
-            "JavaBits",
-            Answer::Declines(End::Pass, (5, 5, 5), Decline::Feature),
-        ),
+        ("JavaBits", Answer::Compiles(End::Pass, (5, 5, 5))),
         (
             "DyadicMsgs",
             Answer::Stops(End::Pass, (10, 22, 6), Some(TrapReason::Unsupported)),
@@ -1337,10 +1334,7 @@ fn regression_specs() {
             "SparseUnionNewBitset",
             Answer::Compiles(End::Pass, (4, 4, 4)),
         ),
-        (
-            "SanyFront",
-            Answer::Stops(End::Pass, (20, 36, 8), Some(TrapReason::Unsupported)),
-        ),
+        ("SanyFront", Answer::Compiles(End::Pass, (20, 36, 8))),
         ("InvBoundLt", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         ("InvBoundIn", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         ("InvBoundLe", Answer::Compiles(violated("Inv"), (3, 4, 2))),

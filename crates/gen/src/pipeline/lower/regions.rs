@@ -740,6 +740,7 @@ impl Size<'_> {
                 | CoreBinOp::Add
                 | CoreBinOp::Sub
                 | CoreBinOp::Mul
+                | CoreBinOp::Bit(_)
                 | CoreBinOp::Div
                 | CoreBinOp::Mod
                 | CoreBinOp::And

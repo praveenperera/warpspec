@@ -1282,6 +1282,7 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Add
                 | CoreBinOp::Sub
                 | CoreBinOp::Mul
+                | CoreBinOp::Bit(_)
                 | CoreBinOp::Div
                 | CoreBinOp::Mod
                 | CoreBinOp::Pow

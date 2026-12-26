@@ -2017,6 +2017,12 @@ impl<'m> Ctx<'m> {
             CoreExpr::Unary(op, v) => match op {
                 CoreUnOp::Not => Ok(self.boolean(v)?.logical_not()?),
                 CoreUnOp::Neg => Ok(self.int(v)?.wrapping_neg()?),
+                CoreUnOp::BitNot => {
+                    let x = TypedVal::<i64>::from_val(self.int(v)?)?.cast::<i32>();
+                    let distance = x.clone().leading_zeros().wrapping_sub(TypedVal::lit(1));
+                    let mask = TypedVal::lit(i32::MAX).wrapping_shr(distance);
+                    Ok((!x & mask).cast::<i64>().into_val())
+                }
                 CoreUnOp::Card => {
                     let r = self.rep_of(v)?;
                     if matches!(r, Rep::Members(..)) {
@@ -2823,6 +2829,19 @@ impl<'m> Ctx<'m> {
             O::Add => Ok(self.int(x)?.wrapping_add(self.int(y)?)?),
             O::Sub => Ok(self.int(x)?.wrapping_sub(self.int(y)?)?),
             O::Mul => Ok(self.int(x)?.wrapping_mul(self.int(y)?)?),
+            O::Bit(op) => {
+                use crate::pipeline::types::BitOp;
+                let x = TypedVal::<i64>::from_val(self.int(x)?)?.cast::<u32>();
+                let y = TypedVal::<i64>::from_val(self.int(y)?)?.cast::<u32>();
+                let bits = match op {
+                    BitOp::And => x & y,
+                    BitOp::Or => x | y,
+                    BitOp::Xor => x ^ y,
+                    BitOp::ShiftRight => x.wrapping_shr(y),
+                };
+                // even a shift by a multiple of 32 must return a signed IntValue
+                Ok(bits.cast::<i32>().cast::<i64>().into_val())
+            }
             O::Div => {
                 // the check before it rules out a zero divisor, and the division stays total
                 // on every input whatever the check proved

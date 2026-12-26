@@ -2,6 +2,8 @@
 //! shapes, where it has one, is in the shape it gives
 
 use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, joined, text};
+use crate::pipeline::analysis::BitCall;
+use crate::pipeline::types::BitOp;
 use warpspec_sema::hir::BuiltinId;
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
@@ -9,6 +11,9 @@ impl Shapes<'_> {
     /// The values of the built-in `b` on operands of `xs`
     pub fn builtin(&mut self, b: BuiltinId, xs: &[ShapeId]) -> ShapeId {
         use BuiltinId as B;
+        if let Some(call) = BitCall::of(b, xs) {
+            return self.bitwise(call);
+        }
         if let Some(vs) = self.known_all(xs)
             && let Some(v) = self.computed(b, &vs)
         {
@@ -329,6 +334,53 @@ impl Shapes<'_> {
             _ => Shape::Dynamic,
         };
         self.add(shape)
+    }
+
+    /// The same bounds size the state layout and describe values in registers
+    pub(in crate::pipeline) fn bitwise(&mut self, call: BitCall<'_, ShapeId>) -> ShapeId {
+        let known = |&id: &ShapeId| ops::as_int(self.tree, self.known(id)?).ok();
+        let upper = |&id: &ShapeId| {
+            let span = self.span(id)?;
+            (span.lo? >= 0).then_some(span.hi?)
+        };
+        // the input is at most i32::MAX, so the next bit fits in i64
+        let mask = |hi: i64| (1_i64 << (i64::BITS - hi.leading_zeros())) - 1;
+        let full = Span::new(i32::MIN.into(), i32::MAX.into());
+        let span = match call {
+            BitCall::Not(x) => {
+                if let Some(x) = known(x) {
+                    // Java masks the shift distance to five bits, including when it is -1
+                    let mask = i32::MAX.wrapping_shr(x.leading_zeros().wrapping_sub(1));
+                    return self.value(self.tree.int(!x & mask));
+                }
+                Span::new(0, upper(x).map_or(i32::MAX.into(), mask))
+            }
+            BitCall::Binary(op, x, y) => {
+                if let (Some(x), Some(y)) = (known(x), known(y)) {
+                    let n = match op {
+                        BitOp::And => x & y,
+                        BitOp::Or => x | y,
+                        BitOp::Xor => x ^ y,
+                        BitOp::ShiftRight => x
+                            .cast_unsigned()
+                            .wrapping_shr(y.cast_unsigned())
+                            .cast_signed(),
+                    };
+                    return self.value(self.tree.int(n));
+                }
+                match (op, upper(x), upper(y)) {
+                    (BitOp::And, a, b) => a
+                        .into_iter()
+                        .chain(b)
+                        .min()
+                        .map_or(full, |hi| Span::new(0, hi)),
+                    (BitOp::Or | BitOp::Xor, Some(a), Some(b)) => Span::new(0, mask(a.max(b))),
+                    (BitOp::ShiftRight, Some(a), _) => Span::new(0, a),
+                    _ => full,
+                }
+            }
+        };
+        self.int(span)
     }
 
     fn known_all(&self, xs: &[ShapeId]) -> Option<Vec<CanonValue>> {

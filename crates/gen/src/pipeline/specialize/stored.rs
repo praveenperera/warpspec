@@ -12,7 +12,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
 use super::Spec;
 use crate::pipeline::analysis::{
-    MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span, joined,
+    BitCall, MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span, joined,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp,
@@ -529,6 +529,10 @@ impl Spec<'_> {
                 let b = match op {
                     CoreUnOp::Not => return self.shapes.booleans(),
                     CoreUnOp::Neg => B::Neg,
+                    CoreUnOp::BitNot => {
+                        let x = self.shape(v);
+                        return self.shapes.bitwise(BitCall::Not(&x));
+                    }
                     CoreUnOp::Card => B::Cardinality,
                     CoreUnOp::Domain => B::Domain,
                     CoreUnOp::Len => B::Len,
@@ -552,6 +556,10 @@ impl Spec<'_> {
                     CoreBinOp::Add => B::Plus,
                     CoreBinOp::Sub => B::Minus,
                     CoreBinOp::Mul => B::Times,
+                    CoreBinOp::Bit(op) => {
+                        let (x, y) = (self.shape(x), self.shape(y));
+                        return self.shapes.bitwise(BitCall::Binary(*op, &x, &y));
+                    }
                     CoreBinOp::Div => B::Div,
                     CoreBinOp::Mod => B::Mod,
                     CoreBinOp::Pow => B::Pow,

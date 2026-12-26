@@ -691,12 +691,27 @@ pub struct Trap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CoreUnOp {
     Not,
+    /// Complement up to the highest set bit of a positive Java int, zero otherwise
+    BitNot,
     Neg,
     Card,
     Domain,
     Len,
     Head,
     Tail,
+}
+
+/// Binary operations on Java's signed 32-bit integers
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BitOp {
+    /// Bitwise intersection
+    And,
+    /// Bitwise union
+    Or,
+    /// Bitwise exclusive or
+    Xor,
+    /// Zero-fill right shift by the low five bits of the distance
+    ShiftRight,
 }
 
 /// Pure binary operations in ANF `CoreExpr`
@@ -711,6 +726,8 @@ pub enum CoreBinOp {
     Add,
     Sub,
     Mul,
+    /// A Java integer operation, distinct from Boolean conjunction and disjunction
+    Bit(BitOp),
     Div,
     Mod,
     Pow,
