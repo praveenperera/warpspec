@@ -135,6 +135,18 @@ fn source(name: &str) -> (PathBuf, PathBuf) {
         "view_init_inv" => ("regress", "ViewEvalError", "ViewEvalErrorInitInv"),
         "trace_hanoi" => ("../crates/gen/fixtures/examples", "MC", "MC"),
         "sum_count" => ("../crates/ptx/fixtures/count_only", "SumCount", "SumCount"),
+        // isolate the varying domain from the normalization-sensitive EXCEPT in NormalizedFn
+        "normalized_fn" => (
+            "../crates/ptx/tests/fixtures",
+            "VaryingDomain",
+            "VaryingDomain",
+        ),
+        // a listed set exercises membership without depending on a lazy product's receiver
+        "runtime_effect" => (
+            "../crates/ptx/tests/fixtures",
+            "ListedRuntimeEffect",
+            "ListedRuntimeEffect",
+        ),
         "QuantPacked" | "QuantSparse" | "QuantShapes" | "QuantMaps" => {
             ("../tests/specs", name, name)
         }

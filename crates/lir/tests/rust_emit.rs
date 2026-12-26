@@ -2422,7 +2422,10 @@ fn the_runner_decodes_states_only_by_the_layout_its_module_was_lowered_with() {
             &format!("CONSTANT P = {p}\nINIT Init\nNEXT Next\n"),
         )
     });
-    let specs = [rust_model("cardinality_fault"), rust_model("fork_fault")];
+    let specs = [
+        rust_model("packed_invariant_fault"),
+        rust_model("fork_fault"),
+    ];
     let header: Vec<String> = Vec::new();
     let emit = |module: &VerifiedModule, layout| {
         emit_runner(
@@ -2856,9 +2859,9 @@ fn run_with_intern(dir: &Path) -> String {
 }
 
 #[test]
-fn normalized_fn_runner_fails_inv_on_the_first_successor() {
-    let dir = scratch("normalized-fn");
-    let model = rust_model("normalized_fn");
+fn varying_domain_runner_fails_inv_on_the_first_successor() {
+    let dir = scratch("varying-domain");
+    let model = rust_model("varying_domain");
     std::fs::write(dir.join("model.rs"), model.src).unwrap();
     std::fs::write(
         dir.join("main.rs"),

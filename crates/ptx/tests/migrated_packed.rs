@@ -1,11 +1,25 @@
-//! End-to-end packed Walk model compiled from recorded startup into PTX search and simulation kernels
+//! PTX eligibility and kernels for packed models with pruned successors
 
 #[path = "support/packed.rs"]
 mod packed;
 
 use warpspec_abi::walk::StepRule;
+use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::GpuModule;
+use warpspec_lir::meta::ChecksRefusal;
 use warpspec_ptx::{Target, emit, emit_simulation};
+
+#[test]
+fn pruned_action_properties_cannot_use_the_invariant_only_trace() {
+    let policies = packed::recorded_policies("pruned_checks_order").unwrap();
+    assert!(matches!(
+        policies.verdict,
+        Err(packed::Refusal::Compiler(DeclineReason::DeviceLiveness(
+            ChecksRefusal::PrunedLiveness
+        )))
+    ));
+    assert!(!policies.probe.unwrap().meta.pruned_lowered);
+}
 
 #[test]
 fn packed_walk_emits_search_and_simulation_kernels() {
