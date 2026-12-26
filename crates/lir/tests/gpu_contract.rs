@@ -2,10 +2,10 @@
 
 use warpspec_gen::fixtures::width;
 use warpspec_lir::{
-    Dialect, GpuModule, Lowered, Probe, VerifyError,
+    Dialect, GpuModule, Lowered, Probe, RustOptions, VerifyError,
     build::{BuildError, ModuleBuilder, StagedVal},
-    emit, emit_rust,
-    gpu::{Blocker, Kind},
+    emit, emit_rust_with,
+    gpu::{Blocker, IntegerLimit, Kind},
     ir::{ArenaFn, Expr, ExprKind, HostFn, Int, Pass, Stmt, Ty},
     lower_module, lower_module_skipping_pruned_checks,
     meta::{ChecksRefusal, Fair, LiveMeta, Liveness, ModelMeta, check_model_checks},
@@ -25,6 +25,7 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
         Loop,
         Switch,
         Labeled,
+        CpuCall,
         Fallthrough,
     }
 
@@ -38,6 +39,7 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
         })?;
         // a dead call must not pull a CPU-only helper into either GPU kernel
         m.func("fmix_hi", Ty::Int(Int::U64), false, |f| {
+            f.body().host_stmt(HostFn::VisitInt, vec![V::i64(42)])?;
             f.body().ret(V::u64(42))
         })?;
         m.func("fingerprint", Ty::Int(Int::U64), false, |f| {
@@ -69,10 +71,16 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
                         b.exit_unit(label)
                     })
                 })?,
+                End::CpuCall => {
+                    b.call_stmt("fmix_hi", vec![])?;
+                    b.ret(V::u32(0))?;
+                }
                 End::Fallthrough => b.if_then(x.eq(V::u64(0))?, |b| b.ret(V::u32(0)))?,
             }
             b.sink_pruned(V::u32(1))?;
             b.call_stmt("fmix_hi", vec![])?;
+            b.host_stmt(HostFn::VisitInt, vec![V::i64(1)])?;
+            b.let_val("wide", V::u128(0))?;
             b.ret(V::u32(2))
         })?;
         m.finish()
@@ -81,11 +89,22 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
         build(End::Fallthrough),
         Err(BuildError::InvalidMeta(_))
     ));
+    let cpu = verify(build(End::CpuCall).unwrap()).unwrap();
+    assert_eq!(
+        GpuModule::try_from(cpu).unwrap_err().kind,
+        Kind::CpuOnlyBuiltin
+    );
+    // the Rust emitter includes the standalone helper even when neither kernel calls it
+    let opts = RustOptions {
+        visit_module: Some("visit".into()),
+        ..RustOptions::default()
+    };
     for end in [End::If, End::Loop, End::Switch, End::Labeled] {
         let raw = build(end).unwrap();
         assert!(!raw.meta.pruned_checks);
         let m = verify(raw).unwrap();
-        let rust = emit_rust(&m).unwrap();
+        let rust = emit_rust_with(&m, &opts).unwrap();
+        assert_eq!(rust.features.widest_int, 64);
         let gpu = GpuModule::try_from(m).unwrap();
         let code = TARGETS.map(|d| emit(&gpu, d).unwrap());
         let optimized = optimize(&gpu);
@@ -96,11 +115,51 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
         assert_eq!(only_roots.funcs.len(), roots.len());
         verify(only_roots).expect("no dangling call in a place index or a statement");
         let trimmed = verify(optimized).unwrap();
-        assert_eq!(rust, emit_rust(&trimmed).unwrap(), "{end:?}");
+        assert_eq!(rust, emit_rust_with(&trimmed, &opts).unwrap(), "{end:?}");
         let trimmed = GpuModule::try_from(trimmed).unwrap();
         for (d, before) in TARGETS.into_iter().zip(code) {
             assert_eq!(before, emit(&trimmed, d).unwrap(), "{end:?} {d:?}");
         }
+    }
+}
+
+#[test]
+fn only_reachable_expressions_require_wide_integers() {
+    let model = |reachable| {
+        let mut raw = width(1).into_module();
+        let fingerprint = raw
+            .funcs
+            .iter_mut()
+            .find(|f| f.name == "fingerprint")
+            .unwrap();
+        let stmts = &mut fingerprint.body.stmts;
+        let wide = Stmt::Expr(StagedVal::u128(0).into_expr());
+        if reachable {
+            stmts.insert(0, wide);
+        } else {
+            stmts.push(wide);
+        }
+        GpuModule::try_from(verify(raw).unwrap()).unwrap()
+    };
+    let dead = model(false);
+    let live = model(true);
+    for target in TARGETS {
+        let lowered = dead
+            .clone()
+            .lower_for("dead", target, IntegerLimit::Bits64)
+            .unwrap();
+        assert_eq!(lowered.meta().int_bits, 64);
+        let err = live
+            .clone()
+            .lower_for("live", target, IntegerLimit::Bits64)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            Kind::WideInteger {
+                bits: 128,
+                limit: 64
+            }
+        );
     }
 }
 

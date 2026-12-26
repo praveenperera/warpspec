@@ -411,7 +411,9 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         match pt_res {
             Ok(pt) => {
                 features.uses_pruned_trace = true;
-                features.widest_int = features.widest_int.max(widest_int_in_funcs(&pt.funcs));
+                for f in &pt.funcs {
+                    features.widest_int = features.widest_int.max(f.widest_int());
+                }
                 let decoders = pruned_decoders(
                     pt,
                     &top_fn_passes,
@@ -3243,26 +3245,6 @@ fn label_used_in_expr(label: Label, e: &Expr) -> bool {
             .any(|x| label_used_in_expr(label, x)),
         _ => false,
     }
-}
-
-fn widest_int_in_funcs(funcs: &[Func]) -> u32 {
-    fn ty_bits(t: &Ty) -> u32 {
-        match t {
-            Ty::Int(i) => i.bits(),
-            Ty::Array(e, _) => ty_bits(e),
-            Ty::Tuple(ts) => ts.iter().map(ty_bits).max().unwrap_or(0),
-            Ty::Bool | Ty::Unit => 0,
-        }
-    }
-    let mut bits = 0;
-    for f in funcs {
-        bits = bits.max(ty_bits(&f.ret));
-        for local in &f.locals {
-            bits = bits.max(ty_bits(&local.ty));
-        }
-        visit_reachable(&f.body, &mut |e| bits = bits.max(ty_bits(&e.ty)));
-    }
-    bits
 }
 
 fn func_uses_visit_handle(f: &Func) -> bool {
