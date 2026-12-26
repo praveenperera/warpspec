@@ -24,6 +24,8 @@ use crate::verify::trace_validate::{
     validate_prefix_report, validate_report,
 };
 use serde_json::Value;
+use warpspec_abi::StopKind;
+use warpspec_abi::wire::{StopDisposition, StopTag};
 
 /// How a check ended
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1052,45 +1054,35 @@ impl Tier0Outcome {
     }
 }
 
-/// The report fields only an answer fills, which a stopped check leaves out or null
-const ANSWER_FIELDS: [&str; 11] = [
-    "stats",
-    "stopped_bfs",
-    "simulation",
-    "violation",
-    "violations",
-    "lasso_trace",
-    "speculative",
-    "runner",
-    "invariants_before_stop",
-    "failures_before_stop",
-    "error_before_stop",
-];
-
-/// The report fields that show how far a compiled search came before a value left its encoding,
-/// which no other stop has
-const OVERFLOW_FIELDS: [&str; 2] = ["compiled_bfs", "trace"];
-
-/// The first part of an answer the stopped report `raw` carries, none where it keeps to what a
-/// stop may show
-fn leaked_answer(raw: &Value, report: &Report) -> Option<&'static str> {
-    let overflow = report
-        .error
-        .as_ref()
-        .is_some_and(|error| error.kind == "encoding_overflow");
-    let progress: &[&str] = if overflow { &[] } else { &OVERFLOW_FIELDS };
-    ANSWER_FIELDS
+/// The first field of the stopped report `raw` that a stop may not fill, none where it shows no
+/// part of an answer
+fn leaked_answer<'a>(raw: &'a Value, report: &Report) -> Option<&'a str> {
+    let error = &raw["error"];
+    let stop = error["kind"]
+        .as_str()
+        .and_then(|kind| StopTag::from_error(kind, error["reason"].as_str()));
+    let may_fill = |field: &str, value: &Value| match field {
+        // how the check was asked for and ran, and why it stopped
+        "tool" | "version" | "schema_version" | "result" | "exit_code" | "mode" | "spec"
+        | "cfg" | "backend" | "cpu_backend" | "threads" | "device" | "error" | "notes"
+        | "prints" | "gpu_ineligible" | "model" | "runner_log" | "timings" => true,
+        // how far a compiled search came before a value left its encoding
+        "compiled_bfs" | "trace" => stop == Some(StopTag::Kind(StopKind::EncodingOverflow)),
+        // a check after the search is shown only where it is what stopped the run, and then
+        // both give the one reason
+        "postcondition" => {
+            stop == Some(StopTag::Reason(StopDisposition::Unsupported))
+                && value["error"].is_string()
+                && value["error"] == error["message"]
+        }
+        "tier0" => report.tier0.as_ref().is_some_and(|t| !t.outcome.answered()),
+        // an answer's field, or one this oracle does not know
+        _ => false,
+    };
+    raw.as_object()?
         .iter()
-        .chain(progress)
-        .copied()
-        .find(|field| !raw[field].is_null())
-        .or_else(|| {
-            report
-                .tier0
-                .as_ref()
-                .is_some_and(|tier0| tier0.outcome.answered())
-                .then_some("tier0")
-        })
+        .find(|(field, value)| !value.is_null() && !may_fill(field, value))
+        .map(|(field, _)| field.as_str())
 }
 
 /// The speculative run a check took its answer from (`speculative` in the check's schema)
@@ -1169,7 +1161,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     {
         return Run::new(
             Outcome::Fault,
-            format!("a stopped report carries an answer in `{field}`"),
+            format!("a stopped report may not fill `{field}`"),
         );
     }
     let error = report.error.unwrap_or_default();
@@ -1445,86 +1437,124 @@ mod tests {
 
     #[test]
     fn a_stopped_report_carries_no_part_of_an_answer() {
+        use serde_json::json;
+
         let read = |report: &Value| parse_report_value(report, Some(1), CpuBackend::Jit);
-        let with = |stop: &Value, field: &str, value: Value| {
+        let with = |stop: &Value, field: &str, value: &Value| {
             let mut report = stop.clone();
-            report[field] = value;
+            report[field] = value.clone();
             read(&report)
         };
-        let totals = serde_json::json!({"distinct":2,"generated":3,"depth":2});
-        let trace = serde_json::json!([{"tla":{"x":"0"}}, {"tla":{"x":"1"}}]);
-        // the fields a stop leaves empty are null, as warpspec writes them
-        let refused = serde_json::json!({
-            "result":"stopped", "exit_code":1, "cpu_backend":"jit",
-            "stats":null, "stopped_bfs":null, "compiled_bfs":null, "simulation":null,
-            "violation":null, "trace":null, "lasso_trace":null, "runner":null,
-            "error":{"kind":"runner","reason":"unsupported","message":"RandomElement"}
+        let faults = |stop: &Value, field: &str, value: &Value| {
+            let run = with(stop, field, value);
+            assert_eq!(run.outcome, Outcome::Fault, "{field}: {run:?}");
+            assert_eq!(
+                run.detail,
+                format!("a stopped report may not fill `{field}`")
+            );
+        };
+        let accepts = |stop: &Value, field: &str, value: &Value, why| {
+            let run = with(stop, field, value);
+            assert_eq!(run.outcome, Outcome::Unanswered(why), "{field}: {run:?}");
+        };
+        let totals = json!({"distinct":2,"generated":3,"depth":2});
+        let trace = json!([{"tla":{"x":"0"}}, {"tla":{"x":"1"}}]);
+        // each field a stop may always fill is filled, and the rest are null or left out as
+        // warpspec writes them
+        let refused = json!({
+            "tool":"warpspec", "version":"0.5.0", "schema_version":1, "result":"stopped",
+            "exit_code":1, "mode":"exhaustive", "spec":"R.tla", "cfg":"R.cfg", "backend":"cpu",
+            "cpu_backend":"jit", "threads":4, "device":"GPU 0", "stats":null,
+            "stopped_bfs":null, "compiled_bfs":null, "simulation":null, "violation":null,
+            "trace":null, "lasso_trace":null, "notes":["Requested backend: CPU (jit)"],
+            "prints":["17"], "gpu_ineligible":{"outcome":"cpu_fallback"},
+            "model":"1 words, 1 slots", "cache":null, "checkpoint":null, "runner_log":[],
+            "runner":null, "auto_widen":null, "timings":{"run_s":0.1},
+            "error":{"kind":"runner","reason":"unsupported","message":"no seed","hint":null}
         });
-        let mut overflow = refused.clone();
-        overflow["error"] = serde_json::json!({"kind":"encoding_overflow","message":"x"});
+        let stop = |error: Value| {
+            let mut report = refused.clone();
+            report["error"] = error;
+            report
+        };
+        let declined =
+            stop(json!({"kind":"generation","reason":"unsupported","message":"no seed"}));
+        let unsettled = stop(json!({"kind":"runner","reason":"unsettled","message":"no seed"}));
+        let full = stop(json!({"kind":"capacity","message":"no seed"}));
+        let overflow = stop(json!({"kind":"encoding_overflow","message":"no seed"}));
         let stops = [
             (&refused, Unanswered::Backend),
+            (&declined, Unanswered::Backend),
+            (&unsettled, Unanswered::Refused),
+            (&full, Unanswered::Refused),
             (&overflow, Unanswered::Encoding),
         ];
 
         let answers = [
-            ("violation", serde_json::json!({"property":"Inv"})),
-            (
-                "lasso_trace",
-                serde_json::json!({"stem":trace,"cycle":trace}),
-            ),
-            (
-                "simulation",
-                serde_json::json!({"seed":7,"traces_completed":1}),
-            ),
-            (
-                "tier0",
-                serde_json::json!({"outcome":"checked","seconds":0.1}),
-            ),
-            (
-                "tier0",
-                serde_json::json!({"outcome":"fallback","seconds":0.1}),
-            ),
+            ("violation", json!({"property":"Inv"})),
+            ("violations", json!([])),
+            ("lasso_trace", json!({"stem":trace,"cycle":trace})),
+            ("simulation", json!({"seed":7,"traces_completed":1})),
+            ("tier0", json!({"outcome":"checked","seconds":0.1})),
+            ("tier0", json!({"outcome":"fallback","seconds":0.1})),
+            ("speculative", json!("tier0")),
             ("stats", totals.clone()),
             ("stopped_bfs", totals.clone()),
-            ("violations", serde_json::json!([])),
-            ("speculative", "tier0".into()),
-            ("runner", serde_json::json!({"distinct":2})),
-            ("invariants_before_stop", serde_json::json!([])),
-            ("failures_before_stop", serde_json::json!([])),
-            ("error_before_stop", serde_json::json!({"kind":"assert"})),
+            (
+                "coverage",
+                json!([{"action":"Next","distinct":1,"generated":2}]),
+            ),
+            ("coverage_constraint_pruned", json!(0)),
+            ("invariants_before_stop", json!([])),
+            ("failures_before_stop", json!([])),
+            ("error_before_stop", json!({"kind":"assert"})),
+            ("runner", json!({"index":{"kind":"bitmap"}})),
+            ("cache", json!({"hit":true})),
+            ("checkpoint", json!({"dir":"/states"})),
+            ("a_field_no_schema_names", json!(false)),
         ];
         for (stop, why) in stops {
             assert_eq!(read(stop).outcome, Outcome::Unanswered(why));
             for (field, value) in &answers {
-                let run = with(stop, field, value.clone());
-                assert_eq!(run.outcome, Outcome::Fault, "{why:?} {field}: {run:?}");
-                assert_eq!(
-                    run.detail,
-                    format!("a stopped report carries an answer in `{field}`")
-                );
+                faults(stop, field, value);
             }
             // why the interpreter's probe left the check to another engine is no answer
             for outcome in ["promoted", "declined", "refused"] {
-                let tier0 = serde_json::json!({"outcome":outcome,"reason":"x","seconds":0.1});
-                let run = with(stop, "tier0", tier0);
-                assert_eq!(run.outcome, Outcome::Unanswered(why), "{outcome}: {run:?}");
+                let tier0 = json!({"outcome":outcome,"reason":"x","seconds":0.1});
+                accepts(stop, "tier0", &tier0, why);
+            }
+            // only an encoding overflow shows how far the compiled search came
+            for (field, value) in [("compiled_bfs", &totals), ("trace", &trace)] {
+                if why == Unanswered::Encoding {
+                    accepts(stop, field, value, why);
+                } else {
+                    faults(stop, field, value);
+                }
             }
         }
 
-        // only an encoding overflow shows how far the compiled search came
-        for (field, value) in [("compiled_bfs", totals), ("trace", trace)] {
-            assert_eq!(
-                with(&refused, field, value.clone()).outcome,
-                Outcome::Fault,
-                "{field}"
-            );
-            assert_eq!(
-                with(&overflow, field, value).outcome,
-                Outcome::Unanswered(Unanswered::Encoding),
-                "{field}"
-            );
+        // a POSTCONDITION or _POSSIBLE predicate is shown only where it stopped the check
+        let post = |outcome: &str, error: Value| {
+            json!({
+                "checked":[{"name":"Post","kind":"postcondition","outcome":outcome,"message":error}],
+                "printed":[], "error":error
+            })
+        };
+        let stopping = post("refused", json!("no seed"));
+        accepts(&refused, "postcondition", &stopping, Unanswered::Backend);
+        for (stop, _) in &stops[1..] {
+            faults(stop, "postcondition", &stopping);
         }
+        for other in [
+            post("true", Value::Null),
+            post("false", Value::Null),
+            post("refused", json!("another reason")),
+        ] {
+            faults(&refused, "postcondition", &other);
+        }
+        let mut unexplained = refused.clone();
+        unexplained["error"]["message"] = Value::Null;
+        faults(&unexplained, "postcondition", &post("true", Value::Null));
     }
 
     #[test]
