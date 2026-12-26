@@ -563,6 +563,72 @@ impl Context {
 // Operator & error-class probes
 // ---------------------------------------------------------------------------
 
+const BAG_QUERY_PROBES: &[Probe] = &[
+    Probe {
+        name: "BagCardinalityValid",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "BagCardinality(SetToBag(IF {p} = 0 THEN {1} ELSE {1, 2}))",
+        test: "{r} = 2",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
+    },
+    Probe {
+        name: "BagCardinalityWrongType",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "BagCardinality(IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
+        test: "{r} = 1",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
+    },
+    Probe {
+        name: "CopiesInValid",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "CopiesIn(1, SetToBag(IF {p} = 0 THEN {2} ELSE {1, 2}))",
+        test: "{r} = 1",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
+    },
+    Probe {
+        name: "CopiesInWrongType",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "CopiesIn(1, IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
+        test: "{r} = 1",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
+    },
+    Probe {
+        name: "IsABagMixed",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "IsABag(IF {p} = 0 THEN FALSE ELSE [a |-> {p}])",
+        test: "{r}",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
+    },
+    Probe {
+        name: "BagInValid",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "BagIn(1, <<{p}, FALSE>>)",
+        test: "{r}",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::Pass,
+    },
+    Probe {
+        name: "BagInWrongType",
+        extends: "Integers, Bags",
+        helper: "",
+        expr: "BagIn(1, IF {p} = 0 THEN <<1>> ELSE {1})",
+        test: "{r}",
+        mixed_alt: "<<0>>",
+        expect: ProbeExpect::ModuleError,
+    },
+];
+
 /// Core vs standard-module error classification probes (Sequences, FiniteSets, Bags, BagsExt)
 const STD_MODULE_PROBES: &[Probe] = &[
     Probe {
@@ -691,8 +757,6 @@ const STD_MODULE_PROBES: &[Probe] = &[
         mixed_alt: "<<0>>",
         expect: ProbeExpect::ModuleError,
     },
-    // `SetToBag` and `BagAdd` check their result with `BagToSet` so compiled cells exercise full
-    // execution parity; `CopiesIn` and `BagCardinality` probes below still stop in compiled runs
     Probe {
         name: "SetToBagValid",
         extends: "Integers, Bags",
@@ -726,42 +790,6 @@ const STD_MODULE_PROBES: &[Probe] = &[
         helper: "",
         expr: "BagToSet(IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
         test: "{r} = {1}",
-        mixed_alt: "<<0>>",
-        expect: ProbeExpect::ModuleError,
-    },
-    Probe {
-        name: "BagCardinalityValid",
-        extends: "Integers, Bags",
-        helper: "",
-        expr: "BagCardinality(SetToBag(IF {p} = 0 THEN {1} ELSE {1, 2}))",
-        test: "{r} = 2",
-        mixed_alt: "<<0>>",
-        expect: ProbeExpect::Pass,
-    },
-    Probe {
-        name: "BagCardinalityWrongType",
-        extends: "Integers, Bags",
-        helper: "",
-        expr: "BagCardinality(IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
-        test: "{r} = 1",
-        mixed_alt: "<<0>>",
-        expect: ProbeExpect::ModuleError,
-    },
-    Probe {
-        name: "CopiesInValid",
-        extends: "Integers, Bags",
-        helper: "",
-        expr: "CopiesIn(1, SetToBag(IF {p} = 0 THEN {2} ELSE {1, 2}))",
-        test: "{r} = 1",
-        mixed_alt: "<<0>>",
-        expect: ProbeExpect::Pass,
-    },
-    Probe {
-        name: "CopiesInWrongType",
-        extends: "Integers, Bags",
-        helper: "",
-        expr: "CopiesIn(1, IF {p} = 0 THEN SetToBag({1}) ELSE 1)",
-        test: "{r} = 1",
         mixed_alt: "<<0>>",
         expect: ProbeExpect::ModuleError,
     },
@@ -1942,54 +1970,12 @@ fn seq_and_finiteset_error_class_matrix() {
 fn bags_and_selectseq_error_class_matrix() {
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[
         ("ViewMerge_BagAddWrongType", Decline::Interned),
-        ("ViewMerge_BagCardinalityValid", Decline::Interned),
-        ("ViewMerge_BagCardinalityWrongType", Decline::Interned),
         ("ViewMerge_BagToSetWrongType", Decline::Interned),
-        ("ViewMerge_CopiesInValid", Decline::Interned),
-        ("ViewMerge_CopiesInWrongType", Decline::Interned),
         ("ViewMerge_SelectSeqWrongType", Decline::Interned),
         ("ViewMerge_SetToBagValid", Decline::Feature),
         ("ViewMerge_SetToBagWrongType", Decline::Interned),
     ];
-    const EXPECTED_STOPPED: &[&str] = &[
-        "DirectInv_BagCardinalityValid",
-        "DirectInv_BagCardinalityWrongType",
-        "DirectInv_CopiesInValid",
-        "DirectInv_CopiesInWrongType",
-        "DirectNext_BagCardinalityValid",
-        "DirectNext_BagCardinalityWrongType",
-        "DirectNext_CopiesInValid",
-        "DirectNext_CopiesInWrongType",
-        "IfMixed_BagCardinalityValid",
-        "IfMixed_BagCardinalityWrongType",
-        "IfMixed_CopiesInValid",
-        "IfMixed_CopiesInWrongType",
-        "InNextPrimed_BagCardinalityValid",
-        "InNextPrimed_BagCardinalityWrongType",
-        "InNextPrimed_CopiesInValid",
-        "InNextPrimed_CopiesInWrongType",
-        "InstanceTop_BagCardinalityValid",
-        "InstanceTop_BagCardinalityWrongType",
-        "InstanceTop_CopiesInValid",
-        "InstanceTop_CopiesInWrongType",
-        "LetRepeated_BagCardinalityValid",
-        "LetRepeated_BagCardinalityWrongType",
-        "LetRepeated_CopiesInValid",
-        "LetRepeated_CopiesInWrongType",
-        "OpRepeated_BagCardinalityValid",
-        "OpRepeated_BagCardinalityWrongType",
-        "OpRepeated_CopiesInValid",
-        "OpRepeated_CopiesInWrongType",
-        "PrunedConstraint_BagCardinalityValid",
-        "PrunedConstraint_BagCardinalityWrongType",
-        "PrunedConstraint_CopiesInValid",
-        "PrunedConstraint_CopiesInWrongType",
-        "QuantCommaExists_BagCardinalityValid",
-        "QuantCommaExists_BagCardinalityWrongType",
-        "QuantCommaExists_CopiesInValid",
-        "QuantCommaExists_CopiesInWrongType",
-        "ViewMerge_BagAddValid",
-    ];
+    const EXPECTED_STOPPED: &[&str] = &["ViewMerge_BagAddValid"];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, &STD_MODULE_PROBES[14..]);
@@ -2080,6 +2066,7 @@ fn extra_context_variants_scoping_matrix() {
     let mut all_probes = BTreeSet::new();
     for probe in STD_MODULE_PROBES
         .iter()
+        .chain(BAG_QUERY_PROBES)
         .chain(SET_MIXED_PROBES)
         .chain(ARITH_INDEX_PROBES)
         .chain(SHORT_CIRCUIT_PROBES)
@@ -2475,6 +2462,32 @@ fn misguess_context_operator_parity() {
             row_mismatches.is_empty(),
             "misguess per-seed outcomes drifted from expected table:\n{}",
             row_mismatches.join("\n")
+        );
+    });
+}
+
+#[test]
+fn bag_queries_in_every_context() {
+    on_checker_stack(|| {
+        let mut stats = MatrixStats::default();
+        stats.run_cells(Context::ALL, BAG_QUERY_PROBES);
+        // the runners cannot replay a fault after a partial Init. Universal actions
+        // over runtime domains stop when an error may depend on enumeration order
+        stats.assert_exact(
+            "bag_queries",
+            &[
+                ("InInit_BagCardinalityWrongType", Decline::Feature),
+                ("InInit_BagInWrongType", Decline::Feature),
+                ("InInit_CopiesInWrongType", Decline::Feature),
+            ],
+            &[
+                "QuantCommaForall_BagCardinalityWrongType",
+                "QuantCommaForall_BagInWrongType",
+                "QuantCommaForall_CopiesInWrongType",
+                "QuantNested_BagCardinalityWrongType",
+                "QuantNested_BagInWrongType",
+                "QuantNested_CopiesInWrongType",
+            ],
         );
     });
 }

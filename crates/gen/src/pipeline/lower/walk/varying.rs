@@ -63,6 +63,7 @@ impl Ctx<'_> {
         let site = Some(site);
         let f = match op {
             ArenaOp::Eq => ArenaFn::Eq,
+            ArenaOp::IsABag => ArenaFn::IsABag,
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,

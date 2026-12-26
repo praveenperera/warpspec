@@ -129,6 +129,7 @@ imports! {
     104 => Arena(ArenaFn::SeqOfVec),
     105 => Arena(ArenaFn::RecOfVec),
     106 => Arena(ArenaFn::FunOfVec),
+    107 => Arena(ArenaFn::IsABag),
     254 => ArenaCtx,
     255 => I128,
 }
@@ -801,7 +802,7 @@ mod tests {
 
     #[test]
     fn import_ids_are_unique_and_reversible() {
-        assert_eq!(IMPORT_HASH, 0x6da7_8412_e0f3_8ec3);
+        assert_eq!(IMPORT_HASH, 0x028d_12b4_80c4_99ff);
         let mut seen = [false; 256];
         for import in HostFn::ALL
             .into_iter()

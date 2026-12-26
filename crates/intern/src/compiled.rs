@@ -150,6 +150,11 @@ impl CompiledArena {
         gm::get_bool(self.get(), x)
     }
 
+    /// Test the counts of a function without converting its range to a set
+    pub fn is_a_bag(&self, x: u32) -> (bool, bool) {
+        gm::is_a_bag(self.get(), x)
+    }
+
     pub fn eq(&self, x: u32, y: u32) -> (bool, bool) {
         gm::eq(self.get(), x, y)
     }

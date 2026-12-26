@@ -21,7 +21,7 @@ use warpspec_value::{Fault, FaultClass};
 use super::env::{Bound, Env};
 use super::value::{SEQ_ROOM, all_static};
 use crate::pipeline::analysis::{
-    FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
+    BagQuery, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
 };
 
 use super::{
@@ -71,6 +71,9 @@ impl<'a> Spec<'a> {
         }
         if let (B::BagMethod(check), [operand, body]) = (b, args) {
             return self.bag_method(check, operand, body, env, st, id);
+        }
+        if let Some((query, bag)) = BagQuery::operands(b, args) {
+            return self.bag_query(query, bag, env, st, id);
         }
         if let (B::Permutations, [set]) = (b, args) {
             let v = self.value(set, env, st)?;
@@ -507,7 +510,7 @@ impl<'a> Spec<'a> {
             for k in keys {
                 let k = CoreVal::Static(k);
                 if method == FoldMethod::Bag {
-                    let count = self.fold_count(input, &k, id)?;
+                    let count = self.bag_count(input, &k, id)?;
                     let Some(n) = static_int(&count) else {
                         return unsupported("a bag without a static multiplicity");
                     };
@@ -540,7 +543,7 @@ impl<'a> Spec<'a> {
                 k = s.arith(CoreBinOp::Add, offset, CoreVal::Static(s.tree.int(1)), id)?;
             }
             if method == FoldMethod::Bag {
-                let count = s.fold_count(input, &k, id)?;
+                let count = s.bag_count(input, &k, id)?;
                 let invalid = s.site(
                     FaultCause::ModuleError,
                     "Invalid FoldBag multiplicity".into(),
@@ -628,9 +631,14 @@ impl<'a> Spec<'a> {
         true
     }
 
-    fn fold_count(&mut self, bag: &CoreVal, key: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn bag_count(
+        &mut self,
+        bag: &CoreVal,
+        key: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         let count = self.apply(bag.clone(), key.clone(), id)?;
-        self.integer(count, FaultCause::ModuleError, id)
+        self.integer(count, ArenaOp::ModuleDomain.fault_cause(), id)
     }
 
     fn fold_item(&mut self, step: &FoldBody<'a>, input: &CoreVal, key: CoreVal) -> R<CoreVal> {

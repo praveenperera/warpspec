@@ -129,6 +129,7 @@ fn tramp(f: ArenaFn) -> Tramp {
         ArenaFn::Interval => interval,
         ArenaFn::GetInt => get_int,
         ArenaFn::GetBool => get_bool,
+        ArenaFn::IsABag => is_a_bag,
         ArenaFn::Eq => eq,
         ArenaFn::Mem => mem,
         ArenaFn::Union => union,
@@ -230,6 +231,7 @@ tramps! {
     interval |a, x, y, z| pack_h(a.interval(x as i64, y as i64));
     get_int |a, x, y, z| pack_i(a.get_int(x as u32));
     get_bool |a, x, y, z| pack_b(a.get_bool(x as u32));
+    is_a_bag |a, x, y, z| pack_b(a.is_a_bag(x as u32));
     eq |a, x, y, z| pack_b(a.eq(x as u32, y as u32));
     mem |a, x, y, z| pack_b(a.mem(x as u32, y as u32));
     union |a, x, y, z| pack_h(a.union(x as u32, y as u32));

@@ -332,14 +332,8 @@ fn bag_operators_without_a_plan_stop_by_name() {
         ("BagUnion({b})", "Bags!BagUnion"),
         ("BagOfAll(Id, b)", "Bags!BagOfAll"),
         (r"(IF b \sqsubseteq b THEN b ELSE b)", r"Bags!\sqsubseteq"),
-        (
-            "(IF BagCardinality(b) = 1 THEN b ELSE b)",
-            "Bags!BagCardinality",
-        ),
         ("(b (+) b)", r"Bags!\oplus"),
         ("(b (-) b)", r"Bags!\ominus"),
-        ("(IF BagIn(1, b) THEN b ELSE b)", "Bags!BagIn"),
-        ("(IF CopiesIn(1, b) = 1 THEN b ELSE b)", "Bags!CopiesIn"),
     ] {
         let traps = trapped(&next(e));
         assert!(traps.contains(op), "{e}: {traps}");
@@ -347,4 +341,25 @@ fn bag_operators_without_a_plan_stop_by_name() {
     let traps = trapped(&next("(IF SubBag(b) # {} THEN b ELSE b)"));
     assert!(traps.contains("unbounded recursion"), "{traps}");
     compile(&next("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
+}
+
+#[test]
+fn a_lookup_requires_comparable_domain_keys() {
+    let lookup = |pairs: &str| {
+        format!(
+            r"VARIABLE x
+Init == x = 0
+Next == (CopiesIn(1, {pairs}) = 2) /\ x' = 1"
+        )
+    };
+    for pairs in [
+        r#"(1 :> 2) @@ ("a" :> "bad")"#,
+        r#"("a" :> "bad") @@ (1 :> 2)"#,
+    ] {
+        assert!(matches!(
+            declined(&lookup(pairs), "", CPU),
+            DeclineReason::IdentitySensitive { .. }
+        ));
+    }
+    compile(&lookup(r#"(1 :> 2) @@ (2 :> "bad")"#), "", CPU).unwrap();
 }

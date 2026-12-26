@@ -32,6 +32,7 @@
 
 mod action;
 mod apply;
+mod bags;
 mod builtin;
 mod env;
 mod guard;

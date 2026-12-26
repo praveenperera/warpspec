@@ -819,6 +819,8 @@ pub enum CoreExpr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArenaOp {
     Eq,
+    /// Test the graph directly when the receiver or its counts vary in kind
+    IsABag,
     /// Membership of the first operand in the second
     In,
     SubsetEq,
@@ -862,6 +864,7 @@ impl ArenaOp {
         const ANY: Sort = Sort::Dynamic;
         match self {
             Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
+            Self::IsABag => (&[ANY], Sort::Bool),
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
@@ -885,6 +888,7 @@ impl ArenaOp {
     pub const fn fault_cause(self) -> FaultCause {
         match self {
             Self::Eq
+            | Self::IsABag
             | Self::In
             | Self::SubsetEq
             | Self::IsEmptySet

@@ -165,6 +165,7 @@ impl Sink for ArenaSink {
             ArenaFn::Interval => pair_u32(a.interval(i64_arg(0)?, i64_arg(1)?)),
             ArenaFn::GetInt => pair_i64(a.get_int(u32_arg(0)?)),
             ArenaFn::GetBool => pair_bool(a.get_bool(u32_arg(0)?)),
+            ArenaFn::IsABag => pair_bool(a.is_a_bag(u32_arg(0)?)),
             ArenaFn::Eq => pair_bool(a.eq(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Mem => pair_bool(a.mem(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Union => pair_u32(a.union(u32_arg(0)?, u32_arg(1)?)),
