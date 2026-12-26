@@ -28,15 +28,11 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, LocalSlot};
 const MAX_NAMED_COPIES: u64 = 1 << 20;
 
 /// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
-/// after formatting `v` (so an unprintable or incomparable value raises TLC's runtime error first)
 pub(crate) fn mod_int(v: &Value) -> R<i64> {
-    match v {
-        Value::Int(i) => Ok(*i),
-        _ => Err(Value::module_fault(
-            v,
-            format!("Expected an integer, got {v}"),
-        )),
-    }
+    v.as_int().map_err(|f| match f {
+        Fault::Eval(m) => Fault::Module(m),
+        other => other,
+    })
 }
 
 /// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
@@ -1395,20 +1391,15 @@ impl<'p> Machine<'p> {
                 // an insertion sort: stable, and asks the order only of neighbours
                 for i in 1..v.len() {
                     let mut j = i;
-                    while j > 0 {
-                        let cmp =
-                            self.apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?;
-                        let Value::Bool(less) = cmp else {
-                            return Err(Value::module_fault(
-                                &cmp,
-                                format!(
-                                    "The second argument of SortSeq should be a boolean operator, got {cmp}"
-                                ),
-                            ));
-                        };
-                        if !less {
-                            break;
-                        }
+                    while j > 0
+                        && self
+                            .apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?
+                            .as_bool()
+                            .map_err(|f| match f {
+                                Fault::Eval(m) => Fault::Module(m),
+                                other => other,
+                            })?
+                    {
                         v.swap(j, j - 1);
                         j -= 1;
                     }
