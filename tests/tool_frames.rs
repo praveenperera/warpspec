@@ -1002,6 +1002,116 @@ Next == IF x = 0 THEN TLCSet(1,0) /\ x' = 1
 }
 
 #[test]
+fn dfid_replay_sets_the_exit_but_preserves_the_original_error_and_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    // the register distinguishes the worker's expansion of x = 1 from the diagnostic pass
+    let body = r"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Step == x = 0 /\ TLCSet(1,0) /\ x' = 1
+B == x = 1 /\ TLCSet(1, TLCGet(1)+1)
+Fail == 1 \div 0
+First == Step \/ (B /\ x' = IF TLCGet(1) = 1 THEN Fail ELSE 7)
+Second == Step \/ (B /\ x' = IF TLCGet(1) = 1 THEN 7 ELSE Fail)
+Both == Step \/ (B /\ x' = 7)
+Once == B /\ TLCGet(1) = 1
+Stop == Step \/ (Once /\ x' = Fail)
+End == Step \/ (Once /\ x' = 7)
+Inv == x # 7
+BadInv == x # 7 \/ Fail = 0
+Act == [][x' # 7]_x
+BadAct == [][x' # 7 \/ Fail = 0]_x
+Guard == x # 7 \/ TLCGet(1) # 1 \/ Fail = 0";
+    let empty = Some("    The error call stack is empty.");
+    let successor = &[0, 1, 7][..];
+    let next = (1000, "next_evaluation", &[0, 1][..], 255);
+    let constraint = (1000, "next_evaluation", successor, 255);
+    let action = (2113, "action_property_evaluation", successor, 13);
+    let invariant = (2111, "evaluation", successor, 76);
+    for (selection, first, exit, counts, stack) in [
+        ("First INVARIANT Inv", next, 12, (4, 3), None),
+        ("First PROPERTY Act", next, 13, (4, 3), None),
+        (
+            "First INVARIANT BadInv",
+            next,
+            76,
+            (4, 3),
+            Some("0. Line 15, column 11 to line 15, column 27 in Order"),
+        ),
+        (
+            "Both CONSTRAINT Guard INVARIANT Inv",
+            constraint,
+            12,
+            (5, 3),
+            None,
+        ),
+        (
+            "Second PROPERTY BadAct",
+            action,
+            255,
+            (4, 3),
+            Some("0. Line 9, column 20 to line 9, column 62 in Order"),
+        ),
+        ("Stop", next, 11, (3, 2), empty),
+        ("End PROPERTY BadAct", action, 11, (4, 3), empty),
+        ("End INVARIANT BadInv", invariant, 11, (4, 3), empty),
+        ("First", next, 255, (4, 3), None),
+        ("First CONSTRAINT Inv", next, 255, (4, 2), None),
+    ] {
+        let spec = module_fixture(dir.path(), body, &format!("INIT Init NEXT {selection}"));
+        let (header, kind, expected, original) = first;
+        let (generated, distinct) = counts;
+        let file = format!("{spec}.tla");
+        let disabled = (exit == 11).then_some((false, original, None));
+        for (deadlock, code, location) in std::iter::once((true, exit, stack)).chain(disabled) {
+            let mut tlc = vec!["tlc", "-tool", "-workers", "1", "-dfid", "4"];
+            let mut check = vec!["check", "--json", "--dfid", "4"];
+            if !deadlock {
+                tlc.push("-deadlock");
+                check.push("--no-deadlock");
+            }
+            tlc.push(&spec);
+            check.push(&file);
+            let out = run(&tlc);
+            let codes = frames(&out, code);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let at = format!("{selection} {tlc:?}: {text}");
+            assert!(codes.contains(&(header, 1)), "{at}");
+            assert!(!codes.contains(&(2114, 1)), "{at}");
+            assert_eq!(codes.contains(&(2103, 1)), location.is_some(), "{at}");
+            if let Some(line) = location {
+                assert!(
+                    text.contains(&format!(
+                        "expressions at the following positions:\n{line}\n"
+                    )),
+                    "{at}"
+                );
+            }
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found."
+                )),
+                "{at}"
+            );
+
+            let out = run(&check);
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(code), "{at}: {v}");
+            assert_eq!(v["exit_code"], code, "{v}");
+            assert_eq!(v["error"]["kind"], kind, "{v}");
+            assert_eq!(v["stats"]["generated"], generated, "{v}");
+            assert_eq!(v["stats"]["distinct"], distinct, "{v}");
+            assert_eq!(v["stats"]["dfid"]["deadlock"], deadlock, "{v}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), expected.len(), "{v}");
+            for (row, x) in trace.iter().zip(expected) {
+                assert_eq!(row["vars"]["x"], *x, "{v}");
+            }
+        }
+    }
+}
+
+#[test]
 fn dfid_only_diffs_a_false_invariant_and_replays_within_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let body = r"VARIABLE x, y

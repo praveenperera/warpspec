@@ -151,18 +151,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         (replay, caught): (Replay, Option<EvaluationDiagnostic>),
         decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
-        // DFID reports the original error before replay, which can take a different
-        // path after a register write and finish without a stack
-        let keep_call_stack = match replay {
-            Replay::Quiet | Replay::Violated(_) if self.prog.dfid.is_some() => {
-                KeepCallStack::Cleared
-            }
-            _ => replay_stack(replay),
-        };
+        // DFID keeps the original error and trace but the replay can change the exit
+        let keep_call_stack = replay_stack(&decision.decided, replay);
         // a failed rebuild also leaves the original error in place
-        let rebuilt = decision.rebuild_error.is_none();
-        let placed = |message| match &caught {
-            Some(diagnostic) if rebuilt && self.prog.dfid.is_none() => diagnostic.fault.clone(),
+        let placed = |message| match (&caught, keep_call_stack) {
+            (Some(diagnostic), KeepCallStack::Kept) if decision.rebuild_error.is_none() => {
+                diagnostic.fault.clone()
+            }
             _ => message,
         };
         let (verdict, mut trace) = match f.into_failure() {

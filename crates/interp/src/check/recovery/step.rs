@@ -49,7 +49,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             decision,
             stack,
         } = diagnostic;
-        let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
+        let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(decision, stack))
+        else {
             return Ok((stack, None));
         };
         let (met, caught) =
@@ -185,7 +186,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-            Replay::Quiet
+            // deadlock depends on generation, not how many states survived admission
+            if self.prog.dfid.is_some() && self.prog.check_deadlock && step == 0 {
+                Replay::Deadlock
+            } else {
+                Replay::Quiet
+            }
         };
         let caught = m.finish_diagnostic();
         m.set_rng_state(rng);

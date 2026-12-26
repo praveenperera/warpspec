@@ -1133,11 +1133,22 @@ impl<'a> Builder<'a> {
             Some(InitDiagnostic::Fingerprint { .. }) | None => Stack::Unknown,
         };
         let stack = match verdict {
-            // replay skips invariants on already visited states, but can raise on a pruned one
             Verdict::InvariantError {
-                at: InvariantErrorAt::Successor(Replay::Raised { .. }),
+                at: InvariantErrorAt::Successor(outcome),
                 ..
-            } => replay(),
+            }
+            | Verdict::NextError {
+                keep_call_stack: KeepCallStack::Recorded(outcome),
+                ..
+            }
+            | Verdict::ActionPropertyError {
+                keep_call_stack: KeepCallStack::Recorded(outcome),
+                ..
+            } => match outcome {
+                Replay::Raised { .. } => replay(),
+                Replay::Deadlock => Stack::Frames(&[]),
+                Replay::Quiet | Replay::Skipped | Replay::Violated(_) => return,
+            },
             Verdict::NextError {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
@@ -1170,7 +1181,6 @@ impl<'a> Builder<'a> {
             | Verdict::Assumption { .. }
             | Verdict::SpecError { .. }
             | Verdict::TemporalError { .. }
-            | Verdict::InvariantError { .. }
             | Verdict::InitError { .. }
             | Verdict::NextError { .. }
             | Verdict::ActionPropertyError { .. }

@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use warpspec_abi::check_order::{CheckMode, KeepCallStack};
+use warpspec_abi::check_order::{CheckMode, KeepCallStack, ReplayRule};
 use warpspec_abi::finalization::{
     self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, SearchCounts, WalkEnd, Witness,
     WitnessPlan, WorkerFailure,
@@ -568,10 +568,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     }
 }
 
-pub(super) fn replay_stack(replay: Replay) -> KeepCallStack {
-    match replay {
-        Replay::Skipped => KeepCallStack::Cleared,
-        Replay::Quiet | Replay::Violated(_) | Replay::Raised { .. } => KeepCallStack::Kept,
+pub(super) fn replay_stack(decision: &tr::DecidedRecovery, replay: Replay) -> KeepCallStack {
+    match decision.plan().context().mode.replay_rule() {
+        ReplayRule::Recorded => KeepCallStack::Recorded(replay),
+        ReplayRule::Override { .. } | ReplayRule::Off => match replay {
+            Replay::Skipped => KeepCallStack::Cleared,
+            _ => KeepCallStack::Kept,
+        },
     }
 }
 

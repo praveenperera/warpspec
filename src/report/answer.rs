@@ -463,7 +463,7 @@ fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> 
                 DoNextError::ActionProperty
             };
             O::error(
-                site.repeated_exit(mode, *keep_call_stack, cause.raised()),
+                site.step_exit(mode, *keep_call_stack, cause.raised()),
                 message.to_string(),
             )
         }
