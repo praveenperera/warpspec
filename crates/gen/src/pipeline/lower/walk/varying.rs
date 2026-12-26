@@ -70,6 +70,10 @@ impl Ctx<'_> {
             ArenaOp::Flatten => ArenaFn::BigUnion,
             ArenaOp::Power => ArenaFn::Powerset,
             ArenaOp::SetSize | ArenaOp::Card => ArenaFn::Card,
+            ArenaOp::IsEmptySet => {
+                self.needs_arena()?;
+                return Ok(xs[0].clone().eq(xs[1].clone())?);
+            }
             ArenaOp::First => {
                 let set = self.arena(b, ArenaFn::Members, xs, site)?;
                 self.guard_fail(b, set.clone().field(1)?.ne(u64v(0))?, site)?;

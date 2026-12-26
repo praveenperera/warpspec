@@ -897,7 +897,35 @@ impl<'a> Spec<'a> {
         self.op(r, id).map(CoreVal::Static)
     }
 
+    fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
+            CoreVal::Dynamic(_, Sort::Set(_)) => {
+                let n = self.bind(CoreExpr::Unary(CoreUnOp::Card, v.clone()), Sort::Int);
+                let zero = CoreVal::Static(self.tree.int(0));
+                self.eq(n, zero, id)
+            }
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+                self.on_arena(ArenaOp::IsEmptySet, [v.clone(), empty], id)
+            }
+            CoreVal::Dynamic(..) => Ok(self.bool(false)),
+        }
+    }
+
     fn set_op(&mut self, op: SetOp, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        // TLC's SetEnumValue.cup/cap/diff short-circuit on empty sets without inspecting the
+        // other operand (`{} \cup 3 = 3`, `3 \cup {} = 3`, `{} \cap 3 = {}`, `3 \cap {} = {}`,
+        // `{} \ 3 = {}`; `3 \ {}` still fails with TLC's core error)
+        let static_empty = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()));
+        match op {
+            SetOp::Union if static_empty(&a) => return Ok(b),
+            SetOp::Union if static_empty(&b) => return Ok(a),
+            SetOp::Intersect if static_empty(&a) => return Ok(a),
+            SetOp::Intersect if static_empty(&b) => return Ok(b),
+            SetOp::Difference if static_empty(&a) => return Ok(a),
+            SetOp::Union | SetOp::Intersect | SetOp::Difference => {}
+        }
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
             let listed = members(x).zip(members(y)).map(|(x, y)| match op {
                 SetOp::Union => (x.len() + y.len()) as u64,
@@ -918,10 +946,33 @@ impl<'a> Spec<'a> {
             && self.has_arena()
             && !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
         {
-            let (n, m) = (self.listed_most(&a, id)?, self.listed_most(&b, id)?);
-            let listed = n.zip(m).map(|(n, m)| n + m);
-            self.lists(listed.map(|n| n.max(self.entries)), id)?;
-            return self.on_arena(ArenaOp::Combine(op), [a, b], id);
+            let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+            let combine = |s: &mut Self| {
+                let (n, m) = (s.listed_most(&a, id)?, s.listed_most(&b, id)?);
+                let listed = n.zip(m).map(|(n, m)| n + m);
+                s.lists(listed.map(|n| n.max(s.entries)), id)?;
+                s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id)
+            };
+            let a_empty = self.is_empty_set(&a, id)?;
+            return match op {
+                SetOp::Union => self.cond(
+                    a_empty,
+                    |_| Ok(b.clone()),
+                    |s| {
+                        let b_empty = s.is_empty_set(&b, id)?;
+                        s.cond(b_empty, |_| Ok(a.clone()), combine)
+                    },
+                ),
+                SetOp::Intersect => self.cond(
+                    a_empty,
+                    |_| Ok(empty.clone()),
+                    |s| {
+                        let b_empty = s.is_empty_set(&b, id)?;
+                        s.cond(b_empty, |_| Ok(empty.clone()), combine)
+                    },
+                ),
+                SetOp::Difference => self.cond(a_empty, |_| Ok(empty.clone()), combine),
+            };
         }
         if !matches!(sa, Sort::Set(_))
             || !matches!(sb, Sort::Set(_))

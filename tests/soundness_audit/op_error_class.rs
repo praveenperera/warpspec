@@ -1,15 +1,17 @@
 //! Operator-owned TLC error-class parity: core set operations (`SUBSET`, `\cup`, `\cap`, `\`,
 //! `UNION`) and tuple destructuring raise TLC's core runtime exception (exit 75 in `Next`),
-//! while standard-module operators (`FiniteSets!Cardinality`, `Sequences!Len`, `SubSeq`, `Head`)
-//! raise TLC's `EvalException` (exit 255 in `Next`), verified across JIT, rustc, `--compact`,
-//! `--spill`, `auto` cold, and the interpreter.
+//! empty-set short-circuits on `\cup`, `\cap`, and `\` follow TLC's `SetEnumValue` rules without
+//! eagerly faulting on the other operand, and standard-module operators (`FiniteSets!Cardinality`,
+//! `Sequences!Len`, `SubSeq`, `Head`) raise TLC's `EvalException` (exit 255 in `Next`), verified
+//! across JIT, rustc, `--compact`, `--spill`, `auto` cold, and the interpreter.
 
 use serde_json::Value;
 
 use crate::gen_error_class::check_every_mode;
+use crate::harness::counts;
 use crate::support::stopped_counts;
 
-const CFG: &str = "INIT Init\nNEXT Next\n";
+const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
 fn trace_xs(v: &Value) -> Vec<i64> {
     v["trace"]
@@ -24,23 +26,39 @@ fn trace_xs(v: &Value) -> Vec<i64> {
         .collect()
 }
 
+fn spec(name: &str, expr: &str) -> String {
+    format!(
+        "---- MODULE {name} ----\n\
+         EXTENDS Integers, FiniteSets, Sequences\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ ({expr}) /\\ x' = 2)\n\
+         ====\n"
+    )
+}
+
 fn check_next_error_cases(cases: &[(&str, &str, i32)]) {
     let dir = tempfile::tempdir().expect("temp dir");
     for &(name, expr, want_exit) in cases {
-        let tla = format!(
-            "---- MODULE {name} ----\n\
-             EXTENDS Integers, FiniteSets, Sequences\n\
-             VARIABLE x\n\
-             Init == x = 0\n\
-             Next == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ ({expr}) /\\ x' = 2)\n\
-             ====\n"
-        );
+        let tla = spec(name, expr);
         check_every_mode(dir.path(), name, &tla, CFG, |at, code, v| {
             assert_eq!(code, Some(want_exit), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
             assert_eq!(stopped_counts(v), (2, 2, 2), "{at}: {v}");
             assert_eq!(trace_xs(v), [0, 1], "{at}: {v}");
+        });
+    }
+}
+
+fn check_pass_cases(cases: &[(&str, &str)]) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for &(name, expr) in cases {
+        let tla = spec(name, expr);
+        check_every_mode(dir.path(), name, &tla, CFG, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (3, 3, 3), "{at}: {v}");
         });
     }
 }
@@ -101,5 +119,86 @@ fn module_ops_keep_exit_255() {
             255,
         ),
         ("HeadEmpty", "Head(IF x = 0 THEN <<1>> ELSE <<>>) = 1", 255),
+    ]);
+}
+
+/// Empty-set short-circuits on `\cup`, `\cap`, and `\` match TLC (`SetEnumValue`):
+/// - `S \cup {}` and `{} \cup S` (including `1..0` and runtime-empty sets) return `S` untouched,
+///   so `= 3` passes and outer `Cardinality`/`Len` raises exit 255 (`ModuleError`), not exit 75
+/// - `S \cap {}`, `{} \cap S`, and `{} \ S` return `{}` without checking `S`
+/// - `S \ {}` on a non-set still raises core `EvalError` (exit 75 in TLC), verified directly on
+///   compiled raw/opt LIR + Cranelift in `pipeline_parity::diff_right_empty_non_set_raises_core_eval_error`
+#[test]
+fn empty_set_short_circuits_match_tlc() {
+    check_pass_cases(&[
+        (
+            "CupRightEmptyVal",
+            "((IF x = 0 THEN {1} ELSE 3) \\cup {}) = 3",
+        ),
+        (
+            "CupLeftEmptyVal",
+            "({} \\cup (IF x = 0 THEN {1} ELSE 3)) = 3",
+        ),
+        (
+            "CupDynRightEmptyVal",
+            "((IF x = 0 THEN {1} ELSE 3) \\cup (IF x = 0 THEN {2} ELSE {})) = 3",
+        ),
+        (
+            "CupDynLeftEmptyVal",
+            "((IF x = 0 THEN {2} ELSE {}) \\cup (IF x = 0 THEN {1} ELSE 3)) = 3",
+        ),
+        (
+            "CapRightEmptyVal",
+            "((IF x = 0 THEN {1} ELSE 3) \\cap {}) = {}",
+        ),
+        (
+            "CapLeftEmptyVal",
+            "({} \\cap (IF x = 0 THEN {1} ELSE 3)) = {}",
+        ),
+        (
+            "CapDynRightEmptyVal",
+            "((IF x = 0 THEN {1} ELSE 3) \\cap (IF x = 0 THEN {1} ELSE {})) = {}",
+        ),
+        (
+            "DiffLeftEmptyVal",
+            "({} \\ (IF x = 0 THEN {1} ELSE 3)) = {}",
+        ),
+        (
+            "DiffDynLeftEmptyVal",
+            "((IF x = 0 THEN {1} ELSE {}) \\ (IF x = 0 THEN {2} ELSE 3)) = {}",
+        ),
+    ]);
+
+    check_next_error_cases(&[
+        (
+            "CupRightEmptyCard",
+            "Cardinality((IF x = 0 THEN {1} ELSE 3) \\cup {}) = 0",
+            255,
+        ),
+        (
+            "CupLeftEmptyCard",
+            "Cardinality({} \\cup (IF x = 0 THEN {1} ELSE 3)) = 0",
+            255,
+        ),
+        (
+            "CupRangeEmptyCard",
+            "Cardinality((IF x = 0 THEN {1} ELSE 3) \\cup (1..0)) = 0",
+            255,
+        ),
+        (
+            "CupRightEmptyLen",
+            "Len((IF x = 0 THEN {1} ELSE 3) \\cup {}) = 0",
+            255,
+        ),
+        (
+            "CupDynRightEmptyCard",
+            "Cardinality((IF x = 0 THEN {1} ELSE 3) \\cup (IF x = 0 THEN {2} ELSE {})) = 0",
+            255,
+        ),
+        (
+            "CupDynLeftEmptyCard",
+            "Cardinality((IF x = 0 THEN {2} ELSE {}) \\cup (IF x = 0 THEN {1} ELSE 3)) = 0",
+            255,
+        ),
     ]);
 }

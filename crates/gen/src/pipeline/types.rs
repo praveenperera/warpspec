@@ -717,9 +717,12 @@ pub enum ArenaOp {
     Combine(SetOp),
     Flatten,
     Power,
-    /// Core set-size check used to bound sets for `SUBSET`, `UNION`, `\cup`/`\cap`/`\`, and
-    /// quantifier iteration (raises TLC core `EvalError` on non-sets, never `FiniteSets`)
+    /// Core set-size check used to bound sets for `SUBSET`, `UNION`, `\cup`/`\cap`/`\`, set maps,
+    /// set filters, and function constructors (raises TLC core `EvalError` on non-sets, never
+    /// `FiniteSets`)
     SetSize,
+    /// Exact canonical handle check `v == {}` (true only for the empty set, never faults)
+    IsEmptySet,
     Card,
     /// The first member of a set in TLC's order, which an empty one fails to give
     First,
@@ -750,7 +753,7 @@ impl ArenaOp {
     pub fn sorts(self) -> (&'static [Sort], Sort) {
         const ANY: Sort = Sort::Dynamic;
         match self {
-            Self::Eq | Self::In | Self::SubsetEq => (&[ANY, ANY], Sort::Bool),
+            Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
@@ -776,6 +779,7 @@ impl ArenaOp {
             Self::Eq
             | Self::In
             | Self::SubsetEq
+            | Self::IsEmptySet
             | Self::Combine(_)
             | Self::Flatten
             | Self::Power
