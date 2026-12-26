@@ -472,6 +472,15 @@ impl Gpu {
     /// holds it, else compiled and added to the archive. A pipeline Metal fails to build
     /// with the archive is built without it, as is every later one of the library
     pub fn kernel(&self, lib: &Library, name: &str) -> Result<Kernel> {
+        self.kernel_with_save_threshold(lib, name, SAVE_NOW_S)
+    }
+
+    fn kernel_with_save_threshold(
+        &self,
+        lib: &Library,
+        name: &str,
+        save_now_s: f64,
+    ) -> Result<Kernel> {
         let f = lib
             .lib
             .newFunctionWithName(&NSString::from_str(name))
@@ -535,7 +544,7 @@ impl Gpu {
                 .is_err()
             {
                 archive.status.set(Status::ReadOnly);
-            } else if start.elapsed().as_secs_f64() >= SAVE_NOW_S {
+            } else if start.elapsed().as_secs_f64() >= save_now_s {
                 archive.save();
             } else {
                 archive.status.set(Status::Unsaved);
@@ -737,9 +746,13 @@ mod tests {
         let lib = gpu
             .compile_cached(SOURCE, Some(&warpspec_cachefile::CacheDir::root(&dir)))
             .expect("compiles");
-        gpu.kernel(&lib, "one").expect("the first pipeline");
+        // defer eager saves so busy-host compile latency cannot flush kernel `one` before
+        // `past_archive` trips the fallback
+        gpu.kernel_with_save_threshold(&lib, "one", f64::INFINITY)
+            .expect("the first pipeline");
         let archive = lib.archive.as_ref().expect("an archive");
         assert_eq!(archive.status.get(), Status::Unsaved);
+        assert!(!archive_path(&gpu.device, &dir, SOURCE).exists());
 
         let built = past_archive(archive, || Err("refused"), || Ok(7));
         assert_eq!(built, Ok(7));

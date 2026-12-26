@@ -1756,14 +1756,15 @@ fn normalized_fn_declines_on_gpu_target() {
     );
 }
 
-/// GPU probes compile independently of GPU verdicts so liveness + pruned-state models stay
-/// covered in the probe catalog and emit valid search and trace PTX
+/// GPU probes compile independently of GPU verdicts so liveness + pruned-state models and
+/// node-budget-exceeding verdicts stay covered in the probe catalog and emit valid search and
+/// trace PTX
 #[test]
 fn gpu_catalog_retains_probe_only_models() {
     let verdicts = packed::corpus();
     let probe_only = packed::probe_only_models();
     let all_probes = packed::corpus_probes();
-    assert_eq!(probe_only.len(), 7);
+    assert_eq!(probe_only.len(), packed::EXPECTED_PROBE_ONLY.len());
     assert_eq!(verdicts.len() + probe_only.len(), all_probes.len());
     let target = Target::new(89).expect("sm_89");
     for (name, probe) in probe_only {
