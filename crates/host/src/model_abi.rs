@@ -126,8 +126,9 @@ pub const SUCC_CONSTRAINED: u32 = warpspec_abi::SUCC_CONSTRAINED;
 pub const SUCC_OVERFLOW: u32 = warpspec_abi::SUCC_OVERFLOW;
 /// `successors` event, version 5: a successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed
 /// a check TLC still makes on it. `state` points at one word whose low 32 bits are the code: an
-/// `invariants_hold` code, `PRUNED_PROPERTY` | 1 + an index into the liveness tables' `action`
-/// (with `INV_EVAL_ERROR` when evaluating it raised an error), or `PRUNED_TRUNCATED`. It follows
+/// `invariants_hold` code, `PRUNED_PROPERTY | (index + 1)` into the liveness tables' `action`,
+/// or `PRUNED_TRUNCATED`. A property sets `INV_EVAL_ERROR` for an evaluation error,
+/// `INV_OVERFLOW` for an overflow or trap, and both flags for a false `Assert`. It follows
 /// the kept successors and overflows Next generated before it, once per copy of the pruned
 /// successor, and is not a successor itself
 pub const SUCC_PRUNED: u32 = warpspec_abi::SUCC_PRUNED;

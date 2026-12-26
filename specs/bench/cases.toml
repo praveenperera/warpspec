@@ -517,10 +517,6 @@ reason = "TLC equality can raise different errors when the operands change place
 # Java operators
 
 [[jit_exception]]
-cfg = "specs/regress/BitsFit.cfg"
-reason = "The JIT cannot reproduce the Java Bitwise operators on these integers"
-
-[[jit_exception]]
 cfg = "specs/regress/DyadicMsgs.cfg"
 reason = "Half and Add call the Java implementation of DyadicRationals!Reduce"
 
@@ -531,14 +527,6 @@ reason = "The JIT cannot establish the Java argument evaluation order for Bitwis
 [[jit_exception]]
 cfg = "specs/regress/LcpSeq.cfg"
 reason = "The JIT cannot establish the Java argument evaluation order for SequencesExt!LongestCommonPrefix"
-
-[[jit_exception]]
-cfg = "specs/regress/PrunedInit.cfg"
-reason = "Checking pruned initial states requires the Java Bitwise operators on negative integers"
-
-[[jit_exception]]
-cfg = "specs/regress/SanyFront.cfg"
-reason = "The JIT cannot reproduce the Java Bitwise operators on these integers"
 
 [[jit_exception]]
 cfg = "specs/regress/SetJoin.cfg"
@@ -576,7 +564,7 @@ reason = "Function membership needs TLC's unlisted Cartesian product as the doma
 
 [[jit_exception]]
 cfg = "specs/regress/InternNewNames.cfg"
-reason = "CHOOSE depends on the order in which TLC interns strings built by Tail"
+reason = "The JIT cannot evaluate Tail on the strings in q[1]"
 
 [[jit_exception]]
 cfg = "specs/regress/InternSkippedNames.cfg"

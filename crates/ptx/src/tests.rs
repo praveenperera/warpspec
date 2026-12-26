@@ -1741,12 +1741,20 @@ fn membership_guards_declines_on_gpu_target() {
     );
 }
 
-/// `ptx/fixtures/NormalizedFn.tla` builds functions over a runtime-varying domain
-/// (`[i \in ((0..v) \cup {}) |-> i]`), so GPU compilation cleanly declines it rather than
-/// emitting CPU interned-handle calls
+/// The EXCEPT on a lazy domain depends on TLC's normalization history
 #[test]
 fn normalized_fn_declines_on_gpu_target() {
     let err = packed::recorded("normalized_fn").expect_err("GPU declines normalized_fn");
+    assert!(matches!(
+        err,
+        packed::Refusal::Compiler(DeclineReason::IdentitySensitive { .. })
+    ));
+}
+
+/// A runtime-varying domain needs CPU interned handles even without EXCEPT
+#[test]
+fn varying_domain_declines_on_gpu_target() {
+    let err = packed::recorded("varying_domain").expect_err("GPU declines varying_domain");
     assert!(
         matches!(
             err,

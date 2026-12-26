@@ -5,10 +5,9 @@
 \* At v = 0, G = G normalizes G so [G EXCEPT ![M] = 1][{}] = 0 succeeds, and
 \* DOMAIN [[i \in ((0..v) \cup {}) |-> i] EXCEPT ![M] = 3] = 0..v succeeds.
 \* At v = 1, F = F normalizes F into (<<1, 1>> :> 0), so F[<<1, 1, 2>>] stops
-\* evaluating Inv with TLC exit 76 (INV_EVAL_ERROR | 1).
-\* Because the GPU target does not lower functions built a key at a time over a
-\* runtime-varying domain, GPU compilation cleanly declines this spec
-\* (DeclineReason::UnsupportedFeature).
+\* evaluating Inv with TLC exit 76.
+\* Both CPU and GPU compilation decline with IdentitySensitive: the EXCEPT
+\* on G depends on whether TLC has normalized its lazy domain.
 EXTENDS Integers
 CONSTANT M
 VARIABLE v
