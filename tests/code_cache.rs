@@ -782,3 +782,202 @@ Inv == x < 10
     assert_eq!(tight["result"], "stopped", "{tight}");
     assert_eq!(tight["error"]["kind"], "capacity", "{tight}");
 }
+
+#[test]
+fn pre_startup_warm_fast_path_shares_across_threads_and_invalidates_shadows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    fs::write(
+        root.join("Helper.tla"),
+        "---- MODULE Helper ----\nLimit == 4\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("WarmPure.tla"),
+        "\
+---- MODULE WarmPure ----
+EXTENDS Naturals, Helper
+VARIABLE x
+Init == x = 0
+A == x < Limit /\\ x' = x + 1
+B == x = Limit /\\ x' = 0
+Next == A \\/ B
+====
+",
+    )
+    .unwrap();
+    fs::write(root.join("WarmPure.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "WarmPure.tla",
+                "WarmPure.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+    let warm_files = || {
+        let dir = cache.join("v1/warm");
+        if !dir.exists() {
+            return Vec::new();
+        }
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+
+    // Cold 8t BFS populates .wscode, .wsmeta, and .wswarm
+    let (c1, r1) = run(&["--threads", "8"]);
+    assert_eq!(c1, Some(0), "{r1}");
+    assert_eq!(r1["stats"]["distinct"], 5, "{r1}");
+    assert_eq!(r1["cache"]["hit"], false, "{r1}");
+    let warms = warm_files();
+    assert_eq!(warms.len(), 1, "expected one .wswarm entry: {warms:?}");
+
+    // Warm 1t BFS shares the same cache entry across thread counts with zero compile time
+    let (c2, r2) = run(&["--threads", "1"]);
+    assert_eq!(c2, Some(0), "{r2}");
+    assert_eq!(r2["stats"]["distinct"], 5, "{r2}");
+    assert_eq!(r2["stats"]["generated"], r1["stats"]["generated"], "{r2}");
+    assert_eq!(r2["cache"]["hit"], true, "{r2}");
+    assert_eq!(r2["cache"]["key"], r1["cache"]["key"], "{r2}");
+    assert_eq!(r2["timings"]["generate_s"].as_f64().unwrap(), 0.0, "{r2}");
+    assert_eq!(r2["timings"]["build_s"].as_f64().unwrap(), 0.0, "{r2}");
+
+    // Multi-action simulation also writes and hits .wswarm across thread counts
+    let sim_args = [
+        "--simulate",
+        "--traces",
+        "16",
+        "--depth",
+        "8",
+        "--seed",
+        "7",
+    ];
+    let (s1, sr1) = run(&[&sim_args[..], &["--threads", "4"]].concat());
+    assert_eq!(s1, Some(0), "{sr1}");
+    assert_eq!(sr1["simulation"]["traces_completed"], 16, "{sr1}");
+    let (s2, sr2) = run(&[&sim_args[..], &["--threads", "1"]].concat());
+    assert_eq!(s2, Some(0), "{sr2}");
+    assert_eq!(sr2["simulation"]["traces_completed"], 16, "{sr2}");
+    assert_eq!(sr2["cache"]["hit"], true, "{sr2}");
+    assert_eq!(sr2["timings"]["generate_s"].as_f64().unwrap(), 0.0, "{sr2}");
+    assert_eq!(sr2["timings"]["build_s"].as_f64().unwrap(), 0.0, "{sr2}");
+
+    // Corrupting .wswarm falls through cleanly and still answers accurately
+    for path in warm_files() {
+        fs::write(&path, b"corrupt-warm-entry").unwrap();
+    }
+    let (c3, r3) = run(&["--threads", "1"]);
+    assert_eq!(c3, Some(0), "{r3}");
+    assert_eq!(r3["stats"]["distinct"], 5, "{r3}");
+
+    // Editing an imported module invalidates .wswarm and recomputes the new state count
+    fs::write(
+        root.join("Helper.tla"),
+        "---- MODULE Helper ----\nLimit == 6\n====\n",
+    )
+    .unwrap();
+    let (c4, r4) = run(&["--threads", "1"]);
+    assert_eq!(c4, Some(0), "{r4}");
+    assert_eq!(r4["stats"]["distinct"], 7, "{r4}");
+
+    // Adding a local shadow of a built-in module must invalidate .wswarm and refuse the shadow
+    fs::write(
+        root.join("Naturals.tla"),
+        "---- MODULE Naturals ----\n====\n",
+    )
+    .unwrap();
+    let (c5, r5) = run(&["--threads", "1"]);
+    assert_ne!(
+        c5,
+        Some(0),
+        "shadowing Naturals.tla must invalidate .wswarm: {r5}"
+    );
+}
+
+#[test]
+fn startup_worker_observation_never_shares_warm_entry_across_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    fs::write(
+        root.join("WorkerObs.tla"),
+        "\
+---- MODULE WorkerObs ----
+EXTENDS Naturals, TLC
+ASSUME TLCSet(1, TLCGet(\"config\").worker)
+VARIABLE x
+Init == x \\in 0..TLCGet(1)
+Next == x' = x
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("WorkerObs.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let run = |threads: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "WorkerObs.tla",
+                "WorkerObs.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                threads,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // --threads 1 explores {0, 1} (2 distinct states)
+    let (c1, r1) = run("1");
+    assert_eq!(c1, Some(0), "{r1}");
+    assert_eq!(r1["stats"]["distinct"], 2, "{r1}");
+    assert!(
+        !cache.join("v1/warm").exists()
+            || fs::read_dir(cache.join("v1/warm"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "startup with TLCSet/TLCGet must not write .wswarm"
+    );
+
+    // --threads 2 must observe worker = 2 and explore {0, 1, 2} (3 distinct states)
+    let (c2, r2) = run("2");
+    assert_eq!(c2, Some(0), "{r2}");
+    assert_eq!(r2["stats"]["distinct"], 3, "{r2}");
+    assert_ne!(r2["cache"]["key"], r1["cache"]["key"], "{r2}");
+}

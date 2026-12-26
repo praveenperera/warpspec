@@ -262,13 +262,15 @@ struct Shared<'a, P: Spec> {
 
 /// Expands rows of a level on every worker
 pub(crate) struct Spans<P: Spec> {
+    max_workers: usize,
     workers: Vec<Mutex<Worker<P>>>,
-    claims: SpanClaims,
+    claims: Option<SpanClaims>,
     sizes: Sizes,
     /// Successors a span aims for, fewer after one row found the claims full
     target: usize,
     /// Whether the sizes are those the caller set, or for a store in files
     fixed: bool,
+    wide: bool,
     direct: Direct<P>,
 }
 
@@ -278,45 +280,74 @@ fn held<T>(slot: &mut Mutex<T>) -> &mut T {
 
 impl<P: Spec> Spans<P> {
     /// Rows past a stop may be expanded, and rows before it out of order, which only a `Quiet`
-    /// model allows
+    /// model allows. Worker buffers and the claims table are allocated lazily on the first
+    /// parallel span so bitmap and serial-direct searches pay nothing for them
     pub(crate) fn new(workers: usize, visited: &Visited, sizes: Option<Sizes>, _: Quiet) -> Result<Self> {
         let fixed = sizes.is_some();
         let sizes = sizes.unwrap_or_else(|| Sizes::new(workers, size_of::<Candidate<P::St>>(), visited.budget()));
+        Ok(Self {
+            max_workers: workers,
+            workers: Vec::new(),
+            claims: None,
+            sizes,
+            target: sizes.successors,
+            fixed,
+            wide: visited.wide(),
+            direct: Direct::new(),
+        })
+    }
+
+    fn new_worker() -> Mutex<Worker<P>> {
         let words = P::meta().live.step_atoms.div_ceil(64).max(1);
-        let workers = (0..workers)
-            .map(|_| {
-                Mutex::new(Worker {
-                    parents: Vec::new(),
-                    found: Vec::new(),
-                    rows: Vec::new(),
-                    pieces: Vec::new(),
-                    batch: Batch { keys: Vec::with_capacity(BATCH), states: Vec::with_capacity(BATCH) },
-                    fresh: Vec::with_capacity(BATCH),
-                    recent: vec![Fp128 { lo: 0, hi: 0 }; RECENT].into(),
-                    sources: Vec::new(),
-                    edges: Vec::new(),
-                    steps: Steps::default(),
-                    packer: Packer::new(P::W),
-                    bits: vec![0; words],
-                    scratch: FindScratch::default(),
-                    wanted: Vec::new(),
-                    keys: Vec::new(),
-                    known: Vec::new(),
-                    suspect: NONE,
-                    full: false,
-                    failed: None,
-                })
-            })
-            .collect();
-        let claims = SpanClaims::new(sizes.claims, visited.wide())?;
-        Ok(Self { workers, claims, sizes, target: sizes.successors, fixed, direct: Direct::new() })
+        Mutex::new(Worker {
+            parents: Vec::new(),
+            found: Vec::new(),
+            rows: Vec::new(),
+            pieces: Vec::new(),
+            batch: Batch { keys: Vec::with_capacity(BATCH), states: Vec::with_capacity(BATCH) },
+            fresh: Vec::with_capacity(BATCH),
+            // allocated on first non-liveness expand so liveness and unused workers pay nothing
+            recent: Box::default(),
+            sources: Vec::new(),
+            edges: Vec::new(),
+            steps: Steps::default(),
+            packer: Packer::new(P::W),
+            bits: vec![0; words],
+            scratch: FindScratch::default(),
+            wanted: Vec::new(),
+            keys: Vec::new(),
+            known: Vec::new(),
+            suspect: NONE,
+            full: false,
+            failed: None,
+        })
+    }
+
+    /// Ensures the claims table and at least `active` worker slots exist for a span of `work`
+    /// estimated successors, growing the claims table on demand up to `sizes.claims`
+    fn prepare_span(&mut self, active: usize, work: usize) -> Result<()> {
+        let active = active.clamp(1, self.max_workers);
+        if self.workers.len() < active {
+            self.workers.resize_with(active, Self::new_worker);
+        }
+        let want = if self.fixed {
+            self.sizes.claims
+        } else {
+            const MIN_CLAIMS: usize = 1 << 11;
+            work.saturating_mul(2).next_power_of_two().clamp(MIN_CLAIMS.min(self.sizes.claims as usize), self.sizes.claims as usize) as u32
+        };
+        let needs_grow = self.claims.as_ref().is_none_or(|c| c.slots() < want);
+        if needs_grow {
+            self.claims = Some(SpanClaims::new(want, self.wide)?);
+        }
+        Ok(())
     }
 
     /// Settles rows from the front of `rows`, states of the level being expanded. `fanout` is
     /// how many successors a row makes on average
     pub(crate) fn settle(
         &mut self,
-        pool: &mut Pool<'_>,
+        pool: &mut Pool<'_, '_>,
         on: Progress<'_, P>,
         rows: Range<usize>,
         fanout: usize,
@@ -326,23 +357,25 @@ impl<P: Spec> Spans<P> {
             self.fixed = true;
             self.sizes = self.sizes.filed(size_of::<Candidate<P::St>>(), budget);
             self.target = self.sizes.successors;
-            self.claims = SpanClaims::new(self.sizes.claims, on.visited.wide())?;
+            self.claims = Some(SpanClaims::new(self.sizes.claims, self.wide)?);
         }
         let work = rows.len().saturating_mul(fanout);
-        let alone = work <= self.sizes.small || (self.workers.len() == 1 && on.visited.is_bitmap());
+        let alone = work <= self.sizes.small || (self.max_workers == 1 && on.visited.is_bitmap());
         if alone && on.live.is_none() && on.visited.enters() {
             return self.direct.settle(pool, on.states, on.visited, on.lineage, rows, checks);
         }
         let most = (self.target / fanout.max(1)).clamp(1, MAX_ROWS - 1);
         let rows = rows.start..rows.end.min(rows.start + most);
+        let span_work = rows.len().saturating_mul(fanout.max(1));
         let workers = work.div_ceil(self.sizes.small.max(1));
-        self.span(pool, workers, on, rows, checks)
+        self.span(pool, workers, span_work, on, rows, checks)
     }
 
     fn span(
         &mut self,
-        pool: &mut Pool<'_>,
+        pool: &mut Pool<'_, '_>,
         most: usize,
+        span_work: usize,
         on: Progress<'_, P>,
         rows: Range<usize>,
         checks: Checks,
@@ -362,6 +395,8 @@ impl<P: Spec> Spans<P> {
             pieces.push(at..end);
             at = end;
         }
+        self.prepare_span(most.min(pieces.len()), span_work)?;
+        let claims = self.claims.as_ref().expect("claims prepared above");
         let cut = Apart(AtomicU32::new(NONE));
         let parents = match states.packed() {
             Some(packed) => Parents::Packed(packed),
@@ -371,7 +406,7 @@ impl<P: Spec> Spans<P> {
                 Parents::Loaded(rows.start, loaded)
             }
         };
-        let shared = Shared::<P> { parents, visited, claims: &self.claims, checks, live: live.is_some(), cut: &cut };
+        let shared = Shared::<P> { parents, visited, claims, checks, live: live.is_some(), cut: &cut };
         self.generate(pool, most, &shared, &pieces);
         if visited.files() {
             self.resolve(pool, most, &shared);
@@ -391,7 +426,11 @@ impl<P: Spec> Spans<P> {
             found.push(std::mem::take(&mut worker.found));
         }
         made.sort_unstable_by_key(|(_, piece)| piece.index);
-        self.target = if full { (self.target / 2).max(1) } else { self.target.saturating_mul(2).min(self.sizes.successors) };
+        let cur_claims = claims.slots();
+        let grow_claims = full && !self.fixed && cur_claims < self.sizes.claims;
+        if !grow_claims {
+            self.target = if full { (self.target / 2).max(1) } else { self.target.saturating_mul(2).min(self.sizes.successors) };
+        }
 
         let claimed: u64 = found.iter().map(|found| found.len() as u64).sum();
         let mut room = visited.room(states.len());
@@ -400,7 +439,7 @@ impl<P: Spec> Spans<P> {
             room.states = room.states.min(u64::from(u32::MAX).saturating_sub(states.len() as u64));
         }
         let won = if !checks.plain || live.is_some() || visited.numbers() || claimed > room.states || room.row != u64::MAX {
-            let (claims, recorded) = (&self.claims, live.is_some());
+            let recorded = live.is_some();
             let won = pool.map(most, made.len(), &|_, i| {
                 let (owner, piece) = &made[i];
                 Self::confirm(claims, &found[*owner][piece.found.clone()], checks, recorded, &cut.0)
@@ -415,7 +454,7 @@ impl<P: Spec> Spans<P> {
         let mut end = if cut.0.load(Ordering::Relaxed) == NONE { End::Clean } else { End::Suspect };
         if let Some((recorder, roots)) = live
             && let Some(won) = &won
-            && let Some((row, step)) = self.record((recorder, roots), &Expanded { made: &made, found: &found, won }, rows.start, states.len() as u32, limit)
+            && let Some((row, step)) = self.record((recorder, roots), claims, &Expanded { made: &made, found: &found, won }, rows.start, states.len() as u32, limit)
         {
             (limit, end) = (row, End::Stepped(step));
         }
@@ -436,7 +475,6 @@ impl<P: Spec> Spans<P> {
             }
             None if limit == 0 || !visited.needs_reserve(claimed) => (0, vec![0; made.len()]),
             None => {
-                let claims = &self.claims;
                 let per_piece = pool.map(most, made.len(), &|_, i| {
                     let (owner, piece) = &made[i];
                     found[*owner][piece.found.clone()]
@@ -457,9 +495,9 @@ impl<P: Spec> Spans<P> {
             }
         };
         if to_insert > 0 {
-            visited.reserve::<P>(Some(pool), to_insert)?;
+            visited.reserve(Some(pool), to_insert)?;
         }
-        let commit = Commit { claims: &self.claims, visited, files: visited.files(), start: rows.start, limit };
+        let commit = Commit { claims, visited, files: visited.files(), start: rows.start, limit };
         let kept: Vec<OnceLock<Kept>> = made.iter().map(|_| OnceLock::new()).collect();
         let taken: Vec<AtomicBool> = made.iter().map(|_| AtomicBool::new(false)).collect();
         let workers = &self.workers;
@@ -507,12 +545,16 @@ impl<P: Spec> Spans<P> {
             found.clear();
             worker.found = found;
             for slot in worker.known.drain(..) {
-                self.claims.clear(slot);
+                claims.clear(slot);
             }
             worker.rows.clear();
             worker.sources.clear();
             worker.edges.clear();
             worker.steps.clear();
+        }
+        if grow_claims {
+            let next_slots = cur_claims.saturating_mul(2).min(self.sizes.claims);
+            self.claims = Some(SpanClaims::new(next_slots, self.wide)?);
         }
         states.append(blocks)?;
         visited.added(counts.inserted);
@@ -529,7 +571,7 @@ impl<P: Spec> Spans<P> {
     }
 
     /// Expands `pieces`, consecutive rows, claiming each new state at its place
-    fn generate(&self, pool: &mut Pool<'_>, most: usize, shared: &Shared<'_, P>, pieces: &[Range<usize>]) {
+    fn generate(&self, pool: &mut Pool<'_, '_>, most: usize, shared: &Shared<'_, P>, pieces: &[Range<usize>]) {
         let (cut, start) = (&shared.cut.0, pieces.first().map_or(0, |ids| ids.start));
         let next = Apart(AtomicUsize::new(0));
         let workers = &self.workers;
@@ -539,7 +581,13 @@ impl<P: Spec> Spans<P> {
                 let index = next.0.fetch_add(1, Ordering::Relaxed);
                 let Some(ids) = pieces.get(index) else { return };
                 if turn == 0 {
-                    worker.recent.fill(Fp128 { lo: 0, hi: 0 });
+                    if !shared.live {
+                        if worker.recent.is_empty() {
+                            worker.recent = vec![Fp128 { lo: 0, hi: 0 }; RECENT].into();
+                        } else {
+                            worker.recent.fill(Fp128 { lo: 0, hi: 0 });
+                        }
+                    }
                     worker.suspect = NONE;
                 }
                 let first = (ids.start - start) as u32;
@@ -558,7 +606,7 @@ impl<P: Spec> Spans<P> {
     /// Looks up the keys the span claimed in a store of files, whose blocks a worker reads once
     /// for all it found there. The claim of a known key then names its discovery and no
     /// candidate
-    fn resolve(&self, pool: &mut Pool<'_>, most: usize, shared: &Shared<'_, P>) {
+    fn resolve(&self, pool: &mut Pool<'_, '_>, most: usize, shared: &Shared<'_, P>) {
         let workers = &self.workers;
         // a worker's own list may be long and another's empty, so none is tied to its thread
         let _ = pool.map(most, workers.len(), &|_, i| {
@@ -600,6 +648,7 @@ impl<P: Spec> Spans<P> {
     fn record(
         &self,
         (recorder, roots): (&mut Recorder<P>, u64),
+        claims: &SpanClaims,
         expanded: &Expanded<'_, P::St>,
         start: usize,
         mut next: u32,
@@ -622,14 +671,14 @@ impl<P: Spec> Spans<P> {
                         let c = &found[c as usize];
                         // a raised atom of a later state waits for TLC's step on the state that found it
                         recorder.admit_with(&c.state, false, &won.atoms, n)?;
-                        self.claims.number(c.slot, u64::from(next));
+                        claims.number(c.slot, u64::from(next));
                         next += 1;
                     }
                     kept.clear();
                     for edge in &worker.edges[piece.edges + counts[0].kept as usize..piece.edges + counts[1].kept as usize] {
                         let id = match edge.to {
                             To::Known(id) => u32::try_from(id)?,
-                            To::Claimed(slot) => self.claims.numbered(slot).ok_or_else(|| eyre!("checker error: a step to a state with no number"))?,
+                            To::Claimed(slot) => claims.numbered(slot).ok_or_else(|| eyre!("checker error: a step to a state with no number"))?,
                             To::Lost => return Err(eyre!("checker error: a step to a state that was never claimed")),
                         };
                         recorder.alias(id, &edge.state)?;
@@ -711,7 +760,7 @@ impl Commit<'_> {
         };
         let expect = |ahead: &Candidate<P::St>| {
             self.claims.expect_slot(ahead.slot);
-            self.visited.expect::<P>(ahead.key);
+            self.visited.expect(ahead.key);
         };
         let mut in_block = 0usize;
         let mut keep = |c: &Candidate<P::St>| {
@@ -721,7 +770,7 @@ impl Commit<'_> {
             }
             if self.files {
                 kept.filed.push((c.key, next));
-            } else if let Err(full) = self.visited.insert::<P>(c.key, next) {
+            } else if let Err(full) = self.visited.insert(c.key, next) {
                 kept.full.get_or_insert(full);
                 kept.missed.push((c.key, next));
             }
@@ -852,7 +901,7 @@ impl<P: Spec> Worker<P> {
             }
         }
         let keys = if filed { &[][..] } else { &batch.keys[..] };
-        shared.visited.look::<P>(keys, &mut self.scratch, |i, known| {
+        shared.visited.look(keys, &mut self.scratch, |i, known| {
             if shared.live {
                 let to = match known {
                     Some(Some(id)) => To::Known(id),
@@ -937,7 +986,7 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
             }
             *recent = key;
         }
-        self.shared.visited.expect::<P>(key);
+        self.shared.visited.expect(key);
         self.worker.batch.keys.push(key);
         self.worker.batch.states.push((at, *s));
         if self.worker.batch.keys.len() == BATCH

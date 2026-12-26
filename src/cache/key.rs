@@ -1,6 +1,10 @@
 use color_eyre::eyre::{Result, eyre};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
 use warpspec_interp::{CompilerInput, Options, PackedModel};
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -78,11 +82,12 @@ impl Sources {
         }
         field(&mut hash, fs::read(spec)?);
         field(&mut hash, fs::read(cfg)?);
-        // a compiled model only observes `tlc_workers()`, so automatic core count must not fork
-        // cache keys between `warpspec gen`, default `check`, and `--threads 1`
+        // a compiled model never reads `workers` directly; any startup use of
+        // `TLCGet("config").worker` is already reflected in `input.startup`, so `--threads`
+        // does not fork cache keys between runs with identical startup state
         let mut key_opts = opts.clone();
-        key_opts.workers = opts.tlc_workers();
-        key_opts.worker_choice = warpspec_interp::WorkerChoice::Requested;
+        key_opts.workers = 1;
+        key_opts.worker_choice = warpspec_interp::WorkerChoice::Automatic;
         field(&mut hash, format!("{key_opts:?}"));
         Ok(Self(hash))
     }
@@ -108,9 +113,41 @@ impl Sources {
         flags: CompileOptions,
     ) -> Result<Key> {
         let mut hash = self.0.clone();
+        // `feed_compiler_input` hashes `format!("{config:?}")` with an 8-byte little-endian
+        // length prefix, including `workers` which codegen never reads; normalize `workers` to 1
+        // so `--threads 1` and `--threads N` share warm cache entries whenever startup produced
+        // identical values
+        let raw_config = format!("{:?}", input.config);
+        let raw_config_len = (raw_config.len() as u64).to_le_bytes();
+        let mut normalized_config = input.config.clone();
+        normalized_config.workers = 1;
+        let norm_config = format!("{normalized_config:?}");
+        let norm_config_len = (norm_config.len() as u64).to_le_bytes();
+        let mut pending_len: Option<[u8; 8]> = None;
+        let mut normalized_count = 0usize;
         warpspec_gen::pipeline::types::feed_compiler_input(input, &mut |bytes| {
-            hash.update(bytes);
+            if let Some(len_bytes) = pending_len.take() {
+                if bytes == raw_config.as_bytes() {
+                    hash.update(norm_config_len);
+                    hash.update(norm_config.as_bytes());
+                    normalized_count += 1;
+                    return;
+                }
+                hash.update(len_bytes);
+            }
+            if bytes == raw_config_len {
+                pending_len = Some(raw_config_len);
+            } else {
+                hash.update(bytes);
+            }
         });
+        if let Some(len_bytes) = pending_len {
+            hash.update(len_bytes);
+        }
+        debug_assert_eq!(
+            normalized_count, 1,
+            "expected feed_compiler_input to emit CheckerOptions once"
+        );
         // compile-budget ceilings only decide whether lowering stops and never alter the
         // compiled model, so `warpspec gen` and `warpspec check` share the same `.wscode` key
         let key_flags = CompileOptions {
@@ -125,6 +162,97 @@ impl Sources {
         field(&mut hash, warpspec_cranelift::target_id()?);
         Ok(finish(hash, CODE_BUILD))
     }
+}
+
+/// Non-root files and shadow checks captured on a cold run so a warm hit can verify every
+/// reached module on disk with plain file reads instead of reparsing and type-checking the spec
+pub(crate) struct SourceManifest {
+    pub(crate) modules: Vec<(PathBuf, [u8; 32])>,
+    pub(crate) absent_shadows: Vec<PathBuf>,
+    pub(crate) mentions_tlc_get: bool,
+}
+
+/// Lightweight pre-startup cache key hashed from `spec` and `cfg` bytes and normalized options
+/// without invoking `warpspec-syntax` or `warpspec-interp`
+pub(crate) fn pre_startup_key(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    flags: CompileOptions,
+) -> Result<Key> {
+    if !is_rereadable(spec) || !is_rereadable(cfg) {
+        return Err(eyre!("source path is not a rereadable regular file"));
+    }
+    let mut hash = Sha256::new();
+    field(&mut hash, b"warpspec-pre-startup-v1");
+    field(&mut hash, spec.as_os_str().as_encoded_bytes());
+    field(&mut hash, fs::read(spec)?);
+    field(&mut hash, cfg.as_os_str().as_encoded_bytes());
+    field(&mut hash, fs::read(cfg)?);
+    let mut key_opts = opts.clone();
+    key_opts.workers = 1;
+    key_opts.worker_choice = warpspec_interp::WorkerChoice::Automatic;
+    field(&mut hash, format!("{key_opts:?}"));
+    let key_flags = CompileOptions {
+        max_code_bytes: None,
+        max_temps: None,
+        ..flags
+    };
+    field(&mut hash, format!("{key_flags:?}"));
+    field(&mut hash, crate::runner::runtime::Tree::hash());
+    field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
+    field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
+    field(
+        &mut hash,
+        warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes(),
+    );
+    field(&mut hash, warpspec_cranelift::target_id()?);
+    Ok(finish(hash, CODE_BUILD))
+}
+
+/// Collects the on-disk reached modules and built-in shadow paths for a cold run
+pub(crate) fn source_manifest(spec: &Path, opts: &Options) -> Result<SourceManifest> {
+    let checked = check_file(spec, &library(opts));
+    let mut search_dirs = Vec::new();
+    search_dirs.extend(opts.lib_first.iter().cloned());
+    if let Some(parent) = spec.parent() {
+        search_dirs.push(if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        });
+    }
+    search_dirs.extend(opts.libs.iter().cloned());
+
+    let mut modules = Vec::new();
+    let mut seen_modules = BTreeSet::new();
+    let mut absent_shadows = BTreeSet::new();
+    let mut mentions_tlc_get = false;
+    for source in checked.sources() {
+        if let Some(path) = &source.path {
+            if source.text.contains("TLCGet") {
+                mentions_tlc_get = true;
+            }
+            if path != spec && seen_modules.insert(path.clone()) {
+                let bytes = fs::read(path)?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                modules.push((path.clone(), digest));
+            }
+        } else {
+            if source.name.as_ref() != "TLC" && source.text.contains("TLCGet") {
+                mentions_tlc_get = true;
+            }
+            let file_name = format!("{}.tla", source.name);
+            for dir in &search_dirs {
+                absent_shadows.insert(dir.join(&file_name));
+            }
+        }
+    }
+    Ok(SourceManifest {
+        modules,
+        absent_shadows: absent_shadows.into_iter().collect(),
+        mentions_tlc_get,
+    })
 }
 
 /// Binds a pre-compile cache key to `package` so cached rustc runners stay cryptographically
@@ -248,6 +376,74 @@ mod tests {
         assert!(Sources::read(&tla, Path::new("/dev/null"), &Options::default()).is_ok());
         assert!(
             Sources::read_rereadable(&tla, Path::new("/dev/null"), &Options::default()).is_err()
+        );
+    }
+
+    #[test]
+    fn input_key_shares_across_thread_counts_unless_startup_observes_workers() {
+        let keys_for = |body: &str, worker_counts: &[u32]| {
+            let dir = tempfile::tempdir().unwrap();
+            let tla = dir.path().join("M.tla");
+            let cfg = dir.path().join("M.cfg");
+            fs::write(&tla, body).unwrap();
+            fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+            worker_counts
+                .iter()
+                .map(|&workers| {
+                    let options = Options {
+                        workers,
+                        worker_choice: warpspec_interp::WorkerChoice::Requested,
+                        ..Options::default()
+                    };
+                    let sources = Sources::read_rereadable(&tla, &cfg, &options).unwrap();
+                    let effects = crate::dispatch::CheckEffects::new().unwrap();
+                    startup(
+                        &tla,
+                        &cfg,
+                        RunConfig {
+                            grant: effects.grant(),
+                            limits: Default::default(),
+                            options,
+                        },
+                        |outcome| {
+                            let StartupOutcome::Ready(ready) = outcome else {
+                                panic!("expected search");
+                            };
+                            let snap = ready.snapshot().unwrap().clone();
+                            let input = snap
+                                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                                    EffectGrant::Denied,
+                                )))
+                                .unwrap();
+                            Ok(sources
+                                .input_key(&input, CompileOptions::default())
+                                .unwrap())
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let plain = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
+        let plain_keys = keys_for(plain, &[1, 8, 16]);
+        assert_eq!(
+            plain_keys[0].bytes(),
+            plain_keys[1].bytes(),
+            "specs whose startup does not observe worker count must share pre-compile cache keys"
+        );
+        assert_eq!(
+            plain_keys[0].bytes(),
+            plain_keys[2].bytes(),
+            "multi-digit worker counts must normalize identically to single-digit counts"
+        );
+
+        let reads_worker = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME TLCSet(1, TLCGet(\"config\").worker)\nInit == x = TLCGet(1)\nNext == x' = x\n====\n";
+        let worker_keys = keys_for(reads_worker, &[1, 8]);
+        assert_ne!(
+            worker_keys[0].bytes(),
+            worker_keys[1].bytes(),
+            "specs that observe TLCGet(\"config\").worker at startup must keep distinct cache keys"
         );
     }
 }

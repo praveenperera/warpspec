@@ -244,6 +244,7 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
                 startup_prints = ready.startup_prints().into_values();
                 let engines = Engines {
                     cache: None,
+                    effects: None,
                     tier0: &mut race,
                     compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
@@ -372,6 +373,7 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
                 };
                 let engines = Engines {
                     cache: store.as_ref(),
+                    effects: None,
                     tier0: &mut race,
                     compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
@@ -487,6 +489,7 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
                 };
                 let engines = Engines {
                     cache: store.as_ref(),
+                    effects: None,
                     tier0: &mut race,
                     compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
@@ -678,6 +681,7 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
                 };
                 let engines = Engines {
                     cache: store.as_ref(),
+                    effects: None,
                     tier0: &mut race,
                     compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,

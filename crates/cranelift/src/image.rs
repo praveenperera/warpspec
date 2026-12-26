@@ -722,14 +722,18 @@ fn make_host_isa() -> Result<Arc<dyn TargetIsa>, Error> {
 /// The code generation target an image is compiled for: the triple, the CPU features the ISA
 /// uses and every Cranelift setting, so an image is only ever loaded where it was built for
 pub fn target_id() -> Result<String, Error> {
-    let isa = host_isa()?;
-    let features: Vec<String> = isa.isa_flags().iter().map(|v| v.to_string()).collect();
-    Ok(format!(
-        "{} [{}] [{}]",
-        isa.triple(),
-        features.join(" "),
-        isa.flags()
-    ))
+    static ID: OnceLock<Result<String, Error>> = OnceLock::new();
+    ID.get_or_init(|| {
+        let isa = host_isa()?;
+        let features: Vec<String> = isa.isa_flags().iter().map(|v| v.to_string()).collect();
+        Ok(format!(
+            "{} [{}] [{}]",
+            isa.triple(),
+            features.join(" "),
+            isa.flags()
+        ))
+    })
+    .clone()
 }
 
 pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {

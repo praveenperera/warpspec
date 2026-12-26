@@ -90,6 +90,11 @@ impl SpanClaims {
         Ok(Self { words, slots, wide })
     }
 
+    /// Number of slots in this claims table
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots
+    }
+
     #[inline(always)]
     fn start(&self, key: Fp128) -> u32 {
         (((key.lo >> 32) * u64::from(self.slots)) >> 32) as u32

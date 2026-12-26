@@ -38,6 +38,7 @@ mod build;
 mod effects;
 mod gpu_report;
 mod simulate;
+mod warm;
 pub(crate) use effects::CheckEffects;
 
 enum Refusal {
@@ -375,6 +376,14 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     if plan.depth.is_some() {
         r.options.workers = 1;
     }
+    let effects = match CheckEffects::new() {
+        Ok(owner) => owner,
+        Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
+    };
+    output = match warm::try_run(&r, &plan, &pinned, output, &effects) {
+        warm::WarmRun::Done(code) => return code,
+        warm::WarmRun::Fallthrough(output) => *output,
+    };
     // snapshot the pre-startup source digest at most once and share it between the cache and
     // tier 0's probe; paths that neither probe nor key cached code skip parsing sources up front
     let cache_wants_digest = crate::cache::Store::wants_digest(&r);
@@ -393,11 +402,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         &pinned,
     ) {
         Ok(cache) => cache,
-        Err(e) => return output.stop(Stop::Fault(e.to_string())),
-    };
-    let effects = match CheckEffects::new() {
-        Ok(owner) => owner,
-        Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
+        Err(e) => return output.stop(Stop::Fault(format!("{e}"))),
     };
     if matches!(r.mode, Mode::Walk(_)) {
         return simulate::check(
@@ -483,6 +488,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 .flatten();
                 let engines = Engines {
                     cache: cache.as_ref(),
+                    effects: Some(&effects),
                     tier0: &mut race,
                     compile_deadline,
                     cpu_key: CacheKey::Uncomputed,
@@ -540,6 +546,7 @@ pub(crate) enum CacheKey<'a> {
 /// compile-time deadline across GPU and CPU compilation, and any precomputed CPU cache key
 pub(crate) struct Engines<'a> {
     pub(crate) cache: Option<&'a crate::cache::Store>,
+    pub(crate) effects: Option<&'a CheckEffects>,
     pub(crate) tier0: &'a mut tier0::Race,
     pub(crate) compile_deadline: Option<Instant>,
     pub(crate) cpu_key: CacheKey<'a>,
@@ -814,6 +821,13 @@ impl ExecModel {
         }
     }
 
+    fn has_runtime(&self) -> bool {
+        match self {
+            Self::Compiled(p) => p.lir().is_none_or(|m| m.meta.runtime),
+            Self::Cached(c) => c.meta.runtime.is_some(),
+        }
+    }
+
     fn has_unsupported_init(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_some_and(|m| {
@@ -835,6 +849,55 @@ impl ExecModel {
             Self::Cached(c) => c.install_arena(bytes),
         }
     }
+}
+
+/// Builds a [`Prepared::Jit`] from a validated warm-cached model and its `.wscode` artifact,
+/// deferring `pipeline::compile` until a trace walk, overflow diagnostic, or pruned decoder needs
+/// the verified LIR module
+fn prepare_cached_jit(
+    cached: &crate::cache::CachedModel,
+    artifact: warpspec_cranelift::wscode::Artifact,
+    code: crate::cache::CodeUse,
+    request: &ClaimRequest,
+    snap: &std::sync::Arc<warpspec_interp::StartupSnapshot>,
+    opts: CompileOptions,
+) -> Result<Prepared, Run> {
+    let lazy_snap = snap.clone();
+    let expected_digest = cached.module_digest.clone();
+    #[cfg(test)]
+    let lazy_counter = test_support::current_counter();
+    let lazy_module = move || {
+        #[cfg(test)]
+        test_support::record(&lazy_counter);
+        let input = lazy_snap
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                EffectGrant::Denied,
+            )))
+            .map_err(|e| e.to_string())?;
+        let package = pipeline::compile(&input, opts).map_err(|e| format!("{e:?}"))?;
+        let module = package
+            .lir()
+            .cloned()
+            .ok_or_else(|| "lazy trace compilation produced a probe module".to_owned())?;
+        let digest = warpspec_lir::wire::module_digest(module.module())?;
+        if digest != expected_digest {
+            return Err("lazy trace compilation produced a different module digest".into());
+        }
+        Ok(module)
+    };
+    let jit_inputs = crate::runner::jit::CachedInputs {
+        name: cached.name(),
+        startup_id: cached.startup().id,
+        artifact_id: cached.artifact_id(),
+        meta: &cached.meta,
+        layout: &cached.layout,
+        intern: cached.intern.as_ref(),
+        init_stop: cached.init_stop.as_ref(),
+        unkeyed_init: &cached.unkeyed_init,
+        checks_liveness: cached.checks_liveness,
+    };
+    let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;
+    Ok(Prepared::Jit(Box::new(jit), Some(code)))
 }
 
 impl PackedModel for ExecModel {
@@ -895,6 +958,7 @@ fn execute(
 ) -> Result<report::Completion, Stop> {
     let Engines {
         cache,
+        effects,
         tier0,
         compile_deadline,
         cpu_key,
@@ -956,6 +1020,9 @@ fn execute(
         }
         CacheKey::Uncomputed => None,
     };
+    let warm_code_key = matches!(engine, Engine::Jit)
+        .then(|| cache_key.as_ref().map(|k| k.key().clone()))
+        .flatten();
     #[cfg(test)]
     let compile_counter = test_support::current_counter();
     let warm_lookup = if matches!(engine, Engine::Jit) {
@@ -1097,48 +1164,12 @@ fn execute(
     };
     let (prepared, keyed) = match (&exec_model, warm_cached) {
         (ExecModel::Cached(cached), Some((artifact, code))) => {
-            let lazy_snap = snap.clone();
-            let expected_digest = cached.module_digest.clone();
-            #[cfg(test)]
-            let lazy_counter = compile_counter.clone();
-            let lazy_module = move || {
-                #[cfg(test)]
-                test_support::record(&lazy_counter);
-                let input = lazy_snap
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Denied,
-                    )))
-                    .map_err(|e| e.to_string())?;
-                let package = pipeline::compile(&input, opts).map_err(|e| format!("{e:?}"))?;
-                let module = package
-                    .lir()
-                    .cloned()
-                    .ok_or_else(|| "lazy trace compilation produced a probe module".to_owned())?;
-                let digest = warpspec_lir::wire::module_digest(module.module())?;
-                if digest != expected_digest {
-                    return Err("lazy trace compilation produced a different module digest".into());
-                }
-                Ok(module)
-            };
-            let jit_inputs = crate::runner::jit::CachedInputs {
-                name: cached.name(),
-                startup_id: cached.startup().id,
-                artifact_id: cached.artifact_id(),
-                meta: &cached.meta,
-                layout: &cached.layout,
-                intern: cached.intern.as_ref(),
-                init_stop: cached.init_stop.as_ref(),
-                unkeyed_init: &cached.unkeyed_init,
-                checks_liveness: cached.checks_liveness,
-            };
-            let jit = match JitRun::from_cached(jit_inputs, artifact, &request, lazy_module)
-                .map_err(Run::from)
-            {
-                Ok(jit) => jit,
+            let prepared = match prepare_cached_jit(cached, artifact, code, &request, &snap, opts) {
+                Ok(prepared) => prepared,
                 Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
                 Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
             };
-            (Prepared::Jit(Box::new(jit), Some(code)), None)
+            (prepared, None)
         }
         (ExecModel::Compiled(package), None) => {
             let keyed = cache_key.and_then(|key| key.bind(&input, package));
@@ -1287,11 +1318,72 @@ fn execute(
             )));
         }
     };
+    let warm_meta = (matches!(engine, Engine::Jit)
+        && matches!(request.search, warpspec_abi::wire::claim::Search::Bfs)
+        && output.tlc.is_none()
+        && plan.graph.is_none()
+        && !plan.storage.checkpoint.active()
+        && !input.startup.had_effects
+        && input.output.prints.is_empty()
+        && input.plan.alias.is_none()
+        && input.plan.postconditions.is_empty()
+        && !exec_model.has_runtime()
+        && ready.prove_unused::<warpspec_interp::Registers>().is_some()
+        && ready
+            .prove_unused::<warpspec_interp::SeenStates>()
+            .is_some()
+        && matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Finished { .. })))
+    .then(|| {
+        let code_key = warm_code_key.as_ref()?;
+        let messages = ready.startup_messages();
+        let init_generated = match claim.outcome() {
+            SearchExit::Bfs(BfsExit::Finished { totals, .. }) => totals.initial,
+            _ => return None,
+        };
+        Some((
+            code_key.clone(),
+            crate::cache::WarmStartupMeta {
+                code_key: code_key.to_string(),
+                name: input.identity.name.clone(),
+                modules: Vec::new(),
+                absent_shadows: Vec::new(),
+                message_modules: messages.modules,
+                constant_invariants: messages.constant_invariants,
+                state_properties: messages.state_properties,
+                temporal: messages.temporal,
+                notes: input.output.notes.clone(),
+                under_symmetry: input.under_symmetry.map(|u| u.tableau.clone()),
+                bounded_by_slots: ready.bounded_by_slots(),
+                deadlock: request.deadlock,
+                liveness: request.liveness,
+                walk_actions: None,
+                init_generated,
+            },
+        ))
+    })
+    .flatten();
     let bound = ready.bind_packed_claim(&bound, &exec_model, claim, registers, seen)?;
     let (run, verified) = ready.accept_claim(bound)?;
     output.index = index;
     output.liveness = liveness;
-    Ok(report::Completion::finished(run.finish(verified)?))
+    let finished = run.finish(verified)?;
+    if matches!(finished.report.verdict, warpspec_interp::Verdict::Passed)
+        && effects.is_some_and(CheckEffects::is_unclaimed)
+        && finished.report.possible.is_none()
+        && finished.report.finalized.is_none()
+        && finished.report.dump.is_none()
+        && finished.report.coverage.is_none()
+        && finished.report.prints.is_empty()
+        && finished.report.regs.is_empty()
+        && !finished.report.changed_world
+        && finished.report.trace.is_none()
+        && finished.report.init_diagnostic.is_none()
+        && finished.report.messages.evaluation.is_none()
+        && let (Some(store), Some((code_key, meta))) = (cache, warm_meta)
+    {
+        store.write_warm_startup(opts, &code_key, meta);
+    }
+    Ok(report::Completion::finished(finished))
 }
 
 /// Why a compiled runner gave no exit
@@ -1351,12 +1443,44 @@ fn prepare(
     keyed: Option<&crate::cache::Keyed<'_>>,
     output: &mut report::Output,
 ) -> Result<Prepared, Run> {
+    prepare_inner(engine, package, request, warm, keyed, false, output)
+}
+
+/// As [`prepare`], compiling and caching trace walks alongside the JIT image for simulation
+/// walks that run `TraceWalk::Ordered`
+fn prepare_with_traced(
+    engine: Engine,
+    package: &CompiledPackage,
+    request: &ClaimRequest,
+    warm: Option<CachedImage>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
+    output: &mut report::Output,
+) -> Result<Prepared, Run> {
+    prepare_inner(engine, package, request, warm, keyed, true, output)
+}
+
+fn prepare_inner(
+    engine: Engine,
+    package: &CompiledPackage,
+    request: &ClaimRequest,
+    warm: Option<CachedImage>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
+    include_traced: bool,
+    output: &mut report::Output,
+) -> Result<Prepared, Run> {
     let building = Instant::now();
     match engine {
         Engine::Jit => {
             let mut used = None;
             let image = || {
-                let (artifact, code) = warm.or_else(|| keyed?.image())?;
+                let (artifact, code) = warm.or_else(|| {
+                    let keyed = keyed?;
+                    if include_traced {
+                        keyed.image_with_traced()
+                    } else {
+                        keyed.image()
+                    }
+                })?;
                 used = Some(code);
                 Some(artifact)
             };

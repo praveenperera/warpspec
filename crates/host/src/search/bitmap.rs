@@ -210,7 +210,7 @@ fn expand_slice<P: Spec>(
 /// ordered search.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run<P: Spec>(
-    pool: &mut Pool<'_>,
+    pool: &mut Pool<'_, '_>,
     bitmap: &AtomicBitmap,
     prefix: InitPrefix,
     mut level: BfsFrontier,

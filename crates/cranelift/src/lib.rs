@@ -72,7 +72,7 @@ pub use live::{
     LiveAtomFaultFn, LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn,
     LiveTableauFn,
 };
-pub use traced::{FirstFailure, TracedModel};
+pub use traced::{FirstFailure, TracedImage, TracedModel};
 
 /// The addresses of the checker's runtime functions, in [`HostFn::ALL`]'s order, which compiled
 /// code calls
@@ -1047,6 +1047,8 @@ impl CompiledProbe {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ImageParts {
     pub image: Image,
+    /// Optional compiled trace walks persisted alongside verdict models that run ordered walks
+    pub traced: Option<TracedImage>,
     pub meta: Meta,
     /// Whether the image has `invariant_failed`
     pub one_by_one: bool,
@@ -1083,6 +1085,7 @@ impl ImageParts {
         let m = &optimized;
         Ok(ImageParts {
             image: Image::compile(m, &exports, runtime)?,
+            traced: None,
             meta: m.meta.clone(),
             one_by_one,
             intern: m.intern.clone(),
@@ -1156,6 +1159,26 @@ impl ModelImage {
         Ok(ModelImage {
             parts: ImageParts::compile(m, runtime)?,
         })
+    }
+
+    /// As [`Self::compile`], also compiling the model's trace walks when the module defines slot
+    /// functions so warm runs that use ordered walks skip recompilation
+    pub fn compile_with_traced(m: &VerifiedModule, runtime: bool) -> Result<Self, Error> {
+        let mut parts = ImageParts::compile(m, runtime)?;
+        if m.shape().is_some() {
+            parts.traced = Some(TracedImage::compile(m, runtime)?);
+        }
+        Ok(ModelImage { parts })
+    }
+
+    /// Whether this image carries precompiled trace walks
+    pub fn has_traced(&self) -> bool {
+        self.parts.traced.is_some()
+    }
+
+    /// Maps this image's precompiled trace walks executable against `hosts`, if present
+    pub fn load_traced_in(&self, hosts: &Hosts) -> Option<Result<TracedModel, Error>> {
+        self.parts.traced.as_ref().map(|t| t.load_in(hosts))
     }
 
     /// What a load of the image calls: `runtime`, and a new arena seeded as the model seeds

@@ -28,6 +28,8 @@ pub(crate) struct Entry {
     pub key: Option<Key>,
     /// Key of warm JIT metadata paired with a `.wscode` image under `v1/meta`
     pub meta_key: Option<Key>,
+    /// Key of the `.wscode` image paired with a pre-startup warm entry under `v1/warm`
+    pub warm_key: Option<Key>,
 }
 
 fn owned_jit_meta(dir: &CacheDir, name: &str) -> Option<Key> {
@@ -42,6 +44,22 @@ fn owned_jit_meta(dir: &CacheDir, name: &str) -> Option<Key> {
         .is_ok()
         && head == super::META_MAGIC;
     valid.then_some(key)
+}
+
+fn owned_warm_startup(dir: &CacheDir, name: &str) -> Option<Key> {
+    name.strip_suffix(".wswarm").and_then(Key::parse)?;
+    let mut head = Vec::new();
+    dir.open_regular(name)
+        .and_then(|file| {
+            file.take(super::WARM_HEADER_LEN as u64)
+                .read_to_end(&mut head)
+        })
+        .ok()?;
+    if head.len() < super::WARM_HEADER_LEN || &head[..8] != super::WARM_MAGIC {
+        return None;
+    }
+    let code_hex = std::str::from_utf8(&head[72..136]).ok()?;
+    Key::parse(code_hex)
 }
 
 fn owned_kernel(dir: &CacheDir, name: &str) -> bool {
@@ -166,6 +184,7 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                     used,
                     key,
                     meta_key: None,
+                    warm_key: None,
                 });
             }
         }
@@ -201,6 +220,7 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                     used,
                     key: None,
                     meta_key: None,
+                    warm_key: None,
                 });
             }
         }
@@ -232,6 +252,38 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
                 used,
                 key: None,
                 meta_key: Some(meta_key),
+                warm_key: None,
+            });
+        }
+    }
+    let warm_dir = CacheDir::under(root, "v1/warm");
+    if matches!(
+        probe_real_dir_under(root, warm_dir.rel())?,
+        ExistingDir::Real
+    ) {
+        for item in fs::read_dir(warm_dir.path())? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            let Some(warm_key) = item
+                .file_name()
+                .to_str()
+                .and_then(|name| owned_warm_startup(&warm_dir, name))
+            else {
+                continue;
+            };
+            let path = item.path();
+            let (size, used) = measure(&path)?;
+            entries.push(Entry {
+                path,
+                area: Area::Code,
+                old: false,
+                size,
+                used,
+                key: None,
+                meta_key: None,
+                warm_key: Some(warm_key),
             });
         }
     }
@@ -251,30 +303,37 @@ pub(crate) fn trim(mut entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Resu
         .filter_map(|e| e.key.as_ref().map(|k| (k.to_string(), e.used)))
         .collect();
     // two-tier eviction order:
-    // - tier 0: orphaned `.wsmeta` files (no matching live `.wscode`), oldest first
-    // - tier 1: all live entries in LRU order, keying each live `.wsmeta` at
-    //   `min(meta.used, paired_code.used)` right before its own `.wscode` so tight budgets
-    //   between `S` and `S + M` drop optional `.wsmeta` before `.wscode` while stale older
-    //   models and runners are always evicted ahead of fresh `.wsmeta`
+    // - tier 0: orphaned `.wswarm`/`.wsmeta` files (no matching live `.wscode`), oldest first
+    // - tier 1: all live entries in LRU order, keying each live `.wswarm` (rank 0) and `.wsmeta`
+    //   (rank 1) at `min(used, paired_code.used)` right before its own `.wscode` (rank 2) so
+    //   tight budgets drop optional `.wswarm` and `.wsmeta` before `.wscode` while stale older
+    //   models and runners are always evicted ahead of fresh `.wscode`/`.wsmeta`/`.wswarm`
     let sort_key = |e: &Entry| -> (u8, SystemTime, u8) {
-        match &e.meta_key {
-            Some(k) => match live_code_used.get(&k.to_string()) {
+        if let Some(k) = &e.warm_key {
+            return match live_code_used.get(&k.to_string()) {
                 None => (0, e.used, 0),
                 Some(&code_used) => (1, e.used.min(code_used), 0),
-            },
-            None => (1, e.used, 1),
+            };
         }
+        if let Some(k) = &e.meta_key {
+            return match live_code_used.get(&k.to_string()) {
+                None => (0, e.used, 1),
+                Some(&code_used) => (1, e.used.min(code_used), 1),
+            };
+        }
+        (1, e.used, 2)
     };
     entries.sort_by(|a, b| {
         sort_key(a)
             .cmp(&sort_key(b))
             .then_with(|| a.path.cmp(&b.path))
     });
-    let meta_by_key: HashMap<String, usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| e.meta_key.as_ref().map(|k| (k.to_string(), i)))
-        .collect();
+    let mut paired_by_code: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if let Some(k) = e.meta_key.as_ref().or(e.warm_key.as_ref()) {
+            paired_by_code.entry(k.to_string()).or_default().push(i);
+        }
+    }
     let mut removed = vec![false; entries.len()];
     let mut left = entries.iter().fold(0u64, |n, e| n.saturating_add(e.size));
     let mut count = 0;
@@ -311,21 +370,23 @@ pub(crate) fn trim(mut entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Resu
             Limit::Age(age) if entries[i].used.elapsed().unwrap_or_default() <= age => continue,
             _ => {}
         }
-        let paired_meta = entries[i]
+        let paired = entries[i]
             .key
             .as_ref()
-            .and_then(|k| meta_by_key.get(&k.to_string()).copied());
+            .and_then(|k| paired_by_code.get(&k.to_string()));
         evict(i, &entries, &mut removed, &mut left, &mut count, &mut bytes)?;
-        // evict paired `.wsmeta` alongside its `.wscode` so tight limits leave no orphans
-        if let Some(meta_idx) = paired_meta {
-            evict(
-                meta_idx,
-                &entries,
-                &mut removed,
-                &mut left,
-                &mut count,
-                &mut bytes,
-            )?;
+        // evict paired `.wsmeta` and `.wswarm` alongside their `.wscode` so tight limits leave no orphans
+        if let Some(indices) = paired {
+            for &paired_idx in indices {
+                evict(
+                    paired_idx,
+                    &entries,
+                    &mut removed,
+                    &mut left,
+                    &mut count,
+                    &mut bytes,
+                )?;
+            }
         }
     }
     Ok((count, bytes))

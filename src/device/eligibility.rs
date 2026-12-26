@@ -1110,6 +1110,7 @@ mod tests {
                         let mut race = crate::dispatch::tier0::Race::without_probe(&effects);
                         let engines = crate::dispatch::Engines {
                             cache: None,
+                            effects: None,
                             tier0: &mut race,
                             compile_deadline: None,
                             cpu_key: crate::dispatch::CacheKey::Uncomputed,

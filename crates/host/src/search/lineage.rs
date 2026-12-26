@@ -664,14 +664,14 @@ pub(crate) fn replay<P: Spec>(
 fn verify_visited<P: Spec>(visited: &Visited, state: &P::St, expected_id: u64, what: &str) -> Result<()> {
     let key = visited.key::<P>(state);
     if visited.numbers() {
-        let got = visited.find::<P>(key)?;
+        let got = visited.find(key)?;
         ensure!(
             got == Some(expected_id),
             "checker error: replayed lineage {what} discovery {got:?} differs from expected {expected_id}"
         );
     } else {
         ensure!(
-            visited.contains::<P>(key)?,
+            visited.contains(key)?,
             "checker error: replayed lineage {what} key is absent from visited set"
         );
     }

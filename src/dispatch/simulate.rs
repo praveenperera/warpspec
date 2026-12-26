@@ -68,7 +68,7 @@ pub(super) fn check(
                 r.compile,
                 cache,
                 &mut output,
-                |ready, cpu, output| execute(ready, cpu, r.compile, cache, output),
+                |ready, cpu, output| execute(ready, cpu, r.compile, cache, effects, output),
             )
         }
     });
@@ -123,6 +123,7 @@ fn execute(
     cpu: Cpu,
     opts: CompileOptions,
     cache: Option<&crate::cache::Store>,
+    effects: &CheckEffects,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     if cpu == Cpu::Interp {
@@ -178,35 +179,97 @@ fn execute(
         Ok(i) => i,
         Err(e) => return decline(ready, e.to_string(), output),
     };
-    let generating = Instant::now();
-    let mut package = match pipeline::compile(&input, opts) {
-        Ok(p) => p,
-        Err(e) => {
-            let reason = super::lower_decline(e)?;
-            if matches!(
-                reason,
-                DeclineReason::Budget {
-                    limit: GenerationLimit::Requested(_),
-                    ..
+    let wants_cache_key = cache.is_some_and(|store| match engine {
+        Engine::Jit => store.keeps_images(),
+        Engine::Rustc => store.keeps_runners(),
+    });
+    let cache_key = wants_cache_key
+        .then(|| cache.and_then(|store| store.input_key(&input, opts)))
+        .flatten();
+    let warm_code_key = matches!(engine, Engine::Jit)
+        .then(|| cache_key.as_ref().map(|k| k.key().clone()))
+        .flatten();
+    let warm_lookup = if matches!(engine, Engine::Jit) {
+        cache_key
+            .as_ref()
+            .map_or(crate::cache::WarmLookup::Miss, |key| {
+                match key.warm_jit(&input, opts) {
+                    // multi-action walks run `TraceWalk::Ordered`; upgrade a BFS-only cache entry
+                    // once so subsequent warm simulations load precompiled trace walks directly
+                    crate::cache::WarmLookup::Hit(warm)
+                        if warm.model.meta.tlc_action_ids.len() > 1
+                            && warm.model.has_slots()
+                            && !warm.artifact.model.has_traced() =>
+                    {
+                        crate::cache::WarmLookup::Miss
+                    }
+                    other => other,
                 }
-            ) {
-                return Err(Stop::Limit(reason.to_string()));
-            }
-            return decline(ready, reason.to_string(), output);
-        }
+            })
+    } else {
+        crate::cache::WarmLookup::Miss
     };
-    output.generated(&package, generating.elapsed());
-    let uses_intern = package.layout().uses_intern();
-    let (init_generated, unsupported_walk) = {
-        let lir = package
-            .lir()
-            .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
-        let checks_properties = !matches!(lir.live, warpspec_lir::ir::Liveness::Off);
-        (
-            lir.meta.init_generated,
-            package.checks_liveness() || checks_properties || !lir.meta.walkable_init(),
-        )
-    };
+    let (mut exec_model, warm_cached, init_generated, unsupported_walk) =
+        if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
+            output.generated_cached(&warm.model.meta, warm.model.unkeyed_init.len());
+            let walkable_init = !warm.model.meta.view
+                && !warm.model.meta.init.is_empty()
+                && warm.model.init_stop.is_none()
+                && !warm.model.has_init_pruned
+                && warm
+                    .model
+                    .meta
+                    .init_generated
+                    .checked_mul(warm.model.meta.words as u64)
+                    == Some(warm.model.meta.init.len() as u64);
+            let init_generated = warm.model.meta.init_generated;
+            let unsupported_walk =
+                warm.model.checks_liveness || warm.model.meta.liveness.is_some() || !walkable_init;
+            (
+                super::ExecModel::Cached(warm.model),
+                Some((warm.artifact, warm.code)),
+                init_generated,
+                unsupported_walk,
+            )
+        } else {
+            let generating = Instant::now();
+            #[cfg(test)]
+            super::test_support::record(&super::test_support::current_counter());
+            let package = match pipeline::compile(&input, opts) {
+                Ok(p) => p,
+                Err(e) => {
+                    let reason = super::lower_decline(e)?;
+                    if matches!(
+                        reason,
+                        DeclineReason::Budget {
+                            limit: GenerationLimit::Requested(_),
+                            ..
+                        }
+                    ) {
+                        return Err(Stop::Limit(reason.to_string()));
+                    }
+                    return decline(ready, reason.to_string(), output);
+                }
+            };
+            output.generated(&package, generating.elapsed());
+            let (init_generated, unsupported_walk) = {
+                let lir = package
+                    .lir()
+                    .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
+                let checks_properties = !matches!(lir.live, warpspec_lir::ir::Liveness::Off);
+                (
+                    lir.meta.init_generated,
+                    package.checks_liveness() || checks_properties || !lir.meta.walkable_init(),
+                )
+            };
+            (
+                super::ExecModel::Compiled(package),
+                None,
+                init_generated,
+                unsupported_walk,
+            )
+        };
+    let uses_intern = exec_model.uses_intern();
     if unsupported_walk {
         return decline(
             ready,
@@ -218,18 +281,46 @@ fn execute(
     let bound = ready
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("foreign simulation input".into()))?;
-    let request = ready.walk_request(&bound, &package)?;
-    let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
+    let request = ready.walk_request(&bound, &exec_model)?;
     let storage = warpspec_host::Storage::default();
-    let ran = super::prepare(engine, &package, &request, None, keyed.as_ref(), output)
-        .and_then(|prepared| super::run(prepared, &storage, cache, keyed.as_ref(), output));
+    let ran = match (&exec_model, warm_cached) {
+        (super::ExecModel::Cached(cached), Some((artifact, code))) => {
+            super::prepare_cached_jit(cached, artifact, code, &request, &snap, opts)
+                .and_then(|prepared| super::run(prepared, &storage, cache, None, output))
+        }
+        (super::ExecModel::Compiled(package), None) => {
+            let keyed = cache_key.and_then(|key| key.bind(&input, package));
+            let needs_traced = package
+                .lir()
+                .is_some_and(|m| m.meta.tlc_action_ids.len() > 1 && m.shape().is_some());
+            let warm = matches!(engine, Engine::Jit)
+                .then(|| {
+                    keyed.as_ref().and_then(|k| {
+                        if needs_traced {
+                            k.cached_with_traced()
+                        } else {
+                            k.cached()
+                        }
+                    })
+                })
+                .flatten();
+            let prepared = if needs_traced {
+                super::prepare_with_traced(engine, package, &request, warm, keyed.as_ref(), output)
+            } else {
+                super::prepare(engine, package, &request, warm, keyed.as_ref(), output)
+            };
+            prepared
+                .and_then(|prepared| super::run(prepared, &storage, cache, keyed.as_ref(), output))
+        }
+        _ => return Err(Stop::Fault("inconsistent warm cache state".into())),
+    };
     let mut exit = match ran {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
     if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
-        package
+        exec_model
             .install_arena(exit.take_arena().as_deref())
             .map_err(Stop::Fault)?;
         output.handles = uses_intern;
@@ -262,7 +353,69 @@ fn execute(
         let why = "initial invariant outside the compiled encoding".into();
         return retry(ready, Retry::Unsupported(why), output);
     }
-    ready
-        .accept_walk(&bound, &package, init_generated, claim)
-        .map(report::Completion::finished)
+    let warm_meta = (matches!(engine, Engine::Jit)
+        && output.tlc.is_none()
+        && !input.startup.had_effects
+        && input.output.prints.is_empty()
+        && input.plan.alias.is_none()
+        && input.plan.postconditions.is_empty()
+        && !exec_model.has_runtime()
+        && !ready.needs_tlc_runtime()
+        && !ready.writes_behavior_files()
+        && ready.prove_unused::<warpspec_interp::Registers>().is_some()
+        && ready
+            .prove_unused::<warpspec_interp::SeenStates>()
+            .is_some()
+        && matches!(
+            claim.outcome(),
+            SearchExit::Simulate(sim_exit) if matches!(sim_exit.end, WalkEnd::Completed)
+        ))
+    .then(|| {
+        let code_key = warm_code_key.as_ref()?;
+        let walk_actions = match &request.search {
+            warpspec_abi::wire::claim::Search::Simulate(w)
+            | warpspec_abi::wire::claim::Search::Generate(w) => Some(w.actions),
+            _ => None,
+        };
+        let messages = ready.startup_messages();
+        Some((
+            code_key.clone(),
+            crate::cache::WarmStartupMeta {
+                code_key: code_key.to_string(),
+                name: input.identity.name.clone(),
+                modules: Vec::new(),
+                absent_shadows: Vec::new(),
+                message_modules: messages.modules,
+                constant_invariants: messages.constant_invariants,
+                state_properties: messages.state_properties,
+                temporal: messages.temporal,
+                notes: input.output.notes.clone(),
+                under_symmetry: input.under_symmetry.map(|u| u.tableau.clone()),
+                bounded_by_slots: ready.bounded_by_slots(),
+                deadlock: request.deadlock,
+                liveness: request.liveness,
+                walk_actions,
+                init_generated,
+            },
+        ))
+    })
+    .flatten();
+    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
+    if matches!(finished.report.verdict, warpspec_interp::Verdict::Passed)
+        && effects.is_unclaimed()
+        && finished.report.possible.is_none()
+        && finished.report.finalized.is_none()
+        && finished.report.dump.is_none()
+        && finished.report.coverage.is_none()
+        && finished.report.prints.is_empty()
+        && finished.report.regs.is_empty()
+        && !finished.report.changed_world
+        && finished.report.trace.is_none()
+        && finished.report.init_diagnostic.is_none()
+        && finished.report.messages.evaluation.is_none()
+        && let (Some(store), Some((code_key, meta))) = (cache, warm_meta)
+    {
+        store.write_warm_startup(opts, &code_key, meta);
+    }
+    Ok(report::Completion::finished(finished))
 }

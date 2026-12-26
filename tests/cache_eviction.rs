@@ -672,3 +672,68 @@ fn stale_models_evict_before_fresh_wscode_and_wsmeta_pair() {
         "fresh .wsmeta must survive when evicting stale models brings total within budget"
     );
 }
+
+/// Optional `.wswarm` entries are cleaned up when orphaned or when their paired `.wscode` is
+/// evicted under cache pruning
+#[test]
+fn warm_startup_entry_evicts_when_orphaned_and_with_paired_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+
+    let (code, report) = check_cached(LOCK, &cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{report}");
+    let key = report["cache"]["key"].as_str().expect("cache key");
+    let code_path = cache.join(format!("v1/code/{key}.wscode"));
+    assert!(code_path.is_file(), "expected .wscode entry");
+    let warm_dir = cache.join("v1/warm");
+    let warms: Vec<_> = fs::read_dir(&warm_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(warms.len(), 1, "expected one .wswarm entry: {warms:?}");
+
+    // Seed an orphan .wswarm pointing to a missing .wscode key; pruning removes it while keeping
+    // the live pair
+    let orphan = warm_dir.join(format!("{}.wswarm", "0".repeat(64)));
+    let mut header = Vec::with_capacity(136);
+    header.extend_from_slice(b"WSWARM\0\n");
+    header.extend_from_slice(&"0".repeat(64).into_bytes());
+    header.extend_from_slice(&"a".repeat(64).into_bytes());
+    fs::write(&orphan, &header).unwrap();
+    let pair_bytes = fs::metadata(&code_path).unwrap().len()
+        + fs::metadata(cache.join(format!("v1/meta/{key}.wsmeta")))
+            .unwrap()
+            .len()
+        + fs::metadata(&warms[0]).unwrap().len();
+    let prune = harness::warpspec(&[
+        "cache",
+        "prune",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--max-bytes",
+        &pair_bytes.to_string(),
+    ])
+    .output()
+    .unwrap();
+    assert!(prune.status.success(), "{prune:?}");
+    assert!(!orphan.exists(), "orphan .wswarm must evict first");
+    assert!(code_path.is_file(), "paired .wscode must survive");
+
+    // Pruning to 1 byte evicts both .wscode and its paired .wswarm
+    let wipe = harness::warpspec(&[
+        "cache",
+        "prune",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--max-bytes",
+        "1",
+    ])
+    .output()
+    .unwrap();
+    assert!(wipe.status.success(), "{wipe:?}");
+    assert!(!code_path.exists(), "pruned .wscode must be removed");
+    assert!(
+        !warms[0].exists(),
+        "paired .wswarm must be evicted alongside .wscode"
+    );
+}

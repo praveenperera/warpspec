@@ -251,3 +251,32 @@ fn matching_preserves_expression_sharing_across_parses() {
         assert!(!image.matches_module(&with_sites(ids)));
     }
 }
+
+#[test]
+fn traced_walks_survive_the_file() {
+    let m = module("inv_bound_kept");
+    assert!(m.shape().is_some(), "fixture must define slot functions");
+    let built = Artifact {
+        model: ModelImage::compile_with_traced(&m, false).expect("compile with traced"),
+        live: None,
+    };
+    assert!(built.model.has_traced());
+    let bytes = built.encode(b"key").expect("encode");
+    let read = decode(&bytes, b"key").expect("decode");
+    assert!(read.model.has_traced());
+    let hosts = read.model.hosts(None);
+    let direct = warpspec_cranelift::TracedModel::compile_with(&m, &hosts).expect("direct traced");
+    let reloaded = read
+        .model
+        .load_traced_in(&hosts)
+        .expect("traced image present")
+        .expect("load traced");
+    let words = m.meta.words as usize;
+    let init = &m.meta.init[..words];
+    let mut expected = Vec::new();
+    direct.traced_successors(init, &mut |slot, st| expected.push((slot, st.to_vec())));
+    let mut actual = Vec::new();
+    reloaded.traced_successors(init, &mut |slot, st| actual.push((slot, st.to_vec())));
+    assert_eq!(actual, expected);
+    assert!(!actual.is_empty());
+}

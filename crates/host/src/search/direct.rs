@@ -31,7 +31,7 @@ impl<P: Spec> Direct<P> {
     /// Settles `rows` up to the first that may fail or that the store has no room for
     pub(super) fn settle(
         &mut self,
-        pool: &mut Pool<'_>,
+        pool: &mut Pool<'_, '_>,
         states: &mut Discovered<P>,
         visited: &mut Visited,
         lineage: &mut Lineage,
@@ -47,7 +47,7 @@ impl<P: Spec> Direct<P> {
             let ids = at..states.piece(at).min(rows.end);
             states.read(ids.clone(), &mut self.parents)?;
             for (id, parent) in ids.clone().zip(&self.parents) {
-                visited.reserve::<P>(Some(pool), widest)?;
+                visited.reserve(Some(pool), widest)?;
                 self.row.clear();
                 self.entries.clear();
                 let mut sink = Sink::<P> {

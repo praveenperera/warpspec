@@ -187,6 +187,12 @@ impl CheckEffects {
         LiveEffects::new(Arc::clone(self) as Arc<dyn EffectObserver>)
     }
 
+    /// Whether no startup or search effect, print, register write, or host observation has
+    /// claimed the check's gate
+    pub(crate) fn is_unclaimed(&self) -> bool {
+        matches!(self.lock().run, Run::Unclaimed)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Owner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }

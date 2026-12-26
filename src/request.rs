@@ -473,7 +473,7 @@ pub(crate) enum Mode {
     Walk(Walk),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Walk {
     pub generate: bool,
     pub traces: u64,
@@ -484,7 +484,7 @@ pub(crate) struct Walk {
     pub configured_traces: Option<i64>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Seed {
     Random,
     Fixed { seed: u64, replay: Option<u64> },
