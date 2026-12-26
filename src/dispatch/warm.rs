@@ -78,6 +78,11 @@ pub(super) fn try_run(
     if jit.model.meta.runtime.is_some() || jit.model.meta.dropped_checks {
         return WarmRun::Fallthrough(Box::new(output));
     }
+    // interned-arena BFS always runs row 0 via ordered_builds (needing a traced image or lazy
+    // module), so skip warm BFS rather than spinning up a doomed run
+    if walk_plan.is_none() && jit.model.intern.is_some() {
+        return WarmRun::Fallthrough(Box::new(output));
+    }
     if matches!(plan.storage.table, Keys::Compact(_)) && jit.model.meta.view {
         return WarmRun::Fallthrough(Box::new(output));
     }

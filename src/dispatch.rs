@@ -836,6 +836,15 @@ impl ExecModel {
         }
     }
 
+    /// Whether the compiled model owns an interned-value arena (`meta.intern.is_some()`),
+    /// which forces row 0 of BFS through the ordered trace walk
+    fn has_intern_arena(&self) -> bool {
+        match self {
+            Self::Compiled(p) => p.lir().is_none_or(|m| m.intern.is_some()),
+            Self::Cached(c) => c.intern.is_some(),
+        }
+    }
+
     fn has_unsupported_init(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_some_and(|m| {
@@ -1337,6 +1346,7 @@ fn execute(
         && input.plan.alias.is_none()
         && input.plan.postconditions.is_empty()
         && !exec_model.has_runtime()
+        && !exec_model.has_intern_arena()
         && ready.prove_unused::<warpspec_interp::Registers>().is_some()
         && ready
             .prove_unused::<warpspec_interp::SeenStates>()

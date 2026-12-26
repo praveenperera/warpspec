@@ -250,7 +250,7 @@ impl<P: Spec> Parents<'_, P> {
 
 /// What the workers of one span share
 struct Shared<'a, P: Spec> {
-    parents: Parents<'a, P>,
+    parents: &'a Parents<'a, P>,
     visited: &'a Visited,
     claims: &'a SpanClaims,
     checks: Checks,
@@ -396,8 +396,6 @@ impl<P: Spec> Spans<P> {
             at = end;
         }
         self.prepare_span(most.min(pieces.len()), span_work)?;
-        let claims = self.claims.as_ref().expect("claims prepared above");
-        let cut = Apart(AtomicU32::new(NONE));
         let parents = match states.packed() {
             Some(packed) => Parents::Packed(packed),
             None => {
@@ -406,31 +404,63 @@ impl<P: Spec> Spans<P> {
                 Parents::Loaded(rows.start, loaded)
             }
         };
-        let shared = Shared::<P> { parents, visited, claims, checks, live: live.is_some(), cut: &cut };
-        self.generate(pool, most, &shared, &pieces);
-        if visited.files() {
-            self.resolve(pool, most, &shared);
+        let cut = Apart(AtomicU32::new(NONE));
+        let mut full;
+        loop {
+            cut.0.store(NONE, Ordering::Relaxed);
+            let claims = self.claims.as_ref().expect("claims prepared above");
+            let shared = Shared::<P> { parents: &parents, visited, claims, checks, live: live.is_some(), cut: &cut };
+            self.generate(pool, most, &shared, &pieces);
+            full = false;
+            for worker in &mut self.workers {
+                let worker = held(worker);
+                if let Some(e) = worker.failed.take() {
+                    return Err(e.into());
+                }
+                full |= std::mem::take(&mut worker.full);
+            }
+            let cur_claims = claims.slots();
+            // if the lazily-sized claims table overflowed on a sudden fan-out spike while still
+            // below `sizes.claims`, grow it and retry the span instead of falling back to an
+            // expensive ordered walk
+            if full && !self.fixed && cur_claims < self.sizes.claims {
+                for worker in &mut self.workers {
+                    let worker = held(worker);
+                    worker.pieces.clear();
+                    worker.found.clear();
+                    worker.rows.clear();
+                    worker.sources.clear();
+                    worker.edges.clear();
+                    worker.steps.clear();
+                    worker.batch.keys.clear();
+                    worker.batch.states.clear();
+                    worker.fresh.clear();
+                    worker.suspect = NONE;
+                }
+                let next_slots = cur_claims.saturating_mul(2).min(self.sizes.claims);
+                self.claims = Some(SpanClaims::new(next_slots, self.wide)?);
+                continue;
+            }
+            if visited.files() {
+                self.resolve(pool, most, &shared);
+            }
+            break;
         }
+        let claims = self.claims.as_ref().expect("claims prepared above");
 
         // a worker's index beside each of its pieces, in the span's order
         let mut made: Vec<(usize, Piece)> = Vec::with_capacity(pieces.len());
         let mut found = Vec::with_capacity(self.workers.len());
-        let mut full = false;
         for (i, worker) in self.workers.iter_mut().enumerate() {
             let worker = held(worker);
             if let Some(e) = worker.failed.take() {
                 return Err(e.into());
             }
-            full |= std::mem::take(&mut worker.full);
             made.extend(worker.pieces.drain(..).map(|piece| (i, piece)));
             found.push(std::mem::take(&mut worker.found));
         }
         made.sort_unstable_by_key(|(_, piece)| piece.index);
-        let cur_claims = claims.slots();
-        let grow_claims = full && !self.fixed && cur_claims < self.sizes.claims;
-        if !grow_claims {
-            self.target = if full { (self.target / 2).max(1) } else { self.target.saturating_mul(2).min(self.sizes.successors) };
-        }
+        self.target = if full { (self.target / 2).max(1) } else { self.target.saturating_mul(2).min(self.sizes.successors) };
 
         let claimed: u64 = found.iter().map(|found| found.len() as u64).sum();
         let mut room = visited.room(states.len());
@@ -551,10 +581,6 @@ impl<P: Spec> Spans<P> {
             worker.sources.clear();
             worker.edges.clear();
             worker.steps.clear();
-        }
-        if grow_claims {
-            let next_slots = cur_claims.saturating_mul(2).min(self.sizes.claims);
-            self.claims = Some(SpanClaims::new(next_slots, self.wide)?);
         }
         states.append(blocks)?;
         visited.added(counts.inserted);
@@ -1498,5 +1524,296 @@ mod tests {
             at = range.end;
         }
         assert_eq!(blocks, 3, "600 new states must pack into 3 blocks of 256, 256, 88");
+    }
+
+    static FAN_SPIKE_ORDERED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Level 0: state 0 -> 300 low-fanout states (1..=300) plus 1 high-fanout trigger (301).
+    /// Level 1: each of 1..=300 emits 1 successor; state 301 suddenly emits 6,000 successors,
+    /// overflowing the initial 2,048-slot SpanClaims table
+    struct FanSpike;
+
+    impl Spec for FanSpike {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "fan_spike",
+                code: ModelCode::Generated(b"fan_spike"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            match s[0] {
+                0 => {
+                    for i in 1..=301u64 {
+                        sink.generated();
+                        sink.emit(&[i]);
+                    }
+                    301
+                }
+                1..=300 => {
+                    sink.generated();
+                    sink.emit(&[10_000 + s[0]]);
+                    1
+                }
+                301 => {
+                    for i in 0..6_000u64 {
+                        sink.generated();
+                        sink.emit(&[20_000 + i]);
+                    }
+                    6_000
+                }
+                _ => 0,
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            let mut x = s[0].wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (x ^ (x >> 31)).max(1)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(&[s[0].wrapping_add(1)])
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            FAN_SPIKE_ORDERED.fetch_add(1, Ordering::Relaxed);
+            let mut emit = |st: [u64; 1]| {
+                visit(OrderedBuild {
+                    slot: 0,
+                    copies: 1,
+                    cursor: &[],
+                    outcome: crate::generated::BuildOutcome::Kept,
+                    state: &st,
+                })
+            };
+            let mut n = 0u32;
+            match s[0] {
+                0 => {
+                    for i in 1..=301u64 {
+                        n += 1;
+                        if !emit([i]) {
+                            return OrderedWalk::Walked(n);
+                        }
+                    }
+                }
+                1..=300 => {
+                    n += 1;
+                    if !emit([10_000 + s[0]]) {
+                        return OrderedWalk::Walked(n);
+                    }
+                }
+                301 => {
+                    for i in 0..6_000u64 {
+                        n += 1;
+                        if !emit([20_000 + i]) {
+                            return OrderedWalk::Walked(n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            OrderedWalk::Walked(n)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn sudden_high_fanout_grows_claims_and_settles_without_suspect_fallback() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        FAN_SPIKE_ORDERED.store(0, Ordering::Relaxed);
+
+        // Exercise Spans::span directly with unfixed default sizes (initial MIN_CLAIMS = 2048)
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let mut states = Discovered::<FanSpike>::new(None).unwrap();
+        let mut visited = Visited::new::<FanSpike>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
+        let mut lineage = Lineage::new(None).unwrap();
+        for x in 0..=301u64 {
+            assert_eq!(visited.admit::<FanSpike>(x, &[x]).unwrap(), super::super::visited::Admitted::New);
+            states.push(&[x]).unwrap();
+            if x == 0 {
+                lineage.push_root(0, 0).unwrap();
+            } else {
+                lineage.push(0, x - 1).unwrap();
+            }
+        }
+        let quiet = Quiet::of::<FanSpike>().unwrap();
+        let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+        std::thread::scope(|scope| {
+            let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
+            // Call span() directly with low span_work=301 so initial SpanClaims starts at 2048
+            // slots, overflows on row 301's 6,000 successors, grows cleanly, and retries
+            let settled = spans
+                .span(
+                    &mut pool,
+                    2,
+                    301,
+                    Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
+                    1..302,
+                    checks,
+                )
+                .unwrap();
+            assert!(matches!(settled.end, End::Clean), "spike must grow claims instead of falling back to Suspect");
+            assert_eq!(settled.rows, 301);
+            assert_eq!(settled.counts.generated, 6_300);
+            assert_eq!(settled.counts.inserted, 6_300);
+        });
+        assert!(
+            spans.claims.as_ref().expect("claims allocated").slots() >= 8_192,
+            "claims table must grow past initial 2048 slots"
+        );
+        assert_eq!(states.len(), 6_602);
+        assert_eq!(lineage.len(), 6_602);
+        assert_eq!(FAN_SPIKE_ORDERED.load(Ordering::Relaxed), 0);
+
+        // Full end-to-end search must also never invoke ordered_builds and report exact counts
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: "fan_spike".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let mut seen = Discoveries::<FanSpike>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, None).unwrap();
+        match exit {
+            SearchExit::Bfs(BfsExit::Finished { totals, roots }) => {
+                assert_eq!(roots, 1);
+                assert_eq!(totals.distinct, 6_602);
+                assert_eq!(totals.generated, 6_602);
+            }
+            other => panic!("expected Finished BFS, got {other:?}"),
+        }
+        assert_eq!(
+            FAN_SPIKE_ORDERED.load(Ordering::Relaxed),
+            0,
+            "full search must never fall back to ordered_builds on a fan-out spike"
+        );
     }
 }

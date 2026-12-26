@@ -47,37 +47,61 @@ impl<P: Spec> Direct<P> {
             let ids = at..states.piece(at).min(rows.end);
             states.read(ids.clone(), &mut self.parents)?;
             for (id, parent) in ids.clone().zip(&self.parents) {
-                visited.reserve(Some(pool), widest)?;
-                self.row.clear();
-                self.entries.clear();
-                let mut sink = Sink::<P> {
-                    visited,
-                    parent,
-                    row: &mut self.row,
-                    entries: &mut self.entries,
-                    bits: &mut self.bits,
-                    checks,
-                    generated: 0,
-                    kept: 0,
-                    suspect: false,
-                };
-                let n = P::successors(parent, false, &mut sink);
-                let (generated, kept, suspect) = (sink.generated, sink.kept, sink.suspect);
-                let inserted = self.row.len() as u64;
-                if suspect
-                    || (checks.deadlock && (n == 0 || generated == 0))
-                    || inserted > room.row
-                    || counts.inserted + inserted > room.states
-                {
-                    visited.leave(&self.entries);
-                    return Ok(Settled { rows: id - rows.start, counts, last_before, end: End::Suspect });
-                }
-                widest = widest.max(2 * inserted);
-                last_before = counts;
-                counts.add(Counts { generated, kept, inserted });
-                for &(state, kept_ord) in &self.row {
-                    states.push(&state)?;
-                    lineage.push(id as u64, kept_ord)?;
+                loop {
+                    visited.reserve(Some(pool), widest)?;
+                    if !visited.enters() {
+                        // reserving moved the visited store to files; hand off to the caller
+                        return Ok(Settled { rows: id - rows.start, counts, last_before, end: End::Suspect });
+                    }
+                    self.row.clear();
+                    self.entries.clear();
+                    let mut sink = Sink::<P> {
+                        visited,
+                        parent,
+                        row: &mut self.row,
+                        entries: &mut self.entries,
+                        bits: &mut self.bits,
+                        checks,
+                        generated: 0,
+                        kept: 0,
+                        suspect: false,
+                        no_room: false,
+                    };
+                    let n = P::successors(parent, false, &mut sink);
+                    let (generated, kept, suspect, no_room) = (sink.generated, sink.kept, sink.suspect, sink.no_room);
+                    let inserted = self.row.len() as u64;
+                    if no_room && !suspect && inserted <= room.row && counts.inserted + inserted <= room.states {
+                        visited.leave(&self.entries);
+                        let mut grown = widest.saturating_mul(2).max(inserted.saturating_mul(2)).max(1);
+                        if room.states < u64::MAX {
+                            grown = grown.min(room.states.saturating_sub(counts.inserted).saturating_add(1));
+                        }
+                        if room.row < u64::MAX {
+                            grown = grown.min(room.row.saturating_add(1));
+                        }
+                        if grown > widest && visited.needs_reserve(grown) {
+                            widest = grown;
+                            continue;
+                        }
+                        return Ok(Settled { rows: id - rows.start, counts, last_before, end: End::Suspect });
+                    }
+                    if suspect
+                        || no_room
+                        || (checks.deadlock && (n == 0 || generated == 0))
+                        || inserted > room.row
+                        || counts.inserted + inserted > room.states
+                    {
+                        visited.leave(&self.entries);
+                        return Ok(Settled { rows: id - rows.start, counts, last_before, end: End::Suspect });
+                    }
+                    widest = widest.max(2 * inserted);
+                    last_before = counts;
+                    counts.add(Counts { generated, kept, inserted });
+                    for &(state, kept_ord) in &self.row {
+                        states.push(&state)?;
+                        lineage.push(id as u64, kept_ord)?;
+                    }
+                    break;
                 }
             }
             at = ids.end;
@@ -96,6 +120,7 @@ struct Sink<'a, P: Spec> {
     generated: u64,
     kept: u64,
     suspect: bool,
+    no_room: bool,
 }
 
 impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
@@ -108,7 +133,7 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
     fn emit(&mut self, s: &P::St) {
         let kept_ord = self.kept;
         self.kept += 1;
-        if self.suspect {
+        if self.suspect || self.no_room {
             return;
         }
         match self.visited.enter::<P>(s) {
@@ -118,7 +143,7 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
                 self.row.push((*s, kept_ord));
                 self.suspect = P::invariants_hold(s) != 0;
             }
-            Entered::NoRoom => self.suspect = true,
+            Entered::NoRoom => self.no_room = true,
         }
         if self.checks.actions && eval_action_props::<P>(self.parent, s, self.bits).is_some() {
             self.suspect = true;

@@ -1446,7 +1446,7 @@ impl Limits {
                     entries.retain(|e| {
                         !e.old
                             && if only_jit {
-                                e.key.is_some() || e.meta_key.is_some()
+                                e.key.is_some() || e.meta_key.is_some() || e.warm_key.is_some()
                             } else {
                                 e.area != eviction::Area::Nvrtc
                                     && (self.limit.is_some() || e.area != eviction::Area::Target)

@@ -1458,3 +1458,75 @@ Next == x < 100000 /\\ x' = x + 1
         );
     }
 }
+
+#[test]
+fn interned_arena_bfs_does_not_write_doomed_warm_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    // Heterogeneous record values require the interned-value arena so BFS always expands row 0
+    // via ordered_builds; warm BFS must not write a doomed .wswarm entry
+    fs::write(
+        root.join("ArenaBfs.tla"),
+        "\
+---- MODULE ArenaBfs ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"set\", v |-> {1, 2}])
+        \\/ (x.tag = \"set\" /\\ x' = [tag |-> \"num\", v |-> 0])
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ArenaBfs.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "ArenaBfs.tla",
+                "ArenaBfs.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    let (c1, r1) = run();
+    assert_eq!(c1, Some(0), "{r1}");
+    assert_eq!(r1["stats"]["distinct"], 3, "{r1}");
+    assert_eq!(r1["cache"]["hit"], false, "{r1}");
+    assert!(
+        !cache.join("v1/warm").exists()
+            || fs::read_dir(cache.join("v1/warm"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "interned-arena BFS must not write a doomed .wswarm entry"
+    );
+
+    // Subsequent run still hits .wscode/.wsmeta cleanly without falling through .wswarm
+    let (c2, r2) = run();
+    assert_eq!(c2, Some(0), "{r2}");
+    assert_eq!(r2["stats"]["distinct"], 3, "{r2}");
+    assert_eq!(r2["cache"]["hit"], true, "{r2}");
+}
