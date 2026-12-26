@@ -50,11 +50,12 @@
 //! }
 //! ```
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_abi::effect_gate::EffectCount;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LetGroup, OpDef, PathEl};
 use warpspec_sema::jvm::EnumerableRandom;
 use warpspec_sema::startup::{
     ActiveChecks, CompilerView, Permutation, StartupAction, StartupIdentity, StartupSource,
@@ -684,9 +685,9 @@ unsafe impl StartupSource for StartupSnapshot {
     }
 }
 
-/// Whether `program` can reach a threaded parameterized-instance alias inside an Init
-/// predicate, ENABLED form, or action assignment/UNCHANGED context where compiled backends do
-/// not unfold parameterized calls as variable aliases
+/// Whether `program` can reach a threaded parameterized-instance alias in an assignment LHS,
+/// `Prime`, `Fresh`, or `UNCHANGED`/action-subscript target where compiled backends do not
+/// unfold parameterized calls as variable aliases
 fn has_uncompilable_threaded_alias<'s>(
     program: &'s FrozenProgram,
     checks: &ActiveChecks<'s>,
@@ -697,48 +698,216 @@ fn has_uncompilable_threaded_alias<'s>(
         return false;
     }
     let ops = program.hir.ops.as_slice();
-    fn walk<'s>(roots: &[&'s Expr], ops: &'s [OpDef], visit: &mut dyn FnMut(&'s Expr)) {
-        let mut seen = vec![false; ops.len()];
-        fn go<'s>(
-            e: &'s Expr,
-            ops: &'s [OpDef],
-            seen: &mut [bool],
-            visit: &mut dyn FnMut(&'s Expr),
-        ) {
-            visit(e);
-            if let ExprKind::Call(op, _) | ExprKind::OpRef(op) = &e.kind
-                && !std::mem::replace(&mut seen[op.index()], true)
-            {
-                go(&ops[op.index()].body, ops, seen, visit);
-            }
-            e.each_child(&mut |c| go(c, ops, seen, visit));
+    let threaded = &program.threaded_aliases;
+
+    #[derive(Clone, Copy)]
+    enum Scope<'s> {
+        Let(&'s LetGroup),
+        Param(bool),
+        Value,
+    }
+
+    fn may_be_lvalue<'s>(
+        e: &'s Expr,
+        ops: &'s [OpDef],
+        scopes: &mut Vec<Scope<'s>>,
+        depth: usize,
+    ) -> bool {
+        if depth > 64 {
+            return true;
         }
-        for &r in roots {
-            go(r, ops, &mut seen, visit);
+        match &e.kind {
+            ExprKind::Var(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::Prime(_)
+            | ExprKind::App(..) => true,
+            ExprKind::Label(y) => may_be_lvalue(y, ops, scopes, depth + 1),
+            ExprKind::Tuple(xs) => xs.iter().any(|x| may_be_lvalue(x, ops, scopes, depth + 1)),
+            ExprKind::Let(g, body) => {
+                scopes.push(Scope::Let(g));
+                let hit = may_be_lvalue(body, ops, scopes, depth + 1);
+                scopes.pop();
+                hit
+            }
+            ExprKind::Call(op, _) => {
+                let def = &ops[op.index()];
+                if def.rec_fn {
+                    return false;
+                }
+                let mut inner = if def.params.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Scope::Param(true)]
+                };
+                may_be_lvalue(&def.body, ops, &mut inner, depth + 1)
+            }
+            ExprKind::CallLocal(slot, _) => {
+                let idx = scopes.len().checked_sub(1 + slot.depth as usize);
+                match idx.and_then(|i| scopes.get(i)).copied() {
+                    Some(Scope::Let(g)) => {
+                        let Some(d) = g.defs.get(slot.idx as usize) else {
+                            return false;
+                        };
+                        if d.recursive {
+                            return false;
+                        }
+                        let saved = scopes.split_off(idx.unwrap() + 1);
+                        if !d.params.is_empty() {
+                            scopes.push(Scope::Param(true));
+                        }
+                        let hit = may_be_lvalue(&d.body, ops, scopes, depth + 1);
+                        if !d.params.is_empty() {
+                            scopes.pop();
+                        }
+                        scopes.extend(saved);
+                        hit
+                    }
+                    Some(Scope::Param(p)) => p,
+                    _ => false,
+                }
+            }
+            ExprKind::Local(slot) => {
+                let idx = scopes.len().checked_sub(1 + slot.depth as usize);
+                match idx.and_then(|i| scopes.get(i)).copied() {
+                    Some(Scope::Let(g)) => {
+                        let Some(d) = g.defs.get(slot.idx as usize) else {
+                            return false;
+                        };
+                        if d.recursive || !d.params.is_empty() {
+                            return false;
+                        }
+                        let saved = scopes.split_off(idx.unwrap() + 1);
+                        let hit = may_be_lvalue(&d.body, ops, scopes, depth + 1);
+                        scopes.extend(saved);
+                        hit
+                    }
+                    Some(Scope::Param(p)) => p,
+                    Some(Scope::Value) | None => false,
+                }
+            }
+            _ => false,
         }
     }
-    let is_var_tuple = |e: &Expr| -> bool {
-        fn ok(e: &Expr) -> bool {
-            match &e.kind {
-                ExprKind::Var(_) => true,
-                ExprKind::Tuple(xs) => xs.iter().all(ok),
-                _ => false,
-            }
+
+    fn target_reaches_threaded<'s>(
+        e: &'s Expr,
+        ops: &'s [OpDef],
+        scopes: &mut Vec<Scope<'s>>,
+        threaded: &HashSet<ExprId>,
+        require_lvalue: bool,
+        depth: usize,
+    ) -> bool {
+        if depth > 64 {
+            return true;
         }
-        ok(e)
-    };
-    let may_resolve_alias = |e: &Expr| {
-        matches!(
-            e.kind,
-            ExprKind::Call(..)
-                | ExprKind::CallLocal(..)
-                | ExprKind::Local(_)
-                | ExprKind::Label(_)
-                | ExprKind::Let(..)
-                | ExprKind::Fresh(_)
-                | ExprKind::Prime(_)
-        )
-    };
+        if threaded.contains(&e.id()) {
+            return !require_lvalue || may_be_lvalue(e, ops, scopes, depth + 1);
+        }
+        match &e.kind {
+            ExprKind::Label(y) | ExprKind::Prime(y) => {
+                target_reaches_threaded(y, ops, scopes, threaded, require_lvalue, depth + 1)
+            }
+            ExprKind::Fresh(f) => {
+                target_reaches_threaded(&f.sub, ops, scopes, threaded, require_lvalue, depth + 1)
+            }
+            ExprKind::Tuple(xs) => xs.iter().any(|x| {
+                target_reaches_threaded(x, ops, scopes, threaded, require_lvalue, depth + 1)
+            }),
+            ExprKind::Let(g, body) => {
+                scopes.push(Scope::Let(g));
+                let hit =
+                    target_reaches_threaded(body, ops, scopes, threaded, require_lvalue, depth + 1);
+                scopes.pop();
+                hit
+            }
+            ExprKind::Call(op, args) => {
+                let def = &ops[op.index()];
+                if def.rec_fn {
+                    return false;
+                }
+                let arg_threaded = args
+                    .iter()
+                    .any(|a| target_reaches_threaded(a, ops, scopes, threaded, true, depth + 1));
+                let mut inner = if def.params.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Scope::Param(arg_threaded)]
+                };
+                target_reaches_threaded(
+                    &def.body,
+                    ops,
+                    &mut inner,
+                    threaded,
+                    require_lvalue,
+                    depth + 1,
+                )
+            }
+            ExprKind::CallLocal(slot, args) => {
+                let arg_threaded = args
+                    .iter()
+                    .any(|a| target_reaches_threaded(a, ops, scopes, threaded, true, depth + 1));
+                let idx = scopes.len().checked_sub(1 + slot.depth as usize);
+                match idx.and_then(|i| scopes.get(i)).copied() {
+                    Some(Scope::Let(g)) => {
+                        let Some(d) = g.defs.get(slot.idx as usize) else {
+                            return false;
+                        };
+                        if d.recursive {
+                            return false;
+                        }
+                        let saved = scopes.split_off(idx.unwrap() + 1);
+                        if !d.params.is_empty() {
+                            scopes.push(Scope::Param(arg_threaded));
+                        }
+                        let hit = target_reaches_threaded(
+                            &d.body,
+                            ops,
+                            scopes,
+                            threaded,
+                            require_lvalue,
+                            depth + 1,
+                        );
+                        if !d.params.is_empty() {
+                            scopes.pop();
+                        }
+                        scopes.extend(saved);
+                        hit
+                    }
+                    Some(Scope::Param(p)) => p || arg_threaded,
+                    _ => false,
+                }
+            }
+            ExprKind::Local(slot) => {
+                let idx = scopes.len().checked_sub(1 + slot.depth as usize);
+                match idx.and_then(|i| scopes.get(i)).copied() {
+                    Some(Scope::Let(g)) => {
+                        let Some(d) = g.defs.get(slot.idx as usize) else {
+                            return false;
+                        };
+                        if d.recursive || !d.params.is_empty() {
+                            return false;
+                        }
+                        let saved = scopes.split_off(idx.unwrap() + 1);
+                        let hit = target_reaches_threaded(
+                            &d.body,
+                            ops,
+                            scopes,
+                            threaded,
+                            require_lvalue,
+                            depth + 1,
+                        );
+                        scopes.extend(saved);
+                        hit
+                    }
+                    Some(Scope::Param(p)) => p,
+                    Some(Scope::Value) | None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn temporal_atoms<'a, 's>(plan: &'a TemporalPlan<'s>) -> Vec<&'a TemporalAtom<'s>> {
         let mut out: Vec<&'a TemporalAtom<'s>> = plan.state.iter().chain(&plan.step).collect();
         if let Some(replay) = &plan.replay {
@@ -746,75 +915,8 @@ fn has_uncompilable_threaded_alias<'s>(
         }
         out
     }
-    // any threaded alias reachable from Init or ENABLED/Fresh can assign or prime a variable
-    let mut init_and_enabled: Vec<&'s Expr> = program.plan.init.iter().collect();
-    let mut all_roots: Vec<&'s Expr> = program
-        .plan
-        .checked_exprs()
-        .chain(actions.iter().map(|a| a.expr))
-        .chain(checks.all().map(|(_, c)| c.expr))
-        .chain(checks.constraints.iter().map(|c| c.expr))
-        .chain(checks.action_constraints.iter().map(|c| c.expr))
-        .collect();
-    if let Some(plan) = temporal {
-        for atom in temporal_atoms(plan) {
-            match atom.test {
-                TemporalTest::Pred(e) => all_roots.push(e),
-                TemporalTest::Enabled { act, sub } => {
-                    init_and_enabled.push(act);
-                    init_and_enabled.push(sub);
-                    all_roots.push(act);
-                    all_roots.push(sub);
-                }
-                TemporalTest::Angle { act, sub, .. }
-                | TemporalTest::Square { act, sub }
-                | TemporalTest::Implied { act, sub } => {
-                    all_roots.push(act);
-                    all_roots.push(sub);
-                }
-            }
-        }
-    }
-    let needs_threaded_alias = |roots: &[&'s Expr]| -> bool {
-        let mut saw_threaded = false;
-        let mut saw_alias_form = false;
-        walk(roots, ops, &mut |e| {
-            if program.threaded_aliases.contains(&e.id()) {
-                saw_threaded = true;
-            }
-            match &e.kind {
-                ExprKind::Prime(_) | ExprKind::Fresh(_) => saw_alias_form = true,
-                ExprKind::Unchanged(x) | ExprKind::SquareAct(_, x) | ExprKind::AngleAct(_, x)
-                    if !is_var_tuple(x) =>
-                {
-                    saw_alias_form = true;
-                }
-                ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) if may_resolve_alias(lhs) => {
-                    saw_alias_form = true;
-                }
-                ExprKind::Builtin(BuiltinId::Subseteq, args)
-                    if args.len() == 2 && may_resolve_alias(&args[0]) =>
-                {
-                    saw_alias_form = true;
-                }
-                _ => {}
-            }
-        });
-        saw_threaded && saw_alias_form
-    };
-    let mut enabled_roots: Vec<&'s Expr> = Vec::new();
-    walk(&all_roots, ops, &mut |e| match &e.kind {
-        ExprKind::Enabled(inner) => enabled_roots.push(inner),
-        ExprKind::Fresh(f) => enabled_roots.push(&f.sub),
-        _ => {}
-    });
-    init_and_enabled.extend(enabled_roots);
-    if needs_threaded_alias(&init_and_enabled) {
-        return true;
-    }
-    // in action contexts, a threaded alias can only enter alias/UNCHANGED resolution when a
-    // prime wrapper, non-variable UNCHANGED/action subscript, or alias-shaped assignment LHS
-    // is reachable alongside it
+
+    let init_roots: Vec<&'s Expr> = program.plan.init.iter().collect();
     let mut action_roots: Vec<&'s Expr> = program
         .plan
         .next
@@ -824,10 +926,16 @@ fn has_uncompilable_threaded_alias<'s>(
         .chain(checks.action.iter().map(|c| c.expr))
         .chain(checks.action_constraints.iter().map(|c| c.expr))
         .collect();
+    let mut state_roots: Vec<&'s Expr> = program
+        .plan
+        .checked_exprs()
+        .chain(checks.all().map(|(_, c)| c.expr))
+        .chain(checks.constraints.iter().map(|c| c.expr))
+        .collect();
     if let Some(plan) = temporal {
         for atom in temporal_atoms(plan) {
             match atom.test {
-                TemporalTest::Pred(_) => {}
+                TemporalTest::Pred(e) => state_roots.push(e),
                 TemporalTest::Enabled { act, sub }
                 | TemporalTest::Angle { act, sub, .. }
                 | TemporalTest::Square { act, sub }
@@ -838,7 +946,279 @@ fn has_uncompilable_threaded_alias<'s>(
             }
         }
     }
-    needs_threaded_alias(&action_roots)
+
+    // pre-scan whether any CallLocal passes a variable-alias threaded call, so lambdas and
+    // operator arguments passed through higher-order parameters know whether their param can
+    // carry a threaded alias
+    let lambda_gets_threaded = {
+        let mut seen = vec![false; ops.len()];
+        let mut hit = false;
+        fn scan<'s>(
+            e: &'s Expr,
+            ops: &'s [OpDef],
+            scopes: &mut Vec<Scope<'s>>,
+            threaded: &HashSet<ExprId>,
+            seen: &mut [bool],
+            hit: &mut bool,
+        ) {
+            if *hit {
+                return;
+            }
+            match &e.kind {
+                ExprKind::CallLocal(_, args) => {
+                    if args
+                        .iter()
+                        .any(|a| target_reaches_threaded(a, ops, scopes, threaded, true, 0))
+                    {
+                        *hit = true;
+                        return;
+                    }
+                    for a in args {
+                        scan(a, ops, scopes, threaded, seen, hit);
+                    }
+                }
+                ExprKind::Call(op, args) => {
+                    for a in args {
+                        scan(a, ops, scopes, threaded, seen, hit);
+                    }
+                    if !std::mem::replace(&mut seen[op.index()], true) {
+                        let def = &ops[op.index()];
+                        let mut inner = if def.params.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Scope::Param(false)]
+                        };
+                        scan(&def.body, ops, &mut inner, threaded, seen, hit);
+                    }
+                }
+                ExprKind::OpRef(op) => {
+                    if !std::mem::replace(&mut seen[op.index()], true) {
+                        let def = &ops[op.index()];
+                        let mut inner = if def.params.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Scope::Param(false)]
+                        };
+                        scan(&def.body, ops, &mut inner, threaded, seen, hit);
+                    }
+                }
+                ExprKind::Let(g, body) => {
+                    scopes.push(Scope::Let(g));
+                    for d in &g.defs {
+                        if !d.params.is_empty() {
+                            scopes.push(Scope::Param(false));
+                            scan(&d.body, ops, scopes, threaded, seen, hit);
+                            scopes.pop();
+                        } else {
+                            scan(&d.body, ops, scopes, threaded, seen, hit);
+                        }
+                    }
+                    scan(body, ops, scopes, threaded, seen, hit);
+                    scopes.pop();
+                }
+                ExprKind::Lambda(l) => {
+                    scopes.push(Scope::Param(false));
+                    scan(&l.body, ops, scopes, threaded, seen, hit);
+                    scopes.pop();
+                }
+                ExprKind::Quant(_, bs, body)
+                | ExprKind::FuncCons(bs, body)
+                | ExprKind::SetMap(body, bs) => {
+                    for b in bs {
+                        scan(&b.set, ops, scopes, threaded, seen, hit);
+                    }
+                    let n = bs.len();
+                    for _ in 0..n {
+                        scopes.push(Scope::Value);
+                    }
+                    scan(body, ops, scopes, threaded, seen, hit);
+                    scopes.truncate(scopes.len() - n);
+                }
+                ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                    scan(&b.set, ops, scopes, threaded, seen, hit);
+                    scopes.push(Scope::Value);
+                    scan(body, ops, scopes, threaded, seen, hit);
+                    scopes.pop();
+                }
+                ExprKind::Except(f, updates) => {
+                    scan(f, ops, scopes, threaded, seen, hit);
+                    for (path, rhs) in updates {
+                        for el in path {
+                            if let PathEl::Idx(xs) = el {
+                                for x in xs {
+                                    scan(x, ops, scopes, threaded, seen, hit);
+                                }
+                            }
+                        }
+                        scopes.push(Scope::Value);
+                        scan(rhs, ops, scopes, threaded, seen, hit);
+                        scopes.pop();
+                    }
+                }
+                _ => e.each_child(&mut |c| scan(c, ops, scopes, threaded, seen, hit)),
+            }
+        }
+        let mut scopes = Vec::new();
+        for &r in init_roots.iter().chain(&action_roots).chain(&state_roots) {
+            scan(r, ops, &mut scopes, threaded, &mut seen, &mut hit);
+            if hit {
+                break;
+            }
+        }
+        hit
+    };
+
+    struct Walker<'s> {
+        ops: &'s [OpDef],
+        threaded: &'s HashSet<ExprId>,
+        lambda_gets_threaded: bool,
+        // indexed by [op.index()][in_init as usize][passed_threaded as usize]
+        seen: Vec<[[bool; 2]; 2]>,
+        hit: bool,
+    }
+
+    impl<'s> Walker<'s> {
+        fn visit(&mut self, e: &'s Expr, scopes: &mut Vec<Scope<'s>>, in_init: bool) {
+            if self.hit {
+                return;
+            }
+            let target = match &e.kind {
+                ExprKind::Fresh(f) => Some((&f.sub, false)),
+                ExprKind::Prime(inner) => Some((inner.as_ref(), false)),
+                ExprKind::Unchanged(x) | ExprKind::SquareAct(_, x) | ExprKind::AngleAct(_, x) => {
+                    Some((x.as_ref(), false))
+                }
+                ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) if in_init => {
+                    Some((lhs.as_ref(), true))
+                }
+                ExprKind::Builtin(BuiltinId::Subseteq, args) if in_init && args.len() == 2 => {
+                    Some((&args[0], true))
+                }
+                _ => None,
+            };
+            if let Some((x, require_lvalue)) = target
+                && target_reaches_threaded(x, self.ops, scopes, self.threaded, require_lvalue, 0)
+            {
+                self.hit = true;
+                return;
+            }
+
+            match &e.kind {
+                ExprKind::Enabled(inner) => {
+                    self.visit(inner, scopes, false);
+                }
+                ExprKind::Call(op, args) => {
+                    let arg_threaded = args.iter().any(|a| {
+                        target_reaches_threaded(a, self.ops, scopes, self.threaded, true, 0)
+                    });
+                    for a in args {
+                        self.visit(a, scopes, in_init);
+                    }
+                    let slot =
+                        &mut self.seen[op.index()][usize::from(in_init)][usize::from(arg_threaded)];
+                    if !std::mem::replace(slot, true) {
+                        let def = &self.ops[op.index()];
+                        let mut inner = if def.params.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Scope::Param(arg_threaded)]
+                        };
+                        self.visit(&def.body, &mut inner, in_init);
+                    }
+                }
+                ExprKind::OpRef(op) => {
+                    let arg_threaded = self.lambda_gets_threaded;
+                    let slot =
+                        &mut self.seen[op.index()][usize::from(in_init)][usize::from(arg_threaded)];
+                    if !std::mem::replace(slot, true) {
+                        let def = &self.ops[op.index()];
+                        let mut inner = if def.params.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Scope::Param(arg_threaded)]
+                        };
+                        self.visit(&def.body, &mut inner, in_init);
+                    }
+                }
+                ExprKind::Let(g, body) => {
+                    scopes.push(Scope::Let(g));
+                    for d in &g.defs {
+                        if !d.params.is_empty() {
+                            scopes.push(Scope::Param(self.lambda_gets_threaded));
+                            self.visit(&d.body, scopes, in_init);
+                            scopes.pop();
+                        } else {
+                            self.visit(&d.body, scopes, in_init);
+                        }
+                    }
+                    self.visit(body, scopes, in_init);
+                    scopes.pop();
+                }
+                ExprKind::Lambda(l) => {
+                    scopes.push(Scope::Param(self.lambda_gets_threaded));
+                    self.visit(&l.body, scopes, in_init);
+                    scopes.pop();
+                }
+                ExprKind::Quant(_, bs, body)
+                | ExprKind::FuncCons(bs, body)
+                | ExprKind::SetMap(body, bs) => {
+                    for b in bs {
+                        self.visit(&b.set, scopes, in_init);
+                    }
+                    let n = bs.len();
+                    for _ in 0..n {
+                        scopes.push(Scope::Value);
+                    }
+                    self.visit(body, scopes, in_init);
+                    scopes.truncate(scopes.len() - n);
+                }
+                ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                    self.visit(&b.set, scopes, in_init);
+                    scopes.push(Scope::Value);
+                    self.visit(body, scopes, in_init);
+                    scopes.pop();
+                }
+                ExprKind::Except(f, updates) => {
+                    self.visit(f, scopes, in_init);
+                    for (path, rhs) in updates {
+                        for el in path {
+                            if let PathEl::Idx(xs) = el {
+                                for x in xs {
+                                    self.visit(x, scopes, in_init);
+                                }
+                            }
+                        }
+                        scopes.push(Scope::Value);
+                        self.visit(rhs, scopes, in_init);
+                        scopes.pop();
+                    }
+                }
+                _ => e.each_child(&mut |c| self.visit(c, scopes, in_init)),
+            }
+        }
+    }
+
+    let mut walker = Walker {
+        ops,
+        threaded,
+        lambda_gets_threaded,
+        seen: vec![[[false; 2]; 2]; ops.len()],
+        hit: false,
+    };
+    let mut scopes = Vec::new();
+    for (roots, in_init) in [
+        (&init_roots, true),
+        (&action_roots, false),
+        (&state_roots, false),
+    ] {
+        for &r in roots {
+            walker.visit(r, &mut scopes, in_init);
+            if walker.hit {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

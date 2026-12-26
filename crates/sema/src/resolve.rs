@@ -711,12 +711,17 @@ impl<'a> Resolver<'a> {
         target.iter().any(|sid| !self.subst_stack.contains(sid))
     }
 
-    /// Whether referencing global operator `id` enters a substituting `INSTANCE` from outside
-    fn crosses_op_subst(&self, id: OpId) -> bool {
-        self.g
-            .op_subst_stack
-            .get(id.index())
-            .is_some_and(|stack| self.crosses_subst(stack))
+    /// Whether referencing global operator `id` enters a substituting `INSTANCE` boundary:
+    /// either from outside `id`'s instance stack, or via a cfg replacement (`rebound`) whose
+    /// target carries its own `INSTANCE` substitution wrapper
+    fn crosses_op_subst(&self, id: OpId, rebound: bool) -> bool {
+        self.g.op_subst_stack.get(id.index()).is_some_and(|stack| {
+            if rebound {
+                !stack.is_empty()
+            } else {
+                self.crosses_subst(stack)
+            }
+        })
     }
 
     /// Whether resolving through this resolver followed any cfg operator replacement
@@ -1011,7 +1016,8 @@ impl<'a> Resolver<'a> {
                 };
                 return if self.params_of(id).is_empty() {
                     let call = mark_var(mk(ExprKind::Call(here, Vec::new())));
-                    if self.crosses_op_subst(id) {
+                    let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
+                    if self.crosses_op_subst(id, rebound) {
                         self.g.subst_boundary_calls.0.borrow_mut().insert(call.id());
                     }
                     call
@@ -1378,7 +1384,8 @@ impl<'a> Resolver<'a> {
             if is_threaded {
                 self.g.threaded_aliases.0.borrow_mut().insert(call.id());
             }
-            if self.crosses_op_subst(id) {
+            let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
+            if self.crosses_op_subst(id, rebound) {
                 self.g.subst_boundary_calls.0.borrow_mut().insert(call.id());
             }
             return call;

@@ -1036,3 +1036,114 @@ NextLetB == (LET B == UNCHANGED I!vars IN ENABLED B) /\ x' = x
         Verdict::Error(75),
     );
 }
+
+#[test]
+fn unchanged_boundary_module_scoped_cfg_overrides_match_tlc() {
+    let leaf = r#"---- MODULE L ----
+VARIABLE v
+alt == <<v>>
+single_v == v
+vars == <<v>>
+W == v
+Keep == UNCHANGED vars
+KeepW == UNCHANGED <<W>>
+====
+"#;
+    let inst = r#"---- MODULE M ----
+VARIABLE x
+root_alt == <<x>>
+INSTANCE L WITH v <- x
+Init == x = 0
+N1 == Keep
+N2 == KeepW
+====
+"#;
+    let ext = r#"---- MODULE M ----
+EXTENDS L
+Init == v = 0
+N1 == Keep
+====
+"#;
+
+    // module-scoped cfg override to a tuple operator inside a substituting INSTANCE enters a
+    // fresh SubstInNode boundary in TLC (exit 75), across interp, auto, jit, rustc, compact, spill
+    for (label, cfg) in [
+        (
+            "CONSTANT vars <- [L] alt crosses SubstInNode (exit 75)",
+            "INIT Init\nNEXT N1\nCHECK_DEADLOCK FALSE\nCONSTANT vars <- [L] alt\n",
+        ),
+        (
+            "CONSTANT W <- [L] alt in UNCHANGED <<W>> crosses SubstInNode (exit 75)",
+            "INIT Init\nNEXT N2\nCHECK_DEADLOCK FALSE\nCONSTANT W <- [L] alt\n",
+        ),
+    ] {
+        assert_verdict(label, inst, cfg, &[("L", leaf)], Verdict::Error(75));
+        for (at, (code, v)) in check_modes(inst, cfg, &[("L", leaf)], "interp") {
+            assert_eq!(code, Some(75), "{label} on {at}: {v}");
+        }
+    }
+
+    // root-level tuple override, single-variable module-scoped override, and EXTENDS (no
+    // substituting INSTANCE) all resolve cleanly to x' = x (1 distinct, 2 generated)
+    for (label, tla, cfg) in [
+        (
+            "CONSTANT vars <- root_alt unfolds outside INSTANCE",
+            inst,
+            "INIT Init\nNEXT N1\nCHECK_DEADLOCK FALSE\nCONSTANT vars <- root_alt\n",
+        ),
+        (
+            "CONSTANT vars <- [L] single_v unfolds single-variable alias",
+            inst,
+            "INIT Init\nNEXT N1\nCHECK_DEADLOCK FALSE\nCONSTANT vars <- [L] single_v\n",
+        ),
+        (
+            "EXTENDS L with CONSTANT vars <- [L] alt has no SubstInNode",
+            ext,
+            "INIT Init\nNEXT N1\nCHECK_DEADLOCK FALSE\nCONSTANT vars <- [L] alt\n",
+        ),
+    ] {
+        assert_verdict(label, tla, cfg, &[("L", leaf)], Verdict::Ok(1, 2));
+        for (at, (code, v)) in check_modes(tla, cfg, &[("L", leaf)], "interp") {
+            assert_eq!(code, Some(0), "{label} on {at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{label} on {at}: {v}");
+        }
+    }
+}
+
+#[test]
+fn constant_only_parameterized_instances_compile_on_all_backends() {
+    let const_mod = r#"---- MODULE C ----
+EXTENDS Naturals
+CONSTANT n
+Double == n * 2
+Quad == Double * 2
+====
+"#;
+    let main = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+P(n) == INSTANCE C
+Init == x = 0
+NextConst == (x < P(3)!Quad /\ x' = x + 1) \/ UNCHANGED vars
+NextQuant == (\E y \in 0..3 : y = x /\ P(y)!Quad < 12 /\ x' = y + 1) \/ UNCHANGED vars
+====
+"#;
+
+    // TLC: NextConst -> 13 distinct, 26 generated; NextQuant -> 4 distinct, 8 generated
+    // both compile and pass on jit, rustc, auto, --compact, and --spill (never ThreadedAlias)
+    assert_verdict(
+        "constant-only P(3)!Quad beside UNCHANGED vars compiles on all backends",
+        main,
+        "INIT Init\nNEXT NextConst\nCHECK_DEADLOCK FALSE\n",
+        &[("C", const_mod)],
+        Verdict::Ok(13, 26),
+    );
+    assert_verdict(
+        "constant-only P(y)!Quad under existential quantifier compiles on all backends",
+        main,
+        "INIT Init\nNEXT NextQuant\nCHECK_DEADLOCK FALSE\n",
+        &[("C", const_mod)],
+        Verdict::Ok(4, 8),
+    );
+}

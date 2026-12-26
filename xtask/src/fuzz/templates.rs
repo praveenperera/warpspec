@@ -953,7 +953,6 @@ fn literal_operators(rng: &mut Rng) -> TextSpec {
     }
 }
 
-/// A source wrapper and a Java fallback both have to see their configured helpers
 /// `UNCHANGED` across substituting `INSTANCE`, `LET`, and label boundaries, directly in
 /// `Next` and reached through `ENABLED` via `LET`, operator arguments, and `LAMBDA`
 fn unchanged_boundary(rng: &mut Rng) -> TextSpec {
@@ -1042,6 +1041,7 @@ Inv == {inv}
     }
 }
 
+/// A source wrapper and a Java fallback both have to see their configured helpers
 fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(16) == 3 {
         rng.next_u64();
