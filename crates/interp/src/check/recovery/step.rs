@@ -15,6 +15,7 @@ use crate::list::List;
 use crate::value::Value;
 
 use crate::check::PrintPhase;
+use crate::check::dfid::{Batch, ReplayCounts};
 use crate::check::failure::{At, Failure, recovery};
 use crate::check::judge::{Breach, InModel};
 use crate::check::recovery::render::Head;
@@ -51,7 +52,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
             return Ok((stack, None));
         };
-        let (met, caught) = self.replay_actions(i, s, depth, buf, failure)?;
+        let (met, caught) =
+            self.replay_actions(i, s, depth, buf, failure, ReplayCounts::Included)?;
         // only invariant errors carry a separate diagnostic exit in the report
         let expected = match &**failure {
             Failure::Next(b) => Some(b.cause.raised()),
@@ -89,9 +91,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         depth: u64,
         buf: &mut Vec<Option<Value>>,
         failure: &VerifiedFailure,
+        counts: ReplayCounts,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
-        let replay = || self.expand_again(i, s, depth, buf, failure);
+        let replay = || self.expand_again(i, s, depth, buf, failure, counts);
         m.output.prints.within(PrintPhase::Replay, replay)
     }
 
@@ -102,6 +105,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         depth: u64,
         buf: &mut Vec<Option<Value>>,
         failure: &VerifiedFailure,
+        counts: ReplayCounts,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
         let rng = m.rng_state();
@@ -119,7 +123,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             for index in 0..actions.len() {
                 let mut states = Vec::new();
                 let mut collect = |vars: &[Option<Value>], act: &crate::action::Act| {
-                    if states.len() as u64 >= self.prog.max_set_size {
+                    if self.prog.dfid.is_some() {
+                        Batch::check_size(states.len(), self.prog.max_set_size)?;
+                    } else if states.len() as u64 >= self.prog.max_set_size {
                         return Err(recovery("a diagnostic action larger than TLC's StateVec"));
                     }
                     if states.len() == states.capacity() {
@@ -151,7 +157,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         kind: Some(kind),
                     };
                 }
-                if self.prog.dfid.is_some() {
+                if matches!(counts, ReplayCounts::AddVectors) {
                     self.credit(states.len() as u64)?;
                 }
                 for (state, label, sources) in states {

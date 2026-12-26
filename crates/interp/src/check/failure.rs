@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::KeepCallStack;
 use warpspec_abi::finalization::CheckEnd;
 
 use crate::EvaluationDiagnostic;
@@ -150,17 +151,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         (replay, caught): (Replay, Option<EvaluationDiagnostic>),
         decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
-        // the pass that places the error meets the one that kept the last step from being
-        // rebuilt, but TLC reports the search's own first
-        let rebuilt = decision.rebuild_error.is_none();
-        let placed = |message| {
-            if let Some(diagnostic) = caught {
-                let fault = diagnostic.fault.clone();
-                self.m.output.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
-                if rebuilt { fault } else { message }
-            } else {
-                message
+        // DFID reports the original error before replay, which can take a different
+        // path after a register write and finish without a stack
+        let keep_call_stack = match replay {
+            Replay::Quiet | Replay::Violated(_) if self.prog.dfid.is_some() => {
+                KeepCallStack::Cleared
             }
+            _ => replay_stack(replay),
+        };
+        // a failed rebuild also leaves the original error in place
+        let rebuilt = decision.rebuild_error.is_none();
+        let placed = |message| match &caught {
+            Some(diagnostic) if rebuilt && self.prog.dfid.is_none() => diagnostic.fault.clone(),
+            _ => message,
         };
         let (verdict, mut trace) = match f.into_failure() {
             Failure::Deadlock(i) => {
@@ -243,7 +246,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         property,
                         message,
                         cause,
-                        keep_call_stack: replay_stack(replay),
+                        keep_call_stack,
                     },
                     Some(t),
                 )
@@ -263,9 +266,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         action,
                         message,
                         cause: b.cause,
-                        // TLC's replay of the state raises the error again, so the only
-                        // replay that changes its exit is the one its liveness step skipped
-                        keep_call_stack: replay_stack(replay),
+                        keep_call_stack,
                         then_deadlocked: b.then_deadlocked,
                     },
                     Some(t),
@@ -292,6 +293,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 )
             }
         };
+        if let Some(diagnostic) = caught {
+            self.m.output.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
+        }
         if let Some(t) = &mut trace {
             t.recovery = Some(decision);
         }

@@ -1117,13 +1117,6 @@ impl<'a> Builder<'a> {
         init: Option<&'a InitDiagnostic>,
         report: &'a Report,
     ) {
-        if let Some(dfid) = resolved.dfid
-            && let Some(TraceFailure::EvalError(site)) =
-                report.trace.as_ref().and_then(Trace::failure)
-            && !dfid.can_diagnose(site, resolved.answer.trace_states())
-        {
-            return;
-        }
         let verdict = resolved.answer.verdict();
         let replay = || match report.messages.evaluation.as_deref() {
             Some(diagnostic) if resolved.dfid.is_some() => Stack::Dfid(&diagnostic.stack),
@@ -1144,7 +1137,7 @@ impl<'a> Builder<'a> {
             Verdict::InvariantError {
                 at: InvariantErrorAt::Successor(Replay::Raised { .. }),
                 ..
-            } if resolved.dfid.is_some() => replay(),
+            } => replay(),
             Verdict::NextError {
                 message,
                 keep_call_stack: KeepCallStack::Kept,

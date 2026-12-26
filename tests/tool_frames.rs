@@ -870,6 +870,137 @@ fn dfid_reports_the_exception_that_escaped_the_step() {
     }
 }
 
+fn assert_positions(text: &str, line: u32, spans: &[(u32, u32)]) {
+    let expected = spans
+        .iter()
+        .enumerate()
+        .map(|(i, (start, end))| {
+            format!("{i}. Line {line}, column {start} to line {line}, column {end} in Order")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains(&format!(
+        "@!@!@STARTMSG 2103:1 @!@!@\nThe error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{expected}\n\n"
+    )), "{text}");
+    assert!(
+        !text.contains("The error occurred when TLC was evaluating the nested expressions."),
+        "{text}"
+    );
+}
+
+#[test]
+fn dfid_replays_whole_actions_after_the_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Single == PrintT("next") /\ x' = 1 \div x
+A1 == PrintT("a1") /\ x' = x + 1
+A2 == PrintT("a2") /\ x' = 1 \div x
+Pair == A1 \/ A2"#;
+    for (next, prints, counts, distinct, line, spans) in [
+        (
+            "Single",
+            &["\"next\""][..],
+            [1, 1],
+            1,
+            5,
+            [(11, 41), (11, 24), (29, 41), (34, 41)],
+        ),
+        (
+            "Pair",
+            &["\"a1\"", "\"a2\""][..],
+            [2, 3],
+            2,
+            7,
+            [(7, 35), (7, 18), (23, 35), (28, 35)],
+        ),
+    ] {
+        let spec = module_fixture(dir.path(), body, &format!("INIT Init NEXT {next}"));
+        for (bound, generated) in ["2", "3"].into_iter().zip(counts) {
+            let out = run(&["tlc", "-tool", "-workers", "1", "-dfid", bound, &spec]);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(255), "{text}");
+            let mut expected = vec!["2208:0"];
+            expected.extend_from_slice(prints);
+            expected.extend(["1000:1", "2179:0", "2121:1", "2216:4"]);
+            if bound == "3" {
+                expected.extend_from_slice(prints);
+                expected.push("2103:1");
+                assert_positions(text, line, &spans);
+            }
+            expected.extend(["2206:0", "2204:0", "2186:0"]);
+            assert!(events(text).ends_with(&expected), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found."
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dfid_has_no_stack_when_the_last_iteration_revisits_a_shallow_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = module_fixture(
+        dir.path(),
+        r"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A0 == x = 0 /\ TLCSet(1, 0) /\ x' \in {1, 2}
+A1 == x = 1 /\ x' = 3
+A3 == x = 3 /\ TLCSet(1, 1) /\ x' = 4
+A2 == x = 2 /\ x' = 5
+Next == A0 \/ A1 \/ A3 \/ A2
+P == [][IF x = 2 /\ TLCGet(1) = 1 THEN 1 \div 0 = 1 ELSE TRUE]_x",
+        "INIT Init NEXT Next PROPERTY P CHECK_DEADLOCK FALSE",
+    );
+    // TLC can visit either branch first, while WarpSpec visits the writer first
+    let out = run(&[
+        "tlc", "-tool", "-workers", "1", "-dfid", "4", "-seed", "42", &spec,
+    ]);
+    let codes = frames(&out, 13);
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(
+        codes.contains(&(2113, 1)) && !codes.contains(&(2103, 1)),
+        "{text}"
+    );
+    assert!(
+        text.contains("12 states generated, 6 distinct states found."),
+        "{text}"
+    );
+    for (i, x) in [(1, 0), (2, 2), (3, 5)] {
+        assert!(text.contains(&format!("{i}:\nx = {x}\n")), "{text}");
+    }
+}
+
+#[test]
+fn dfid_counts_a_quiet_replay_without_reporting_a_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = module_fixture(
+        dir.path(),
+        r"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN TLCSet(1,0) /\ x' = 1
+        ELSE IF TLCGet(1) = 0 THEN TLCSet(1,1) /\ x' = 1 \div 0 ELSE x' = 1",
+        "INIT Init NEXT Next",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", "-dfid", "4", &spec]);
+    let codes = frames(&out, 255);
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(
+        codes.contains(&(2179, 0)) && !codes.contains(&(2103, 1)),
+        "{text}"
+    );
+    assert!(
+        text.contains("4 states generated, 2 distinct states found."),
+        "{text}"
+    );
+}
+
 #[test]
 fn dfid_only_diffs_a_false_invariant_and_replays_within_the_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -892,45 +1023,68 @@ Index == x=0 \/ <<x>>[2] = 1";
     let division = (255, 1000, Some(2179));
     let pruned = "Next CONSTRAINT Inv INVARIANT Bad";
     let late_action = "Next ACTION_CONSTRAINT LaterGuard";
+    let spec = module_fixture(
+        dir.path(),
+        &format!("EXTENDS Integers, TLC\n{body}"),
+        &format!("INIT Init NEXT {pruned}"),
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(frames(&out, 255).contains(&(2111, 1)), "{text}");
+    assert_totals(text, 2, 1, 0, 1);
+    assert_positions(text, 9, &[(8, 23), (8, 19)]);
+    let bad = Some((9, &[(8, 23), (8, 19)][..]));
     for (selection, bound, (exit, error, nested), (depth, generated, distinct), stack) in [
-        ("Next INVARIANT Inv", 3, (12, 2110, None), (2, 2, 2), false),
-        ("Dead", 3, (11, 2114, None), (2, 3, 2), false),
-        ("Unassigned", 3, (75, 2109, None), (2, 2, 1), false),
+        ("Next INVARIANT Inv", 3, (12, 2110, None), (2, 2, 2), None),
+        ("Dead", 3, (11, 2114, None), (2, 3, 2), None),
+        ("Unassigned", 3, (75, 2109, None), (2, 2, 1), None),
+        ("Next PROPERTY Action", 3, (13, 2112, None), (2, 2, 2), None),
+        ("Next PROPERTY BadAct", 2, property_error, (2, 2, 2), None),
         (
-            "Next PROPERTY Action",
+            "Next PROPERTY BadAct",
             3,
-            (13, 2112, None),
-            (2, 2, 2),
-            false,
+            property_error,
+            (2, 3, 2),
+            Some((12, &[(13, 28), (14, 25), (14, 21)][..])),
         ),
-        ("Next PROPERTY BadAct", 2, property_error, (2, 2, 2), false),
-        ("Next PROPERTY BadAct", 3, property_error, (2, 3, 2), true),
-        ("Next INVARIANT Bad", 2, invariant_error, (2, 2, 2), false),
-        ("Next INVARIANT Bad", 3, invariant_error, (2, 3, 2), false),
-        ("Next INVARIANT Later", 3, invariant_error, (3, 4, 3), false),
-        ("Next INVARIANT Later", 4, invariant_error, (3, 5, 3), false),
-        (pruned, 2, invariant_error, (2, 2, 1), false),
-        (pruned, 3, invariant_error, (2, 3, 1), true),
-        ("Next CONSTRAINT Bad", 2, division, (2, 2, 1), false),
-        ("Next CONSTRAINT Bad", 3, division, (2, 3, 1), true),
-        ("Next CONSTRAINT Later", 3, division, (3, 4, 2), false),
-        ("Next CONSTRAINT Later", 4, division, (3, 5, 2), true),
+        ("Next INVARIANT Bad", 2, invariant_error, (2, 2, 2), None),
+        ("Next INVARIANT Bad", 3, invariant_error, (2, 3, 2), None),
+        ("Next INVARIANT Later", 3, invariant_error, (3, 4, 3), None),
+        ("Next INVARIANT Later", 4, invariant_error, (3, 5, 3), None),
+        (pruned, 2, invariant_error, (2, 2, 1), None),
+        (pruned, 3, invariant_error, (2, 3, 1), bad),
+        ("Next CONSTRAINT Bad", 2, division, (2, 2, 1), None),
+        ("Next CONSTRAINT Bad", 3, division, (2, 3, 1), bad),
+        ("Next CONSTRAINT Later", 3, division, (3, 4, 2), None),
+        (
+            "Next CONSTRAINT Later",
+            4,
+            division,
+            (3, 5, 2),
+            Some((10, &[(10, 26), (10, 21)][..])),
+        ),
+        ("Next ACTION_CONSTRAINT Guard", 2, division, (2, 2, 1), None),
         (
             "Next ACTION_CONSTRAINT Guard",
-            2,
+            3,
             division,
-            (2, 2, 1),
-            false,
+            (2, 3, 1),
+            Some((13, &[(10, 26), (10, 22)][..])),
         ),
-        ("Next ACTION_CONSTRAINT Guard", 3, division, (2, 3, 1), true),
-        (late_action, 3, division, (3, 4, 2), false),
-        (late_action, 4, division, (3, 5, 2), true),
+        (late_action, 3, division, (3, 4, 2), None),
+        (
+            late_action,
+            4,
+            division,
+            (3, 5, 2),
+            Some((14, &[(15, 31), (15, 27)][..])),
+        ),
         (
             "Next CONSTRAINT Index",
             3,
             (255, 1000, None),
             (2, 3, 1),
-            true,
+            Some((15, &[(10, 28), (17, 28), (17, 24), (17, 21)][..])),
         ),
     ] {
         let spec = module_fixture(
@@ -959,7 +1113,8 @@ Index == x=0 \/ <<x>>[2] = 1";
                 (if invariant { 2217 } else { 2216 }, 4),
                 depth,
             ));
-            if stack {
+            if let Some((line, spans)) = stack {
+                assert_positions(text, line, spans);
                 expected.push((2103, 1));
             }
             expected.extend([(2206, 0), (2204, 0), (2186, 0)]);
