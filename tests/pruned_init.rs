@@ -4,11 +4,22 @@
 mod harness;
 
 use std::path::Path;
+use std::process::Command;
 
 use serde_json::{Value, json};
 
 fn check(spec: &Path, cfg: &Path, cache: &Path, backend: &str, flags: &[&str]) -> Value {
-    let out = harness::warpspec(&["check", "--cpu", "--json", "--cpu-backend", backend])
+    let args = ["check", "--cpu", "--json", "--cpu-backend", backend];
+    run(harness::warpspec(&args), spec, cfg, cache, flags)
+}
+
+fn warm_auto(spec: &Path, cfg: &Path, cache: &Path) -> Value {
+    let cmd = harness::tier0(&["check", "--cpu", "--json", "--cpu-backend", "auto"]);
+    run(cmd, spec, cfg, cache, &[])
+}
+
+fn run(mut cmd: Command, spec: &Path, cfg: &Path, cache: &Path, flags: &[&str]) -> Value {
+    let out = cmd
         .arg(spec)
         .arg(cfg)
         .arg("--cache-dir")
@@ -88,8 +99,13 @@ fn compare(
             assert_eq!(r["cache"]["hit"], hit, "{r}");
         }
     }
+    let warm = warm_auto(spec, cfg, &dir.path().join("images"));
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["exit_code"], exit, "{warm}");
+    assert_eq!(warm["error"], reference["error"], "{warm}");
     for backend in ["jit", "rustc"] {
-        let compact = &["--compact", "16"];
+        // the wrapped-error cases insert 8,281 distinct roots before raising
+        let compact = &["--compact", "32768"];
         match key {
             Key::State => {
                 let r = run(backend, compact);
@@ -286,6 +302,192 @@ fn failures_on_pruned_rows_keep_their_property_and_fault_counts() {
             Some(x),
             &[],
         );
+    }
+}
+
+#[test]
+fn tlc_eval_wraps_initial_errors_after_a_complete_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Eval.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+    for operand in [
+        r"1 \div 0",
+        "Head(<<>>)",
+        r#"Assert(FALSE, "no")"#,
+        r"x \div 0",
+        r"TLCEval(x \div 0)",
+    ] {
+        std::fs::write(
+            &spec,
+            format!(
+                r"---- MODULE Eval ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, y
+Init == (x \in 0..90 /\ y \in 0..90) \/ (TLCEval({operand}) = 1 /\ x = 1 /\ y = 1)
+Next == UNCHANGED <<x,y>>
+====
+"
+            ),
+        )
+        .unwrap();
+        compare(
+            &spec,
+            &cfg,
+            Key::State,
+            75,
+            Some((8281, 8281, 1)),
+            None,
+            &[],
+        );
+    }
+}
+
+#[test]
+fn a_pass_does_not_replay_the_initial_register_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("GetPass.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r"---- MODULE GetPass ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 30)
+Init == x \in 0..TLCGet(1)
+Next == x' = x
+====
+",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+    compare(&spec, &cfg, Key::State, 0, Some((62, 31, 1)), None, &[]);
+}
+
+#[test]
+fn replaying_init_with_register_reads_needs_the_live_interpreter() {
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Pruned,
+        Late,
+        BeforeEmission,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("Register.cfg");
+    for (name, body, checks, failure) in [
+        (
+            "GetPruned",
+            r"VARIABLES x, y
+ASSUME TLCSet(1, 30)
+Init == x \in 0..500 /\ y \in 0..TLCGet(1)
+Next == UNCHANGED <<x,y>>
+Keep == x % 50 = 0
+Inv == ~(x = 499 /\ y = 30)",
+            "CONSTRAINT Keep\nINVARIANT Inv",
+            Failure::Pruned,
+        ),
+        (
+            "GetLate",
+            r"VARIABLE x
+ASSUME TLCSet(1, 30)
+Init == x \in 0..TLCGet(1) \/ x = 1 \div 0
+Next == x' = x",
+            "",
+            Failure::Late,
+        ),
+        (
+            "GetUnset",
+            r"VARIABLE x
+Init == x \in 0..30 \/ x = TLCGet(55)
+Next == x' = x",
+            "",
+            Failure::Late,
+        ),
+        (
+            "GetUnsetFirst",
+            "VARIABLE x\nInit == x = TLCGet(55)\nNext == x' = x",
+            "",
+            Failure::BeforeEmission,
+        ),
+    ] {
+        let spec = dir.path().join(format!("{name}.tla"));
+        let cache = dir.path().join(name);
+        std::fs::write(
+            &spec,
+            format!("---- MODULE {name} ----\nEXTENDS Naturals, Sequences, TLC\n{body}\n====\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            format!("INIT Init\nNEXT Next\n{checks}\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .unwrap();
+        let reference = check(&spec, &cfg, &cache, "interp", &[]);
+        let verify = |r: &Value| {
+            for field in [
+                "exit_code",
+                "result",
+                "error",
+                "trace",
+                "violation",
+                "prints",
+            ] {
+                assert_eq!(r[field], reference[field], "{field}: {r}");
+            }
+            match failure {
+                Failure::Late | Failure::BeforeEmission => {
+                    let (n, depth) = if matches!(failure, Failure::Late) {
+                        (31, 1)
+                    } else {
+                        (0, 0)
+                    };
+                    assert_eq!(r["exit_code"], 75, "{r}");
+                    assert_eq!(r["error"]["kind"], "init_evaluation", "{r}");
+                    let totals = harness::closing(r);
+                    assert_eq!(totals["generated"], n, "{r}");
+                    assert_eq!(totals["distinct"], n, "{r}");
+                    assert_eq!(totals["depth"], depth, "{r}");
+                }
+                Failure::Pruned => {
+                    assert_eq!(r["exit_code"], 12, "{r}");
+                    assert_eq!(r["violation"]["property"], "Inv", "{r}");
+                    assert_eq!(r["trace"][0]["vars"], json!({"x":499,"y":30}), "{r}");
+                    assert_eq!(r["trace"][0]["pruned"], true, "{r}");
+                    assert!(r["stats"].is_null() && r["stopped_bfs"].is_null(), "{r}");
+                }
+            }
+        };
+        verify(&check(&spec, &cfg, &cache, harness::AUTO_COLD, &[]));
+        // the regular harness disables tier zero. fallback clears cache details
+        // from the report, so check the image pair before the warm runs
+        verify(&check(&spec, &cfg, &cache, "auto", &[]));
+        if !matches!(failure, Failure::BeforeEmission) {
+            for (subdir, ext) in [("code", "wscode"), ("meta", "wsmeta")] {
+                assert!(
+                    std::fs::read_dir(cache.join("v1").join(subdir))
+                        .unwrap()
+                        .any(|file| file.unwrap().path().extension().is_some_and(|e| e == ext))
+                );
+            }
+        }
+        verify(&warm_auto(&spec, &cfg, &cache));
+        verify(&check(&spec, &cfg, &cache, "auto", &[]));
+        for backend in ["jit", "rustc"] {
+            let images = if backend == "rustc" {
+                harness::cache_dir()
+            } else {
+                cache.clone()
+            };
+            let r = check(&spec, &cfg, &images, backend, &[]);
+            if matches!(failure, Failure::BeforeEmission) {
+                // no compiled search starts before a first-branch fault
+                verify(&r);
+            } else {
+                assert_eq!(r["exit_code"], 1, "{r}");
+                assert_eq!(r["error"]["reason"], "unsupported", "{r}");
+                assert!(r["trace"].is_null() && r["stats"].is_null(), "{r}");
+            }
+        }
     }
 }
 

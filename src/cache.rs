@@ -24,7 +24,7 @@ use warpspec_interp::{CompilerInput, PackedModel};
 use warpspec_lir::{
     VerifiedModule,
     cpu::lower_cpu_module,
-    ir::{InitStop, Intern, LayoutId},
+    ir::{InitReplay, InitStop, Intern, LayoutId},
     meta::{Liveness, ModelMeta, Pruned},
 };
 use warpspec_trace::{Layout, Val};
@@ -150,6 +150,7 @@ pub(crate) struct CachedModel {
     pub(crate) layout: Layout,
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
+    pub(crate) init_replay: InitReplay,
     pub(crate) unkeyed_init: Vec<UnkeyedInit>,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
@@ -1180,6 +1181,7 @@ fn load_warm_jit_locked(
         layout: cached.layout,
         intern: cached.intern,
         init_stop: cached.init_stop,
+        init_replay: img_meta.init_replay,
         unkeyed_init: cached.unkeyed_init,
         checks_liveness: cached.checks_liveness,
         module_digest: cached.module_digest,

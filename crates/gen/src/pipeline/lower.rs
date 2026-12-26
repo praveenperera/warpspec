@@ -51,7 +51,7 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
 use warpspec_lir::interp::{Interp, Value};
-use warpspec_lir::ir::{HostFn, Int, Pass, RecoveryEffects, Ty};
+use warpspec_lir::ir::{HostFn, InitReplay, Int, Pass, RecoveryEffects, Ty};
 use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
@@ -1068,6 +1068,17 @@ fn module(
         }
         meta.view = input.plan.view.is_some();
         initial_evidence(meta, init, input.request.target().is_gpu())?;
+        // specialization can fold a startup register into a constant. witness
+        // verification runs the original predicate and constraints, not the fold
+        let facts = core.layout().program();
+        meta.init_replay = if std::iter::once(facts.search.init)
+            .chain(input.checks.constraints.iter().map(|c| c.expr))
+            .any(|e| facts.effects.at(e.id()).reads_registers)
+        {
+            InitReplay::LiveRegisters
+        } else {
+            InitReplay::Independent
+        };
         meta.symmetry = layout.has_symmetry;
         if let Some(rt) = rt {
             meta.runtime = true;

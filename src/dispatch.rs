@@ -33,6 +33,7 @@ use warpspec_interp::{
     self as interp, CompiledRegisters, CompiledSeenStates, InitCount, LiveEffects, PackedModel,
     ReadyRun, RunConfig, StartupOutcome, Stats, Stop,
 };
+use warpspec_lir::ir::InitReplay;
 
 mod build;
 mod effects;
@@ -824,6 +825,15 @@ enum ExecModel {
 }
 
 impl ExecModel {
+    fn init_replay(&self) -> InitReplay {
+        match self {
+            Self::Compiled(p) => p
+                .lir()
+                .map_or(InitReplay::LiveRegisters, |m| m.meta.init_replay),
+            Self::Cached(c) => c.init_replay,
+        }
+    }
+
     fn uses_intern(&self) -> bool {
         match self {
             Self::Compiled(p) => p.layout().uses_intern(),
@@ -1373,7 +1383,27 @@ fn execute(
         ))
     })
     .flatten();
+    // a pass supplies totals directly. verification of a witness repeats Init
+    // with effects deferred, so it cannot read even a register fixed at startup.
+    // bind first so malformed claims never turn into interpreter retries
+    let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
+        && !matches!(
+            claim.outcome(),
+            SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
+                | SearchExit::Dfid(DfidExit::Finished { .. })
+        );
     let bound = ready.bind_packed_claim(&bound, &exec_model, claim, registers, seen)?;
+    if needs_registers {
+        return policy.decline(
+            ready,
+            plan,
+            Retry::Unsupported(
+                "verifying this witness requires a TLC register read in Init".into(),
+            ),
+            tier0,
+            output,
+        );
+    }
     let (run, verified) = ready.accept_claim(bound)?;
     output.index = index;
     output.liveness = liveness;

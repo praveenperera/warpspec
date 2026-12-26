@@ -318,6 +318,27 @@ Next == UNCHANGED x",
 }
 
 #[test]
+fn tlc_eval_does_not_expose_a_conditional_undefined_site() {
+    let case = Case {
+        name: "ConditionalRaise",
+        body: r"VARIABLES x, y
+Init == x \in 0..1 /\ y = 1
+Next == x' = TLCEval(IF x = 0 THEN y' ELSE 1) /\ y' = 1",
+        cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE",
+    };
+    // TLC raises a core error at x = 0 after two initial states. the
+    // conditional branch must not report the unwrapped undefined identifier
+    for target in TARGETS {
+        assert!(matches!(
+            package(&case, target),
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedFeature { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
 fn an_unassigned_initial_variable_is_not_a_raised_error() {
     let case = Case {
         name: "IncompleteInit",
