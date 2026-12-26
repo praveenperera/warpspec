@@ -7,7 +7,7 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
-use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
+use crate::eval::env::{Binding, Closure, Env, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
@@ -331,15 +331,7 @@ impl<'p> value::LazyEval for Machine<'p> {
     fn filter_member(&self, id: value::LazyFilterId, x: &Value) -> R<bool> {
         let _g = self.enter()?;
         let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        if !value::member(x, &entry.set, budget).map_err(Fault::demote_module)? {
-            return Ok(false);
-        }
-        let slots = destructure_slots(entry.bind, x)?;
-        let env2 = push(&entry.env, slots);
-        let cx = entry.ctx.as_ctx();
-        self.bool(entry.body, &env2, &cx)
-            .map_err(Fault::demote_module)
+        entry.member(self, x)
     }
 
     fn filter_base(&self, id: value::LazyFilterId) -> R<Value> {
@@ -372,15 +364,10 @@ impl<'p> value::LazyEval for Machine<'p> {
             )));
         }
         let members = Members::of(&entry.set, budget)?;
-        let cx = entry.ctx.as_ctx();
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
+            if entry.test(self, &x)? {
                 return Ok(false);
             }
         }

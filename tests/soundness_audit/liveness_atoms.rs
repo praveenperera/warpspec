@@ -2107,9 +2107,9 @@ fn a_tuple_subscript_is_compared_up_to_its_first_difference() {
     }
 }
 
-/// A deferred read uses the control of the operand that captured it. Nested ENABLED
+/// A deferred filter uses the control of the operand that captured it. Nested ENABLED
 /// starts a fresh witness search, even when a filter evaluated earlier tried a different
-/// unassigned variable. TLC faafd17 stops in Init for each case.
+/// unassigned variable. TLC stops in Init for each case
 #[test]
 fn lazy_witness_comparisons_preserve_evaluation_control() {
     let dir = tempfile::tempdir().unwrap();
@@ -2174,5 +2174,142 @@ Prop == [](ENABLED ({action}) ~> x = 1)
                 );
             }
         }
+    }
+}
+
+/// TLC reports the initial state on a runtime error, but omits it for a module error
+#[derive(Clone, Copy)]
+enum DeferredAtom {
+    Undefined,
+    Incomplete,
+    Membership,
+    Module,
+    Pass,
+}
+
+fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: DeferredAtom) {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = format!(
+        r"---- MODULE DeferredWitness ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = {init} /\ y = 0
+Next == x' = {next} /\ y' = y
+Prop == [](ENABLED ({action}) ~> {goal})
+====
+"
+    );
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "DeferredWitness",
+        &tla,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) =
+            crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+        let at = format!("{action} on {backend}: {v}");
+        // the compiled backends cannot store Nat as a value
+        if left_to_interpreter(&at, (backend, &[]), true, code, &v) {
+            continue;
+        }
+        assert!(v["violation"].is_null(), "{at}");
+        let (exit, first_line) = match want {
+            DeferredAtom::Pass => {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}");
+                continue;
+            }
+            DeferredAtom::Undefined => (
+                151,
+                Some("In evaluation, the identifier y is either undefined or not an operator."),
+            ),
+            DeferredAtom::Incomplete => (
+                255,
+                Some(
+                    "The action formula A appearing in a WF_v(A) or SF_v(A) operator does not \
+                     specify the primed value of the variable y occurring in the state formula v.",
+                ),
+            ),
+            DeferredAtom::Membership => (255, Some("Cannot decide if element:")),
+            DeferredAtom::Module => (255, None),
+        };
+        assert_eq!(code, Some(exit), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+        let t = stop_totals(&v);
+        let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+        assert_eq!(got, [Some(1); 4], "{at}");
+        if matches!(want, DeferredAtom::Module) {
+            assert!(v["trace"].is_null(), "{at}");
+            continue;
+        }
+        let message = v["error"]["message"].as_str().unwrap();
+        assert_eq!(message.lines().next(), first_line, "{at}");
+        let trace = v["trace"].as_array().unwrap();
+        assert_eq!(trace.len(), 1, "{at}");
+        let x = if init == FUNCTION { "<<0>>" } else { init };
+        assert_eq!(
+            trace[0]["tla"],
+            serde_json::json!({"x": x, "y": "0"}),
+            "{at}"
+        );
+    }
+}
+
+const FUNCTION: &str = r"[k \in {1} |-> 0]";
+
+/// Application takes the caller's control, while EXCEPT and filter membership keep
+/// the captured control. The witness has no y even when the caller's state has one
+#[test]
+fn deferred_witness_reads_use_the_control_of_the_operation() {
+    use DeferredAtom::{Incomplete, Undefined};
+
+    check_deferred_atom(
+        "0",
+        "1 - x",
+        r"x' = 1 /\ UNCHANGED (IF x = 0 THEN FALSE ELSE
+            \E f \in {[k \in Nat |-> y]} : ENABLED (f[1] = 0))",
+        "x = 1",
+        Undefined,
+    );
+    for (read, want) in [
+        ("UNCHANGED (x[1])", Incomplete),
+        ("UNCHANGED ([x EXCEPT ![1] = @ + 1][1])", Undefined),
+        ("x'[1] = 0", Undefined),
+    ] {
+        let action = format!(r"x' = [k \in Nat |-> y'] /\ {read}");
+        check_deferred_atom(FUNCTION, "x", &action, "y = 1", want);
+    }
+    check_deferred_atom(
+        "{}",
+        "x",
+        r"x' = {k \in Nat : k = y'} /\ UNCHANGED (1 \in x)",
+        "y = 1",
+        Undefined,
+    );
+    check_deferred_atom(
+        "0",
+        "x",
+        r"\E s \in {{k \in Nat : k = y'}} : 1 \in {i \in s : TRUE}",
+        "y = 0",
+        Undefined,
+    );
+}
+
+#[test]
+fn deferred_witness_module_errors_keep_their_source() {
+    use DeferredAtom::{Membership, Module, Pass};
+
+    for (body, application, membership) in [
+        (r"1 \div 0 = k", Module, Membership),
+        (r#"1 < "a""#, Module, Membership),
+        (r"1 \div k = 1", Pass, Pass),
+    ] {
+        let apply = format!(r"\E f \in {{[k \in Nat |-> {body}]}} : f[1] = TRUE");
+        let member = format!(r"\E s \in {{{{k \in Nat : {body}}}}} : 1 \in s");
+        check_deferred_atom("0", "x", &apply, "y = 0", application);
+        check_deferred_atom("0", "x", &member, "y = 0", membership);
     }
 }

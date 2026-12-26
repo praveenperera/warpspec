@@ -7,7 +7,7 @@ use warpspec_tlc_value::FcnKind;
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
-use crate::eval::context::{Ctx, SnapCtx};
+use crate::eval::context::{Control, Ctx, SnapCtx};
 use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Env, destructure_slots, push};
 use crate::eval::members::Members;
@@ -25,6 +25,12 @@ pub(crate) fn concrete_function<'v>(v: &'v Value, budget: value::Budget<'_>) -> 
 pub(super) enum FunctionBuild {
     Construct(Effects),
     Force,
+}
+
+/// Only application supplies a new control and requires an exact tuple argument
+enum LazyAccess {
+    Apply(Control),
+    Select,
 }
 
 /// One deferred `EXCEPT` update on a lazy function (`FcnLambdaValue.excepts`)
@@ -496,7 +502,7 @@ impl<'p> Machine<'p> {
         &self,
         entry: &LazyFunEntry<'p>,
         k: &Value,
-        strict_tuple_len: bool,
+        access: LazyAccess,
     ) -> R<Option<Value>> {
         let _g = self.enter()?;
         let budget = self.budget();
@@ -509,7 +515,7 @@ impl<'p> Machine<'p> {
         let materialized;
         let mut k = k;
         if entry.binds.len() == 1 {
-            if !value::member(k, &entry.sets[0], budget).map_err(Fault::demote_module)? {
+            if !value::member(k, &entry.sets[0], budget)? {
                 return Ok(None);
             }
             let b = &entry.binds[0];
@@ -546,7 +552,7 @@ impl<'p> Machine<'p> {
                 )));
             }
             for ((b, part), set) in entry.binds.iter().zip(xs.iter()).zip(&entry.sets) {
-                if !value::member(part, set, budget).map_err(Fault::demote_module)? {
+                if !value::member(part, set, budget)? {
                     return Ok(None);
                 }
                 let arg = self.argument_tuple(part, b.tuple)?;
@@ -558,7 +564,7 @@ impl<'p> Machine<'p> {
                         )));
                     };
                     if parts.len() != b.n as usize {
-                        if strict_tuple_len {
+                        if matches!(access, LazyAccess::Apply(_)) {
                             return Err(Fault::eval(format!(
                                 "In applying a function, the argument {part} does not match its formal parameter."
                             )));
@@ -569,20 +575,27 @@ impl<'p> Machine<'p> {
                 inner = push(&inner, destructure_slots(b, part)?);
             }
         }
-        let cx = entry.ctx.as_ctx();
+        // FcnLambdaValue.apply replaces only the control, never the captured states
+        let mut cx = entry.ctx.as_ctx();
+        if let LazyAccess::Apply(control) = access {
+            cx.control = control;
+        }
         let (body, inner) = self.bound_entry(entry.body, &inner, k, &entry.sets)?;
-        let res = self.eval(body, &inner, &cx).map_err(Fault::demote_module)?;
-        Ok(Some(res))
+        self.eval(body, &inner, &cx).map(Some)
     }
 
-    /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
-    pub(super) fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
+    fn lazy_fun_lookup(
+        &self,
+        id: value::LazyFunId,
+        k: &Value,
+        access: LazyAccess,
+    ) -> R<Option<Value>> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(entry, k, false)? {
+            None => match self.eval_lazy_fun_base(entry, k, access)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -593,30 +606,27 @@ impl<'p> Machine<'p> {
         Ok(Some(res))
     }
 
-    /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.apply`): errors outside domain
-    pub(super) fn lazy_fun_apply(&self, id: value::LazyFunId, k: &Value) -> R<Value> {
-        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        let entry = pending.entry();
-        let matched = self.match_excepts(&entry.excepts, k)?;
-        let mut res = match matched.replacement {
-            Some(v) => v,
-            None => match self.eval_lazy_fun_base(entry, k, true)? {
-                Some(v) => v,
-                None => {
-                    let mut ks = String::new();
-                    k.write_tla(&mut ks);
-                    let ppr_k = crate::formats::ppr(&ks);
-                    // TLC raises a function's miss where it is, even for one its replay built
-                    return Err(self.evaluator_fault_formatting(&[k], format!(
-                        "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-                    )));
-                }
-            },
-        };
-        for ex in matched.suffixes {
-            res = self.take_except_val(&res, &ex.path, ex.value)?;
-        }
-        Ok(res)
+    /// Selection for EXCEPT keeps the captured control and tolerates a missing key
+    pub(super) fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
+        self.lazy_fun_lookup(id, k, LazyAccess::Select)
+    }
+
+    /// Application uses the caller's control and requires a key in the domain
+    pub(super) fn lazy_fun_apply(
+        &self,
+        id: value::LazyFunId,
+        k: &Value,
+        control: Control,
+    ) -> R<Value> {
+        self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))?.ok_or_else(|| {
+            let mut ks = String::new();
+            k.write_tla(&mut ks);
+            let ppr_k = crate::formats::ppr(&ks);
+            // TLC raises a function's miss where it is, even for one its replay built
+            self.evaluator_fault_formatting(&[k], format!(
+                "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+            ))
+        })
     }
 
     /// Function keys are eager, in order, unlike operator arguments

@@ -1,6 +1,7 @@
 //! Set filters, listed or kept lazy as TLC keeps them
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, PathEl};
+use warpspec_value::error::TlcException;
 
 use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
@@ -20,6 +21,40 @@ pub(crate) struct LazyFilterEntry<'p> {
     pub body: &'p Expr,
     pub env: Env<'p>,
     pub ctx: SnapCtx,
+}
+
+impl<'p> LazyFilterEntry<'p> {
+    /// Both membership and enumeration use the predicate's captured control
+    pub(super) fn test(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
+        let env = push(&self.env, destructure_slots(self.bind, x)?);
+        m.bool(self.body, &env, &self.ctx.as_ctx())
+    }
+
+    pub(super) fn member(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
+        let result = value::member(x, &self.set, m.budget())
+            .and_then(|inside| if inside { self.test(m, x) } else { Ok(false) });
+        catch_member(result, |_| {
+            let mut message = format!(
+                "Cannot decide if element:\n{x}\n is element of:\n{}\nand satisfies the predicate",
+                self.set
+            );
+            if let Some(at) = m.prog.locations.get(&self.body.id()) {
+                message.push(' ');
+                message.push_str(&at.location());
+            }
+            m.evaluator_fault_formatting(&[x, &self.set], message)
+        })
+    }
+}
+
+/// SetPredValue.member catches EvalException from either test, unlike enumeration
+fn catch_member(result: R<bool>, on_eval: impl FnOnce(Fault) -> Fault) -> R<bool> {
+    match result {
+        Err(fault) if fault.class().tlc_exception() == Some(TlcException::Eval) => {
+            Err(on_eval(fault))
+        }
+        other => other,
+    }
 }
 
 /// `{x \in S : P}` where it is evaluated: its bound, its predicate, and the scope and states
@@ -341,8 +376,7 @@ impl<'p> FilterSite<'_, 'p> {
             }
             value::member(x, &set, m.budget())
         };
-        // TLC's lazy sets wrap an error a member test raises in a FingerprintException
-        if !in_base.map_err(Fault::demote_module)? {
+        if !catch_member(in_base, Fault::wrapped)? {
             return Ok(false);
         }
         let env2 = push(self.env, destructure_slots(self.bind, x)?);
@@ -444,16 +478,11 @@ impl<'p> Machine<'p> {
             .into());
         }
         let members = Members::walk_in(&entry.set, budget, false, Some(self))?;
-        let cx = entry.ctx.as_ctx();
         let mut out = Vec::new();
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
+            if entry.test(self, &x)? {
                 budget.push(&mut out, x)?;
                 if into_vector {
                     budget.check_set_size(out.len() as u64)?;

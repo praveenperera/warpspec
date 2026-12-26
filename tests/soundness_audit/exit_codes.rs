@@ -274,3 +274,77 @@ fn check_storage(case: Case) {
         }
     }
 }
+
+/// A deferred function propagates a module error in Next. SetPredValue.member
+/// converts it to a runtime error. Both stop Init replay at the first failing state
+#[test]
+fn deferred_predicate_errors_follow_the_operation_and_check() {
+    let dir = tempdir().unwrap();
+    for (body, apply_exit) in [(r"1 \div 0 = k", 255), (r#"1 < "a""#, 255), ("k = y'", 75)] {
+        let apply = format!(r"\E f \in {{[k \in Nat |-> {body}]}} : f[1] = TRUE");
+        let member = format!(r"\E s \in {{{{k \in Nat : {body}}}}} : 1 \in s");
+        for (expr, next_exit) in [(apply, apply_exit), (member, 75)] {
+            let tla = format!(
+                r"---- MODULE DeferredError ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Many == x \in 0..2 /\ y = 0
+Step == x' = x /\ y' = y
+BadInit == Init /\ ENABLED ({expr})
+BadNext == ({expr}) /\ Step
+BadEnabled == ENABLED ({expr}) /\ Step
+Inv == x = 0 /\ ENABLED ({expr})
+V == <<x, ENABLED ({expr})>>
+====
+"
+            );
+            for (cfg, kind, exit, totals) in [
+                (
+                    "INIT BadInit\nNEXT Step",
+                    "init_evaluation",
+                    75,
+                    [0, 0, 0, 0],
+                ),
+                (
+                    "INIT Init\nNEXT BadNext",
+                    "next_evaluation",
+                    next_exit,
+                    [1, 1, 0, 1],
+                ),
+                (
+                    "INIT Init\nNEXT BadEnabled",
+                    "next_evaluation",
+                    next_exit,
+                    [1, 1, 0, 1],
+                ),
+                (
+                    "INIT Many\nNEXT Step\nINVARIANT Inv",
+                    "evaluation",
+                    75,
+                    [1, 1, 1, 1],
+                ),
+                (
+                    "INIT Many\nNEXT Step\nVIEW V",
+                    "init_evaluation",
+                    75,
+                    [1, 0, 0, 1],
+                ),
+            ] {
+                let (p, c) = write_spec(dir.path(), "DeferredError", &tla, cfg);
+                for backend in ["interp", crate::harness::AUTO_COLD] {
+                    let (code, v) =
+                        crate::support::check(&p, &c, backend, &["--threads".into(), "1".into()]);
+                    let at = format!("{expr} in {cfg} on {backend}: {v}");
+                    assert_eq!(code, Some(exit), "{at}");
+                    assert_eq!(v["result"], "error", "{at}");
+                    assert_eq!(v["error"]["kind"], kind, "{at}");
+                    assert!(v["violation"].is_null(), "{at}");
+                    let t = crate::support::stop_totals(&v);
+                    let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+                    assert_eq!(got, totals.map(Some), "{at}");
+                }
+            }
+        }
+    }
+}

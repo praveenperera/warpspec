@@ -5452,10 +5452,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         Lazy::Cup(a, b, _) => Ok(member(x, a, budget)? || member(x, b, budget)?),
         Lazy::Cap(a, b) => Ok(member(x, a, budget)? && member(x, b, budget)?),
         Lazy::Diff(a, b) => Ok(member(x, a, budget)? && !member(x, b, budget)?),
-        Lazy::Filter(id) => budget
-            .lazy_eval()?
-            .filter_member(*id, x)
-            .map_err(Fault::demote_module),
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_member(*id, x),
         Lazy::Unreduced(xs, walk, origin) => unreduced_member(x, xs, *walk, origin, s, budget),
         Lazy::Union(sets) => union_member(x, sets, budget),
         // TLC tests a member against the set it holds, never against the listing

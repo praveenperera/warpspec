@@ -255,7 +255,7 @@ impl<'p> Machine<'p> {
                 let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
                     return self
-                        .lazy_fun_apply(id, &k)
+                        .lazy_fun_apply(id, &k, cx.control)
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
                 return fv
