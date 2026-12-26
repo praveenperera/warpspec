@@ -137,3 +137,617 @@ quick = true
 result = "ok"
 exit_code = 0
 totals = { distinct = 20001, generated = 60000, depth = 10001 }
+
+# Action composition
+
+[[jit_exception]]
+cfg = "specs/regress/AcCdot.cfg"
+reason = "The interpreter carries the intermediate state between composed actions"
+
+[[jit_exception]]
+cfg = "specs/regress/AcCdotMemo.cfg"
+reason = "The interpreter carries the intermediate state between composed actions"
+
+[[jit_exception]]
+cfg = "specs/regress/Compose.cfg"
+reason = "The interpreter carries the intermediate state between composed actions"
+
+[[jit_exception]]
+cfg = "specs/regress/ComposeGhost.cfg"
+reason = "The interpreter carries the intermediate state between composed actions"
+
+# Mixed values and enumeration order
+
+[[jit_exception]]
+cfg = "specs/regress/ChooseOrderMixed.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/ChooseOrderSets.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/CrossTypeShortCircuit.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/EmptyExcept.cfg"
+reason = "EXCEPT checks keys according to the Java class of the function or record"
+
+[[jit_exception]]
+cfg = "specs/regress/EnumExceptKinds.cfg"
+reason = "EXCEPT checks keys according to the Java class of the function or record"
+
+[[jit_exception]]
+cfg = "specs/regress/ExceptMixedKey.cfg"
+reason = "TLC rejects an integer EXCEPT key on a record but can compare it on a function"
+
+[[jit_exception]]
+cfg = "specs/regress/ExceptNullableNestedKey.cfg"
+reason = "EXCEPT checks keys according to the Java class of the function or record"
+
+[[jit_exception]]
+cfg = "specs/regress/FieldImport.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/FieldOrderReverse.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/FoldMixedNested.cfg"
+reason = "The fold depends on the order in which TLC enumerates a mixed set"
+
+[[jit_exception]]
+cfg = "specs/regress/FoldMixedSet.cfg"
+reason = "The fold depends on the order in which TLC enumerates a mixed set"
+
+[[jit_exception]]
+cfg = "specs/regress/FunKeyLater.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/FunctionDomainsPass.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/InternSym.cfg"
+reason = "Comparing nested sets under symmetry depends on TLC's Java class order"
+
+[[jit_exception]]
+cfg = "specs/regress/InternSymTrace.cfg"
+reason = "Comparing nested sets under symmetry depends on TLC's Java class order"
+
+[[jit_exception]]
+cfg = "specs/regress/InvKindClashTyped.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/MapClashSortValues.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapDomainEqHolds.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/MapEnumStore.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapExceptAbsentHolds.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapExceptAbsentPresent.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapLiteralFirstHolds.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapLiteralFirstLate.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapLiteralNestedHolds.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapLiteralNestedLate.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapNestedClashHolds.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/MapOrderHolds.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/MapReachMixed.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapReachReached.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapSearchHolds.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapSearchLiteralLate.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MapSmallTypeOK.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/MemFilter.cfg"
+reason = "Mixed values require the comparison order of TLC's Java classes"
+
+[[jit_exception]]
+cfg = "specs/regress/ModelKeyTuple.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SeqMember.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SeqRecordEq.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SeqRecordLeft.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SetEqModelsHolds.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SetInternOrder.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetInternOrderReverse.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetOrderPass.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SetSortSizes.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetSortStop.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetSortSymbolic.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetSortTupleRecord.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetSymbolOrder.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SetSymbolOrderStop.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SnapshotFold.cfg"
+reason = "Comparing a snapshot record with NULL depends on TLC's Java class order"
+
+[[jit_exception]]
+cfg = "specs/regress/SnapshotFoldUnfair.cfg"
+reason = "Comparing a snapshot record with NULL depends on TLC's Java class order"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseClashMiss.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseEmptyEq.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseEqClass.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseEqMay.cfg"
+reason = "Union compares records with incompatible sets in the same field"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseEqSize.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseEqSizeKind.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseFnKeyClash.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseJoinMiss.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseNestedCap.cfg"
+reason = "Subset checks depend on which operand TLC uses to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseNestedElems.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseNestedElemsMiss.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseNestedMiss.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseNestedSet.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseRecClash.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseSetField.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseSetFieldMiss.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseSubsetCap.cfg"
+reason = "Subset checks depend on which operand TLC uses to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseSubsetStop.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseTupClash.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseVarClash.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/SparseVarMiss.cfg"
+reason = "Set membership depends on which value TLC asks to compare mixed kinds"
+
+[[jit_exception]]
+cfg = "specs/regress/TupleRecordEq.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/TupleRecordSizes.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarMapCoerce.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/VarModelSelect.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarNullFunEq.cfg"
+reason = "TLC cannot compare every pair of set members, so the sort order can affect errors"
+
+[[jit_exception]]
+cfg = "specs/regress/VarPackedTuple.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarPackedTupleLeftStop.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarPackedTupleRight.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarPackedTupleStop.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarRecordTuple.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarRuntimeTuple.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarRuntimeTupleEq.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarRuntimeTupleEqRight.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarRuntimeTupleRight.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarSelectProduct.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VarTupleEq.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+[[jit_exception]]
+cfg = "specs/regress/VariantMsgs.cfg"
+reason = "Comparing messages with different record fields depends on TLC's Java class order"
+
+[[jit_exception]]
+cfg = "specs/regress/VariantMsgsTrace.cfg"
+reason = "Comparing messages with different record fields depends on TLC's Java class order"
+
+[[jit_exception]]
+cfg = "specs/regress/VariantRecordEqStop.cfg"
+reason = "TLC equality can raise different errors when the operands change places"
+
+# Java operators
+
+[[jit_exception]]
+cfg = "specs/regress/BitsFit.cfg"
+reason = "The JIT cannot reproduce the Java Bitwise operators on these integers"
+
+[[jit_exception]]
+cfg = "specs/regress/DyadicMsgs.cfg"
+reason = "Half and Add call the Java implementation of DyadicRationals!Reduce"
+
+[[jit_exception]]
+cfg = "specs/regress/JavaBits.cfg"
+reason = "The JIT cannot establish the Java argument evaluation order for Bitwise!shiftR"
+
+[[jit_exception]]
+cfg = "specs/regress/LcpSeq.cfg"
+reason = "The JIT cannot establish the Java argument evaluation order for SequencesExt!LongestCommonPrefix"
+
+[[jit_exception]]
+cfg = "specs/regress/PrunedInit.cfg"
+reason = "Checking pruned initial states requires the Java Bitwise operators on negative integers"
+
+[[jit_exception]]
+cfg = "specs/regress/SanyFront.cfg"
+reason = "The JIT cannot reproduce the Java Bitwise operators on these integers"
+
+[[jit_exception]]
+cfg = "specs/regress/SetJoin.cfg"
+reason = "The JIT cannot establish the Java argument evaluation order for Graphs!AreConnectedIn"
+
+[[jit_exception]]
+cfg = "specs/regress/SetToSeqStrings.cfg"
+reason = "The JIT cannot establish the Java argument evaluation order for SequencesExt!SetToSeq"
+
+[[jit_exception]]
+cfg = "specs/regress/SortSeqRuntime.cfg"
+reason = "The JIT cannot establish the Java argument evaluation order for SortSeq"
+
+# Lazy values and representation
+
+[[jit_exception]]
+cfg = "specs/regress/GuardedCase.cfg"
+reason = "The compiled membership test cannot determine whether TLC has listed the set"
+
+[[jit_exception]]
+cfg = "specs/regress/InternFunDomain.cfg"
+reason = "TLC compares a function domain with a lazily enumerated set of functions"
+
+[[jit_exception]]
+cfg = "specs/regress/InternLazyDomain.cfg"
+reason = "Function membership needs TLC's unlisted power set as the domain"
+
+[[jit_exception]]
+cfg = "specs/regress/InternLazyKind.cfg"
+reason = "TLC raises an error when a lazy sequence set tests an integer for membership"
+
+[[jit_exception]]
+cfg = "specs/regress/InternLazyProduct.cfg"
+reason = "Function membership needs TLC's unlisted Cartesian product as the domain"
+
+[[jit_exception]]
+cfg = "specs/regress/InternNewNames.cfg"
+reason = "CHOOSE depends on the order in which TLC interns strings built by Tail"
+
+[[jit_exception]]
+cfg = "specs/regress/InternSkippedNames.cfg"
+reason = "CHOOSE depends on the order in which TLC interns strings built by Tail"
+
+[[jit_exception]]
+cfg = "specs/regress/LazyAlias.cfg"
+reason = "Eagerly computing unused function entries would raise a division error"
+
+[[jit_exception]]
+cfg = "specs/regress/LazyApply.cfg"
+reason = "Eagerly computing unused function entries would raise a division error"
+
+[[jit_exception]]
+cfg = "specs/regress/LoopCounts.cfg"
+reason = "Applying a function in an action depends on whether TLC has already built it"
+
+[[jit_exception]]
+cfg = "specs/regress/MapLazyHolds.cfg"
+reason = "Eagerly computing unused function entries would raise a division error"
+
+[[jit_exception]]
+cfg = "specs/regress/MapZSeq.cfg"
+reason = "Enumerating a shared constant can repeat members until TLC materializes the set"
+
+[[jit_exception]]
+cfg = "specs/regress/MapZSeqTrace.cfg"
+reason = "Enumerating a shared constant can repeat members until TLC materializes the set"
+
+[[jit_exception]]
+cfg = "specs/regress/RecAccumLoop.cfg"
+reason = "The compiled membership test cannot determine whether TLC has listed the set"
+
+[[jit_exception]]
+cfg = "specs/regress/SubsetFilterForms.cfg"
+reason = "TLC keeps the filtered power set unevaluated at startup"
+
+[[jit_exception]]
+cfg = "specs/regress/SubstScope.cfg"
+reason = "The substituted action captures a function whose Java representation affects evaluation"
+
+# Register access and observable effects
+
+[[jit_exception]]
+cfg = "specs/regress/BundledExt.cfg"
+reason = "AssertEq can print its operands during invariant evaluation"
+
+[[jit_exception]]
+cfg = "specs/regress/EnumExceptIndexEffect.cfg"
+reason = "The EXCEPT index updates a TLC register each time it is evaluated"
+
+[[jit_exception]]
+cfg = "specs/regress/FoldOverrideEffects.cfg"
+reason = "The fold reads a TLC register that is set during the search"
+
+[[jit_exception]]
+cfg = "specs/regress/FoldRegisterOrder.cfg"
+reason = "The fold reads a TLC register that is set during the search"
+
+[[jit_exception]]
+cfg = "specs/regress/InternLoopEffects.cfg"
+reason = "Each iteration must update the TLC register in domain order"
+
+[[jit_exception]]
+cfg = "specs/regress/JavaEffects.cfg"
+reason = "The interpreter handles TLCSet on the named exit register during Next"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeAssertEq.cfg"
+reason = "AssertEq can print its operands during invariant evaluation"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeAssumeRegister.cfg"
+reason = "The search reads the register set by ASSUME and prints its value"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeConstPrint.cfg"
+reason = "TLC prints constant definitions once and parameterized calls on each use"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeConstraintGuard.cfg"
+reason = "The order of constraint evaluation determines which register writes occur"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeConstraintOrder.cfg"
+reason = "The order of constraint evaluation determines which register writes occur"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeEffectBeforeFalse.cfg"
+reason = "A branch writes a register before it fails and a later branch reads it"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeErrorLevel.cfg"
+reason = "The assertion reads TLC's current search level during Next"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeErrorPrint.cfg"
+reason = "PrintT must run in order up to the assertion failure and during trace recovery"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeFalseBranchWrite.cfg"
+reason = "A branch writes a register before it fails and a later branch reads it"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeFirstViolation.cfg"
+reason = "The first violation determines which later branches can print"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeInitFalseWrite.cfg"
+reason = "A failed Init branch leaves a register write visible to the search"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeInitRegister.cfg"
+reason = "An initial constraint reads the register written for that initial state"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeInitSet.cfg"
+reason = "The invariant reads a TLC register written by Init"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeIntervalPrint.cfg"
+reason = "Interval membership must print each bound exactly once"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeLevel.cfg"
+reason = "TLCGet reads the search level at the point where TLC evaluates each expression"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeLevelBound.cfg"
+reason = "The invariant reads the current search level to bound the state space"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeLevelBoundCon.cfg"
+reason = "The constraint reads the current search level to bound the state space"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeLevelPrimed.cfg"
+reason = "Primed and unprimed reads of TLC's search level refer to different states"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimePrint.cfg"
+reason = "Print and PrintT must preserve branch order and TLC's value formatting"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimePrintOrder.cfg"
+reason = "Constraint and invariant prints depend on the order of successor checks"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeRegisterIf.cfg"
+reason = "A branch changes the register that selected it"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeRegisterNegative.cfg"
+reason = "The interpreter checks the register index when Next executes TLCSet"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeRegisterTrace.cfg"
+reason = "Each expansion updates a register read by the invariant"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeRegisters.cfg"
+reason = "Each expansion updates a register read by the invariant"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeStopAtViolation.cfg"
+reason = "The first violation determines which later branches can print"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeTraceSibling.cfg"
+reason = "A branch writes a register before it fails and a later branch reads it"
+
+[[jit_exception]]
+cfg = "specs/regress/RuntimeViolationFirst.cfg"
+reason = "The first violation determines which later branches can print"
