@@ -515,24 +515,12 @@ fn merge<'s, S: Build + ?Sized, E: OpErr>(
     Ok(CheckedSet::ordered(s, out)?.build()?)
 }
 
-fn is_empty_set<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> bool {
-    matches!(s.node(v), Node::Set(xs) if xs.is_empty())
-}
-
 /// `a \cup b`
 pub fn union<'s, S: Build + ?Sized, E: OpErr>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    // TLC's SetEnumValue.cup / OPCODE_cup returns the other operand untouched when either side is
-    // an empty set, even if the other operand is not a set (`{} \cup 3 = 3`, `3 \cup {} = 3`)
-    if is_empty_set(s, a) {
-        return Ok(s.own(b));
-    }
-    if is_empty_set(s, b) {
-        return Ok(s.own(a));
-    }
     let keep = Keep {
         first: true,
         second: true,
@@ -547,14 +535,6 @@ pub fn intersect<'s, S: Build + ?Sized, E: OpErr>(
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    // TLC's SetEnumValue.cap short-circuits to `{}` when either side is an empty set without
-    // inspecting the other operand (`{} \cap 3 = {}`, `3 \cap {} = {}`)
-    if is_empty_set(s, a) {
-        return Ok(s.own(a));
-    }
-    if is_empty_set(s, b) {
-        return Ok(s.own(b));
-    }
     let keep = Keep {
         first: false,
         second: false,
@@ -569,11 +549,6 @@ pub fn diff<'s, S: Build + ?Sized, E: OpErr>(
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    // TLC's SetEnumValue.diff walks `a` first: `{}` short-circuits to `{}` without checking `b`
-    // (`{} \ 3 = {}`), whereas `3 \ {}` fails on `a` with TLC's core error
-    if is_empty_set(s, a) {
-        return Ok(s.own(a));
-    }
     let keep = Keep {
         first: true,
         second: false,
@@ -1193,24 +1168,31 @@ mod tests {
         }
     }
 
+    /// Canonical set ops do not know whether an empty canonical `{}` came from a TLC Reducible
+    /// (`{}`, `1..0`) or a lazy set (`[{1} -> {}]`), so they never silently swallow non-set
+    /// operands; callers that proved `SetClass::reduces() == Some(true)` short-circuit before
+    /// calling them
     #[test]
-    fn empty_set_short_circuits_match_tlc() {
+    fn canonical_empty_set_ops_still_reject_non_sets_as_core() {
         use crate::{FaultClass, TlcException};
 
         let t = Tree::new(NameTable::new([]));
         let empty = t.set(vec![]).unwrap();
         let three = t.int(3);
 
-        assert_eq!(union::<_, OpError>(&t, &empty, &three).unwrap(), three);
-        assert_eq!(union::<_, OpError>(&t, &three, &empty).unwrap(), three);
-        assert_eq!(intersect::<_, OpError>(&t, &empty, &three).unwrap(), empty);
-        assert_eq!(intersect::<_, OpError>(&t, &three, &empty).unwrap(), empty);
-        assert_eq!(diff::<_, OpError>(&t, &empty, &three).unwrap(), empty);
-        let err = diff::<_, OpError>(&t, &three, &empty).unwrap_err();
-        let OpError::Tlc(fault) = err else {
-            panic!("expected core OpError::Tlc for 3 \\ {{}}, got {err:?}");
-        };
-        assert_eq!(fault.fault_class(), FaultClass::Core);
-        assert_eq!(fault.tlc_exception(), TlcException::Runtime);
+        for err in [
+            union::<_, OpError>(&t, &empty, &three).unwrap_err(),
+            union::<_, OpError>(&t, &three, &empty).unwrap_err(),
+            intersect::<_, OpError>(&t, &empty, &three).unwrap_err(),
+            intersect::<_, OpError>(&t, &three, &empty).unwrap_err(),
+            diff::<_, OpError>(&t, &empty, &three).unwrap_err(),
+            diff::<_, OpError>(&t, &three, &empty).unwrap_err(),
+        ] {
+            let OpError::Tlc(fault) = err else {
+                panic!("expected core OpError::Tlc, got {err:?}");
+            };
+            assert_eq!(fault.fault_class(), FaultClass::Core, "{fault:?}");
+            assert_eq!(fault.tlc_exception(), TlcException::Runtime, "{fault:?}");
+        }
     }
 }

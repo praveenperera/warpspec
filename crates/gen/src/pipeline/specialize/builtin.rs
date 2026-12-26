@@ -132,9 +132,44 @@ impl<'a> Spec<'a> {
                     SetOp::Difference
                 };
                 let computed = args.iter().all(|a| self.computed(a, env));
+                let forms = [self.form(&args[0], env), self.form(&args[1], env)];
+                let reduces = forms.map(|f| f.reduces() == Some(true));
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
-                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), id))
+                // TLC's \cap and \ test membership in a set it keeps lazily using that set's
+                // constructor even when the set is empty (`{3} \cap [{1} -> {}]` fails with a
+                // kind error); canonical Sort::Set(Bottom) or a joined SetClass::Unknown hides
+                // that required member kind, so decline unless the walked side is a reducible
+                // static empty set
+                let static_empty = |i: usize| {
+                    reduces[i]
+                        && matches!(arg(i), CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
+                };
+                let hides_lazy_kind = |i: usize| {
+                    let is_empty_sort =
+                        matches!(&sorts[i], Sort::Set(elem) if **elem == Sort::Bottom);
+                    match forms[i].reduces() {
+                        Some(true) => false,
+                        Some(false) => is_empty_sort,
+                        None => is_empty_sort || self.has_lazy_branch(&args[i], env),
+                    }
+                };
+                let lazy_membership_unproven = match op {
+                    SetOp::Union => false,
+                    SetOp::Intersect => {
+                        !static_empty(0)
+                            && !static_empty(1)
+                            && (hides_lazy_kind(0) || hides_lazy_kind(1))
+                    }
+                    SetOp::Difference => !static_empty(0) && hides_lazy_kind(1),
+                };
+                if lazy_membership_unproven {
+                    return super::value::mixed(
+                        id,
+                        "a set operation testing membership in a set TLC may keep lazily".into(),
+                    );
+                }
+                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), reduces, id))
             }
             B::Subseteq => {
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
@@ -897,6 +932,24 @@ impl<'a> Spec<'a> {
         self.op(r, id).map(CoreVal::Static)
     }
 
+    fn has_lazy_branch(&self, e: &'a Expr, env: &Env<'a>) -> bool {
+        if self.form(e, env).reduces() == Some(false) {
+            return true;
+        }
+        if let ExprKind::If(_, a, b) = &e.kind {
+            self.has_lazy_branch(a, env) || self.has_lazy_branch(b, env)
+        } else if let ExprKind::Case(arms, other) = &e.kind {
+            arms.iter()
+                .map(|(_, x)| x)
+                .chain(other.as_deref())
+                .any(|x| self.has_lazy_branch(x, env))
+        } else if let ExprKind::Label(l) = &e.kind {
+            self.has_lazy_branch(l, env)
+        } else {
+            false
+        }
+    }
+
     fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match v {
             CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
@@ -913,17 +966,29 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn set_op(&mut self, op: SetOp, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        // TLC's SetEnumValue.cup/cap/diff short-circuit on empty sets without inspecting the
-        // other operand (`{} \cup 3 = 3`, `3 \cup {} = 3`, `{} \cap 3 = {}`, `3 \cap {} = {}`,
-        // `{} \ 3 = {}`; `3 \ {}` still fails with TLC's core error)
-        let static_empty = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()));
+    fn set_op(
+        &mut self,
+        op: SetOp,
+        a: CoreVal,
+        b: CoreVal,
+        reduces: [bool; 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        // TLC's Reducible (SetEnumValue / IntervalValue) cup/cap/diff short-circuit on empty
+        // sets without inspecting the other operand (`{} \cup 3 = 3`, `3 \cup {} = 3`,
+        // `{} \cap 3 = {}`, `3 \cap {} = {}`, `{} \ 3 = {}`; `3 \ {}` still fails with TLC's
+        // core error). Lazy empty sets (`[{1} -> {}]`, `{} \X {1}`, `[a : {}]`, ...) do not
+        // short-circuit, so only take the empty-set shortcut when the empty side is proven
+        // Reducible (`SetClass::reduces() == Some(true)`).
+        let is_static_empty = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()));
+        let static_a_empty = reduces[0] && is_static_empty(&a);
+        let static_b_empty = reduces[1] && is_static_empty(&b);
         match op {
-            SetOp::Union if static_empty(&a) => return Ok(b),
-            SetOp::Union if static_empty(&b) => return Ok(a),
-            SetOp::Intersect if static_empty(&a) => return Ok(a),
-            SetOp::Intersect if static_empty(&b) => return Ok(b),
-            SetOp::Difference if static_empty(&a) => return Ok(a),
+            SetOp::Union if static_a_empty => return Ok(b),
+            SetOp::Union if static_b_empty => return Ok(a),
+            SetOp::Intersect if static_a_empty => return Ok(a),
+            SetOp::Intersect if static_b_empty => return Ok(b),
+            SetOp::Difference if static_a_empty => return Ok(a),
             SetOp::Union | SetOp::Intersect | SetOp::Difference => {}
         }
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
@@ -953,13 +1018,19 @@ impl<'a> Spec<'a> {
                 s.lists(listed.map(|n| n.max(s.entries)), id)?;
                 s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id)
             };
-            let a_empty = self.is_empty_set(&a, id)?;
+            let a_empty = match reduces[0] {
+                true => self.is_empty_set(&a, id)?,
+                false => self.bool(false),
+            };
             return match op {
                 SetOp::Union => self.cond(
                     a_empty,
                     |_| Ok(b.clone()),
                     |s| {
-                        let b_empty = s.is_empty_set(&b, id)?;
+                        let b_empty = match reduces[1] {
+                            true => s.is_empty_set(&b, id)?,
+                            false => s.bool(false),
+                        };
                         s.cond(b_empty, |_| Ok(a.clone()), combine)
                     },
                 ),
@@ -967,7 +1038,10 @@ impl<'a> Spec<'a> {
                     a_empty,
                     |_| Ok(empty.clone()),
                     |s| {
-                        let b_empty = s.is_empty_set(&b, id)?;
+                        let b_empty = match reduces[1] {
+                            true => s.is_empty_set(&b, id)?,
+                            false => s.bool(false),
+                        };
                         s.cond(b_empty, |_| Ok(empty.clone()), combine)
                     },
                 ),
