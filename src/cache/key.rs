@@ -1,10 +1,6 @@
 use color_eyre::eyre::{Result, eyre};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
 use warpspec_interp::{CompilerInput, Options, PackedModel};
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -16,7 +12,11 @@ pub(crate) fn code_build() -> &'static str {
     CODE_BUILD
 }
 
-pub(crate) struct Sources(Sha256);
+pub(crate) struct Sources {
+    hash: Sha256,
+    spec_digest: [u8; 32],
+    cfg_digest: [u8; 32],
+}
 
 #[derive(Clone)]
 pub(crate) struct Key(String);
@@ -80,8 +80,12 @@ impl Sources {
             }
             field(&mut hash, source.text.as_bytes());
         }
-        field(&mut hash, fs::read(spec)?);
-        field(&mut hash, fs::read(cfg)?);
+        let spec_bytes = fs::read(spec)?;
+        let cfg_bytes = fs::read(cfg)?;
+        let spec_digest: [u8; 32] = Sha256::digest(&spec_bytes).into();
+        let cfg_digest: [u8; 32] = Sha256::digest(&cfg_bytes).into();
+        field(&mut hash, &spec_bytes);
+        field(&mut hash, &cfg_bytes);
         // a compiled model never reads `workers` directly; any startup use of
         // `TLCGet("config").worker` is already reflected in `input.startup`, so `--threads`
         // does not fork cache keys between runs with identical startup state
@@ -89,7 +93,11 @@ impl Sources {
         key_opts.workers = 1;
         key_opts.worker_choice = warpspec_interp::WorkerChoice::Automatic;
         field(&mut hash, format!("{key_opts:?}"));
-        Ok(Self(hash))
+        Ok(Self {
+            hash,
+            spec_digest,
+            cfg_digest,
+        })
     }
 
     /// Reads `spec` and `cfg` only when both are rereadable regular files, so multi-read cache
@@ -103,7 +111,17 @@ impl Sources {
 
     /// The digest of every source read, which two reads of the same input share
     pub(crate) fn digest(&self) -> [u8; 32] {
-        self.0.clone().finalize().into()
+        self.hash.clone().finalize().into()
+    }
+
+    /// SHA-256 of the root spec bytes read when constructing this snapshot
+    pub(crate) fn spec_digest(&self) -> [u8; 32] {
+        self.spec_digest
+    }
+
+    /// SHA-256 of the cfg bytes read when constructing this snapshot
+    pub(crate) fn cfg_digest(&self) -> [u8; 32] {
+        self.cfg_digest
     }
 
     /// Pre-compile cache key computed from sources, startup inputs, options and compiler build
@@ -112,7 +130,7 @@ impl Sources {
         input: &CompilerInput<'_>,
         flags: CompileOptions,
     ) -> Result<Key> {
-        let mut hash = self.0.clone();
+        let mut hash = self.hash.clone();
         // `feed_compiler_input` hashes `format!("{config:?}")` with an 8-byte little-endian
         // length prefix, including `workers` which codegen never reads; normalize `workers` to 1
         // so `--threads 1` and `--threads N` share warm cache entries whenever startup produced
@@ -164,30 +182,22 @@ impl Sources {
     }
 }
 
-/// Non-root files and shadow checks captured on a cold run so a warm hit can verify every
-/// reached module on disk with plain file reads instead of reparsing and type-checking the spec
-pub(crate) struct SourceManifest {
-    pub(crate) modules: Vec<(PathBuf, [u8; 32])>,
-    pub(crate) absent_shadows: Vec<PathBuf>,
-}
-
-/// Lightweight pre-startup cache key hashed from `spec` and `cfg` bytes and normalized options
-/// without invoking `warpspec-syntax` or `warpspec-interp`
-pub(crate) fn pre_startup_key(
+/// Lightweight pre-startup cache key hashed from already-read `spec` and `cfg` bytes and
+/// normalized options without invoking `warpspec-syntax` or `warpspec-interp`
+pub(crate) fn pre_startup_key_from_bytes(
     spec: &Path,
+    spec_bytes: &[u8],
     cfg: &Path,
+    cfg_bytes: &[u8],
     opts: &Options,
     flags: CompileOptions,
 ) -> Result<Key> {
-    if !is_rereadable(spec) || !is_rereadable(cfg) {
-        return Err(eyre!("source path is not a rereadable regular file"));
-    }
     let mut hash = Sha256::new();
     field(&mut hash, b"warpspec-pre-startup-v1");
     field(&mut hash, spec.as_os_str().as_encoded_bytes());
-    field(&mut hash, fs::read(spec)?);
+    field(&mut hash, spec_bytes);
     field(&mut hash, cfg.as_os_str().as_encoded_bytes());
-    field(&mut hash, fs::read(cfg)?);
+    field(&mut hash, cfg_bytes);
     let mut key_opts = opts.clone();
     key_opts.workers = 1;
     key_opts.worker_choice = warpspec_interp::WorkerChoice::Automatic;
@@ -209,65 +219,20 @@ pub(crate) fn pre_startup_key(
     Ok(finish(hash, CODE_BUILD))
 }
 
-/// Collects the on-disk reached modules and higher-priority search-path shadow candidates for
-/// a cold run so a warm hit invalidates whenever any loaded module changes or a higher-priority
-/// directory gains a shadowing `<Module>.tla` file
-pub(crate) fn source_manifest(spec: &Path, opts: &Options) -> Result<SourceManifest> {
-    let lib = library(opts);
-    let checked = check_file(spec, &lib);
-    if checked.sources().is_empty() {
-        return Err(eyre!("could not resolve module manifest for warm cache"));
+/// Lightweight pre-startup cache key hashed from `spec` and `cfg` files on disk and normalized
+/// options without invoking `warpspec-syntax` or `warpspec-interp`
+pub(crate) fn pre_startup_key(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    flags: CompileOptions,
+) -> Result<Key> {
+    if !is_rereadable(spec) || !is_rereadable(cfg) {
+        return Err(eyre!("source path is not a rereadable regular file"));
     }
-    let root_dir = spec
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let search_dirs: Vec<PathBuf> = lib
-        .path()
-        .iter()
-        .map(|dir| match dir {
-            warpspec_syntax::SearchDir::RootDir => root_dir.clone(),
-            warpspec_syntax::SearchDir::Dir(d) => d.clone(),
-        })
-        .collect();
-
-    let mut modules = Vec::new();
-    let mut seen_modules = BTreeSet::new();
-    let mut absent_shadows = BTreeSet::new();
-    for source in checked.sources() {
-        if source.parsed == 0 {
-            continue;
-        }
-        let file_name = format!("{}.tla", source.name);
-        if let Some(path) = &source.path
-            && path != spec
-        {
-            if seen_modules.insert(path.clone()) {
-                let bytes = fs::read(path)?;
-                let digest: [u8; 32] = Sha256::digest(&bytes).into();
-                modules.push((path.clone(), digest));
-            }
-            let resolved_canon = fs::canonicalize(path).ok();
-            for dir in &search_dirs {
-                let cand = dir.join(&file_name);
-                if cand == *path
-                    || (resolved_canon.is_some() && fs::canonicalize(&cand).ok() == resolved_canon)
-                {
-                    break;
-                }
-                absent_shadows.insert(cand);
-            }
-        } else {
-            for dir in &search_dirs {
-                absent_shadows.insert(dir.join(&file_name));
-            }
-        }
-    }
-    Ok(SourceManifest {
-        modules,
-        absent_shadows: absent_shadows.into_iter().collect(),
-    })
+    let spec_bytes = fs::read(spec)?;
+    let cfg_bytes = fs::read(cfg)?;
+    pre_startup_key_from_bytes(spec, &spec_bytes, cfg, &cfg_bytes, opts, flags)
 }
 
 /// Binds a pre-compile cache key to `package` so cached rustc runners stay cryptographically

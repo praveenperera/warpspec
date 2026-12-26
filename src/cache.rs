@@ -791,20 +791,19 @@ impl Store {
         self.input_key(input, flags)?.bind(input, package)
     }
 
-    /// Persists verified pure-startup metadata so a later warm run on unchanged sources can
-    /// load the cached JIT model without repeating syntax checking and interpreter startup
+    /// Persists verified pure-startup metadata from the loader's recorded [`SourceDeps`] so a
+    /// later warm run on unchanged sources can load the cached JIT model without repeating
+    /// syntax checking and interpreter startup
     pub(crate) fn write_warm_startup(
         &self,
         flags: CompileOptions,
         code_key: &Key,
+        deps: &warpspec_interp::SourceDeps,
         mut meta: WarmStartupMeta,
     ) {
         if !self.limits.keeps_images() || self.initial_digest.is_none() {
             return;
         }
-        let Ok(manifest) = key::source_manifest(&self.spec, &self.options) else {
-            return;
-        };
         let Ok(sources) = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
         else {
             return;
@@ -812,12 +811,29 @@ impl Store {
         if Some(sources.digest()) != self.initial_digest {
             return;
         }
-        let Ok(source_key) = key::pre_startup_key(&self.spec, &self.cfg, &self.options, flags)
-        else {
+        // bind the pre-startup key to the exact bytes startup loaded, and require them to match
+        // the verified rereadable snapshot so no mid-run edit can key an old pass under new bytes
+        let root_digest: [u8; 32] = Sha256::digest(&deps.root_bytes).into();
+        let cfg_digest: [u8; 32] = Sha256::digest(&deps.cfg_bytes).into();
+        if root_digest != sources.spec_digest() || cfg_digest != sources.cfg_digest() {
+            return;
+        }
+        let Ok(source_key) = key::pre_startup_key_from_bytes(
+            &self.spec,
+            &deps.root_bytes,
+            &self.cfg,
+            &deps.cfg_bytes,
+            &self.options,
+            flags,
+        ) else {
             return;
         };
-        meta.modules = manifest.modules;
-        meta.absent_shadows = manifest.absent_shadows;
+        meta.modules = deps
+            .files
+            .iter()
+            .map(|(path, bytes)| (path.clone(), Sha256::digest(bytes).into()))
+            .collect();
+        meta.absent_shadows = deps.absent_paths.clone();
         let Ok(encoded) = encode_warm(&source_key, code_key, &meta) else {
             return;
         };

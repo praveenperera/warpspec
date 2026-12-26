@@ -173,14 +173,24 @@ const TLC_TRACE_MODULES: &[&str] = &[
     "Integers",
 ];
 
+/// Filesystem paths inspected by a shadowing or override check that passed cleanly
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbedPaths {
+    /// On-disk files read during the check, paired with the exact bytes verified
+    pub read_files: Vec<(PathBuf, Vec<u8>)>,
+    /// Candidate paths probed and observed absent; if any appears, cached state is stale
+    pub absent_paths: Vec<PathBuf>,
+}
+
 /// Checks whether a local file in `search_dirs` shadows `_TLCTrace.tla` (or any built-in module
 /// `_TLCTrace` transitively loads that is not already in `loaded`) with text differing from the
-/// built-in module per [`same_module_text`]. Returns `Some((module_name, path))` for the first
+/// built-in module per [`same_module_text`]. Returns `Ok(probed)` with every on-disk file read
+/// and every candidate path observed absent, or `Err((module_name, path))` for the first
 /// shadowing file found.
-pub fn shadowed_tlc_trace(
+pub fn check_tlc_trace_shadows(
     loaded: &[SourceFile],
     search_dirs: &[PathBuf],
-) -> Option<(&'static str, PathBuf)> {
+) -> Result<ProbedPaths, (&'static str, PathBuf)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in search_dirs {
         let candidate = if dir.as_os_str().is_empty() {
@@ -192,6 +202,7 @@ pub fn shadowed_tlc_trace(
             dirs.push(candidate);
         }
     }
+    let mut probed = ProbedPaths::default();
     for &name in TLC_TRACE_MODULES {
         // Modules already loaded by the spec (other than `_TLCTrace` itself) are checked by
         // `Loaded::of` / `modified_java_bundled_in` with their own diagnostics.
@@ -199,15 +210,20 @@ pub fn shadowed_tlc_trace(
             continue;
         }
         let filename = format!("{name}.tla");
-        let Some(candidate) = dirs
-            .iter()
-            .map(|d| d.join(&filename))
-            .find(|p| std::fs::symlink_metadata(p).is_ok())
-        else {
+        let mut found = None;
+        for dir in &dirs {
+            let candidate = dir.join(&filename);
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                found = Some(candidate);
+                break;
+            }
+            probed.absent_paths.push(candidate);
+        }
+        let Some(candidate) = found else {
             continue;
         };
         let Ok(text) = std::fs::read_to_string(&candidate) else {
-            return Some((name, candidate));
+            return Err((name, candidate));
         };
         let matches = [
             warpspec_syntax::standard_source(name),
@@ -217,10 +233,22 @@ pub fn shadowed_tlc_trace(
         .flatten()
         .any(|b| same_module_text(b, &text));
         if !matches {
-            return Some((name, candidate));
+            return Err((name, candidate));
         }
+        probed.read_files.push((candidate, text.into_bytes()));
     }
-    None
+    Ok(probed)
+}
+
+/// Checks whether a local file in `search_dirs` shadows `_TLCTrace.tla` (or any built-in module
+/// `_TLCTrace` transitively loads that is not already in `loaded`) with text differing from the
+/// built-in module per [`same_module_text`]. Returns `Some((module_name, path))` for the first
+/// shadowing file found.
+pub fn shadowed_tlc_trace(
+    loaded: &[SourceFile],
+    search_dirs: &[PathBuf],
+) -> Option<(&'static str, PathBuf)> {
+    check_tlc_trace_shadows(loaded, search_dirs).err()
 }
 
 /// Whether `name` is a non-standard bundled module with Java overrides in TLC/CommunityModules.
@@ -346,12 +374,13 @@ pub fn modified_java_bundled_in<'a>(
 /// Checks whether any loaded module in `files` has a local Java override class
 /// (`<Module>.class`) or `tlc2/overrides/TLCOverrides.class` in `search_dirs` (or beside
 /// any loaded module's `.tla` file), which TLC's `TLAClass.loadClass` loads in place of
-/// TLA+ operator definitions. Returns `Some((module_or_class, class_path))` for the first
-/// local `.class` override found.
-pub fn user_module_override(
+/// TLA+ operator definitions. Returns `Ok(absent_paths)` with every candidate `.class` path
+/// probed and observed absent, or `Err((module_or_class, class_path))` for the first local
+/// `.class` override found.
+pub fn check_user_module_overrides(
     files: &[SourceFile],
     search_dirs: &[PathBuf],
-) -> Option<(String, PathBuf)> {
+) -> Result<Vec<PathBuf>, (String, PathBuf)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_dir = |dir: &Path| {
         let candidate = if dir.as_os_str().is_empty() {
@@ -371,6 +400,7 @@ pub fn user_module_override(
             push_dir(parent);
         }
     }
+    let mut absent_paths = Vec::new();
     for dir in &dirs {
         for rel in [
             Path::new("tlc2")
@@ -380,8 +410,9 @@ pub fn user_module_override(
         ] {
             let candidate = dir.join(rel);
             if candidate.is_file() {
-                return Some(("tlc2.overrides.TLCOverrides".to_string(), candidate));
+                return Err(("tlc2.overrides.TLCOverrides".to_string(), candidate));
             }
+            absent_paths.push(candidate);
         }
     }
     for file in files {
@@ -389,11 +420,24 @@ pub fn user_module_override(
         for dir in &dirs {
             let candidate = dir.join(&filename);
             if candidate.is_file() {
-                return Some((file.name.to_string(), candidate));
+                return Err((file.name.to_string(), candidate));
             }
+            absent_paths.push(candidate);
         }
     }
-    None
+    Ok(absent_paths)
+}
+
+/// Checks whether any loaded module in `files` has a local Java override class
+/// (`<Module>.class`) or `tlc2/overrides/TLCOverrides.class` in `search_dirs` (or beside
+/// any loaded module's `.tla` file), which TLC's `TLAClass.loadClass` loads in place of
+/// TLA+ operator definitions. Returns `Some((module_or_class, class_path))` for the first
+/// local `.class` override found.
+pub fn user_module_override(
+    files: &[SourceFile],
+    search_dirs: &[PathBuf],
+) -> Option<(String, PathBuf)> {
+    check_user_module_overrides(files, search_dirs).err()
 }
 
 /// What an evaluator does with a module the spec loads, decided once from its source.

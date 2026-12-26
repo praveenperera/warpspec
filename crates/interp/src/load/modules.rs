@@ -166,30 +166,39 @@ fn load_inner(
             warpspec_sema::OVERRIDES_PROPERTY,
         )));
     }
-    {
+    let (absent_overrides, tlc_trace_probed) = {
         let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
         if let Some(dir) = spec.parent() {
             search_dirs.push(dir.to_path_buf());
         }
         search_dirs.extend(opts.libs.iter().cloned());
-        if let Some((module, class_path)) =
-            warpspec_sema::user_module_override(checked.sources(), &search_dirs)
-        {
-            return Err(unsupported(format!(
-                "local Java module override {} overrides module {module}, which the interpreter does not execute",
-                class_path.display()
-            )));
-        }
-        if opts.generate_spec_te
-            && let Some((module, path)) =
-                warpspec_sema::shadowed_tlc_trace(checked.sources(), &search_dirs)
-        {
-            return Err(unsupported(format!(
-                "local copy {} shadows built-in {module}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
-                path.display()
-            )));
-        }
-    }
+        let absent_overrides = match warpspec_sema::check_user_module_overrides(
+            checked.sources(),
+            &search_dirs,
+        ) {
+            Ok(paths) => paths,
+            Err((module, class_path)) => {
+                return Err(unsupported(format!(
+                    "local Java module override {} overrides module {module}, which the interpreter does not execute",
+                    class_path.display()
+                )));
+            }
+        };
+        let tlc_trace_probed = if opts.generate_spec_te {
+            match warpspec_sema::check_tlc_trace_shadows(checked.sources(), &search_dirs) {
+                Ok(probed) => probed,
+                Err((module, path)) => {
+                    return Err(unsupported(format!(
+                        "local copy {} shadows built-in {module}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
+                        path.display()
+                    )));
+                }
+            }
+        } else {
+            warpspec_sema::ProbedPaths::default()
+        };
+        (absent_overrides, tlc_trace_probed)
+    };
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
     let mut selections = lower::Selections::default();
@@ -429,7 +438,53 @@ fn load_inner(
         .iter()
         .filter_map(|f| f.path.clone())
         .collect();
+    program.source_deps = collect_source_deps(
+        spec,
+        cfg_text.as_bytes(),
+        &checked,
+        absent_overrides,
+        tlc_trace_probed,
+    );
     Ok(program)
+}
+
+/// Builds the exact filesystem dependency set from the files and probed paths recorded by the
+/// loader and shadowing checks
+fn collect_source_deps(
+    spec: &Path,
+    cfg_bytes: &[u8],
+    checked: &warpspec_syntax::Checked,
+    absent_overrides: Vec<PathBuf>,
+    tlc_trace_probed: warpspec_sema::ProbedPaths,
+) -> super::SourceDeps {
+    let mut root_bytes = Vec::new();
+    let mut files = std::collections::BTreeMap::new();
+    for source in checked.sources() {
+        if source.parsed == 0 {
+            root_bytes = source.text.as_bytes().to_vec();
+        } else if let Some(path) = &source.path
+            && path != spec
+        {
+            files
+                .entry(path.clone())
+                .or_insert_with(|| source.text.as_bytes().to_vec());
+        }
+    }
+    for (path, bytes) in tlc_trace_probed.read_files {
+        if path != spec {
+            files.entry(path).or_insert(bytes);
+        }
+    }
+    let mut absent_paths = BTreeSet::new();
+    absent_paths.extend(checked.absent_files().iter().cloned());
+    absent_paths.extend(absent_overrides);
+    absent_paths.extend(tlc_trace_probed.absent_paths);
+    super::SourceDeps {
+        root_bytes,
+        cfg_bytes: cfg_bytes.to_vec(),
+        files: files.into_iter().collect(),
+        absent_paths: absent_paths.into_iter().collect(),
+    }
 }
 
 fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, site: crate::NumeralSite) -> Stop {

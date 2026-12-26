@@ -58,7 +58,7 @@ pub use options::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
 pub(crate) use possible::ProgramCheck;
-pub use program::{FingerprintSource, FrozenProgram, Program, SpecLoc};
+pub use program::{FingerprintSource, FrozenProgram, Program, SourceDeps, SpecLoc};
 pub(crate) use program::{InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it

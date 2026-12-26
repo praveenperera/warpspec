@@ -90,14 +90,17 @@ pub struct SourceFile {
 const TLC_TRACE: &str = "_TLCTrace";
 
 /// Reads and parses the module in `path` and every file it depends on, returning them in the
-/// order SANY analyzes them (dependencies first, the root last), or the error that stopped
-/// loading
+/// order SANY analyzes them (dependencies first, the root last) alongside every candidate `.tla`
+/// path probed and found absent, or the error that stopped loading
 ///
 /// This ports SANY's `SpecObj.loadSpec`: every module of every file gets a context of the
 /// module names it can see, and the loop loads the next EXTENDS name no context resolves,
 /// anywhere in the spec, before any INSTANCE name, binding the inner modules of each
 /// extended file into the contexts of the modules that extend it
-pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
+pub fn load(
+    path: &Path,
+    library: &Library,
+) -> Result<(Vec<SourceFile>, Vec<PathBuf>), Vec<Diagnostic>> {
     load_with(path, library, None)
 }
 
@@ -108,7 +111,7 @@ pub(crate) fn load_for_tlc_with(
     library: &Library,
     generate_spec_te: bool,
 ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
-    load_with(path, library, generate_spec_te.then_some(TLC_TRACE))
+    load_with(path, library, generate_spec_te.then_some(TLC_TRACE)).map(|(files, _)| files)
 }
 
 /// All on-disk module file paths the spec at `path` imports with `library`: a module that is
@@ -168,6 +171,7 @@ fn probe_paths(
         mods: Vec::new(),
         resolved_files: Vec::new(),
         searched_files: Vec::new(),
+        absent_files: Vec::new(),
         skipped: Some(HashSet::new()),
         validated_units: HashSet::new(),
         validation_errors: Vec::new(),
@@ -184,7 +188,7 @@ fn load_with(
     path: &Path,
     library: &Library,
     extra: Option<&str>,
-) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
+) -> Result<(Vec<SourceFile>, Vec<PathBuf>), Vec<Diagnostic>> {
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -221,13 +225,15 @@ fn load_with(
         mods: Vec::new(),
         resolved_files: Vec::new(),
         searched_files: Vec::new(),
+        absent_files: Vec::new(),
         skipped: None,
         validated_units: HashSet::new(),
         validation_errors: Vec::new(),
     };
     let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
     let extra: Vec<&str> = extra.into_iter().collect();
-    spec.load(&stem, path, root_src, &extra, &beside)
+    let files = spec.load(&stem, path, root_src, &extra, &beside)?;
+    Ok((files, spec.absent_files))
 }
 
 /// Reads a module file as SANY's reader does, decoding malformed UTF-8 to U+FFFD, which no
@@ -288,6 +294,8 @@ struct Spec {
     /// Every search-path candidate probed before resolving an imported module, including empty
     /// slots where creating a file would shadow a later directory or a standard module
     searched_files: Vec<PathBuf>,
+    /// Candidate `.tla` paths probed and found absent while resolving modules
+    absent_files: Vec<PathBuf>,
     /// None loads as SANY does, stopping at the first module it cannot load; Some looks on
     /// past such a module for every file the spec's other imports resolve to, holding the
     /// names it could not load, which no context binds
@@ -456,6 +464,7 @@ impl Spec {
                 local = Some(candidate);
                 break;
             }
+            self.absent_files.push(candidate);
         }
         let found = match local {
             Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false, Some(path))),

@@ -63,8 +63,8 @@ pub fn check(path: &Path, library: &Library) -> Checked {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let files = match load::load(path, library) {
-        Ok(files) => files,
+    let (files, absent_files) = match load::load(path, library) {
+        Ok(loaded) => loaded,
         Err(errors) => {
             return Checked {
                 root,
@@ -72,6 +72,7 @@ pub fn check(path: &Path, library: &Library) -> Checked {
                 warnings: Vec::new(),
                 dump: OnceLock::new(),
                 sources: Vec::new(),
+                absent_files: Vec::new(),
                 resolved: None,
             };
         }
@@ -106,6 +107,7 @@ pub fn check(path: &Path, library: &Library) -> Checked {
         warnings: report.warnings,
         dump: OnceLock::new(),
         sources: files,
+        absent_files,
         resolved: accepted.then_some((graph, modules)),
     }
 }

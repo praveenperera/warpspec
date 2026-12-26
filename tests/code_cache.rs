@@ -880,6 +880,13 @@ Next == A \\/ B
     assert_eq!(sr2["cache"]["hit"], true, "{sr2}");
     assert_eq!(sr2["timings"]["generate_s"].as_f64().unwrap(), 0.0, "{sr2}");
     assert_eq!(sr2["timings"]["build_s"].as_f64().unwrap(), 0.0, "{sr2}");
+    let (s_cold, sr_cold) = run(&[&sim_args[..], &["--threads", "1", "--no-cache"]].concat());
+    assert_eq!(s_cold, Some(0), "{sr_cold}");
+    assert_eq!(sr2["runner"], Value::Null, "warm simulate runner: {sr2}");
+    assert_eq!(
+        sr2["runner"], sr_cold["runner"],
+        "warm vs cold simulate runner mismatch: {sr2} vs {sr_cold}"
+    );
 
     // Corrupting .wswarm falls through cleanly and still answers accurately
     for path in warm_files() {
@@ -1232,6 +1239,222 @@ Inv == x < 3
         assert_eq!(
             r_fail["simulation"][field], r_replay["simulation"][field],
             "simulation.{field} mismatch: {r_fail} vs {r_replay}"
+        );
+    }
+}
+
+#[test]
+fn tlc_trace_and_java_class_overrides_invalidate_warm_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    fs::write(
+        root.join("PureSpec.tla"),
+        "\
+---- MODULE PureSpec ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 4
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("PureSpec.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "PureSpec.tla",
+                "PureSpec.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // Cold run populates .wswarm
+    let (c0, r0) = run(&[]);
+    assert_eq!(c0, Some(0), "{r0}");
+    assert_eq!(fs::read_dir(cache.join("v1/warm")).unwrap().count(), 1);
+
+    // (a) Adding _TLCTrace.tla beside the spec must invalidate .wswarm -> exit 1
+    let tlc_trace = root.join("_TLCTrace.tla");
+    fs::write(&tlc_trace, "---- MODULE _TLCTrace ----\nExtra == 1\n====\n").unwrap();
+    let (cw, rw) = run(&[]);
+    let (cc, rc) = run(&["--no-cache"]);
+    assert_eq!(cc, Some(1), "{rc}");
+    assert_eq!(cw, Some(1), "_TLCTrace.tla must invalidate .wswarm: {rw}");
+    assert!(
+        rw["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("shadows built-in _TLCTrace"),
+        "{rw}"
+    );
+    fs::remove_file(&tlc_trace).unwrap();
+
+    // (b) Adding TLCExt.tla (dependency of implicit _TLCTrace) must invalidate .wswarm -> exit 150
+    let tlc_ext = root.join("TLCExt.tla");
+    fs::write(&tlc_ext, "---- MODULE TLCExt ----\n====\n").unwrap();
+    let (cw, rw) = run(&[]);
+    let (cc, rc) = run(&["--no-cache"]);
+    assert_eq!(cc, Some(150), "{rc}");
+    assert_eq!(cw, Some(150), "TLCExt.tla must invalidate .wswarm: {rw}");
+    fs::remove_file(&tlc_ext).unwrap();
+
+    // (c1) Adding PureSpec.class beside the spec must invalidate .wswarm -> exit 1
+    let mod_class = root.join("PureSpec.class");
+    fs::write(&mod_class, b"\xca\xfe\xba\xbe").unwrap();
+    let (cw, rw) = run(&[]);
+    let (cc, rc) = run(&["--no-cache"]);
+    assert_eq!(cc, Some(1), "{rc}");
+    assert_eq!(cw, Some(1), "PureSpec.class must invalidate .wswarm: {rw}");
+    assert!(
+        rw["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("local Java module override"),
+        "{rw}"
+    );
+    fs::remove_file(&mod_class).unwrap();
+
+    // (c2) Adding tlc2/overrides/TLCOverrides.class must invalidate .wswarm -> exit 1
+    let overrides_dir = root.join("tlc2/overrides");
+    fs::create_dir_all(&overrides_dir).unwrap();
+    let overrides_class = overrides_dir.join("TLCOverrides.class");
+    fs::write(&overrides_class, b"\xca\xfe\xba\xbe").unwrap();
+    let (cw, rw) = run(&[]);
+    let (cc, rc) = run(&["--no-cache"]);
+    assert_eq!(cc, Some(1), "{rc}");
+    assert_eq!(
+        cw,
+        Some(1),
+        "tlc2/overrides/TLCOverrides.class must invalidate .wswarm: {rw}"
+    );
+    assert!(
+        rw["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("local Java module override"),
+        "{rw}"
+    );
+}
+
+#[test]
+fn warm_startup_emits_live_progress_and_stops_directly_on_compact_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    // 100k states runs long enough for a 1ms progress tick in a warm 1t BFS and overflows a
+    // tiny --compact 8 table immediately
+    fs::write(
+        root.join("CountBig.tla"),
+        "\
+---- MODULE CountBig ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 100000 /\\ x' = x + 1
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("CountBig.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let cmd = |extra: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        c.current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "CountBig.tla",
+                "CountBig.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+            ])
+            .args(extra);
+        c
+    };
+
+    // Cold run populates .wswarm
+    let cold = cmd(&["--json"]).output().unwrap();
+    assert_eq!(cold.status.code(), Some(0), "{cold:?}");
+    assert_eq!(fs::read_dir(cache.join("v1/warm")).unwrap().count(), 1);
+
+    // Warm text run with WARPSPEC_PROGRESS_INTERVAL emits live progress lines on stderr
+    let warm_prog = cmd(&[])
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.001")
+        .output()
+        .unwrap();
+    assert_eq!(warm_prog.status.code(), Some(0), "{warm_prog:?}");
+    let stderr = String::from_utf8_lossy(&warm_prog.stderr);
+    assert!(
+        stderr.lines().any(|l| l.starts_with("progress: ")),
+        "expected live progress on stderr for warm run, got: {stderr:?}"
+    );
+
+    // Warm --compact 16 hits compact_set_full directly on the warm path (zero compile time)
+    // and matches --no-cache JSON/exit code
+    let warm_full = cmd(&["--compact", "16", "--json"]).output().unwrap();
+    let cold_full = cmd(&["--compact", "16", "--no-cache", "--json"])
+        .output()
+        .unwrap();
+    let wj: Value =
+        serde_json::from_slice(&warm_full.stdout).unwrap_or_else(|_| panic!("{warm_full:?}"));
+    let cj: Value =
+        serde_json::from_slice(&cold_full.stdout).unwrap_or_else(|_| panic!("{cold_full:?}"));
+    assert_eq!(warm_full.status.code(), Some(1), "{wj}");
+    assert_eq!(cold_full.status.code(), Some(1), "{cj}");
+    assert_eq!(wj["timings"]["generate_s"].as_f64().unwrap(), 0.0, "{wj}");
+    assert_eq!(wj["timings"]["build_s"].as_f64().unwrap(), 0.0, "{wj}");
+    assert!(
+        cj["timings"]["build_s"].as_f64().unwrap() > 0.0,
+        "expected cold run to compile: {cj}"
+    );
+    for field in [
+        "result",
+        "exit_code",
+        "backend",
+        "cpu_backend",
+        "error",
+        "cache",
+        "runner",
+        "stats",
+        "model",
+    ] {
+        assert_eq!(
+            wj[field], cj[field],
+            "compact capacity stop mismatch on {field}: {wj} vs {cj}"
         );
     }
 }

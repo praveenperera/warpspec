@@ -69,11 +69,27 @@ pub(crate) struct SpecInfo {
     pub(crate) constraints: Option<Vec<SpecEntry>>,
 }
 
+/// Exact filesystem dependencies inspected while loading a spec, recorded by the loader
+/// itself so caches verify the same files and absent-shadow candidates without duplicating
+/// module resolution
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceDeps {
+    /// Exact bytes read for the root spec file
+    pub root_bytes: Vec<u8>,
+    /// Exact bytes read for the cfg file
+    pub cfg_bytes: Vec<u8>,
+    /// Non-root on-disk files read during loading and shadow checks, with their exact bytes
+    pub files: Vec<(PathBuf, Vec<u8>)>,
+    /// Candidate `.tla` and `.class` paths probed and observed absent during loading
+    pub absent_paths: Vec<PathBuf>,
+}
+
 /// A spec and its cfg, ready to check, as one machine reads it: the [`FrozenProgram`] every
 /// machine of the run shares, and what this machine alone holds of it, its interner, the atoms
 /// of the program's strings in that interner, the cfg constants' values and its caches
 pub struct Program {
     pub(crate) modules: Vec<PathBuf>,
+    pub(crate) source_deps: SourceDeps,
     pub(super) frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
     /// The atom of each string the program states, by [`Name`], in this program's interner
@@ -109,6 +125,7 @@ impl Program {
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
             modules: Vec::new(),
+            source_deps: SourceDeps::default(),
             frozen,
             interner,
             atoms,

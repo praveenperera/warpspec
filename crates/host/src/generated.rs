@@ -2742,6 +2742,16 @@ pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenA
     }
 }
 
+/// Optional custom slot-hash callback for [`FpTable`]; `None` uses the standard shift-multiply
+/// hash `((fp >> 32) * cap) >> 32`
+pub(crate) type SlotHash = Option<fn(u64, u64) -> u64>;
+
+/// The [`SlotHash`] for `P`
+#[inline(always)]
+pub(crate) fn slot_hash<P: Spec>() -> SlotHash {
+    (!P::STANDARD_SLOT_HASH).then_some(P::slot_of)
+}
+
 /// Fingerprint keys in slots, each found by probing from the slot its low word gives: the CPU
 /// twin of the kernel's set, with one 64-bit word a slot for the 64-bit fingerprint and two
 /// (`lo`, `hi`) for a 128-bit one
@@ -2753,16 +2763,6 @@ pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenA
 /// probes on. Every insert of one key walks the same slots in the same order, so one claims a
 /// slot for it and the others find it there. Reads with no insert running beside them see every
 /// key whole
-/// Optional custom slot-hash callback for [`FpTable`]; `None` uses the standard shift-multiply
-/// hash `((fp >> 32) * cap) >> 32`
-pub(crate) type SlotHash = Option<fn(u64, u64) -> u64>;
-
-/// The [`SlotHash`] for `P`
-#[inline(always)]
-pub(crate) fn slot_hash<P: Spec>() -> SlotHash {
-    (!P::STANDARD_SLOT_HASH).then_some(P::slot_of)
-}
-
 pub(crate) struct FpTable<K: FpKey> {
     words: Box<[AtomicU64]>,
     slot_hash: SlotHash,

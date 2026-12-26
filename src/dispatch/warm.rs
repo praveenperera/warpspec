@@ -16,8 +16,8 @@ use std::{
 };
 
 use warpspec_abi::wire::claim::{
-    BfsExit, Encoding, ExecutionId, Request as ClaimRequest, Search, SearchExit, WalkEnd,
-    WalkRequest,
+    BfsExit, Encoding, ExecutionId, Request as ClaimRequest, Search, SearchExit, Stop as ClaimStop,
+    WalkEnd, WalkRequest,
 };
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
@@ -112,12 +112,26 @@ pub(super) fn try_run(
         }
         s
     };
+    let fallthrough = |mut output: report::Output| {
+        output.cancel_progress();
+        WarmRun::Fallthrough(Box::new(output))
+    };
+    output.report_human_progress();
+    if progress::active() {
+        progress::search_starts(progress::Search {
+            engine: "Cranelift JIT",
+            reason: None,
+        });
+    }
     let started = Instant::now();
     let drivers = progress::drivers();
     let exit = runner.search_with(&storage);
     drop(drivers);
+    if progress::active() {
+        progress::pause();
+    }
     let Ok(exit) = exit else {
-        return WarmRun::Fallthrough(Box::new(output));
+        return fallthrough(output);
     };
     let elapsed = started.elapsed().as_secs_f64();
     let index = exit.index();
@@ -125,7 +139,29 @@ pub(super) fn try_run(
     let uses_intern = jit.model.layout.uses_intern();
     let (claim, registers, seen_states) = exit.into_parts();
     if !matches!(registers, Registers::Unchanged {}) {
-        return WarmRun::Fallthrough(Box::new(output));
+        return fallthrough(output);
+    }
+    // pure capacity exhaustion (such as --compact / table_full) produces the exact same
+    // stopped report without needing startup, avoiding a 2x re-run of a long search
+    if let SearchExit::Stopped(stop) = claim.outcome() {
+        if let ClaimStop::Capacity { limit } = &stop.reason {
+            if walk_plan.is_none() && storage.slots.is_some() {
+                output.hint = Some("Increase --slots or use a growing table");
+            }
+            output.reached(report::Stage::Search);
+            output.generated_cached(&jit.model.meta, jit.model.unkeyed_init.len());
+            output.start_at(Path::Compiled(Engine::Jit), started);
+            output.cached(Some(jit.code));
+            return WarmRun::Done(output.show(
+                Err(warpspec_interp::Stop::Limit(format!(
+                    "search capacity exhausted: {}",
+                    limit.as_wire()
+                ))),
+                Vec::new(),
+                effects,
+            ));
+        }
+        return fallthrough(output);
     }
     let final_report = match (walk_plan, claim.outcome()) {
         (None, SearchExit::Bfs(BfsExit::Finished { totals, roots }))
@@ -156,7 +192,7 @@ pub(super) fn try_run(
                 && sim_exit.stats.completed_walks.checked_mul(sim.depth)
                     != Some(sim_exit.stats.total_depth)
             {
-                return WarmRun::Fallthrough(Box::new(output));
+                return fallthrough(output);
             }
             let mean_depth = if sim_exit.stats.completed_walks == 0 {
                 0.0
@@ -197,15 +233,17 @@ pub(super) fn try_run(
             };
             build_report(&warm, stats, Some(simulation))
         }
-        _ => return WarmRun::Fallthrough(Box::new(output)),
+        _ => return fallthrough(output),
     };
 
     output.reached(report::Stage::Search);
     output.generated_cached(&jit.model.meta, jit.model.unkeyed_init.len());
     output.start_at(Path::Compiled(Engine::Jit), started);
     output.cached(Some(jit.code));
-    output.index = index;
-    output.liveness = liveness;
+    if walk_plan.is_none() {
+        output.index = index;
+        output.liveness = liveness;
+    }
     output.handles = uses_intern;
     WarmRun::Done(output.show(
         Ok(report::Completion::finished(final_report)),

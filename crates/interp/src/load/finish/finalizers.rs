@@ -430,6 +430,7 @@ impl Scheduled<'_> {
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
             modules: Vec::new(),
+            source_deps: super::super::program::SourceDeps::default(),
             frozen: Arc::new(frozen),
             interner,
             atoms,

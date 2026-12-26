@@ -1351,6 +1351,7 @@ fn execute(
         };
         Some((
             code_key.clone(),
+            ready.source_deps().clone(),
             crate::cache::WarmStartupMeta {
                 code_key: code_key.to_string(),
                 name: input.identity.name.clone(),
@@ -1388,9 +1389,9 @@ fn execute(
         && finished.report.trace.is_none()
         && finished.report.init_diagnostic.is_none()
         && finished.report.messages.evaluation.is_none()
-        && let (Some(store), Some((code_key, meta))) = (cache, warm_meta)
+        && let (Some(store), Some((code_key, source_deps, meta))) = (cache, warm_meta)
     {
-        store.write_warm_startup(opts, &code_key, meta);
+        store.write_warm_startup(opts, &code_key, &source_deps, meta);
     }
     Ok(report::Completion::finished(finished))
 }

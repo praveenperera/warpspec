@@ -679,6 +679,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.m.startup.observed_run_config.get()
     }
 
+    /// The exact filesystem dependencies (loaded files and absent-shadow candidates) recorded
+    /// by the loader for this run
+    pub fn source_deps(&self) -> &crate::SourceDeps {
+        &self.prog.source_deps
+    }
+
     /// Whether the configured search checks deadlocks
     pub fn checks_deadlock(&self) -> bool {
         self.prog.check_deadlock
