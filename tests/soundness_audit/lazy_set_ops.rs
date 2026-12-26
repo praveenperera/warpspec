@@ -277,3 +277,92 @@ fn product_recset_and_funset_readahead_matches_tlc_across_backends() {
         1,
     );
 }
+
+/// Caching a `UnionValue` or `SetCupValue` via `Cardinality` drops repeated entries during
+/// enumeration and triggers odometer carry into a faulting lazy filter; untracked lazy sets
+/// with repeats refuse cleanly across all backends
+#[test]
+fn cached_union_and_cup_listings_match_tlc_across_backends() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let run = |name: &str, defs: &str, want_code: i32| {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Integers, FiniteSets\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             F == {{s \\in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
+             {defs}\n\
+             ====\n"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ALL_BACKENDS {
+            for mode in modes(dir.path(), name) {
+                if matches!(backend, "interp" | AUTO_COLD) && !mode.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let at = format!("{name} {backend} {mode:?}: {v}");
+                if want_code == 1 || (matches!(backend, "jit" | "rustc") && code == Some(1)) {
+                    assert_clean_refusal(code, &v, &at);
+                    continue;
+                }
+                assert_eq!(code, Some(want_code), "{at}");
+                if want_code == 0 {
+                    assert_eq!(v["result"], "ok", "{at}");
+                    let (d, g, _) = counts(&v);
+                    assert_eq!((d, g), (1, 1), "{at}");
+                } else {
+                    assert_eq!(v["result"], "error", "{at}");
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
+                }
+            }
+        }
+    };
+
+    run(
+        "CachedUnionCarry",
+        r#"Check(U) == /\ Cardinality(U) = 2
+                       /\ x' \in ((({2} \X (F \X U)) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+        75,
+    );
+    run(
+        "UncachedUnionNoCarry",
+        r#"Check(U) == x' \in ((({2} \X (F \X U)) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+        0,
+    );
+    run(
+        "HeldCachedUnionCarry",
+        r#"Check(U) == /\ Cardinality(U) = 2
+                       /\ x' \in ((({2} \X (F \X (<<U>>[1]))) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+        75,
+    );
+    run(
+        "CachedCupCarry",
+        r#"Check(U) == /\ Cardinality(U) = 1
+                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check((SUBSET {}) \cup (SUBSET {}))"#,
+        75,
+    );
+    run(
+        "UncachedCupNoCarry",
+        r#"Check(U) == x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check((SUBSET {}) \cup (SUBSET {}))"#,
+        0,
+    );
+    run(
+        "CachedCapCarryRefused",
+        r#"Check(U) == /\ Cardinality(U) = 1
+                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check(((SUBSET {}) \cup (SUBSET {})) \cap (SUBSET {}))"#,
+        1,
+    );
+}

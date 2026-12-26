@@ -642,3 +642,127 @@ fn product_recset_and_funset_enumerator_readahead_matches_tlc() {
         model(name, expr).refuses_maybe_eval();
     }
 }
+
+/// Caching a `UnionValue` or `SetCupValue` in place via `Cardinality` drops repeated entries
+/// during `elements()`, causing an enclosing product odometer to carry into a faulting factor;
+/// untracked lazy containers with repeats refuse cleanly instead of falsely passing
+#[test]
+fn cached_lazy_listings_and_untracked_repeat_carries_match_tlc() {
+    let check_model = |name: &str, defs: &str| {
+        Model::new(
+            name,
+            "Integers, FiniteSets",
+            &format!(
+                "VARIABLE x\n\
+                 Init == x = 0\n\
+                 F == {{s \\in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
+                 {defs}"
+            ),
+            "",
+        )
+    };
+
+    // cached `UNION SUBSET {x, x + 1}` drops from 4 walked entries to 2 cached members -> carry
+    check_model(
+        "cached_union_carry",
+        r#"Check(U) == /\ Cardinality(U) = 2
+                       /\ x' \in ((({2} \X (F \X U)) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+    )
+    .ends(End::Eval, 1, 1);
+
+    // without `Cardinality(U)`, uncached `UNION SUBSET {x, x + 1}` walks 4 entries -> no carry
+    check_model(
+        "uncached_union_no_carry",
+        r#"Check(U) == x' \in ((({2} \X (F \X U)) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+    )
+    .ends(End::Pass, 1, 1);
+
+    // `Held` wrapping cached vs uncached `UNION` preserves the same distinction
+    check_model(
+        "held_cached_union_carry",
+        r#"Check(U) == /\ Cardinality(U) = 2
+                       /\ x' \in ((({2} \X (F \X (<<U>>[1]))) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+    )
+    .ends(End::Eval, 1, 1);
+
+    check_model(
+        "held_uncached_union_no_carry",
+        r#"Check(U) == x' \in ((({2} \X (F \X (<<U>>[1]))) \cup (SUBSET {1})) \X {})
+           Next == Check(UNION SUBSET {x, x + 1})"#,
+    )
+    .ends(End::Pass, 1, 1);
+
+    // sizing through `<<U>>[1]` caches the held `UnionValue` too
+    check_model(
+        "held_sized_union_carry",
+        r#"Check(H) == /\ Cardinality(H) = 2
+                       /\ x' \in ((({2} \X (F \X H)) \cup (SUBSET {1})) \X {})
+           Next == Check(<<UNION SUBSET {x, x + 1}>>[1])"#,
+    )
+    .ends(End::Eval, 1, 1);
+
+    // cached `SetCupValue` drops repeats from 2 to 1 -> carry into `F`; uncached has no carry
+    check_model(
+        "cached_cup_carry",
+        r#"Check(U) == /\ Cardinality(U) = 1
+                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check((SUBSET {}) \cup (SUBSET {}))"#,
+    )
+    .ends(End::Eval, 1, 1);
+
+    check_model(
+        "uncached_cup_no_carry",
+        r#"Check(U) == x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check((SUBSET {}) \cup (SUBSET {}))"#,
+    )
+    .ends(End::Pass, 1, 1);
+
+    // `Cardinality` on `{0} \X ((SUBSET {}) \cup (SUBSET {}))` caches the inner `SetCupValue`,
+    // matching TLC's exit 75 directly; equality caches only `SetOfTuplesValue.tupleSet`, which
+    // refuses cleanly rather than risking a false pass
+    check_model(
+        "cached_prod_card_carry",
+        r#"Check(U) == /\ Cardinality(U) = 1
+                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check({0} \X ((SUBSET {}) \cup (SUBSET {})))"#,
+    )
+    .ends(End::Eval, 1, 1);
+
+    check_model(
+        "cached_prod_eq_carry",
+        r#"Check(U) == /\ U = {<<0, {}>>}
+                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
+           Next == Check({0} \X ((SUBSET {}) \cup (SUBSET {})))"#,
+    )
+    .refuses_maybe_eval();
+
+    // untracked `convertAndCache` on `Cap`/`Diff`/`Filter` with duplicates refuses cleanly
+    // rather than risking a false pass when TLC cached the listing
+    for (name, expr) in [
+        (
+            "cached_cap_carry",
+            r#"((SUBSET {}) \cup (SUBSET {})) \cap (SUBSET {})"#,
+        ),
+        (
+            "cached_diff_carry",
+            r#"((SUBSET {}) \cup (SUBSET {})) \ {}"#,
+        ),
+        (
+            "cached_filter_carry",
+            r#"{y \in ((SUBSET {}) \cup (SUBSET {})) : TRUE}"#,
+        ),
+    ] {
+        check_model(
+            name,
+            &format!(
+                r#"Check(U) == /\ Cardinality(U) = 1
+                               /\ x' \in (((F \X U) \cup (SUBSET {{1}})) \X {{}})
+                   Next == Check({expr})"#
+            ),
+        )
+        .refuses_maybe_eval();
+    }
+}
