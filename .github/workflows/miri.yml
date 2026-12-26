@@ -51,4 +51,4 @@ jobs:
           unset CARGO_TARGET_DIR
           cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::every_width_has_a_driver model_abi::tests::a_run_admits_only_driven_widths model_abi::tests::a_pruned_event_carries_only_a_code_the_abi_defines
           # an installed model lives for the rest of the process, so its tables are leaked by design
-          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::v14_absent_overflow_next_marks_trace_rebuild_unknown
+          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::v14_absent_overflow_next_leaves_the_trace_rebuild_unresolved

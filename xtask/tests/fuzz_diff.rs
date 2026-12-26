@@ -13,7 +13,7 @@ use warpspec_bin::warpspec;
 use xtask::fuzz::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
 use xtask::fuzz::diff::{self, Case, Check, CheckResult, Field, Oracles, Session};
 use xtask::fuzz::minimize;
-use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, Unanswered, Walk, WsMode};
+use xtask::fuzz::oracle::{CpuBackend, Outcome, Run, Stats, TlcMode, Unanswered, Walk, WsMode};
 use xtask::fuzz::spec::{Action, Cmp, Expr, Init, Kind, Spec, Update, Var};
 use xtask::fuzz::templates::Template;
 
@@ -69,6 +69,38 @@ fn declined_auto_agrees(session: &mut Session, result: &CheckResult) -> bool {
             Terminal::Unsupported => run.fallback,
             _ => false,
         }
+}
+
+/// The warpspec run `check` made, of the checks the fixed inputs run
+fn own_run(session: &Session, check: Check) -> Run {
+    let mode = match check {
+        Check::Bfs => WsMode::Bfs,
+        Check::Spill => WsMode::Spill,
+        Check::Jit => WsMode::Backend(CpuBackend::Jit),
+        Check::Interp => WsMode::Backend(CpuBackend::Interp),
+        Check::ColdAuto => WsMode::Backend(CpuBackend::Auto),
+        Check::ContinueDeadlock => WsMode::ContinueDeadlock,
+        Check::ContinueTlc => WsMode::ContinueTlc,
+        other => panic!("no fixed input runs {other}"),
+    };
+    session.made(mode).expect("the check made its run").clone()
+}
+
+/// Whether `run` stopped for `why` and reports no part of an answer
+fn stopped_empty(run: &Run, why: Unanswered) -> bool {
+    run.outcome == Outcome::Unanswered(why)
+        && run.stats.is_none()
+        && run.generated.is_none()
+        && run.trace.is_none()
+        && run.states.is_empty()
+        && run.violations.is_none()
+}
+
+/// Records `failure` unless `ok`, so one run names every fixed input that fails
+fn expect(failures: &mut Vec<String>, ok: bool, failure: impl FnOnce() -> String) {
+    if !ok {
+        failures.push(failure());
+    }
 }
 
 #[test]
@@ -486,12 +518,13 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
             case.write(&dir).unwrap();
             let mut s = Session::for_spec(&oracles, &dir, 3);
             let reference = s.tlc(TlcMode::Bfs).unwrap();
-            assert!(
+            expect(
+                &mut failures,
                 !matches!(
                     reference.outcome,
                     Outcome::Rejected(_) | Outcome::Unanswered(_)
                 ),
-                "{t:?} {seed}: {reference:?}"
+                || format!("{t:?} {seed}: {reference:?}"),
             );
             let counts = match (t, seed) {
                 (Template::CommunityIo | Template::StatementCache, _)
@@ -502,14 +535,15 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 _ => None,
             };
             if let Some((generated, distinct, depth)) = counts {
-                assert_eq!(reference.outcome, Outcome::Pass);
-                assert_eq!(
-                    reference.stats,
-                    Some(Stats {
-                        generated,
-                        distinct,
-                        depth: Some(depth)
-                    })
+                let stats = Some(Stats {
+                    generated,
+                    distinct,
+                    depth: Some(depth),
+                });
+                expect(
+                    &mut failures,
+                    reference.outcome == Outcome::Pass && reference.stats == stats,
+                    || format!("{t:?} {seed}: expected {stats:?}, TLC gave {reference:?}"),
                 );
             }
             let checks = match t {
@@ -555,45 +589,57 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     }
                     _ => result.terminal() == Terminal::Unsupported,
                 };
-                if !expected {
-                    failures.push(format!("{t:?} {seed} {check:?}: unexpected {result:?}"));
+                expect(&mut failures, expected, || {
+                    format!("{t:?} {seed} {check:?}: unexpected {result:?}")
+                });
+                // a comparison is unanswered where either side stopped, so where bfs stops it
+                // would hide an answer the spill run gave: the checked run must itself have
+                // stopped. An automatic run answers through its fallback, checked above
+                if let CheckResult::Unanswered { why, .. } = &result
+                    && check != Check::ColdAuto
+                {
+                    let run = own_run(&s, check);
+                    expect(&mut failures, stopped_empty(&run, *why), || {
+                        format!("{t:?} {seed} {check:?}: expected its own empty stop: {run:?}")
+                    });
                 }
                 if check == Check::Interp {
                     interpreted.record(result.terminal());
                 }
             }
             // these runs reach a trap in a function entry or on an infinite set value
-            // spill compares against bfs, so its reference alone could mask a missing trap
             let outcome = match (t, seed) {
                 (Template::Override, 1) => Outcome::EvalError(Some(76)),
                 (Template::LazyFunction, 0) => Outcome::EvalError(Some(75)),
                 (Template::InfiniteCompare, 1) => Outcome::Pass,
                 _ => continue,
             };
-            assert_eq!(reference.outcome, outcome, "{t:?} {seed}");
-            for mode in [WsMode::Bfs, WsMode::Spill, WsMode::Backend(CpuBackend::Jit)] {
-                let run = s.made(mode).expect("each forced runner was checked");
-                assert_eq!(
-                    run.backend.as_deref(),
-                    Some(mode.backend().name()),
-                    "{t:?} {seed} {mode:?}"
-                );
-                assert_eq!(
-                    run.outcome,
-                    Outcome::Unanswered(Unanswered::Backend),
-                    "{t:?} {seed} {mode:?}"
+            expect(&mut failures, reference.outcome == outcome, || {
+                format!("{t:?} {seed}: expected {outcome:?}, TLC gave {reference:?}")
+            });
+            for (check, backend) in [
+                (Check::Bfs, CpuBackend::Rustc),
+                (Check::Spill, CpuBackend::Rustc),
+                (Check::Jit, CpuBackend::Jit),
+            ] {
+                let run = own_run(&s, check);
+                expect(
+                    &mut failures,
+                    run.backend.as_deref() == Some(backend.name())
+                        && stopped_empty(&run, Unanswered::Backend),
+                    || format!("{t:?} {seed} {check:?}: expected a {backend:?} stop: {run:?}"),
                 );
             }
             let auto = s.check(Check::ColdAuto).unwrap();
-            assert!(
-                declined_auto_agrees(&mut s, &auto),
-                "{t:?} {seed}: {auto:?}"
-            );
+            let agrees = declined_auto_agrees(&mut s, &auto);
+            expect(&mut failures, agrees, || {
+                format!("{t:?} {seed}: unexpected automatic answer {auto:?}")
+            });
         }
-        match t {
-            Template::TlcgetKey => assert_eq!(interpreted.matched(), 1),
-            _ => assert_eq!(interpreted.matched(), 2, "{t:?}"),
-        }
+        let matched = if t == Template::TlcgetKey { 1 } else { 2 };
+        expect(&mut failures, interpreted.matched() == matched, || {
+            format!("{t:?}: the interpreter agrees on {interpreted:?}, not {matched}")
+        });
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

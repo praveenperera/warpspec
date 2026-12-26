@@ -78,15 +78,19 @@ fn ordered_record() {
     let row = r.row(0..1, 1, 2).unwrap();
     assert!(row.len() == 1 && row[0].cursor[1] == site);
     match row[0].result {
-        Candidate::Overflow { site: at, .. } => assert!(if kind == Kind::Overflow {
-            at == site
-        } else {
-            count == 0 && at == abi::FORK_SITE
-        }),
-        Candidate::Pruned { code: c, .. } => {
-            assert!(kind == Kind::Constrained && count == 1 && c == code)
+        Candidate::Overflow { site: at, .. } => {
+            assert!(if kind == Kind::Overflow {
+                at == site
+            } else {
+                count == 0 && at == abi::FORK_SITE
+            });
         }
-        Candidate::Kept { .. } => assert!(kind == Kind::Built && count == 1),
+        Candidate::Pruned { code: c, .. } => {
+            assert!(kind == Kind::Constrained && count == 1 && c == code);
+        }
+        Candidate::Kept { .. } => {
+            assert!(kind == Kind::Built && count == 1);
+        }
         _ => unreachable!(),
     }
     kani::cover!(kind == Kind::Overflow && count == 0);
