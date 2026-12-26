@@ -341,6 +341,7 @@ fn assert_inv_error_at_two(report: warpspec_interp::Report) {
 /// invariant error through the GPU ABI
 #[test]
 fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+    use warpspec_interp::{Limits, Options, Stop, check};
     use warpspec_lir::interp::{Interp, Value};
     use warpspec_lir::ir::Int;
 
@@ -352,7 +353,26 @@ fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
         }
     );
 
-    // the CPU runner checks NormalizedFn at v = 1; the source interpreter stops at its EXCEPT
+    // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,
+    // depth 2, v = 0 -> 1). The interpreter stops earlier at EXCEPT on M rather
+    // than guess whether TLC has normalized the function before the domain miss
+    let spec = root().join("crates/ptx/fixtures/NormalizedFn.tla");
+    let stop = check(
+        &spec,
+        &spec.with_extension("cfg"),
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect_err("normalization-dependent function application");
+    assert_eq!(
+        stop,
+        Stop::Unsupported(
+            "applying a function TLC may hold unbuilt at M, outside its domain, which \
+             TLC answers by whether it has normalized the function"
+                .into()
+        )
+    );
+
     assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
 
     let m = gpu_module("packed_invariant_fault").unwrap();
