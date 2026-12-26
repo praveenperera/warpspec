@@ -411,6 +411,15 @@ impl Fault {
         }
     }
 
+    /// Converts only the EvalException faults that SetPredValue catches during membership
+    pub fn demote_eval(self) -> Self {
+        if self.class().tlc_exception() == Some(TlcException::Eval) {
+            self.wrapped()
+        } else {
+            self
+        }
+    }
+
     /// A runtime exception wrapped by TLC while forcing a value
     pub fn wrapped(self) -> Self {
         match self.demote_module() {

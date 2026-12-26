@@ -92,14 +92,6 @@ fn value_is_empty(
                 }
                 return Ok(false);
             }
-            Lazy::Cup(..) => {
-                let m = Members::walk_in(v, budget, false, machine)?;
-                if m.len() == 0 {
-                    return Ok(true);
-                }
-                let _ = m.get(0, budget)?;
-                return Ok(false);
-            }
             Lazy::Filter(id) => {
                 if let Some(m) = machine {
                     let out = m.walk_filter(*id, true)?;
@@ -108,9 +100,6 @@ fn value_is_empty(
                     };
                     return Ok(xs.is_empty());
                 }
-                return Ok(v.members_for_enum(budget)?.is_empty());
-            }
-            Lazy::Cap(..) | Lazy::Diff(..) => {
                 return Ok(v.members_for_enum(budget)?.is_empty());
             }
             _ => {}

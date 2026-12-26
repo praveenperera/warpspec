@@ -146,11 +146,7 @@ fn a_run_that_reaches_a_trap_stops_without_an_answer() {
     Case::new("ReachMixed", tuples, cfg).compiles(invariant_error("Inv"), (3, 3, 2));
     let mixed_sub = "EXTENDS Integers\nVARIABLE x\nInit == x = 0\n\
                      Next == x' = 1 - x\nInv == x = 0 \\/ (x \\subseteq {1})";
-    Case::new("ReachMixedSubset", mixed_sub, cfg).stops(
-        invariant_error("Inv"),
-        Some((2, 2, 2)),
-        Some(TrapReason::MixedKinds),
-    );
+    Case::new("ReachMixedSubset", mixed_sub, cfg).compiles(invariant_error("Inv"), (2, 2, 2));
     let interval = "EXTENDS Integers, FiniteSets\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\n\
                     Next == x < 14 /\\ x' = x + 1 /\\ y' = (y * 7) % 100003\n\
                     Inv == x < 10 \\/ Cardinality(1 .. y) >= 0";

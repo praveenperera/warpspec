@@ -21,13 +21,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ModelMeta;
+use crate::build::{reachable_stmts, visit_reachable};
 use crate::gpu::{self, Blocker, Capabilities, EntryPoint, IntegerLimit, PrunedCoverage, Reducer};
 use crate::ir::{
     Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
     Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
 };
 use crate::meta::Pruned;
-use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose, visit_block};
+use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
 
 type R<T> = Result<T, String>;
 
@@ -275,7 +276,7 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
             if root.name == EntryPoint::Successors.name() {
                 search.insert(cur.name.as_str());
             }
-            visit_block(&cur.body, &mut |expr| {
+            visit_reachable(&cur.body, &mut |expr| {
                 if let ExprKind::Call { func, .. } = &expr.kind
                     && let Some(&target) = by_name.get(func.as_str())
                     && reachable.insert(target.name.as_str())
@@ -630,7 +631,7 @@ fn is_trivial(e: &Expr) -> bool {
 /// Whether `b` contains a `Stmt::Exit` targeting `target` inside a nested loop or native C++
 /// `switch` (not descending into inner labeled/expression blocks, which cannot be crossed).
 fn has_nested_exit(target: Label, b: &Block, d: Cxx, in_break_scope: bool) -> bool {
-    b.stmts
+    reachable_stmts(b)
         .iter()
         .any(|s| stmt_has_nested_exit(target, s, d, in_break_scope))
 }
@@ -666,7 +667,9 @@ fn stmt_has_nested_exit(target: Label, s: &Stmt, d: Cxx, in_break_scope: bool) -
 
 /// Whether `b` directly contains any `Stmt::Exit` targeting `target` (outside inner labeled blocks).
 fn block_exits_label(target: Label, b: &Block) -> bool {
-    b.stmts.iter().any(|s| stmt_exits_label(target, s))
+    reachable_stmts(b)
+        .iter()
+        .any(|s| stmt_exits_label(target, s))
 }
 
 fn stmt_exits_label(target: Label, s: &Stmt) -> bool {
@@ -760,7 +763,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn block(&mut self, b: &Block) -> R<()> {
-        b.stmts.iter().try_for_each(|s| self.stmt(s))
+        reachable_stmts(b).iter().try_for_each(|s| self.stmt(s))
     }
 
     fn nested(&mut self, open: &str, b: &Block, close: &str) -> R<()> {

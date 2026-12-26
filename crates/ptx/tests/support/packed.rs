@@ -476,10 +476,7 @@ const EXPECTED_VERDICT_DECLINED: [&str; 16] = [
     "variant_msgs",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 9] = [
-    "lm_n4c3",
-    "lm_n4c4",
-    "lm_n4c5",
+const EXPECTED_PROBE_DECLINED: [&str; 6] = [
     "membership_guards",
     "normalized_fn",
     "pc_a4",
@@ -488,10 +485,13 @@ const EXPECTED_PROBE_DECLINED: [&str; 9] = [
     "variant_msgs",
 ];
 
-const EXPECTED_PROBE_ONLY: [&str; 7] = [
+pub const EXPECTED_PROBE_ONLY: [&str; 10] = [
     "init_prop_error_pruned",
     "live_ewd998_atd",
     "live_init_prune_div",
+    "lm_n4c3",
+    "lm_n4c4",
+    "lm_n4c5",
     "pruned_seq_guard_elem",
     "pruned_seq_guard_fold",
     "pruned_seq_guard_fork",
@@ -521,7 +521,8 @@ pub fn compiled_models() -> &'static [Model] {
     &catalog().models
 }
 
-/// GPU probes whose verdict declined (e.g. liveness + pruned-state models)
+/// GPU probes whose verdict declined (e.g. liveness + pruned-state models and verdicts over the
+/// node limit)
 pub fn probe_only_models() -> &'static [ProbeEntry] {
     &catalog().probe_only
 }

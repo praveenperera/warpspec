@@ -1,6 +1,7 @@
 //! Set filters, listed or kept lazy as TLC keeps them
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, PathEl};
+use warpspec_tlc_value::val::ValueSources;
 use warpspec_value::error::TlcException;
 
 use crate::error::{Fault, R, TlcError, WalkFault};
@@ -33,25 +34,22 @@ impl<'p> LazyFilterEntry<'p> {
     pub(super) fn member(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
         let result = value::member(x, &self.set, m.budget())
             .and_then(|inside| if inside { self.test(m, x) } else { Ok(false) });
-        catch_member(result, |_| {
-            let mut message = format!(
-                "Cannot decide if element:\n{x}\n is element of:\n{}\nand satisfies the predicate",
-                self.set
-            );
-            if let Some(at) = m.prog.locations.get(&self.body.id()) {
-                message.push(' ');
-                message.push_str(&at.location());
-            }
-            m.evaluator_fault_formatting(&[x, &self.set], message)
-        })
+        catch_member(m, result, x, &self.set, self.body)
     }
 }
 
 /// SetPredValue.member catches EvalException from either test, unlike enumeration
-fn catch_member(result: R<bool>, on_eval: impl FnOnce(Fault) -> Fault) -> R<bool> {
+fn catch_member(m: &Machine<'_>, result: R<bool>, x: &Value, set: &Value, body: &Expr) -> R<bool> {
     match result {
         Err(fault) if fault.class().tlc_exception() == Some(TlcException::Eval) => {
-            Err(on_eval(fault))
+            let mut message = format!(
+                "Cannot decide if element:\n{x}\n is element of:\n{set}\nand satisfies the predicate"
+            );
+            if let Some(at) = m.prog.locations.get(&body.id()) {
+                message.push(' ');
+                message.push_str(&at.location());
+            }
+            Err(m.evaluator_fault_formatting(&[x, set], message))
         }
         other => other,
     }
@@ -354,12 +352,12 @@ impl<'p> FilterSite<'_, 'p> {
     /// `x \in {y \in S : P}` for a filter built at this use. TLC keeps a filter of a set
     /// other than an enumeration or interval as a SetPredValue, whose `member` tests `x \in S`
     /// and then `P(x)` and lists nothing, so the interpreter does not list it either; an error
-    /// in `P(x)` is one TLC wraps as the listing would not, which tier 0 declines
+    /// in `P(x)` is one TLC wraps as the listing would not
     pub(super) fn member(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
         let base = &self.bind.set;
         // Nested filter or lazy set operation (e.g. `{B \in Break : IsSolution(B)}`): test
         // membership in the base recursively without eagerly materializing it.
-        let in_base = if m.fresh_filter(base, self.env, self.cx).is_some()
+        let (in_base, set) = if m.fresh_filter(base, self.env, self.cx).is_some()
             || matches!(
                 &base.kind,
                 ExprKind::Builtin(
@@ -367,16 +365,23 @@ impl<'p> FilterSite<'_, 'p> {
                     _
                 )
             ) {
-            m.member_of(x, base, self.env, self.cx)
+            (m.member_of(x, base, self.env, self.cx), None)
         } else {
             let set = m.eval(base, self.env, self.cx)?;
             if value::is_reducible(&set) {
                 let built = self.eval(m, set, None)?;
                 return value::member(x, &built, m.budget());
             }
-            value::member(x, &set, m.budget())
+            (value::member(x, &set, m.budget()), Some(set))
         };
-        if !catch_member(in_base, Fault::wrapped)? {
+        // graph atoms reach both tests at this use, with no diagnostic replay
+        let fast_tool = m.value_sources() == ValueSources::None;
+        let caught = |result: R<bool>| match &set {
+            Some(set) if fast_tool => catch_member(m, result, x, set, self.body),
+            // a recursive test has no stored base to format
+            _ => result.map_err(Fault::demote_eval),
+        };
+        if !caught(in_base)? {
             return Ok(false);
         }
         let env2 = push(self.env, destructure_slots(self.bind, x)?);
@@ -384,6 +389,9 @@ impl<'p> FilterSite<'_, 'p> {
             let _deferred = m.defer(Deferral::FilterPredicate);
             m.bool(self.body, &env2, self.cx)
         };
+        if fast_tool {
+            return caught(holds);
+        }
         m.lazily(holds, "{x \\in S : P}'s P")
     }
 }

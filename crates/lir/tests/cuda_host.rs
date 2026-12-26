@@ -1,8 +1,8 @@
 //! The CUDA dialect's host oracle: the CUDA C++ NVRTC compiles (cuda/src/lib.rs `source()`:
 //! `#define WS_W`, cuda/cu/prelude.cuh and the model), with `#define WS_HOST` first and the
 //! host BFS of tests/host/bfs.h in place of cuda/cu/bfs.cuh, built with the host's C++
-//! compiler and searched on the CPU. It must reach TLC's counts, and on every checked-in
-//! model small enough to search quickly, the MSL host build's exact result
+//! compiler and searched on the CPU. It must reach TLC's counts and match the MSL host
+//! result on every GPU-eligible model small enough for the catalog sweep.
 #![cfg(unix)]
 
 #[path = "support/pipeline_fixtures.rs"]
@@ -13,8 +13,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use fixtures::{gpu, gpu_probe};
+use fixtures::{gpu, gpu_module, gpu_probe, interpreted};
 use warpspec_abi::walk::StepRule;
+use warpspec_gen::pipeline::DeclineReason;
+use warpspec_interp::{NextCause, Verdict};
 use warpspec_lir::gpu::{EntryPoint, PrunedCoverage, step_rule_source};
 use warpspec_lir::meta::Pruned;
 use warpspec_lir::{Dialect, ModelMeta};
@@ -190,30 +192,32 @@ fn build_run(tag: &str, tu: &str, flags: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Require the verdict configuration in each dialect
-fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered, String> {
-    gpu(name, d).map_err(|b| format!("{name}: {b}"))
+/// Run the same GPU verdict through either host compiler
+fn host_search(
+    name: &str,
+    module: &warpspec_lir::VerifiedModule,
+    d: Dialect,
+) -> Result<String, String> {
+    let low = warpspec_lir::lower_module(module.clone(), name, d)
+        .map_err(|e| format!("{name} {d:?}: {e}"))?;
+    match d {
+        Dialect::Cuda => build_run(
+            &format!("{name}.cuda"),
+            &cuda_tu(low.code(), low.meta()),
+            &[],
+        ),
+        // MSL's char is signed, which AArch64 Linux's C++ char is not
+        Dialect::Msl => build_run(
+            &format!("{name}.msl"),
+            &msl_tu(low.code(), low.meta()),
+            &["-fsigned-char"],
+        ),
+    }
 }
 
-/// The CUDA host build's search of model/gen/`name`
 fn cuda_search(name: &str) -> Result<String, String> {
-    let low = lowering(name, Dialect::Cuda)?;
-    build_run(
-        &format!("{name}.cuda"),
-        &cuda_tu(low.code(), low.meta()),
-        &[],
-    )
-}
-
-/// The MSL host build's search of model/gen/`name`
-fn msl_search(name: &str) -> Result<String, String> {
-    let low = lowering(name, Dialect::Msl)?;
-    // MSL's char is signed, which AArch64 Linux's C++ char is not
-    build_run(
-        &format!("{name}.msl"),
-        &msl_tu(low.code(), low.meta()),
-        &["-fsigned-char"],
-    )
+    let module = gpu_module(name).map_err(|e| format!("{name}: {e}"))?;
+    host_search(name, &module, Dialect::Cuda)
 }
 
 fn line(distinct: u64, generated: u64, depth: u64, stop: &str, code: u64) -> String {
@@ -224,36 +228,67 @@ fn line(distinct: u64, generated: u64, depth: u64, stop: &str, code: u64) -> Str
 
 #[test]
 fn cardinality_fault_stops_before_the_first_successor() {
+    let decline = gpu_module("cardinality_fault").unwrap_err();
+    assert!(
+        matches!(decline, DeclineReason::InternedHandle { .. }),
+        "{decline}"
+    );
+    let report = interpreted("cardinality_fault");
+    assert!(matches!(
+        report.verdict,
+        Verdict::NextError {
+            cause: NextCause::Module,
+            ..
+        }
+    ));
+    let stats = report.stats;
+    assert_eq!((stats.distinct, stats.generated, stats.depth), (20, 20, 1));
+
+    // Both errors are standard-module faults. The division case needs only packed integers.
     for d in [Dialect::Cuda, Dialect::Msl] {
-        let (tu, _) = sim_tu("cardinality_fault", d, false, 1, 2, 1);
+        let (tu, _) = sim_tu("host_module_fault", d, false, 1, 2, 1);
         let flags: &[&str] = match d {
             Dialect::Cuda => &[],
             Dialect::Msl => &["-fsigned-char"],
         };
-        let out = build_run(&format!("cardinality_fault.{d:?}.sim"), &tu, flags).unwrap();
+        let out = build_run(&format!("module_fault.{d:?}.sim"), &tu, flags).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["err"], 4, "{d:?}: {v}");
-        assert_eq!(v["generated"], 1, "{d:?}: {v}");
+        // A fault building Next hands off before the simulator commits successor counts.
+        assert_eq!(v["generated"], 0, "{d:?}: {v}");
         assert_eq!(v["failing_steps"], 0, "{d:?}: {v}");
     }
 }
 
 #[test]
 fn swapped_record_values_search_to_tlc_counts() {
-    for search in [cuda_search, msl_search] {
-        assert_eq!(search("swap_keys").unwrap(), line(7, 33, 5, "none", 0));
+    let decline = gpu_module("swap_keys").unwrap_err();
+    assert!(
+        matches!(decline, DeclineReason::InternedHandle { .. }),
+        "{decline}"
+    );
+    let report = interpreted("swap_keys");
+    assert_eq!(report.verdict, Verdict::Passed);
+    let stats = report.stats;
+    assert_eq!((stats.distinct, stats.generated, stats.depth), (7, 33, 5));
+
+    let module = gpu_module("host_swap_record").unwrap();
+    for d in [Dialect::Cuda, Dialect::Msl] {
+        assert_eq!(
+            host_search("host_swap_record", &module, d).unwrap(),
+            line(2, 3, 2, "none", 0),
+            "{d:?}"
+        );
     }
 }
 
 #[test]
 fn cuda_searches_to_tlc_counts_on_the_host() {
-    // TLC's distinct/generated/depth: results/tlc/ewd998-n3-w8.log, ewd998big-n2-w8.log, the
-    // tlaplus/Examples manifest's MCLamportMutex.cfg and PaxosCommit.cfg
+    // These exact counts are recorded in results/tlc/ewd998-n3-w8.log,
+    // ewd998big-n2-w8.log and lm-c6-w24.log.
     for (name, (d, g, depth)) in [
         ("ewd998big_n2", (16354, 83308, 35)),
         ("lm_c6", (724274, 2729079, 61)),
-        ("lm_n4c3", (955798, 7302151, 33)),
-        ("pc_r2", (1321761, 16959159, 28)),
         ("ewd998_n3", (1520618, 11238019, 59)),
     ] {
         let got = cuda_search(name).unwrap_or_else(|e| panic!("{e}"));
@@ -471,17 +506,24 @@ fn cuda_and_msl_host_builds_agree() {
 
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
+    let declined = Mutex::new(Vec::new());
     let compared = AtomicUsize::new(0);
     let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
                 while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    // a model the CUDA dialect refuses has nothing to compare
-                    if lowering(name, Dialect::Cuda).is_err() {
-                        continue;
-                    }
-                    let res = match (cuda_search(name), msl_search(name)) {
+                    let module = match gpu_module(name) {
+                        Ok(module) => module,
+                        Err(reason) => {
+                            declined.lock().unwrap().push((name.as_str(), reason));
+                            continue;
+                        }
+                    };
+                    let res = match (
+                        host_search(name, &module, Dialect::Cuda),
+                        host_search(name, &module, Dialect::Msl),
+                    ) {
                         (Ok(c), Ok(m)) if c == m => Ok(()),
                         (Ok(c), Ok(m)) => Err(format!("{name}: CUDA {c}, MSL {m}")),
                         (Err(e), _) | (_, Err(e)) => Err(e),
@@ -498,7 +540,46 @@ fn cuda_and_msl_host_builds_agree() {
     });
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(compared.into_inner() >= 20);
+    let mut declined = declined.into_inner().unwrap();
+    declined.sort_by_key(|(name, _)| *name);
+    assert_eq!(
+        declined.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        [
+            "init_prop_error_pruned",
+            "live_ewd998_atd",
+            "live_init_prune_div",
+            "lm_n4c3",
+            "pc_r2",
+            "pruned_seq_guard_elem",
+            "pruned_seq_guard_fold",
+            "pruned_seq_guard_fork",
+            "pruned_seq_prop"
+        ]
+    );
+    for (name, reason) in declined.iter() {
+        match *name {
+            "lm_n4c3" => assert!(
+                matches!(reason, DeclineReason::Expansion(_)),
+                "{name}: {reason}"
+            ),
+            "pc_r2" => assert!(
+                matches!(reason, DeclineReason::UnsupportedFeature { .. }),
+                "{name}: {reason}"
+            ),
+            _ => assert!(
+                matches!(
+                    reason,
+                    DeclineReason::DeviceLiveness(
+                        warpspec_lir::meta::ChecksRefusal::PrunedLiveness
+                    )
+                ),
+                "{name}: {reason}"
+            ),
+        }
+    }
+    let compared = compared.into_inner();
+    assert!(compared >= 20);
+    assert_eq!(compared + declined.len(), names.len());
 }
 
 #[test]

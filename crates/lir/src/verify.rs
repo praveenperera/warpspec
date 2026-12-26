@@ -23,6 +23,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
+use crate::build::visit_reachable;
 use crate::gpu::{Blocker, Kind, PRUNED_HINT};
 use crate::ir::{
     Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Liveness, Module,
@@ -657,7 +658,7 @@ pub const CPU_ONLY_FNS: &[&str] = &[
     traced::TRACE_FAULT_FN,
 ];
 
-/// A verified module whose kernels the GPU emitters translate: no function a kernel reaches
+/// A verified module whose kernels the GPU emitters translate: no reachable kernel statement
 /// calls the checker's runtime, the interned-value arena or a trace decoder's visitor
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuModule<P: Purpose>(Verified<P>);
@@ -708,7 +709,7 @@ impl<P: Purpose> TryFrom<Verified<P>> for GpuModule<P> {
         while let Some(f) = stack.pop() {
             let mut bad = None;
             let mut calls = Vec::new();
-            visit_block(&f.body, &mut |e| match &e.kind {
+            visit_reachable(&f.body, &mut |e| match &e.kind {
                 ExprKind::Arena(g, _) => {
                     bad.get_or_insert_with(|| {
                         interned(&format!(
@@ -761,8 +762,8 @@ fn runtime(why: &str) -> Blocker {
     )
 }
 
-/// Calls `f` on every expression in `b`, outermost first
-pub(crate) fn visit_block<'a>(b: &'a Block, f: &mut impl FnMut(&'a Expr)) {
+/// Visit the entire dispatcher for structural validation, including unreachable statements
+fn visit_block<'a>(b: &'a Block, f: &mut impl FnMut(&'a Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e)) => visit_expr(e, f),

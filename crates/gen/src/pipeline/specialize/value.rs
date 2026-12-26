@@ -26,10 +26,12 @@ use super::sets::member_frames;
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
 use super::{
-    Doubt, Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members, sorts,
-    static_bool, static_int, static_str, unsupported,
+    Doubt, Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members,
+    model_member, sorts, static_bool, static_int, static_str, unsupported,
 };
-use crate::pipeline::analysis::{Application, OperatorCall, ShapeId, application};
+use crate::pipeline::analysis::{
+    Application, ExceptUpdate, FuncKind, OperatorCall, ShapeId, application,
+};
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
     End, FoldSource, IterPlan, Seek, SetSource, Sort, Stmt,
@@ -160,7 +162,7 @@ impl<'a> Spec<'a> {
                     _
                 ) | ExprKind::SetFilter(..)
             )
-            && !self.enumerates_distinct(e, env, 32)?
+            && !self.enumerates_distinct(e, env)
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
@@ -1644,16 +1646,16 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let mut fv = self.value(f, env, st)?;
-        for (path, x) in ups {
+        for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
-            let mut keys = Vec::with_capacity(path.len());
-            for el in path {
+            let mut keys = Vec::with_capacity(update.path.len());
+            for el in update.path {
                 keys.push(match el {
                     PathEl::Field(n) => CoreVal::Static(self.string(*n)?),
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
             }
-            fv = self.except_at(fv, &keys, x, env, st, e)?;
+            fv = self.except_at(fv, update, &keys, env, st, id)?;
         }
         Ok(fv)
     }
@@ -1663,16 +1665,17 @@ impl<'a> Spec<'a> {
     fn except_at(
         &mut self,
         f: CoreVal,
+        clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
-        x: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let id = Some(e.id());
+        let x = clause.value;
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
+        let f_kind = self.func_kind_at(clause, env, clause.path.len() - keys.len());
         let key = match varies(k) {
             true => self.key_as(&sorts::of(&f), k.clone(), id),
             false => None,
@@ -1683,18 +1686,64 @@ impl<'a> Spec<'a> {
                 let xenv = s.push_env_from(
                     env,
                     vec![Bound::Val(at)],
-                    Source::PartOf(Scoped {
-                        expr: e,
-                        env: env.clone(),
-                    }),
+                    Source::PartOf(clause, env.clone()),
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(at, rest, x, env, st, e)?
+                s.except_at(at, clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };
         if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
+            match f_kind {
+                FuncKind::Tuple | FuncKind::Interval if !matches!(key.node(), Node::Int(_)) => {
+                    return mixed(
+                        id,
+                        "an EXCEPT at a non-integer key of a tuple or interval function".into(),
+                    );
+                }
+                FuncKind::Record if !matches!(key.node(), Node::Str(_)) => {
+                    return mixed(id, "an EXCEPT at a non-string key of a record".into());
+                }
+                FuncKind::Listed => {
+                    if matches!(g.node(), Node::Seq(xs) if xs.is_empty()) {
+                        return Ok(f);
+                    }
+                    if matches!(key.node(), Node::Model(m) if m.model_type().is_none())
+                        && matches!(g.node(), Node::Seq(_) | Node::Rec(_))
+                    {
+                        return Ok(f);
+                    }
+                }
+                FuncKind::Lazy => {
+                    let dom_sort = sorts::domain(&sorts::of(&f));
+                    if !comparable(&sorts::of(k), &dom_sort, self.types) {
+                        return mixed(
+                            id,
+                            "an EXCEPT at a key whose kind TLC tests against a lazy domain".into(),
+                        );
+                    }
+                }
+                FuncKind::NonInterval | FuncKind::Unknown
+                    if matches!(
+                        g.node(),
+                        Node::Fun(kv) if kv.iter().all(|(k, _)| matches!(k.node(), Node::Int(_)))
+                    ) && !matches!(key.node(), Node::Int(_)) =>
+                {
+                    return mixed(
+                        id,
+                        "an EXCEPT whose key's kind depends on whether the function's domain is \
+                         an interval"
+                            .into(),
+                    );
+                }
+                FuncKind::Tuple
+                | FuncKind::Interval
+                | FuncKind::Record
+                | FuncKind::NonInterval
+                | FuncKind::NotFunction
+                | FuncKind::Unknown => {}
+            }
             let old = ops::except_value::<_, OpError>(self.tree, g, key);
             return match self.op(old, id)? {
                 Some(at) => update(self, CoreVal::Static(at)),
@@ -1711,7 +1760,7 @@ impl<'a> Spec<'a> {
             let new = self.value(x, env, st)?;
             return self.except_one(f, k.clone(), new, id);
         }
-        let has = self.has_key(&f, k, id)?;
+        let has = self.has_key(&f, f_kind, k, id)?;
         self.cond(
             has,
             |s| {
@@ -1723,14 +1772,64 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether a dynamic EXCEPT reaches its update
-    fn has_key(&mut self, f: &CoreVal, k: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    fn has_key(
+        &mut self,
+        f: &CoreVal,
+        f_kind: FuncKind,
+        k: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let fs = sorts::of(f);
+        let ks = sorts::of(k);
+        match f_kind {
+            FuncKind::Tuple | FuncKind::Interval => {
+                if ks != Sort::Int {
+                    return mixed(
+                        id,
+                        "an EXCEPT at a non-integer key of a tuple or interval function".into(),
+                    );
+                }
+            }
+            FuncKind::Record => {
+                if ks != Sort::Str {
+                    return mixed(id, "an EXCEPT at a non-string key of a record".into());
+                }
+            }
+            FuncKind::Listed => {
+                if ks == Sort::Model
+                    && model_member(k, self.types.typed()) == Some(false)
+                    && matches!(
+                        &fs,
+                        Sort::Seq(_) | Sort::Tuple(_) | Sort::Record(_) | Sort::Variants(_)
+                    )
+                {
+                    return Ok(self.bool(false));
+                }
+                if let Sort::Function { dom, .. } = &fs
+                    && ks == Sort::Model
+                    && model_member(k, self.types.typed()) == Some(false)
+                    && !matches!(**dom, Sort::Model | Sort::Dynamic | Sort::Bottom)
+                {
+                    return Ok(self.bool(false));
+                }
+            }
+            FuncKind::Lazy => {
+                let dom_sort = sorts::domain(&fs);
+                if !comparable(&ks, &dom_sort, self.types) {
+                    return mixed(
+                        id,
+                        "an EXCEPT at a key whose kind TLC tests against a lazy domain".into(),
+                    );
+                }
+            }
+            FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {}
+        }
         // a tuple or record fails on a key of another kind where a function with the same
         // graph compares it, and the sort does not say which form TLC holds
-        let fs = sorts::of(f);
         let same_kind = match &fs {
-            Sort::Function { dom, .. } if !self.has_arena() || self.keyed_alike(k, dom) => true,
+            Sort::Function { dom, .. } if self.keyed_alike(k, dom) => true,
             Sort::Function { dom, .. }
-                if (matches!(sorts::of(k), Sort::Tuple(_))
+                if (matches!(ks, Sort::Tuple(_))
                     || matches!(k, CoreVal::Static(c) if matches!(c.node(), Node::Seq(_))))
                     && matches!(**dom, Sort::Seq(_) | Sort::Tuple(_)) =>
             {
@@ -1749,13 +1848,24 @@ impl<'a> Spec<'a> {
                 ));
                 return Ok(CoreVal::Dynamic(acc, Sort::Bool));
             }
-            Sort::Function { .. } | Sort::Dynamic if self.has_arena() => {
+            Sort::Function { .. } | Sort::Dynamic
+                if f_kind == FuncKind::Listed && self.has_arena() =>
+            {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
             }
-            Sort::Function { .. } => true,
-            Sort::Seq(_) | Sort::Tuple(_) => sorts::of(k) == Sort::Int,
-            Sort::Record(_) | Sort::Variants(_) => sorts::of(k) == Sort::Str,
+            Sort::Dynamic
+                if matches!(
+                    f_kind,
+                    FuncKind::Tuple | FuncKind::Interval | FuncKind::Record | FuncKind::NotFunction
+                ) && self.has_arena() =>
+            {
+                let dom = self.domain(f.clone(), id)?;
+                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
+            }
+            Sort::Function { .. } => false,
+            Sort::Seq(_) | Sort::Tuple(_) => ks == Sort::Int,
+            Sort::Record(_) | Sort::Variants(_) => ks == Sort::Str,
             Sort::Bottom
             | Sort::Bool
             | Sort::Int
@@ -1765,11 +1875,10 @@ impl<'a> Spec<'a> {
             | Sort::Dynamic => false,
         };
         if !same_kind {
-            return Err(Halt::from(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: id,
-                why: "an EXCEPT whose key's kind TLC answers by the function's form".into(),
-            }));
+            return mixed(
+                id,
+                "an EXCEPT whose key's kind TLC answers by the function's form".into(),
+            );
         }
         let dom = self.domain(f.clone(), id)?;
         self.contains(k.clone(), dom, id)
@@ -2348,8 +2457,17 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
-        let dom = self.enumerable(dom, id)?;
         let rng = self.value(r, env, st)?;
+        let dom = self.enumerable(dom, id)?;
+        // TLC's `SetOfFcnsValue` yields `{<<>>}` for an empty domain without enumerating `rng`
+        if let CoreVal::Static(dc) = &dom
+            && matches!(dc.node(), Node::Set(xs) if xs.is_empty())
+        {
+            let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
+            return self
+                .op(self.tree.set(vec![empty_fn]), id)
+                .map(CoreVal::Static);
+        }
         let rng = self.enumerable(rng, id)?;
         if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
             let keys = self.set_members(dc, id)?.to_vec();
@@ -2399,12 +2517,22 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let mut names = Vec::with_capacity(fs.len());
         let mut keys = Vec::with_capacity(fs.len());
-        let mut vals = Vec::with_capacity(fs.len());
+        let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
             names.push(*n);
             keys.push(self.string(*n)?);
-            let v = self.value(x, env, st)?;
-            vals.push(self.enumerable(v, id)?);
+            raw.push(self.value(x, env, st)?);
+        }
+        let mut vals = Vec::with_capacity(raw.len());
+        for v in raw {
+            let v = self.enumerable(v, id)?;
+            // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
+            if let CoreVal::Static(c) = &v
+                && matches!(c.node(), Node::Set(xs) if xs.is_empty())
+            {
+                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+            }
+            vals.push(v);
         }
         if let Some(choices) = all_static(&vals) {
             return self
@@ -2426,14 +2554,24 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<CoreVal> {
         let mut keys = Vec::with_capacity(xs.len());
-        let mut vals = Vec::with_capacity(xs.len());
+        let mut raw = Vec::with_capacity(xs.len());
         for (i, x) in xs.iter().enumerate() {
             let Ok(i) = i32::try_from(i + 1) else {
                 return unsupported("a product of more sets than 32-bit indices");
             };
             keys.push(self.tree.int(i));
-            let v = self.value(x, env, st)?;
-            vals.push(self.enumerable(v, id)?);
+            raw.push(self.value(x, env, st)?);
+        }
+        let mut vals = Vec::with_capacity(raw.len());
+        for v in raw {
+            let v = self.enumerable(v, id)?;
+            // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
+            if let CoreVal::Static(c) = &v
+                && matches!(c.node(), Node::Set(xs) if xs.is_empty())
+            {
+                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+            }
+            vals.push(v);
         }
         if let Some(choices) = all_static(&vals) {
             return self

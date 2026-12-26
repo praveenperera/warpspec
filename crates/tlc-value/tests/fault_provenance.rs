@@ -1,7 +1,9 @@
 //! Typed fault provenance: every `Fault` variant's TLC exception class, the TLC-error /
 //! refusal partition, and `TlcError` round trips.
 
-use warpspec_value::{Fault, FaultClass, Refusal, TlcError, TlcException, undefined_identifier};
+use warpspec_value::{
+    ArithmeticFault, Fault, FaultClass, Refusal, TlcError, TlcException, undefined_identifier,
+};
 
 /// One fault of each class, with a message naming it.
 fn every_fault() -> Vec<Fault> {
@@ -123,6 +125,28 @@ fn deferred_faults_round_trip_and_refusals_keep_their_message() {
         Fault::unsupported("u").into_deferred(),
         Err(Refusal::Unsupported("u".into()))
     );
+}
+
+#[test]
+fn filter_membership_catches_only_eval_exceptions() {
+    for fault in [
+        Fault::module("module"),
+        Fault::Arithmetic(ArithmeticFault::DivisionByZero, "division".into()),
+        Fault::empty_sequence("Head"),
+        Fault::overflow("overflow"),
+        Fault::assert("assert"),
+    ] {
+        let expected = Fault::eval(fault.message());
+        assert_eq!(fault.demote_eval(), expected);
+    }
+    for fault in [
+        Fault::undefined("undefined"),
+        Fault::Sourced("source".into()),
+        Fault::Method("method".into()),
+        Fault::unsupported("unsupported"),
+    ] {
+        assert_eq!(fault.clone().demote_eval(), fault);
+    }
 }
 
 #[test]

@@ -2183,12 +2183,29 @@ enum DeferredAtom {
     Undefined,
     Incomplete,
     Membership,
+    Runtime,
     Module,
     Successor,
     Pass,
 }
 
 fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: DeferredAtom) {
+    check_witness_atom(init, next, action, goal, want, AtomSupport::Interpreter);
+}
+
+enum AtomSupport {
+    Interpreter,
+    All,
+}
+
+fn check_witness_atom(
+    init: &str,
+    next: &str,
+    action: &str,
+    goal: &str,
+    want: DeferredAtom,
+    support: AtomSupport,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (update, guard, kind, totals) = match want {
         DeferredAtom::Successor => ("1 - y", r"y = 1 /\ ", "liveness_evaluation", [2, 2, 1, 2]),
@@ -2196,7 +2213,7 @@ fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: D
     };
     let tla = format!(
         r"---- MODULE DeferredWitness ----
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, TLC
 VARIABLES x, y
 Init == x = {init} /\ y = 0
 Next == x' = {next} /\ y' = {update}
@@ -2214,8 +2231,8 @@ Prop == [](({guard}ENABLED ({action})) ~> {goal})
         let (code, v) =
             crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
         let at = format!("{action} on {backend}: {v}");
-        // these witnesses require deferred evaluation in the interpreter
-        if left_to_interpreter(&at, (backend, &[]), true, code, &v) {
+        let deferred = matches!(support, AtomSupport::Interpreter);
+        if left_to_interpreter(&at, (backend, &[]), deferred, code, &v) {
             continue;
         }
         assert!(v["violation"].is_null(), "{at}");
@@ -2238,7 +2255,7 @@ Prop == [](({guard}ENABLED ({action})) ~> {goal})
                 ),
             ),
             DeferredAtom::Membership => (255, Some("Cannot decide if element:")),
-            DeferredAtom::Module | DeferredAtom::Successor => (255, None),
+            DeferredAtom::Module | DeferredAtom::Runtime | DeferredAtom::Successor => (255, None),
         };
         assert_eq!(code, Some(exit), "{at}");
         assert_eq!(v["result"], "error", "{at}");
@@ -2266,6 +2283,20 @@ Prop == [](({guard}ENABLED ({action})) ~> {goal})
 }
 
 const FUNCTION: &str = r"[k \in {1} |-> 0]";
+
+/// UNION passes through module errors, while filter membership raises a runtime error
+#[test]
+fn deferred_filter_errors_depend_on_the_operation() {
+    let filters = r"{{k \in SUBSET {1} : 1 \div 0 = 1}}";
+    for set in [r"{s \in SUBSET {1} : 1 \div 0 = 1}", filters] {
+        let action = format!(r"[{{1}} -> UNION {set}] = {{}}");
+        check_deferred_atom("0", "1 - x", &action, "x = 1", DeferredAtom::Module);
+    }
+    for body in [r"1 \div 0 = 1", r#"Assert(FALSE, "boom")"#] {
+        let action = format!(r"\E s \in {filters} : {{j \in SUBSET {{1}} : {body}}} \in s");
+        check_deferred_atom("0", "1 - x", &action, "x = 1", DeferredAtom::Runtime);
+    }
+}
 
 /// The initial check keeps FastTool's exception since replay skips a known state
 /// A later check reports the predecessor for both runtime and module errors
@@ -2361,13 +2392,33 @@ fn deferred_witness_reads_use_the_control_of_the_operation() {
 
 #[test]
 fn deferred_witness_module_errors_keep_their_source() {
-    use DeferredAtom::{Membership, Module, Pass};
+    use DeferredAtom::{Membership, Module, Pass, Runtime};
 
     // a composite set passes through the module error from Nat under FastTool
     for action in [
         r#""a" \in (Nat \ {2})"#,
         r#""a" \in (Nat \cap Nat)"#,
         r#""a" \in UNION {Nat}"#,
+    ] {
+        check_witness_atom("{}", "x", action, "y = 1", Module, AtomSupport::All);
+    }
+    // SetPredValue catches errors from either test, including nested composite sets
+    for action in [
+        r"1 \in {k \in Nat : 1 \div 0 = k}",
+        r#"1 \in {k \in Nat : "a" \in (Nat \ {2})}"#,
+        r#""a" \in {k \in Nat : TRUE}"#,
+    ] {
+        check_witness_atom("{}", "x", action, "y = 1", Membership, AtomSupport::All);
+    }
+    check_witness_atom(
+        "{}",
+        "x",
+        r#""a" \in {k \in (Nat \ {2}) : TRUE}"#,
+        "y = 1",
+        Runtime,
+        AtomSupport::All,
+    );
+    for action in [
         r#"x' = (Nat \ {2}) /\ UNCHANGED ("a" \in x)"#,
         r#"x' = SUBSET Nat /\ UNCHANGED ({"a"} \in x)"#,
     ] {

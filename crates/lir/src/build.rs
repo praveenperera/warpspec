@@ -2683,10 +2683,7 @@ impl ModuleBuilder {
             || self.meta.pruned_property != 0
             || self.meta.pruned_truncated != 0
             || any_pruned_slot
-            || self
-                .funcs
-                .iter()
-                .any(crate::rust_emit::func_has_sink_pruned))
+            || self.funcs.iter().any(func_has_sink_pruned))
             && (!self.meta.pruned_checks || !self.meta.pruned_lowered)
         {
             return Err(BuildError::InvalidMeta(
@@ -4806,75 +4803,191 @@ fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
     Ok(())
 }
 
-/// Whether every control path through `b` diverges (never reaches the end with `Flow::Normal`).
-fn block_diverges(b: &Block) -> bool {
-    b.stmts.iter().any(stmt_diverges)
-}
-
-fn stmt_diverges(s: &Stmt) -> bool {
-    match s {
-        Stmt::Return(_) | Stmt::Exit { .. } | Stmt::Continue | Stmt::Break => true,
-        Stmt::Block(b) => block_diverges(b),
-        Stmt::If {
-            then,
-            els: Some(els),
-            ..
-        } => block_diverges(then) && block_diverges(els),
-        Stmt::Loop { body } => !block_has_bare_break(body),
-        Stmt::Labeled { label, body } => block_diverges(body) && !block_exits_to(body, *label),
-        Stmt::Switch { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|a| block_diverges(&a.body))
-        }
-        Stmt::If { els: None, .. }
-        | Stmt::While { .. }
-        | Stmt::Let { .. }
-        | Stmt::LetRef { .. }
-        | Stmt::Assign { .. }
-        | Stmt::Expr(_) => false,
+/// The statements through the first one that cannot fall through
+pub(crate) fn reachable_stmts(b: &Block) -> &[Stmt] {
+    match b.stmts.iter().position(stmt_diverges) {
+        Some(last) => &b.stmts[..=last],
+        None => &b.stmts,
     }
 }
 
-fn block_has_bare_break(b: &Block) -> bool {
-    b.stmts.iter().any(|s| match s {
-        Stmt::Break => true,
-        Stmt::If { then, els, .. } => {
-            block_has_bare_break(then) || els.as_ref().is_some_and(block_has_bare_break)
+/// Visit expressions in reachable statements, including those in place indices
+pub(crate) fn visit_reachable<'a>(b: &'a Block, visit: &mut impl FnMut(&'a Expr)) {
+    fn in_expr<'a>(e: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
+        visit(e);
+        match &e.kind {
+            ExprKind::Block { body, .. } => visit_reachable(body, visit),
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| in_expr(x, visit)),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x) => in_expr(x, visit),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                in_expr(a, visit);
+                in_expr(b, visit);
+            }
+            ExprKind::Select(c, a, b) => {
+                in_expr(c, visit);
+                in_expr(a, visit);
+                in_expr(b, visit);
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| in_expr(x, visit)),
+            ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
+                Arg::Value(x) => in_expr(x, visit),
+                Arg::Place(p) => in_place(p, visit),
+            }),
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
         }
-        Stmt::Labeled { body, .. } | Stmt::Block(body) => block_has_bare_break(body),
-        Stmt::Switch { arms, .. } => arms.iter().any(|a| block_has_bare_break(&a.body)),
-        // A nested loop consumes its own `break`.
-        Stmt::While { .. }
-        | Stmt::Loop { .. }
-        | Stmt::Let { .. }
-        | Stmt::LetRef { .. }
-        | Stmt::Assign { .. }
-        | Stmt::Expr(_)
-        | Stmt::Continue
-        | Stmt::Return(_)
-        | Stmt::Exit { .. } => false,
-    })
+    }
+
+    fn in_place<'a>(p: &'a Place, visit: &mut impl FnMut(&'a Expr)) {
+        match p {
+            Place::Local(_) => {}
+            Place::Index(b, i) => {
+                in_place(b, visit);
+                in_expr(i, visit);
+            }
+            Place::Field(b, _) => in_place(b, visit),
+        }
+    }
+    for s in reachable_stmts(b) {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e, visit),
+            Stmt::Assign { place, value } => {
+                in_place(place, visit);
+                in_expr(value, visit);
+            }
+            Stmt::LetRef { place, .. } => in_place(place, visit),
+            Stmt::If { cond, then, els } => {
+                in_expr(cond, visit);
+                visit_reachable(then, visit);
+                if let Some(els) = els {
+                    visit_reachable(els, visit);
+                }
+            }
+            Stmt::While { cond, body } => {
+                in_expr(cond, visit);
+                visit_reachable(body, visit);
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                visit_reachable(body, visit);
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee, visit);
+                for a in arms {
+                    visit_reachable(&a.body, visit);
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
 }
 
-fn block_exits_to(b: &Block, target: Label) -> bool {
-    b.stmts.iter().any(|s| match s {
-        Stmt::Exit { label, .. } => *label == target,
-        Stmt::If { then, els, .. } => {
-            block_exits_to(then, target) || els.as_ref().is_some_and(|e| block_exits_to(e, target))
-        }
-        Stmt::While { body, .. }
-        | Stmt::Loop { body }
-        | Stmt::Labeled { body, .. }
-        | Stmt::Block(body) => block_exits_to(body, target),
-        Stmt::Switch { arms, .. } => arms.iter().any(|a| block_exits_to(&a.body, target)),
-        Stmt::Let { .. }
-        | Stmt::LetRef { .. }
-        | Stmt::Assign { .. }
-        | Stmt::Expr(_)
-        | Stmt::Break
-        | Stmt::Continue
-        | Stmt::Return(_) => false,
-    })
+/// Whether a reachable call reports a pruned successor
+pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
+    let mut found = false;
+    visit_reachable(&f.body, &mut |e| {
+        found |= matches!(e.kind, ExprKind::Sink(SinkCall::Pruned(_)));
+    });
+    found
 }
+
+fn block_diverges(b: &Block) -> bool {
+    !Flow::block(b).falls_through
+}
+
+fn stmt_diverges(s: &Stmt) -> bool {
+    !Flow::stmt(s).falls_through
+}
+
+/// Ways control can leave a statement and resume in its enclosing block, loop or label
+#[derive(Default)]
+struct Flow {
+    falls_through: bool,
+    breaks: bool,
+    exits: bool,
+}
+
+impl Flow {
+    const NEXT: Self = Self {
+        falls_through: true,
+        breaks: false,
+        exits: false,
+    };
+
+    fn block(b: &Block) -> Self {
+        let mut flow = Self::NEXT;
+        for stmt in &b.stmts {
+            let next = Self::stmt(stmt);
+            flow.breaks |= next.breaks;
+            flow.exits |= next.exits;
+            flow.falls_through = next.falls_through;
+            if !flow.falls_through {
+                break;
+            }
+        }
+        flow
+    }
+
+    fn either(self, other: Self) -> Self {
+        Self {
+            falls_through: self.falls_through || other.falls_through,
+            breaks: self.breaks || other.breaks,
+            exits: self.exits || other.exits,
+        }
+    }
+
+    fn stmt(s: &Stmt) -> Self {
+        match s {
+            Stmt::Return(_) | Stmt::Continue => Self::default(),
+            Stmt::Break => Self {
+                breaks: true,
+                ..Self::default()
+            },
+            Stmt::Exit { .. } => Self {
+                exits: true,
+                ..Self::default()
+            },
+            Stmt::Block(b) => Self::block(b),
+            Stmt::If { then, els, .. } => {
+                Self::block(then).either(els.as_ref().map_or(Self::NEXT, Self::block))
+            }
+            Stmt::Switch { arms, .. } => arms
+                .iter()
+                .map(|a| Self::block(&a.body))
+                .reduce(Self::either)
+                .unwrap_or(Self::NEXT),
+            Stmt::While { body, .. } | Stmt::Loop { body } => {
+                let inner = Self::block(body);
+                Self {
+                    falls_through: matches!(s, Stmt::While { .. }) || inner.breaks,
+                    breaks: false,
+                    exits: inner.exits,
+                }
+            }
+            // the builder and verifier only permit exits to the innermost label
+            Stmt::Labeled { body, .. } => {
+                let inner = Self::block(body);
+                Self {
+                    falls_through: inner.falls_through || inner.exits,
+                    exits: false,
+                    breaks: inner.breaks,
+                }
+            }
+            Stmt::Let { .. } | Stmt::LetRef { .. } | Stmt::Assign { .. } | Stmt::Expr(_) => {
+                Self::NEXT
+            }
+        }
+    }
+}
+
 /// Words that a C-family backend reserves or uses for its own names, which a local may not
 /// keep; the IR's local names are safe in C, C++, CUDA and MSL alike
 const RESERVED: &[&str] = &[

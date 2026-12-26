@@ -88,6 +88,18 @@ impl Model {
     }
 
     #[track_caller]
+    fn refuses_maybe_eval(self) {
+        let name = self.dir.display().to_string();
+        let stop = self
+            .run()
+            .expect_err(&format!("{name}: expected Stop::MaybeEval"));
+        assert!(
+            matches!(stop, Stop::MaybeEval(_)),
+            "{name}: expected Stop::MaybeEval, got {stop:?}"
+        );
+    }
+
+    #[track_caller]
     fn refuses(self) {
         let name = self.dir.display().to_string();
         let stop = self
@@ -327,4 +339,194 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
     };
     let_override("H!Op(0) = 1 /\\ H!Use(0) = 10").ends(End::Pass, 2, 1);
     let_override("H!Use(0) # 10").ends(End::Violated, 1, 1);
+}
+
+/// `SetCupValue.isEmpty()` opens both enumerators before short-circuiting on the left side,
+/// and `SetCapValue`/`SetDiffValue`/`UnionValue` check `elements().nextElement() == null`
+#[test]
+fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
+    let check_inv = |name: &str, ext: &str, inv: &str, end: End, generated: u64, distinct: u64| {
+        Model::new(
+            name,
+            ext,
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == {inv}"),
+            "INVARIANT Inv",
+        )
+        .ends(end, generated, distinct);
+    };
+
+    // opening both sides of `SetCupValue$Enumerator` forces `SUBSET {x, "a"}` to normalize
+    for (name, inv) in [
+        (
+            "cup_sub_prod",
+            r#"(((SUBSET {x, "a"}) \cup {{1}}) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_prod_rhs",
+            r#"(({{1}} \cup (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_recset",
+            r#"[a : ((SUBSET {x, "a"}) \cup {{1}}), b : {}] = {}"#,
+        ),
+        (
+            "cup_sub_funset",
+            r#"[((SUBSET {x, "a"}) \cup {{1}}) -> {}] = {}"#,
+        ),
+        (
+            "cup_sub_card",
+            r#"Cardinality((((SUBSET {x, "a"}) \cup {{1}}) \X {})) = 0"#,
+        ),
+        (
+            "cup_sub_subseteq",
+            r#"(((SUBSET {x, "a"}) \cup {{1}}) \X {}) \subseteq {}"#,
+        ),
+        ("cup_nat_prod", r#"(({{1}} \cup Nat) \X {}) = {}"#),
+        (
+            "cup_diff_lhs_fail",
+            r#"((((SUBSET {x}) \ (SUBSET {"a"})) \cup (SUBSET {1})) \X {}) = {}"#,
+        ),
+        (
+            "cap_bad_lhs",
+            r#"(((SUBSET {x, "a"}) \cap (SUBSET {})) \X {}) = {}"#,
+        ),
+        ("cap_nat_rhs", r#"(((SUBSET {0}) \cap Nat) \X {}) = {}"#),
+        ("diff_bad_lhs", r#"(((SUBSET {x, "a"}) \ {}) \X {}) = {}"#),
+        (
+            "diff_bad_rhs_nonempty",
+            r#"((({1}) \ (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+        (
+            "union_bad_member",
+            r#"((UNION {SUBSET {x, "a"}}) \X {}) = {}"#,
+        ),
+    ] {
+        check_inv(name, "Naturals, FiniteSets", inv, End::Eval, 1, 1);
+    }
+
+    // short-circuiting after both enumerators open: left side yields a member before the right
+    // diff advances; empty `[Nat -> {}]` returns `EMPTY_ENUMERATION` before touching `Nat`
+    for (name, inv) in [
+        (
+            "cup_diff_rhs_ok",
+            r#"(({{1}} \cup ((SUBSET {x}) \ (SUBSET {"a"}))) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_diff_rhs_ok",
+            r#"(((SUBSET {1}) \cup ((SUBSET {x}) \ (SUBSET {"a"}))) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_empty_simpl",
+            r#"(((SUBSET {x, "a"}) \cup {}) \X {}) = {}"#,
+        ),
+        (
+            "cup_empty_funset_ok",
+            r#"(([Nat -> {}] \cup {{1}}) \X {}) = {}"#,
+        ),
+        (
+            "cap_ok_lhs",
+            r#"(((SUBSET {}) \cap (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+        (
+            "diff_empty_lhs_ok",
+            r#"(({} \ (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+    ] {
+        check_inv(name, "Naturals, FiniteSets", inv, End::Pass, 2, 1);
+    }
+}
+
+/// TLC can fault while advancing before returning the first tuple, record or function.
+/// A lazy component makes that step uncertain even when TLC happens to pass
+#[test]
+fn lazy_enumerator_read_ahead_stops_only_when_advanced() {
+    let model = |name, next: &str| {
+        Model::new(
+            name,
+            "Integers, FiniteSets",
+            &format!(
+                r#"VARIABLE x
+                   Init == x = 0
+                   F == {{s \in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \div 0 = 0}}
+                   {next}"#
+            ),
+            "",
+        )
+    };
+    let compound = |name, set: &str| {
+        model(
+            name,
+            &format!(r"Next == x' \in ((({set}) \cup (SUBSET {{1}})) \X {{}})"),
+        )
+    };
+    for (name, set) in [
+        ("lazy_product", r"{0} \X F"),
+        ("lazy_record", "[a : F]"),
+        ("lazy_function", "[{0} -> F]"),
+        ("lazy_interval_function", "[1..1 -> F]"),
+        ("nested_product", r"{0} \X ({1} \X F)"),
+        ("union_product", r"UNION {({0} \X F)}"),
+        ("lazy_left", r"F \X {0, 1}"),
+        ("passing_filter", r"{0} \X {s \in SUBSET {x} : TRUE}"),
+    ] {
+        compound(name, set).refuses_maybe_eval();
+    }
+    for (name, set) in [
+        ("empty_domain", "[{} -> F]"),
+        ("empty_interval", "[1..0 -> F]"),
+        ("empty_product", r"F \X {}"),
+        ("simple_product", r"{0} \X (SUBSET {x})"),
+        ("simple_record", "[a : SUBSET (x..1)]"),
+        ("simple_function", "[1..2 -> {x}]"),
+    ] {
+        compound(name, set).ends(End::Pass, 1, 1);
+    }
+    compound("opening_error", r#"{0} \X (SUBSET {x, "a"})"#).ends(End::Eval, 1, 1);
+    model(
+        "unadvanced_right",
+        r"Next == x' \in (((SUBSET {1}) \cup ({0} \X F)) \X {})",
+    )
+    .ends(End::Pass, 1, 1);
+
+    for (name, guard) in [
+        ("sized_union", "Cardinality(U) = 2"),
+        (
+            "compared_union",
+            r"({{x, x + 1}} \X {x}) \subseteq {<<U, x>>}",
+        ),
+        (
+            "nested_union",
+            r"IsFiniteSet((({0} \X ({0} \X ((SUBSET {}) \cup (UNION SUBSET {U})))) \cup (SUBSET {1})) \X {})",
+        ),
+    ] {
+        model(
+            name,
+            &format!(
+                r#"Check(U) == /\ {guard}
+                           /\ x' \in ((({{2}} \X (F \X U)) \cup (SUBSET {{1}})) \X {{}})
+               Next == Check(UNION SUBSET {{x, x + 1}})"#
+            ),
+        )
+        .refuses_maybe_eval();
+    }
+}
+
+/// Opening a product on the unused side of a union must leave the filter untouched
+#[test]
+fn unadvanced_product_preserves_registers_and_prints_nothing() {
+    let report = Model::new(
+        "unadvanced_effect",
+        "Integers, FiniteSets, TLC",
+        r#"VARIABLE x
+           Init == x = 0
+           G == {s \in SUBSET (x..63) : PrintT(s) /\ TLCSet(1, 42)}
+           Next ==
+               /\ TLCSet(1, 7)
+               /\ IsFiniteSet((((SUBSET {1}) \cup ({0} \X ((SUBSET {x, x + 1}) \cup G))) \X {}))
+               /\ TLCGet(1) = 7
+               /\ x' = x"#,
+        "",
+    )
+    .ends(End::Pass, 2, 1);
+    assert!(report.prints.is_empty());
 }

@@ -100,8 +100,48 @@ fn compile_with(
         .map_err(Failure::Compile)
 }
 
-/// The catalog model `name` compiled for `request`
-pub fn package(name: &str, request: CompileRequest) -> Result<CompiledPackage, Failure> {
+/// The compiled artifact and slot names that catalog callers can use on any thread
+pub struct CatalogPackage {
+    artifact: CompiledArtifact,
+    layout: CatalogLayout,
+}
+
+impl CatalogPackage {
+    pub fn lir(&self) -> Option<&VerifiedModule> {
+        match &self.artifact {
+            CompiledArtifact::Verdict(module) => Some(module),
+            CompiledArtifact::Probe(_) => None,
+        }
+    }
+
+    pub fn layout(&self) -> &CatalogLayout {
+        &self.layout
+    }
+}
+
+/// The part of a catalog layout needed to name trace slots
+pub struct CatalogLayout(Vec<String>);
+
+impl CatalogLayout {
+    pub fn slot_names(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Compile the catalog model `name` for `request` and return its artifact and slot names
+pub fn package(name: &str, request: CompileRequest) -> Result<CatalogPackage, Failure> {
+    with_package(name, request, |package| CatalogPackage {
+        artifact: package.artifact().clone(),
+        layout: CatalogLayout(package.layout().slot_names().to_vec()),
+    })
+}
+
+/// Compile the catalog model `name` and use the package on the compiling thread
+pub fn with_package<T: Send>(
+    name: &str,
+    request: CompileRequest,
+    use_package: impl FnOnce(&CompiledPackage) -> T + Send,
+) -> Result<T, Failure> {
     let (spec, cfg) = files(name);
     let interp_options = Options {
         skip_liveness: matches!(
@@ -114,28 +154,40 @@ pub fn package(name: &str, request: CompileRequest) -> Result<CompiledPackage, F
         int_bits: matches!(name, "ewd998_n4" | "ewd998big_n4" | "ewd998p5_n4").then_some(6),
         ..Default::default()
     };
-    let isolated_imports = match name {
-        // keep any local Java override for Bits out of the fixture, matching xtask's catalog
-        "trace_hanoi" => Some(&["Hanoi.tla", "Bits.tla"][..]),
-        _ => None,
+    let compile = |isolated_imports| {
+        compile_with(
+            spec,
+            cfg,
+            isolated_imports,
+            request,
+            interp_options,
+            options,
+        )
+        .map(|package| use_package(&package))
     };
-    compile_with(
-        spec,
-        cfg,
-        isolated_imports,
-        request,
-        interp_options,
-        options,
-    )
+    if name == "trace_hanoi" {
+        // keep any local Java override for Bits out of the fixture, matching xtask's catalog
+        let isolated_imports = Some(&["Hanoi.tla", "Bits.tla"][..]);
+        // unrolled Hanoi specialization exceeds the default debug test-thread stack
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(32 << 20)
+                .spawn_scoped(scope, || compile(isolated_imports))
+                .expect("start Hanoi fixture compiler")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    } else {
+        compile(None)
+    }
 }
 
 /// A verified verdict module from the named source
 pub fn module(name: &str) -> VerifiedModule {
-    package(name, VERDICT)
-        .unwrap_or_else(|why| panic!("{name}: {why}"))
-        .lir()
-        .expect("verdict request")
-        .clone()
+    with_package(name, VERDICT, |package| {
+        package.lir().expect("verdict request").clone()
+    })
+    .unwrap_or_else(|why| panic!("{name}: {why}"))
 }
 
 /// A probe compiled without permission to perform effects
@@ -145,11 +197,12 @@ pub fn probe(name: &str) -> ProbeModule {
 
 /// Keep lowering errors separate so the catalog run can report all open models
 pub fn try_probe(name: &str) -> Result<ProbeModule, Failure> {
-    let package = package(name, CompileRequest::probe(ProbePlatform::Cpu))?;
-    let CompiledArtifact::Probe(module) = package.artifact() else {
-        panic!("{name}: expected probe code")
-    };
-    Ok(module.clone())
+    with_package(name, CompileRequest::probe(ProbePlatform::Cpu), |package| {
+        let CompiledArtifact::Probe(module) = package.artifact() else {
+            panic!("{name}: expected probe code")
+        };
+        module.clone()
+    })
 }
 
 // the checked-in rustc models do not always share a name with their module or configuration

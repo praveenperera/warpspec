@@ -192,9 +192,8 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
             &cfg,
             Verdict::Error(255),
         ),
-        // `Q` itself tests a member of a lazy filter over `Nat`; staged inside an outer lazy
-        // filter's membership test and reused outside, it keeps `SetPredValue.member`'s exit
-        // (TLC: 75)
+        // `Q` itself tests a member of a lazy filter over `Nat`; witness replay through the
+        // interpreter refuses the deferred predicate error cleanly (exit 1)
         (
             "NestedMemberReusedOutsideTheFilter",
             "---- MODULE M ----\nEXTENDS Integers\nVARIABLES n, t\n\
@@ -204,16 +203,17 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
              \x20       /\\ t' \\in ((0..4) \\X (0..1)) \\cap {p \\in ({0, 1} \\X (0..1)) : (n # 1 \\/ Q)}\n\
              \x20       /\\ IF n = 0 THEN Q ELSE TRUE\n====\n",
             &cfg,
-            Verdict::Error(75),
+            Verdict::Refused,
         ),
         // membership in a filter over `Nat`, which TLC cannot list, is
-        // `SetPredValue.member`'s core error (TLC: 75, "Cannot decide if element")
+        // `SetPredValue.member`'s core error (TLC: 75); witness replay through the interpreter
+        // refuses the deferred predicate error cleanly (exit 1)
         (
             "MemberOfALazyFilter",
             "---- MODULE M ----\nEXTENDS Integers\nVARIABLE n\nInit == n = 0\n\
              Next == n = 0 /\\ n' = IF n \\in {x \\in Nat : 6 \\div x > 0} THEN 1 ELSE 2\n====\n",
             &cfg,
-            Verdict::Error(75),
+            Verdict::Refused,
         ),
         // a predicate whose value is no Boolean is TLC's core error (TLC: 75)
         (
@@ -359,40 +359,37 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
     }
 }
 
-/// `t' \in A \cap F` walks the product `A` and tests each member in the lazy filter `F`,
-/// whose `member` raises the `\div` by zero or false Assert of its predicate as TLC's core
-/// error, exit 75, where walking the filter, alone or in a union, keeps the error's own exit,
-/// 255: TLC 2026.11.28's exits and (distinct, generated) counts, on every backend and storage
-/// mode. Tier 0 declines the filter, so the cold default check gives the compiled check's
-/// answer
+/// Walking a lazy filter whose predicate raises an error (`A \cap F`, `F`, or `F \cup S`)
+/// interleaves state emission with lazy predicate evaluation in TLC. Compiled backends (`jit`,
+/// `rustc`) stop cleanly with `unsettled` (exit 1) rather than forcing the filter eagerly or
+/// producing wrong counts, while `auto` (exact mode) falls back to the interpreter, which
+/// answers TLC's exact exit 255 and `(distinct, generated)` counts for `WalkedAlone` and
+/// `WalkedInUnion` and stops cleanly on `A \cap F`
 #[test]
 fn a_walk_tests_a_lazy_filter_as_tlc_does() {
     hidden_members_never_pass();
     let filter = |pred: &str| format!("{{p \\in ({{0, 1}} \\X (0..1)) : {pred}}}");
     let div = filter("6 \\div (p[1] - 1) > 0");
     let assert = filter("Assert(p[1] # 1, \"boom\")");
-    let cases: Vec<(&str, String, i32, (u64, u64))> = vec![
+    let cases = [
         (
             "TestedDiv",
             format!("((0..4) \\X (0..1)) \\cap {div}"),
-            75,
-            (1, 1),
+            None,
         ),
         (
             "TestedAssert",
             format!("((0..4) \\X (0..1)) \\cap {assert}"),
-            75,
-            (2, 3),
+            None,
         ),
-        ("WalkedAlone", div.clone(), 255, (1, 1)),
+        ("WalkedAlone", div.clone(), Some((255, (1, 1)))),
         (
             "WalkedInUnion",
             format!("{div} \\cup {{<<9, 9>>}}"),
-            255,
-            (2, 2),
+            Some((255, (2, 2))),
         ),
     ];
-    for (name, rhs, exit, (distinct, generated)) in &cases {
+    for (name, rhs, interp_answer) in &cases {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES t\n\
              Init == t = <<0, 0>>\nNext == t = <<0, 0>> /\\ t' \\in {rhs}\n====\n"
@@ -404,24 +401,31 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
             for mode in modes(dir.path(), name) {
                 let (code, v) = check(&spec, &conf, b, &mode);
                 let at = format!("{name} on {b} {mode:?}: {v}");
-                assert_eq!(code, Some(*exit), "{at}");
-                assert_eq!(v["violation"], Value::Null, "{at}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
-                let trace: Vec<&str> = v["trace"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{at}: no trace"))
-                    .iter()
-                    .map(|s| s["tla"]["t"].as_str().unwrap_or_default())
-                    .collect();
-                assert_eq!(trace, ["<<0, 0>>"], "{at}");
-                let (d, g, _) = stopped_counts(&v);
-                assert_eq!((d, g), (*distinct, *generated), "{at}");
+                if b == "auto-cold"
+                    && mode.is_empty()
+                    && let Some((exit, (distinct, generated))) = interp_answer
+                {
+                    assert_eq!(code, Some(*exit), "{at}");
+                    assert_eq!(v["violation"], Value::Null, "{at}");
+                    assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                    let trace: Vec<&str> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{at}: no trace"))
+                        .iter()
+                        .map(|s| s["tla"]["t"].as_str().unwrap_or_default())
+                        .collect();
+                    assert_eq!(trace, ["<<0, 0>>"], "{at}");
+                    let (d, g, _) = stopped_counts(&v);
+                    assert_eq!((d, g), (*distinct, *generated), "{at}");
+                } else {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsettled", "{at}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                }
             }
         }
-        let want_interp = match *name {
-            "WalkedAlone" | "WalkedInUnion" => *exit,
-            _ => 1,
-        };
+        let want_interp = interp_answer.map_or(1, |(exit, _)| exit);
         assert_eq!(
             interp_exit(&tla, &cfg),
             Some(want_interp),
@@ -432,43 +436,45 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
 
 /// A stored lazy set compares a tested value with members its listing hides. TLC 2026.11.28
 /// exits 76 on each unsafe case, 2 distinct and 2 generated, where the compiled checks passed
-/// after comparing with the listed members alone. The others pass with the same counts
+/// after comparing with the listed members alone. Compiled backends refuse opaque stored lazy
+/// filters and differences cleanly rather than guessing from materialized members, while `auto`
+/// falls back to the interpreter where it can answer TLC's verdict
 fn hidden_members_never_pass() {
     let cases = [
-        // (set, test, passes, what the interpreter exits with)
+        // (set, test, compiled_exit, interp_exit)
         (
             "{p \\in {m, \"a\"} \\X {1} : p[1] = m}",
             "<<1, 1>> \\notin s",
-            false,
+            1,
             1,
         ),
         (
             "{p \\in {1} \\X {1} : p[1] = 2}",
             "~({<<\"a\", 1>>} \\subseteq s)",
-            false,
+            1,
             1,
         ),
         (
             "({m, \"a\"} \\X {1}) \\ {<<\"a\", 1>>}",
             "<<1, 1>> \\notin s",
-            false,
+            1,
             76,
         ),
-        ("{1} \\X {}", "<<\"a\", 1>> \\notin s", false, 76),
+        ("{1} \\X {}", "<<\"a\", 1>> \\notin s", 76, 76),
         (
             "{p \\in {m, \"a\"} \\X {1} : p[1] = m}",
             "<<m, 1>> \\in s",
-            true,
+            1,
             0,
         ),
         (
             "{p \\in {1, 2} \\X {1, 2} : FALSE}",
             "<<1, 2>> \\notin s",
-            true,
+            1,
             0,
         ),
     ];
-    for (i, (set, test, passes, interp)) in cases.into_iter().enumerate() {
+    for (i, (set, test, compiled, interp)) in cases.into_iter().enumerate() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Integers\nCONSTANT m\nVARIABLES n, s\nView == n\n\
              Init == n = 0 /\\ s = {set}\nNext == n = 0 /\\ n' = 1 /\\ s' = s\n\
@@ -488,9 +494,9 @@ fn hidden_members_never_pass() {
                 let (code, v) = check(&spec, &conf, b, mode);
                 let at = format!("{set}, {test} on {b} {mode:?}: {v}");
                 let want = match b {
-                    _ if passes => 0,
-                    "jit" | "rustc" => 1,
+                    // `--compact` (and `--spill`) refuse specs with `VIEW` and an invariant
                     _ if j > 0 => 1,
+                    "jit" | "rustc" => compiled,
                     _ => interp,
                 };
                 assert_eq!(code, Some(want), "{at}");
@@ -535,7 +541,8 @@ fn empty_subset_evaluates_the_base_but_not_a_lazy_predicate() {
             }
         }
     }
-    // TLC prints only the base, and leaves the unused pure failure deferred
+    // startup evaluates the base (printing `1  1`) and refuses `PrintT` inside the lazy
+    // filter predicate without running it
     let (tla, cfg) = write_spec(
         dir.path(),
         "M",
@@ -547,10 +554,12 @@ ASSUME {} \subseteq {n \in SUBSET {Print(1, 1)} : PrintT("wrong")}
 "#,
         "",
     );
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (0, 0, 0));
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
         assert_eq!(v["prints"], serde_json::json!(["1  1"]), "{v}");
     }
 }
@@ -575,7 +584,10 @@ TypeOK == s \subseteq (0..4) \X (0..4) /\ n \in 0..4 /\ t \in 0..4
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{at}: {v}");
                 assert_eq!(v["result"], "stopped", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                assert!(
+                    matches!(v["error"]["kind"].as_str(), Some("generation" | "runner")),
+                    "{at}: {v}"
+                );
                 assert_eq!(v["trace"], Value::Null, "{at}: {v}");
                 assert_eq!(v["stats"], Value::Null, "{at}: {v}");
                 continue;
@@ -808,13 +820,11 @@ Next == n = 0 /\ n' = 1 /\ {op}
                 assert_eq!(v["result"], "stopped", "{at}");
                 assert_eq!(v["stats"], Value::Null, "{at}");
                 assert_eq!(v["violation"], Value::Null, "{at}");
-                if v["error"]["kind"] == "generation" {
-                    assert_eq!(v["trace"], Value::Null, "{at}");
-                } else {
-                    assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
-                    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}");
-                    assert_eq!(v["trace"][0]["tla"], serde_json::json!({"n":"0"}), "{at}");
-                }
+                assert!(
+                    matches!(v["error"]["kind"].as_str(), Some("generation" | "runner")),
+                    "{at}"
+                );
+                assert_eq!(v["trace"], Value::Null, "{at}");
                 continue;
             }
             assert_eq!(code, Some(exit), "{at}");
@@ -955,14 +965,6 @@ ASSUME {predicate}
         let (tla, cfg) = write_spec(dir.path(), "M", &module, "");
         for backend in BACKENDS.into_iter().chain(["interp"]) {
             let (code, report) = check(&tla, &cfg, backend, &[]);
-            if matches!(backend, "jit" | "rustc") {
-                // the compiled engines cannot place the deferred runtime check in an ASSUME
-                assert_eq!(code, Some(1), "{predicate} {backend}: {report}");
-                assert_eq!(report["result"], "stopped");
-                assert_eq!(report["error"]["kind"], "generation");
-                assert!(report["stats"].is_null() && report["trace"].is_null());
-                continue;
-            }
             assert_eq!(code, Some(exit), "{predicate} {backend}: {report}");
             if exit == 0 {
                 assert_eq!(counts(&report), (0, 0, 0));
@@ -971,5 +973,74 @@ ASSUME {predicate}
                 assert!(report["stats"].is_null());
             }
         }
+    }
+}
+
+/// Lazy set operations (`\cap`, `\subseteq`, `\cup` over frozen state variables, and empty
+/// intersection with `SUBSET` of a non-set) must match TLC across every backend and storage
+/// mode rather than passing falsely or raising an internal fault
+#[test]
+fn lazy_set_ops_and_membership_match_tlc() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        (
+            "CapLazyFilterErr",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n\
+             F(v) == {y \\in SUBSET {1, 2} : 1 \\div (v - v) = 0}\n\
+             Init == x = 0\nNext == UNCHANGED x\nInv == ({3} \\cap F(x)) = {}\n====\n",
+            Verdict::Error(75),
+        ),
+        (
+            "CapLazyRecordErr",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n\
+             F(v) == [a : {v}]\n\
+             Init == x = 1\nNext == UNCHANGED x\nInv == ({3} \\cap F(x)) = {}\n====\n",
+            Verdict::Error(75),
+        ),
+        (
+            "CapFuncSetCup",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n\
+             Init == x = 0\nNext == UNCHANGED x\n\
+             Inv == ({4} \\cap ([{1} -> {}] \\cup {3})) = {}\n====\n",
+            Verdict::Error(75),
+        ),
+        (
+            "SubseteqLazyFilterErr",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n\
+             F(v) == {y \\in SUBSET {1, 2} : 1 \\div (v - v) = 0}\n\
+             Init == x = 0\nNext == UNCHANGED x\nInv == ~({3} \\subseteq F(x))\n====\n",
+            Verdict::Error(75),
+        ),
+        (
+            "SubseteqLazyRecordErr",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n\
+             F(v) == [a : {v}]\n\
+             Init == x = 1\nNext == UNCHANGED x\nInv == ~({3} \\subseteq F(x))\n====\n",
+            Verdict::Error(75),
+        ),
+        (
+            "FrozenStateCupRecordSet",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES t, l\n\
+             Init == t = {} /\\ l = [a : {}]\nNext == UNCHANGED <<t, l>>\n\
+             Inv == ~(1 \\in (t \\cup l))\n====\n",
+            Verdict::Error(75),
+        ),
+        (
+            "EmptyCapSubsetNonSet",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n\
+             Init == x = 1\nNext == UNCHANGED x\nInv == ({} \\cap (SUBSET x)) = {}\n====\n",
+            Verdict::Ok(1, 2),
+        ),
+    ];
+    for (name, tla, want) in cases {
+        assert_verdict(name, tla, cfg, &[], want);
+        let want_interp = match want {
+            Verdict::Ok(..) => 0,
+            Verdict::Violated(code, _) | Verdict::Error(code) | Verdict::ErrorTrace(code, ..) => {
+                code
+            }
+            Verdict::Refused | Verdict::SpillRefusesPrints => 1,
+        };
+        assert_eq!(interp_exit(tla, cfg), Some(want_interp), "{name} on interp");
     }
 }

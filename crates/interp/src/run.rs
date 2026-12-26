@@ -685,6 +685,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         &self.prog.source_deps
     }
 
+    /// Whether the spec has no state variables. The reference run then checks
+    /// Init and any behavior over the empty state, with no compiled state layout.
+    pub fn is_stateless(&self) -> bool {
+        self.prog.hir.vars.is_empty()
+    }
+
     /// Whether the configured search checks deadlocks
     pub fn checks_deadlock(&self) -> bool {
         self.prog.check_deadlock

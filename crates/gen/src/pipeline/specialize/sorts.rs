@@ -149,6 +149,16 @@ pub fn join_all(sorts: impl Iterator<Item = Sort>) -> Sort {
     sorts.fold(Sort::Bottom, |acc, s| join(&acc, &s))
 }
 
+/// The sort of the keys in `DOMAIN f` for `f` of sort `f`
+pub fn domain(f: &Sort) -> Sort {
+    match f {
+        Sort::Seq(_) | Sort::Tuple(_) => Sort::Int,
+        Sort::Record(_) | Sort::Variants(_) => Sort::Str,
+        Sort::Function { dom, .. } => (**dom).clone(),
+        _ => Sort::Dynamic,
+    }
+}
+
 /// The sort of `f[x]` for `f` of sort `f`
 pub fn apply(f: &Sort) -> Sort {
     match f {

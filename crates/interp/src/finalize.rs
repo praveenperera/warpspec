@@ -1758,7 +1758,13 @@ fn finish(
                 .print_liveness(m, lasso, (&walk.states, steps), counts, &mut Unreplayed)
                 .map_err(stop)
         }
-        Ending::NoTrace { .. } if !follow(verdict_end(verdict)) => {
+        // TLC returns before postconditions when Init succeeds with no actions.
+        // a failed initial check has already run its own finalizers
+        Ending::NoTrace { .. }
+            if !follow(verdict_end(verdict))
+                || (matches!(verdict, Verdict::Passed)
+                    && m.actions.get().is_some_and(Vec::is_empty)) =>
+        {
             let post = finalizers.not_run();
             Ok(if matches!(verdict, Verdict::Passed) {
                 Finalized::nothing(post)

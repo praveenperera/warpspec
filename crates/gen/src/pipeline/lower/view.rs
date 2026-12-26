@@ -1,7 +1,7 @@
 //! Structural keys for VIEW, independent of state offsets, field widths and padding
 //!
 //! The low word hashes the projected value structurally in TLC order using the same
-//! splitmix64 tags and list mixer as `warpspec_tlc_value` (always listing set elements rather
+//! splitmix64 tags and list mixer as the reference value crate (always listing set elements rather
 //! than using its O(1) contiguous-interval shortcut). The second word mixes the canonical
 //! packed projection independently. Neither word replaces the concrete row passed to the search
 

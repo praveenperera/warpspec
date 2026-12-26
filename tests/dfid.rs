@@ -909,6 +909,132 @@ fn dfid_action_collection_enforces_max_set_size() {
 }
 
 #[test]
+fn dfid_classifies_invariant_and_next_traps_on_each_compiler() {
+    use warpspec_abi::{StopReason, TrapReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("DfidTraps.tla");
+    let cfg = spec.with_extension("cfg");
+    for (guard, trap, reason) in [
+        (
+            r"x < 5 \/ (\E f \in [s -> s] : f[1] = 1)",
+            TrapReason::Unsupported,
+            StopReason::Unsupported,
+        ),
+        (
+            r"x < 5 \/ Cardinality(SUBSET s) > 1",
+            TrapReason::SetCharge,
+            StopReason::Unsettled,
+        ),
+    ] {
+        for invariant in [false, true] {
+            let base = r"---- MODULE DfidTraps ----
+EXTENDS Integers, FiniteSets
+VARIABLES x, s
+Init == x = 0 /\ s = {1}
+Next == x < 6 /\ x' = x + 1 /\ s' = s \cup {x}";
+            let (body, checks) = if invariant {
+                (format!("{base}\nInv == {guard}"), "INVARIANT Inv")
+            } else {
+                (format!("{base} /\\ ({guard})"), "")
+            };
+            std::fs::write(&spec, format!("{body}\n====\n")).unwrap();
+            std::fs::write(
+                &cfg,
+                format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{checks}\n"),
+            )
+            .unwrap();
+            for backend in ["jit", "rustc"] {
+                let (out, report) = dfid(
+                    &[
+                        spec.to_str().unwrap(),
+                        cfg.to_str().unwrap(),
+                        "--cpu-backend",
+                        backend,
+                        "--max-set-size",
+                        "16",
+                    ],
+                    10,
+                );
+                assert_eq!(out.status.code(), Some(1), "{backend}: {report}");
+                assert_eq!(report["result"], "stopped", "{backend}: {report}");
+                assert_eq!(
+                    report["error"]["reason"],
+                    reason.as_wire(),
+                    "{backend}: {report}"
+                );
+                let message = report["error"]["message"].as_str().unwrap();
+                assert!(message.contains(trap.description()), "{backend}: {report}");
+                assert!(
+                    report["violation"].is_null() && report["trace"].is_null(),
+                    "{report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dfid_stops_on_an_incomplete_action_before_reporting_its_invariant() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("SameAction.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE SameAction ----
+EXTENDS Integers, FiniteSets, TLC
+VARIABLES x, s
+Init == x = 0 /\ s = {1}
+Grow == x < 14 /\ x' = x + 1 /\ s' = s \cup {x}
+Choose == x = 14 /\
+    \E k \in {1, 2} :
+        IF k = 1 THEN x' = 15 /\ s' = s
+        ELSE Cardinality(SUBSET s) > 1 /\ Assert(FALSE, "boom") /\ x' = 16 /\ s' = s
+Next == Grow \/ Choose
+Inv == x /= 15
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // TLC raises the assertion while building Choose, before checking Inv on any of its states.
+    for backend in ["jit", "rustc"] {
+        let (out, report) = dfid(
+            &[
+                spec.to_str().unwrap(),
+                cfg.to_str().unwrap(),
+                "--cpu-backend",
+                backend,
+            ],
+            16,
+        );
+        assert_eq!(out.status.code(), Some(1), "{backend}: {report}");
+        assert_eq!(report["result"], "stopped", "{backend}: {report}");
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+        assert_eq!(report["error"]["kind"], "runner", "{report}");
+        assert!(
+            report["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete depth-first action vector"),
+            "{report}"
+        );
+        assert_eq!(
+            report["error"]["reason"], "unsupported",
+            "{backend}: {report}"
+        );
+        for key in ["stats", "violation", "trace"] {
+            assert!(report[key].is_null(), "{backend}: {report}");
+        }
+    }
+}
+
+#[test]
 fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
     let dir = tempfile::tempdir().unwrap();
 

@@ -1589,6 +1589,173 @@ Inv == y = 0",
     }
 }
 
+const SET_ORDER_GUARD: &str = r"v = 0 \/
+(LET f == [i \in SUBSET {1}, j \in {1} |-> 0]
+ IN (\E n \in {f, m, <<1>>} : TRUE) /\ f[<<{}, 1, 2>>] = 0)";
+
+#[test]
+fn kept_initial_invariant_trap_reports_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r"EXTENDS Integers, Sequences
+CONSTANT m
+VARIABLE v
+Init == v \in {{0, 1}}
+Next == v' = 1 - v
+Inv == {SET_ORDER_GUARD}"
+    );
+    let config = "CONSTANT m = m\nINVARIANT Inv";
+    for backend in ["jit", "rustc"] {
+        let (code, report) = case(dir.path(), &body, config, &[r#"{"v":1}"#], &[], backend);
+        assert_stop(code, &report, "generation");
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+        assert_eq!(
+            report["error"]["message"],
+            format!(
+                "invariant Inv stopped: {}",
+                warpspec_abi::TrapReason::SetOrder.description()
+            ),
+            "{report}"
+        );
+
+        let (code, report) = case(
+            dir.path(),
+            &body,
+            config,
+            &[r#"{"v":0}"#],
+            &["--behavior"],
+            backend,
+        );
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+        assert_eq!(report["verdict"], "conforms", "{report}");
+        assert_eq!(report["matched"], 1, "{report}");
+        assert_eq!(report["behavior"][0]["vars"]["v"], 0, "{report}");
+    }
+}
+
+#[test]
+fn compiled_property_traps_report_their_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r"EXTENDS Integers, Sequences
+CONSTANT m
+VARIABLE v
+Init == v \in {{0, 1}}
+Next == v' = 1 - v
+Guard == {SET_ORDER_GUARD}
+Safe == [][Guard]_v
+OnlyZero == v = 0
+NoReturn == v' /= 0"
+    );
+    let lines = [r#"{"v":1}"#, r#"{"v":0}"#];
+    let kept_initial = [r#"{"v":0}"#];
+    for (property, constraint, lines) in [
+        ("Guard", "", &lines[..1]),
+        ("Safe", "", &lines[..]),
+        ("Guard", "CONSTRAINT OnlyZero", &kept_initial[..]),
+        ("Safe", "ACTION_CONSTRAINT NoReturn", &lines[..]),
+    ] {
+        let config = format!("CONSTANT m = m\nPROPERTY {property}\n{constraint}");
+        for backend in ["jit", "rustc"] {
+            let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
+            assert_stop(code, &report, "generation");
+            assert_eq!(report["cpu_backend"], backend, "{report}");
+            assert_eq!(
+                report["error"]["message"],
+                format!(
+                    "{property} stopped: {}",
+                    warpspec_abi::TrapReason::SetOrder.description()
+                ),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compiled_invariant_and_next_traps_report_their_reason() {
+    use warpspec_abi::TrapReason;
+
+    let dir = tempfile::tempdir().unwrap();
+    let counter = r"EXTENDS Integers, FiniteSets
+VARIABLES x, s
+Init == x = 0 /\ s = {1}
+Next == x < 14 /\ x' = x + 1 /\ s' = s \cup {x}";
+    let toggles = r"EXTENDS Integers, Sequences
+CONSTANT m
+VARIABLE v
+Init == v = 0
+Next == v' = 1 - v";
+    let lines: Vec<_> = (0..=14).map(|x| format!(r#"{{"x":{x}}}"#)).collect();
+    let counter_log: Vec<_> = lines.iter().map(String::as_str).collect();
+    let toggle_log = [r#"{"v":0}"#, r#"{"v":1}"#, r#"{"v":0}"#];
+    for (base, guard, config, lines, reason) in [
+        (
+            counter,
+            r"x < 5 \/ (\E f \in [s -> s] : f[1] = 1)",
+            "",
+            &counter_log[..],
+            TrapReason::Unsupported.description(),
+        ),
+        (
+            toggles,
+            SET_ORDER_GUARD,
+            "CONSTANT m = m",
+            &toggle_log[..],
+            TrapReason::SetOrder.description(),
+        ),
+        (
+            counter,
+            r"x < 13 \/ Cardinality(SUBSET s) > 1",
+            "",
+            &counter_log[..],
+            "encoding overflow",
+        ),
+    ] {
+        for invariant in [false, true] {
+            let (body, config) = if invariant {
+                (
+                    format!("{base}\nInv == {guard}"),
+                    format!("{config}\nINVARIANT Inv"),
+                )
+            } else {
+                (format!("{base} /\\ ({guard})"), config.to_owned())
+            };
+            for backend in ["jit", "rustc"] {
+                let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
+                assert_stop(code, &report, "generation");
+                assert_eq!(report["cpu_backend"], backend, "{report}");
+                let message = report["error"]["message"].as_str().unwrap();
+                assert!(message.contains(reason), "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unassigned_successor_is_not_an_encoding_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    for backend in ["jit", "rustc"] {
+        let (code, report) = case(
+            dir.path(),
+            r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1",
+            "",
+            &[r#"{"x":0}"#, r#"{"x":1}"#],
+            &[],
+            backend,
+        );
+        assert_stop(code, &report, "generation");
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+        assert_eq!(
+            report["error"]["message"], "could not evaluate every successor of Next",
+            "{backend}: {report}"
+        );
+    }
+}
+
 #[test]
 fn a_failed_successor_is_not_a_transition_mismatch() {
     let dir = tempfile::tempdir().unwrap();

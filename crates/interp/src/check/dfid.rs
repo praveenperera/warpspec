@@ -108,6 +108,10 @@ impl<E: Evidence> Search<'_, '_, E> {
         initial: BudgetedVec<u32>,
         _: Option<ParPool>,
     ) -> R<(Verdict, Option<Trace>)> {
+        // DFIDModelChecker returns after Init if there are no actions to try
+        if self.m.actions.get().is_some_and(Vec::is_empty) {
+            return Ok((Verdict::Passed, None));
+        }
         let roots = vec![(); initial.len()];
         let walk = self.dfid.as_mut().ok_or_else(mismatch)?;
         for &id in initial.iter() {

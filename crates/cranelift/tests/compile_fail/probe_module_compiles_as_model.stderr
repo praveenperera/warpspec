@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: associated function defined here
  --> src/lib.rs
   |
+  | impl CompiledModel {
+...
   |     pub fn compile(m: &VerifiedModule) -> Result<Self, Error> {
   |            ^^^^^^^
