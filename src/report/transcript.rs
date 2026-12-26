@@ -10,7 +10,7 @@ use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
 use warpspec_abi::finalization::OutputEvent;
-use warpspec_abi::trace_recovery::{EvalErrorSite, InvariantSite, TraceFailure};
+use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
     CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount, InitDiagnostic, InitReported,
@@ -195,6 +195,8 @@ pub(crate) enum Raising<'a> {
 pub(crate) enum Stack<'a> {
     Unknown,
     Caught(&'a EvaluationDiagnostic),
+    /// DFID reports the replay's locations, not its exception
+    Dfid(&'a DiagnosticStack),
     Frames(&'a [SpecLoc]),
 }
 
@@ -629,17 +631,7 @@ impl<'a> Builder<'a> {
             self.message(Message::Completed);
         }
         self.phase(PrintPhase::Replay)?;
-        // DFID places an expansion error only on the next iteration. Other actions
-        // can already have discovered a deeper state than the failing parent
-        let last_expansion = resolved.dfid.is_some_and(|dfid| {
-            matches!(
-                report.trace.as_ref().and_then(Trace::failure),
-                Some(TraceFailure::EvalError(EvalErrorSite::Expansion(..)))
-            ) && !dfid.another_iteration(a.trace_states())
-        });
-        if !last_expansion {
-            self.placed(verdict, init, messages.evaluation.as_deref());
-        }
+        self.placed(resolved, init, report);
         if !self.placed.iter().all(|placed| *placed) {
             return Err(TranscriptError::UnplacedPrint);
         }
@@ -1121,10 +1113,23 @@ impl<'a> Builder<'a> {
     /// Where TLC says the error was raised, after what evaluating Init again to place it printed
     fn placed(
         &mut self,
-        verdict: &Verdict,
+        resolved: &Resolved<'_>,
         init: Option<&'a InitDiagnostic>,
-        replay: Option<&'a EvaluationDiagnostic>,
+        report: &'a Report,
     ) {
+        if let Some(dfid) = resolved.dfid
+            && let Some(TraceFailure::EvalError(site)) =
+                report.trace.as_ref().and_then(Trace::failure)
+            && !dfid.can_diagnose(site, resolved.answer.trace_states())
+        {
+            return;
+        }
+        let verdict = resolved.answer.verdict();
+        let replay = || match report.messages.evaluation.as_deref() {
+            Some(diagnostic) if resolved.dfid.is_some() => Stack::Dfid(&diagnostic.stack),
+            Some(diagnostic) => Stack::Caught(diagnostic),
+            None => Stack::Unknown,
+        };
         let phase = PrintPhase::Replay;
         let replayed = init_replay(verdict, init).iter();
         self.items
@@ -1135,6 +1140,11 @@ impl<'a> Builder<'a> {
             Some(InitDiagnostic::Fingerprint { .. }) | None => Stack::Unknown,
         };
         let stack = match verdict {
+            // replay skips invariants on already visited states, but can raise on a pruned one
+            Verdict::InvariantError {
+                at: InvariantErrorAt::Successor(Replay::Raised { .. }),
+                ..
+            } if resolved.dfid.is_some() => replay(),
             Verdict::NextError {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
@@ -1144,7 +1154,7 @@ impl<'a> Builder<'a> {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
                 ..
-            } if message.exception().is_some() => replay.map_or(Stack::Unknown, Stack::Caught),
+            } if message.exception().is_some() => replay(),
             Verdict::InitError {
                 at: InitStep::Predicate | InitStep::State(_),
                 ..
@@ -1156,7 +1166,7 @@ impl<'a> Builder<'a> {
             | Verdict::InitPropertyError { .. } => of_init(),
             Verdict::Continued(_) => match of_init() {
                 Stack::Unknown => return,
-                stack @ (Stack::Caught(_) | Stack::Frames(_)) => stack,
+                stack => stack,
             },
             Verdict::Passed
             | Verdict::NoNextAction

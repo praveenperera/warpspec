@@ -2367,6 +2367,55 @@ Post == Print("command", TLCGet("level") < 0)
 }
 
 #[test]
+fn tlc_mode_dfid_uses_startup_actions_even_without_a_compiler_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("OnlyInit.tla");
+    std::fs::write(spec.with_extension("cfg"), "INIT Init").unwrap();
+    for (body, prints) in [
+        // a function over Nat cannot leave the interpreter in a startup snapshot
+        (
+            r"VARIABLE x
+F == [i \in Nat |-> i]
+ASSUME F[1] = 1
+Init == x = 0",
+            0,
+        ),
+        ("VARIABLE x\nASSUME TLCSet(1, Nat)\nInit == x = 0", 0),
+        (
+            r#"ASSUME PrintT(1)
+Init == TLCGet("level") = 0"#,
+            1,
+        ),
+    ] {
+        std::fs::write(
+            &spec,
+            format!("---- MODULE OnlyInit ----\nEXTENDS Naturals, TLC\n{body}\n====\n"),
+        )
+        .unwrap();
+        let out = warpspec(&["tlc", "-workers", "1", "-dfid", "2"])
+            .cpu_backend_env("interp")
+            .arg(&spec)
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{body}: {text}");
+        assert_eq!(
+            text.lines().filter(|line| *line == "1").count(),
+            prints,
+            "{body}: {text}"
+        );
+        assert!(
+            text.contains("Model checking completed. No error has been found."),
+            "{body}: {text}"
+        );
+        assert!(
+            text.contains("1 states generated, 1 distinct states found."),
+            "{body}: {text}"
+        );
+    }
+}
+
+#[test]
 fn tlc_mode_dfid_announces_completion_only_when_tlc_does() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Deepen.tla");

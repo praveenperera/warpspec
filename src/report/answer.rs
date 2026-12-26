@@ -139,7 +139,8 @@ pub(super) enum Rows {
 impl Rows {
     fn of(verdict: &Verdict, output: &Output) -> Self {
         let dfid = output.dfid.is_some();
-        if dfid && matches!(verdict, Verdict::Deadlock | Verdict::NextError { .. }) {
+        // only a false invariant uses DFID's difference-aware state printer
+        if dfid && !matches!(verdict, Verdict::Violated { .. }) {
             return Self::Bare;
         }
         if !output.diff_trace {

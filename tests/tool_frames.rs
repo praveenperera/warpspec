@@ -810,6 +810,185 @@ Next == x' = 1 \div {divisor}"
 }
 
 #[test]
+fn dfid_reports_the_exception_that_escaped_the_step() {
+    let dir = tempfile::tempdir().unwrap();
+    // a constant non-boolean fails during the action split, before any expansion
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nInit == x = 0\nNext == 1",
+        "INIT Init NEXT Next",
+    );
+    let out = run(&["tlc", "-workers", "1", "-dfid", "3", "-tool", &spec]);
+    assert!(frames(&out, 255).ends_with(&[(2185, 0), (1000, 1), (2186, 0)]));
+
+    for (next, class) in [
+        ("IF x = 0 THEN 1 ELSE 2", "java.lang.RuntimeException"),
+        (r"x' = CHOOSE z \in {} : TRUE", "java.lang.RuntimeException"),
+        (r"x' \in UNION {Nat}", "java.lang.RuntimeException"),
+        (r"x' = 1 \div x", "tlc2.tool.EvalException"),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == x = 0\nNext == {next}"),
+            "INIT Init NEXT Next",
+        );
+        for flags in [&["-tool"][..], &[]] {
+            let args = [
+                &["tlc", "-workers", "1", "-dfid", "3"][..],
+                flags,
+                &[spec.as_str()],
+            ]
+            .concat();
+            let out = run(&args);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(255), "{next}: {text}");
+            let context = "The error occurred when TLC was computing the set of next states.";
+            assert!(
+                text.contains(&format!("{context}\nThe exception was a {class}\n: ")),
+                "{next}: {text}"
+            );
+            assert!(
+                text.contains("1 states generated, 1 distinct states found."),
+                "{text}"
+            );
+            if !flags.is_empty() {
+                let codes = frames(&out, 255);
+                assert!(codes.contains(&(1000, 1)), "{text}");
+                assert_eq!(
+                    codes.iter().filter(|&&code| code == (2216, 4)).count(),
+                    1,
+                    "{text}"
+                );
+                assert_eq!(
+                    codes.contains(&(2179, 0)),
+                    class == "tlc2.tool.EvalException",
+                    "{text}"
+                );
+                assert!(codes.contains(&(2103, 1)), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dfid_only_diffs_a_false_invariant_and_replays_within_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r"VARIABLE x, y
+Init == x = 0 /\ y = 7
+Next == x' = x+1 /\ UNCHANGED y
+Dead == x < 1 /\ Next
+Unassigned == x = 0
+Inv == x = 0
+Bad == 1 \div (1-x) = 1
+Later == 1 \div (2-x) >= 0
+Action == [][x' = x]_x
+BadAct == [][1 \div x = 0]_x
+Guard == 1 \div (1-x') = 1
+LaterGuard == 1 \div (2-x') = 1
+Index == x=0 \/ <<x>>[2] = 1";
+    // the next iteration skips invariants on states already seen, not on pruned states
+    let invariant_error = (76, 2111, None);
+    let property_error = (13, 2113, None);
+    let division = (255, 1000, Some(2179));
+    let pruned = "Next CONSTRAINT Inv INVARIANT Bad";
+    let late_action = "Next ACTION_CONSTRAINT LaterGuard";
+    for (selection, bound, (exit, error, nested), (depth, generated, distinct), stack) in [
+        ("Next INVARIANT Inv", 3, (12, 2110, None), (2, 2, 2), false),
+        ("Dead", 3, (11, 2114, None), (2, 3, 2), false),
+        ("Unassigned", 3, (75, 2109, None), (2, 2, 1), false),
+        (
+            "Next PROPERTY Action",
+            3,
+            (13, 2112, None),
+            (2, 2, 2),
+            false,
+        ),
+        ("Next PROPERTY BadAct", 2, property_error, (2, 2, 2), false),
+        ("Next PROPERTY BadAct", 3, property_error, (2, 3, 2), true),
+        ("Next INVARIANT Bad", 2, invariant_error, (2, 2, 2), false),
+        ("Next INVARIANT Bad", 3, invariant_error, (2, 3, 2), false),
+        ("Next INVARIANT Later", 3, invariant_error, (3, 4, 3), false),
+        ("Next INVARIANT Later", 4, invariant_error, (3, 5, 3), false),
+        (pruned, 2, invariant_error, (2, 2, 1), false),
+        (pruned, 3, invariant_error, (2, 3, 1), true),
+        ("Next CONSTRAINT Bad", 2, division, (2, 2, 1), false),
+        ("Next CONSTRAINT Bad", 3, division, (2, 3, 1), true),
+        ("Next CONSTRAINT Later", 3, division, (3, 4, 2), false),
+        ("Next CONSTRAINT Later", 4, division, (3, 5, 2), true),
+        (
+            "Next ACTION_CONSTRAINT Guard",
+            2,
+            division,
+            (2, 2, 1),
+            false,
+        ),
+        ("Next ACTION_CONSTRAINT Guard", 3, division, (2, 3, 1), true),
+        (late_action, 3, division, (3, 4, 2), false),
+        (late_action, 4, division, (3, 5, 2), true),
+        (
+            "Next CONSTRAINT Index",
+            3,
+            (255, 1000, None),
+            (2, 3, 1),
+            true,
+        ),
+    ] {
+        let spec = module_fixture(
+            dir.path(),
+            &format!("EXTENDS Integers, TLC\n{body}"),
+            &format!("INIT Init NEXT {selection}"),
+        );
+        let limit = bound.to_string();
+        for diff in [false, true] {
+            let mut args = vec!["tlc", "-tool", "-workers", "1", "-dfid", &limit];
+            if diff {
+                args.push("-difftrace");
+            }
+            args.push(&spec);
+            let out = run(&args);
+            let codes = frames(&out, exit);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let at = format!("{selection} {args:?}: {text}");
+            let mut expected = vec![(error, 1)];
+            if let Some(code) = nested {
+                expected.push((code, 0));
+            }
+            expected.push((2121, 1));
+            let invariant = error == 2110;
+            expected.extend(std::iter::repeat_n(
+                (if invariant { 2217 } else { 2216 }, 4),
+                depth,
+            ));
+            if stack {
+                expected.push((2103, 1));
+            }
+            expected.extend([(2206, 0), (2204, 0), (2186, 0)]);
+            assert!(codes.ends_with(&expected), "{at}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found."
+                )),
+                "{at}"
+            );
+            for i in 0..depth {
+                let gap = if invariant { " " } else { "" };
+                let vars = if i == 1 && error == 2109 {
+                    "/\\ x = null\n/\\ y = null".to_owned()
+                } else if i > 0 && diff && invariant {
+                    format!("/\\ x = {i}")
+                } else {
+                    format!("/\\ x = {i}\n/\\ y = 7")
+                };
+                assert!(
+                    text.contains(&format!("{}:{gap}\n{vars}\n\n@!@!@ENDMSG", i + 1)),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn missing_action_depends_on_checks_and_the_initial_queue() {
     let text = compare(&["tests/specs/tlc/NoNextAction"], 75);
     assert_eq!(
