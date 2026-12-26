@@ -17,7 +17,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{ActionFail, KeepCallStack, OrderedStep, OrderedStop, StepConfig, with_keep_call_stack};
-use crate::fairstep::{self, At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
+use crate::fairstep::{self, At, Desc, Flags, LiveModel, Need, Rec, Sweep, Tally, ctl};
 use crate::generated::{
     AtomAt, Fault, GenSink, LiveCheck, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
 };
@@ -176,14 +176,6 @@ impl<P: Spec<Fp = u64>> LiveModel for HostModel<P> {
 
     fn invariants_hold(s: &P::St) -> u32 {
         P::invariants_hold(s)
-    }
-
-    fn pruned_codes() -> PrunedCodes {
-        PrunedCodes {
-            property: warpspec_abi::PRUNED_PROPERTY,
-            truncated: warpspec_abi::PRUNED_TRUNCATED,
-            eval_error: warpspec_abi::INV_EVAL_ERROR,
-        }
     }
 
     unsafe fn live_state(s: &P::St, init: bool, out: *mut u64) -> u32 {
@@ -1629,6 +1621,20 @@ mod tests {
             (&json!("init_atom_error"), &json!("P: state predicate 0"), &json!("invariant"), &json!("Inv")),
             "{v}"
         );
+    }
+
+    #[test]
+    fn pruned_action_keys_keep_fault_bits_out_of_the_index() {
+        use warpspec_abi::{INV_EVAL_ERROR, INV_OVERFLOW, PRUNED_PROPERTY, TrapReason};
+
+        let d = Desc::default();
+        let mut rec = Rec::<HostModel<live_action_order::Params>, HostAt>::new(&d, 0, [0]);
+        rec.pruned(PRUNED_PROPERTY | 2 | INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits());
+        assert_eq!(rec.t.action, 3);
+        rec.pruned(PRUNED_PROPERTY | 1 | INV_EVAL_ERROR | INV_OVERFLOW);
+        assert_eq!(rec.t.action, 1);
+        rec.pruned(PRUNED_PROPERTY | 1);
+        assert_eq!(rec.t.action, 0);
     }
 
     #[test]

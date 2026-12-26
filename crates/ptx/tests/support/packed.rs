@@ -135,18 +135,9 @@ fn source(name: &str) -> (PathBuf, PathBuf) {
         "view_init_inv" => ("regress", "ViewEvalError", "ViewEvalErrorInitInv"),
         "trace_hanoi" => ("../crates/gen/fixtures/examples", "MC", "MC"),
         "sum_count" => ("../crates/ptx/fixtures/count_only", "SumCount", "SumCount"),
-        // isolate the varying domain from the normalization-sensitive EXCEPT in NormalizedFn
-        "normalized_fn" => (
-            "../crates/ptx/tests/fixtures",
-            "VaryingDomain",
-            "VaryingDomain",
-        ),
-        // a listed set exercises membership without depending on a lazy product's receiver
-        "runtime_effect" => (
-            "../crates/ptx/tests/fixtures",
-            "ListedRuntimeEffect",
-            "ListedRuntimeEffect",
-        ),
+        "listed_runtime_effect" | "varying_domain" => {
+            ("../crates/ptx/tests/fixtures", stem.as_str(), stem.as_str())
+        }
         "QuantPacked" | "QuantSparse" | "QuantShapes" | "QuantMaps" => {
             ("../tests/specs", name, name)
         }
@@ -295,7 +286,7 @@ struct Catalog {
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
 // `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
 // simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
-const FIXTURES: [&str; 23] = [
+const FIXTURES: [&str; 25] = [
     "abi_faults",
     "cdot_sites",
     "generated_site",
@@ -305,6 +296,7 @@ const FIXTURES: [&str; 23] = [
     "init_prop_order",
     "init_prop_then_inv",
     "lazy_union",
+    "listed_runtime_effect",
     "membership_guards",
     "module_fault",
     "normalized_fn",
@@ -316,6 +308,7 @@ const FIXTURES: [&str; 23] = [
     "runtime_effect",
     "sim_pruned_copies",
     "variant_msgs",
+    "varying_domain",
     "view_eval_error",
     "view_init_error",
     "view_record",
@@ -405,6 +398,7 @@ fn catalog() -> &'static Catalog {
             "init_prop_order",
             "init_prop_then_inv",
             "lazy_union",
+            "listed_runtime_effect",
             "module_fault",
             "ordered_cut",
             "ordered_trace",
@@ -469,7 +463,7 @@ fn catalog() -> &'static Catalog {
     &MODELS
 }
 
-const EXPECTED_VERDICT_DECLINED: [&str; 16] = [
+const EXPECTED_VERDICT_DECLINED: [&str; 17] = [
     "init_prop_error_pruned",
     "live_ewd998_atd",
     "live_init_prune_div",
@@ -486,15 +480,17 @@ const EXPECTED_VERDICT_DECLINED: [&str; 16] = [
     "pruned_seq_guard_fork",
     "pruned_seq_prop",
     "variant_msgs",
+    "varying_domain",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 6] = [
+const EXPECTED_PROBE_DECLINED: [&str; 7] = [
     "membership_guards",
     "normalized_fn",
     "pc_a4",
     "pc_r2",
     "pc_r3",
     "variant_msgs",
+    "varying_domain",
 ];
 
 pub const EXPECTED_PROBE_ONLY: [&str; 10] = [

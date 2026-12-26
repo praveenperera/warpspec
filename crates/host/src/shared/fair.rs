@@ -30,6 +30,8 @@
 //! where A is enabled. A component that fails strong fairness only for want of such an edge
 //! loses its states where A is enabled and the rest is decomposed again
 
+use warpspec_abi::check_order::PrunedCheck;
+
 /// Relaxed atomic operations on raw pointers
 pub trait At {
     /// # Safety
@@ -366,8 +368,6 @@ pub trait LiveModel {
     unsafe fn store(p: *mut u64, s: &Self::St);
     /// 0 when every invariant holds, else the code of the first that fails
     fn invariants_hold(s: &Self::St) -> u32;
-    /// The bits a pruned successor's failure code (`Rec::pruned`) is read by
-    fn pruned_codes() -> PrunedCodes;
     /// Sets the state atom bits of `s` in the `SW` zeroed words at `out`; returns 0 or 1 +
     /// the first erring atom
     ///
@@ -379,17 +379,6 @@ pub trait LiveModel {
     /// # Safety
     /// `out` must point to `EW` writable words
     unsafe fn live_step(s: &Self::St, t: &Self::St, real: bool, out: *mut u64) -> u32;
-}
-
-/// A model's `PRUNED_PROPERTY`, `PRUNED_TRUNCATED` and `INV_EVAL_ERROR`
-#[derive(Clone, Copy, Debug)]
-pub struct PrunedCodes {
-    /// Set when the code names a `[][A]_v` conjunct, as 1 + its index, not an invariant
-    pub property: u32,
-    /// The whole code when the slot cut a sequence short, so nothing could be checked
-    pub truncated: u32,
-    /// Set with `property` when evaluating the conjunct raised an error
-    pub eval_error: u32,
 }
 
 /// One thread's counts and first failures, flushed into the control words once
@@ -602,17 +591,17 @@ impl<'a, M: LiveModel, A: At> Rec<'a, M, A> {
     /// to it, or a sequence the slot cut short. The step joins no behavior, so no edge
     #[inline(always)]
     pub fn pruned(&mut self, code: u32) {
-        let c = M::pruned_codes();
-        if code == c.truncated {
-            self.t.err |= ERR_ENCODING;
-        } else if code & c.property == 0 {
-            self.t.err |= ERR_INVARIANT;
-            self.t.inv = self.t.inv.min(code as u64);
-        } else {
-            // the key `action_key` gives the same failure on a kept step
-            let k = (code & !(c.property | c.eval_error)) as u64 - 1;
-            let key = 2 * k + (code & c.eval_error != 0) as u64;
-            self.t.action = self.t.action.min(key);
+        match PrunedCheck::parse(code) {
+            PrunedCheck::Truncated => self.t.err |= ERR_ENCODING,
+            PrunedCheck::Invariant { code, .. } => {
+                self.t.err |= ERR_INVARIANT;
+                self.t.inv = self.t.inv.min(u64::from(code));
+            }
+            PrunedCheck::Property { index, error } => {
+                // a false Assert sets both flags, but contributes just one error bit to the key
+                let key = 2 * index as u64 + u64::from(error.is_some());
+                self.t.action = self.t.action.min(key);
+            }
         }
     }
 
