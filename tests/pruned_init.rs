@@ -546,6 +546,87 @@ Inv == x < 5
 }
 
 #[test]
+fn tlc_eval_wraps_runtime_checks_while_building_view_keys() {
+    enum Outcome {
+        Pass,
+        InitError,
+        NextError,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("EvalView.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n").unwrap();
+    let spill = dir.path().join("spill");
+    let flags = ["--spill", spill.to_str().unwrap(), "--spill-ram", "0"];
+    for (operand, outcome) in [
+        (r"12 \div x", Outcome::Pass),
+        (r"12 \div 0", Outcome::InitError),
+        (r"12 \div x", Outcome::NextError),
+        (r"[i \in 1..2 |-> 12 \div (x+i-1)]", Outcome::NextError),
+        (r"{12 \div (x+i-1) : i \in 1..2}", Outcome::NextError),
+    ] {
+        let next = match outcome {
+            Outcome::Pass => "(x % 5) + 1",
+            Outcome::InitError => "x % 5",
+            Outcome::NextError => "(x + 1) % 5",
+        };
+        std::fs::write(
+            &spec,
+            format!(
+                r"---- MODULE EvalView ----
+EXTENDS Naturals, TLC
+VARIABLES x, y
+Init == x \in 1..3 /\ y = 0
+Next == x' = {next} /\ y' = (y + 1) % 4
+Inv == x < 9
+V == <<x, y, TLCEval({operand})>>
+====
+"
+            ),
+        )
+        .unwrap();
+        let cache = harness::cache_dir();
+        let reference = check(&spec, &cfg, &cache, "interp", &[]);
+        match outcome {
+            Outcome::Pass => {
+                assert_eq!(reference["exit_code"], 0, "{reference}");
+                assert_eq!(harness::counts(&reference), (20, 23, 12));
+            }
+            Outcome::InitError => {
+                assert_eq!(reference["exit_code"], 75, "{reference}");
+                assert_eq!(reference["error"]["kind"], "init_evaluation");
+                assert_eq!(harness::counts(&reference), (0, 1, 1));
+                assert!(reference["trace"].is_null());
+            }
+            Outcome::NextError => {
+                assert_eq!(reference["exit_code"], 75, "{reference}");
+                assert_eq!(reference["error"]["kind"], "next_evaluation");
+                assert_eq!(harness::counts(&reference), (8, 9, 3));
+                let trace = reference["trace"].as_array().unwrap();
+                assert_eq!(trace.len(), 2);
+                assert_eq!(trace[0]["vars"], json!({"x":3, "y":0}));
+                assert_eq!(trace[1]["vars"], json!({"x":4, "y":1}));
+            }
+        }
+        for backend in ["jit", "rustc", "auto"] {
+            for args in [&[][..], &flags] {
+                let r = check(&spec, &cfg, &cache, backend, args);
+                let engine = if backend == "auto" { "jit" } else { backend };
+                assert_eq!(r["cpu_backend"], engine, "{r}");
+                for field in ["exit_code", "result", "error", "trace"] {
+                    assert_eq!(r[field], reference[field], "{operand}: {r}");
+                }
+                assert_eq!(harness::counts(&r), harness::counts(&reference), "{r}");
+                assert_eq!(
+                    harness::closing(&r)["queue"],
+                    harness::closing(&reference)["queue"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_view_fault_after_a_pruned_row_keeps_its_ordinal() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("ViewFault.tla");

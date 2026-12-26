@@ -345,10 +345,13 @@ impl<'a> Spec<'a> {
 
     /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
     fn tlc_eval(&mut self, operand: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        // demote checks inside the operand too, not just its terminal raise
+        // keep fingerprint mode for VIEW keys (including symmetry and forced
+        // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
+        let outer = std::mem::replace(&mut self.in_tlc_eval, true);
         let result = self.raising(self.raising.demoted(), |s| s.value(operand, env, st));
+        self.in_tlc_eval = outer;
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {

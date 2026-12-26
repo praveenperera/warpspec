@@ -562,6 +562,8 @@ pub(crate) struct Spec<'a> {
     stage: FaultStage,
     /// How TLC reports an error raised now
     raising: Raising,
+    /// TLCEval wraps faults even while a VIEW forces function entries
+    in_tlc_eval: bool,
     /// The phase of the effects written now
     phase: EffectPhase,
     /// How the walk of an action takes the conjuncts after the last assignment
@@ -654,6 +656,7 @@ impl<'a> Spec<'a> {
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
             raising: Raising::Own,
+            in_tlc_eval: false,
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
             searching: false,
@@ -1163,10 +1166,10 @@ impl<'a> Spec<'a> {
 
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
-        match self.raising {
-            Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
-            Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
-            Raising::Demoted => {
+        match (self.raising, self.in_tlc_eval) {
+            (Raising::Entry, _) => self.trap(TrapReason::Unsupported, label, expr),
+            (Raising::Unordered, _) => self.trap(TrapReason::SetOrder, label, expr),
+            (Raising::Demoted, _) | (Raising::Fingerprint, true) => {
                 let cause = match cause {
                     FaultCause::ModuleError | FaultCause::AssertFalse => FaultCause::EvalError,
                     other => other,
@@ -1174,7 +1177,7 @@ impl<'a> Spec<'a> {
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
             }
-            Raising::Own | Raising::Fingerprint => {
+            (Raising::Own, _) | (Raising::Fingerprint, false) => {
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
             }
