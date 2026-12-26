@@ -26,7 +26,7 @@
 //! ends the search even under continuation. Parent checks run only after all
 //! successors were processed, and a deadlock stops before temporal evaluation.
 
-use crate::fault::{FaultCause, RaisedKind, TrapReason};
+use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
     DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_inv_code,
     decode_pruned_code,
@@ -1090,29 +1090,6 @@ pub const fn later_invariant_error_exit(
     }
 }
 
-/// How a failure was raised in a check on a pruned state, decoded from the check's flags
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PrunedRaise {
-    /// An error TLC raises (`INV_EVAL_ERROR` alone)
-    Eval,
-    /// A false `Assert` (`INV_EVAL_ERROR | INV_OVERFLOW`)
-    Assert,
-    /// A value outside the state encoding, or a typed compiled trap (`INV_OVERFLOW` alone)
-    Overflow(Option<TrapReason>),
-}
-
-impl PrunedRaise {
-    /// The fault cause this raise names
-    pub const fn cause(self) -> FaultCause {
-        match self {
-            Self::Eval => FaultCause::EvalError,
-            Self::Assert => FaultCause::AssertFalse,
-            Self::Overflow(None) => FaultCause::EncodingLimit,
-            Self::Overflow(Some(reason)) => FaultCause::Trap(reason),
-        }
-    }
-}
-
 /// A check that failed on a state the CONSTRAINT or ACTION_CONSTRAINT pruned, decoded from
 /// its nonzero code (a successor's `SUCC_PRUNED` code or an entry of `INIT_PRUNED`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1125,7 +1102,7 @@ pub enum PrunedCheck {
     /// when it raised rather than gave FALSE
     Property {
         index: usize,
-        error: Option<PrunedRaise>,
+        error: Option<FaultCause>,
     },
     /// The slot cut a sequence short at its capacity, so the pruned state holds no value to
     /// check
@@ -1142,20 +1119,9 @@ impl PrunedCheck {
                 code,
                 fatal: !matches!(inv.kind, InvFailureKind::Violated),
             }),
-            Some(DecodedPrunedCode::Property {
-                index,
-                eval_error,
-                overflow,
-                trap,
-            }) => Some(Self::Property {
-                index,
-                error: match (eval_error, overflow) {
-                    (true, true) => Some(PrunedRaise::Assert),
-                    (true, false) => Some(PrunedRaise::Eval),
-                    (false, true) => Some(PrunedRaise::Overflow(trap)),
-                    (false, false) => None,
-                },
-            }),
+            Some(DecodedPrunedCode::Property { index, error }) => {
+                Some(Self::Property { index, error })
+            }
         }
     }
 
@@ -1240,6 +1206,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+    use crate::TrapReason;
     use crate::packed::{PRUNED_PROPERTY, PRUNED_TRUNCATED};
 
     #[test]
@@ -1767,21 +1734,21 @@ mod tests {
             PrunedCheck::parse(PRUNED_PROPERTY | INV_EVAL_ERROR | 2),
             PrunedCheck::Property {
                 index: 1,
-                error: Some(PrunedRaise::Eval)
+                error: Some(FaultCause::EvalError)
             }
         );
         assert_eq!(
             PrunedCheck::parse(PRUNED_PROPERTY | INV_EVAL_ERROR | INV_OVERFLOW | 1),
             PrunedCheck::Property {
                 index: 0,
-                error: Some(PrunedRaise::Assert)
+                error: Some(FaultCause::AssertFalse)
             }
         );
         assert_eq!(
             PrunedCheck::parse(PRUNED_PROPERTY | INV_OVERFLOW | 1),
             PrunedCheck::Property {
                 index: 0,
-                error: Some(PrunedRaise::Overflow(None))
+                error: Some(FaultCause::EncodingLimit)
             }
         );
         assert_eq!(
@@ -1790,7 +1757,7 @@ mod tests {
             ),
             PrunedCheck::Property {
                 index: 0,
-                error: Some(PrunedRaise::Overflow(Some(TrapReason::SetCharge)))
+                error: Some(FaultCause::Trap(TrapReason::SetCharge))
             }
         );
         assert_eq!(PrunedCheck::parse(PRUNED_TRUNCATED), PrunedCheck::Truncated);

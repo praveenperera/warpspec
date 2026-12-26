@@ -395,8 +395,7 @@ impl Checks {
                 match properties.get(index) {
                     Some(&(name, _)) => {
                         if let Some(error) = error {
-                            let fault = crate::check_order::pruned_fault(error);
-                            bail!(MatchStop::check_fault(name, Some(fault)));
+                            bail!(MatchStop::check_fault(name, Some(error.into())));
                         }
                         false
                     }

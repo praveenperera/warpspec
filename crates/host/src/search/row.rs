@@ -16,7 +16,7 @@ use super::Discoveries;
 use super::lineage::Lineage;
 use super::visited::{Admitted, IndexStop, Visited};
 use crate::check_order::{
-    ActionFail, AtomRaised, atom_name, eval_action_props, eval_init_props, pruned_fault, raised_name, scan_invariants,
+    ActionFail, AtomRaised, atom_name, eval_action_props, eval_init_props, raised_name, scan_invariants,
 };
 use crate::generated::{BuildOutcome, Fault, LiveMeta, OrderedBuild, OrderedWalk, Spec};
 use crate::liveness::claim::{Next, Recorder};
@@ -305,7 +305,7 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         }
         PrunedCheck::Property { index, error } => {
             let fail = if error.is_some() { ActionFail::Error(index) } else { ActionFail::Violated(index) };
-            return failed_step::<P>(fail, Fate::Pruned, || error.map(pruned_fault));
+            return failed_step::<P>(fail, Fate::Pruned, || error.map(Fault::from));
         }
         PrunedCheck::Invariant { code, .. } => code,
     };

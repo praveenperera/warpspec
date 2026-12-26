@@ -370,6 +370,111 @@ fn assert_trace(at: &str, v: &Value, xs: &[i64]) {
     assert_eq!(trace, want, "{at}: {v}");
 }
 
+/// The interpreter has no compact or spilled search. Cold auto selects a compiled
+/// backend for those modes, including when the property hits a compiled trap
+fn pruned_runs(tla: &str, cfg: &str, mut verify: impl FnMut(&str, bool, Option<i32>, &Value)) {
+    use crate::support::arg;
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+    for backend in BACKENDS {
+        let spill = dir.path().join(backend);
+        let compact = ["--compact", "16"];
+        let spilled = [&compact[..], &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
+        for (mode, flags) in [
+            ("exact", &[][..]),
+            ("compact", &compact[..]),
+            ("spill", &spilled[..]),
+        ] {
+            let at = format!("{backend} {mode}: {cfg}");
+            let args = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let (code, v) = check(&spec, &conf, backend, &args);
+            if backend == "interp" && !flags.is_empty() {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+            } else {
+                let compiled = !matches!(backend, "interp" | AUTO_COLD) || !flags.is_empty();
+                verify(&at, compiled, code, &v);
+            }
+        }
+    }
+}
+
+crate::support::case_tests! {
+    /// The first failed conjunct in configuration order sets the exit and the trace
+    pruned_action_properties, check_pruned_property;
+    division_by_zero => (10, "ModP", 255, "ModP"),
+    assertion => (8, "AssertP", 14, "AssertP"),
+    outside_domain => (8, "CoreP", 75, "CoreP"),
+    unassigned_prime => (8, "UndefinedP", 75, "UndefinedP"),
+    violation => (8, "FalseP", 13, "FalseP"),
+    module_before_assert => (8, "ModP AssertP", 255, "ModP"),
+    assert_before_module => (8, "AssertP ModP", 14, "AssertP"),
+    core_before_false => (8, "CoreP FalseP", 75, "CoreP"),
+    false_before_core => (8, "FalseP CoreP", 13, "FalseP"),
+    second_module => (8, "OkP ModP", 255, "ModP"),
+}
+
+fn check_pruned_property((bound, props, exit, name): (u64, &str, i32, &str)) {
+    let tla = format!(
+        r#"---- MODULE M ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+C == x < {bound}
+ModP == [][1 \div ({bound} - x') >= 0]_x
+AssertP == [][Assert(x' < {bound}, "pruned")]_x
+CoreP == [][([i \in 1..7 |-> i])[x'] > 0]_x
+UndefinedP == [][x' < 8 \/ ENABLED (x' > 0)]_x
+FalseP == [][x' < {bound}]_x
+OkP == [][x' > 0]_x
+====
+"#
+    );
+    let cfg = format!("INIT Init\nNEXT Next\nCONSTRAINT C\nPROPERTY {props}\n");
+    pruned_runs(&tla, &cfg, |at, _, code, v| {
+        assert_eq!(code, Some(exit), "{at}: {v}");
+        let (result, kind) = match exit {
+            13 => ("violation", "action"),
+            14 => ("error", "action_property_assert"),
+            75 | 255 => ("error", "action_property_evaluation"),
+            _ => unreachable!(),
+        };
+        assert_eq!(v["result"], result, "{at}: {v}");
+        assert_eq!(v[result]["kind"], kind, "{at}: {v}");
+        assert_eq!(v[result]["property"], name, "{at}: {v}");
+        assert_eq!(stopped_counts(v), (bound, bound + 1, bound), "{at}: {v}");
+        assert_trace(at, v, &(0..=bound as i64).collect::<Vec<_>>());
+        assert_eq!(v["trace"][bound as usize]["pruned"], true, "{at}: {v}");
+    });
+}
+
+/// The packed set cannot tell how TLC checks membership of a lazy product
+#[test]
+fn pruned_action_property_trap_is_not_a_tlc_error() {
+    use crate::support::{Tlc as Report, assert_report};
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x, f
+Init == x = 0 /\ f = ({1} \X {2})
+Next == x' = (x + 1) % 6 /\ f' = IF x = 5 THEN {} ELSE f
+C == x < 3
+P == [][x' # 3 \/ <<1, 2>> \in f']_x
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nPROPERTY P\n";
+    pruned_runs(tla, cfg, |at, compiled, code, v| {
+        let want = if compiled {
+            Report::Unsupported
+        } else {
+            Report::Passed((3, 4, 3))
+        };
+        assert_report(at, code, v.clone(), &want);
+    });
+}
+
 /// A pruned step still raises the first false Assert, not a generic evaluation error
 #[test]
 fn pruned_action_property_preserves_the_first_assert() {

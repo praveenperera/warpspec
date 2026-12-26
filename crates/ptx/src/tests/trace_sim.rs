@@ -856,6 +856,19 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
 }
 
 #[test]
+fn ordered_trace_preserves_pruned_module_error_bits() {
+    use warpspec_abi::{FaultCause, PRUNED_PROPERTY};
+    // device verdicts decline pruned liveness, but the trace transports the whole code
+    let code = FaultCause::ModuleError.check_code(PRUNED_PROPERTY | 2);
+    let m = with_code(model("ordered_cut"), "pruned", code);
+    let ordered = ptx_ordered(&ptx(&m), 1, 1, &m.meta.init);
+    assert_eq!(ordered, interp_ordered(&interp(&m), &m.meta.init));
+    let records = ordered.unwrap().1.unwrap();
+    assert_eq!(records[4].outcome, TracedBuild::Pruned.as_wire());
+    assert_eq!(records[4].code, code);
+}
+
+#[test]
 fn arithmetic_limit_stops_the_trace_and_search() {
     let m = model("arithmetic_limit");
     let it = Interp::new(&m).unwrap();

@@ -90,6 +90,12 @@
 #define WS_INV_TRAP_SHIFT 23u
 #define WS_INV_TRAP_MASK (0xfu << 23)
 
+/* WS_PRUNED_PROPERTY: bits 0..22 hold the 1-based index. With WS_INV_EVAL_ERROR
+   alone, zero detail means core; both flags with zero detail mean false Assert */
+#define WS_PRUNED_MODULE (9u << WS_INV_TRAP_SHIFT)
+#define WS_PRUNED_UNDEFINED (10u << WS_INV_TRAP_SHIFT)
+#define WS_PRUNED_UNKNOWN (11u << WS_INV_TRAP_SHIFT)
+
 /* ws_value_visitor.open kinds */
 #define WS_KIND_SET 0u
 #define WS_KIND_SEQ 1u
