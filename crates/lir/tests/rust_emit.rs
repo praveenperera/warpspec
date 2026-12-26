@@ -96,6 +96,132 @@ fn compile_and_run_bin(src_path: &Path, exe_path: &Path, extra_args: &[&str]) ->
 }
 
 #[test]
+fn diverging_statements_end_non_unit_functions_and_value_blocks() {
+    let mut m = ModuleBuilder::new();
+    let word = Ty::Int(Int::U32);
+    m.func("choose", word.clone(), false, |f| {
+        let x = f.param("x", word.clone(), Pass::Value)?;
+        let mut b = f.body();
+        b.if_else(
+            x.get().eq(StagedVal::u32(0))?,
+            |b| {
+                b.block(|b| b.ret(x.get()))?;
+                b.assign_local(&x, StagedVal::u32(10))
+            },
+            |b| b.infinite_loop(|b| b.ret(StagedVal::u32(1))),
+        )?;
+        b.assign_local(&x, StagedVal::u32(11))
+    })
+    .unwrap();
+    m.func("dispatch", word.clone(), false, |f| {
+        let x = f.param("x", word.clone(), Pass::Value)?;
+        let mut b = f.body();
+        let value = b.expr_block(word.clone(), |b, label| {
+            b.switch(x.get(), |s| {
+                s.arm(&[0], |b| {
+                    b.exit_val(label, StagedVal::u32(2))?;
+                    b.assign_local(&x, StagedVal::u32(12))
+                })?;
+                s.default(|b| b.exit_val(label, StagedVal::u32(3)))
+            })?;
+            b.assign_local(&x, StagedVal::u32(13))
+        })?;
+        b.ret(value)?;
+        b.assign_local(&x, StagedVal::u32(14))
+    })
+    .unwrap();
+    m.func("spin", word.clone(), false, |f| {
+        let mut b = f.body();
+        let x = b.let_val("x", StagedVal::u32(0))?;
+        b.labeled(|b, label| {
+            b.infinite_loop(|b| {
+                b.expr_stmt(x.get())?;
+                b.continue_loop()?;
+                b.break_loop()
+            })?;
+            // the only use of this label is unreachable
+            b.exit_unit(label)
+        })?;
+        b.assign_local(&x, StagedVal::u32(16))
+    })
+    .unwrap();
+    m.func("fallthrough", word, false, |f| {
+        let mut b = f.body();
+        let x = b.let_val("x", StagedVal::u32(4))?;
+        b.infinite_loop(|b| {
+            b.break_loop()?;
+            b.assign_local(&x, StagedVal::u32(17))
+        })?;
+        b.labeled(|b, label| {
+            b.infinite_loop(|b| b.exit_unit(label))?;
+            b.assign_local(&x, StagedVal::u32(18))
+        })?;
+        b.ret(x.get())
+    })
+    .unwrap();
+
+    // keep unreachable_code, unused_mut and unused_labels fatal
+    let opts = RustOptions {
+        crate_attrs: false,
+        ..RustOptions::default()
+    };
+    let mut code = emit_rust_with(&verified(m.finish().unwrap()), &opts)
+        .unwrap()
+        .code;
+    code.push_str(
+        r#"
+fn main() {
+    println!("{:?}", (choose(0), choose(8), dispatch(0), dispatch(8), fallthrough()));
+}
+"#,
+    );
+    let dir = scratch("diverging");
+    let src = dir.join("main.rs");
+    std::fs::write(&src, code).unwrap();
+    assert_eq!(
+        compile_and_run_bin(&src, &dir.join("run"), &[]),
+        "(0, 1, 2, 3, 4)\n"
+    );
+}
+
+#[test]
+fn only_reachable_pruned_calls_require_pruned_metadata() {
+    use warpspec_lir::build::BuildError;
+
+    let build = |both_return| {
+        let mut m = ModuleBuilder::new();
+        m.set_init(1, vec![0], 1);
+        m.func("visit", Ty::Int(Int::U32), true, |f| {
+            let cond = f.param("cond", Ty::Bool, Pass::Value)?;
+            let mut b = f.body();
+            b.if_else(
+                cond.get(),
+                |b| b.ret(StagedVal::u32(0)),
+                |b| {
+                    if both_return {
+                        b.ret(StagedVal::u32(1))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+            b.sink_pruned(StagedVal::u32(1))?;
+            b.ret(StagedVal::u32(2))
+        })
+        .unwrap();
+        m.finish()
+    };
+    assert!(matches!(build(false), Err(BuildError::InvalidMeta(_))));
+    let module = verified(build(true).unwrap());
+    assert!(!module.meta.pruned_checks);
+    let code = emit_rust(&module).unwrap();
+    let dir = scratch("dead-pruned");
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, code).unwrap();
+    compile_lib(&src, &dir.join("lib.rlib"), &[]).unwrap();
+}
+
+#[test]
 fn every_checked_in_model_emits_warning_free_rust() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
         .expect("model/gen")
@@ -2702,6 +2828,11 @@ fn main() {
 }"#,
     )
     .unwrap();
+    assert_eq!(run_with_intern(&dir), "ok\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn run_with_intern(dir: &Path) -> String {
     let value = dir.join("libwarpspec_value.rlib");
     let intern = dir.join("libwarpspec_intern.rlib");
     compile_lib(
@@ -2721,9 +2852,45 @@ fn main() {
     )
     .unwrap();
     let args = ["-L", dir.to_str().unwrap(), "--extern", "warpspec_intern"];
-    assert_eq!(
-        compile_and_run_bin(&dir.join("main.rs"), &dir.join("check"), &args),
-        "ok\n"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
+    compile_and_run_bin(&dir.join("main.rs"), &dir.join("check"), &args)
+}
+
+#[test]
+fn normalized_fn_runner_fails_inv_on_the_first_successor() {
+    let dir = scratch("normalized-fn");
+    let model = rust_model("normalized_fn");
+    std::fs::write(dir.join("model.rs"), model.src).unwrap();
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"mod model;
+use model::{Params, Sink, State};
+
+#[derive(Default)]
+struct Next { generated: u64, states: Vec<State> }
+impl Sink for Next {
+    fn generated(&mut self) { self.generated += 1; }
+    fn emit(&mut self, s: &State) { self.states.push(*s); }
+    fn overflow(&mut self) { panic!() }
+    fn pruned(&mut self, _: u32) { panic!() }
+}
+fn main() {
+    let mut next = Next::default();
+    assert_eq!(model::INVARIANT_NAMES, ["Inv"]);
+    assert_eq!(model::INIT_GENERATED, 1);
+    let [initial] = model::INIT;
+    assert_eq!(model::invariants_hold(&initial, &Params), 0);
+    model::successors(&initial, &Params, &mut next);
+    assert_eq!(next.generated, 1);
+    let [successor] = next.states.as_slice() else { panic!() };
+    assert_eq!(model::invariants_hold(successor, &Params), model::INV_EVAL_ERROR | 1);
+    for state in [&initial, successor] {
+        let mut v = String::new();
+        model::trace::fmt_var(state, 0, &mut v).unwrap();
+        println!("v = {v}");
+    }
+    assert_eq!(model::gm::unanswered(), None);
+}"#,
+    )
+    .unwrap();
+    assert_eq!(run_with_intern(&dir), "v = 0\nv = 1\n");
 }

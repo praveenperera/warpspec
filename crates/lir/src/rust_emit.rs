@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::build::{
-    const_val_matches_ty, is_reserved_meta_item, is_rust_keyword, is_valid_ident,
+    const_val_matches_ty, is_reserved_meta_item, is_rust_keyword, is_valid_ident, reachable_stmts,
     validate_meta_consts,
 };
 use crate::gpu::Blocker;
@@ -527,164 +527,111 @@ fn is_valid_module_path(path: &str) -> bool {
             .all(|seg| matches!(seg, "crate" | "super" | "self") || is_valid_ident(seg))
 }
 
-fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
-    fn in_expr(e: &Expr, expected: u64) -> R<()> {
+/// Visit only expressions that can appear in Rust, including those in place indices
+fn visit_reachable<'a>(b: &'a Block, visit: &mut impl FnMut(&'a Expr)) {
+    fn in_expr<'a>(e: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
+        visit(e);
         match &e.kind {
-            ExprKind::Sink(SinkCall::Emit(s)) => {
-                if !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == expected) {
-                    return Err(format!(
-                        "sink.emit expects [u64; {expected}], found {:?}",
-                        s.ty
-                    ));
-                }
-                in_expr(s, expected)
-            }
-            ExprKind::Block { body, .. } => check_sink_emit_words(body, expected),
-            ExprKind::Sink(s) => s
-                .operands()
-                .into_iter()
-                .try_for_each(|x| in_expr(x, expected)),
+            ExprKind::Block { body, .. } => visit_reachable(body, visit),
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| in_expr(x, visit)),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => in_expr(x, expected),
+            | ExprKind::Fill(x) => in_expr(x, visit),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                in_expr(a, expected)?;
-                in_expr(b, expected)
+                in_expr(a, visit);
+                in_expr(b, visit);
             }
             ExprKind::Select(c, a, b) => {
-                in_expr(c, expected)?;
-                in_expr(a, expected)?;
-                in_expr(b, expected)
+                in_expr(c, visit);
+                in_expr(a, visit);
+                in_expr(b, visit);
             }
             ExprKind::Intrinsic(_, xs)
             | ExprKind::Array(xs)
             | ExprKind::Tuple(xs)
             | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().try_for_each(|x| in_expr(x, expected)),
-            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
-                Arg::Value(x) => in_expr(x, expected),
-                Arg::Place(p) => in_place(p, expected),
+            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| in_expr(x, visit)),
+            ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
+                Arg::Value(x) => in_expr(x, visit),
+                Arg::Place(p) => in_place(p, visit),
             }),
-            _ => Ok(()),
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
         }
     }
-    fn in_place(p: &Place, expected: u64) -> R<()> {
+
+    fn in_place<'a>(p: &'a Place, visit: &mut impl FnMut(&'a Expr)) {
         match p {
-            Place::Local(_) => Ok(()),
+            Place::Local(_) => {}
             Place::Index(b, i) => {
-                in_place(b, expected)?;
-                in_expr(i, expected)
+                in_place(b, visit);
+                in_expr(i, visit);
             }
-            Place::Field(b, _) => in_place(b, expected),
+            Place::Field(b, _) => in_place(b, visit),
         }
     }
-    for s in &b.stmts {
+    for s in reachable_stmts(b) {
         match s {
             Stmt::Let { init: e, .. }
             | Stmt::Expr(e)
             | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => in_expr(e, expected)?,
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e, visit),
             Stmt::Assign { place, value } => {
-                in_place(place, expected)?;
-                in_expr(value, expected)?;
+                in_place(place, visit);
+                in_expr(value, visit);
             }
-            Stmt::LetRef { place, .. } => in_place(place, expected)?,
+            Stmt::LetRef { place, .. } => in_place(place, visit),
             Stmt::If { cond, then, els } => {
-                in_expr(cond, expected)?;
-                check_sink_emit_words(then, expected)?;
+                in_expr(cond, visit);
+                visit_reachable(then, visit);
                 if let Some(els) = els {
-                    check_sink_emit_words(els, expected)?;
+                    visit_reachable(els, visit);
                 }
             }
             Stmt::While { cond, body } => {
-                in_expr(cond, expected)?;
-                check_sink_emit_words(body, expected)?;
+                in_expr(cond, visit);
+                visit_reachable(body, visit);
             }
             Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                check_sink_emit_words(body, expected)?;
+                visit_reachable(body, visit);
             }
             Stmt::Switch { scrutinee, arms } => {
-                in_expr(scrutinee, expected)?;
+                in_expr(scrutinee, visit);
                 for a in arms {
-                    check_sink_emit_words(&a.body, expected)?;
+                    visit_reachable(&a.body, visit);
                 }
             }
             Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
         }
     }
-    Ok(())
+}
+
+fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
+    let mut result = Ok(());
+    visit_reachable(b, &mut |e| {
+        if let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
+            && !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == expected)
+            && result.is_ok()
+        {
+            result = Err(format!(
+                "sink.emit expects [u64; {expected}], found {:?}",
+                s.ty
+            ));
+        }
+    });
+    result
 }
 
 fn find_sink_emit_words(b: &Block) -> Option<u64> {
-    for s in &b.stmts {
-        if let Some(w) = find_sink_emit_words_stmt(s) {
-            return Some(w);
+    let mut words = None;
+    visit_reachable(b, &mut |e| {
+        if words.is_none()
+            && let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
+        {
+            words = s.ty.array().map(|(_, n)| n);
         }
-    }
-    None
-}
-
-fn find_sink_emit_words_place(p: &Place) -> Option<u64> {
-    match p {
-        Place::Local(_) => None,
-        Place::Index(b, i) => {
-            find_sink_emit_words_place(b).or_else(|| find_sink_emit_words_expr(i))
-        }
-        Place::Field(b, _) => find_sink_emit_words_place(b),
-    }
-}
-
-fn find_sink_emit_words_stmt(s: &Stmt) -> Option<u64> {
-    match s {
-        Stmt::Let { init: e, .. }
-        | Stmt::Expr(e)
-        | Stmt::Return(Some(e))
-        | Stmt::Exit { value: Some(e), .. } => find_sink_emit_words_expr(e),
-        Stmt::Assign { place, value } => {
-            find_sink_emit_words_place(place).or_else(|| find_sink_emit_words_expr(value))
-        }
-        Stmt::LetRef { place, .. } => find_sink_emit_words_place(place),
-        Stmt::If { cond, then, els } => find_sink_emit_words_expr(cond)
-            .or_else(|| find_sink_emit_words(then))
-            .or_else(|| els.as_ref().and_then(find_sink_emit_words)),
-        Stmt::While { cond, body } => {
-            find_sink_emit_words_expr(cond).or_else(|| find_sink_emit_words(body))
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            find_sink_emit_words(body)
-        }
-        Stmt::Switch { scrutinee, arms } => find_sink_emit_words_expr(scrutinee)
-            .or_else(|| arms.iter().find_map(|a| find_sink_emit_words(&a.body))),
-        Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => None,
-    }
-}
-
-fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
-    match &e.kind {
-        ExprKind::Sink(SinkCall::Emit(x)) => x.ty.array().map(|(_, n)| n),
-        ExprKind::Sink(s) => s.operands().into_iter().find_map(find_sink_emit_words_expr),
-        ExprKind::Block { body, .. } => find_sink_emit_words(body),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            find_sink_emit_words_expr(x)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            find_sink_emit_words_expr(a).or_else(|| find_sink_emit_words_expr(b))
-        }
-        ExprKind::Select(c, a, b) => find_sink_emit_words_expr(c)
-            .or_else(|| find_sink_emit_words_expr(a))
-            .or_else(|| find_sink_emit_words_expr(b)),
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().find_map(find_sink_emit_words_expr),
-        ExprKind::Call { args, .. } => args.iter().find_map(|a| match a {
-            Arg::Value(x) => find_sink_emit_words_expr(x),
-            Arg::Place(p) => find_sink_emit_words_place(p),
-        }),
-        _ => None,
-    }
+    });
+    words
 }
 
 /// The most initial states `INIT` lists one by one; past this it is written as runs
@@ -1025,7 +972,7 @@ fn inline_policy(m: &Module) -> HashMap<&str, Inline> {
     /// The functions `f` calls
     fn callees(f: &Func) -> Vec<&str> {
         let mut out = Vec::new();
-        crate::verify::visit_block(&f.body, &mut |e: &Expr| {
+        visit_reachable(&f.body, &mut |e: &Expr| {
             if let ExprKind::Call { func, .. } = &e.kind {
                 out.push(func.as_str());
             }
@@ -1953,33 +1900,21 @@ impl<'a> FnEmitter<'a> {
                 // are trailing unit exits at the end of each arm (the shape `unit_switch`
                 // produces), emit a plain Rust `match` directly so it stays idiomatic and
                 // round-trips cleanly without nested synthetic labels.
-                if let [Stmt::Switch { scrutinee, arms }] = body.stmts.as_slice()
+                if let [Stmt::Switch { scrutinee, arms }] = reachable_stmts(body)
                     && arms.iter().all(|a| {
-                        let tail = match a.body.stmts.last() {
-                            Some(Stmt::Exit {
-                                label: l,
-                                value: None,
-                            }) if l == label => &a.body.stmts[..a.body.stmts.len() - 1],
-                            _ => a.body.stmts.as_slice(),
-                        };
-                        !tail.iter().any(|s| label_used_in_stmt(*label, s))
+                        !arm_without_exit(a, *label)
+                            .iter()
+                            .any(|s| label_used_in_stmt(*label, s))
                     })
                 {
                     let stripped: Vec<Arm> = arms
                         .iter()
-                        .map(|a| {
-                            let stmts = match a.body.stmts.last() {
-                                Some(Stmt::Exit {
-                                    label: l,
-                                    value: None,
-                                }) if l == label => a.body.stmts[..a.body.stmts.len() - 1].to_vec(),
-                                _ => a.body.stmts.clone(),
-                            };
-                            Arm {
-                                cases: a.cases.clone(),
-                                default: a.default,
-                                body: Block { stmts },
-                            }
+                        .map(|a| Arm {
+                            cases: a.cases.clone(),
+                            default: a.default,
+                            body: Block {
+                                stmts: arm_without_exit(a, *label).to_vec(),
+                            },
                         })
                         .collect();
                     return self.switch(scrutinee, &stripped);
@@ -2899,7 +2834,7 @@ fn block_reads_conflicting_place(
     borrowed: &Place,
     aliases: &HashMap<u32, Place>,
 ) -> bool {
-    b.stmts.iter().any(|s| match s {
+    reachable_stmts(b).iter().any(|s| match s {
         Stmt::Let { init: e, .. }
         | Stmt::Expr(e)
         | Stmt::Return(Some(e))
@@ -3009,7 +2944,7 @@ fn block_mutably_borrows_conflict(
     fn_passes: &HashMap<&str, Vec<Pass>>,
     aliases: &HashMap<u32, Place>,
 ) -> bool {
-    b.stmts.iter().any(|s| match s {
+    reachable_stmts(b).iter().any(|s| match s {
         Stmt::Assign { place, value } => {
             places_conflict_in_rust(borrowed, place, aliases)
                 || place_indices_mutably_borrow(place, borrowed, fn_passes, aliases)
@@ -3084,7 +3019,7 @@ fn collect_let_ref_kinds(
     kinds: &mut [BindingKind],
     aliases: &mut HashMap<u32, Place>,
 ) -> R<()> {
-    for s in &b.stmts {
+    for s in reachable_stmts(b) {
         match s {
             Stmt::LetRef {
                 local,
@@ -3190,19 +3125,17 @@ fn collect_let_ref_expr(
     }
 }
 
-/// A direct exit, including one inside an unconditional block, leaves no live suffix.
-fn exits_block(s: &Stmt) -> bool {
-    match s {
-        Stmt::Return(_) | Stmt::Exit { .. } | Stmt::Break | Stmt::Continue => true,
-        Stmt::Block(b) => b.stmts.iter().any(exits_block),
-        _ => false,
-    }
-}
-
-fn reachable_stmts(b: &Block) -> &[Stmt] {
-    match b.stmts.iter().position(exits_block) {
-        Some(last) => &b.stmts[..=last],
-        None => &b.stmts,
+/// A trailing unit exit from a switch arm is implicit in a Rust match
+fn arm_without_exit(arm: &Arm, label: Label) -> &[Stmt] {
+    match reachable_stmts(&arm.body) {
+        [
+            head @ ..,
+            Stmt::Exit {
+                label: l,
+                value: None,
+            },
+        ] if *l == label => head,
+        stmts => stmts,
     }
 }
 
@@ -3400,129 +3333,23 @@ fn widest_int_in_funcs(funcs: &[Func]) -> u32 {
             Ty::Bool | Ty::Unit => 0,
         }
     }
-    fn block_bits(b: &Block) -> u32 {
-        b.stmts.iter().map(stmt_bits).max().unwrap_or(0)
-    }
-    fn stmt_bits(s: &Stmt) -> u32 {
-        match s {
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => expr_bits(e),
-            Stmt::Assign { place, value } => place_bits(place).max(expr_bits(value)),
-            Stmt::LetRef { place, .. } => place_bits(place),
-            Stmt::If { cond, then, els } => expr_bits(cond)
-                .max(block_bits(then))
-                .max(els.as_ref().map_or(0, block_bits)),
-            Stmt::While { cond, body } => expr_bits(cond).max(block_bits(body)),
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                block_bits(body)
-            }
-            Stmt::Switch { scrutinee, arms } => expr_bits(scrutinee)
-                .max(arms.iter().map(|a| block_bits(&a.body)).max().unwrap_or(0)),
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => 0,
+    let mut bits = 0;
+    for f in funcs {
+        bits = bits.max(ty_bits(&f.ret));
+        for local in &f.locals {
+            bits = bits.max(ty_bits(&local.ty));
         }
+        visit_reachable(&f.body, &mut |e| bits = bits.max(ty_bits(&e.ty)));
     }
-    fn place_bits(p: &Place) -> u32 {
-        match p {
-            Place::Local(_) => 0,
-            Place::Index(b, i) => place_bits(b).max(expr_bits(i)),
-            Place::Field(b, _) => place_bits(b),
-        }
-    }
-    fn expr_bits(e: &Expr) -> u32 {
-        let inner = match &e.kind {
-            ExprKind::Block { body, .. } => block_bits(body),
-            ExprKind::Sink(s) => s.operands().into_iter().map(expr_bits).max().unwrap_or(0),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => expr_bits(x),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_bits(a).max(expr_bits(b)),
-            ExprKind::Select(c, a, b) => expr_bits(c).max(expr_bits(a)).max(expr_bits(b)),
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().map(expr_bits).max().unwrap_or(0),
-            ExprKind::Call { args, .. } => args
-                .iter()
-                .map(|a| match a {
-                    Arg::Value(x) => expr_bits(x),
-                    Arg::Place(p) => place_bits(p),
-                })
-                .max()
-                .unwrap_or(0),
-            _ => 0,
-        };
-        ty_bits(&e.ty).max(inner)
-    }
-    funcs
-        .iter()
-        .map(|f| {
-            let locals = f.locals.iter().map(|l| ty_bits(&l.ty)).max().unwrap_or(0);
-            ty_bits(&f.ret).max(locals).max(block_bits(&f.body))
-        })
-        .max()
-        .unwrap_or(0)
+    bits
 }
 
 fn func_uses_visit_handle(f: &Func) -> bool {
-    fn in_block(b: &Block) -> bool {
-        b.stmts.iter().any(in_stmt)
-    }
-    fn in_stmt(s: &Stmt) -> bool {
-        match s {
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => in_expr(e),
-            Stmt::Assign { place, value } => in_place(place) || in_expr(value),
-            Stmt::LetRef { place, .. } => in_place(place),
-            Stmt::If { cond, then, els } => {
-                in_expr(cond) || in_block(then) || els.as_ref().is_some_and(in_block)
-            }
-            Stmt::While { cond, body } => in_expr(cond) || in_block(body),
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => in_block(body),
-            Stmt::Switch { scrutinee, arms } => {
-                in_expr(scrutinee) || arms.iter().any(|a| in_block(&a.body))
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {
-                false
-            }
-        }
-    }
-    fn in_place(p: &Place) -> bool {
-        match p {
-            Place::Local(_) => false,
-            Place::Index(b, i) => in_place(b) || in_expr(i),
-            Place::Field(b, _) => in_place(b),
-        }
-    }
-    fn in_expr(e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Host(HostFn::VisitHandle, _) => true,
-            ExprKind::Block { body, .. } => in_block(body),
-            ExprKind::Sink(s) => s.operands().into_iter().any(in_expr),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => in_expr(x),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
-            ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().any(in_expr),
-            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-                Arg::Value(x) => in_expr(x),
-                Arg::Place(p) => in_place(p),
-            }),
-            _ => false,
-        }
-    }
-    in_block(&f.body)
+    let mut found = false;
+    visit_reachable(&f.body, &mut |e| {
+        found |= matches!(e.kind, ExprKind::Host(HostFn::VisitHandle, _));
+    });
+    found
 }
 
 /// Whether evaluating `e` can mutate locals or invoke side effects (via an expression block,
@@ -3551,59 +3378,9 @@ fn expr_may_have_effects(e: &Expr) -> bool {
 }
 
 pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
-    fn in_block(b: &Block) -> bool {
-        b.stmts.iter().any(in_stmt)
-    }
-    fn in_stmt(s: &Stmt) -> bool {
-        match s {
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => in_expr(e),
-            Stmt::Assign { place, value } => in_place(place) || in_expr(value),
-            Stmt::LetRef { place, .. } => in_place(place),
-            Stmt::If { cond, then, els } => {
-                in_expr(cond) || in_block(then) || els.as_ref().is_some_and(in_block)
-            }
-            Stmt::While { cond, body } => in_expr(cond) || in_block(body),
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => in_block(body),
-            Stmt::Switch { scrutinee, arms } => {
-                in_expr(scrutinee) || arms.iter().any(|a| in_block(&a.body))
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {
-                false
-            }
-        }
-    }
-    fn in_place(p: &Place) -> bool {
-        match p {
-            Place::Local(_) => false,
-            Place::Index(b, i) => in_place(b) || in_expr(i),
-            Place::Field(b, _) => in_place(b),
-        }
-    }
-    fn in_expr(e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Sink(SinkCall::Pruned(_)) => true,
-            ExprKind::Block { body, .. } => in_block(body),
-            ExprKind::Sink(s) => s.operands().into_iter().any(in_expr),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => in_expr(x),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
-            ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().any(in_expr),
-            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-                Arg::Value(x) => in_expr(x),
-                Arg::Place(p) => in_place(p),
-            }),
-            _ => false,
-        }
-    }
-    in_block(&f.body)
+    let mut found = false;
+    visit_reachable(&f.body, &mut |e| {
+        found |= matches!(e.kind, ExprKind::Sink(SinkCall::Pruned(_)));
+    });
+    found
 }
