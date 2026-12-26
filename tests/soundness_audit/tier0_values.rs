@@ -81,12 +81,17 @@ fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
     for backend in ["interp", AUTO_COLD] {
         assert_tlc("FiniteUnsorted", backend, &Tlc::Violated("Inv", &init));
     }
-    // Tier 0 lists the intersection TLC keeps lazy for IsFiniteSet and meets comparing "a"
-    // with 1, an error TLC may raise later or not at all, while the compiled tier reports the
-    // violation TLC reports (exit 12): a cold check stops on the dispute, with no verdict,
-    // trace or lasso trace, rather than take the compiled tier's answer
+    // Tier 0 keeps the intersection of two SUBSETs lazy for IsFiniteSet as TLC does, so
+    // FiniteDisagrees now matches TLC's exit 12 violation on the second state
+    let step = [json!({ "x": 0, "s": "a" }), json!({ "x": 1, "s": "a" })];
     for backend in ["interp", AUTO_COLD] {
-        let v = assert_tlc("FiniteDisagrees", backend, &Tlc::Stopped("runner"));
+        assert_tlc("FiniteDisagrees", backend, &Tlc::Violated("Inv", &step));
+    }
+    // Tier 0 stops as unsettled (Stop::MaybeEval) when listing an intersection over a lazy
+    // filter whose predicate fails: a cold check stops on the dispute, with no verdict,
+    // trace or lasso trace, rather than take a compiled answer
+    for backend in ["interp", AUTO_COLD] {
+        let v = assert_tlc("FilterCapUnsettled", backend, &Tlc::Stopped("runner"));
         assert_eq!(v["error"]["reason"], "unsettled", "{backend}: {v}");
         assert!(v["violation"].is_null(), "{backend}: {v}");
         assert!(

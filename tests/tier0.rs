@@ -1850,11 +1850,10 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
 
 #[test]
 fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
-    // tier 0 lists FiniteDisagrees's intersection, which TLC keeps lazy for IsFiniteSet, and
-    // declines on comparing "a" with 1, which TLC may raise, while the compiled pipeline
-    // reports a violation of Inv on the second state; cold auto rejects that compiled verdict rather than pick one and
-    // must publish no rejected counterexample in JSON or text output
-    let spec = "crates/interp/tests/specs/FiniteDisagrees.tla";
+    // tier 0 stops as unsettled (Stop::MaybeEval) on FilterCapUnsettled's intersection over a
+    // failed lazy filter; cold auto withholds any verdict and must publish no counterexample
+    // or runner payload in JSON or text output
+    let spec = "crates/interp/tests/specs/FilterCapUnsettled.tla";
     let interp = tier0(&[
         "check",
         spec,
@@ -1869,6 +1868,7 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
     let iv = json(&interp);
     assert_eq!(interp.status.code(), Some(1), "{iv}");
     assert_eq!(iv["error"]["kind"], "runner", "{iv}");
+    assert_eq!(iv["error"]["reason"], "unsettled", "{iv}");
 
     let auto_json = tier0(&[
         "check",
@@ -1885,6 +1885,7 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
     assert_eq!(auto_json.status.code(), Some(1), "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
     assert_eq!(v["error"]["kind"], "runner", "{v}");
+    assert_eq!(v["error"]["reason"], "unsettled", "{v}");
     assert!(v["violation"].is_null(), "{v}");
     assert!(v["trace"].is_null(), "rejected trace leaked: {v}");
     assert!(v["lasso_trace"].is_null(), "{v}");
@@ -1903,15 +1904,17 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
     .output()
     .expect("run warpspec auto text");
     let stdout = String::from_utf8_lossy(&auto_text.stdout);
-    assert_eq!(auto_text.status.code(), Some(1), "{stdout}");
-    assert!(stdout.contains("disagree"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&auto_text.stderr);
+    assert_eq!(auto_text.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("unsettled:"), "{stdout}\n{stderr}");
     assert!(
-        !stdout.contains("State 1:"),
-        "rejected trace in text: {stdout}"
+        !stdout.contains("State 1:") && !stderr.contains("State 1:"),
+        "rejected trace in text: {stdout}\n{stderr}"
     );
     assert!(
-        !stdout.contains("Invariant Inv is violated"),
-        "rejected violation in text: {stdout}"
+        !stdout.contains("Invariant Inv is violated")
+            && !stderr.contains("Invariant Inv is violated"),
+        "rejected violation in text: {stdout}\n{stderr}"
     );
 }
 
@@ -1943,19 +1946,30 @@ fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
             );
         }
     }
-    // tier 0 and the compiled pipeline disagree on FiniteDisagrees, so the default backend
-    // stops; neither a second check nor the compiled record an explicit backend leaves lets
-    // a warm check pass over tier 0 to the compiled answer
-    let disputed = |at: &str, (code, v): (Option<i32>, Value)| {
+    // FiniteDisagrees now keeps \cap lazy for IsFiniteSet, so auto matches TLC (exit 12)
+    let (code, v) = check("FiniteDisagrees", "auto");
+    assert_eq!(code, Some(12), "FiniteDisagrees auto: {v}");
+    assert_eq!(v["violation"]["property"], "Inv", "FiniteDisagrees: {v}");
+    // tier 0 stops as unsettled on FilterCapUnsettled, so the default backend stops without a
+    // verdict; neither a second check nor a compiled record an explicit backend leaves in the
+    // cache lets a warm check publish an answer
+    let unsettled = |at: &str, (code, v): (Option<i32>, Value), expect_declined: bool| {
         assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
-        assert_eq!(outcome(&v), "declined", "{at}: {v}");
+        assert_eq!(v["error"]["reason"], "unsettled", "{at}: {v}");
+        assert!(v["violation"].is_null(), "{at}: {v}");
+        assert!(v["trace"].is_null(), "{at}: {v}");
+        if expect_declined {
+            assert_eq!(outcome(&v), "declined", "{at}: {v}");
+        }
     };
-    disputed("cold", check("FiniteDisagrees", "auto"));
-    disputed("again", check("FiniteDisagrees", "auto"));
-    let (code, v) = check("FiniteDisagrees", "jit");
-    assert_eq!(code, Some(12), "jit: {v}");
-    disputed("after jit", check("FiniteDisagrees", "auto"));
+    unsettled("cold", check("FilterCapUnsettled", "auto"), true);
+    unsettled("again", check("FilterCapUnsettled", "auto"), true);
+    let (code, v) = check("FilterCapUnsettled", "jit");
+    assert_eq!(code, Some(1), "jit: {v}");
+    assert_eq!(v["error"]["reason"], "unsettled", "jit: {v}");
+    unsettled("after jit", check("FilterCapUnsettled", "auto"), false);
 }
 
 #[test]

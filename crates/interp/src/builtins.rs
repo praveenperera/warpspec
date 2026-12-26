@@ -28,11 +28,15 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, LocalSlot};
 const MAX_NAMED_COPIES: u64 = 1 << 20;
 
 /// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
+/// after formatting `v` (so an unprintable or incomparable value raises TLC's runtime error first)
 pub(crate) fn mod_int(v: &Value) -> R<i64> {
-    v.as_int().map_err(|f| match f {
-        Fault::Eval(m) => Fault::Module(m),
-        other => other,
-    })
+    match v {
+        Value::Int(i) => Ok(*i),
+        _ => Err(Value::module_fault(
+            v,
+            format!("Expected an integer, got {v}"),
+        )),
+    }
 }
 
 /// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
@@ -81,9 +85,9 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
-/// `r`, a listing of an intersection or difference, or the set TLC holds unlisted, `lazy`, where
-/// a fold is computing one it keeps so and the listing failed. Whether the fold keeps a value
-/// turns on whether TLC meets that error, which only a later operation on the set decides
+/// `r`, a listing of an intersection or difference, or the lazy set TLC holds unlisted (`lazy`)
+/// when listing failed with [`Fault::MaybeEval`], deferring the error to whichever later
+/// operation actually forces the set
 fn listed_or_kept(r: R<Value>, lazy: Option<Lazy>) -> R<Value> {
     match (r, lazy) {
         (Err(Fault::MaybeEval(_)), Some(lazy)) => Ok(Value::Lazy(LazySet::new(lazy))),
@@ -1391,15 +1395,20 @@ impl<'p> Machine<'p> {
                 // an insertion sort: stable, and asks the order only of neighbours
                 for i in 1..v.len() {
                     let mut j = i;
-                    while j > 0
-                        && self
-                            .apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?
-                            .as_bool()
-                            .map_err(|f| match f {
-                                Fault::Eval(m) => Fault::Module(m),
-                                other => other,
-                            })?
-                    {
+                    while j > 0 {
+                        let cmp =
+                            self.apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?;
+                        let Value::Bool(less) = cmp else {
+                            return Err(Value::module_fault(
+                                &cmp,
+                                format!(
+                                    "The second argument of SortSeq should be a boolean operator, got {cmp}"
+                                ),
+                            ));
+                        };
+                        if !less {
+                            break;
+                        }
                         v.swap(j, j - 1);
                         j -= 1;
                     }
@@ -1938,8 +1947,12 @@ impl<'p> Machine<'p> {
 
     /// `S \cap T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
-        let lazy = (self.in_fold() && !is_reducible(&a) && !is_reducible(&b))
-            .then(|| Lazy::Cap(a.clone(), b.clone()));
+        let lazy = (!is_reducible(&a)
+            && !is_reducible(&b)
+            && (self.in_fold()
+                || (!warpspec_tlc_value::contains_failed_filter(&a)
+                    && !warpspec_tlc_value::contains_failed_filter(&b))))
+        .then(|| Lazy::Cap(a.clone(), b.clone()));
         listed_or_kept(self.list_intersect(a, b), lazy)
     }
 
@@ -1997,7 +2010,9 @@ impl<'p> Machine<'p> {
 
     /// `S \ T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
-        let lazy = (self.in_fold() && !is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
+        let lazy = (!is_reducible(&a)
+            && (self.in_fold() || !warpspec_tlc_value::contains_failed_filter(&a)))
+        .then(|| Lazy::Diff(a.clone(), b.clone()));
         listed_or_kept(self.list_minus(a, b), lazy)
     }
 
