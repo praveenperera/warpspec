@@ -441,7 +441,33 @@ fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
 /// non-integers like `"a"` or non-booleans like `1` raise exit 255
 #[test]
 fn sortseq_and_integer_comparison_exception_classes_match_tlc() {
+    for (name, operand, end) in [
+        ("duplicate_literal", "{x, x}", End::Module),
+        ("incomparable_literal", r#"{1, "a"}"#, End::Eval),
+        ("nested_incomparable", r#"{{1, "a"}}"#, End::Eval),
+        ("infinite_members", "{Nat, Int}", End::Module),
+        (
+            "failed_filter",
+            r#"{y \in SUBSET {x} : 1 = "a"}"#,
+            End::Module,
+        ),
+    ] {
+        Model::new(
+            name,
+            "Integers, Sequences, TLC",
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = IF 1 < {operand} THEN 1 ELSE 0"),
+            "",
+        )
+        .ends(end, 1, 1);
+    }
     for (name, next, end, generated, distinct) in [
+        (
+            "sortseq_duplicate_ret",
+            "x' = Len(SortSeq(<<1, 2>>, LAMBDA y, z : {x, x}))",
+            End::Module,
+            1,
+            1,
+        ),
         (
             "sortseq_incomp_cmp",
             "x' = Len(SortSeq(<<1, {1, TRUE}>>, LAMBDA y, z : y < z))",

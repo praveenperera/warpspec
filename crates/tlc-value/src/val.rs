@@ -241,6 +241,15 @@ impl<'a> Budget<'a> {
         }
     }
 
+    // checking printability must not change the value or evaluate an opaque closure
+    fn for_printing(self) -> Self {
+        Self {
+            order_log: None,
+            eval: None,
+            ..self.for_storage().immutable_order()
+        }
+    }
+
     /// For a caller that holds each listed set sorted by `Ord` rather than in TLC's order:
     /// every set comparison first sorts both sets as TLC's `SetEnumValue.normalize` does,
     /// which may stop where two members do not compare
@@ -4413,6 +4422,7 @@ impl Value {
 /// always lists and normalizes the result. Opaque closures need the evaluator,
 /// so their diagnostic cannot establish an exception class here
 pub fn check_diagnostic(v: &Value) -> R<()> {
+    let printing = Budget::DIAGNOSTIC.for_printing();
     let opaque = || Fault::unsupported("printing a deferred function or filter in a module error");
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
@@ -4421,7 +4431,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
             // staged sets may have been ordered structurally, without TLC's
             // type checks. Printing them forces comparisons, even inside Seq
             for pair in xs.windows(2) {
-                cmp(&pair[0], &pair[1], Budget::DIAGNOSTIC)?;
+                cmp(&pair[0], &pair[1], printing)?;
             }
             xs.iter().try_for_each(check_diagnostic)
         }
@@ -4434,10 +4444,12 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
             Lazy::Filter(_) => Err(opaque()),
-            Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
-            Lazy::Unreduced(_, _, Origin::Enum) => Err(Fault::eval(format!(
-                "Failed to compare members when printing {v}"
-            ))),
+            // SetPredValue.toString falls back to printing the base if listing fails
+            Lazy::FailedFilter(base, ..) => check_diagnostic(base),
+            Lazy::Unreduced(xs, _, Origin::Enum) => l
+                .normalize_literal(xs, printing)?
+                .iter()
+                .try_for_each(check_diagnostic),
             Lazy::Union(_) | Lazy::Unreduced(_, _, Origin::Filter(..)) => {
                 if v.has_opaque_lazy() {
                     return Err(opaque());
@@ -4445,9 +4457,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
                 if let Lazy::Unreduced(_, _, Origin::Filter(base, _)) = &**l {
                     check_diagnostic(base)?;
                 }
-                v.members(Budget::DIAGNOSTIC)?
-                    .iter()
-                    .try_for_each(check_diagnostic)
+                v.members(printing)?.iter().try_for_each(check_diagnostic)
             }
             Lazy::Held(xs, _) => xs.iter().try_for_each(check_diagnostic),
             Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) => check_diagnostic(s),
@@ -4473,12 +4483,7 @@ pub fn tlc_prints(v: &Value, budget: Budget<'_>) -> bool {
     if budget.tick().is_err() {
         return false;
     }
-    // checking printability must not change the value or evaluate an opaque closure
-    let printing = Budget {
-        order_log: None,
-        eval: None,
-        ..budget.for_storage().immutable_order()
-    };
+    let printing = budget.for_printing();
     let all = |xs: &[&Value]| xs.iter().all(|x| tlc_prints(x, budget));
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
@@ -6694,6 +6699,29 @@ mod tests {
     }
 
     #[test]
+    fn module_diagnostics_normalize_literals_without_caching_them() {
+        let literal = |xs| Value::enumeration(xs, B).unwrap();
+        let duplicate = literal(vec![Value::Int(0), Value::Int(0)]);
+        let Value::Lazy(set) = &duplicate else {
+            panic!("a duplicate keeps the written enumeration");
+        };
+        assert!(set.sorted_literal().is_none());
+        assert!(matches!(
+            duplicate.module_fault("integer"),
+            Fault::Module(_)
+        ));
+        assert!(set.sorted_literal().is_none());
+
+        let mixed = literal(vec![
+            Value::Int(1),
+            Value::Str(Interner::default().atom("a")),
+        ]);
+        for bad in [mixed.clone(), literal(vec![mixed])] {
+            assert!(matches!(bad.module_fault("integer"), Fault::Eval(_)));
+        }
+    }
+
+    #[test]
     fn module_diagnostics_force_the_nested_set_they_print() {
         let bad = Value::enumeration(vec![Value::Int(1), Value::Bool(true)], B).unwrap();
         let good = Value::enumeration(vec![Value::Int(1)], B).unwrap();
@@ -6706,11 +6734,11 @@ mod tests {
             Lazy::Product(vec![bad.clone(), good.clone()]),
             Lazy::cup(Value::Lazy(LazySet::new(Lazy::Nat)), bad.clone()),
             Lazy::Cap(bad.clone(), good.clone()),
-            Lazy::Diff(bad, good.clone()),
+            Lazy::Diff(bad.clone(), good.clone()),
             Lazy::FailedFilter(
-                good.clone(),
+                bad,
                 B.items(vec![]).unwrap(),
-                TlcError::Eval("index".into()),
+                TlcError::Module("division".into()),
             ),
         ] {
             let tuple = Value::tuple(B.items(vec![Value::Lazy(LazySet::new(set))]).unwrap());
@@ -6722,7 +6750,7 @@ mod tests {
         let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
             good,
             B.items(vec![]).unwrap(),
-            TlcError::Module("division".into()),
+            TlcError::Eval("index".into()),
         )));
         assert!(matches!(
             Value::module_fault(&filter, "range"),

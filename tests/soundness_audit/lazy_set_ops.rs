@@ -128,6 +128,33 @@ fn sortseq_comparator_exit_codes_match_tlc_across_backends() {
 
     for (name, next, want_code) in [
         (
+            "SortSeqDuplicateRet",
+            "x' = Len(SortSeq(<<1, 2>>, LAMBDA y, z : {x, x}))",
+            255,
+        ),
+        ("ModIntDuplicate", "x' = IF 1 < {x, x} THEN 1 ELSE 0", 255),
+        ("ModIntMixed", r#"x' = IF 1 < {1, "a"} THEN 1 ELSE 0"#, 75),
+        (
+            "ModIntNested",
+            r#"x' = IF 1 < {{1, "a"}} THEN 1 ELSE 0"#,
+            75,
+        ),
+        (
+            "ModIntInfinite",
+            "x' = IF 1 < {Nat, Int} THEN 1 ELSE 0",
+            255,
+        ),
+        (
+            "ModIntEagerFilter",
+            r"x' = IF 1 < {y \in {0} : 1 \div y = 0} THEN 1 ELSE 0",
+            255,
+        ),
+        (
+            "ModIntFailedFilter",
+            r#"x' = IF 1 < {y \in SUBSET {x} : 1 = "a"} THEN 1 ELSE 0"#,
+            255,
+        ),
+        (
             "SortSeqIncompCmp",
             "x' = Len(SortSeq(<<1, {1, TRUE}>>, LAMBDA y, z : y < z))",
             75,
