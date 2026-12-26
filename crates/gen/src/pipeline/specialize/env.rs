@@ -146,8 +146,8 @@ pub(super) fn let_frame_untracked<'a>(g: &'a LetGroup, env: &Env<'a>) -> Env<'a>
 }
 
 /// Assigns deterministic [`FrameId`]s to any untracked frames reachable from `env` so
-/// expressions compiled inside a `member_shape` reuse cached local evaluations across sibling
-/// fields and branches that share the same frame
+/// expressions compiled inside a [`SetForm`](crate::pipeline::analysis::SetForm) reuse cached
+/// local evaluations across sibling fields and branches that share the same frame
 pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
     let mut at = env.as_ref();
     while let Some(frame) = at {

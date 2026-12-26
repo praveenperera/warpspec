@@ -49,7 +49,7 @@ fn a_dropped_interval_form_never_passes() {
         ),
         CFG,
         &[],
-        Verdict::ErrorTrace(75, "f", &["{<<>>}"]),
+        Verdict::Refused,
     );
 }
 
@@ -114,7 +114,7 @@ fn a_form_stored_alone_is_read_back() {
         ),
         CFG,
         &[],
-        Verdict::Error(75),
+        Verdict::Refused,
     );
 }
 
@@ -139,7 +139,7 @@ fn empty_function_domain_provenance_matches_tlc() {
         (
             "forms_domain_of_function_tuple_bound",
             "DOMAIN [<<i, j>> \\in (2..1) |-> i]",
-            Verdict::Error(75),
+            Verdict::Refused,
         ),
         (
             "forms_domain_of_function_multi_bound",
@@ -154,7 +154,7 @@ fn empty_function_domain_provenance_matches_tlc() {
         (
             "forms_domain_of_empty_funcset_interval",
             "DOMAIN (CHOOSE f \\in [2..1 -> {0}]: TRUE)",
-            Verdict::Error(75),
+            Verdict::Refused,
         ),
         (
             "forms_domain_of_empty_atat",
@@ -197,17 +197,17 @@ fn intersection_and_difference_keep_the_empty_function_form() {
         (
             "cap_interval_form",
             r"[1..0 -> {0}] \cap {<<>>}",
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            Verdict::Refused,
         ),
         (
             "diff_interval_form",
             r"[1..0 -> {0}] \ {<<1>>}",
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            Verdict::Refused,
         ),
         (
             "cap_keeps_the_listed_right_members",
             r"[{} -> {0}] \cap {<<>>}",
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            Verdict::Refused,
         ),
         (
             "cap_twice_keeps_the_listed_form",
@@ -227,7 +227,7 @@ fn intersection_and_difference_keep_the_empty_function_form() {
         (
             "diff_twice_keeps_the_interval_form",
             r"([1..0 -> {0}] \ {<<1>>}) \ {<<1>>}",
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            Verdict::Refused,
         ),
     ] {
         assert_verdict(

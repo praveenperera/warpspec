@@ -21,7 +21,7 @@ use warpspec_value::{Fault, FaultClass};
 use super::env::{Bound, Env};
 use super::value::{SEQ_ROOM, all_static};
 use crate::pipeline::analysis::{
-    FoldMethod, MAX_SET_BITS, ShapeId, Shapes, Span, member_shape, over_interval,
+    FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
 };
 
 use super::{
@@ -72,26 +72,69 @@ impl<'a> Spec<'a> {
         if let (B::BagMethod(check), [operand, body]) = (b, args) {
             return self.bag_method(check, operand, body, env, st, id);
         }
+        if let (B::Permutations, [set]) = (b, args) {
+            let v = self.value(set, env, st)?;
+            if let CoreVal::Static(c) = &v
+                && matches!(c.node(), Node::Set(xs) if xs.is_empty())
+            {
+                let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
+                return self
+                    .op(self.tree.set(vec![empty_fn]), id)
+                    .map(CoreVal::Static);
+            }
+            return unsupported("the module operator Permutations");
+        }
         let Some(arity) = arity(b) else {
             return unsupported(format!("the operator {b:?}"));
         };
         if args.len() != arity {
             return unsupported(format!("{b:?} applied to {} arguments", args.len()));
         }
-        // a subset test against a set membership tests by its definition, or of a set TLC
-        // lists in an order of its own, walks the left set's members one at a time in TLC's
-        // order. An interval and a product stay unlisted: TLC tests each member by its bounds
-        // and by its components
+        // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
+        // order of its own, walks the left set's members one at a time in TLC's order through
+        // the single SetForm owner
         if let (B::Subseteq, [left, right]) = (b, args) {
-            let shape = member_shape(self.input, right, env.clone());
-            if matches!(
-                right.kind,
-                ExprKind::Builtin(B::Range, _) | ExprKind::Product(_)
-            ) || shape.walks_fields()
-                || self.tests_subsets(&shape)
+            let right_class = self.form(right, env);
+            if right_class.reduces() != Some(true)
+                || right_class == SetClass::Interval
                 || !self.form(left, env).lists_canonically()
             {
                 return self.subset_of(left, right, env, st, id);
+            }
+        }
+        // `\cap` or `\` with one reducible side and one lazy/unknown side iterates the
+        // reducible set and tests each member against the other side's `SetForm` without
+        // forcing the lazy set
+        if let (B::Intersect | B::SetMinus, [left, right]) = (b, args) {
+            let left_red = self.form(left, env).reduces();
+            let right_red = self.form(right, env).reduces();
+            match (b, left_red, right_red) {
+                (B::Intersect | B::SetMinus, Some(true), Some(false) | None) => {
+                    let base = self.value(left, env, st)?;
+                    let known = self.computed_val(left, env, &base);
+                    let member_kind = self.member_func_kind(left, env);
+                    let target = self.set_val(right, env, st)?;
+                    let outer = std::mem::replace(&mut self.unlisted, !known);
+                    let r = self.order_free(known, id, |s| {
+                        s.filter_by_set_val(base, &target, b == B::Intersect, member_kind, st, id)
+                    });
+                    self.unlisted = outer;
+                    return r;
+                }
+                (B::Intersect, Some(false) | None, Some(true)) => {
+                    // TLC evaluates left before right, then iterates the reducible right side
+                    let target = self.set_val(left, env, st)?;
+                    let base = self.value(right, env, st)?;
+                    let known = self.computed_val(right, env, &base);
+                    let member_kind = self.member_func_kind(right, env);
+                    let outer = std::mem::replace(&mut self.unlisted, !known);
+                    let r = self.order_free(known, id, |s| {
+                        s.filter_by_set_val(base, &target, true, member_kind, st, id)
+                    });
+                    self.unlisted = outer;
+                    return r;
+                }
+                _ => {}
             }
         }
         let mut vals = Vec::with_capacity(args.len());
@@ -427,7 +470,13 @@ impl<'a> Spec<'a> {
             return Ok(seed.clone());
         }
         if let (FoldMethod::Bag, [_, bag]) = (method, rest)
-            && !over_interval(self.input, &self.facts.forms, bag, env)
+            && !over_interval(
+                self.input,
+                &self.facts.forms,
+                self.active_frozen(),
+                bag,
+                env,
+            )
             && !self.free_of_order(body, seed, input, &domain)
         {
             return Err(Halt::from(DeclineReason::IdentitySensitive {
