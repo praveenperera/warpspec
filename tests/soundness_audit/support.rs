@@ -737,9 +737,10 @@ pub enum StepTlc {
     Holds((u64, u64, u64)),
     /// An error evaluating `Inv` in the second state (exit 76), which warpspec raises too
     Errs,
-    /// An error evaluating `Inv` in the second state (exit 76), where warpspec cannot tell
-    /// TLC's error from a value its encoding cannot hold, and so stops on its own limit (exit
-    /// 1) rather than answer as TLC, except where tier 0 checks it past the overflow
+    /// An error evaluating `Inv` in the second state (exit 76), where the compiled backend
+    /// cannot determine TLC's representation-dependent behavior and stops (`runner` /
+    /// `unsettled`, exit 1) with no answer, while `auto` falls back to the interpreter and
+    /// matches TLC
     StopsUnsure,
 }
 
@@ -802,11 +803,21 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
                 }
                 StepTlc::Errs => (76, "error", "evaluation"),
                 // tier 0 raises TLC's error where it answers, and leaves the rest to the
-                // compiled check, which stops on its own limit
+                // compiled check, which stops unsettled with no partial answer
                 StepTlc::StopsUnsure if tier0_on(at) && v["cpu_backend"] == "interp" => {
                     (76, "error", "evaluation")
                 }
-                StepTlc::StopsUnsure => (1, "stopped", "encoding_overflow"),
+                StepTlc::StopsUnsure => {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+                    assert_eq!(v["error"]["reason"], "unsettled", "{at}: {v}");
+                    assert!(
+                        v["stats"].is_null() && v["trace"].is_null(),
+                        "{at}: stopped report must carry no answer: {v}"
+                    );
+                    return;
+                }
             };
             assert_eq!(code, Some(exit), "{at}: {v}");
             assert_eq!(v["result"], result, "{at}: {v}");

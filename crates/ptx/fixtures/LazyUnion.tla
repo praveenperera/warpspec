@@ -1,8 +1,9 @@
 ---- MODULE LazyUnion ----
 \* Init repeats <<0,0>> (3 generated, 2 distinct); Next from <<0,0>> puts built {<<1,1>>, <<5,5>>}
 \* before lazy (5..5) \X (5..5), so slot 0 fails Inv at <<1,1>> and <<5,5>> repeats; Next from
-\* <<2,2>> repeats <<2,2>> twice. Inv also exercises a lazy-filter ENABLED witness that stops at
-\* <<0,0>> without evaluating <<TRUE>>[5]
+\* <<2,2>> repeats <<2,2>> twice. In TLC, Inv also exercises a lazy-filter ENABLED witness that
+\* stops at <<0,0>> without evaluating <<TRUE>>[5]; in the compiled GPU version, states passing
+\* x # <<1,1>> reach ENABLED (...) in Inv and trap with Trap(Unsupported) for interpreter handoff.
 EXTENDS Naturals
 VARIABLE x
 Init == x \in {<<0, 0>>, <<2, 2>>} \cup ((0..0) \X (0..0))
