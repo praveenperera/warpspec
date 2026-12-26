@@ -670,7 +670,7 @@ impl<'a, F: ShapeFrames<'a>> AliasHost<'a> for FormsHost<'a, F> {
     }
 
     fn max_depth(&self) -> u32 {
-        DEPTH
+        warpspec_sema::MAX_UNFOLD_DEPTH
     }
 
     fn global(&self) -> Self::Frames {

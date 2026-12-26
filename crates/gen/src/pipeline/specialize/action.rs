@@ -86,7 +86,7 @@ pub(super) enum Same<'a> {
     Whole(&'a Expr, Env<'a>),
 }
 
-const ALIAS_DEPTH: u32 = 32;
+const ALIAS_DEPTH: u32 = warpspec_sema::MAX_UNFOLD_DEPTH;
 
 fn is_kept_op(input: &CompilerInput<'_>, op: OpId) -> bool {
     input.program.ops[op].params.is_empty()

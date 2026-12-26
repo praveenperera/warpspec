@@ -602,3 +602,40 @@ NextQuant == (\E y \in 0..3 : y = x /\ P(y)!Quad < 12 /\ x' = y + 1) \/ UNCHANGE
         Verdict::Ok(4, 8),
     );
 }
+
+#[test]
+fn unchanged_deep_alias_and_nested_tuple_chains_match_tlc() {
+    use std::fmt::Write as _;
+
+    // 32-hop alias chain to a tuple of variables
+    let mut deep_alias = String::from("---- MODULE M ----\nVARIABLES x, y\nd0 == <<x, y>>\n");
+    for i in 1..=32 {
+        let _ = writeln!(deep_alias, "d{i} == d{}", i - 1);
+    }
+    deep_alias.push_str("Init == x = 0 /\\ y = 0\nNext == UNCHANGED d32\n====\n");
+
+    // 16-level nested tuple chain (exceeds 32 unfolding steps across hops + tuples)
+    let mut nested_tuple = String::from("---- MODULE M ----\nVARIABLE y\nd0 == <<y>>\n");
+    for i in 1..=16 {
+        let _ = writeln!(nested_tuple, "d{i} == <<d{}>>", i - 1);
+    }
+    nested_tuple.push_str("Init == y = 0\nNext == UNCHANGED d16\n====\n");
+
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // TLC: 1 distinct, 2 generated for both deep alias and nested tuple chains
+    assert_all_backends(
+        "UNCHANGED through 32-step alias chain compiles and matches TLC",
+        &deep_alias,
+        cfg,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+    assert_all_backends(
+        "UNCHANGED through 16-level nested tuple chain compiles and matches TLC",
+        &nested_tuple,
+        cfg,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}

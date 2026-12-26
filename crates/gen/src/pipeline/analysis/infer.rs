@@ -2458,7 +2458,7 @@ impl<'a> AliasHost<'a> for InferHost<'_, 'a, '_> {
     }
 
     fn max_depth(&self) -> u32 {
-        32
+        warpspec_sema::MAX_UNFOLD_DEPTH
     }
 
     fn global(&self) -> Self::Frames {
