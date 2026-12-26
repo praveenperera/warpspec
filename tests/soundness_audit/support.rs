@@ -802,9 +802,10 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
                     return;
                 }
                 StepTlc::Errs => (76, "error", "evaluation"),
-                // tier 0 raises TLC's error where it answers, and leaves the rest to the
-                // compiled check, which stops unsettled with no partial answer
-                StepTlc::StopsUnsure if tier0_on(at) && v["cpu_backend"] == "interp" => {
+                // auto falls back to the interpreter and raises TLC's error, while forced
+                // compiled backends stop unsettled with no partial answer
+                StepTlc::StopsUnsure if tier0_on(at) => {
+                    assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
                     (76, "error", "evaluation")
                 }
                 StepTlc::StopsUnsure => {
