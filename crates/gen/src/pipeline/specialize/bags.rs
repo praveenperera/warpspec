@@ -3,36 +3,44 @@
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::Fcn;
 
-use super::{CoreVal, Env, R, Sort, Spec, St, sorts};
-use crate::pipeline::analysis::{BagQuery, BagScan};
+use super::{CoreVal, Env, Halt, R, Sort, Spec, St, sorts};
+use crate::pipeline::analysis::{BagCall, BagQuery, BagScan};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, Domain, FoldSource, IterPlan};
 
 impl<'a> Spec<'a> {
     pub(super) fn bag_query(
         &mut self,
-        query: BagQuery<&'a Expr>,
-        bag: &'a Expr,
+        call: BagCall<'a>,
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let query = match query {
+        let operand = |s: &mut Self, e| {
+            s.ordered_operand(|s| s.value(e, env, st))
+                .map_err(|mut halt| {
+                    if let Halt::Decline(doubt) = &mut halt {
+                        call.operand_declined(&mut doubt.reason);
+                    }
+                    halt
+                })
+        };
+        let query = match call.query {
             BagQuery::Scan(scan) => BagQuery::Scan(scan),
-            BagQuery::CopiesIn(k) => BagQuery::CopiesIn((k, self.value(k, env, st)?)),
-            BagQuery::BagIn(k) => BagQuery::BagIn((k, self.value(k, env, st)?)),
+            BagQuery::CopiesIn(k) => BagQuery::CopiesIn((k, operand(self, k)?)),
+            BagQuery::BagIn(k) => BagQuery::BagIn((k, operand(self, k)?)),
         };
         let read = |s: &mut Self, e| {
-            let v = s.value(e, env, st)?;
+            let v = operand(s, e)?;
             s.read_bag(&query, e, v, env, id)
         };
         // where handles are unavailable, join the scalar answers of unlike arms
         if !self.has_arena()
-            && let ExprKind::If(c, yes, no) = &bag.kind
+            && let ExprKind::If(c, yes, no) = &call.receiver.kind
         {
             let c = self.truth(c, env, st, "an IF condition")?;
             return self.cond(c, |s| read(s, yes), |s| read(s, no));
         }
-        read(self, bag)
+        read(self, call.receiver)
     }
 
     fn read_bag(

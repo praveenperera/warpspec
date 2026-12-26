@@ -20,7 +20,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::callgraph::kept;
 use super::search::{Capture, SearchPlan};
 use super::shape::{MAX_SET_BITS, Shape, ShapeId, Shapes, Span};
-use super::{BagQuery, BagScan, FoldMethod, LayoutHints};
+use super::{BagCall, BagQuery, BagScan, FoldMethod, LayoutHints};
 use crate::pipeline::control::{Halt, Polling};
 use crate::pipeline::symmetry::Group;
 
@@ -1262,8 +1262,8 @@ impl<'a> Infer<'a, '_> {
 
     fn builtin(&mut self, b: BuiltinId, args: &'a [Expr], cx: Cx) -> ShapeId {
         use BuiltinId as B;
-        if let Some((query, _)) = BagQuery::operands(b, args) {
-            return match query {
+        if let Some(call) = BagCall::of(b, args) {
+            return match call.query {
                 BagQuery::Scan(BagScan::Valid) | BagQuery::BagIn(_) => self.s.booleans(),
                 BagQuery::Scan(BagScan::Cardinality) => self.s.int(Span::new(0, i32::MAX.into())),
                 BagQuery::CopiesIn(_) => self.s.int(Span::new(i32::MIN.into(), i32::MAX.into())),

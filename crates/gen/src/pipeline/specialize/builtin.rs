@@ -21,7 +21,7 @@ use warpspec_value::{Fault, FaultClass};
 use super::env::{Bound, Env};
 use super::value::{SEQ_ROOM, all_static};
 use crate::pipeline::analysis::{
-    BagQuery, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
+    BagCall, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
 };
 
 use super::{
@@ -72,8 +72,8 @@ impl<'a> Spec<'a> {
         if let (B::BagMethod(check), [operand, body]) = (b, args) {
             return self.bag_method(check, operand, body, env, st, id);
         }
-        if let Some((query, bag)) = BagQuery::operands(b, args) {
-            return self.bag_query(query, bag, env, st, id);
+        if let Some(call) = BagCall::of(b, args) {
+            return self.bag_query(call, env, st, id);
         }
         if let (B::Permutations, [set]) = (b, args) {
             let v = self.value(set, env, st)?;

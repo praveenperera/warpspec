@@ -126,19 +126,41 @@ pub(super) enum BagScan {
     Cardinality,
 }
 
-impl<'a> BagQuery<&'a Expr> {
-    pub(super) fn operands(b: BuiltinId, args: &'a [Expr]) -> Option<(Self, &'a Expr)> {
+/// A resolved Java call with its arguments in evaluation order
+pub(super) struct BagCall<'a> {
+    method: JavaOverride,
+    pub query: BagQuery<&'a Expr>,
+    pub receiver: &'a Expr,
+}
+
+impl<'a> BagCall<'a> {
+    pub(super) fn of(b: BuiltinId, args: &'a [Expr]) -> Option<Self> {
+        use BagQuery as Q;
         use JavaNative as J;
         let BuiltinId::Java(method) = b else {
             return None;
         };
-        Some(match (method, args) {
-            (J::IsABag, [bag]) => (Self::Scan(BagScan::Valid), bag),
-            (J::BagCardinality, [bag]) => (Self::Scan(BagScan::Cardinality), bag),
-            (J::CopiesIn, [key, bag]) => (Self::CopiesIn(key), bag),
-            (J::BagIn, [key, bag]) => (Self::BagIn(key), bag),
+        let (query, receiver) = match (method, args) {
+            (J::IsABag, [bag]) => (Q::Scan(BagScan::Valid), bag),
+            (J::BagCardinality, [bag]) => (Q::Scan(BagScan::Cardinality), bag),
+            (J::CopiesIn, [key, bag]) => (Q::CopiesIn(key), bag),
+            (J::BagIn, [key, bag]) => (Q::BagIn(key), bag),
             _ => return None,
+        };
+        Some(Self {
+            method: method.id(),
+            query,
+            receiver,
         })
+    }
+
+    /// Keep the call and the failed operand together without changing the kind of refusal
+    pub(super) fn operand_declined(&self, reason: &mut DeclineReason) {
+        if let DeclineReason::UnsupportedFeature { why }
+        | DeclineReason::IdentitySensitive { why, .. } = reason
+        {
+            *why = format!("{} ({why})", unplanned(self.method));
+        }
     }
 }
 
@@ -255,7 +277,7 @@ pub(crate) fn application<'p>(
             // of the built-in are the call's
             if entry == Entry::Value
                 && let ExprKind::Builtin(b, slots) = &op.body.kind
-                && (FoldMethod::of(*b).is_some() || BagQuery::operands(*b, args).is_some())
+                && (FoldMethod::of(*b).is_some() || BagCall::of(*b, args).is_some())
                 && slots.len() == args.len()
                 && slots.iter().enumerate().all(|(i, slot)| {
                     matches!(
@@ -282,9 +304,7 @@ pub(crate) fn application<'p>(
             Ok(Application::Builtin(*b, args))
         }
         ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(bag_method(*check))),
-        ExprKind::Builtin(b @ BuiltinId::Java(j), args)
-            if BagQuery::operands(*b, args).is_none() =>
-        {
+        ExprKind::Builtin(b @ BuiltinId::Java(j), args) if BagCall::of(*b, args).is_none() => {
             gap(&unplanned(j.id()))
         }
         ExprKind::Builtin(

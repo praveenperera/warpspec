@@ -362,6 +362,14 @@ pub(crate) struct Doubt {
 }
 
 impl Doubt {
+    /// Whether deferring this decision could change which operand error comes first
+    fn needs_order(&self) -> bool {
+        matches!(
+            self.trap,
+            Some(TrapReason::Unsupported | TrapReason::SetOrder | TrapReason::MixedKinds)
+        )
+    }
+
     pub fn new(trap: TrapReason, reason: DeclineReason) -> Self {
         Doubt {
             trap: Some(trap),
@@ -386,6 +394,13 @@ impl From<control::Halt> for Halt {
 }
 
 type R<T> = Result<T, Halt>;
+
+/// When a conditional operand must have a known evaluation order
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperandOrder {
+    OnDemand,
+    BeforeCall,
+}
 
 /// What a walk evaluates against, which decides what a variable read means
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -560,6 +575,7 @@ pub(crate) struct Spec<'a> {
     changing: bool,
     /// How many conditions known only at run time guard the current point
     guards: u32,
+    order: OperandOrder,
     /// How many run-time loops enclose the current point, inside which an effect has no
     /// number
     loops: u32,
@@ -633,6 +649,7 @@ impl<'a> Spec<'a> {
             levels: Vec::new(),
             entries: 0,
             guards: 0,
+            order: OperandOrder::OnDemand,
             effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
@@ -724,6 +741,21 @@ impl<'a> Spec<'a> {
         let r = f(self);
         self.guards -= 1;
         r
+    }
+
+    /// A Java conversion may force a lazy value or format it while reporting another fault.
+    /// A trap in just one branch cannot establish the order of those failures
+    fn ordered_operand<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = self.order;
+        self.order = OperandOrder::BeforeCall;
+        let mut result = f(self);
+        self.order = outer;
+        if let Err(Halt::Decline(doubt)) = &mut result
+            && doubt.needs_order()
+        {
+            doubt.trap = None;
+        }
+        result
     }
 
     /// Runs `f` as the body of a loop over members known only at run time
@@ -1073,6 +1105,11 @@ impl<'a> Spec<'a> {
     fn closed(&mut self, h: Halt) -> R<Fails> {
         match h {
             Halt::Fails(f) => Ok(f),
+            Halt::Decline(doubt)
+                if self.order == OperandOrder::BeforeCall && doubt.needs_order() =>
+            {
+                Err(Halt::Decline(doubt))
+            }
             Halt::Decline(Doubt {
                 trap: Some(reason),
                 reason: why,

@@ -1978,7 +1978,9 @@ impl<'a> Spec<'a> {
         if let Some(cs) = all_static(&vs) {
             return self.op(self.tree.set(cs), id).map(CoreVal::Static);
         }
-        if self.needs_arena(&vs.iter().collect::<Vec<_>>()) {
+        if (self.order == super::OperandOrder::OnDemand || vs.len() < 2)
+            && self.needs_arena(&vs.iter().collect::<Vec<_>>())
+        {
             let vs = vs.into_iter().map(|v| self.whole(v, id)).collect();
             return self.produce(SetSource::Listed(vs), Sort::Dynamic, id);
         }
