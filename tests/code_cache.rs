@@ -469,7 +469,7 @@ Small == x < 4
 }
 
 #[test]
-fn auto_compact_encoding_limit_stops_with_capacity_not_unsupported() {
+fn auto_compact_reports_encoding_overflow() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let spec = root.join("Overflow.tla");
@@ -512,11 +512,9 @@ Next == x' = x + 1
     let json: Value =
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
     assert_eq!(json["result"], "stopped", "{json}");
-    assert_eq!(
-        json["error"]["kind"], "capacity",
-        "encoding limit under auto + --compact must report capacity, not unsupported: {json}"
-    );
-    assert_ne!(json["error"]["reason"], "unsupported", "{json}");
+    assert_eq!(json["cpu_backend"], "jit", "{json}");
+    assert_eq!(json["error"]["kind"], "encoding_overflow", "{json}");
+    assert_eq!(json["stats"], Value::Null, "{json}");
 }
 
 #[test]

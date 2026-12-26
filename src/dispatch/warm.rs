@@ -4,8 +4,9 @@
 //! module and absent built-in shadow path alongside its `.wscode`/`.wsmeta` key. A subsequent
 //! warm run verifies those files with plain reads and SHA-256 checks before invoking
 //! `warpspec-syntax` or `warpspec-interp`, runs the cached JIT model on the main thread, and
-//! publishes the result directly when the search passes cleanly. Any miss, modified file, shadow
-//! module, violation, error, or stop falls through seamlessly to full interpreter startup.
+//! publishes the result directly when the search passes cleanly. Capacity stops return directly
+//! with the same capacity report as a cold run. Any miss, modified file, new shadow module,
+//! violation, error, or other stop falls through seamlessly to full interpreter startup.
 
 use std::{
     collections::BTreeMap,

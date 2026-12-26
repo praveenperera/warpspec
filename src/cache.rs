@@ -1001,8 +1001,9 @@ impl<'s> InputKey<'s> {
         })
     }
 
-    /// Whether the code cache already holds a valid current-target `.wscode` image for this key
-    /// that fits within `opts` (not exceeding `opts.max_temps` and with no `max_code_bytes` limit)
+    /// Whether the code cache holds a valid current-target `.wscode` image for this key.
+    /// A temporary budget requires valid paired `.wsmeta` proving the image fits.
+    /// A `max_code_bytes` limit always requires fresh compilation.
     pub(crate) fn has_cached_image(&self, opts: CompileOptions) -> bool {
         if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return false;
@@ -1019,17 +1020,17 @@ impl<'s> InputKey<'s> {
         ) {
             return false;
         }
-        // if paired validated metadata reports more temporaries than `opts.max_temps` allows,
-        // do not treat this entry as a warm hit that cancels tier 0
-        if opts.max_temps.is_some()
-            && let Ok(meta_bytes) = read_meta_bytes(&self.store.root, &self.key)
-            && let Some(cached) = decode_meta(&self.key, &meta_bytes)
-            && cached.wscode_sha256 == <[u8; 32]>::from(Sha256::digest(&bytes))
-            && Self::exceeds_temp_budget(cached.temps, opts)
-        {
-            return false;
+        if opts.max_temps.is_none() {
+            return true;
         }
-        true
+        let Ok(meta_bytes) = read_meta_bytes(&self.store.root, &self.key) else {
+            return false;
+        };
+        let Some(cached) = decode_meta(&self.key, &meta_bytes) else {
+            return false;
+        };
+        cached.wscode_sha256 == <[u8; 32]>::from(Sha256::digest(&bytes))
+            && !Self::exceeds_temp_budget(cached.temps, opts)
     }
 
     /// Loads a validated warm JIT `.wscode` image and its paired metadata for `input`, returning
@@ -1733,8 +1734,9 @@ mod tests {
     }
 
     #[test]
-    fn has_cached_image_requires_a_valid_native_wscode_artifact() {
-        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+    fn has_cached_image_requires_a_valid_image_and_proof_of_budget_fit() {
+        use std::num::NonZeroU64;
+        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, types::GenerationLimit};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1795,6 +1797,21 @@ mod tests {
                 assert!(!used.hit);
                 let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
                 assert!(key2.has_cached_image(CompileOptions::default()));
+
+                let budgeted = CompileOptions {
+                    max_temps: Some(GenerationLimit::Automatic(
+                        NonZeroU64::new(package.temps().max(1) as u64).unwrap(),
+                    )),
+                    ..CompileOptions::default()
+                };
+                assert!(key2.has_cached_image(budgeted));
+                let meta_path = root.join(format!("cache/v1/meta/{}.wsmeta", key2.key));
+                std::fs::remove_file(&meta_path).unwrap();
+                assert!(!key2.has_cached_image(budgeted), "metadata is missing");
+                assert!(key2.has_cached_image(CompileOptions::default()));
+
+                std::fs::write(&meta_path, b"corrupt metadata").unwrap();
+                assert!(!key2.has_cached_image(budgeted), "metadata is corrupt");
                 Ok(())
             },
         )
