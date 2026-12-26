@@ -1176,6 +1176,61 @@ Inv == x # 2 /\ x # 4
 }
 
 #[test]
+fn dfid_counts_all_copies_of_a_failing_pruned_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("PrunedCopies.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE PrunedCopies ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \/ (\E k \in (IF x = 0 THEN {1, 2} ELSE {1}) : x' = 2)
+Keep == x # 2
+Inv == x # 2
+====",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in ["interp", "jit", "rustc"] {
+        let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 3);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv");
+        assert_eq!(v["stats"]["generated"], 4);
+        assert_eq!(v["stats"]["distinct"], 2);
+        assert_eq!(v["trace"][1]["pruned"], true);
+        assert_eq!(v["trace"][1]["vars"]["x"], 2);
+    }
+}
+
+#[test]
+fn dfid_recovers_the_ordered_traces_for_legacy_specs() {
+    let (out, v) = dfid(&["specs/regress/TraceOverflow.tla"], 10);
+    assert_eq!(out.status.code(), Some(255), "{v}");
+    assert_eq!(v["error"]["kind"], "next_evaluation");
+    assert_eq!(v["error"]["action"], "Div");
+    assert_eq!(v["stats"]["generated"], 13);
+    assert_eq!(v["stats"]["distinct"], 4);
+    let xs = |v: &Value| {
+        steps(v)
+            .into_iter()
+            .map(|(_, vars)| vars["x"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(xs(&v), [0, 1, 2]);
+
+    let (out, v) = dfid(&["specs/regress/TracePruned.tla"], 3);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Inv");
+    assert_eq!(xs(&v), [0, 2, 4]);
+    assert_eq!(v["trace"][2]["pruned"], true);
+}
+
+#[test]
 fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
     let dir = tempfile::tempdir().unwrap();
 

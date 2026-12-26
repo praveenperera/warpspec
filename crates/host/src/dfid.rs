@@ -175,6 +175,7 @@ impl<St: Copy> GenSink<St> for Collect<St> {
 
 const INCOMPLETE: &str = "incomplete depth-first action vector";
 const UNPLACED: &str = "the model cannot place every pruned successor in TLC's action order";
+const PRINTS: &str = "the interrupted expansion cannot reproduce prints in TLC's action order";
 
 /// The invariant and its classification travel together, including on call-stack replay
 #[derive(Clone, Copy, Debug)]
@@ -314,6 +315,11 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
     if crate::generated::writes_registers::<P>() {
         return Err(Failure::Unsettled("the expansion writes TLC registers"));
     }
+    // search may have skipped a printing branch or run one past a failed check
+    // and a muted walk cannot repair either effect
+    if P::meta().runtime.is_some_and(|r| r.prints) {
+        return Err(Failure::Unsettled(PRINTS));
+    }
     let was = crate::rt::mute(crate::rt::Mute::All);
     crate::rt::set_thread_level(None);
     crate::rt::set_level(level);
@@ -374,13 +380,12 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
     }
     let slots = trace::expansion_slots::<P>(s, level);
     crate::rt::set_thread_level(Some(level));
-    from_slots::<P>(sink, slots.ok_or(Failure::Unsettled(INCOMPLETE))?, built)
+    from_slots::<P>(sink, slots.ok_or(Failure::Unsettled(INCOMPLETE))?)
 }
 
-/// Older runners expose separate lists, not one ordered walk. Their overflow
-/// event counts as one generated copy. Never balance that prefix against a
-/// later action's failed pruned checks
-fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>, named: u64) -> Result<Expansion<P::St>, Failure<P::St>> {
+/// Split traces identify kept copies but neither count pruned copies nor
+/// say whether the search counted a failed build
+fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>) -> Result<Expansion<P::St>, Failure<P::St>> {
     let incomplete = Failure::Unsettled(INCOMPLETE);
     let id = |slot| action::<P>(slot).ok_or(Failure::Unsettled(INCOMPLETE));
     let failed = match slots.overflow {
@@ -410,12 +415,11 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>, name
                 only.generated = sink.gen_all;
             }
         }
-        Some(Interruption::Build) if failed.is_some() => {
-            // a legacy stand-in reports kept builds before Missing and counts
-            // the failed build. Without it an extra copy could be a passing prune
-            let kept = prefix.len() as u64;
-            let exact = sink.gen_all == kept || (named != 0 && named == kept && sink.gen_all == kept + 1);
-            if !exact && failed.is_some_and(|(at, _)| at != 0) {
+        Some(Interruption::Build) => {
+            let Some((at, _)) = failed else { return Err(incomplete) };
+            // the failed action contributes nothing, but even one extra copy
+            // could be a passing prune from an earlier action
+            if at != 0 && sink.gen_all != prefix.len() as u64 {
                 return Err(Failure::Unsettled(UNPLACED));
             }
         }
@@ -425,23 +429,14 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>, name
             if first != code || sink.gen_all != prefix.len() as u64 + 1 {
                 return Err(Failure::Unsettled(UNPLACED));
             }
-            if failed.is_some_and(|(action, _)| action <= at) {
-                row.failed = failed.map(|(_, f)| f);
-                return Ok(row);
+            // a failed build discards the whole action. Otherwise the first
+            // pruned callback proves neither multiplicity nor the skipped tail
+            if failed.is_none_or(|(action, _)| action > at) {
+                return Err(Failure::Unsettled(match PrunedCheck::from_code(code) {
+                    Some(PrunedCheck::Invariant { .. }) => UNPLACED,
+                    _ => INCOMPLETE,
+                }));
             }
-            // skipping a property needs the rest of the walk, which split traces cannot recover
-            let Some(PrunedCheck::Invariant { code, .. }) = PrunedCheck::from_code(code) else {
-                return Err(incomplete);
-            };
-            // only the non-family stand-in emits kept builds before returning
-            // Missing. Without that evidence a single slot can hide a pruned tail
-            if named == 0 || named != prefix.len() as u64 || slots.kept.len() != prefix.len()
-                || slots.pruned.len() != 1
-                || P::meta().tlc_action_ids.get(slot as usize + 1) == Some(&at)
-            {
-                return Err(Failure::Unsettled(UNPLACED));
-            }
-            row.action(at, 1)?.members.push(Member::Pruned(code));
         }
         _ => return Err(incomplete),
     }
@@ -563,8 +558,8 @@ impl<P: Spec> Search<P> {
         }
         let Some(failed) = row.failed else { return Ok(None) };
         classify_trap(failed.fault.trap_reason())?;
-        // a post-generation check cut the walk short before the vector was known
-        if failed.stage.is_pruning()
+        // a TLC error needs the complete vector, an encoding stop gives no verdict
+        if (failed.stage.is_pruning() && !failed.fault.is_non_tlc_stop())
             || matches!(failed.site, Some(warpspec_abi::GENERATED_SITE | warpspec_abi::INCOMPLETE_SITE))
             || (P::meta().view && failed.site.is_none())
         {
@@ -745,14 +740,20 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: impl FnOnce() -> Value
 
 // the tests run the fixtures model/gen holds, which only a non-sweep build in the repository lists
 #[cfg(all(test, warpspec_repo_models))]
+#[path = "."]
 mod tests {
     use std::collections::HashSet;
 
     use super::*;
     use crate::generated::{ewd998_n3, german_control, lm_c6, pc_r2, trace_deadlock, trace_diehard, trace_hanoi, trace_mcdieharder, trace_overflow, trace_pruned, trace_pruned_init, trace_twoinv, voting};
 
-    use crate::generated::{Narrow, OrderedBuild, SpecMeta};
+    use crate::generated::{CpuDfid, InitReplay, LiveMeta, ModelCode, Narrow, OrderedBuild, Registry, SpecMeta};
+    use crate::rt::RuntimeMeta;
     use warpspec_abi::{INV_EVAL_ERROR, INV_OVERFLOW, StopReason, TrapReason};
+
+    crate::models! {
+        ordered_div => "../tests/fixtures/ordered/ordered_div.rs",
+    }
 
     /// A generated search returns at its first callback failure. Its ordered walk
     /// can still reach the rest of the slot and the other slots of the same action
@@ -769,16 +770,44 @@ mod tests {
         static BUILDS: std::cell::RefCell<Vec<(u32, Event)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    struct Script;
+    struct Script<const PRINTING: bool = false>;
 
-    impl Spec for Script {
+    impl<const PRINTING: bool> Spec for Script<PRINTING> {
         type St = [u64; 2];
         type Fp = u64;
         const W: usize = 2;
 
         fn meta() -> &'static SpecMeta {
-            // six slots per action, one initial state and one invariant
-            trace_hanoi::Params::meta()
+            const META: SpecMeta = SpecMeta {
+                name: "script",
+                code: ModelCode::Generated(b"script"),
+                check_deadlock: true,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &["Inv"],
+                inv_one_code: false,
+                dense_key_bits: 0,
+                var_names: &["x"],
+                slot_names: &["A", "A", "B", "B", "C"],
+                tlc_action_ids: &[0, 0, 1, 1, 2],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[0]),
+                pruned_checks: true,
+                live: LiveMeta {
+                    on: false, state_atoms: 0, step_atoms: 0, atom_names: &[], fair: &[],
+                    init: &[], action: &[], checks: &[], tableau: None, solutions: &[], safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            static PRINTING_META: SpecMeta = SpecMeta {
+                runtime: Some(RuntimeMeta { prints: true, one_worker: false, recovery: None, start: || {} }),
+                ..META
+            };
+            if PRINTING { &PRINTING_META } else { &META }
         }
         fn init() -> &'static [Self::St] { &[[0, 0]] }
         fn load(w: &[u64]) -> Self::St { [w[0], w[1]] }
@@ -868,10 +897,51 @@ mod tests {
     const PROPERTY: u32 = warpspec_abi::PRUNED_PROPERTY | 1;
 
     #[test]
+    fn interrupted_printing_search_cannot_use_a_muted_walk() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        for first in [Pruned(PROPERTY), Pruned(1), Kept(1), BOOM] {
+            BUILDS.with_borrow_mut(|row| *row = vec![(0, first), (2, Kept(0))]);
+            let mut search = Search::<Script<true>>::new(false, 2, true);
+            assert!(matches!(search.run(), Err(Failure::Unsettled(PRINTS))));
+        }
+        BUILDS.with_borrow_mut(|row| *row = vec![(0, Kept(0))]);
+        let v = run::<Script<true>>(false, 2, false, true).unwrap();
+        assert_eq!(v["generated_all"], 2);
+        assert_eq!(v["distinct"], 2);
+    }
+
+    #[test]
+    fn constraint_encoding_stops_are_not_tlc_errors() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        for stage in [Stage::Constraint, Stage::ActionConstraint] {
+            for fault in [Fault::Overflow, Fault::Trap(TrapReason::Capacity)] {
+                let limit = Event::Fault(fault, stage, warpspec_abi::NO_SITE);
+                for first in [Kept(1), Pruned(1)] {
+                    let stop = counted(&[(0, first), (1, limit)], 3, 1, 1);
+                    assert_eq!(stop.cause, Cause::Overflow);
+                    assert_eq!(stop.fault, Some(Failed { fault, stage, site: None }));
+                }
+                let replay = counted(&[(0, Kept(RAISED)), (2, limit)], 3, 3, 2);
+                assert_eq!(replay.cause, Cause::Overflow);
+                assert_eq!(replay.fault, Some(Failed { fault, stage, site: None }));
+            }
+            for (fault, site) in [
+                (Fault::Module, 0),
+                (Fault::Overflow, warpspec_abi::INCOMPLETE_SITE),
+                (Fault::Overflow, warpspec_abi::GENERATED_SITE),
+            ] {
+                BUILDS.with_borrow_mut(|row| *row = vec![(0, Event::Fault(fault, stage, site))]);
+                let mut search = Search::<Script>::new(false, 2, true);
+                assert!(matches!(search.run(), Err(Failure::Unsettled(INCOMPLETE))));
+            }
+        }
+    }
+
+    #[test]
     fn skipped_pruned_property_keeps_new_and_seen_edges() {
         let _runtime = crate::rt::test_support::runtime_alone();
         // the second iteration must follow the already seen edge from Init
-        BUILDS.with_borrow_mut(|row| *row = vec![(0, Pruned(PROPERTY)), (6, Kept(0))]);
+        BUILDS.with_borrow_mut(|row| *row = vec![(0, Pruned(PROPERTY)), (2, Kept(0))]);
         let v = run::<Script>(false, 3, false, true).unwrap();
         assert_eq!(v["generated_all"], 7);
         assert_eq!(v["generated_in_model"], 4);
@@ -889,9 +959,9 @@ mod tests {
     #[test]
     fn skipped_pruned_property_does_not_hide_a_later_failure() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let stop = counted(&[(0, Pruned(PROPERTY)), (6, Kept(1))], 2, 3, 2);
+        let stop = counted(&[(0, Pruned(PROPERTY)), (2, Kept(1))], 2, 3, 2);
         assert_eq!(code(&stop), 1);
-        let stop = counted(&[(0, Pruned(PROPERTY)), (6, BOOM)], 2, 2, 1);
+        let stop = counted(&[(0, Pruned(PROPERTY)), (2, BOOM)], 2, 2, 1);
         assert_eq!(stop.fault.unwrap().fault, Fault::Assert);
     }
 
@@ -901,9 +971,52 @@ mod tests {
             out: Vec::new(), gen_all: 1, interruption: Some(Interruption::Pruned(PROPERTY)),
         };
         let slots = ExpansionSlots {
-            kept: vec![(6, [2, 0])], pruned: vec![(0, PROPERTY)], overflow: None,
+            kept: vec![(2, [2, 0])], pruned: vec![(0, PROPERTY)], overflow: None,
         };
-        assert!(matches!(from_slots::<Script>(&prefix, slots, 0), Err(Failure::Unsettled(INCOMPLETE))));
+        assert!(matches!(from_slots::<Script>(&prefix, slots), Err(Failure::Unsettled(INCOMPLETE))));
+    }
+
+    #[test]
+    fn a_passing_prune_is_not_a_counted_failed_build() {
+        let mut prefix = Collect::new();
+        prefix.generated();
+        prefix.emit(&[1, 0]);
+        prefix.generated();
+        prefix.overflow();
+        let slots = || ExpansionSlots {
+            kept: vec![(0, [1, 0])],
+            pruned: vec![],
+            overflow: Some(OverflowAction::Slot { slot: 2, fault: Fault::Assert, stage: Stage::Next, site: Some(0) }),
+        };
+        assert!(matches!(from_slots::<Script>(&prefix, slots()), Err(Failure::Unsettled(UNPLACED))));
+
+        // with no unplaced copy, the earlier action is complete
+        prefix.gen_all = 1;
+        let row = from_slots::<Script>(&prefix, slots()).unwrap();
+        assert_eq!(row.complete.len(), 1);
+        assert_eq!(row.complete[0].generated, 1);
+        assert_eq!(row.failed.unwrap().fault, Fault::Assert);
+    }
+
+    #[test]
+    fn one_pruned_callback_does_not_prove_one_copy() {
+        let mut prefix = Collect::new();
+        prefix.generated();
+        prefix.emit(&[1, 0]);
+        prefix.generated();
+        prefix.pruned(1);
+        let slots = ExpansionSlots {
+            kept: vec![(0, [1, 0])], pruned: vec![(4, 1)], overflow: None,
+        };
+        assert!(matches!(from_slots::<Script>(&prefix, slots), Err(Failure::Unsettled(UNPLACED))));
+
+        // the ordered event supplies both copies even though search stopped at the first
+        let mut row = Expansion::new();
+        row.push(0, 1, BuildOutcome::Kept, &[1, 0]).unwrap();
+        row.push(2, 2, BuildOutcome::Pruned { code: 1 }, &[2, 0]).unwrap();
+        let mut search = Search::<Script>::new(false, 2, true);
+        assert!(matches!(search.pass(&row, None), Ok(Some(Encounter::Checked(Check { code: 1, .. }, None)))));
+        assert_eq!((search.tot.gen_all, search.tot.gen_in), (3, 1));
     }
 
     #[test]
@@ -915,7 +1028,7 @@ mod tests {
                 assert_eq!(stop.cause, Cause::Overflow);
                 assert_eq!(stop.fault, Some(Failed { fault: Fault::Assert, stage: Stage::Next, site: Some(0) }));
             }
-            let stop = counted(&[(0, first), (6, BOOM)], 2, 2, if matches!(first, Kept(_)) { 2 } else { 1 });
+            let stop = counted(&[(0, first), (2, BOOM)], 2, 2, if matches!(first, Kept(_)) { 2 } else { 1 });
             assert_eq!(code(&stop), 1);
         }
         let stop = counted(&[(0, Pruned(1)), (1, Kept(0)), (1, Pruned(0))], 2, 4, 1);
@@ -935,29 +1048,29 @@ mod tests {
                 vec![(0, Kept(1)), (1, cut)],
                 vec![(0, Pruned(1)), (0, cut)],
                 vec![(0, cut), (1, Kept(1))],
-                vec![(0, Kept(RAISED)), (6, cut)],
+                vec![(0, Kept(RAISED)), (2, cut)],
             ] {
                 let stop = scripted(&events, 3).downcast::<crate::HostStop>().unwrap();
                 assert_eq!(stop.reason, StopReason::Unsettled);
             }
-            assert_eq!(code(&counted(&[(0, Kept(1)), (6, cut)], 3, 2, 2)), 1);
+            assert_eq!(code(&counted(&[(0, Kept(1)), (2, cut)], 3, 2, 2)), 1);
         }
     }
 
     #[test]
     fn only_complete_actions_count_on_the_first_pass_and_replay() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let stop = counted(&[(0, Pruned(0)), (0, Kept(1)), (6, BOOM), (12, Pruned(1))], 2, 3, 2);
+        let stop = counted(&[(0, Pruned(0)), (0, Kept(1)), (2, BOOM), (4, Pruned(1))], 2, 3, 2);
         assert_eq!(code(&stop), 1);
         for (depth, generated) in [(2, 2), (3, 3)] {
-            let stop = counted(&[(0, Kept(0)), (6, Kept(1)), (7, BOOM)], depth, generated, 2);
+            let stop = counted(&[(0, Kept(0)), (2, Kept(1)), (3, BOOM)], depth, generated, 2);
             assert_eq!(stop.fault.unwrap().fault, Fault::Assert);
         }
-        let stop = counted(&[(0, Kept(RAISED)), (6, Pruned(1)), (7, BOOM)], 3, 3, 2);
+        let stop = counted(&[(0, Kept(RAISED)), (2, Pruned(1)), (3, BOOM)], 3, 3, 2);
         assert!(matches!(stop.replay, Some((RAISED, ReplaySeen::Raised { check: ReplayCheck::Next, .. }))));
         let stop = counted(&[(0, Kept(RAISED)), (0, Kept(1))], 3, 5, 3);
         assert_eq!(stop.replay, Some((RAISED, ReplaySeen::Violated(ViolatedCheck::Invariant))));
-        let stop = counted(&[(0, Pruned(RAISED)), (0, Kept(1)), (6, BOOM)], 3, 5, 1);
+        let stop = counted(&[(0, Pruned(RAISED)), (0, Kept(1)), (2, BOOM)], 3, 5, 1);
         assert!(matches!(stop.replay, Some((RAISED, ReplaySeen::Raised { check: ReplayCheck::PrunedInvariant, .. }))));
     }
 
@@ -968,10 +1081,10 @@ mod tests {
         };
         let slots = ExpansionSlots {
             kept: vec![(0, [2, 1])],
-            pruned: vec![(12, 1)],
-            overflow: Some(OverflowAction::Slot { slot: 6, fault: Fault::Assert, stage: Stage::Next, site: Some(0) }),
+            pruned: vec![(4, 1)],
+            overflow: Some(OverflowAction::Slot { slot: 2, fault: Fault::Assert, stage: Stage::Next, site: Some(0) }),
         };
-        assert!(matches!(from_slots::<Script>(&prefix, slots, 1), Err(Failure::Unsettled(UNPLACED))));
+        assert!(matches!(from_slots::<Script>(&prefix, slots), Err(Failure::Unsettled(UNPLACED))));
     }
 
     #[test]
@@ -980,7 +1093,7 @@ mod tests {
         for (trap, reason) in [(TrapReason::Unsupported, StopReason::Unsupported), (TrapReason::SetCharge, StopReason::Unsettled)] {
             let code = INV_OVERFLOW | trap.to_inv_bits() | 1;
             for event in [Event::Fault(Fault::Trap(trap), Stage::Next, warpspec_abi::NO_SITE), Kept(code), Pruned(code)] {
-                for events in [vec![(0, event)], vec![(0, Kept(RAISED)), (6, event)]] {
+                for events in [vec![(0, event)], vec![(0, Kept(RAISED)), (2, event)]] {
                     let stop = scripted(&events, 3).downcast::<crate::HostStop>().unwrap();
                     assert_eq!(stop.reason, reason);
                     assert_eq!(stop.message, trap.description());
@@ -1098,13 +1211,18 @@ mod tests {
     #[test]
     fn overflow_ends_its_trace_at_the_state_and_names_the_action() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        // Div divides by zero from x = 2, two steps from Init
-        let stop = stopped::<trace_overflow::Params>(10);
+        // the old snapshot counts an extra copy without saying which action generated it
+        let mut legacy = Search::<trace_overflow::Params>::new(false, 10, true);
+        assert!(matches!(legacy.run(), Err(Failure::Unsettled(UNPLACED))));
+        let args = crate::bfs::test_support::args("ordered_div");
+        let stop = Models::with("ordered_div", CpuDfid { args: &args, max_depth: 10 })
+            .unwrap().unwrap_err().downcast::<Stopped>().unwrap();
         assert_eq!(stop.cause, Cause::Overflow);
+        assert_eq!(stop.summary.as_ref().unwrap()["generated_all"], 3);
         let r = stop.rendered().expect("a trace");
-        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));
-        assert_eq!(trace_states(&stop), vec![json!({"x": 0}), json!({"x": 1}), json!({"x": 2})]);
-        assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\n"), "{}", r.text);
+        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Up", "raised": "module", "site": 0, "stage": "next"}));
+        assert_eq!(trace_states(&stop), vec![json!({"x": 0}), json!({"x": 1})]);
+        assert!(r.text.starts_with("Error: Evaluating action Up failed computing a successor of state 2.\n"), "{}", r.text);
     }
 
     #[test]
@@ -1193,13 +1311,15 @@ mod tests {
     #[test]
     fn pruned_successors_fail_invariants_like_tlc() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        // TLC -dfid 10 on TracePruned stops on Inv at x = 4, a CONSTRAINT-pruned successor of
-        // 0 -> 2
-        type P = trace_pruned::Params;
+        // the old snapshot names the pruned slot but not its multiplicity
+        let mut legacy = Search::<trace_pruned::Params>::new(false, 10, false);
+        assert!(matches!(legacy.run(), Err(Failure::Unsettled(UNPLACED))));
+        type P = crate::search::test_support::pruned::Params;
         let stop = stopped::<P>(10);
         assert_eq!(stop.cause, Cause::Invariant { code: 1, failure: InvFailure::Violated("Inv") });
+        assert_eq!(stop.summary.as_ref().unwrap()["generated_all"], 3);
         let xs: Vec<Value> = trace_states(&stop).iter().map(|s| s["x"].clone()).collect();
-        assert_eq!(xs, vec![json!(0), json!(2), json!(4)]);
+        assert_eq!(xs, vec![json!(0), json!(2)]);
 
         // and on PrunedStartInv at the pruned initial state x = 3
         type Q = trace_pruned_init::Params;
