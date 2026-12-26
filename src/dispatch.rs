@@ -471,6 +471,15 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     // the interpreter's probe keeps to no budget either
                     race.give_up();
                 }
+                // The startup machine owns checks with no state variables, including Init
+                // errors and finalizers. A CPU compiler choice only selects a state-space engine.
+                if ready.is_stateless()
+                    && !matches!(r.backend, Backend::Gpu { .. })
+                    && plan.needs_compiled().is_none()
+                {
+                    race.give_up();
+                    return interpret(ready, &plan, None, &mut output);
+                }
                 // the TLC protocol needs the run's own events, not just a compiled verdict
                 if !matches!(r.mode, Mode::Continue)
                     && output.tlc.is_some()

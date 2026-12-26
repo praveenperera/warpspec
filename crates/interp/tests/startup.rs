@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use warpspec_interp::{
     CompileRequest, CompileTarget, EffectGrant, InitStep, Limits, Options, PossibleRegisters,
-    Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict, check, startup,
+    Postconditions, Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict, check, startup,
 };
 
 fn model(body: &str, z: &str, binding: &str) -> Result<Report, Stop> {
@@ -565,6 +565,29 @@ fn an_instantiated_local_definition_prints_once() {
     ] {
         let r = passed(body, z, "K = 0");
         assert_eq!(r.prints.into_values().concat(), prints, "{body}");
+    }
+}
+
+#[test]
+fn no_actions_leave_configured_postconditions_unchecked() {
+    let spec = r#"---- MODULE M ----
+EXTENDS Integers, TLC
+EmptyInit == TLCGet("level") < 0
+Bad == TLCGet("distinct") = 0 /\ Print("post", FALSE)
+====
+"#;
+    for (cfg, expected) in [
+        ("INIT EmptyInit", Postconditions::None),
+        ("INIT EmptyInit\nPOSTCONDITION Bad", Postconditions::NotRun),
+    ] {
+        let r = on_workers(spec, cfg, 1).unwrap();
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (0, 0, 0)
+        );
+        assert!(r.trace.is_none() && r.prints.values().is_empty());
+        assert_eq!(r.finalized.unwrap().postconditions, expected);
     }
 }
 
