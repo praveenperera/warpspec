@@ -40,18 +40,19 @@ use std::time::Instant;
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
-use crate::Totals;
+use crate::{HostStop, Totals};
 use crate::check_order::{
     Beside, DfidInitStop, PrunedCheck, REPLAY_OVERFLOW, ReplayCheck, ReplaySeen, ViolatedCheck,
     check_pre_init_eval, deadlock_on_expansion, overflow_beats_invariant, walk_init_dfid,
 };
-use crate::generated::{Cause, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, parse_inv_failure, summary};
+use crate::generated::{Cause, Failed, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, parse_inv_failure, summary};
 use crate::trace::{self, ExpansionSlots, FpMap, FpSet, Target};
 
 /// Map a fingerprint to its discovery number for the standalone driver
 type Marks<K> = FpMap<K, usize>;
 
 use warpspec_abi::dfid::Traversal;
+use warpspec_abi::{TrapClass, TrapReason, decode_inv_code};
 
 /// Translate ordered row evidence into discoveries for the shared traversal
 pub(crate) struct Iterations {
@@ -202,8 +203,8 @@ enum Failure<St> {
     Deadlock(Vec<St>),
     /// Expanding the path's last state left the state encoding or raised an error
     Encoding(Vec<St>),
-    /// Init stopped after checking earlier initial states (a CONSTRAINT or VIEW error)
-    InitStop(Report),
+    /// A host stop without a search answer
+    Stop(Report),
     /// The search cannot tell which failure TLC meets first expanding the path's last state
     Unsettled(&'static str),
 }
@@ -267,8 +268,8 @@ enum Boundary {
 enum Order {
     /// It is TLC's, with what TLC's replay met where it raised an error
     Stands(Option<ReplaySeen>),
-    /// An error computing a later successor of the same action is TLC's, as TLC computes all
-    /// of an action's successors before it checks any
+    /// A later build blocks the check: TLC computes all of an action's successors before
+    /// checking any of them, and a trap may leave that computation incomplete
     NextFirst,
     /// Which of the two TLC meets first is unknown, for the reason given
     Unknown(&'static str),
@@ -281,8 +282,8 @@ enum NextAfter {
     Nothing,
     /// The first left warpspec's encoding, which TLC computes, and none follows
     Limit,
-    /// The first is an error TLC raises too, computing a successor in this slot
-    Raised { slot: u32 },
+    /// The first is a raised error or a non-encoding trap computing a successor in this slot
+    BlocksAction { slot: u32, trapped: bool },
     /// It is unknown, for the reason given
     Unknown(&'static str),
 }
@@ -401,10 +402,14 @@ impl<P: Spec> Expansion<'_, P> {
             return limit;
         }
         match self.slots().map(|x| x.overflow) {
-            Some(Some(OverflowAction::Slot { slot, fault, .. })) => match Raised::of(Some(fault)) {
-                Some(_) => NextAfter::Raised { slot },
-                None => limit,
-            },
+            Some(Some(OverflowAction::Slot { slot, fault, .. })) => {
+                let trapped = fault.trap_reason().is_some_and(|trap| !trap.is_encoding_limit());
+                if trapped || Raised::of(Some(fault)).is_some() {
+                    NextAfter::BlocksAction { slot, trapped }
+                } else {
+                    limit
+                }
+            }
             _ => NextAfter::Unknown(UNNAMED),
         }
     }
@@ -424,7 +429,8 @@ impl<P: Spec> Expansion<'_, P> {
         match self.next_after(met) {
             NextAfter::Nothing | NextAfter::Limit => Order::Stands(None),
             NextAfter::Unknown(why) => Order::Unknown(why),
-            NextAfter::Raised { slot: e } => match self.slot(met) {
+            NextAfter::BlocksAction { slot: e, trapped } => match self.slot(met) {
+                None if trapped => Order::NextFirst,
                 None => Order::Unknown(UNNAMED),
                 Some(f) if f == e => Order::NextFirst,
                 Some(f) if !P::meta().tlc_action_ids.is_empty() => {
@@ -434,6 +440,7 @@ impl<P: Spec> Expansion<'_, P> {
                     let names = P::meta().slot_names;
                     match (names.get(f as usize), names.get(e as usize)) {
                         (Some(a), Some(b)) if a != b => Order::Stands(None),
+                        _ if trapped => Order::NextFirst,
                         _ => Order::Unknown(SAME_NAME),
                     }
                 }
@@ -459,7 +466,9 @@ impl<P: Spec> Expansion<'_, P> {
         match self.slots().map(|x| x.overflow) {
             Some(Some(OverflowAction::Slot { fault, .. })) => match Raised::of(Some(fault)) {
                 Some(raised) => ReplaySeen::Raised { check: ReplayCheck::Next, kind: Some(raised.kind()), name: None, state: None },
-                None => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+                None => ReplaySeen::Unknown(fault.trap_reason()
+                    .filter(|trap| !trap.is_encoding_limit())
+                    .map_or(REPLAY_OVERFLOW, TrapReason::description)),
             },
             _ => ReplaySeen::Unknown(UNNAMED),
         }
@@ -818,7 +827,7 @@ impl<P: Spec> Search<P> {
             match stop {
                 DfidInitStop::Invariant { code, state } => Failure::Invariant { code, states: vec![state], beside: Beside::No, replay: None },
                 DfidInitStop::PrunedInit { code, index } => Failure::PrunedInit(code, index),
-                DfidInitStop::InitStop(e) => Failure::InitStop(e),
+                DfidInitStop::InitStop(e) => Failure::Stop(e),
             }
         })?;
         self.tot.gen_in += gen_in;
@@ -849,7 +858,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, max_depth, deadlock);
     crate::rt::set_thread_level(Some(0));
-    let run = search.run().map_err(settled::<P>);
+    let run = search.run().map_err(|f| settled(f, |path| trace::behavior_fault::<P>(path, trace::PrunedChecks::Checked)));
     let secs = start.elapsed().as_secs_f64();
     // a stop on an error computing a successor reports what TLC had counted when it met it
     let (mut tot, widths) = match (&run, search.at_fault.take()) {
@@ -865,26 +874,35 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     };
     match run {
         Ok((complete, iterations)) => Ok(counted(complete, Some(iterations))),
-        Err(Failure::InitStop(e)) => Err(e),
+        Err(Failure::Stop(e)) => Err(e),
         // TLC counts the states its depth-first search found before the failure too
         Err(f) => Err(stop::<P>(f, trace, counted(false, None))),
     }
 }
 
-/// `f`, or the error TLC raises computing a successor before the one that failed the
-/// invariant: TLC's expansion stops at the first failure it meets, and an error TLC raises
-/// fails in every layout, where a value outside the encoding may fit a wider one
-fn settled<P: Spec>(f: Failure<P::St>) -> Failure<P::St> {
-    // the state whose expansion failed ends the path a pruned successor's failure gives, and
-    // comes before the kept successor that failed
-    let (states, from) = match &f {
-        Failure::Invariant { states, beside: Beside::Before, .. } => (states, states.len() - 1),
-        Failure::PrunedInvariant { states, beside: Beside::Before, .. } => (states, states.len()),
+/// Settle a build failure before returning an encoding stop or an invariant that it precedes.
+fn settled<St: Copy>(f: Failure<St>, built_fault: impl FnOnce(&[St]) -> Option<Failed>) -> Failure<St> {
+    let (path, beside) = match &f {
+        Failure::Encoding(states) => (&states[..], Beside::No),
+        Failure::Invariant { states, beside: Beside::Before, .. } => (&states[..states.len() - 1], Beside::Before),
+        Failure::PrunedInvariant { states, beside: b @ (Beside::Before | Beside::Tied), .. } => (&states[..], *b),
         _ => return f,
     };
-    match trace::behavior_fault::<P>(&states[..from], trace::PrunedChecks::Checked) {
-        Some(failed) if overflow_beats_invariant(Some(failed.fault)) => Failure::Encoding(states[..from].to_vec()),
-        _ => f,
+    let fault = built_fault(path).map(|failed| failed.fault);
+    if let Some(stop) = fault.and_then(|fault| fault.trap_reason()).and_then(trap_stop) {
+        return Failure::Stop(stop.into());
+    }
+    if beside == Beside::Before && overflow_beats_invariant(fault) {
+        return Failure::Encoding(path.to_vec());
+    }
+    f
+}
+
+fn trap_stop(trap: TrapReason) -> Option<HostStop> {
+    match trap.class() {
+        TrapClass::Unsupported => Some(HostStop::unsupported(trap.description())),
+        TrapClass::Unsettled => Some(HostStop::unsettled(trap.description())),
+        TrapClass::Encoding => None,
     }
 }
 
@@ -904,21 +922,11 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     let mut beside = Beside::No;
     let mut replay = None;
     let invariant = |code: u32| -> Result<(Cause, Target)> {
-        if let Some(decoded) = warpspec_abi::decode_inv_code(code)
-            && let Some(trap) = decoded.trap
-        {
-            match trap.class() {
-                warpspec_abi::TrapClass::Unsupported => {
-                    return Err(crate::HostStop::unsupported(trap.description()).into());
-                }
-                warpspec_abi::TrapClass::Unsettled => {
-                    return Err(crate::HostStop::unsettled(trap.description()).into());
-                }
-                warpspec_abi::TrapClass::Encoding => {}
-            }
+        let failure = parse_inv_failure::<P>(code)?;
+        if let Some(stop) = decode_inv_code(code).and_then(|decoded| decoded.trap).and_then(trap_stop) {
+            return Err(stop.into());
         }
-        parse_inv_failure::<P>(code)
-            .map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)))
+        Ok((Cause::Invariant { code, failure }, Target::Invariant(code)))
     };
     let (cause, target, states, end) = match f {
         Failure::Encoding(states) => (Cause::Overflow, Target::Overflow, states, End::Kept),
@@ -943,7 +951,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
             Ok((c, t)) => (c, t, Vec::new(), End::PrunedInit(j)),
             Err(e) => return e,
         },
-        Failure::InitStop(e) => return e,
+        Failure::Stop(e) => return e,
         Failure::Unsettled(why) => return crate::HostStop::unsettled(format!("{}: {why}", warpspec_abi::UNSETTLED_DFID_ORDER)).into(),
     };
     let inv = match cause {
@@ -1086,6 +1094,77 @@ mod tests {
     /// The states of a rendered trace's JSON, decoded into the model's states
     fn trace_states(stop: &Stopped) -> Vec<Value> {
         stop.rendered().expect("a trace").json["trace"].as_array().expect("trace steps").iter().map(|s| s["vars"].clone()).collect()
+    }
+
+    #[test]
+    fn standalone_classifies_invariant_and_next_traps() {
+        use crate::generated::Fault;
+        use warpspec_abi::{FaultCause, INV_OVERFLOW, StopReason};
+
+        let _runtime = crate::rt::test_support::runtime_alone();
+        type P = trace_diehard::Params;
+        for (trap, reason) in [
+            (TrapReason::Unsupported, Some(StopReason::Unsupported)),
+            (TrapReason::SetCharge, Some(StopReason::Unsettled)),
+            (TrapReason::Capacity, None),
+        ] {
+            let code = INV_OVERFLOW | trap.to_inv_bits() | 1;
+            let init = P::init()[0];
+            let invariant = Failure::Invariant { code, states: vec![init], beside: Beside::No, replay: None };
+            let fault = FaultCause::Trap(trap).to_base_code();
+            let next = settled(Failure::Encoding(vec![init]), |_| {
+                Some(Failed { fault: Fault::from_code(fault).unwrap(), site: None, stage: Stage::Next })
+            });
+
+            for (failure, cause) in [
+                (invariant, Cause::Invariant { code, failure: InvFailure::Overflow("TypeOK") }),
+                (next, Cause::Overflow),
+            ] {
+                let error = stop::<P>(failure, false, json!({}));
+                if let Some(reason) = reason {
+                    let stop = error.downcast::<HostStop>().expect("a typed host stop");
+                    assert_eq!(stop.reason, reason);
+                    assert_eq!(stop.message, trap.description());
+                } else {
+                    let stop = error.downcast::<Stopped>().expect("an encoding stop");
+                    assert_eq!(stop.cause, cause);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_trap_blocks_checks_in_its_own_action() {
+        use crate::generated::Fault;
+
+        type P = trace_diehard::Params;
+        let state = P::init()[0];
+        for (slot, trap, blocks) in [
+            (0, TrapReason::Unsupported, true),
+            (0, TrapReason::SetCharge, true),
+            (0, TrapReason::Capacity, false),
+            (1, TrapReason::Unsupported, false),
+        ] {
+            let mut expansion = Expansion::<P> {
+                s: &state,
+                level: 1,
+                out: &[state],
+                pruned: &[],
+                next_at: Some(1),
+                overflows: 1,
+                slots: Some(Some(ExpansionSlots {
+                    kept: vec![(0, state)],
+                    pruned: vec![],
+                    overflow: Some(OverflowAction::Slot { slot, fault: Fault::Trap(trap), site: None, stage: Stage::Next }),
+                })),
+                replay_end: Boundary::Complete,
+            };
+            assert!(match expansion.order(Met::Kept(0)) {
+                Order::NextFirst => blocks,
+                Order::Stands(_) => !blocks,
+                Order::Unknown(_) => false,
+            }, "{slot}: {trap:?}");
+        }
     }
 
     #[test]

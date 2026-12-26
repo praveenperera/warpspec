@@ -41,7 +41,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, WrapErr, bail};
 use serde_json::{Value, json};
 use warpspec_abi::check_order::PrunedCheck;
-use warpspec_abi::MULT_MAX;
+use warpspec_abi::{FaultCause, FaultKind, MULT_MAX, decode_inv_code};
 
 use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, SpecMeta, WithModel, parse_inv_failure_meta, rt_begin, writes_registers};
 use crate::trace;
@@ -278,7 +278,7 @@ type CheckInitialFn = fn(
     bool,
     &'static [(&'static str, u32)],
     &mut [u64],
-) -> Result<Option<crate::check_order::InitialConformFail>>;
+) -> Option<crate::check_order::InitialConformFail>;
 type EvalActionPropsFn = fn(&[u64], &[u64], &mut [u64]) -> Option<crate::check_order::ActionFail>;
 
 /// Model callbacks erased from `P: Spec` so the conformance engine compiles once across all widths
@@ -359,7 +359,13 @@ impl Checks {
     fn pruned(&self, meta: &'static SpecMeta, code: u32, properties: &[(&str, u32)]) -> Result<()> {
         let incomplete = match PrunedCheck::from_code(code) {
             Some(PrunedCheck::Invariant { code, fatal }) => {
-                parse_inv_failure_meta(meta, code).is_err() || (self.invariants && fatal)
+                match parse_inv_failure_meta(meta, code) {
+                    Ok(failure) if self.invariants && fatal => {
+                        return CheckFail::invariant(failure, code).map(|_| ());
+                    }
+                    Ok(_) => false,
+                    Err(_) => true,
+                }
             }
             Some(PrunedCheck::Property { index, error }) => {
                 !properties.is_empty() && (index >= properties.len() || error.is_some())
@@ -415,11 +421,18 @@ fn merge_failures(dst: &mut Vec<(FalsePredicate, String)>, src: &[(FalsePredicat
 }
 
 impl CheckFail {
-    fn invariant(failure: InvFailure) -> Result<Self> {
+    fn invariant(failure: InvFailure, code: u32) -> Result<Self> {
         match failure {
             InvFailure::Violated(name) => Ok(Self { kind: FalsePredicate::Invariant, name: name.into() }),
             InvFailure::EvalError(name) => bail!(MatchStop::Incomplete(format!("could not evaluate invariant {name}"))),
-            InvFailure::Overflow(name) => bail!(MatchStop::Incomplete(format!("encoding overflow checking invariant {name}"))),
+            InvFailure::Overflow(name) => {
+                if let Some(trap) = decode_inv_code(code).and_then(|decoded| decoded.trap)
+                    && !trap.is_encoding_limit()
+                {
+                    bail!(MatchStop::Incomplete(format!("invariant {name} stopped: {}", trap.description())));
+                }
+                bail!(MatchStop::Incomplete(format!("encoding overflow checking invariant {name}")));
+            }
         }
     }
 }
@@ -577,7 +590,16 @@ impl Engine<'_> {
                     BuildOutcome::Kept => edges.push((slot, state.into())),
                     BuildOutcome::Pruned { code: 0 } => {}
                     BuildOutcome::Pruned { code } => self.checks.pruned(meta, code, self.checks.action)?,
-                    BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
+                    BuildOutcome::Failed { fault, .. } => {
+                        let action = slot_name(meta, slot);
+                        let message = match FaultKind::from_code(fault).map(FaultKind::cause) {
+                            Some(FaultCause::Trap(trap)) if !trap.is_encoding_limit() => format!("successor of {action} stopped: {}", trap.description()),
+                            Some(cause) if cause.is_encoding_limit() => format!("encoding overflow computing a successor of {action}"),
+                            _ => format!("could not evaluate every successor of {action}"),
+                        };
+                        bail!(MatchStop::Incomplete(message));
+                    }
+                    BuildOutcome::Fork => {
                         bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name(meta, slot))));
                     }
                 }
@@ -627,14 +649,14 @@ impl Engine<'_> {
             self.checks.state_atoms,
             self.checks.init,
             state_bits,
-        )? {
+        ) {
             let (kind, name) = match fail {
                 crate::check_order::InitialConformFail::TemporalAtom(a)
                 | crate::check_order::InitialConformFail::PropertyError(a) => {
                     bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property(self.ops.meta, self.checks.init, a))))
                 }
-                crate::check_order::InitialConformFail::Invariant(f) => {
-                    return CheckFail::invariant(f).map(Some);
+                crate::check_order::InitialConformFail::Invariant(code) => {
+                    return CheckFail::invariant(parse_inv_failure_meta(self.ops.meta, code)?, code).map(Some);
                 }
                 crate::check_order::InitialConformFail::Property(p) => (FalsePredicate::Initial, p.to_string()),
             };
@@ -651,7 +673,7 @@ impl Engine<'_> {
             at_level(parent_level);
             let code = (self.ops.invariants_hold)(to);
             if code != 0 {
-                return CheckFail::invariant(parse_inv_failure_meta(self.ops.meta, code)?).map(Some);
+                return CheckFail::invariant(parse_inv_failure_meta(self.ops.meta, code)?, code).map(Some);
             }
         }
         if !self.checks.action.is_empty() {
