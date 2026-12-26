@@ -4,8 +4,9 @@
 //! module and absent built-in shadow path alongside its `.wscode`/`.wsmeta` key. A subsequent
 //! warm run verifies those files with plain reads and SHA-256 checks before invoking
 //! `warpspec-syntax` or `warpspec-interp`, runs the cached JIT model on the main thread, and
-//! publishes the result directly when the search passes cleanly. Any miss, modified file, shadow
-//! module, violation, error, or stop falls through seamlessly to full interpreter startup.
+//! publishes the result directly when the search passes cleanly. Pure capacity stops return
+//! directly with the same capacity report as a cold run, while any miss, modified file, shadow
+//! module, violation, error, or other stop falls through seamlessly to full interpreter startup.
 
 use std::{
     collections::BTreeMap,
@@ -44,9 +45,9 @@ pub(super) enum WarmRun {
 }
 
 /// Attempts to answer `r` directly from a verified pre-startup warm JIT entry without running
-/// `warpspec-syntax` or `warpspec-interp`. Returns `WarmRun::Fallthrough(output)` with `output`
-/// untouched whenever the check is ineligible, misses the warm cache, or does not finish with a
-/// clean `Verdict::Passed`
+/// `warpspec-syntax` or `warpspec-interp`. Publishes clean `Verdict::Passed` results and pure
+/// capacity stops directly, returning `WarmRun::Fallthrough(output)` with `output` untouched
+/// whenever the check is ineligible, misses the warm cache, or stops for any other reason
 pub(super) fn try_run(
     r: &Request,
     plan: &Plan,
