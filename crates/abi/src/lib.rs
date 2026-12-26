@@ -287,9 +287,7 @@ mod tests {
                 decode_pruned_code(PRUNED_PROPERTY | INV_OVERFLOW | reason.to_inv_bits() | 2),
                 Some(DecodedPrunedCode::Property {
                     index: 1,
-                    eval_error: false,
-                    overflow: true,
-                    trap: Some(reason),
+                    error: Some(FaultCause::Trap(reason)),
                 })
             );
             // trap bits are valid only beside INV_OVERFLOW without INV_EVAL_ERROR
@@ -351,9 +349,7 @@ mod tests {
             decode_pruned_code(PRUNED_PROPERTY | INV_EVAL_ERROR | 4),
             Some(DecodedPrunedCode::Property {
                 index: 3,
-                eval_error: true,
-                overflow: false,
-                trap: None,
+                error: Some(FaultCause::EvalError),
             })
         );
         assert_eq!(
@@ -364,6 +360,54 @@ mod tests {
                 trap: None,
             }))
         );
+    }
+
+    #[test]
+    fn pruned_property_faults_keep_the_index_and_reject_misplaced_details() {
+        use check_order::PrunedCheck;
+        for raw in [1, PRUNED_PROPERTY_INDEX_MASK] {
+            let base = PRUNED_PROPERTY | raw;
+            for cause in [
+                FaultCause::EvalError,
+                FaultCause::AssertFalse,
+                FaultCause::ModuleError,
+                FaultCause::UndefinedIdent,
+                FaultCause::UnknownError,
+                FaultCause::EncodingLimit,
+            ]
+            .into_iter()
+            .chain(TrapReason::ALL.map(FaultCause::Trap))
+            {
+                let code = cause.check_code(base);
+                assert_eq!(code & PRUNED_PROPERTY_INDEX_MASK, raw);
+                assert_eq!(code & (PRUNED_TRUNCATED | (1 << 31)), 0);
+                assert_eq!(decode_inv_code(code), None);
+                assert_eq!(
+                    PrunedCheck::from_code(code),
+                    Some(PrunedCheck::Property {
+                        index: (raw - 1) as usize,
+                        error: Some(cause),
+                    })
+                );
+                assert_eq!(
+                    PrunedCheck::from_code(code & !PRUNED_PROPERTY_INDEX_MASK),
+                    None
+                );
+                assert_eq!(PrunedCheck::from_code(code | PRUNED_TRUNCATED), None);
+                assert_eq!(PrunedCheck::from_code(code | (1 << 31)), None);
+                if cause.raised().is_some() {
+                    assert_eq!(cause.check_code(raw), INV_EVAL_ERROR | raw);
+                }
+            }
+        }
+        for id in 1..=15 {
+            let detail = id << INV_TRAP_SHIFT;
+            let code = PRUNED_PROPERTY | INV_EVAL_ERROR | detail | 1;
+            assert_eq!(decode_pruned_code(code).is_some(), (9..=11).contains(&id));
+            assert_eq!(decode_pruned_code(code | INV_OVERFLOW), None);
+            assert_eq!(decode_pruned_code(code & !INV_EVAL_ERROR), None);
+            assert_eq!(decode_inv_code(code & !PRUNED_PROPERTY), None);
+        }
     }
 
     #[test]
@@ -538,9 +582,7 @@ mod tests {
             custom.decode_pruned((1 << 20) | (1 << 21) | 3),
             Some(DecodedPrunedCode::Property {
                 index: 2,
-                eval_error: true,
-                overflow: false,
-                trap: None,
+                error: Some(FaultCause::EvalError),
             })
         );
         assert_eq!(

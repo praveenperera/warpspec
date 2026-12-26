@@ -136,20 +136,21 @@ fn pruned_state_checks_lower_for_the_gpu() {
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both
-    assert!(matches!(
-        gpu_module("pruned_seq_prop"),
-        Err(DeclineReason::DeviceLiveness(ChecksRefusal::PrunedLiveness))
-    ));
-    for (d, backend) in [(Dialect::Msl, "Metal"), (Dialect::Cuda, "CUDA")] {
-        let b = warpspec_lir::lower_module(module("pruned_seq_prop"), "pruned_seq_prop", d)
-            .expect_err(backend);
-        assert_eq!(b.kind, Kind::PrunedChecks);
-        assert!(
-            b.reason
-                .contains(&format!("the {backend} liveness pass does not check them")),
-            "{b}"
-        );
-        assert!(b.hint.contains("--skip-liveness"), "{b}");
+    for name in ["pruned_module", "pruned_seq_prop"] {
+        assert!(matches!(
+            gpu_module(name),
+            Err(DeclineReason::DeviceLiveness(ChecksRefusal::PrunedLiveness))
+        ));
+        for (d, backend) in [(Dialect::Msl, "Metal"), (Dialect::Cuda, "CUDA")] {
+            let b = warpspec_lir::lower_module(module(name), name, d).expect_err(backend);
+            assert_eq!(b.kind, Kind::PrunedChecks);
+            assert!(
+                b.reason
+                    .contains(&format!("the {backend} liveness pass does not check them")),
+                "{b}"
+            );
+            assert!(b.hint.contains("--skip-liveness"), "{b}");
+        }
     }
 }
 

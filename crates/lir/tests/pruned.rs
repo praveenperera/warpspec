@@ -4,8 +4,8 @@
 #[path = "support/pipeline_fixtures.rs"]
 pub mod fixtures;
 
-use warpspec_abi::BuildOutcome;
-use warpspec_abi::check_order::{PrunedCheck, PrunedRaise};
+use warpspec_abi::check_order::PrunedCheck;
+use warpspec_abi::{BuildOutcome, FaultCause};
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 
@@ -98,6 +98,27 @@ fn decode(name: &str, path: &[u32], k: u32, i: usize) -> Vec<VisitOp> {
 }
 
 #[test]
+fn pruned_module_error_keeps_the_second_property_index() {
+    let m = model("pruned_module");
+    let zero = Value::Array(vec![Value::int(Int::U64, 0)]);
+    let mut args = [zero.clone(), Value::int(Int::U32, 0), zero];
+    let code = Interp::new(&m)
+        .unwrap()
+        .call("pruned", &mut args, None)
+        .unwrap()
+        .bits()
+        .unwrap();
+    assert_eq!(
+        PrunedCheck::parse(u32::try_from(code).unwrap()),
+        PrunedCheck::Property {
+            index: 1,
+            error: Some(FaultCause::ModuleError),
+        }
+    );
+    assert_eq!(decode("pruned_module", &[], 0, 0), [VisitOp::Int(1)]);
+}
+
+#[test]
 fn pruned_property_distinguishes_assert_from_evaluation_error() {
     let m = model("pruned_checks_order");
     let it = Interp::new(&m).unwrap();
@@ -109,7 +130,7 @@ fn pruned_property_distinguishes_assert_from_evaluation_error() {
         PrunedCheck::parse(u32::try_from(code).unwrap()),
         PrunedCheck::Property {
             index: 0,
-            error: Some(PrunedRaise::Assert),
+            error: Some(FaultCause::AssertFalse),
         }
     );
     assert_eq!(decode("pruned_checks_order", &[], 1, 0), [VisitOp::Int(1)]);

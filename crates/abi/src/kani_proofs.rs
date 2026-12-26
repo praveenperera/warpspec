@@ -355,8 +355,8 @@ fn visit_counts() {
 
 // decode the four wire flag positions and 4-bit trap field independently of the implementation masks
 fn check_pruned_code(code: u32) {
-    use crate::check_order::{PrunedCheck, PrunedRaise, is_fatal_invariant, is_violation};
-    use crate::fault::TrapReason;
+    use crate::check_order::{PrunedCheck, is_fatal_invariant, is_violation};
+    use crate::fault::{FaultCause, TrapReason};
     use crate::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, PrunedCodes};
 
     let number = code & 0x807f_ffff;
@@ -373,7 +373,7 @@ fn check_pruned_code(code: u32) {
         is_violation(code)
             == (!truncated && !property && trap_id == 0 && number != 0 && flags == 0)
     );
-    let valid_trap = if trap_id == 0 {
+    let detail = if trap_id == 0 || (property && flags == 2 && (9..=11).contains(&trap_id)) {
         Some(None)
     } else if flags == 1 {
         TrapReason::from_code(trap_id).map(Some)
@@ -384,29 +384,28 @@ fn check_pruned_code(code: u32) {
         assert!(inv.is_none());
         assert!(decoded == Some(DecodedPrunedCode::Truncated));
         assert!(check == Some(PrunedCheck::Truncated));
-    } else if truncated || number == 0 || valid_trap.is_none() {
+    } else if truncated || number == 0 || (property && code >> 31 != 0) || detail.is_none() {
         assert!(inv.is_none() && decoded.is_none() && check.is_none());
     } else {
-        let trap = valid_trap.unwrap();
+        let trap = detail.unwrap();
         let index = (number - 1) as usize;
         if property {
-            let error = match flags {
-                0 => None,
-                1 => Some(PrunedRaise::Overflow(trap)),
-                2 => Some(PrunedRaise::Eval),
-                3 => Some(PrunedRaise::Assert),
+            let error = match (flags, trap_id) {
+                (0, 0) => None,
+                (1, 0) => Some(FaultCause::EncodingLimit),
+                (1, _) => Some(FaultCause::Trap(trap.unwrap())),
+                (2, 0) => Some(FaultCause::EvalError),
+                (2, 9) => Some(FaultCause::ModuleError),
+                (2, 10) => Some(FaultCause::UndefinedIdent),
+                (2, 11) => Some(FaultCause::UnknownError),
+                (3, 0) => Some(FaultCause::AssertFalse),
                 _ => unreachable!(),
             };
             assert!(inv.is_none());
-            assert!(
-                decoded
-                    == Some(DecodedPrunedCode::Property {
-                        index,
-                        eval_error: flags >= 2,
-                        overflow: flags % 2 == 1,
-                        trap,
-                    })
-            );
+            assert!(decoded == Some(DecodedPrunedCode::Property { index, error }));
+            if let Some(cause) = error {
+                assert!(cause.check_code((1 << 28) | number) == code);
+            }
             assert!(check == Some(PrunedCheck::Property { index, error }));
         } else {
             let kind = match flags {
@@ -460,6 +459,9 @@ fn pruned_payload() {
     kani::cover!(code == PROP | OVER | 1);
     kani::cover!(code == PROP | OVER | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == PROP | EVAL | 1);
+    kani::cover!(code == PROP | EVAL | (9 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == PROP | EVAL | (10 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == PROP | EVAL | (11 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == PROP | EVAL | OVER | 1);
 }
 

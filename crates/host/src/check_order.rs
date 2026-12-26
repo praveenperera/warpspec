@@ -16,7 +16,7 @@ use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 pub use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, ErrorLatch, InitPropCheck, InitStep, InvariantScan,
-    KeepCallStack, ParentStep, PrunedCheck, PrunedRaise, ReplayCheck, SuccStep,
+    KeepCallStack, ParentStep, PrunedCheck, ReplayCheck, SuccStep,
     ViolatedCheck, check_init_props, is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
@@ -103,17 +103,6 @@ impl PrunedSafety for PrunedCheck {
             }),
             Self::Property { .. } => None,
         }
-    }
-}
-
-/// The host's fault for how a pruned check raised
-#[inline(always)]
-pub(crate) const fn pruned_fault(raise: PrunedRaise) -> Fault {
-    match raise {
-        PrunedRaise::Eval => Fault::Eval,
-        PrunedRaise::Assert => Fault::Assert,
-        PrunedRaise::Overflow(None) => Fault::Overflow,
-        PrunedRaise::Overflow(Some(reason)) => Fault::Trap(reason),
     }
 }
 
@@ -239,7 +228,7 @@ impl ActionFail {
                 } else {
                     Self::Violated(index)
                 };
-                Some((fail, StepTo::Pruned { code, error: error.map(pruned_fault) }))
+                Some((fail, StepTo::Pruned { code, error: error.map(Fault::from) }))
             }
             PrunedCheck::Invariant { .. } | PrunedCheck::Truncated => None,
         }
@@ -2141,7 +2130,7 @@ where
                 };
                 match (replaying, error) {
                     (false, _) => {
-                        let error = error.map(pruned_fault);
+                        let error = error.map(Fault::from);
                         self.record_stop(OrderedStop::Action {
                             fail,
                             src_id: self.cur_id,
@@ -2149,14 +2138,9 @@ where
                             fault: error,
                         });
                     }
-                    // a pruned check's code tells a false Assert apart, but no standard module's
-                    // error from TLC's own
                     (true, Some(raise)) => self.end_replay(ReplayEnd::ActionProperty {
                         index,
-                        fault: match raise {
-                            PrunedRaise::Eval => None,
-                            PrunedRaise::Assert | PrunedRaise::Overflow(_) => Some(pruned_fault(raise)),
-                        },
+                        fault: Some(raise.into()),
                     }),
                     (true, None) => {
                         self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
@@ -2465,6 +2449,13 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_pruned_error_cannot_claim_a_core_error() {
+        use crate::search::row::{RowStop, pruned_failure};
+        let code = warpspec_abi::FaultCause::UnknownError.check_code(PRUNED_PROP | 1);
+        assert!(matches!(pruned_failure::<MockModel>(CheckMode::Bfs, code), RowStop::Refusal(_)));
+    }
+
+    #[test]
     fn init_order_interleaves_pruned_and_kept_and_respects_symmetry_candidates() {
         let _runtime = crate::rt::test_support::runtime_alone();
         // Place 0 is Pruned(0) failing InvB (code 2), which precedes Kept(0) at place 1.
@@ -2565,17 +2556,21 @@ mod tests {
             PrunedCheck::parse(PRUNED_TRUNC).to_safety(),
             Some(Safety { err: ERR_ENCODING, inv: 0 })
         );
-        assert_eq!(pruned_fault(PrunedRaise::Eval), Fault::Eval);
-        assert_eq!(pruned_fault(PrunedRaise::Assert), Fault::Assert);
-        assert_eq!(pruned_fault(PrunedRaise::Overflow(None)), Fault::Overflow);
-        assert_eq!(
-            pruned_fault(PrunedRaise::Overflow(Some(warpspec_abi::TrapReason::SetCharge))),
-            Fault::Trap(warpspec_abi::TrapReason::SetCharge)
-        );
-        let (fail, to) = ActionFail::pruned::<MockModel>(PRUNED_PROP | INV_EVAL | INV_OVF | 1)
-            .expect("a PROPERTY conjunct's failure");
-        assert_eq!(fail, ActionFail::Error(0));
-        assert!(matches!(to, StepTo::Pruned { error: Some(Fault::Assert), .. }));
+        use warpspec_abi::{FaultCause, TrapReason};
+        for (cause, fault) in [
+            (FaultCause::EvalError, Fault::Eval),
+            (FaultCause::AssertFalse, Fault::Assert),
+            (FaultCause::ModuleError, Fault::Module),
+            (FaultCause::UndefinedIdent, Fault::Undefined),
+            (FaultCause::UnknownError, Fault::Unknown),
+            (FaultCause::EncodingLimit, Fault::Overflow),
+            (FaultCause::Trap(TrapReason::SetCharge), Fault::Trap(TrapReason::SetCharge)),
+        ] {
+            let code = cause.check_code(PRUNED_PROP | 1);
+            let (fail, to) = ActionFail::pruned::<MockModel>(code).expect("a PROPERTY conjunct's failure");
+            assert_eq!(fail, ActionFail::Error(0));
+            assert!(matches!(to, StepTo::Pruned { error: Some(f), .. } if f == fault));
+        }
     }
 
     #[test]
