@@ -306,7 +306,6 @@ fn load_inner(
         },
         apart: Apart::new(),
         substitutions: HashSet::new(),
-        substituted_copies: HashSet::new(),
     };
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
@@ -421,7 +420,6 @@ fn load_inner(
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
-    loader.substituted_copies = scope.substituted_copies;
     loader.parsed = parsed;
     let mut program = loader.finish(&cfg, opts, mode, &fresh, &bindings)?;
     program.modules = checked
@@ -486,7 +484,6 @@ pub(super) struct LoadScope<'s> {
     /// Definitions an expansion makes for an instance's substitutions (`I!__sub_x`, and their
     /// copies in an enclosing instance)
     pub(super) substitutions: HashSet<String>,
-    pub(super) substituted_copies: HashSet<String>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -544,7 +541,6 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
     // the definitions an expansion copied from the instantiated modules, whose symbols are
     // resolved there already
     let mut copied: Vec<Range<usize>> = Vec::new();
-    let mut wrapped_actions = Vec::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
     for (instance_index, mut inst) in m.instances.clone().into_iter().enumerate() {
@@ -603,9 +599,6 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
-                if substitutes {
-                    wrapped_actions.push(start + subs..start + x.defs.len());
-                }
                 let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
                 if prefix.is_empty() {
                     let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
@@ -735,11 +728,6 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
         }
     }
     expand_let_instances(scope, &mut m);
-    for range in wrapped_actions {
-        scope
-            .substituted_copies
-            .extend(m.defs[range].iter().map(|d| d.name.clone()));
-    }
     out.push(m);
     Ok(())
 }

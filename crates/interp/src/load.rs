@@ -173,7 +173,6 @@ struct Loader<'a> {
     proof: bool,
     /// The definitions an INSTANCE expansion makes for its substitutions
     substitutions: HashSet<String>,
-    substituted_copies: HashSet<String>,
     standard: StandardScope,
     cfg_budget: Budget<'static>,
     interner: Interner,
@@ -246,7 +245,6 @@ impl<'a> Loader<'a> {
             references: References::default(),
             proof: false,
             substitutions: HashSet::new(),
-            substituted_copies: HashSet::new(),
             standard,
             interner,
             cfg_budget: Budget::outside_eval(integers),
@@ -1226,5 +1224,191 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_hir_records_substitution_boundary_references_across_instances_and_spec_close() {
+        use warpspec_sema::hir::{Entry, Expr, ExprKind, Reference};
+
+        fn collect_unchanged_calls(e: &Expr, out: &mut Vec<(Option<Reference>, usize)>) {
+            match &e.kind {
+                ExprKind::Unchanged(inner) => match &inner.kind {
+                    ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) => {
+                        out.push((inner.reference(), args.len()));
+                    }
+                    ExprKind::Local(_) => {
+                        out.push((inner.reference(), 0));
+                    }
+                    _ => collect_unchanged_calls(inner, out),
+                },
+                ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Tuple(xs) => {
+                    for x in xs {
+                        collect_unchanged_calls(x, out);
+                    }
+                }
+                ExprKind::Let(group, body) => {
+                    for d in &group.defs {
+                        collect_unchanged_calls(&d.body, out);
+                    }
+                    collect_unchanged_calls(body, out);
+                }
+                ExprKind::SquareAct(a, _) | ExprKind::AngleAct(a, _) | ExprKind::Label(a) => {
+                    collect_unchanged_calls(a, out);
+                }
+                ExprKind::If(c, t, f) => {
+                    collect_unchanged_calls(c, out);
+                    collect_unchanged_calls(t, out);
+                    collect_unchanged_calls(f, out);
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Module INSTANCE and nested INSTANCE: outside writes Substituted (including implicit
+        //    variable substitution `Plain == INSTANCE Leaf`), inside writes Direct, and a plain
+        //    root operator stays Direct
+        let leaf =
+            "---- MODULE Leaf ----\nVARIABLE v\nvars == <<v>>\nInnerStep == UNCHANGED vars\n====\n";
+        let mid = "---- MODULE Mid ----\nVARIABLE u\nInner == INSTANCE Leaf WITH v <- u\nMidStep == UNCHANGED Inner!vars\n====\n";
+        let root = "---- MODULE Root ----\nVARIABLES x, v\nOuter == INSTANCE Mid WITH u <- x\nPlain == INSTANCE Leaf\nLocalVars == <<x>>\nInit == x = 0 /\\ v = 0\nNext == UNCHANGED Outer!Inner!vars \\/ Outer!MidStep \\/ Outer!Inner!InnerStep \\/ UNCHANGED Plain!vars \\/ UNCHANGED LocalVars\n====\n";
+        let prog = load_case(
+            "hir_ref_nested",
+            &[("Leaf", leaf), ("Mid", mid), ("Root", root)],
+            "Root",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("loads nested instance");
+
+        fn find_op<'a>(p: &'a Program, name: &str) -> &'a warpspec_sema::hir::OpDef {
+            p.hir
+                .ops
+                .iter()
+                .find(|(_, op)| op.name == name)
+                .map(|(_, op)| op)
+                .unwrap_or_else(|| panic!("missing op {name}"))
+        }
+        let next_op = find_op(&prog, "Next");
+        let mut root_unchanged = Vec::new();
+        collect_unchanged_calls(&next_op.body, &mut root_unchanged);
+        assert_eq!(
+            root_unchanged,
+            vec![
+                (
+                    Some(Reference {
+                        entry: Entry::Substituted,
+                        synthetic_args: 0,
+                    }),
+                    0
+                ),
+                (
+                    Some(Reference {
+                        entry: Entry::Substituted,
+                        synthetic_args: 0,
+                    }),
+                    0
+                ),
+                (
+                    Some(Reference {
+                        entry: Entry::Direct,
+                        synthetic_args: 0,
+                    }),
+                    0
+                ),
+            ]
+        );
+        let mut mid_step = Vec::new();
+        collect_unchanged_calls(&find_op(&prog, "Outer!MidStep").body, &mut mid_step);
+        assert_eq!(
+            mid_step,
+            vec![(
+                Some(Reference {
+                    entry: Entry::Substituted,
+                    synthetic_args: 0,
+                }),
+                0
+            )]
+        );
+        let mut inner_step = Vec::new();
+        collect_unchanged_calls(
+            &find_op(&prog, "Outer!Inner!InnerStep").body,
+            &mut inner_step,
+        );
+        assert_eq!(
+            inner_step,
+            vec![(
+                Some(Reference {
+                    entry: Entry::Direct,
+                    synthetic_args: 0,
+                }),
+                0
+            )]
+        );
+
+        // 2. SPECIFICATION closing with unread LET INSTANCE defs pruned by spec_close:
+        //    Keep == UNCHANGED J!vars retains Entry::Substituted with synthetic_args == args.len()
+        //    while internal I!SpecD keeps Entry::Direct
+        let spec_leaf = "---- MODULE L ----\nVARIABLE v\nvars == <<v>>\nSpecD == v = 0 /\\ [][UNCHANGED vars]_v\n====\n";
+        let spec_main = "---- MODULE M ----\nVARIABLE x\nS_Pruned == LET J == INSTANCE L WITH v <- x\n                Extra == J!vars\n                Keep == UNCHANGED J!vars\n            IN x = 0 /\\ [][Keep]_x\n====\n";
+        let pruned_prog = load_case(
+            "hir_ref_spec_close_pruned",
+            &[("L", spec_leaf), ("M", spec_main)],
+            "M",
+            "SPECIFICATION S_Pruned\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("loads pruned spec_close");
+        let next_expr = pruned_prog.plan.next.as_ref().expect("next expression");
+        let mut found = Vec::new();
+        collect_unchanged_calls(next_expr, &mut found);
+        if let ExprKind::Call(op_id, _) = &next_expr.kind {
+            collect_unchanged_calls(&pruned_prog.hir.ops[*op_id].body, &mut found);
+        } else if let ExprKind::SquareAct(act, _) = &next_expr.kind
+            && let ExprKind::Call(op_id, _) = &act.kind
+        {
+            collect_unchanged_calls(&pruned_prog.hir.ops[*op_id].body, &mut found);
+        }
+        assert!(
+            !found.is_empty(),
+            "expected UNCHANGED reference in closed Keep: {next_expr:?}"
+        );
+        for (r, argc) in &found {
+            let r = r.expect("reference metadata present");
+            assert_eq!(r.entry, Entry::Substituted, "Keep must keep Substituted");
+            assert!(
+                r.is_written_nullary(*argc),
+                "synthetic_args must match args.len(): {r:?} vs {argc}"
+            );
+        }
+
+        // 3. Hygiene-renamed parameterized SPECIFICATION with internal UNCHANGED vars
+        let spec_internal = "---- MODULE M ----\nVARIABLE x\nWrap(a) == LET I == INSTANCE L WITH v <- a IN I!SpecD\nS == Wrap(x)\n====\n";
+        let internal_prog = load_case(
+            "hir_ref_spec_close_internal",
+            &[("L", spec_leaf), ("M", spec_internal)],
+            "M",
+            "SPECIFICATION S\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("loads internal spec_close");
+        let next_expr = internal_prog.plan.next.as_ref().expect("next expression");
+        let mut internal_found = Vec::new();
+        collect_unchanged_calls(next_expr, &mut internal_found);
+        if let ExprKind::SquareAct(act, _) = &next_expr.kind
+            && let ExprKind::Call(op_id, _) = &act.kind
+        {
+            collect_unchanged_calls(&internal_prog.hir.ops[*op_id].body, &mut internal_found);
+        } else if let ExprKind::Call(op_id, _) = &next_expr.kind {
+            collect_unchanged_calls(&internal_prog.hir.ops[*op_id].body, &mut internal_found);
+        }
+        assert!(
+            !internal_found.is_empty(),
+            "expected UNCHANGED reference in closed internal SpecD: {next_expr:?}"
+        );
+        for (r, argc) in &internal_found {
+            let r = r.expect("reference metadata present");
+            assert_eq!(r.entry, Entry::Direct, "internal SpecD must stay Direct");
+            assert!(
+                r.is_written_nullary(*argc),
+                "synthetic_args must match args.len(): {r:?} vs {argc}"
+            );
+        }
     }
 }

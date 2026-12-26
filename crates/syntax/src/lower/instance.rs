@@ -29,7 +29,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, Name, PathEl, Site};
+use super::{
+    Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, Name, Origin, PathEl, Site,
+};
 
 /// The definitions and assumptions an instance brings into the instantiating module
 #[derive(Debug)]
@@ -53,7 +55,9 @@ pub struct Expanded {
 
 struct Rewrite {
     prefix: String,
-    defs: HashSet<String>,
+    /// Each definition in the instantiated group mapped to whether it was already wrapped in a
+    /// `SubstInNode` before this expansion
+    defs: HashMap<String, bool>,
     subs: HashMap<String, String>,
     /// The operator constants substituted other than by themselves
     operators: HashSet<String>,
@@ -72,16 +76,21 @@ struct Rewrite {
 }
 
 impl Rewrite {
-    fn name(&self, n: &str, bound: &[String]) -> Option<String> {
-        if bound.iter().any(|b| b == n) {
+    fn name(&self, n: &Name, bound: &[String]) -> Option<(String, Origin)> {
+        if bound.iter().any(|b| b == n.as_str()) {
             return None;
         }
-        if let Some(s) = self.subs.get(n) {
-            return Some(s.clone());
+        if let Some(s) = self.subs.get(n.as_str()) {
+            return Some((s.clone(), n.origin()));
         }
-        if self.defs.contains(n) {
-            self.reads.borrow_mut().insert(n.to_owned());
-            return Some(format!("{}{n}", self.prefix));
+        if let Some(&was_wrapped) = self.defs.get(n.as_str()) {
+            self.reads.borrow_mut().insert(n.as_str().to_owned());
+            let origin = match n.origin() {
+                Origin::Internal => Origin::Internal,
+                Origin::Written if was_wrapped => Origin::Written,
+                Origin::Written => Origin::Internal,
+            };
+            return Some((format!("{}{}", self.prefix, n.as_str()), origin));
         }
         None
     }
@@ -152,23 +161,24 @@ impl Rewrite {
                     self.operator_use(n, bound);
                 }
                 // the copy is an occurrence of its own, apart from the one it copies
-                Ast::Ident(n.copied_as(self.name(n, bound).unwrap_or_else(|| n.to_string())))
+                let (text, origin) = self
+                    .name(n, bound)
+                    .unwrap_or_else(|| (n.to_string(), n.origin()));
+                Ast::Ident(n.copied_as_origin(text, origin))
             }
             Ast::Intrinsic(op, args) => Ast::Intrinsic(*op, self.all(args, bound)),
             Ast::Apply(n, args) => {
                 // `I!__sub_F` takes no arguments unless it is callable, so an applied F
                 // cannot become it otherwise
-                let renamed =
+                let (text, origin) =
                     if self.subs.contains_key(n.as_str()) && !self.callable.contains(n.as_str()) {
                         self.operator_use(n, bound);
-                        None
+                        (n.to_string(), n.origin())
                     } else {
                         self.name(n, bound)
+                            .unwrap_or_else(|| (n.to_string(), n.origin()))
                     };
-                Ast::Apply(
-                    n.copied_as(renamed.unwrap_or_else(|| n.to_string())),
-                    self.all(args, bound),
-                )
+                Ast::Apply(n.copied_as_origin(text, origin), self.all(args, bound))
             }
             Ast::Label(x) => Ast::Label(b(self.ast(x, bound))),
             Ast::Prime(x) => Ast::Prime(b(self.ast(x, bound))),
@@ -312,7 +322,7 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
             let ps: Vec<String> = (1..=arity).map(|i| format!("{x}!{i}")).collect();
             let args = ps
                 .iter()
-                .map(|p| Ast::Ident(Name::synthetic(p.as_str())))
+                .map(|p| Ast::Ident(Name::synthetic(p.as_str(), Origin::Written)))
                 .collect();
             Some((ps, Ast::Apply(g.as_synthetic(), args)))
         }
@@ -413,7 +423,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         prefix: prefix.clone(),
         defs: group
             .iter()
-            .flat_map(|m| m.defs.iter().map(|d| d.name.clone()))
+            .flat_map(|m| m.defs.iter().map(|d| (d.name.clone(), d.is_wrapped())))
             .collect(),
         subs,
         operators,

@@ -388,13 +388,9 @@ fn split_prop<'p>(
     }
     let prog = m.prog;
     let d = depth + 1;
-    let global = |n: &'p str| scope.enter(n, prog.action_source.substituted.contains(n));
-    let local = |ld: &'p warpspec_sema::hir::LetDef| {
-        scope.enter(
-            &ld.name,
-            ld.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
-        )
-    };
+    let global = |n: &'p str| scope.enter(n, prog.action_source.is_wrapped(n));
+    let local =
+        |ld: &'p warpspec_sema::hir::LetDef| scope.enter(&ld.name, ld.instance.is_wrapped());
     let loc_of = |x: &'p Expr| -> &str {
         prog.prop_locs
             .get(&x.id())

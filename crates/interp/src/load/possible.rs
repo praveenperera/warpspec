@@ -196,7 +196,10 @@ impl Loader<'_> {
             let pred = self.generated(n, id)?;
             let literal = self.names.name(&self.interner, n);
             let name = || Expr::new(ExprKind::Lit(Literal::Str(literal)));
-            let tracked = Expr::new(ExprKind::Call(track, vec![pred, name()]));
+            let tracked = Expr::with_reference(
+                ExprKind::Call(track, vec![pred, name()]),
+                warpspec_sema::hir::Reference::direct(),
+            );
             match entry.level {
                 Level::Constant | Level::State => constraints.state.tracking(tracked),
                 Level::Action => constraints.action.tracking(tracked),
@@ -219,7 +222,12 @@ impl Loader<'_> {
     /// root table entry is the definition `id`, evaluates
     fn generated(&self, n: &str, id: OpId) -> L<Expr> {
         let r = self.plan.lookup(LookupSite::Generated(n));
-        let call = |id: OpId| Expr::new(ExprKind::Call(id, Vec::new()));
+        let call = |id: OpId| {
+            Expr::with_reference(
+                ExprKind::Call(id, Vec::new()),
+                warpspec_sema::resolve::root_reference(self.defs[id.index()].is_wrapped()),
+            )
+        };
         Ok(match (r.source, r.meaning) {
             (Source::Body(_), Meaning::Value(c)) => {
                 Expr::new(ExprKind::Const(ConstId::from_index(c.index())))

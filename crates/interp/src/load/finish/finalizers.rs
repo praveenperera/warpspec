@@ -211,7 +211,6 @@ impl Scheduled<'_> {
                 .iter()
                 .flat_map(|m| m.constants.iter().cloned())
                 .collect(),
-            substituted: loader.substituted_copies,
             origins: loader
                 .modules
                 .iter()

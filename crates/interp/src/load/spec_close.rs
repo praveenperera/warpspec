@@ -183,7 +183,7 @@ impl ClosedPart<'_> {
         fn apply(a: &Ast, names: &HashSet<String>) -> Ast {
             match a {
                 Ast::Ident(n) if names.contains(n.as_str()) => {
-                    Ast::Apply(n.clone(), vec![Ast::Bool(true)])
+                    Ast::Apply(n.add_synthetic_args(1), vec![Ast::Bool(true)])
                 }
                 a => lower::map_children(a, &mut |c| apply(c, names)),
             }

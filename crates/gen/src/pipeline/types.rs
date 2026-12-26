@@ -1109,6 +1109,20 @@ pub fn feed_compiler_input(
         use warpspec_sema::hir::{ExprKind, Literal, PathEl};
         tag(sink, u8::from(e.named_as_variable));
         tag(sink, u8::from(e.let_private));
+        match e.reference() {
+            None => tag(sink, 0),
+            Some(r) => {
+                tag(sink, 1);
+                tag(
+                    sink,
+                    match r.entry {
+                        warpspec_sema::hir::Entry::Direct => 0,
+                        warpspec_sema::hir::Entry::Substituted => 1,
+                    },
+                );
+                num(sink, u64::from(r.synthetic_args));
+            }
+        }
         match &e.level_body {
             None => tag(sink, 0),
             Some(lb) => {

@@ -191,9 +191,7 @@ impl PassedOperators<'_, '_> {
     /// The name an operator parameter now has where `a` reads it as `name`
     fn renamed(&self, name: &lower::Name) -> lower::Name {
         match self.lexical(name, self.scope.len()) {
-            Some((_, ScopedName::Operator(now))) if *now != **name => {
-                lower::Name::new(now.as_str())
-            }
+            Some((_, ScopedName::Operator(now))) if *now != **name => name.copied_as(now.as_str()),
             _ => name.clone(),
         }
     }

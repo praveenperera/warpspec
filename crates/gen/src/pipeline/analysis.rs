@@ -37,8 +37,8 @@ use warpspec_value::canon::CanonValue;
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    FrozenVars, LazyForm, Origin, SetClass, ShapeFrames, Target, VarForms, computed, lists_tuples,
-    over_interval, set_form, target,
+    FrozenVars, LazyForm, Origin, SetClass, ShapeFrames, VarForms, computed, lists_tuples,
+    over_interval, set_form,
 };
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;

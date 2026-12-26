@@ -99,10 +99,7 @@ impl Loader<'_> {
 
     /// Whether the body of `d` is wrapped in an INSTANCE's substitutions
     pub(super) fn substitutes(&self, d: &Def) -> bool {
-        matches!(
-            d.instance,
-            lower::InstanceRole::SubstitutedCopy | lower::InstanceRole::LetPrivateSubstituted
-        ) || self.substituted_copies.contains(&d.name)
+        d.is_wrapped()
     }
 
     fn walk_spec<'b>(
@@ -855,8 +852,8 @@ impl Loader<'_> {
             }
             // nullary recursion has no changing arguments to terminate a split cycle
             Ast::Ident(n)
-                if !self.substituted_copies.contains(n.as_str())
-                    && let Some((_, d)) = self.site_def(n).map_err(refused_reference)?
+                if let Some((_, d)) = self.site_def(n).map_err(refused_reference)?
+                    && !d.is_wrapped()
                     && d.in_recursive
                     && d.params.is_empty() =>
             {

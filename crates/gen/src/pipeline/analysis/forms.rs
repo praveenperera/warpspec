@@ -10,8 +10,10 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use warpspec_sema::alias::{self, Host as AliasHost, Local, Target as AliasTarget};
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, LetDef, LetGroup, LocalSlot, OpId, PathEl, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, OpId, Ops,
+    PathEl, VarId,
 };
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node};
@@ -110,6 +112,8 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     /// definition of no arguments or an operator argument; none for an evaluated value or
     /// an operator
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)>;
+    /// What a local slot binds for variable-alias resolution
+    fn local(&self, slot: LocalSlot) -> Local<'a, Self>;
     /// What is known of the evaluated value `slot` names
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self>;
     /// The frames inside an update of the EXCEPT `e`, written in `at`, which names `@`
@@ -608,6 +612,28 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
         }
     }
 
+    fn local(&self, slot: LocalSlot) -> Local<'a, Self> {
+        let Some(at) = self.at(slot.depth) else {
+            return Local::Value;
+        };
+        let Some(node) = at.0.as_ref() else {
+            return Local::Value;
+        };
+        match &node.0 {
+            Layer::Let(g) => g
+                .defs
+                .get(slot.idx as usize)
+                .map_or(Local::Value, |d| Local::Let(d, at.clone())),
+            Layer::Arguments(args, caller) => args
+                .get(slot.idx as usize)
+                .map_or(Local::Value, |a| Local::Alias(a, caller.clone())),
+            Layer::Parameters(_) => Local::Argument,
+            Layer::Members(..) | Layer::Updated(..) | Layer::Constants | Layer::Values => {
+                Local::Value
+            }
+        }
+    }
+
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         match self.at(slot.depth).and_then(|s| s.0.as_deref()) {
             Some((Layer::Members(set, at), _)) => Origin::MemberOf(set, at.clone()),
@@ -630,60 +656,73 @@ enum Given {
     Part,
 }
 
-/// What an equation or membership assigns
-pub(crate) enum Target {
-    Variable(VarId),
-    /// What the caller gave a parameter, which the walk to it primed
-    Argument,
-    Nothing,
-    /// A chain of names too long to follow
-    Deep,
+struct FormsHost<'a, F> {
+    input: &'a CompilerInput<'a>,
+    _frames: std::marker::PhantomData<F>,
 }
 
-/// What an equation or membership with `lhs`, written in `frames`, on its left assigns:
-/// `init` where it stands in Init or under a prime, which name a variable without one. The
-/// analysis and the walk both read it here, so they agree on what an action assigns. A
-/// parameter with no prime on it is no target: a call that gives one a variable to assign
-/// names the variable itself. `slots` counts the values the step holds: an ENABLED's witness
-/// has one past the state's variables for each variable an instance primes apart
-pub(crate) fn target<'a, F: ShapeFrames<'a>>(
+impl<'a, F: ShapeFrames<'a>> AliasHost<'a> for FormsHost<'a, F> {
+    type Frames = F;
+    type Error = std::convert::Infallible;
+
+    fn ops(&self) -> &'a Ops {
+        &self.input.program.ops
+    }
+
+    fn max_depth(&self) -> u32 {
+        DEPTH
+    }
+
+    fn global(&self) -> Self::Frames {
+        F::global()
+    }
+
+    fn let_group(
+        &mut self,
+        frames: &Self::Frames,
+        _site: ExprId,
+        group: &'a LetGroup,
+    ) -> Self::Frames {
+        frames.let_group(group)
+    }
+
+    fn arguments(
+        &mut self,
+        callee: &Self::Frames,
+        _site: ExprId,
+        _arities: &[u32],
+        args: &'a [Expr],
+        caller: &Self::Frames,
+    ) -> Result<Self::Frames, Self::Error> {
+        Ok(callee.arguments(args, caller))
+    }
+
+    fn local(&self, frames: &Self::Frames, slot: LocalSlot) -> Local<'a, Self::Frames> {
+        frames.local(slot)
+    }
+
+    fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
+        Ok(kept(self.input, op))
+    }
+
+    fn is_apart(&self, _fresh: &FreshVar) -> bool {
+        false
+    }
+}
+
+fn scan_target<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     lhs: &'a Expr,
     init: bool,
-    slots: usize,
     frames: &F,
-) -> Target {
-    let argument = |now: bool| match now == init {
-        true => Target::Nothing,
-        false => Target::Argument,
+) -> AliasTarget<'a, F> {
+    let mut host = FormsHost {
+        input,
+        _frames: std::marker::PhantomData,
     };
-    let (mut e, mut init, mut frames) = (lhs, init, frames.clone());
-    for _ in 0..DEPTH {
-        match &e.kind {
-            ExprKind::Var(v) if init => return Target::Variable(*v),
-            ExprKind::Primed(v) if !init => return Target::Variable(*v),
-            ExprKind::Prime(x) if !init => (e, init) = (x, true),
-            ExprKind::Fresh(f) => match f.slot as usize {
-                slot if init && slot < slots => return Target::Variable(VarId::from_index(slot)),
-                _ => e = &f.sub,
-            },
-            ExprKind::Label(x) => e = x,
-            ExprKind::Let(g, body) => (e, frames) = (body, frames.let_group(g)),
-            ExprKind::Local(slot) => match frames.alias(*slot) {
-                Some((x, at)) => (e, frames) = (x, at),
-                None => return argument(init),
-            },
-            ExprKind::CallLocal(slot, args) if args.is_empty() => match frames.alias(*slot) {
-                Some((x, at)) => (e, frames) = (x, at),
-                None => return argument(init),
-            },
-            ExprKind::Call(op, args) if args.is_empty() && !input.program.ops[*op].rec_fn => {
-                (e, frames) = (&input.program.ops[*op].body, F::global());
-            }
-            _ => return Target::Nothing,
-        }
+    match alias::target(&mut host, lhs, init, frames.clone()) {
+        Ok(t) => t,
     }
-    Target::Deep
 }
 
 struct Scan<'a> {
@@ -826,14 +865,13 @@ impl<'a> Scan<'a> {
     }
 
     fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
-        let vars = self.changed.len();
-        let v = match target(self.input, lhs, self.init, vars, scope) {
-            Target::Variable(v) => v,
-            Target::Argument | Target::Deep => {
+        let v = match scan_target(self.input, lhs, self.init, scope) {
+            AliasTarget::Variable(v) => v,
+            AliasTarget::Argument | AliasTarget::Unresolved(_) => {
                 self.indirect = true;
                 return;
             }
-            Target::Nothing => return,
+            AliasTarget::Apart(..) | AliasTarget::NotAVariable => return,
         };
         let same = matches!((given, &x.kind), (Given::Value, ExprKind::Var(w)) if *w == v);
         if !self.init && !same {
@@ -888,14 +926,13 @@ impl<'a> Scan<'a> {
                 }
             }
             ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) => {
-                let vars = self.changed.len();
                 for a in args {
-                    match target(self.input, a, self.init, vars, scope) {
-                        Target::Variable(v) => self.escaped[v.index()] = true,
-                        Target::Argument | Target::Deep => self.indirect = true,
-                        Target::Nothing => {}
+                    match scan_target(self.input, a, self.init, scope) {
+                        AliasTarget::Variable(v) => self.escaped[v.index()] = true,
+                        AliasTarget::Argument | AliasTarget::Unresolved(_) => self.indirect = true,
+                        AliasTarget::Apart(..) | AliasTarget::NotAVariable => {}
                     }
-                    if let Target::Variable(v) = target(self.input, a, true, vars, scope) {
+                    if let AliasTarget::Variable(v) = scan_target(self.input, a, true, scope) {
                         self.named.push(v);
                     }
                 }

@@ -12,8 +12,8 @@
 //! assigns the variable `e` names through them, and `UNCHANGED v` keeps it
 
 use super::{
-    Ast, Bound, Def, Expanded, Instance, Module, Name, children, constant_arity, map_children,
-    operator_substitute, rename,
+    Ast, Bound, Def, Expanded, Instance, Module, Name, Origin, children, constant_arity,
+    map_children, operator_substitute, rename,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -277,10 +277,11 @@ pub fn parameterize(inst: &Instance, group: &[Module], x: Expanded) -> Result<Ex
 fn thread(a: &Ast, ps: &[String], arity: &HashMap<String, usize>) -> Ast {
     let args = |rest: Vec<Ast>| -> Vec<Ast> {
         ps.iter()
-            .map(|p| Ast::Ident(Name::synthetic(p.as_str())))
+            .map(|p| Ast::Ident(Name::synthetic(p.as_str(), Origin::Written)))
             .chain(rest)
             .collect()
     };
+    let added = u32::try_from(ps.len()).expect("more than u32::MAX instance parameters");
     match a {
         // an operator passed as an argument takes the parameters bound in: `LAMBDA a : n(ps, a)`,
         // whose names hold a `!`, so they capture nothing
@@ -289,19 +290,21 @@ fn thread(a: &Ast, ps: &[String], arity: &HashMap<String, usize>) -> Ast {
                 .map(|i| format!("{n}!/{i}"))
                 .collect();
             let call = Ast::Apply(
-                n.as_synthetic(),
+                n.as_synthetic().add_synthetic_args(added),
                 args(
                     fresh
                         .iter()
-                        .map(|f| Ast::Ident(Name::synthetic(f.as_str())))
+                        .map(|f| Ast::Ident(Name::synthetic(f.as_str(), Origin::Written)))
                         .collect(),
                 ),
             );
             Ast::Lambda(fresh, Box::new(call))
         }
-        Ast::Ident(n) if arity.contains_key(n.as_str()) => Ast::Apply(n.clone(), args(vec![])),
+        Ast::Ident(n) if arity.contains_key(n.as_str()) => {
+            Ast::Apply(n.add_synthetic_args(added), args(vec![]))
+        }
         Ast::Apply(n, xs) if arity.contains_key(n.as_str()) => Ast::Apply(
-            n.clone(),
+            n.add_synthetic_args(added),
             args(xs.iter().map(|x| thread(x, ps, arity)).collect()),
         ),
         _ => map_children(a, &mut |x| thread(x, ps, arity)),

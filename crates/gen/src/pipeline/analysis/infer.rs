@@ -9,9 +9,10 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use warpspec_sema::alias::{self, Host as AliasHost, Local, Order, Part, Target as AliasTarget};
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, Lambda, LetDef, LetGroup, Literal, LocalSlot, OpId,
-    PathEl, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, Lambda, LetDef, LetGroup, Literal,
+    LocalSlot, OpId, Ops, PathEl, VarId,
 };
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node};
@@ -2415,86 +2416,100 @@ impl<'a> Infer<'a, '_> {
     }
 
     /// The variable an equation or membership with `lhs` on its left assigns
-    fn target(&mut self, lhs: &'a Expr, cx: Cx, depth: u32) -> Option<VarId> {
-        if depth > 16 {
-            return None;
-        }
-        match &lhs.kind {
-            ExprKind::Var(v) if cx.init => Some(*v),
-            ExprKind::Primed(v) if !cx.init => Some(*v),
-            ExprKind::Prime(x) if !cx.init => self.target(x, Cx { init: true, ..cx }, depth + 1),
-            ExprKind::Label(x) => self.target(x, cx, depth + 1),
-            ExprKind::Fresh(f) => self.target(&f.sub, cx, depth + 1),
-            ExprKind::Let(g, body) => {
-                let env = self.let_frame(g, cx.env, BinderSite::Let(lhs.id()));
-                self.target(body, Cx { env, ..cx }, depth + 1)
-            }
-            ExprKind::Local(slot) => match self.lookup(cx.env, *slot)? {
-                (Slot::Lazy(scoped), _) => self.target(
-                    scoped.expr,
-                    Cx {
-                        env: scoped.env,
-                        ..cx
-                    },
-                    depth + 1,
-                ),
-                (Slot::Let(d), at) if d.params.is_empty() => {
-                    self.target(&d.body, Cx { env: at, ..cx }, depth + 1)
-                }
-                (Slot::Let(_) | Slot::Shape(_) | Slot::Op(_), _) => None,
-            },
-            ExprKind::Call(op, args) if args.is_empty() => {
-                let body = &self.input.program.ops[*op].body;
-                self.target(body, Cx { env: ROOT, ..cx }, depth + 1)
-            }
-            _ => None,
+    fn target(&mut self, lhs: &'a Expr, cx: Cx, _depth: u32) -> Option<VarId> {
+        let mut host = InferHost(self);
+        let Ok(found) = alias::target(&mut host, lhs, cx.init, cx.env);
+        match found {
+            AliasTarget::Variable(v) => Some(v),
+            AliasTarget::Apart(..)
+            | AliasTarget::Argument
+            | AliasTarget::NotAVariable
+            | AliasTarget::Unresolved(_) => None,
         }
     }
 
-    fn unchanged(&mut self, x: &'a Expr, cx: Cx, depth: u32) -> ShapeId {
-        if depth > 16 {
+    fn unchanged(&mut self, x: &'a Expr, cx: Cx, _depth: u32) -> ShapeId {
+        let mut parts = Vec::new();
+        let mut host = InferHost(self);
+        if alias::unchanged_parts(&mut host, x, cx.env, Order::Next, &mut parts).is_err() {
             return cx.next;
         }
-        if let ExprKind::Tuple(xs) = &x.kind {
-            return xs.iter().fold(cx.next, |next, x| {
-                self.unchanged(x, Cx { next, ..cx }, depth + 1)
-            });
-        }
-        let scoped = match &x.kind {
-            ExprKind::Label(y) => return self.unchanged(y, cx, depth + 1),
-            ExprKind::Fresh(f) => return self.unchanged(&f.sub, cx, depth + 1),
-            ExprKind::Var(v) => {
-                let held = self.var(cx.now, *v);
-                return match self.var(cx.next, *v) == Shapes::BOTTOM {
-                    true => self.set_var(cx.next, *v, held),
-                    false => cx.next,
-                };
+        let mut next = cx.next;
+        for part in parts {
+            if let Part::Variable(v) = part
+                && self.var(next, v) == Shapes::BOTTOM
+            {
+                let held = self.var(cx.now, v);
+                next = self.set_var(next, v, held);
             }
-            ExprKind::Call(op, args) if args.is_empty() => Some(Scoped {
-                expr: &self.input.program.ops[*op].body,
-                env: ROOT,
-            }),
-            ExprKind::Local(slot) => match self.lookup(cx.env, *slot) {
-                Some((Slot::Lazy(inner), _)) => Some(inner),
-                Some((Slot::Let(d), at)) if d.params.is_empty() => Some(Scoped {
-                    expr: &d.body,
-                    env: at,
-                }),
-                _ => None,
-            },
-            _ => None,
-        };
-        match scoped {
-            Some(inner) => self.unchanged(
-                inner.expr,
-                Cx {
-                    env: inner.env,
-                    ..cx
-                },
-                depth + 1,
-            ),
-            None => cx.next,
         }
+        next
+    }
+}
+
+struct InferHost<'i, 'a, 'c>(&'i mut Infer<'a, 'c>);
+
+impl<'a> AliasHost<'a> for InferHost<'_, 'a, '_> {
+    type Frames = EnvId;
+    type Error = std::convert::Infallible;
+
+    fn ops(&self) -> &'a Ops {
+        &self.0.input.program.ops
+    }
+
+    fn max_depth(&self) -> u32 {
+        32
+    }
+
+    fn global(&self) -> Self::Frames {
+        ROOT
+    }
+
+    fn let_group(
+        &mut self,
+        frames: &Self::Frames,
+        site: ExprId,
+        group: &'a LetGroup,
+    ) -> Self::Frames {
+        self.0.let_frame(group, *frames, BinderSite::Let(site))
+    }
+
+    fn arguments(
+        &mut self,
+        callee: &Self::Frames,
+        site: ExprId,
+        _arities: &[u32],
+        args: &'a [Expr],
+        caller: &Self::Frames,
+    ) -> Result<Self::Frames, Self::Error> {
+        let slots = args
+            .iter()
+            .map(|a| {
+                Slot::Lazy(Scoped {
+                    expr: a,
+                    env: *caller,
+                })
+            })
+            .collect();
+        Ok(self.0.push(*callee, BinderSite::LetCall(site), slots))
+    }
+
+    fn local(&self, frames: &Self::Frames, slot: LocalSlot) -> Local<'a, Self::Frames> {
+        match self.0.lookup(*frames, slot) {
+            Some((Slot::Lazy(scoped), _)) => Local::Alias(scoped.expr, scoped.env),
+            Some((Slot::Let(d), at)) => Local::Let(d, at),
+            Some((Slot::Op(Callee::Global(op)), _)) => Local::Global(op),
+            Some((Slot::Op(Callee::Let(d, at)), _)) => Local::Let(d, at),
+            Some((Slot::Shape(_) | Slot::Op(Callee::Lambda(..)), _)) | None => Local::Value,
+        }
+    }
+
+    fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
+        Ok(kept(self.0.input, op))
+    }
+
+    fn is_apart(&self, _fresh: &FreshVar) -> bool {
+        false
     }
 }
 

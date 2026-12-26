@@ -769,11 +769,55 @@ pub enum Temporal {
     Aforall,
 }
 
+/// How a reference enters its target definition in TLC
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Entry {
+    /// Target body is not wrapped in a `SubstInNode` at this reference site
+    Direct,
+    /// Reference crosses an `INSTANCE` `SubstInNode` boundary into the target definition
+    Substituted,
+}
+
+/// Resolution metadata carried on every [`ExprKind::Call`], [`ExprKind::CallLocal`], and
+/// [`ExprKind::Local`] node
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reference {
+    /// Whether this reference crosses a `SubstInNode` boundary
+    pub entry: Entry,
+    /// Leading arguments added by lowering (such as `$use` or instance parameters) that were not
+    /// written at the call site
+    pub synthetic_args: u32,
+}
+
+impl Reference {
+    /// A direct reference with no synthetic arguments
+    pub const fn direct() -> Self {
+        Reference {
+            entry: Entry::Direct,
+            synthetic_args: 0,
+        }
+    }
+
+    /// Whether the reference was written with zero arguments (all arguments, if any, are
+    /// synthetic)
+    pub const fn is_written_nullary(self, args: usize) -> bool {
+        args == self.synthetic_args as usize
+    }
+}
+
+fn is_reference_kind(kind: &ExprKind) -> bool {
+    matches!(
+        kind,
+        ExprKind::Call(..) | ExprKind::CallLocal(..) | ExprKind::Local(_)
+    )
+}
+
 /// A resolved expression node: its identity and what it is
 #[derive(Debug)]
 pub struct Expr {
     id: ExprId,
     pub kind: ExprKind,
+    reference: Option<Reference>,
     /// Whether this `OpApplNode`'s original written operator spelling matches a root state
     /// variable (`opName.getVarLoc() >= 0`), so TLC's `getLevelBoundAppl` returns `Level::State`
     pub named_as_variable: bool,
@@ -787,15 +831,52 @@ pub struct Expr {
 }
 
 impl Expr {
-    /// A new node, with an id no other node has
+    /// A new non-reference node, with an id no other node has
+    ///
+    /// # Panics
+    ///
+    /// Panics if `kind` is [`ExprKind::Call`], [`ExprKind::CallLocal`], or [`ExprKind::Local`];
+    /// construct those with [`Expr::with_reference`]
     pub fn new(kind: ExprKind) -> Self {
+        assert!(
+            !is_reference_kind(&kind),
+            "reference ExprKind must be constructed with Expr::with_reference"
+        );
         Expr {
             id: ExprId::fresh(),
             kind,
+            reference: None,
             named_as_variable: false,
             let_private: false,
             level_body: None,
         }
+    }
+
+    /// A new reference node ([`ExprKind::Call`], [`ExprKind::CallLocal`], or [`ExprKind::Local`])
+    /// carrying its resolved [`Reference`] metadata
+    ///
+    /// # Panics
+    ///
+    /// Panics if `kind` is not a reference variant
+    pub fn with_reference(kind: ExprKind, reference: Reference) -> Self {
+        assert!(
+            is_reference_kind(&kind),
+            "Expr::with_reference only accepts Call, CallLocal, or Local"
+        );
+        Expr {
+            id: ExprId::fresh(),
+            kind,
+            reference: Some(reference),
+            named_as_variable: false,
+            let_private: false,
+            level_body: None,
+        }
+    }
+
+    /// The [`Reference`] metadata on a `Call`, `CallLocal`, or `Local` node, or `None` for
+    /// other nodes
+    pub fn reference(&self) -> Option<Reference> {
+        self.reference
     }
 
     /// The node's identity
@@ -1305,5 +1386,32 @@ mod tests {
         assert_eq!(BuiltinId::infix("\\o"), Some(BuiltinId::Concat));
         assert!(BuiltinId::Print.impure());
         assert!(!BuiltinId::Plus.impure());
+    }
+
+    #[test]
+    #[should_panic(expected = "Expr::with_reference")]
+    fn expr_new_rejects_local_reference() {
+        let _ = Expr::new(ExprKind::Local(LocalSlot { depth: 0, idx: 0 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "Expr::with_reference")]
+    fn expr_new_rejects_call_reference() {
+        let _ = Expr::new(ExprKind::Call(OpId::from_index(0), Vec::new()));
+    }
+
+    #[test]
+    #[should_panic(expected = "Expr::with_reference")]
+    fn expr_new_rejects_call_local_reference() {
+        let _ = Expr::new(ExprKind::CallLocal(
+            LocalSlot { depth: 0, idx: 0 },
+            Vec::new(),
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "only accepts Call, CallLocal, or Local")]
+    fn expr_with_reference_rejects_non_reference() {
+        let _ = Expr::with_reference(ExprKind::Lit(Literal::Bool(true)), Reference::direct());
     }
 }

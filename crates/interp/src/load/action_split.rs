@@ -411,7 +411,7 @@ impl ActionSplit<'_, '_> {
     /// `LET D(params) == body IN D(args)`, `D` shown under the name of `d`
     fn binding(&self, d: &Def, params: &[String], body: Ast, args: &[Ast]) -> Ast {
         let name = self.fresh.borrow_mut().apart(&d.name);
-        let call = lower::Name::synthetic(name.as_str());
+        let call = lower::Name::synthetic(name.as_str(), lower::Origin::Written);
         let def = Def {
             name,
             params: params.to_vec(),

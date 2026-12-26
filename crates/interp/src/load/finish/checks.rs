@@ -283,7 +283,12 @@ impl<'a> Resolved<'a> {
                 let expr = if ops[id.index()].startup.keeps_value() {
                     top(&loader.defs[id.index()].body)?
                 } else {
-                    Expr::new(ExprKind::Call(id, Vec::new()))
+                    Expr::with_reference(
+                        ExprKind::Call(id, Vec::new()),
+                        warpspec_sema::resolve::root_reference(
+                            loader.defs[id.index()].is_wrapped(),
+                        ),
+                    )
                 };
                 if let Some(at) = body_location(id) {
                     check_locations.insert(expr.id(), at);
@@ -474,7 +479,12 @@ impl<'a> Resolved<'a> {
                     spec_next_name = Some(n.name.clone());
                     // the action splitter needs the declaration to name its actions and
                     // indexes its written body directly, without evaluating this call
-                    Some(Expr::new(ExprKind::Call(id, Vec::new())))
+                    Some(Expr::with_reference(
+                        ExprKind::Call(id, Vec::new()),
+                        warpspec_sema::resolve::root_reference(
+                            loader.defs[id.index()].is_wrapped(),
+                        ),
+                    ))
                 });
                 if cfg.init.is_none() && cfg.next.is_none() {
                     fields
