@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Liveness checks exit 255 when an `ENABLED` witness comparison reads a variable the action has yet to assign, matching TLC.
 - A failure that stops the search puts its counts in `stopped_bfs` (interpreter) or `compiled_bfs` (compiled search) of `--json` and leaves `stats` null, as in 0.4.0. `tier0`, `model`, `timings.generate_s` and `timings.build_s` are filled in again.
 - A spec refused before any search ran, at startup or by the compiler, stops with `error.kind: "generation"` again. `runner` now names only a stop by the engine that ran the search.
 - `--compact` under a `VIEW` is refused before the search.

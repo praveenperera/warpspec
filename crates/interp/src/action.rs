@@ -16,8 +16,8 @@ use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    ActionApplication, Binding, Closure, Ctx, Defer, Env, LetFrom, Machine, Members, St, let_frame,
-    lookup, push,
+    ActionApplication, Binding, Closure, Control, Ctx, Defer, Env, LetFrom, Machine, Members, St,
+    let_frame, lookup, push,
 };
 use crate::list::List;
 use crate::value::{self, Value};
@@ -28,7 +28,6 @@ use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
     BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops,
 };
-use warpspec_sema::messages::subscript_unassigned;
 
 /// TLC prints operator arguments as part of the call but they are not state values
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,9 +313,6 @@ enum Cont<'c, 'p> {
         sub: &'p Expr,
         env: Env<'p>,
         next: Option<&'c Cont<'c, 'p>>,
-        /// When true (fairness `ENABLED <<A>>_v`), refuse runtime faults reading `sub` on a
-        /// partial state where TLC reports `TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE`
-        refuse_partial: bool,
     },
 }
 
@@ -601,8 +597,8 @@ pub(crate) fn witnesses<'p>(
     };
     m.with_levels(m.search.level.get(), Some(1), || {
         e.go(a, env, None, &Act::new("Next"))
-    })?;
-    Ok(())
+    })
+    .map(|_| ())
 }
 
 /// Whether `ENABLED <<a >>_sub` has a witness from `s`, pushing the subscript change onto `a`'s
@@ -643,7 +639,6 @@ pub(crate) fn witnesses_changed<'p>(
         sub,
         env: env.clone(),
         next: None,
-        refuse_partial: true,
     };
     m.with_levels(m.search.level.get(), Some(1), || {
         e.go(a, env, Some(&cont), &Act::new("Next"))
@@ -676,14 +671,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 cur: St::Partial(self.next),
                 next: St::None,
                 primed: false,
-                enabled: false,
+                control: Control::Clear,
             };
         }
         Ctx {
             cur: self.s,
             next: St::Partial(self.next),
             primed: false,
-            enabled: self.sink.witness(),
+            control: Control::action(self.sink.witness()),
         }
     }
 
@@ -978,65 +973,22 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 self.proceed(*next, act)
             }
-            Some(Cont::Changed {
-                sub,
-                env,
-                next,
-                refuse_partial,
-            }) => {
-                let enabled = self.sink.witness();
-                let next_lvl = self.m.next_state_level();
-                // Tool.enabled reads each state separately before comparing the two values
-                let map_partial = |state: St<'_>, f: Fault| match f {
-                    Fault::Eval(why)
-                    | Fault::Method(why)
-                    | Fault::Sourced(why)
-                    | Fault::Undefined(why)
-                    | Fault::Module(why)
-                    | Fault::Arithmetic(_, why)
-                    | Fault::EmptySequence(why)
-                    | Fault::Overflow(why)
-                    | Fault::Assert(why)
-                        if *refuse_partial
-                            && matches!(state, St::Partial(p) if p.iter().any(Option::is_none)) =>
-                    {
-                        Fault::unsupported(format!(
-                            "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words the interpreter does not give"
-                        ))
-                    }
-                    other => other,
-                };
+            Some(Cont::Changed { sub, env, next }) => {
+                // Tool.enabled reads each state separately before comparing the two values.
                 let cx0 = Ctx {
                     cur: self.s,
-                    next: St::None,
-                    primed: false,
-                    enabled,
+                    control: Control::action(self.sink.witness()),
+                    ..Ctx::CONSTANT
                 };
-                self.m.search.unassigned.set(None);
-                let v0 = self.m.eval(sub, env, &cx0).map_err(|f| {
-                    // TLC reads v in the state before the step without naming the operator
-                    if enabled && self.m.search.unassigned.get().is_some() {
-                        f
-                    } else {
-                        map_partial(cx0.cur, f)
-                    }
-                })?;
                 let cx1 = Ctx {
                     cur: St::Partial(self.next),
-                    next: St::None,
-                    primed: false,
-                    enabled,
+                    control: cx0.control.comparison(),
+                    ..cx0
                 };
-                self.m.search.unassigned.set(None);
-                let v1 = self
-                    .m
-                    .with_levels(next_lvl, None, || self.m.eval(sub, env, &cx1))
-                    .map_err(|f| match (f, self.m.search.unassigned.get()) {
-                        (Fault::Undefined(_), Some(v)) if enabled => {
-                            Fault::Eval(subscript_unassigned(&self.m.prog.hir.vars[v.index()]))
-                        }
-                        (f, _) => map_partial(cx1.cur, f),
-                    })?;
+                let v0 = self.m.eval(sub, env, &cx0)?;
+                let v1 = self.m.with_levels(self.m.next_state_level(), None, || {
+                    self.m.eval(sub, env, &cx1)
+                })?;
                 if value::eq(&v0, &v1, self.m.budget())? {
                     Ok(true)
                 } else {
@@ -1373,7 +1325,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     sub: v,
                     env: env.clone(),
                     next: k,
-                    refuse_partial: false,
                 };
                 self.go(a, env, Some(&node), act)
             }
@@ -1509,8 +1460,18 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Part::Whole(x, env) => {
                 let same = {
                     let cx = self.cx();
-                    let now = self.m.eval(x, env, &cx)?;
-                    let pcx = cx.primed();
+                    let now = self.m.eval(
+                        x,
+                        env,
+                        &Ctx {
+                            next: St::None,
+                            ..cx
+                        },
+                    )?;
+                    let pcx = Ctx {
+                        control: cx.control.comparison(),
+                        ..cx.primed()
+                    };
                     let then = self.m.eval(x, env, &pcx)?;
                     value::eq(&now, &then, self.m.budget())?
                 };
@@ -1546,7 +1507,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             &Part::Variable(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
-                let now = self.m.var(self.s, i)?;
+                let now = self
+                    .m
+                    .var(self.s, i, Control::action(self.sink.witness()))?;
                 match &self.next[i.index()] {
                     None => {
                         // the state the step leaves holds the value, with no source

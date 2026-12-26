@@ -4,13 +4,13 @@
 //! an action, a CONSTRAINT, an ACTION_CONSTRAINT or a `[][A]_v` property it happens.
 //! Simulation and `-dfid` exit 255 for any error computing a successor and 13 for any error in
 //! a `[][A]_v` property, and simulation 255 for an error computing the initial states. warpspec
-//! once exited 75 for all of them. Each case's codes are TLC 2026.11.28's (rev 40a7882), run
-//! with one worker, `-simulate num=1 -depth 5` and `-dfid 3`
+//! once exited 75 for all of them. Each case's codes were verified against TLC rev faafd17
+//! with one worker, `-simulate num=1 -depth 5 -seed 1` and `-dfid 3`
 
 use tempfile::tempdir;
 
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, left_to_interpreter, write_spec};
 
 /// The error an expression raises
 #[derive(Clone, Copy, Debug)]
@@ -225,11 +225,28 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     let out = run(&args);
     let v = json(&out);
     let what = format!("{:?} {:?} {backend} {mode:?}", case.site, case.raise);
-    // a `[][A]_v` PROPERTY is checked with the liveness pass's graph, which `--compact` and
-    // `--dfid` do not keep, so they refuse it rather than answer
-    if matches!(case.site, Site::ActionProperty) && mode != Mode::Bfs && mode != Mode::Simulate {
-        assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-        assert_eq!(v["result"], "stopped", "{what}: {v}");
+    // The compiled runners cannot replay a failure partway through Init, preserve the
+    // simulator's property events, or finish a DFID action vector after a constraint raises.
+    // Automatic selection must still produce the probed TLC result in each of those cases.
+    let interpreter_only = match mode {
+        Mode::Bfs => matches!(case.site, Site::InitConstraint { .. }),
+        Mode::Compact | Mode::Spill => false,
+        Mode::Simulate => matches!(
+            case.site,
+            Site::ActionProperty | Site::InitConstraint { .. }
+        ),
+        Mode::Dfid => matches!(
+            case.site,
+            Site::Constraint | Site::ActionConstraint | Site::InitConstraint { .. }
+        ),
+    };
+    if left_to_interpreter(
+        &what,
+        (backend, &[]),
+        interpreter_only,
+        out.status.code(),
+        &v,
+    ) {
         return;
     }
     let want = match mode {
@@ -243,7 +260,7 @@ fn check(case: &Case, backend: &str, mode: Mode) {
 }
 
 fn check_search(case: Case) {
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
         for mode in [Mode::Bfs, Mode::Simulate, Mode::Dfid] {
             check(&case, b, mode);
         }

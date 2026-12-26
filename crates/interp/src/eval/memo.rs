@@ -7,7 +7,7 @@ use warpspec_sema::hir::{Bind, Expr};
 
 use crate::diagnostic::ValueSource;
 use crate::eval::Machine;
-use crate::eval::context::{Ctx, St};
+use crate::eval::context::{Control, Ctx, St};
 use crate::eval::env::{Binding, Env, Frame};
 use crate::eval::lazy::Callable;
 use crate::eval::recursion::EntryState;
@@ -145,7 +145,7 @@ impl Default for Memo<'_> {
 
 pub(super) struct Kept<T> {
     pub(super) value: T,
-    enabled: bool,
+    control: Control,
     /// The variables of the current state, then of the next, `None` where unassigned, as TLC
     /// copies both states into a `LazyValue`'s cache; one allocation, as a value is kept at
     /// every first use of an argument
@@ -202,7 +202,7 @@ impl<T: Clone> Kept<T> {
         snapshot(cx.next, &mut seen);
         Kept {
             value: v.clone(),
-            enabled: cx.enabled,
+            control: cx.control,
             seen,
             split,
         }
@@ -212,7 +212,7 @@ impl<T: Clone> Kept<T> {
     /// variable it was computed with holds the same value
     pub(super) fn reuse(&self, cx: &Ctx, same: impl Fn(&Value, &Value) -> bool) -> Option<T> {
         let (cur, next) = self.seen.split_at(self.split);
-        (self.enabled == cx.enabled && within(cur, cx.cur, &same) && within(next, cx.next, same))
+        (self.control == cx.control && within(cur, cx.cur, &same) && within(next, cx.next, same))
             .then(|| self.value.clone())
     }
 }

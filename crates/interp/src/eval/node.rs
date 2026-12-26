@@ -105,7 +105,7 @@ impl<'p> Machine<'p> {
             ExprKind::Var(i) | ExprKind::Primed(i) => {
                 let primed = matches!(e.kind, ExprKind::Primed(_));
                 let state = if primed { cx.next } else { cx.cur };
-                self.var(state, *i).map_err(|mut fault| {
+                self.var(state, *i, cx.control).map_err(|mut fault| {
                     // TLC reads `x` inside the prime of `x'`, and names that `x`
                     let at = match primed {
                         true => self.prog.locations.primed(&e.id()),
@@ -125,10 +125,8 @@ impl<'p> Machine<'p> {
                 // state's own
                 St::Partial(w) if (v.slot as usize) < w.len() => {
                     w[v.slot as usize].clone().ok_or_else(|| {
-                        Fault::undefined(format!(
-                            "In evaluation, the identifier {}' is either undefined or not an operator",
-                            self.prog.fresh_name(v.slot)
-                        ))
+                        cx.control
+                            .missing_variable(self.prog.fresh_name(v.slot), "'")
                     })
                 }
                 _ => self.eval(&v.sub, env, cx),
@@ -161,9 +159,15 @@ impl<'p> Machine<'p> {
             }
             // Tool.setSource applies even when the operation returns an
             // operand, as with an empty union or a function's sole domain
-            ExprKind::Builtin(bi @ (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus | BuiltinId::BigUnion | BuiltinId::Domain | BuiltinId::Subset), args) => {
-                self.builtin(*bi, args, env, cx).map(Value::at_source)
-            }
+            ExprKind::Builtin(
+                bi @ (BuiltinId::Union
+                | BuiltinId::Intersect
+                | BuiltinId::SetMinus
+                | BuiltinId::BigUnion
+                | BuiltinId::Domain
+                | BuiltinId::Subset),
+                args,
+            ) => self.builtin(*bi, args, env, cx).map(Value::at_source),
             ExprKind::Builtin(bi, args) => self.builtin(*bi, args, env, cx),
             ExprKind::And(xs) => {
                 for x in xs {
@@ -199,13 +203,15 @@ impl<'p> Machine<'p> {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
                 // TLC compares through the left value, `x.equals(y)`
-                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on_with(&x, &[&y], f))?;
+                let eq = value::eq(&x, &y, self.budget())
+                    .inspect_err(|f| self.raised_on_with(&x, &[&y], f))?;
                 Ok(Value::Bool(eq))
             }
             ExprKind::Neq(a, b) => {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
-                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on_with(&x, &[&y], f))?;
+                let eq = value::eq(&x, &y, self.budget())
+                    .inspect_err(|f| self.raised_on_with(&x, &[&y], f))?;
                 Ok(Value::Bool(!eq))
             }
             ExprKind::In(a, b) => {
@@ -300,7 +306,14 @@ impl<'p> Machine<'p> {
                 // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
-                    return self.build_func_cons_eager(binds, &sets, body, env, cx, FunctionBuild::Construct(self.effects()));
+                    return self.build_func_cons_eager(
+                        binds,
+                        &sets,
+                        body,
+                        env,
+                        cx,
+                        FunctionBuild::Construct(self.effects()),
+                    );
                 }
                 self.build_func_cons(binds, &sets, body, env, cx)
             }
@@ -370,8 +383,10 @@ impl<'p> Machine<'p> {
                     // `OPCODE_rs` selects from a tuple or record by a name, which it compares
                     // with no value of the expression's own
                     let selected = field.inspect_err(|f| {
-                        if matches!(rv.runtime_class(), RuntimeClass::Tuple | RuntimeClass::Record)
-                        {
+                        if matches!(
+                            rv.runtime_class(),
+                            RuntimeClass::Tuple | RuntimeClass::Record
+                        ) {
                             self.raised_here(f);
                         }
                     })?;
@@ -384,11 +399,14 @@ impl<'p> Machine<'p> {
                         )))),
                     }
                 } else {
-                    Err(self.evaluator_fault_formatting(&[&rv], format!(
-                        "Attempted to access field '{}' of {} {rv}, which is not a record",
-                        a.as_str(),
-                        rv.describe()
-                    )))
+                    Err(self.evaluator_fault_formatting(
+                        &[&rv],
+                        format!(
+                            "Attempted to access field '{}' of {} {rv}, which is not a record",
+                            a.as_str(),
+                            rv.describe()
+                        ),
+                    ))
                 }
             }
             ExprKind::Tuple(xs) => Value::seq(
@@ -449,7 +467,7 @@ impl<'p> Machine<'p> {
                             cur: St::Partial(t),
                             next: cx.next,
                             primed: false,
-                            enabled: cx.enabled,
+                            control: cx.control,
                         };
                         if self.bool(b, env, &cx2)? {
                             return Ok(Value::TRUE);

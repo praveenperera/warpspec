@@ -38,7 +38,7 @@ use state::{
 };
 
 pub(crate) use call::{ActionApplication, undefined_java_operand};
-pub(crate) use context::{Ctx, St};
+pub(crate) use context::{Control, Ctx, St};
 pub use effects::{Deferral, Effects};
 pub(crate) use env::{Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push};
 pub(crate) use function::{apply, concrete_function};
@@ -210,24 +210,15 @@ impl<'p> Machine<'p> {
 
     /// Variable `v` in `st`: TLC names an unassigned one without its prime, as it reads the
     /// variable inside the prime
-    pub fn var(&self, st: St<'_>, v: VarId) -> R<Value> {
+    pub fn var(&self, st: St<'_>, v: VarId, control: Control) -> R<Value> {
         let i = v.index();
-        let name = || &self.prog.hir.vars[i];
+        let missing = || control.missing_variable(&self.prog.hir.vars[i], "");
         match st {
             St::Full(s) => Ok(s[i].clone()),
-            St::Partial(s) => s[i].clone().ok_or_else(|| {
-                self.search.unassigned.set(Some(v));
-                Fault::undefined(format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    name()
-                ))
-            }),
+            St::Partial(s) => s[i].clone().ok_or_else(missing),
             St::None => {
                 self.search.read_stateless.set(true);
-                Err(Fault::undefined(format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    name()
-                )))
+                Err(missing())
             }
         }
     }

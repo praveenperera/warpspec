@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_sema::hir::{ExprId, OpId};
 use warpspec_sema::jvm::EnumerableRandom;
 
 use crate::check::{CheckMessages, InitDiagnostic};
@@ -168,8 +168,6 @@ pub(crate) struct SearchView {
     /// Whether evaluation read a variable where it has no state since this was last cleared,
     /// which tells a formula that short-circuits before reading one from one that reads one
     pub(crate) read_stateless: Cell<bool>,
-    /// The variable whose missing value in a partial successor evaluation read last
-    pub(crate) unassigned: Cell<Option<VarId>>,
 }
 
 /// What TLC's startup is computing, and what it left for the search

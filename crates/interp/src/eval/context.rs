@@ -2,7 +2,9 @@
 
 use std::rc::Rc;
 
+use crate::error::Fault;
 use crate::value::Value;
+use warpspec_sema::messages::subscript_unassigned;
 
 /// A state, or the next state being built
 #[derive(Clone, Copy)]
@@ -14,6 +16,39 @@ pub(crate) enum St<'a> {
     Partial(&'a [Option<Value>]),
 }
 
+/// TLC's evaluation control, independent of which state an expression reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Clear,
+    Enabled,
+    /// TLC's Primed control with Enabled clear, used for the second witness operand.
+    WitnessPrimed,
+}
+
+impl Control {
+    pub(crate) fn action(witness: bool) -> Self {
+        if witness { Self::Enabled } else { Self::Clear }
+    }
+
+    /// The control TLC passes when comparing the witness against the current state.
+    pub(crate) fn comparison(self) -> Self {
+        match self {
+            Self::Clear => Self::Clear,
+            Self::Enabled | Self::WitnessPrimed => Self::WitnessPrimed,
+        }
+    }
+
+    /// Tool.evalApplImpl raises 2148 for a missing variable under Primed without Enabled.
+    pub(crate) fn missing_variable(self, name: &str, prime: &str) -> Fault {
+        match self {
+            Self::WitnessPrimed => Fault::eval(subscript_unassigned(name)),
+            Self::Clear | Self::Enabled => Fault::undefined(format!(
+                "In evaluation, the identifier {name}{prime} is either undefined or not an operator"
+            )),
+        }
+    }
+}
+
 /// The states an expression reads: unprimed variables from `cur`, primed ones from `next`
 #[derive(Clone, Copy)]
 pub(crate) struct Ctx<'a> {
@@ -21,8 +56,7 @@ pub(crate) struct Ctx<'a> {
     pub next: St<'a>,
     /// Inside `e'`, where `cur` is the next state
     pub primed: bool,
-    /// Inside an ENABLED's witness, where TLC evaluates under its `Enabled` control
-    pub enabled: bool,
+    pub control: Control,
 }
 
 impl<'a> Ctx<'a> {
@@ -30,7 +64,7 @@ impl<'a> Ctx<'a> {
         cur: St::None,
         next: St::None,
         primed: false,
-        enabled: false,
+        control: Control::Clear,
     };
 
     /// A successor `t` read where the enumeration holds it, alone or as the step from `s`
@@ -39,7 +73,7 @@ impl<'a> Ctx<'a> {
             cur: s.map_or(t, St::Full),
             next: if s.is_some() { t } else { St::None },
             primed: false,
-            enabled: false,
+            control: Control::Clear,
         }
     }
 
@@ -49,7 +83,7 @@ impl<'a> Ctx<'a> {
             cur: self.next,
             next: St::None,
             primed: true,
-            enabled: self.enabled,
+            control: self.control,
         }
     }
 }
@@ -86,7 +120,7 @@ pub(crate) struct SnapCtx {
     pub(super) cur: SnapSt,
     pub(super) next: SnapSt,
     primed: bool,
-    enabled: bool,
+    control: Control,
 }
 
 impl SnapCtx {
@@ -95,7 +129,7 @@ impl SnapCtx {
             cur: SnapSt::from_st(cx.cur),
             next: SnapSt::from_st(cx.next),
             primed: cx.primed,
-            enabled: cx.enabled,
+            control: cx.control,
         }
     }
 
@@ -104,7 +138,7 @@ impl SnapCtx {
             cur: self.cur.as_st(),
             next: self.next.as_st(),
             primed: self.primed,
-            enabled: self.enabled,
+            control: self.control,
         }
     }
 }

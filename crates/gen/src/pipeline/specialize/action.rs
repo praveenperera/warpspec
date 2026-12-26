@@ -287,10 +287,8 @@ impl<'a> Spec<'a> {
                 }
             },
             Cont::Changed(v, env, rest) => {
-                let changing = std::mem::replace(&mut self.changing, self.searching);
-                let same = self.unchanged_value(v, env, &st);
-                self.changing = changing;
-                let changed = self.not(same?);
+                let same = self.action_comparison(v, env, &st)?;
+                let changed = self.not(same);
                 self.guarded(changed, rest.clone(), st)
             }
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
@@ -912,6 +910,15 @@ impl<'a> Spec<'a> {
         Ok(out.into())
     }
 
+    /// An ENABLED witness comparison reads its successor with TLC's Primed control.
+    /// Missing assignments there raise TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE.
+    fn action_comparison(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        let changing = std::mem::replace(&mut self.changing, self.searching);
+        let same = self.unchanged_value(x, env, st);
+        self.changing = changing;
+        same
+    }
+
     /// The parts of an `UNCHANGED` from `at` on: a variable the path has not assigned gets its
     /// value, and any other part has to equal its own for TLC to look at the next
     fn unchanged(
@@ -937,7 +944,7 @@ impl<'a> Spec<'a> {
                 }
                 Same::Apart(v, sub, env) => (*v, self.value(sub, env, &st)?),
                 Same::Whole(x, env) => {
-                    let same = self.unchanged_value(x, env, &st)?;
+                    let same = self.action_comparison(x, env, &st)?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);
                 }
