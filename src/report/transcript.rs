@@ -781,21 +781,34 @@ impl<'a> Builder<'a> {
         if let Some(diagnostic) = replay
             && matches!(f.kind, K::NextError { .. } | K::InvariantError { .. })
         {
-            // TLC evaluates the liveness step and replays the raising step, printing as it goes,
-            // before it reports the error again
+            // Place the liveness step's and replay's prints before the call stack.
             self.print(
                 0..self.log.len(),
                 &[PrintPhase::Liveness, PrintPhase::Replay],
             )?;
             let error = &diagnostic.fault;
-            if let K::InvariantError { name, .. } = &f.kind {
-                self.failed(Failure::InvariantRaised { name, error });
+            // A replay that raises the same Next error adds a call stack to the failure
+            // already shown. Keep the separate diagnostic trace when replay reports a
+            // different error or adds the context of an invariant check.
+            let show_trace = match &f.kind {
+                K::NextError { message, .. } => message != error,
+                K::InvariantError { name, .. } => {
+                    self.failed(Failure::InvariantRaised { name, error });
+                    self.repeated_behavior(answer, f)?;
+                    true
+                }
+                K::Invariant(_) | K::InitError { .. } | K::InitIncomplete { .. } | K::Deadlock => {
+                    false
+                }
+            };
+            if show_trace {
+                if matches!(diagnostic.stack, DiagnosticStack::Nested(_)) {
+                    self.failed(Failure::NextRaised(error));
+                }
                 self.repeated_behavior(answer, f)?;
+            } else if let Some(again) = f.display.as_ref().and_then(|d| d.repeated.as_ref()) {
+                again.prints().try_for_each(|at| self.place(at))?;
             }
-            if matches!(diagnostic.stack, DiagnosticStack::Nested(_)) {
-                self.failed(Failure::NextRaised(error));
-            }
-            self.repeated_behavior(answer, f)?;
             self.message(Message::Stack(Stack::Caught(diagnostic)));
         }
         Ok(())

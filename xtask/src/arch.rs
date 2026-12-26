@@ -2203,12 +2203,7 @@ fn check_use_stage(
     }
 }
 
-fn check_pipeline_stage_imports(
-    path: &Path,
-    module: &[String],
-    items: &[Item],
-    found: &mut Found,
-) {
+fn check_pipeline_stage_imports(path: &Path, module: &[String], items: &[Item], found: &mut Found) {
     let Some(stage) = module
         .first()
         .filter(|m| m.as_str() == "pipeline")

@@ -6,8 +6,9 @@
 //! invariant's error there and then finding no totals for it; it printed the expanded level as
 //! the depth where a successor queued before the stop puts TLC a level deeper. A one-worker
 //! VIEW search printed its counts from before the failing level, and the JIT counted a pruned
-//! successor as generated only once the state's expansion ended. TLC 2026.11.28 gives every
-//! verdict, count and depth below
+//! successor as generated only once the state's expansion ended. Pinned TLC gives every
+//! verdict, count and depth below. WarpSpec shows a repeated Next error and trace once, with
+//! the call stack from replay.
 
 use std::process::Command;
 
@@ -31,6 +32,9 @@ const CASES: &[Want] = &[
         exit: 14,
         has: &[
             "Error: The first argument of Assert evaluated to FALSE",
+            "\"first fatal\"",
+            "x = 0\n",
+            "Error: The error occurred when TLC was evaluating the nested",
             "1 states generated, 1 distinct states found, 0 states left on queue.",
             "The depth of the complete state graph search is 1.",
         ],
@@ -43,6 +47,8 @@ const CASES: &[Want] = &[
         exit: 14,
         has: &[
             "Error: The first argument of Assert evaluated to FALSE",
+            "\"first fatal\"",
+            "x = 0\n",
             "1 states generated, 1 distinct states found, 0 states left on queue.",
             "The depth of the complete state graph search is 1.",
         ],
@@ -58,6 +64,7 @@ const CASES: &[Want] = &[
             "Error: Invariant Inv is violated.",
             "x = 1",
             "Error: The first argument of Assert evaluated to FALSE",
+            "\"first fatal\"",
             "2 states generated, 2 distinct states found, 1 states left on queue.",
             "The depth of the complete state graph search is 2.",
         ],
@@ -104,7 +111,7 @@ const CASES: &[Want] = &[
 
 #[test]
 fn one_worker_stops_where_next_emits_the_failure() {
-    for backend in BACKENDS {
+    for backend in ["interp"].into_iter().chain(BACKENDS) {
         for w in CASES {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-workers", "1"])
