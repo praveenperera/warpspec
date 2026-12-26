@@ -4431,9 +4431,11 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
             // staged sets may have been ordered structurally, without TLC's
             // type checks. Printing them forces comparisons, even inside Seq
             for pair in xs.windows(2) {
-                cmp(&pair[0], &pair[1], printing)?;
+                cmp(&pair[0], &pair[1], printing).map_err(Fault::demote_module)?;
             }
-            xs.iter().try_for_each(check_diagnostic)
+            xs.iter()
+                .try_for_each(check_diagnostic)
+                .map_err(Fault::demote_module)
         }
         Value::Seq(xs, _) => xs.iter().try_for_each(check_diagnostic),
         Value::Rec(fs, _) => fs.iter().try_for_each(|(_, x)| check_diagnostic(x)),
@@ -4446,10 +4448,17 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
             Lazy::Filter(_) => Err(opaque()),
             // SetPredValue.toString falls back to printing the base if listing fails
             Lazy::FailedFilter(base, ..) => check_diagnostic(base),
-            Lazy::Unreduced(xs, _, Origin::Enum) => l
-                .normalize_literal(xs, printing)?
-                .iter()
-                .try_for_each(check_diagnostic),
+            Lazy::Unreduced(xs, _, Origin::Enum) => {
+                // SetEnumValue.toString wraps both normalization and member printing
+                // in FingerprintException when the enumeration has a source
+                let result = l
+                    .normalize_literal(xs, printing)
+                    .and_then(|sorted| sorted.iter().try_for_each(check_diagnostic));
+                match l.source() {
+                    SetSource::Expression => result.map_err(Fault::demote_module),
+                    SetSource::None => result,
+                }
+            }
             Lazy::Union(_) | Lazy::Unreduced(_, _, Origin::Filter(..)) => {
                 if v.has_opaque_lazy() {
                     return Err(opaque());
@@ -6719,6 +6728,34 @@ mod tests {
         for bad in [mixed.clone(), literal(vec![mixed])] {
             assert!(matches!(bad.module_fault("integer"), Fault::Eval(_)));
         }
+    }
+
+    #[test]
+    fn diagnostic_set_comparisons_wrap_module_errors_at_the_source() {
+        let nat = Value::Lazy(Lazy::Nat.into());
+        let strings = Value::Lazy(Lazy::Strings.into());
+        let literal = |xs| Value::enumeration(xs, B).unwrap();
+        let mixed = literal(vec![nat.clone(), strings.clone()]);
+        let staged = Value::set_sorted(B.items(vec![nat.clone(), strings]).unwrap());
+        for value in [&mixed, &literal(vec![mixed.clone()]), &staged] {
+            assert!(matches!(value.module_fault("integer"), Fault::Eval(_)));
+        }
+        let valid = literal(vec![nat, Value::Lazy(Lazy::Int.into())]);
+        assert_eq!(valid.module_fault("integer"), Fault::module("integer"));
+
+        let Value::Lazy(set) = &mixed else {
+            unreachable!()
+        };
+        set.clear_source();
+        assert!(matches!(check_diagnostic(&mixed), Err(Fault::Module(_))));
+        let nested = literal(vec![mixed]);
+        assert!(matches!(check_diagnostic(&nested), Err(Fault::Eval(_))));
+        let union = LazySet::new(Lazy::Union(nested));
+        union.clear_source();
+        assert!(matches!(
+            check_diagnostic(&Value::Lazy(union)),
+            Err(Fault::Module(_))
+        ));
     }
 
     #[test]

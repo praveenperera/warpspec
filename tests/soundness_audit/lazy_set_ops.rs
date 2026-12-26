@@ -145,6 +145,26 @@ fn sortseq_comparator_exit_codes_match_tlc_across_backends() {
             255,
         ),
         (
+            "ModIntUserSets",
+            "x' = IF 1 < {Nat, STRING} THEN 1 ELSE 0",
+            75,
+        ),
+        (
+            "ModIntNestedUserSets",
+            "x' = IF 1 < {{Nat, STRING}} THEN 1 ELSE 0",
+            75,
+        ),
+        (
+            "ModIntTupleUserSets",
+            "x' = IF 1 < <<{Nat, STRING}>> THEN 1 ELSE 0",
+            75,
+        ),
+        (
+            "ModIntFilteredUserSets",
+            r"x' = IF 1 < {y \in {Nat, STRING} : TRUE} THEN 1 ELSE 0",
+            75,
+        ),
+        (
             "ModIntEagerFilter",
             r"x' = IF 1 < {y \in {0} : 1 \div y = 0} THEN 1 ELSE 0",
             255,

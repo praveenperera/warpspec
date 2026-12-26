@@ -446,6 +446,10 @@ fn sortseq_and_integer_comparison_exception_classes_match_tlc() {
         ("incomparable_literal", r#"{1, "a"}"#, End::Eval),
         ("nested_incomparable", r#"{{1, "a"}}"#, End::Eval),
         ("infinite_members", "{Nat, Int}", End::Module),
+        ("incompatible_sets", "{Nat, STRING}", End::Eval),
+        ("nested_sets", "{{Nat, STRING}}", End::Eval),
+        ("tuple_sets", "<<{Nat, STRING}>>", End::Eval),
+        ("filtered_sets", r"{y \in {Nat, STRING} : TRUE}", End::Eval),
         (
             "failed_filter",
             r#"{y \in SUBSET {x} : 1 = "a"}"#,
