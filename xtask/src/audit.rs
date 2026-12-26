@@ -453,7 +453,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/builtins",
-        &["tlcget_keys", "tlc_module_errors", "assert_error_text"],
+        &[
+            "tlcget_keys",
+            "tlc_module_errors",
+            "assert_error_text",
+            "lazy_set_ops",
+        ],
     ),
     ("crates/interp/src/cbor", &["cbor"]),
     (
@@ -479,6 +484,7 @@ const RULES: &[(&str, &[&str])] = &[
             "sorted_domains",
             "hostile_text",
             "lazy_filter_errors",
+            "lazy_set_ops",
             "let_effects",
         ],
     ),
@@ -686,6 +692,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/tlc-value/src/runtime", VALUES),
     ("crates/tlc-value/src/val", VALUES),
+    ("crates/tlc-value/src/val", &["lazy_set_ops"]),
     ("specs/", &["first_failure"]),
     (
         "specs/regress/",
@@ -1208,6 +1215,7 @@ mod tests {
                 "invariant_order",
                 "lazy_apply",
                 "lazy_filter_errors",
+                "lazy_set_ops",
                 "lazy_sets",
                 "let_effects",
                 "membership",
