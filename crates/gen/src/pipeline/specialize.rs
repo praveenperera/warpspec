@@ -441,9 +441,15 @@ pub(crate) struct St {
 enum Raising {
     /// TLC reports it there
     Own,
-    /// Inside a composite set or filter predicate where TLC wraps module and assert faults as
-    /// core evaluation errors
+    /// FastTool tests temporal atoms without attaching sources to composite values
+    Liveness,
+    /// Inside a filter's member test or a TLCEval, which turn an `EvalException`, such as a
+    /// module's error or a false Assert, into a core evaluation error and pass on an undefined
+    /// identifier's
     Demoted,
+    /// Inside an operation on a composite set TLC gave a source, which wraps every runtime
+    /// exception as a core evaluation error, an undefined identifier's too
+    Sourced,
     /// In an entry of a function TLC may leave unbuilt or build later, where the point says
     /// nothing of when, or whether, TLC reports it: the run stops without an answer
     Entry,
@@ -463,39 +469,50 @@ impl Raising {
         matches!(self, Self::Fingerprint | Self::FingerprintDemoted)
     }
 
-    /// TLCEval wraps even the errors a bare VIEW would leave unchanged
-    fn tlc_eval(self) -> Self {
+    /// A composite value wraps errors only when TLC attached a source
+    fn source_demoted(self) -> Self {
         match self {
-            Self::Own | Self::Demoted => Self::Demoted,
-            Self::Fingerprint | Self::FingerprintDemoted => Self::FingerprintDemoted,
-            Self::Entry | Self::Unordered => self,
+            Self::Own | Self::Demoted => Self::Sourced,
+            Self::Liveness
+            | Self::Sourced
+            | Self::Entry
+            | Self::Unordered
+            | Self::Fingerprint
+            | Self::FingerprintDemoted => self,
         }
     }
 
-    /// Inside a composite set expression or filter predicate whose errors wrap as core faults
-    fn demoted(self) -> Self {
+    /// TLC's SetPredValue.member and EvaluatingValue.eval catch the error and raise their own,
+    /// even without a source
+    fn caught(self) -> Self {
         match self {
-            Self::Own | Self::Demoted => Self::Demoted,
-            Self::Entry | Self::Unordered | Self::Fingerprint | Self::FingerprintDemoted => self,
+            Self::Own | Self::Liveness | Self::Demoted => Self::Demoted,
+            Self::Sourced => Self::Sourced,
+            Self::Fingerprint | Self::FingerprintDemoted => Self::FingerprintDemoted,
+            Self::Entry | Self::Unordered => self,
         }
     }
 
     /// Inside an entry of a function TLC builds here
     fn entry(self) -> Self {
         match self {
-            Self::Own | Self::Demoted | Self::Entry => Self::Entry,
+            Self::Own | Self::Liveness | Self::Demoted | Self::Sourced | Self::Entry => Self::Entry,
             Self::Unordered | Self::Fingerprint | Self::FingerprintDemoted => self,
         }
     }
 
     /// Whether a value already evaluated on a dominating path under `self` satisfies a later
-    /// use under `needed`: exact raising modes match, and an outer evaluation that already
-    /// raised real faults satisfies inner weakened contexts
-    /// (`Entry` or `Unordered`) without leaking weakened traps outward
+    /// use under `needed`. Only an evaluation that already raised real faults can satisfy a
+    /// different mode, and only where the later use would stop without an answer
     pub(super) fn satisfies(self, needed: Self) -> bool {
         self == needed
             || match self {
-                Self::Own | Self::Demoted | Self::Fingerprint | Self::FingerprintDemoted => {
+                Self::Own
+                | Self::Liveness
+                | Self::Demoted
+                | Self::Sourced
+                | Self::Fingerprint
+                | Self::FingerprintDemoted => {
                     matches!(needed, Self::Entry | Self::Unordered)
                 }
                 Self::Entry | Self::Unordered => false,
@@ -579,6 +596,8 @@ pub(crate) struct Spec<'a> {
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
     /// names a variable A left unassigned with an error of its own
     changing: bool,
+    /// Whether the walk is inside an operator a module's Java called ([`Self::callback`])
+    in_method: bool,
     /// How many conditions known only at run time guard the current point
     guards: u32,
     order: OperandOrder,
@@ -665,6 +684,7 @@ impl<'a> Spec<'a> {
             searching: false,
             branching: HashSet::new(),
             changing: false,
+            in_method: false,
             loops: 0,
             depth: 0,
             unlisted: false,
@@ -941,7 +961,9 @@ impl<'a> Spec<'a> {
         for atom in &search.state_atoms {
             state.push(StateAtom {
                 name: atom.root.label.to_owned(),
-                value: StateValue::Eval(self.test(atom, Mode::Atom)?),
+                value: StateValue::Eval(
+                    self.raising(Raising::Liveness, |s| s.test(atom, Mode::Atom))?,
+                ),
             });
         }
         let compounds =
@@ -961,7 +983,7 @@ impl<'a> Spec<'a> {
         for atom in &search.step_atoms {
             step.push(StepAtom {
                 name: atom.root.label.to_owned(),
-                eval: self.test(atom, Mode::Edge)?,
+                eval: self.raising(Raising::Liveness, |s| s.test(atom, Mode::Edge))?,
                 guard: match atom.root.test {
                     TemporalTest::Angle { enabled, .. } => enabled,
                     TemporalTest::Pred(_)
@@ -1167,20 +1189,39 @@ impl<'a> Spec<'a> {
         result
     }
 
+    /// Runs `f`, an operator a module's Java calls. It runs under `EvalControl.Clear`, so a
+    /// variable left unassigned is an undefined identifier whatever read it, and
+    /// `MethodValue.eval` raises its own error in place of that one, which loses its code
+    fn callback<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let changing = std::mem::replace(&mut self.changing, false);
+        let in_method = std::mem::replace(&mut self.in_method, true);
+        let result = f(self);
+        self.changing = changing;
+        self.in_method = in_method;
+        result
+    }
+
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
+        let cause = match cause {
+            FaultCause::UndefinedIdent if self.in_method => FaultCause::EvalError,
+            other => other,
+        };
         match self.raising {
             Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
             Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
-            Raising::Demoted | Raising::FingerprintDemoted => {
+            Raising::Demoted | Raising::Sourced | Raising::FingerprintDemoted => {
                 let cause = match cause {
+                    FaultCause::UndefinedIdent if self.raising == Raising::Sourced => {
+                        FaultCause::EvalError
+                    }
                     FaultCause::ModuleError | FaultCause::AssertFalse => FaultCause::EvalError,
                     other => other,
                 };
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
             }
-            Raising::Own | Raising::Fingerprint => {
+            Raising::Own | Raising::Liveness | Raising::Fingerprint => {
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
             }
@@ -1367,7 +1408,9 @@ impl Spec<'_> {
                 ),
             }),
             Raising::Own
+            | Raising::Liveness
             | Raising::Demoted
+            | Raising::Sourced
             | Raising::Fingerprint
             | Raising::FingerprintDemoted => {
                 Halt::Fails(Fails::Raise(self.site(cause, label, expr)))

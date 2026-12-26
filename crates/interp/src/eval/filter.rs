@@ -1,7 +1,9 @@
 //! Set filters, listed or kept lazy as TLC keeps them
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, PathEl};
+use warpspec_value::error::TlcException;
 
+use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
@@ -10,7 +12,8 @@ use crate::eval::env::{Binding, Env, bind_slots, destructure_slots, push};
 use crate::eval::members::{Members, Walked};
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
-use crate::value::{self, Lazy, LazySet, Listed, Origin, Value};
+use crate::formats;
+use crate::value::{self, FilterFailure, Lazy, LazyFilterId, LazySet, Listed, Origin, Value};
 
 /// Closure state of a lazy set filter (`SetPredValue`) addressed by [`value::LazyFilterId`]
 #[derive(Clone)]
@@ -20,6 +23,30 @@ pub(crate) struct LazyFilterEntry<'p> {
     pub body: &'p Expr,
     pub env: Env<'p>,
     pub ctx: SnapCtx,
+}
+
+impl<'p> LazyFilterEntry<'p> {
+    /// Both membership and enumeration use the predicate's captured control
+    pub(super) fn test(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
+        let env = push(&self.env, destructure_slots(self.bind, x)?);
+        m.bool(self.body, &env, &self.ctx.as_ctx())
+    }
+
+    /// `SetPredValue.member`, which tests `x \in S` and then `P(x)`
+    pub(super) fn member(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
+        m.member_in(x, &self.set, ValueSource::Unknown)
+            .and_then(|inside| Ok(inside && self.test(m, x)?))
+            .map_err(|fault| match undecided(&fault) {
+                true => m.undecided_member(x, &self.set, self.body),
+                false => fault,
+            })
+    }
+}
+
+/// Whether `SetPredValue.member` catches `fault`. It catches an `EvalException` from either of
+/// its tests, unlike enumeration, and no other exception
+fn undecided(fault: &Fault) -> bool {
+    fault.class().tlc_exception() == Some(TlcException::Eval)
 }
 
 /// `{x \in S : P}` where it is evaluated: its bound, its predicate, and the scope and states
@@ -35,6 +62,11 @@ impl<'p> FilterSite<'_, 'p> {
     /// The filter as TLC's lazy `SetPredValue` over the set `set` that `S` evaluated to, which
     /// tests a member only when a later use reaches it
     fn keep_lazy(&self, m: &Machine<'p>, set: Value) -> R<Value> {
+        let id = self.keep(m, set)?;
+        Ok(Value::Lazy(LazySet::new(Lazy::Filter(id))))
+    }
+
+    fn keep(&self, m: &Machine<'p>, set: Value) -> R<LazyFilterId> {
         m.alloc_lazy_filter(LazyFilterEntry {
             bind: self.bind,
             set,
@@ -164,10 +196,16 @@ impl<'p> FilterSite<'_, 'p> {
             }
             Err(f) if !reducible => match TlcError::of(&f) {
                 Some(err) => {
+                    // TLC's call stack holds the predicate's frames under those of the
+                    // operation that lists the filter, which only running it there gives
+                    let failure = match m.in_diagnostic() {
+                        true => FilterFailure::met_again(err, self.keep(m, set.clone())?),
+                        false => FilterFailure::new(err),
+                    };
                     return Ok(Value::Lazy(LazySet::new(Lazy::FailedFilter(
                         set,
                         budget.items(out)?,
-                        err,
+                        failure,
                     ))));
                 }
                 None => return Err(f),
@@ -316,45 +354,60 @@ impl<'p> FilterSite<'_, 'p> {
         Ok(Some(good))
     }
 
-    /// `x \in {y \in S : P}` for a filter built at this use. TLC keeps a filter of a set
-    /// other than an enumeration or interval as a SetPredValue, whose `member` tests `x \in S`
-    /// and then `P(x)` and lists nothing, so the interpreter does not list it either; an error
-    /// in `P(x)` is one TLC wraps as the listing would not, which tier 0 declines
-    pub(super) fn member(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
-        let base = &self.bind.set;
-        // Nested filter or lazy set operation (e.g. `{B \in Break : IsSolution(B)}`): test
-        // membership in the base recursively without eagerly materializing it.
-        let in_base = if m.fresh_filter(base, self.env, self.cx).is_some()
-            || matches!(
-                &base.kind,
-                ExprKind::Builtin(
-                    BuiltinId::SetMinus | BuiltinId::Intersect | BuiltinId::BigUnion,
-                    _
-                )
-            ) {
-            m.member_of(x, base, self.env, self.cx)
-        } else {
-            let set = m.eval(base, self.env, self.cx)?;
-            if value::is_reducible(&set) {
-                let built = self.eval(m, set, None)?;
-                return value::member(x, &built, m.budget());
+    /// `x \in {y \in S : P}` for a filter TLC keeps as a SetPredValue, whose `member` tests
+    /// `x \in S`, which came to `in_base`, and then `P(x)` and lists nothing. `base` gives `S`
+    /// for the message of a test that cannot decide
+    pub(super) fn member(
+        &self,
+        m: &Machine<'p>,
+        x: &Value,
+        in_base: R<bool>,
+        base: impl FnOnce() -> R<Value>,
+    ) -> R<bool> {
+        let holds = in_base.and_then(|inside| {
+            if !inside {
+                return Ok(false);
             }
-            value::member(x, &set, m.budget())
-        };
-        // TLC's lazy sets wrap an error a member test raises in a FingerprintException
-        if !in_base.map_err(Fault::demote_module)? {
-            return Ok(false);
-        }
-        let env2 = push(self.env, destructure_slots(self.bind, x)?);
-        let holds = {
+            let env = push(self.env, destructure_slots(self.bind, x)?);
             let _deferred = m.defer(Deferral::FilterPredicate);
-            m.bool(self.body, &env2, self.cx)
-        };
-        m.lazily(holds, "{x \\in S : P}'s P")
+            m.bool(self.body, &env, self.cx)
+        });
+        holds.map_err(|fault| {
+            if !undecided(&fault) {
+                return fault;
+            }
+            match base() {
+                Ok(set) => m.undecided_member(x, &set, self.body),
+                Err(refusal) if refusal.is_refusal() => refusal,
+                Err(_) => fault.demote_eval(),
+            }
+        })
     }
 }
 
 impl<'p> Machine<'p> {
+    /// The error `SetPredValue.member` raises in place of the `EvalException` it caught testing
+    /// `x`. The filter holds no source, as `CallStackTool` copies it without one, so whether TLC
+    /// wraps this error in turn is for the operation that asked the filter to say
+    fn undecided_member(&self, x: &Value, set: &Value, body: &Expr) -> Fault {
+        let shown = |v: &Value| {
+            formats::ppr(
+                &v.to_tla_string(self.budget())
+                    .unwrap_or_else(|_| v.to_string()),
+            )
+        };
+        let mut message = format!(
+            "Cannot decide if element:\n{}\n is element of:\n{}\nand satisfies the predicate",
+            shown(x),
+            shown(set)
+        );
+        if let Some(at) = self.prog.locations.get(&body.id()) {
+            message.push(' ');
+            message.push_str(&at.location());
+        }
+        self.replaces_caught(&[x, set], message)
+    }
+
     /// Whether every UNION reached through binary unions is built for this walk
     pub(super) fn fresh_unions(&self, expr: &Expr, depth: usize) -> bool {
         let Some(next) = depth.checked_sub(1) else {
@@ -428,6 +481,20 @@ impl<'p> Machine<'p> {
         id: value::LazyFilterId,
         into_vector: bool,
     ) -> Walked<Vec<Value>> {
+        self.walk_entry(id, into_vector).map_err(|failure| {
+            failure.map(|fault| {
+                self.leaves_filter(id, &self.filter_set(id), &fault);
+                fault
+            })
+        })
+    }
+
+    /// The set the lazy filter `id` filters
+    pub(super) fn filter_set(&self, id: value::LazyFilterId) -> Value {
+        self.lazy.filters.borrow()[id.0 as usize].set.clone()
+    }
+
+    fn walk_entry(&self, id: value::LazyFilterId, into_vector: bool) -> Walked<Vec<Value>> {
         let _g = self.enter()?;
         let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
         let budget = self.budget();
@@ -444,16 +511,11 @@ impl<'p> Machine<'p> {
             .into());
         }
         let members = Members::walk_in(&entry.set, budget, false, Some(self))?;
-        let cx = entry.ctx.as_ctx();
         let mut out = Vec::new();
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
+            if entry.test(self, &x)? {
                 budget.push(&mut out, x)?;
                 if into_vector {
                     budget.check_set_size(out.len() as u64)?;

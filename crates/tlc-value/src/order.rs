@@ -849,7 +849,7 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
             *v = crate::val::Listing::ValueOperation.list(l, b)?;
             return listed(v, n, b);
         }
-        Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
+        Lazy::FailedFilter(_, _, err) => return Err(err.raise(b)),
         // TLC's UserValue inherits Value.fingerPrint, which fails at once
         Lazy::Any => return Err(Fault::eval("cannot fingerprint ANY")),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
@@ -1154,7 +1154,7 @@ mod tests {
             lazy(Lazy::FailedFilter(
                 set(rec()),
                 b.items(vec![]).unwrap(),
-                TlcError::Eval("e".into()),
+                crate::FilterFailure::new(TlcError::Eval("e".into())),
             )),
             lazy(Lazy::Unreduced(
                 b.items(vec![rec()]).unwrap(),

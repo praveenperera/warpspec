@@ -1493,6 +1493,10 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
 
 /// The value of state atom `a` on `s`, or how it failed
 fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
+    m.fast_tool(|| state_value(m, a, s))
+}
+
+fn state_value<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
     let env = fresh(&a.env);
     match a.kind {
         AtomKind::Pred(e) => {
@@ -1534,6 +1538,15 @@ fn eval_step_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -
 
 /// The value of step atom `a` on the step from `s` to `t`, or how it failed
 fn step_atom<'p>(
+    m: &Machine<'p>,
+    a: &Atom<'p>,
+    s: &[Value],
+    t: &[Value],
+) -> Result<bool, AtomFault> {
+    m.fast_tool(|| step_value(m, a, s, t))
+}
+
+fn step_value<'p>(
     m: &Machine<'p>,
     a: &Atom<'p>,
     s: &[Value],

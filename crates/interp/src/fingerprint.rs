@@ -242,8 +242,9 @@ pub(crate) fn view_value(m: &Machine<'_>, state: &List<Value>) -> R<Option<Value
 /// with the plain tool, in a diagnostic pass too, so nothing the VIEW builds has a source, while
 /// a value the pass built and the VIEW reads keeps its own
 fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
-    m.fingerprinting(|| fingerprint(m.eval(view, &None, &Ctx::succ(None, t))?, m.budget()))
-        .map_err(|f| m.unsourced(f, view, t))
+    m.fingerprinting(view, t, || {
+        fingerprint(m.eval(view, &None, &Ctx::succ(None, t))?, m.budget())
+    })
 }
 
 /// The VIEW's value as TLC fingerprints it
@@ -261,5 +262,5 @@ fn unsorted(v: &Value, budget: Budget<'_>) -> R<()> {
 // a held filter whose predicate failed raises once TLC fingerprints it
 fn unfingerprintable(v: &Value, budget: Budget<'_>) -> R<()> {
     unsorted(v, budget)?;
-    value::failed_filter_error(v).map_or(Ok(()), Err)
+    value::failed_filter_error(v, budget).map_or(Ok(()), Err)
 }

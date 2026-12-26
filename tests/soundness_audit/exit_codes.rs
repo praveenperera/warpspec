@@ -4,13 +4,66 @@
 //! an action, a CONSTRAINT, an ACTION_CONSTRAINT or a `[][A]_v` property it happens.
 //! Simulation and `-dfid` exit 255 for any error computing a successor and 13 for any error in
 //! a `[][A]_v` property, and simulation 255 for an error computing the initial states. warpspec
-//! once exited 75 for all of them. Each case's codes are TLC 2026.11.28's (rev 40a7882), run
-//! with one worker, `-simulate num=1 -depth 5` and `-dfid 3`
+//! once exited 75 for all of them. Each case's codes were verified against TLC rev faafd17
+//! with one worker, `-simulate num=1 -depth 5 -seed 1` and `-dfid 3`
 
 use tempfile::tempdir;
 
-use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::harness::{AUTO_COLD, SelectCpu, json, run, stdout, tier0};
+use crate::support::{BACKENDS, arg, left_to_interpreter, write_spec};
+
+/// A finite function forced while replaying Next catches the body's error with its source
+#[test]
+fn deferred_finite_function_errors_in_next_replay() {
+    for expr in [
+        r"\E f \in {[k \in {1} |-> y']} : f = f",
+        r"\E f \in {[k \in {1, 2} |-> 1 \div 0]} : f[1] = 0",
+        r"\E f \in {[k \in {1} |-> 1 \div 0]} : f = f",
+    ] {
+        let dir = tempdir().unwrap();
+        let tla = format!(
+            r"---- MODULE FunctionReplay ----
+EXTENDS Naturals, Sequences
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == ({expr}) /\ x' = x /\ y' = y
+====
+"
+        );
+        let (spec, cfg) = write_spec(dir.path(), "FunctionReplay", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) =
+                crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+            let at = format!("{expr} on {backend}: {v}");
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            let totals = crate::support::stop_totals(&v);
+            let got = ["generated", "distinct", "queue", "depth"].map(|k| totals[k].as_u64());
+            assert_eq!(got, [1, 1, 0, 1].map(Some), "{at}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), 1, "{at}");
+            assert_eq!(
+                trace[0]["tla"],
+                serde_json::json!({"x":"0","y":"0"}),
+                "{at}"
+            );
+
+            let out = tier0(&["tlc", "-workers", "1", "-config", arg(&cfg)])
+                .cpu_backend_arg(backend)
+                .arg(&spec)
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .unwrap();
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{at}\n{text}");
+            assert!(
+                text.lines().any(|line| line == "Fingerprint Stack Trace:"),
+                "{at}\n{text}"
+            );
+        }
+    }
+}
 
 /// The error an expression raises
 #[derive(Clone, Copy, Debug)]
@@ -225,11 +278,28 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     let out = run(&args);
     let v = json(&out);
     let what = format!("{:?} {:?} {backend} {mode:?}", case.site, case.raise);
-    // a `[][A]_v` PROPERTY is checked with the liveness pass's graph, which `--compact` and
-    // `--dfid` do not keep, so they refuse it rather than answer
-    if matches!(case.site, Site::ActionProperty) && mode != Mode::Bfs && mode != Mode::Simulate {
-        assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-        assert_eq!(v["result"], "stopped", "{what}: {v}");
+    // The compiled runners cannot replay a failure partway through Init, preserve the
+    // simulator's property events, or finish a DFID action vector after a constraint raises.
+    // Automatic selection must still produce the probed TLC result in each of those cases
+    let interpreter_only = match mode {
+        Mode::Bfs => matches!(case.site, Site::InitConstraint { .. }),
+        Mode::Compact | Mode::Spill => false,
+        Mode::Simulate => matches!(
+            case.site,
+            Site::ActionProperty | Site::InitConstraint { .. }
+        ),
+        Mode::Dfid => matches!(
+            case.site,
+            Site::Constraint | Site::ActionConstraint | Site::InitConstraint { .. }
+        ),
+    };
+    if left_to_interpreter(
+        &what,
+        (backend, &[]),
+        interpreter_only,
+        out.status.code(),
+        &v,
+    ) {
         return;
     }
     let want = match mode {
@@ -243,7 +313,7 @@ fn check(case: &Case, backend: &str, mode: Mode) {
 }
 
 fn check_search(case: Case) {
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
         for mode in [Mode::Bfs, Mode::Simulate, Mode::Dfid] {
             check(&case, b, mode);
         }
@@ -254,6 +324,351 @@ fn check_storage(case: Case) {
     for b in BACKENDS {
         for mode in [Mode::Compact, Mode::Spill] {
             check(&case, b, mode);
+        }
+    }
+}
+
+/// A deferred function propagates a module error in Next. SetPredValue.member
+/// converts it to a runtime error. Both stop Init replay at the first failing state
+#[test]
+fn deferred_predicate_errors_follow_the_operation_and_check() {
+    let dir = tempdir().unwrap();
+    for (body, apply_exit) in [(r"1 \div 0 = k", 255), (r#"1 < "a""#, 255), ("k = y'", 75)] {
+        let apply = format!(r"\E f \in {{[k \in Nat |-> {body}]}} : f[1] = TRUE");
+        let member = format!(r"\E s \in {{{{k \in Nat : {body}}}}} : 1 \in s");
+        for (expr, next_exit) in [(apply, apply_exit), (member, 75)] {
+            let tla = format!(
+                r"---- MODULE DeferredError ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Many == x \in 0..2 /\ y = 0
+Step == x' = x /\ y' = y
+BadInit == Init /\ ENABLED ({expr})
+BadNext == ({expr}) /\ Step
+BadEnabled == ENABLED ({expr}) /\ Step
+Inv == x = 0 /\ ENABLED ({expr})
+V == <<x, ENABLED ({expr})>>
+====
+"
+            );
+            for (cfg, kind, exit, totals) in [
+                (
+                    "INIT BadInit\nNEXT Step",
+                    "init_evaluation",
+                    75,
+                    [0, 0, 0, 0],
+                ),
+                (
+                    "INIT Init\nNEXT BadNext",
+                    "next_evaluation",
+                    next_exit,
+                    [1, 1, 0, 1],
+                ),
+                (
+                    "INIT Init\nNEXT BadEnabled",
+                    "next_evaluation",
+                    next_exit,
+                    [1, 1, 0, 1],
+                ),
+                (
+                    "INIT Many\nNEXT Step\nINVARIANT Inv",
+                    "evaluation",
+                    75,
+                    [1, 1, 1, 1],
+                ),
+                (
+                    "INIT Many\nNEXT Step\nVIEW V",
+                    "init_evaluation",
+                    75,
+                    [1, 0, 0, 1],
+                ),
+            ] {
+                let (p, c) = write_spec(dir.path(), "DeferredError", &tla, cfg);
+                for backend in ["interp", crate::harness::AUTO_COLD] {
+                    let (code, v) =
+                        crate::support::check(&p, &c, backend, &["--threads".into(), "1".into()]);
+                    let at = format!("{expr} in {cfg} on {backend}: {v}");
+                    assert_eq!(code, Some(exit), "{at}");
+                    assert_eq!(v["result"], "error", "{at}");
+                    assert_eq!(v["error"]["kind"], kind, "{at}");
+                    assert!(v["violation"].is_null(), "{at}");
+                    let t = crate::support::stop_totals(&v);
+                    let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+                    assert_eq!(got, totals.map(Some), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// How TLC raises an error a filter's predicate meets inside another operation, checking an
+/// initial state that two more follow
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Through a value holding a source, as a `FingerprintException` its second pass over Init
+    /// goes past, counting every initial state
+    Fingerprint,
+    /// Where it is, which stops that pass at the first state
+    Nested,
+}
+
+impl Route {
+    fn generated(self) -> u64 {
+        match self {
+            Route::Fingerprint => 3,
+            Route::Nested => 1,
+        }
+    }
+}
+
+/// Runs the check of `expr` as an INVARIANT and as a CONSTRAINT, and gives each run's name,
+/// spec and cfg to `each`
+fn nested_filter_specs(
+    expr: &str,
+    mut each: impl FnMut(&str, bool, &std::path::Path, &std::path::Path),
+) {
+    let tla = format!(
+        r"---- MODULE NestedFilter ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x, y
+S == {{1, 2}}
+F == {{k \in Nat : 1 \div y = k}}
+G == {{k \in SUBSET {{1}} : 1 \div y = 1}}
+Init == x \in 0..2 /\ y = 0
+Next == UNCHANGED <<x, y>>
+Check == {expr}
+====
+"
+    );
+    for (keyword, invariant) in [("INVARIANT", true), ("CONSTRAINT", false)] {
+        let dir = tempdir().unwrap();
+        let cfg = format!("INIT Init\nNEXT Next\n{keyword} Check\n");
+        let (spec, cfg) = write_spec(dir.path(), "NestedFilter", &tla, &cfg);
+        each(&format!("{keyword} {expr}"), invariant, &spec, &cfg);
+    }
+}
+
+/// Asserts that `v` is TLC's error for a check raised by `route`
+fn assert_nested_filter(
+    at: &str,
+    invariant: bool,
+    route: Route,
+    code: Option<i32>,
+    v: &serde_json::Value,
+) {
+    assert_eq!(code, Some(75), "{at}: {v}");
+    assert_eq!(v["result"], "error", "{at}: {v}");
+    assert!(v["violation"].is_null(), "{at}: {v}");
+    let t = crate::support::stop_totals(v);
+    let got = ["generated", "distinct", "queue"].map(|k| t[k].as_u64());
+    let kept = u64::from(invariant);
+    assert_eq!(got, [route.generated(), kept, kept].map(Some), "{at}: {v}");
+}
+
+/// An error in a filter's predicate goes past an enclosing operation as TLC raises it there. A
+/// value the expression built wraps it in a `FingerprintException`, and an interval, a set
+/// computed at startup, the filter itself and a Java method do not. The totals differ, and a
+/// check that cannot tell which has to stop with no answer
+#[test]
+fn nested_filter_errors_follow_the_receivers_source() {
+    use Route::{Fingerprint, Nested};
+    let cases = [
+        // the filter tested or listed directly
+        (r"1 \in F", Nested),
+        (r"1 \notin F", Nested),
+        (r"\E k \in G : TRUE", Nested),
+        (r"(CHOOSE k \in G : TRUE) = 1", Nested),
+        (r"G \subseteq {{1}}", Nested),
+        (r"G = {}", Nested),
+        // a set written in the expression holds a source
+        (r"({1, 2} \cap F) # {3}", Fingerprint),
+        (r"({1, 2} \ F) # {3}", Fingerprint),
+        (r"1 \in (Nat \cap F)", Fingerprint),
+        (r"1 \in (Nat \ F)", Fingerprint),
+        (r"{1} \subseteq F", Fingerprint),
+        (r"Cardinality({1, 2} \cap F) = 0", Fingerprint),
+        (r"(CHOOSE k \in {1, 2} \cap F : TRUE) = 1", Fingerprint),
+        (r"\E k \in {1, 2} \cap F : TRUE", Fingerprint),
+        (r"\A k \in {1, 2} \cap F : TRUE", Fingerprint),
+        (r"({1, 2} \cap F) = {}", Fingerprint),
+        (r"{{1}} = G", Fingerprint),
+        (r"1 \in ({1, 2} \cap F)", Fingerprint),
+        (
+            r#"({1, 2} \cap {k \in Nat : Assert(FALSE, "no")}) # {3}"#,
+            Fingerprint,
+        ),
+        // an interval and a set computed at startup hold none
+        (r"((1..2) \cap F) # {3}", Nested),
+        (r"(S \cap F) # {3}", Nested),
+        (r"(1..2) \subseteq F", Nested),
+        // an unassigned prime follows the same rule
+        (r"ENABLED (x' = 1 /\ 1 \in {k \in Nat : k = y'})", Nested),
+        (
+            r"ENABLED (x' = 1 /\ ({1, 2} \cap {k \in Nat : k = y'}) # {3})",
+            Fingerprint,
+        ),
+        // so does an assignment that walks the set
+        (r"ENABLED (x' \in G)", Nested),
+        (r"ENABLED (x' \in ((1..2) \cap F))", Nested),
+        (r"ENABLED (x' \in ({1, 2} \cap F))", Fingerprint),
+        (r"ENABLED (x' \in [G -> {}])", Fingerprint),
+        // a Java method raises its own error in place of the one with a source
+        (
+            r"SelectSeq(<<1>>, LAMBDA q : ({1, 2} \cap F) # {3}) = <<1>>",
+            Nested,
+        ),
+        (
+            r"SortSeq(<<1, 2>>, LAMBDA a, b : ({1, 2} \cap F) # {3}) = <<1>>",
+            Nested,
+        ),
+        (r"Cardinality(G) = 0", Nested),
+        (
+            r"Cardinality({k \in SUBSET {1} : ({1, 2} \cap F) # {3}}) = 1",
+            Nested,
+        ),
+        (r"Cardinality({1} \cup G) = 1", Nested),
+    ];
+    for (expr, route) in cases {
+        nested_filter_specs(expr, |what, invariant, spec, cfg| {
+            for backend in ["interp", AUTO_COLD] {
+                let (code, v) =
+                    crate::support::check(spec, cfg, backend, &["--threads".into(), "1".into()]);
+                assert_nested_filter(&format!("{what} on {backend}"), invariant, route, code, &v);
+            }
+            let out = tier0(&["tlc", "-workers", "1", "-config", arg(cfg)])
+                .cpu_backend_arg("interp")
+                .arg(spec)
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .unwrap();
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{what}\n{text}");
+            assert_eq!(
+                text.lines().any(|line| line == "Fingerprint Stack Trace:"),
+                route == Fingerprint,
+                "{what}\n{text}"
+            );
+            // a compiled search answers as TLC does or not at all
+            let spill = spec.with_file_name("spill");
+            let spilled = [
+                "--compact",
+                "16",
+                "--slots",
+                "64",
+                "--spill-ram",
+                "0",
+                "--spill",
+                arg(&spill),
+            ];
+            for extra in [&[][..], &["--compact", "16"], &spilled] {
+                let mut args = vec!["--threads".to_owned(), "1".to_owned()];
+                args.extend(extra.iter().map(|&s| s.to_owned()));
+                let (code, v) = crate::support::check(spec, cfg, "jit", &args);
+                let at = format!("{what} on jit {extra:?}");
+                if code == Some(1) {
+                    assert_no_answer(&at, code, &v);
+                } else {
+                    assert_nested_filter(&at, invariant, route, code, &v);
+                }
+            }
+        });
+    }
+}
+
+/// Asserts that a check stopped with nothing of an answer
+fn assert_no_answer(at: &str, code: Option<i32>, v: &serde_json::Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert!(
+        v["violation"].is_null() && v["trace"].is_null(),
+        "{at}: {v}"
+    );
+    assert!(v["stats"].is_null(), "{at}: {v}");
+}
+
+/// Both sources a conditional may give reach one operation, so the interpreter cannot tell how
+/// TLC raises the error and does not count the states after it. With no state after it both
+/// ways give the same answer
+#[test]
+fn a_receiver_of_unknown_source_stops_unless_no_state_follows() {
+    let expr = r"((IF y = 0 THEN {1, 2} ELSE 1..2) \cap F) # {3}";
+    nested_filter_specs(expr, |what, _, spec, cfg| {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) =
+                crate::support::check(spec, cfg, backend, &["--threads".into(), "1".into()]);
+            assert_no_answer(&format!("{what} on {backend}"), code, &v);
+        }
+    });
+    let text = format!(
+        r"---- MODULE OneState ----
+EXTENDS Integers
+VARIABLES x, y
+F == {{k \in Nat : 1 \div y = k}}
+Init == x = 0 /\ y = 0
+Next == UNCHANGED <<x, y>>
+Check == {expr}
+====
+"
+    );
+    let dir = tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "OneState",
+        &text,
+        "INIT Init\nNEXT Next\nINVARIANT Check\n",
+    );
+    for backend in ["interp", AUTO_COLD] {
+        let (code, v) =
+            crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+        assert_nested_filter(backend, true, Route::Nested, code, &v);
+    }
+}
+
+/// In an action the exit is 75 either way, and only the stack's heading tells how the error
+/// left. An operator a Java method calls loses an undefined identifier's own class there too,
+/// on the compiled backends as well
+#[test]
+fn nested_filter_errors_in_next_name_the_receiver() {
+    for (guard, heading) in [
+        (r"({1, 2} \cap {k \in Nat : k = y'}) # {3}", true),
+        (r"((1..2) \cap {k \in Nat : k = y'}) # {3}", false),
+        (r"({1, 2} \ {k \in Nat : k = y'}) # {3}", true),
+        (r"{1} \subseteq {k \in Nat : k = y'}", true),
+        (r"1 \in {k \in Nat : k = y'}", false),
+        (r"UNCHANGED ({1, 2} \cap F)", true),
+        (r"SelectSeq(<<1, 2>>, LAMBDA q : q = y') = <<1>>", false),
+    ] {
+        let tla = format!(
+            r"---- MODULE NextFilter ----
+EXTENDS Integers, Sequences
+VARIABLES x, y
+F == {{k \in Nat : 1 \div y = k}}
+Init == x \in 0..2 /\ y = 0
+Next == x' = x /\ {guard} /\ y' = 0
+====
+"
+        );
+        let dir = tempdir().unwrap();
+        let (spec, cfg) = write_spec(dir.path(), "NextFilter", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let out = tier0(&["tlc", "-workers", "1", "-config", arg(&cfg)])
+                .cpu_backend_arg(backend)
+                .arg(&spec)
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .unwrap();
+            let text = stdout(&out);
+            let at = format!("{guard} on {backend}\n{text}");
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert!(
+                text.contains(
+                    "3 states generated, 3 distinct states found, 2 states left on queue"
+                ),
+                "{at}"
+            );
+            let printed = text.lines().any(|line| line == "Fingerprint Stack Trace:");
+            assert_eq!(printed, heading, "{at}");
         }
     }
 }

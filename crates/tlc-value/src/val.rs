@@ -90,6 +90,58 @@ pub struct LazyFunId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LazyFilterId(pub u32);
 
+/// Why a [`Lazy::FailedFilter`] stops: what its predicate raised on the member after the ones
+/// that passed
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FilterFailure {
+    error: TlcError,
+    /// The filter itself, which only a diagnostic pass keeps
+    filter: Option<LazyFilterId>,
+}
+
+impl FilterFailure {
+    /// A failure every use of the filter raises as it was met
+    pub fn new(error: TlcError) -> Self {
+        Self {
+            error,
+            filter: None,
+        }
+    }
+
+    /// A failure each use of `filter` meets again by running the predicate where the use is, so
+    /// that TLC's call stack there holds the predicate's expressions
+    pub fn met_again(error: TlcError, filter: LazyFilterId) -> Self {
+        Self {
+            error,
+            filter: Some(filter),
+        }
+    }
+
+    /// What the predicate raised
+    pub fn error(&self) -> &TlcError {
+        &self.error
+    }
+
+    /// The filter that meets the failure again, where one was kept
+    pub fn filter(&self) -> Option<LazyFilterId> {
+        self.filter
+    }
+
+    /// Raises the failure for a use that reached it
+    pub fn raise(&self, budget: Budget<'_>) -> Fault {
+        let Some(filter) = self.filter else {
+            return self.error.to_fault();
+        };
+        match budget
+            .lazy_eval()
+            .and_then(|eval| eval.filter_elements(filter))
+        {
+            Err(fault) => fault,
+            Ok(_) => Fault::Internal("a filter whose predicate failed before lists".into()),
+        }
+    }
+}
+
 /// Evaluator callbacks for opaque lazy functions (`FcnLambdaValue`) and lazy set filters
 /// (`SetPredValue`) held inside [`Value`]
 pub trait LazyEval {
@@ -132,10 +184,39 @@ pub struct Budget<'a> {
     size_check: SizeCheck,
     comparison: Comparison,
     listed: ListedSets,
+    sources: ValueSources,
     /// What the check may hold in memory, which a large value is admitted against
     memory: Option<&'a Gate>,
     /// Evaluator callback for opaque lazy functions and filters, present during evaluation
     eval: Option<&'a dyn LazyEval>,
+}
+
+/// Which value sources can affect the exception TLC reports
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ValueSources {
+    /// Ordinary checks account for the diagnostic replay
+    #[default]
+    Tracked,
+    /// A VIEW that reads values the diagnostic pass may have built, but builds none with a source
+    Inherited,
+    /// FastTool evaluates graph atoms, and a VIEW that reads no such value, without any
+    None,
+}
+
+impl ValueSources {
+    /// What leaves a receiver whose `handler` runs only where it holds a source
+    fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
+        match self {
+            Self::Tracked => handler(fault),
+            Self::None => fault,
+            Self::Inherited if fault.class().exit_depends_on_source() => {
+                Fault::unsupported(format!(
+                    "an error in a VIEW, inside an operation on a value the state may have built, where TLC's exit depends on it: {fault}"
+                ))
+            }
+            Self::Inherited => handler(fault),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +279,7 @@ impl<'a> Budget<'a> {
             size_check: SizeCheck::Evaluation,
             comparison: Comparison::Tlc,
             listed: ListedSets::Tlc,
+            sources: ValueSources::Tracked,
             cutoff: None,
             ticks: None,
             expired: None,
@@ -286,6 +368,17 @@ impl<'a> Budget<'a> {
     pub fn with_eval(mut self, eval: &'a dyn LazyEval) -> Self {
         self.eval = Some(eval);
         self
+    }
+
+    /// Use the current tool's sources without changing values shared with replay
+    pub fn with_sources(mut self, sources: ValueSources) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    /// Apply a value's exception handler only when TLC can attach a source
+    pub fn on_source(self, handler: impl FnOnce(Fault) -> Fault) -> impl FnOnce(Fault) -> Fault {
+        move |fault| self.sources.caught(fault, handler)
     }
 
     /// The evaluator callback, or `Unsupported` outside evaluation
@@ -822,14 +915,30 @@ enum ListingState {
     },
 }
 
+/// Whether TLC holds `set` as a `SetPredValue`, which `CallStackTool.eval` copies without its
+/// source each time an expression evaluates to one
+fn drops_source(set: &Lazy) -> bool {
+    match set {
+        Lazy::Filter(_) | Lazy::FailedFilter(..) | Lazy::Unreduced(_, _, Origin::Filter(..)) => {
+            true
+        }
+        Lazy::Held(_, Value::Lazy(held)) => drops_source(held),
+        _ => false,
+    }
+}
+
 impl LazySet {
     /// A set built in the expression being evaluated. Module values come
     /// from Java overrides, outside Tool's calls to setSource
     pub fn new(set: Lazy) -> Self {
         let source = match set {
-            Lazy::Any | Lazy::Perms(_) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
-                SetSource::None
-            }
+            Lazy::Any
+            | Lazy::Perms(_)
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Seq(_) => SetSource::None,
             _ => SetSource::Expression,
         };
         let listing = match set {
@@ -864,6 +973,10 @@ impl LazySet {
     }
 
     fn with_source(set: Lazy, source: SetSource, listing: ListingState) -> Self {
+        let source = match drops_source(&set) {
+            true => SetSource::None,
+            false => source,
+        };
         Self(Rc::new(LazyObject {
             order: None,
             set,
@@ -992,25 +1105,26 @@ impl LazySet {
     }
 
     /// Apply TLC's hasSource check at the operation that caught the fault
-    pub fn caught(&self, fault: Fault) -> Fault {
-        if self.source() == SetSource::Expression {
-            fault.wrapped().sourced()
-        } else {
-            fault
+    pub fn caught(&self, fault: Fault, budget: Budget<'_>) -> Fault {
+        match self.source() {
+            SetSource::Expression => budget
+                .sources
+                .caught(fault, |fault| fault.wrapped().sourced()),
+            SetSource::None => fault,
         }
     }
 
     // CallStackTool copies SetPredValue without its source. A held set
     // delegates to the original object, which still owns its source
-    fn composite_fault(&self, fault: Fault) -> Fault {
+    fn composite_fault(&self, fault: Fault, budget: Budget<'_>) -> Fault {
         match &**self {
             Lazy::Any
             | Lazy::Perms(_)
-            | Lazy::Interval(..)
             | Lazy::Held(..)
             | Lazy::Filter(_)
             | Lazy::FailedFilter(..) => fault,
-            Lazy::Nat
+            Lazy::Interval(..)
+            | Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
             | Lazy::Seq(_)
@@ -1022,7 +1136,7 @@ impl LazySet {
             | Lazy::Cap(..)
             | Lazy::Diff(..)
             | Lazy::Union(_)
-            | Lazy::Unreduced(..) => self.caught(fault),
+            | Lazy::Unreduced(..) => self.caught(fault, budget),
         }
     }
 }
@@ -1101,7 +1215,7 @@ pub enum Lazy {
     /// `SetPredValue` without evaluating `P`, yields `passed` on demand in `elements()`, and
     /// raises the fault only if walked past `passed` or forced (`toSetEnum`, `toString`,
     /// `size`, `=`, or `fingerPrint`)
-    FailedFilter(Value, Items<Value>, TlcError),
+    FailedFilter(Value, Items<Value>, FilterFailure),
 }
 
 impl Lazy {
@@ -2043,7 +2157,7 @@ impl Value {
     /// operand. A normalized set still delegates membership to the original
     pub fn at_source(self) -> Self {
         match self {
-            Self::Lazy(l) if l.source() == SetSource::None => {
+            Self::Lazy(l) if l.source() == SetSource::None && !drops_source(&l) => {
                 let set = match &*l {
                     Lazy::Held(xs, base) => Lazy::Held(xs.clone(), base.clone().at_source()),
                     set => set.clone(),
@@ -2526,7 +2640,7 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
             Ok(None)
         }
         Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
-        Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
+        Lazy::FailedFilter(_, _, err) => Err(err.raise(budget)),
         Lazy::Subset(_) => {
             let _ = tlc_size(a, budget)?;
             materialize(l, budget).map(Some)
@@ -3420,17 +3534,20 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
         Lazy::Unreduced(..) | Lazy::Perms(_) => listed(out),
         Lazy::Union(_) => listed(out).map_err(|f| {
             // only the outer UnionValue owns the source on the enumeration failure
-            set.caught(match f {
-                Fault::Sourced(message) => Fault::eval(message),
-                other => other,
-            })
+            set.caught(
+                match f {
+                    Fault::Sourced(message) => Fault::eval(message),
+                    other => other,
+                },
+                budget,
+            )
         }),
         Lazy::Any => {
             out.push_str("ANY");
             Ok(())
         }
         Lazy::Held(xs, _) => written(&Value::Set(xs.clone()), out),
-        Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
+        Lazy::FailedFilter(_, _, err) => Err(err.raise(budget)),
         // TLC lists a union, intersection or difference to write it, which fails when a side
         // it must list is infinite
         Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) => {
@@ -3565,7 +3682,7 @@ fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>, budget: Budget
 pub fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
     let result = size_inner(v, budget);
     match v {
-        Value::Lazy(l) => result.map_err(|f| l.composite_fault(f)),
+        Value::Lazy(l) => result.map_err(|f| l.composite_fault(f, budget)),
         _ => result,
     }
 }
@@ -3630,10 +3747,34 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
             l.list_permutations(budget);
             Ok(xs.len() as u64)
         }
-        Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
+        Lazy::FailedFilter(_, _, err) => Err(err.raise(budget)),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Err(Fault::eval(format!(
             "Attempted to compute the number of elements in the overridden value {v}."
         ))),
+        // TLC lists the left side, testing each member it meets against the right one, until
+        // the filter there fails
+        Lazy::Diff(Value::Lazy(left), right)
+            if let Lazy::FailedFilter(base, passed, failure) = &**left =>
+        {
+            for x in passed.iter() {
+                budget.tick()?;
+                member(x, right, budget).map_err(|f| match walks_sorted(base) {
+                    true => f,
+                    false => Fault::maybe_eval(format!(
+                        "the number of elements in {v}, whose error depends on the order TLC walks its members in"
+                    )),
+                })?;
+            }
+            Err(failure.raise(budget))
+        }
+        // which error TLC meets first is unknown, and only a source gives them all one exit
+        Lazy::Diff(left, _)
+            if budget.sources != ValueSources::Tracked && filter_failure(left).is_some() =>
+        {
+            Err(Fault::maybe_eval(format!(
+                "the number of elements in {v}, which contains a filter whose predicate fails"
+            )))
+        }
         Lazy::Diff(..) => Err(Fault::eval(format!(
             "Attempted to compute the number of elements in {v}, which TLC cannot list"
         ))),
@@ -3746,7 +3887,7 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
             if !passed.is_empty() {
                 Ok(false)
             } else {
-                Err(err.to_fault())
+                Err(err.raise(budget))
             }
         }
         // `Seq(S)` holds `<<>>`, and TLC's Sequences answers by its bound, which `Seq` sets to
@@ -3777,7 +3918,8 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         // `SetCupValue$Enumerator.<init>` checks both operands are enumerable and opens both
         // enumerators before `nextElement()` pulls from the left and short-circuits on a hit
         Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Union(_) => {
-            Ok(!has_element_after_init(v, budget).map_err(Fault::demote_module)?)
+            Ok(!has_element_after_init(v, budget)
+                .map_err(budget.on_source(Fault::demote_module))?)
         }
     }
 }
@@ -4203,7 +4345,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Filter(_) | Lazy::Diff(..) => {
             return Ok(());
         }
-        Lazy::Union(s) if is_unlisted(l) || failed_filter_error(s).is_some() => return Ok(()),
+        Lazy::Union(s) if is_unlisted(l) || filter_failure(s).is_some() => return Ok(()),
         Lazy::FailedFilter(base, passed, err) => {
             let mut b = base.clone();
             normalize_in_place(&mut b, budget)?;
@@ -4445,7 +4587,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
             Lazy::Filter(_) => Err(opaque()),
-            Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
+            Lazy::FailedFilter(_, _, err) => Err(err.error().to_fault()),
             Lazy::Unreduced(_, _, Origin::Enum) => Err(Fault::eval(format!(
                 "Failed to compare members when printing {v}"
             ))),
@@ -4565,7 +4707,7 @@ pub fn holds_unsorted(v: &Value) -> bool {
 /// The comparison error TLC raises sorting an unsorted set enumeration ([`Origin::Enum`])
 /// inside `v`, when `v` holds one
 pub fn unsorted_error(v: &Value, budget: Budget<'_>) -> Option<Fault> {
-    sort_failure(v, budget).map(|(set, fault)| set.caught(fault))
+    sort_failure(v, budget).map(|(set, fault)| set.caught(fault, budget))
 }
 
 /// An incompatible comparison that fails again when TLC prints the initial state
@@ -4605,21 +4747,26 @@ fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fa
 
 /// The deferred error TLC raises fingerprinting `v` when `v` holds a lazy filter whose
 /// predicate failed ([`Lazy::FailedFilter`])
-pub fn failed_filter_error(v: &Value) -> Option<Fault> {
+pub fn failed_filter_error(v: &Value, budget: Budget<'_>) -> Option<Fault> {
+    filter_failure(v).map(|failure| failure.raise(budget))
+}
+
+/// The failure [`failed_filter_error`] raises
+pub fn filter_failure(v: &Value) -> Option<&FilterFailure> {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             None
         }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(failed_filter_error),
-        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| failed_filter_error(x)),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(filter_failure),
+        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| filter_failure(x)),
         Value::Fun(kv, _) => kv
             .iter()
-            .find_map(|(k, x)| failed_filter_error(k).or_else(|| failed_filter_error(x))),
+            .find_map(|(k, x)| filter_failure(k).or_else(|| filter_failure(x))),
         Value::Lazy(l) if matches!(l.0.listing, ListingState::ModelUnion { .. }) => None,
         Value::Lazy(l) => match &**l {
-            Lazy::FailedFilter(_, _, err) => Some(err.to_fault()),
-            Lazy::Union(s) => failed_filter_error(s),
-            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.iter().find_map(failed_filter_error),
+            Lazy::FailedFilter(_, _, err) => Some(err),
+            Lazy::Union(s) => filter_failure(s),
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.iter().find_map(filter_failure),
             _ => None,
         },
     }
@@ -4706,7 +4853,7 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
         | Lazy::Cap(..)
         | Lazy::Diff(..)
         | Lazy::Filter(_) => None,
-        Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
+        Lazy::FailedFilter(_, _, err) => return Err(err.raise(budget)),
         Lazy::Subset(s) => match set_len(s, budget)? {
             Some(n) if n < 63 => Some(1u64 << n),
             _ => None,
@@ -4856,7 +5003,7 @@ impl Listing {
             return l
                 .normalize_literal(xs, budget)
                 .map(Value::Set)
-                .map_err(|f| l.caught(f));
+                .map_err(|f| l.caught(f, budget));
         }
         let result = materialize_inner(l, budget, !matches!(self, Self::Elements));
         if result.is_ok() {
@@ -4864,7 +5011,7 @@ impl Listing {
         }
         // nextElement and toSetEnum walk outside the union's handler
         if matches!(self, Self::ValueOperation) && matches!(**l, Lazy::Cup(..) | Lazy::Union(_)) {
-            result.map_err(|f| l.caught(f))
+            result.map_err(|f| l.caught(f, budget))
         } else {
             result
         }
@@ -4910,7 +5057,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         return budget.lazy_eval()?.filter_materialize(*id);
     }
     if let Lazy::FailedFilter(_, _, err) = l {
-        return Err(err.to_fault());
+        return Err(err.raise(budget));
     }
     if let Lazy::Cap(a, b) = l {
         if !a.is_set() || !b.is_set() {
@@ -4951,7 +5098,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         let mut out = Vec::new();
         for x in ms.iter() {
             budget.tick()?;
-            if member(x, other, budget).map_err(Fault::demote_module)? {
+            if member(x, other, budget).map_err(budget.on_source(Fault::demote_module))? {
                 budget.push(&mut out, x.clone())?;
                 if check_bound {
                     budget.check_set_size(out.len() as u64)?;
@@ -4986,7 +5133,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         let mut out = Vec::new();
         for x in ms.iter() {
             budget.tick()?;
-            if !member(x, b, budget).map_err(Fault::demote_module)? {
+            if !member(x, b, budget).map_err(budget.on_source(Fault::demote_module))? {
                 budget.push(&mut out, x.clone())?;
                 if check_bound {
                     budget.check_set_size(out.len() as u64)?;
@@ -5118,7 +5265,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 )));
             }
             if let Lazy::Diff(a, _) = l
-                && failed_filter_error(a).is_some()
+                && filter_failure(a).is_some()
             {
                 return Err(Fault::maybe_eval(format!(
                     "listing {s}, whose left side is a lazy filtered set whose predicate fails"
@@ -5283,7 +5430,7 @@ pub(crate) fn search(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<us
     let mut hi = xs.len();
     while lo < hi {
         let mid = (lo + hi) / 2;
-        match cmp(x, &xs[mid], budget).map_err(Fault::wrapped)? {
+        match cmp(x, &xs[mid], budget).map_err(budget.on_source(Fault::wrapped))? {
             Ordering::Less => hi = mid,
             Ordering::Greater => lo = mid + 1,
             Ordering::Equal => return Ok(Ok(mid)),
@@ -5300,13 +5447,14 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             if let Lazy::Perms(base) = &**l
                 && l.permutation_listing().is_some_and(Listed::known) =>
         {
-            crate::stdlib::search_permutations(x, base, budget).map_err(Fault::wrapped)
+            crate::stdlib::search_permutations(x, base, budget)
+                .map_err(budget.on_source(Fault::wrapped))
         }
         Value::Lazy(l) => match l.sorted_literal() {
             Some(xs) => member(x, &Value::Set(xs.clone()), budget),
             None => lazy_member(x, l, s, budget),
         }
-        .map_err(|f| l.composite_fault(f)),
+        .map_err(|f| l.composite_fault(f, budget)),
         v => Err(Fault::eval(format!(
             "Attempted to check if {} {x} is in {} {v}, which is not a set",
             x.describe(),
@@ -5450,16 +5598,14 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         Lazy::Cup(a, b, _) => Ok(member(x, a, budget)? || member(x, b, budget)?),
         Lazy::Cap(a, b) => Ok(member(x, a, budget)? && member(x, b, budget)?),
         Lazy::Diff(a, b) => Ok(member(x, a, budget)? && !member(x, b, budget)?),
-        Lazy::Filter(id) => budget
-            .lazy_eval()?
-            .filter_member(*id, x)
-            .map_err(Fault::demote_module),
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_member(*id, x),
         Lazy::Unreduced(xs, walk, origin) => unreduced_member(x, xs, *walk, origin, s, budget),
         Lazy::Union(sets) => union_member(x, sets, budget),
         // TLC tests a member against the set it holds, never against the listing
         Lazy::Held(_, held) => member(x, held, budget),
         Lazy::FailedFilter(base, _, _) => {
-            if !member(x, base, budget).map_err(Fault::demote_module)? {
+            // SetPredValue catches EvalException even when FastTool gives it no source
+            if !member(x, base, budget).map_err(Fault::demote_eval)? {
                 return Ok(false);
             }
             Err(Fault::unsupported(format!(
@@ -5525,9 +5671,9 @@ pub fn union_finite(sets: &Value, budget: Budget<'_>) -> R<bool> {
         )));
     }
     let infinite = union_walk(sets, "IsFiniteSet(UNION S)", budget, &|m| {
-        Ok(!finite_val(m, budget).map_err(Fault::demote_module)?)
+        Ok(!finite_val(m, budget).map_err(budget.on_source(Fault::demote_module))?)
     })
-    .map_err(Fault::demote_module)?;
+    .map_err(budget.on_source(Fault::demote_module))?;
     Ok(!infinite)
 }
 
@@ -5740,7 +5886,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
             Lazy::FailedFilter(base, passed, err) => {
                 check_enumerator_init(base, budget)?;
                 if passed.is_empty() {
-                    return Err(err.to_fault());
+                    return Err(err.raise(budget));
                 }
                 if walks_sorted(base) {
                     Ok(true)
@@ -5778,8 +5924,10 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
             Lazy::Union(inner) => {
                 check_walk_start(inner, budget)?;
                 union_walk(inner, "checking whether UNION S is empty", budget, &|m| {
-                    check_enumerator_init(m, budget).map_err(Fault::demote_module)?;
-                    has_element_after_init(m, budget).map_err(Fault::demote_module)
+                    check_enumerator_init(m, budget)
+                        .map_err(budget.on_source(Fault::demote_module))?;
+                    has_element_after_init(m, budget)
+                        .map_err(budget.on_source(Fault::demote_module))
                 })
             }
             Lazy::FunSet(..) | Lazy::RecSet(..) | Lazy::Product(..) => {
@@ -5801,7 +5949,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                 };
                 check_walk_start(walk, budget)?;
                 union_walk(walk, "enumeration", budget, &|x| {
-                    member(x, other, budget).map_err(Fault::demote_module)
+                    member(x, other, budget).map_err(budget.on_source(Fault::demote_module))
                 })
             }
             Lazy::Diff(a, b) => {
@@ -5812,7 +5960,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                 }
                 check_walk_start(a, budget)?;
                 union_walk(a, "enumeration", budget, &|x| {
-                    Ok(!member(x, b, budget).map_err(Fault::demote_module)?)
+                    Ok(!member(x, b, budget).map_err(budget.on_source(Fault::demote_module))?)
                 })
             }
             Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
@@ -5850,7 +5998,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
             Lazy::FailedFilter(base, passed, err) => {
                 check_enumerator_init(base, budget)?;
                 if passed.is_empty() {
-                    return Err(err.to_fault());
+                    return Err(err.raise(budget));
                 }
                 if walks_sorted(base) {
                     Ok(Some(passed[0].clone()))
@@ -5949,7 +6097,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 check_walk_start(walk, budget)?;
                 let found = std::cell::RefCell::new(None);
                 union_walk(walk, "enumeration", budget, &|x| {
-                    if member(x, other, budget).map_err(Fault::demote_module)? {
+                    if member(x, other, budget).map_err(budget.on_source(Fault::demote_module))? {
                         *found.borrow_mut() = Some(x.clone());
                         return Ok(true);
                     }
@@ -5961,7 +6109,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 check_walk_start(a, budget)?;
                 let found = std::cell::RefCell::new(None);
                 union_walk(a, "enumeration", budget, &|x| {
-                    if !member(x, b, budget).map_err(Fault::demote_module)? {
+                    if !member(x, b, budget).map_err(budget.on_source(Fault::demote_module))? {
                         *found.borrow_mut() = Some(x.clone());
                         return Ok(true);
                     }
@@ -6039,7 +6187,7 @@ fn union_walk(
                         "{what} over {sets}, whose answer depends on the order TLC walks its members in"
                     )));
                 }
-                return Err(err.to_fault());
+                return Err(err.raise(budget));
             }
             _ => {}
         }
@@ -6278,7 +6426,7 @@ fn kept(
     let mut out = Vec::new();
     for x in xs.iter() {
         budget.tick()?;
-        if keep(x).map_err(Fault::demote_module)? {
+        if keep(x).map_err(budget.on_source(Fault::demote_module))? {
             budget.push(&mut out, x.clone())?;
         }
     }
@@ -6406,7 +6554,7 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
                 "Attempted to enumerate the non-enumerable set {v} computing TLCEval"
             )));
         }
-        Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
+        Lazy::FailedFilter(_, _, err) => return Err(err.raise(budget)),
         // `SetEnumValue.toSetEnum` is the enumeration itself, unsorted, repeats and all
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) if !cached => return Ok(v),
         _ => {}
@@ -6533,8 +6681,8 @@ fn unreduced_member(
 pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     // EnumerableValue.isSubsetEq catches failures both opening and walking the enumeration
     subseteq_inner(a, b, budget).map_err(|f| match a {
-        Value::Lazy(l) => l.caught(f),
-        _ => f.wrapped(),
+        Value::Lazy(l) => l.caught(f, budget),
+        _ => budget.on_source(Fault::wrapped)(f),
     })
 }
 
@@ -6715,7 +6863,7 @@ mod tests {
             Lazy::FailedFilter(
                 good.clone(),
                 B.items(vec![]).unwrap(),
-                TlcError::Eval("index".into()),
+                FilterFailure::new(TlcError::Eval("index".into())),
             ),
         ] {
             let tuple = Value::tuple(B.items(vec![Value::Lazy(LazySet::new(set))]).unwrap());
@@ -6727,7 +6875,7 @@ mod tests {
         let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
             good,
             B.items(vec![]).unwrap(),
-            TlcError::Module("division".into()),
+            FilterFailure::new(TlcError::Module("division".into())),
         )));
         assert!(matches!(
             Value::module_fault(&filter, "range"),
@@ -6790,7 +6938,7 @@ mod tests {
         let filter = lazy(Lazy::FailedFilter(
             interval(0, 1),
             Items::small(vec![]),
-            fault.clone(),
+            FilterFailure::new(fault.clone()),
         ));
         let cup = lazy(Lazy::cup(Value::empty_set(), filter.clone()));
         let nested = lazy(Lazy::cup(cup.clone(), Value::empty_set()));

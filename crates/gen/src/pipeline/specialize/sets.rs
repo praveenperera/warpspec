@@ -849,7 +849,7 @@ impl<'a> Spec<'a> {
             Keep::Pred(b, p, env) => {
                 let benv =
                     self.bind_context(std::slice::from_ref(*b), std::slice::from_ref(m), env, id)?;
-                self.raising(self.raising.demoted(), |s| {
+                self.raising(self.raising.caught(), |s| {
                     s.truth(p, &benv, st, "a set filter's predicate")
                 })
             }
@@ -1074,10 +1074,28 @@ impl<'a> Spec<'a> {
         let target = self.set_val(right, env, st)?;
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let r = self.order_free(known, id, |s| {
-            s.all_members(left_val, &target, elem_kind, st, id)
+            // the set on the left tests each member, so its handler wraps what a test raises
+            s.raising(s.raising.source_demoted(), |s| {
+                s.all_members(left_val, &target, elem_kind, st, id)
+            })
         });
         self.unlisted = outer;
         r
+    }
+
+    /// Whether `x`, a member of the set a `\cap` or `\` lists, is in the other operand `target`:
+    /// the listed set runs the test, so its handler wraps what the test raises
+    fn member_of_operand(
+        &mut self,
+        x: CoreVal,
+        target: &SetVal<'a>,
+        x_kind: FuncKind,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.raising(self.raising.source_demoted(), |s| {
+            s.member(x, target, x_kind, st, id)
+        })
     }
 
     /// Filters a reducible set `base` by membership in a lazy or unknown set `target`, keeping
@@ -1102,8 +1120,13 @@ impl<'a> Spec<'a> {
                 let mut kept: Vec<CanonValue> = Vec::new();
                 let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
                 for m in ms {
-                    let inside =
-                        self.member(CoreVal::Static(m.clone()), target, member_kind, st, id)?;
+                    let inside = self.member_of_operand(
+                        CoreVal::Static(m.clone()),
+                        target,
+                        member_kind,
+                        st,
+                        id,
+                    )?;
                     let keep = if keep_in { inside } else { self.not(inside) };
                     match static_bool(&keep) {
                         Some(true) => kept.push(m),
@@ -1133,7 +1156,7 @@ impl<'a> Spec<'a> {
                 };
                 let body = self.looped(|s| {
                     s.block(|s| {
-                        let inside = s.member(x, target, member_kind, st, id)?;
+                        let inside = s.member_of_operand(x, target, member_kind, st, id)?;
                         Ok(if keep_in { inside } else { s.not(inside) })
                     })
                 })?;
@@ -1765,7 +1788,7 @@ impl<'a> Spec<'a> {
                 self.unlisted = outer;
                 r
             }
-            SetVal::Sourced(inner) => self.raising(self.raising.demoted(), |s| {
+            SetVal::Sourced(inner) => self.raising(self.raising.source_demoted(), |s| {
                 s.member(x, inner, x_kind, st, id)
             }),
             SetVal::Listed(values) => {
@@ -2206,10 +2229,11 @@ impl<'a> Spec<'a> {
                 ),
             },
             SetVal::Filter { base, pred, env } => {
-                let inside = self.member(x.clone(), base, x_kind, st, id)?;
-                self.short(true, inside, |s| {
-                    let benv = s.push_env(env, vec![Bound::Val(x)]);
-                    s.raising(s.raising.demoted(), |s| {
+                // SetPredValue.member catches failures in both the base test and the predicate
+                self.raising(self.raising.caught(), |s| {
+                    let inside = s.member(x.clone(), base, x_kind, st, id)?;
+                    s.short(true, inside, |s| {
+                        let benv = s.push_env(env, vec![Bound::Val(x)]);
                         s.truth(pred, &benv, st, "a set filter's predicate")
                     })
                 })

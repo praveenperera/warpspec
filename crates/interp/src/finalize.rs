@@ -997,8 +997,7 @@ fn alias_on(
     let cx = Ctx {
         cur: St::Full(state),
         next: St::Full(next),
-        primed: false,
-        enabled: false,
+        ..Ctx::CONSTANT
     };
     let (r, lookup_raised) = m.with_levels(level, Some(successor), || {
         m.in_context(Context::Alias(frame), || {

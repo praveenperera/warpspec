@@ -1,13 +1,13 @@
 //! Evaluating a function's target or a domain with TLC's KeepLazy, and TLC's lazy values
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
-use warpspec_sema::hir::{Bind, Expr, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind};
 
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
-use crate::eval::env::{Binding, Closure, Env, destructure_slots, lookup, push};
+use crate::eval::env::{Binding, Closure, Env, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
@@ -62,8 +62,8 @@ impl<'p> Machine<'p> {
         Ok(Value::LazyFun(id))
     }
 
-    /// Stores a lazy filter closure in the arena and returns its opaque lazy set value
-    pub(super) fn alloc_lazy_filter(&self, entry: LazyFilterEntry<'p>) -> R<Value> {
+    /// Stores a lazy filter closure in the arena and returns its handle there
+    pub(super) fn alloc_lazy_filter(&self, entry: LazyFilterEntry<'p>) -> R<value::LazyFilterId> {
         let extra =
             Self::snap_bytes(&entry.ctx.cur).saturating_add(Self::snap_bytes(&entry.ctx.next));
         if extra > 0 {
@@ -71,12 +71,10 @@ impl<'p> Machine<'p> {
                 .memory
                 .admit_value_growth(extra, || "lazy filter closure".to_string())?;
         }
-        let id = self.lazy.filters.borrow_mut().insert(
-            entry,
-            value::LazyFilterId,
-            &self.limits.memory,
-        )?;
-        Ok(Value::Lazy(LazySet::new(Lazy::Filter(id))))
+        self.lazy
+            .filters
+            .borrow_mut()
+            .insert(entry, value::LazyFilterId, &self.limits.memory)
     }
 
     /// `r`, computed eagerly for `what`, which TLC computes only where it is used: an error
@@ -253,14 +251,34 @@ impl<'p> Machine<'p> {
                 continue;
             }
             match &e.kind {
-                // fingerprinting a state evaluates with no call-stack tool, which sets none
-                ExprKind::Tuple(_) | ExprKind::Record(_) if self.untraced() => {
-                    return ValueSource::Unsourced;
+                // Tool.evalAppl sets the source of the tuples, records and sets it builds, and of
+                // the operand a set operator returns. Fingerprinting a state evaluates with no
+                // call-stack tool, which sets none
+                ExprKind::Tuple(_)
+                | ExprKind::Record(_)
+                | ExprKind::SetEnum(_)
+                | ExprKind::SetMap(..)
+                | ExprKind::FuncSet(..)
+                | ExprKind::RecordSet(_)
+                | ExprKind::Product(_)
+                | ExprKind::Builtin(
+                    BuiltinId::Union
+                    | BuiltinId::Intersect
+                    | BuiltinId::SetMinus
+                    | BuiltinId::BigUnion
+                    | BuiltinId::Domain
+                    | BuiltinId::Subset,
+                    _,
+                ) => {
+                    return self.built_at(e);
                 }
-                // Tool.evalAppl sets the source of the TupleValue and RecordValue it builds
-                ExprKind::Tuple(_) | ExprKind::Record(_) => return ValueSource::Built(e.id()),
-                // a cfg constant, or a definition SpecProcessor computed at startup
-                ExprKind::Const(_) => return ValueSource::Unsourced,
+                // a cfg constant, a definition SpecProcessor computed at startup, or the result
+                // of a module's Java method
+                ExprKind::Const(_)
+                | ExprKind::Builtin(
+                    BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
+                    _,
+                ) => return ValueSource::Unsourced,
                 ExprKind::Var(i) => return self.var_source(i.index(), false, &cx),
                 ExprKind::Primed(i) => return self.var_source(i.index(), true, &cx),
                 ExprKind::Prime(x) if !cx.primed => {
@@ -305,6 +323,40 @@ impl<'p> Machine<'p> {
         ValueSource::Unknown
     }
 
+    /// The source `Tool.setSource` gives a value TLC builds at `e`, which only its call-stack tool
+    /// does
+    pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
+        match self.untraced() {
+            true => ValueSource::Unsourced,
+            false => ValueSource::Built(e.id()),
+        }
+    }
+
+    /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
+    /// tells of it, else what the expression does ([`Self::built_by`])
+    pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
+        match self.source_of(v) {
+            ValueSource::Unknown => self.built_by(e, env, cx),
+            known => known,
+        }
+    }
+
+    /// The source an error comparing two operands leaves through. TLC compares through the left
+    /// value, `x.equals(y)`, and a scalar there only prints the right one
+    pub(super) fn comparison(
+        &self,
+        [(a, x), (b, y)]: [(&'p Expr, &Value); 2],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> ValueSource {
+        match x {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
+                ValueSource::Unsourced
+            }
+            _ => self.between(self.receiver(a, x, env, cx), self.receiver(b, y, env, cx)),
+        }
+    }
+
     /// A nested operand needs a value slot even for an unapplied lambda
     pub(super) fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         match self.eval_lazy_mode(x, env, cx, FunctionTarget::KeepLazy)? {
@@ -329,21 +381,12 @@ impl<'p> Machine<'p> {
 
 impl<'p> value::LazyEval for Machine<'p> {
     fn filter_member(&self, id: value::LazyFilterId, x: &Value) -> R<bool> {
-        let _g = self.enter()?;
-        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        if !value::member(x, &entry.set, budget).map_err(Fault::demote_module)? {
-            return Ok(false);
-        }
-        let slots = destructure_slots(entry.bind, x)?;
-        let env2 = push(&entry.env, slots);
-        let cx = entry.ctx.as_ctx();
-        self.bool(entry.body, &env2, &cx)
-            .map_err(Fault::demote_module)
+        self.filter_test(id, x)
+            .inspect_err(|f| self.leaves_filter(id, &self.filter_set(id), f))
     }
 
     fn filter_base(&self, id: value::LazyFilterId) -> R<Value> {
-        Ok(self.lazy.filters.borrow()[id.0 as usize].set.clone())
+        Ok(self.filter_set(id))
     }
 
     fn filter_materialize(&self, id: value::LazyFilterId) -> R<Value> {
@@ -357,34 +400,34 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
-        let _g = self.enter()?;
-        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        let non_enum = match &entry.set {
-            Value::Set(_) => false,
-            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
-            _ => true,
-        };
-        if non_enum {
-            return Err(Fault::eval(format!(
-                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                entry.set
-            )));
-        }
-        let members = Members::of(&entry.set, budget)?;
-        let cx = entry.ctx.as_ctx();
-        for i in 0..members.len() {
-            budget.tick()?;
-            let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
-                return Ok(false);
+        let holds_none = || {
+            let _g = self.enter()?;
+            let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+            let budget = self.budget();
+            let non_enum = match &entry.set {
+                Value::Set(_) => false,
+                Value::Lazy(l) => {
+                    matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_))
+                }
+                _ => true,
+            };
+            if non_enum {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
+                    entry.set
+                )));
             }
-        }
-        Ok(true)
+            let members = Members::of(&entry.set, budget)?;
+            for i in 0..members.len() {
+                budget.tick()?;
+                let x = members.get(i, budget)?;
+                if entry.test(self, &x)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        holds_none().inspect_err(|f| self.leaves_filter(id, &self.filter_set(id), f))
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
@@ -398,10 +441,17 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
-        self.lazy_fun_select(id, k)
+        self.inside_value(|| self.lazy_fun_select(id, k))
     }
 
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
+        self.materialize_fun(id)
+            .inspect_err(|f| self.leaves_function(id, f))
+    }
+}
+
+impl<'p> Machine<'p> {
+    fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         pending.materialize(|entry| {
@@ -410,7 +460,8 @@ impl<'p> value::LazyEval for Machine<'p> {
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
             for set in &entry.sets {
-                let sz = value::tlc_size(set, budget)?;
+                let sz = value::tlc_size(set, budget)
+                    .inspect_err(|f| self.raised_on(self.source_of(set), &[], f))?;
                 total = total.saturating_mul(sz);
                 if total > *self.prog.integers.range().end() as u64 {
                     if self.prog.integers == crate::IntegerPolicy::Math {

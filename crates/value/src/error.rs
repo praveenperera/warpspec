@@ -126,6 +126,17 @@ impl FaultClass {
             Self::MaybeEval | Self::Unsupported | Self::Internal => None,
         }
     }
+
+    /// Whether TLC's exit for this error depends on a value's source: raised as it is, it keeps
+    /// a code of its own, which a value that wraps it replaces with the core evaluator's
+    pub fn exit_depends_on_source(self) -> bool {
+        match self {
+            Self::Undefined | Self::Module | Self::Overflow | Self::Assert => true,
+            Self::Core | Self::Sourced | Self::MaybeEval | Self::Unsupported | Self::Internal => {
+                false
+            }
+        }
+    }
 }
 
 impl fmt::Display for FaultClass {
@@ -400,8 +411,10 @@ impl Fault {
         Fault::Unsupported(m.into())
     }
 
-    /// Demotes a module `EvalException` to a generic `Eval` error, matching TLC's composite
-    /// set values that catch `RuntimeException` and wrap it in `FingerprintException` (exit 75).
+    /// The error once a composite value's handler catches it: TLC's set values catch every
+    /// `RuntimeException` and wrap it in a `FingerprintException` (exit 75), so neither a
+    /// module's error nor an undefined identifier's keeps its own code. Apply it only where
+    /// TLC gives the value a source, as `Budget::on_source` in `warpspec-tlc-value` decides
     pub fn demote_module(self) -> Self {
         match self {
             Fault::Module(m)
@@ -410,6 +423,15 @@ impl Fault {
             | Fault::Overflow(m)
             | Fault::Undefined(m) => Fault::Eval(m),
             other => other,
+        }
+    }
+
+    /// Converts only the EvalException faults that SetPredValue catches during membership
+    pub fn demote_eval(self) -> Self {
+        if self.class().tlc_exception() == Some(TlcException::Eval) {
+            self.wrapped()
+        } else {
+            self
         }
     }
 

@@ -485,7 +485,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         for x in passed.iter() {
                             encode_value(buf, x, base_ranked, fresh);
                         }
-                        order::encode_tlc_error(err, buf);
+                        order::encode_tlc_error(err.error(), buf);
                     }
                     Lazy::Interval(..) | Lazy::Held(..) => unreachable!(),
                 }
@@ -882,7 +882,11 @@ impl<'a> WireReader<'a> {
                             );
                         }
                         let err = self.cursor(order::decode_tlc_error)?;
-                        Lazy::FailedFilter(base, budget.items(passed)?, err)
+                        Lazy::FailedFilter(
+                            base,
+                            budget.items(passed)?,
+                            value::FilterFailure::new(err),
+                        )
                     }
                     other => unreachable!("invalid lazy subtag {other}"),
                 };
@@ -3089,7 +3093,7 @@ mod tests {
             let value = Value::Lazy(LazySet::new(Lazy::FailedFilter(
                 int_set(&[1]),
                 budget.items(vec![]).unwrap(),
-                err.clone(),
+                value::FilterFailure::new(err.clone()),
             )));
             let mut buf = Vec::new();
             let mut fresh = false;
@@ -3098,7 +3102,9 @@ mod tests {
             else {
                 panic!("expected a lazy filter")
             };
-            assert!(matches!(lazy.as_ref(), Lazy::FailedFilter(_, _, decoded) if decoded == &err));
+            assert!(
+                matches!(lazy.as_ref(), Lazy::FailedFilter(_, _, decoded) if decoded.error() == &err)
+            );
         }
     }
 

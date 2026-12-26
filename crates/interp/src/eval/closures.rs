@@ -66,7 +66,9 @@ impl<T> Index<usize> for Closures<T> {
     }
 }
 
-enum Handle {
+/// A closure a value holds by its place in an arena
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Handle {
     Function(LazyFunId),
     Filter(LazyFilterId),
 }
@@ -189,6 +191,11 @@ impl Reachable<'_> {
             Lazy::Product(ss) => self.values(ss),
             Lazy::RecSet(fs) => self.values(fs.iter().map(|(_, v)| v)),
             Lazy::Held(xs, base) | Lazy::FailedFilter(base, xs, _) => {
+                if let Lazy::FailedFilter(_, _, failure) = l
+                    && let Some(id) = failure.filter()
+                {
+                    self.mark(Handle::Filter(id));
+                }
                 if self.first_items(xs)? {
                     self.values(xs.iter())?;
                 }

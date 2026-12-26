@@ -2383,7 +2383,7 @@ impl<'p> Machine<'p> {
             cur: cx.cur,
             next: crate::eval::St::None,
             primed: false,
-            enabled: cx.enabled,
+            control: cx.control,
         };
         let _closure = self
             .eval(&args[1], env, &state_cx)?
@@ -2405,7 +2405,7 @@ impl<'p> Machine<'p> {
                 "PickSuccessor cannot be evaluated outside a state",
             ));
         }
-        if cx.enabled {
+        if cx.control == crate::eval::Control::Enabled {
             return Err(Fault::eval(
                 "TLCStateFun.fingerPrint: PickSuccessor cannot fingerprint an ENABLED witness state",
             ));
