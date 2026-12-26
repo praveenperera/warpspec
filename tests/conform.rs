@@ -1734,6 +1734,29 @@ Next == v' = 1 - v";
 }
 
 #[test]
+fn an_unassigned_successor_is_not_an_encoding_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    for backend in ["jit", "rustc"] {
+        let (code, report) = case(
+            dir.path(),
+            r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1",
+            "",
+            &[r#"{"x":0}"#, r#"{"x":1}"#],
+            &[],
+            backend,
+        );
+        assert_stop(code, &report, "generation");
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+        assert_eq!(
+            report["error"]["message"], "could not evaluate every successor of Next",
+            "{backend}: {report}"
+        );
+    }
+}
+
+#[test]
 fn a_failed_successor_is_not_a_transition_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     for backend in CPU_SELECTIONS {

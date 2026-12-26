@@ -620,6 +620,9 @@ impl Engine<'_> {
                     BuildOutcome::Kept => edges.push((slot, state.into())),
                     BuildOutcome::Pruned { code: 0 } => {}
                     BuildOutcome::Pruned { code } => self.checks.pruned(meta, code, self.checks.action)?,
+                    BuildOutcome::Failed { site: warpspec_abi::INCOMPLETE_SITE, .. } | BuildOutcome::Fork => {
+                        bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name(meta, slot))));
+                    }
                     BuildOutcome::Failed { fault, .. } => {
                         let action = slot_name(meta, slot);
                         let message = match FaultKind::from_code(fault).map(FaultKind::cause) {
@@ -628,9 +631,6 @@ impl Engine<'_> {
                             _ => format!("could not evaluate every successor of {action}"),
                         };
                         bail!(MatchStop::Incomplete(message));
-                    }
-                    BuildOutcome::Fork => {
-                        bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name(meta, slot))));
                     }
                 }
                 Ok(())
