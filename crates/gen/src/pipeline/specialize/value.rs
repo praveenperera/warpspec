@@ -29,7 +29,9 @@ use super::{
     Doubt, Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members,
     model_member, sorts, static_bool, static_int, static_str, unsupported,
 };
-use crate::pipeline::analysis::{Application, FuncKind, OperatorCall, ShapeId, application};
+use crate::pipeline::analysis::{
+    Application, ExceptUpdate, FuncKind, OperatorCall, ShapeId, application,
+};
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
     End, FoldSource, IterPlan, Seek, SetSource, Sort, Stmt,
@@ -1644,39 +1646,36 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let mut fv = self.value(f, env, st)?;
-        for (path, x) in ups {
+        for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
-            let mut keys = Vec::with_capacity(path.len());
-            for el in path {
+            let mut keys = Vec::with_capacity(update.path.len());
+            for el in update.path {
                 keys.push(match el {
                     PathEl::Field(n) => CoreVal::Static(self.string(*n)?),
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
             }
-            fv = self.except_at(fv, f, 0, &keys, x, env, st, e)?;
+            fv = self.except_at(fv, update, &keys, env, st, id)?;
         }
         Ok(fv)
     }
 
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
     /// domain TLC evaluates no new value and keeps the function as it is
-    #[allow(clippy::too_many_arguments)]
     fn except_at(
         &mut self,
         f: CoreVal,
-        root: &'a Expr,
-        depth: usize,
+        clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
-        x: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let id = Some(e.id());
+        let x = clause.value;
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
-        let f_kind = self.func_kind_at(root, env, depth);
+        let f_kind = self.func_kind_at(clause, env, clause.path.len() - keys.len());
         let key = match varies(k) {
             true => self.key_as(&sorts::of(&f), k.clone(), id),
             false => None,
@@ -1687,14 +1686,11 @@ impl<'a> Spec<'a> {
                 let xenv = s.push_env_from(
                     env,
                     vec![Bound::Val(at)],
-                    Source::PartOf(Scoped {
-                        expr: e,
-                        env: env.clone(),
-                    }),
+                    Source::PartOf(clause, env.clone()),
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(at, root, depth + 1, rest, x, env, st, e)?
+                s.except_at(at, clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };

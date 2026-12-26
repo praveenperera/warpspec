@@ -37,9 +37,9 @@ use warpspec_value::canon::CanonValue;
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    FrozenVars, FuncKind, LazyForm, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, VarForms,
-    computed, enumerates_distinct, func_kind, func_kind_at, inspect_set, lists_tuples,
-    member_func_kind, over_interval, set_form, unwrap_set,
+    ExceptUpdate, FrozenVars, FuncKind, LazyForm, Origin, SetClass, SetForm, ShapeFrames,
+    UnionOrder, VarForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
+    lists_tuples, member_func_kind, over_interval, set_form, unwrap_set,
 };
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;

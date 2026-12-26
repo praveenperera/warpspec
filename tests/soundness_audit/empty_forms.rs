@@ -239,3 +239,143 @@ fn intersection_and_difference_keep_the_empty_function_form() {
         );
     }
 }
+
+/// Expected result on a two-state model, confirmed with TLC 2026.11.28
+#[derive(Clone, Copy)]
+enum FormResult {
+    Pass,
+    /// TLC raises exit 75 on the first tuple lookup. Only the interpreter retains its form
+    TupleKey,
+    /// TLC raises exit 75 converting an interval-domain function. Neither tier can answer
+    Interval,
+    /// TLC raises exit 75 choosing from an empty difference
+    EmptyChoice,
+}
+
+fn check_form(body: &str, expected: FormResult) {
+    use crate::harness::AUTO_COLD;
+    use crate::support::{BACKENDS, Tlc, assert_report, check, modes, stopped_counts, write_spec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tla = format!("---- MODULE M ----\nEXTENDS Integers\n{body}\n====\n");
+    let (spec, cfg) = write_spec(dir.path(), "M", &tla, CFG);
+    for backend in BACKENDS {
+        for mode in modes(dir.path(), backend) {
+            let at = format!("{body} on {backend} {mode:?}");
+            let want = match expected {
+                FormResult::Pass => Tlc::Passed((2, 3, 2)),
+                FormResult::TupleKey if backend == AUTO_COLD && mode.is_empty() => Tlc::Evaluation,
+                FormResult::TupleKey | FormResult::Interval => Tlc::Unsupported,
+                FormResult::EmptyChoice => Tlc::Evaluation,
+            };
+            let (code, report) = check(&spec, &cfg, backend, &mode);
+            let report = assert_report(&at, code, report, &want);
+            if matches!(want, Tlc::Evaluation) {
+                assert_eq!(stopped_counts(&report), (1, 1, 1), "{at}");
+                assert_eq!(report["error"]["invariant"], "Inv", "{at}");
+                let trace = report["trace"].as_array().expect("initial error trace");
+                assert_eq!(trace.len(), 1, "{at}");
+                assert_eq!(trace[0]["tla"]["x"], "0", "{at}");
+                if matches!(expected, FormResult::EmptyChoice) {
+                    assert_eq!(trace[0]["tla"]["s"], "{}", "{at}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn except_selects_from_the_result_of_earlier_updates() {
+    use FormResult::{Interval, Pass, TupleKey};
+    for (inv, expected) in [
+        (
+            r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>, ![1]["a"] = x] = << <<>> >>"#,
+            TupleKey,
+        ),
+        (
+            r#"[<<[i \in {} |-> x]>> EXCEPT ![1]["a"] = x] = << <<>> >>"#,
+            Pass,
+        ),
+        (
+            r#"[<< <<>> >> EXCEPT ![1]["a"] = x] = << <<>> >>"#,
+            TupleKey,
+        ),
+        (
+            r#"[[a |-> [i \in {} |-> x]] EXCEPT !.a = <<>>, !.a["a"] = x] = [a |-> <<>>]"#,
+            TupleKey,
+        ),
+        (
+            r#"[[j \in {1} |-> [i \in {} |-> x]] EXCEPT ![1] = <<>>, ![1]["a"] = x] = << <<>> >>"#,
+            TupleKey,
+        ),
+        (
+            r#"[<< <<[i \in {} |-> x]>> >> EXCEPT ![1] = << <<>> >>, ![1][1]["a"] = x] = << << <<>> >> >>"#,
+            TupleKey,
+        ),
+        (
+            r#"[[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>] EXCEPT ![1]["a"] = x] = << <<>> >>"#,
+            TupleKey,
+        ),
+        (
+            r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>, ![1] = [@ EXCEPT !["a"] = x]] = << <<>> >>"#,
+            TupleKey,
+        ),
+        (
+            r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = [@ EXCEPT !["a"] = x]] = << <<>> >>"#,
+            Pass,
+        ),
+        (
+            r"[<<{}>> EXCEPT ![1] = 1..0, ![1] = [i \in @ |-> x]][1] \notin [a: {0}]",
+            Interval,
+        ),
+        (
+            r"[[a |-> [i \in {} |-> x]] EXCEPT !.a = <<>>, !.a = [i \in DOMAIN @ |-> x]].a \notin [a: {0}]",
+            Interval,
+        ),
+        (
+            r"[i \in (<<DOMAIN <<>> >>)[1] |-> x] \notin [a: {0}]",
+            Interval,
+        ),
+    ] {
+        check_form(
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == {inv}"),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn stored_intersections_and_differences_keep_the_enumerated_members() {
+    use FormResult::{EmptyChoice, Interval, Pass};
+    for (set, expected) in [
+        (r"[{} -> {0}] \cap {[i \in 1..0 |-> 0]}", Interval),
+        (r"{[i \in 1..0 |-> 0]} \cap [{} -> {0}]", Interval),
+        (r"[1..0 -> {0}] \cap {[i \in {} |-> 0]}", Pass),
+        (r"{[i \in {} |-> 0]} \cap {[i \in 1..0 |-> 0]}", Pass),
+        (r"{[i \in 1..0 |-> 0]} \cap {[i \in {} |-> 0]}", Interval),
+        (r"[{} -> {0}] \cap [1..0 -> {0}]", Pass),
+        (r"[1..0 -> {0}] \cap [{} -> {0}]", Interval),
+        (
+            r"((<<[{} -> {0}]>>)[1]) \cap {[i \in 1..0 |-> 0]}",
+            Interval,
+        ),
+        (r"[{} -> {0}] \ {[i \in 1..0 |-> 0]}", EmptyChoice),
+        (r"{[i \in 1..0 |-> 0]} \ [{} -> {0}]", EmptyChoice),
+        (r"[{} -> {0}] \ {<<1>>}", Pass),
+        (r"{[i \in 1..0 |-> 0]} \ {<<1>>}", Interval),
+    ] {
+        check_form(
+            &format!(
+                "VARIABLES x, s\nInit == x = 0 /\\ s = ({set})\nNext == x' = 1 /\\ UNCHANGED s\nInv == (CHOOSE f \\in s : x = x) \\notin [a: {{0}}]"
+            ),
+            expected,
+        );
+    }
+    check_form(
+        r"VARIABLES x, s
+Init == x = 0 /\ s = ((SUBSET {}) \cap {1..0})
+Next == x' = 1 /\ UNCHANGED s
+Inv == [i \in (CHOOSE d \in s : x = x) |-> x] \notin [a: {0}]",
+        Interval,
+    );
+}

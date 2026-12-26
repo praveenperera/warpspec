@@ -371,7 +371,7 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
     let filter = |pred: &str| format!("{{p \\in ({{0, 1}} \\X (0..1)) : {pred}}}");
     let div = filter("6 \\div (p[1] - 1) > 0");
     let assert = filter("Assert(p[1] # 1, \"boom\")");
-    let cases: Vec<(&str, String, Option<(i32, (u64, u64))>)> = vec![
+    let cases = [
         (
             "TestedDiv",
             format!("((0..4) \\X (0..1)) \\cap {div}"),

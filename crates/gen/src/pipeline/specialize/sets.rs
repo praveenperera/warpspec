@@ -41,9 +41,9 @@ use super::{
     too_large, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, FuncKind, LazyForm, OperatorCall, Origin, SetClass, SetForm, Shape, ShapeFrames,
-    ShapeId, UnionOrder, application, computed, enumerates_distinct, func_kind, func_kind_at,
-    inspect_set, lists_tuples, member_func_kind, set_form, unwrap_set,
+    Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, Origin, SetClass, SetForm, Shape,
+    ShapeFrames, ShapeId, UnionOrder, application, computed, enumerates_distinct, func_kind,
+    func_kind_at, inspect_set, lists_tuples, member_func_kind, set_form, unwrap_set,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
@@ -113,15 +113,8 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         push_untracked(self, Vec::new())
     }
 
-    fn updated(&self, e: &'a Expr, at: &Self) -> Self {
-        push_untracked_from(
-            self,
-            Vec::new(),
-            Source::PartOf(Scoped {
-                expr: e,
-                env: at.clone(),
-            }),
-        )
+    fn updated(&self, update: ExceptUpdate<'a>) -> Self {
+        push_untracked_from(self, Vec::new(), Source::PartOf(update, self.clone()))
     }
 
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
@@ -146,21 +139,23 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
     }
 
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
-        if let Some((Bound::Val(v), _)) = lookup(self, slot)
-            && !holds_set(&sorts::of(&v))
-        {
-            return Origin::Settled;
-        }
         let mut at = self;
         for _ in 0..slot.depth {
             let Some(f) = at else { return Origin::Unknown };
             at = &f.next;
         }
-        match at.as_ref().map(|f| &f.from) {
-            Some(Source::Startup) => Origin::Settled,
-            Some(Source::MemberOf(scoped)) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
-            Some(Source::PartOf(scoped)) => Origin::PartOf(scoped.expr, scoped.env.clone()),
-            Some(Source::Unknown) | None => Origin::Unknown,
+        let Some(frame) = at else {
+            return Origin::Unknown;
+        };
+        match &frame.from {
+            // even a set-free value selected by EXCEPT can have a form-sensitive domain
+            Source::PartOf(update, outer) => Origin::PartOf(*update, outer.clone()),
+            _ if matches!(frame.slots.get(slot.idx as usize), Some(Bound::Val(v)) if !holds_set(&sorts::of(v))) => {
+                Origin::Settled
+            }
+            Source::Startup => Origin::Settled,
+            Source::MemberOf(scoped) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Source::Unknown => Origin::Unknown,
         }
     }
 }
@@ -470,13 +465,18 @@ impl<'a> Spec<'a> {
         func_kind(self.input, &self.facts.forms, self.active_frozen(), e, env)
     }
 
-    /// How TLC represents the function reached `depth` applications inside `e`
-    pub(super) fn func_kind_at(&self, e: &'a Expr, env: &Env<'a>, depth: usize) -> FuncKind {
+    /// How TLC represents the function reached at `depth` before this update
+    pub(super) fn func_kind_at(
+        &self,
+        update: ExceptUpdate<'a>,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> FuncKind {
         func_kind_at(
             self.input,
             &self.facts.forms,
             self.active_frozen(),
-            e,
+            update,
             env,
             depth,
         )

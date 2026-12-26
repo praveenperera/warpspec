@@ -280,6 +280,33 @@ impl SetClass {
     }
 }
 
+/// One EXCEPT clause and the function TLC selects from before it binds `@`
+#[derive(Clone, Copy)]
+pub(crate) struct ExceptUpdate<'a> {
+    base: &'a Expr,
+    earlier: &'a [(Vec<PathEl>, Expr)],
+    pub(crate) path: &'a [PathEl],
+    pub(crate) value: &'a Expr,
+}
+
+impl<'a> ExceptUpdate<'a> {
+    /// Each clause sees exactly the updates that precede it
+    pub(crate) fn walk(
+        base: &'a Expr,
+        updates: &'a [(Vec<PathEl>, Expr)],
+    ) -> impl Iterator<Item = Self> {
+        updates
+            .iter()
+            .enumerate()
+            .map(move |(i, (path, value))| Self {
+                base,
+                earlier: &updates[..i],
+                path,
+                value,
+            })
+    }
+}
+
 /// The frames a set expression's names are read in, as one pass lays them out
 pub(crate) trait ShapeFrames<'a>: Clone {
     /// The frames of a global operator's body, which reads no local name
@@ -300,8 +327,8 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     fn local(&self, slot: LocalSlot) -> Local<'a, Self>;
     /// What is known of the evaluated value `slot` names
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self>;
-    /// The frames inside an update of the EXCEPT `e`, written in `at`, which names `@`
-    fn updated(&self, e: &'a Expr, at: &Self) -> Self;
+    /// Bind `@` to the part selected before this update
+    fn updated(&self, update: ExceptUpdate<'a>) -> Self;
 }
 
 /// What is known of a value a local name was given
@@ -314,8 +341,8 @@ pub(crate) enum Origin<'a, F> {
     Constant(ConstProps),
     /// It is a member of a set, or a part of one
     MemberOf(&'a Expr, F),
-    /// It is a part of this value
-    PartOf(&'a Expr, F),
+    /// It is the value selected by an EXCEPT clause
+    PartOf(ExceptUpdate<'a>, F),
     /// It is parameter `.1` of the definition with body `.0`
     Parameter(ExprId, u32),
 }
@@ -512,16 +539,22 @@ pub(crate) fn member_func_kind<'a, F: ShapeFrames<'a>>(
     Forms::new(input, vars, frozen, Asked::Computed).member_func_kind(e, frames, DEPTH)
 }
 
-/// How TLC represents the function reached `depth` applications inside `e` (for nested `EXCEPT`)
+/// How TLC represents the function reached at `depth` before this update
 pub(crate) fn func_kind_at<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     vars: &VarForms,
     frozen: Option<&FrozenVars<'a>>,
-    e: &'a Expr,
+    update: ExceptUpdate<'a>,
     frames: &F,
     depth: usize,
 ) -> FuncKind {
-    Forms::new(input, vars, frozen, Asked::Computed).func_kind_at(e, frames, depth, DEPTH)
+    Forms::new(input, vars, frozen, Asked::Computed).kind_after(
+        update.base,
+        update.earlier,
+        frames,
+        depth,
+        DEPTH,
+    )
 }
 
 /// Whether TLC builds the function `e` over an interval, whose keys it walks in ascending
@@ -974,7 +1007,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             ) => FuncKind::NotFunction,
             ExprKind::Local(slot) => match frames.origin(*slot) {
                 Origin::MemberOf(set, at) => self.member_func_kind(set, &at, next),
-                Origin::PartOf(x, at) => self.func_kind(x, &at, next),
+                Origin::PartOf(u, at) => {
+                    self.kind_after(u.base, u.earlier, &at, u.path.len(), next)
+                }
                 Origin::Settled | Origin::Constant(_) | Origin::Unknown | Origin::Parameter(..) => {
                     self.fallback_func_kind(e, frames, next)
                 }
@@ -1026,20 +1061,53 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .func_kind_at(a, frames, path_depth, next)
                     .join(self.func_kind_at(b, frames, path_depth, next)),
             },
-            ExprKind::Except(f, ups) if path_depth == 1 => {
-                let mut kind = self.func_kind_at(f, frames, 1, next);
-                for (path, x) in ups {
-                    if path.len() == 1 {
-                        let at = frames.updated(e, frames);
-                        kind = kind.join(self.func_kind(x, &at, next));
-                    } else {
-                        return FuncKind::Unknown;
-                    }
-                }
-                kind
-            }
+            ExprKind::Except(f, ups) => self.kind_after(f, ups, frames, path_depth, next),
             _ => self.fallback_func_kind(e, frames, next),
         }
+    }
+
+    /// An update can replace the selected function or an ancestor. Keep the original
+    /// possibility too, since the keys can differ or lie outside the domain
+    fn kind_after<F: ShapeFrames<'a>>(
+        &self,
+        base: &'a Expr,
+        updates: &'a [(Vec<PathEl>, Expr)],
+        frames: &F,
+        path_depth: usize,
+        depth: u32,
+    ) -> FuncKind {
+        let mut kind = self.func_kind_at(base, frames, path_depth, depth);
+        if path_depth == 0 {
+            return kind;
+        }
+        for u in ExceptUpdate::walk(base, updates) {
+            if kind == FuncKind::Unknown {
+                break;
+            }
+            if let Some(rest) = path_depth.checked_sub(u.path.len()) {
+                kind = kind.join(self.func_kind_at(u.value, &frames.updated(u), rest, depth));
+            }
+        }
+        kind
+    }
+
+    /// TLC's Tool calls cap on the first reducible operand. Otherwise SetCapValue
+    /// enumerates the first Enumerable. Require both sources where that choice is unknown
+    fn intersection_sources<F: ShapeFrames<'a>>(
+        &self,
+        left: &'a Expr,
+        right: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> impl Iterator<Item = &'a Expr> {
+        let a = self.class(left, frames, depth);
+        let (first, other) = match (a.reduces(), self.class(right, frames, depth).reduces()) {
+            (Some(true), _) => (left, None),
+            (Some(false), Some(true)) => (right, None),
+            (Some(false), Some(false)) if a != SetClass::Lazy(LazyForm::Infinite) => (left, None),
+            _ => (left, Some(right)),
+        };
+        std::iter::once(first).chain(other)
     }
 
     /// How TLC represents every function member of the set `set` in `frames`
@@ -1088,18 +1156,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
                 (B::Permutations, [x]) if self.is_empty_enum(x, frames, next) => FuncKind::Listed,
                 (B::Seq, _) => FuncKind::Tuple,
-                // `\cap` keeps members from whichever side TLC iterates: left when left reduces
-                // (or neither reduces), right when only right reduces
-                (B::Intersect, [a, b]) => match (
-                    self.class(a, frames, next).reduces(),
-                    self.class(b, frames, next).reduces(),
-                ) {
-                    (Some(true), _) | (Some(false), Some(false)) => {
-                        self.member_func_kind(a, frames, next)
-                    }
-                    (Some(false), Some(true)) => self.member_func_kind(b, frames, next),
-                    _ => FuncKind::Unknown,
-                },
+                (B::Intersect, [a, b]) => self
+                    .intersection_sources(a, b, frames, next)
+                    .map(|x| self.member_func_kind(x, frames, next))
+                    .reduce(FuncKind::join)
+                    .unwrap_or(FuncKind::Unknown),
                 // `\` always keeps members from its left operand
                 (B::SetMinus, [a, _]) => self.member_func_kind(a, frames, next),
                 (B::Union, [a, b]) => self
@@ -1116,7 +1177,7 @@ impl<'a, 'v> Forms<'a, 'v> {
     fn held<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> SetClass {
         if self.settled_as(Asked::EnumSets, e, frames, depth) {
             SetClass::Enumerated
-        } else if self.settled(e, frames, depth) {
+        } else if self.settled_as(Asked::Computed, e, frames, depth) {
             SetClass::Reduced
         } else {
             SetClass::Unknown
@@ -1160,12 +1221,16 @@ impl<'a, 'v> Forms<'a, 'v> {
             SetClass::Lazy(LazyForm::Intersect | LazyForm::Difference | LazyForm::Filter)
             | SetClass::Unknown => {}
         }
-        // TLC enumerates a lazy `\cap` or `\` by its left operand and a filter by its base,
-        // and computes them normalized otherwise
-        if let ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::SetMinus, args) = &e.kind
-            && let [a, _] = args.as_slice()
+        if let ExprKind::Builtin(op, args) = &e.kind
+            && let [a, b] = args.as_slice()
         {
-            return self.enumerates_distinct(a, effects, &env, next);
+            return match op {
+                BuiltinId::Intersect => self
+                    .intersection_sources(a, b, &env, next)
+                    .all(|x| self.enumerates_distinct(x, effects, &env, next)),
+                BuiltinId::SetMinus => self.enumerates_distinct(a, effects, &env, next),
+                _ => false,
+            };
         }
         if let ExprKind::SetFilter(b, _) = &e.kind {
             return self.enumerates_distinct(&b.set, effects, &env, next);
@@ -1568,7 +1633,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::NonInterval => props.non_interval,
                 },
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
-                Origin::PartOf(x, at) => self.settled(x, &at, next),
+                Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
                 Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
             },
             ExprKind::Var(v) | ExprKind::Primed(v) => {
@@ -1640,11 +1705,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 keys && self.settled(body, &inner, next)
             }
             ExprKind::Field(x, _) | ExprKind::App(x, _) => of(x),
-            ExprKind::Except(f, ups) => {
-                // `@` is a part of `f` or of an earlier update, so it settles where they do
-                let at = frames.arguments(std::slice::from_ref(&**f), frames);
-                of(f) && ups.iter().all(|(_, x)| self.settled(x, &at, next))
-            }
+            ExprKind::Except(f, ups) => self.settled_after(f, ups, frames, next),
             ExprKind::Builtin(b, args) => match b {
                 B::Plus
                 | B::Minus
@@ -1676,14 +1737,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     }
                 }
                 B::Intersect | B::SetMinus => {
-                    if listed || enum_sets {
-                        self.class(e, frames, next) == SetClass::Enumerated
-                            && args
-                                .first()
-                                .is_some_and(|a| self.settled_parts(a, frames, next))
-                    } else if non_interval {
-                        args.first()
-                            .is_some_and(|a| self.settled_parts(a, frames, next))
+                    if listed || enum_sets || non_interval {
+                        (non_interval || self.class(e, frames, next) == SetClass::Enumerated)
+                            && self.settled_parts(e, frames, next)
                     } else {
                         (tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
@@ -1691,7 +1747,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
                 B::ColonGt | B::AtAt => !tuples && all(args),
                 B::Domain => {
-                    if listed || enum_sets || non_interval {
+                    if enum_sets {
+                        self.domain_class(&args[0], frames, next) == SetClass::Enumerated
+                            && of(&args[0])
+                    } else if listed || non_interval {
                         of(&args[0])
                     } else {
                         !tuples && self.keyed(&args[0], frames, next)
@@ -1711,6 +1770,19 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             _ => false,
         }
+    }
+
+    /// All parts can come from the base or any completed update, including through `@`
+    fn settled_after<F: ShapeFrames<'a>>(
+        &self,
+        base: &'a Expr,
+        updates: &'a [(Vec<PathEl>, Expr)],
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        self.settled(base, frames, depth)
+            && ExceptUpdate::walk(base, updates)
+                .all(|u| self.settled(u.value, &frames.updated(u), depth))
     }
 
     fn holders(&self) -> &Holders {
@@ -1753,7 +1825,7 @@ enum Layer<'a> {
     /// The names bound to members of a set
     Members(&'a Expr, Scope<'a>),
     /// `@` in an update of this EXCEPT
-    Updated(&'a Expr, Scope<'a>),
+    Updated(ExceptUpdate<'a>, Scope<'a>),
     /// The parameters of the definition with this body
     Parameters(ExprId),
     /// Values startup normalized, with inspected shape properties
@@ -1804,8 +1876,8 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
         self.push(Layer::Values)
     }
 
-    fn updated(&self, e: &'a Expr, at: &Self) -> Self {
-        self.push(Layer::Updated(e, at.clone()))
+    fn updated(&self, update: ExceptUpdate<'a>) -> Self {
+        self.push(Layer::Updated(update, self.clone()))
     }
 
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
@@ -1849,7 +1921,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         match self.at(slot.depth).and_then(|s| s.0.as_deref()) {
             Some((Layer::Members(set, at), _)) => Origin::MemberOf(set, at.clone()),
-            Some((Layer::Updated(e, at), _)) => Origin::PartOf(e, at.clone()),
+            Some((Layer::Updated(u, at), _)) => Origin::PartOf(*u, at.clone()),
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
             Some((Layer::Constants(props), _)) => Origin::Constant(*props),
             Some((Layer::Let(_) | Layer::Arguments(..) | Layer::Values, _)) | None => {
@@ -2234,7 +2306,10 @@ impl<'a> Forms<'a, '_> {
                 }
                 (BuiltinId::Subset, [x]) => of(x),
                 (BuiltinId::Seq, [x]) => self.asked != Asked::Listed && of(x),
-                (BuiltinId::Union | BuiltinId::Intersect, [a, b]) => of(a) && of(b),
+                (BuiltinId::Union, [a, b]) => of(a) && of(b),
+                (BuiltinId::Intersect, [a, b]) => {
+                    self.intersection_sources(a, b, frames, next).all(of)
+                }
                 (BuiltinId::SetMinus, [a, _]) => of(a),
                 _ => self.settled(e, frames, next),
             },
@@ -2407,13 +2482,13 @@ impl<'a> Scan<'a> {
             }
             ExprKind::Except(f, ups) => {
                 self.visit(f, scope);
-                for (path, x) in ups {
-                    for el in path {
+                for u in ExceptUpdate::walk(f, ups) {
+                    for el in u.path {
                         if let PathEl::Idx(ix) = el {
                             ix.iter().for_each(|i| self.visit(i, scope));
                         }
                     }
-                    self.visit(x, &scope.updated(e, scope));
+                    self.visit(u.value, &scope.updated(u));
                 }
             }
             _ => e.each_child(&mut |c| self.visit(c, scope)),
