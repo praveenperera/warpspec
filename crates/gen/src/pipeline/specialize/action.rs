@@ -19,13 +19,19 @@
 
 use std::rc::Rc;
 
-use crate::pipeline::analysis::{Application, OperatorCall, Target, application, target};
+use crate::pipeline::analysis::{Application, OperatorCall, ShapeFrames, application};
 use warpspec_abi::{FaultCause, FaultStage};
+use warpspec_sema::alias::{
+    self, Host as AliasHost, Local, Order, Part, Target, UnchangedError, Why,
+};
 use warpspec_sema::evaluation::{AfterAssigned, Walk};
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, VarId};
+use warpspec_sema::hir::{
+    Bind, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
+};
+use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
-use super::env::{Bound, Callable, Env, lookup};
+use super::env::{Bound, Callable, Env, FrameAlloc, Scoped, let_frame, lookup, push};
 use super::sets::Stream;
 use super::value::static_domains;
 use super::{
@@ -78,6 +84,133 @@ pub(super) enum Same<'a> {
     Apart(VarId, &'a Expr, Env<'a>),
     /// An expression TLC compares with its primed value
     Whole(&'a Expr, Env<'a>),
+}
+
+const ALIAS_DEPTH: u32 = warpspec_sema::MAX_UNFOLD_DEPTH;
+
+fn is_kept_op(input: &CompilerInput<'_>, op: OpId) -> bool {
+    input.program.ops[op].params.is_empty()
+        && matches!(input.startup.memos.get(op.index()), Some(Some(Ok(_))))
+}
+
+struct TargetHost<'a> {
+    input: &'a CompilerInput<'a>,
+    init: bool,
+    slots: usize,
+}
+
+impl<'a> AliasHost<'a> for TargetHost<'a> {
+    type Frames = Env<'a>;
+    type Error = std::convert::Infallible;
+
+    fn ops(&self) -> &'a Ops {
+        &self.input.program.ops
+    }
+
+    fn max_depth(&self) -> u32 {
+        ALIAS_DEPTH
+    }
+
+    fn global(&self) -> Self::Frames {
+        None
+    }
+
+    fn let_group(
+        &mut self,
+        frames: &Self::Frames,
+        _site: ExprId,
+        group: &'a LetGroup,
+    ) -> Self::Frames {
+        frames.let_group(group)
+    }
+
+    fn arguments(
+        &mut self,
+        callee: &Self::Frames,
+        _site: ExprId,
+        _arities: &[u32],
+        args: &'a [Expr],
+        caller: &Self::Frames,
+    ) -> Result<Self::Frames, Self::Error> {
+        Ok(callee.arguments(args, caller))
+    }
+
+    fn local(&self, frames: &Self::Frames, slot: LocalSlot) -> Local<'a, Self::Frames> {
+        frames.local(slot)
+    }
+
+    fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
+        Ok(is_kept_op(self.input, op))
+    }
+
+    fn is_apart(&self, fresh: &FreshVar) -> bool {
+        !self.init && (fresh.slot as usize) < self.slots
+    }
+}
+
+struct UnchangedHost<'a, 'f> {
+    input: &'a CompilerInput<'a>,
+    frames: &'f mut FrameAlloc,
+    init: bool,
+    slots: usize,
+}
+
+impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
+    type Frames = Env<'a>;
+    type Error = std::convert::Infallible;
+
+    fn ops(&self) -> &'a Ops {
+        &self.input.program.ops
+    }
+
+    fn max_depth(&self) -> u32 {
+        ALIAS_DEPTH
+    }
+
+    fn global(&self) -> Self::Frames {
+        None
+    }
+
+    fn let_group(
+        &mut self,
+        frames: &Self::Frames,
+        _site: ExprId,
+        group: &'a LetGroup,
+    ) -> Self::Frames {
+        let_frame(self.frames, group, frames)
+    }
+
+    fn arguments(
+        &mut self,
+        callee: &Self::Frames,
+        _site: ExprId,
+        _arities: &[u32],
+        args: &'a [Expr],
+        caller: &Self::Frames,
+    ) -> Result<Self::Frames, Self::Error> {
+        let slots = args
+            .iter()
+            .map(|a| {
+                Bound::Lazy(Scoped {
+                    expr: a,
+                    env: caller.clone(),
+                })
+            })
+            .collect();
+        Ok(push(self.frames, callee, slots))
+    }
+
+    fn local(&self, frames: &Self::Frames, slot: LocalSlot) -> Local<'a, Self::Frames> {
+        frames.local(slot)
+    }
+
+    fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
+        Ok(is_kept_op(self.input, op))
+    }
+
+    fn is_apart(&self, fresh: &FreshVar) -> bool {
+        !self.init && (fresh.slot as usize) < self.slots
+    }
 }
 
 /// Whether at most one path through `a` ends in a witness
@@ -398,10 +531,22 @@ impl<'a> Spec<'a> {
             | Mode::Edge
             | Mode::Post => return Ok(None),
         };
-        match target(self.input, lhs, init, st.primed.len(), env) {
+        let mut host = TargetHost {
+            input: self.input,
+            init,
+            slots: st.primed.len(),
+        };
+        let Ok(found) = alias::target(&mut host, lhs, init, env.clone());
+        match found {
             Target::Variable(v) => Ok(Some(v)),
-            Target::Argument | Target::Nothing => Ok(None),
-            Target::Deep => unsupported("an assignment through a long chain of names"),
+            Target::Apart(f, _) => Ok(Some(VarId::from_index(f.slot as usize))),
+            Target::Argument | Target::NotAVariable => Ok(None),
+            Target::Unresolved(Why::Depth) => {
+                unsupported("an assignment through a long chain of names")
+            }
+            Target::Unresolved(Why::NestedPrime) => {
+                unsupported("a primed expression inside a prime")
+            }
         }
     }
 
@@ -733,25 +878,37 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The parts of `UNCHANGED x` in order, through tuples and the definitions that name them:
-    /// each variable, and each other expression, which TLC compares with its primed value
+    /// The parts of `UNCHANGED x` in TLC's order (`Order::Enabled` while searching an `ENABLED`
+    /// witness, `Order::Next` otherwise): each variable, and each other expression, which TLC
+    /// compares with its primed value
     fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Rc<[Same<'a>]>> {
+        let order = if self.searching {
+            Order::Enabled
+        } else {
+            Order::Next
+        };
         let mut parts = Vec::new();
-        self.tuple_parts(x, env, &mut parts)?;
-        let mut out = Vec::with_capacity(parts.len());
-        for (x, env) in parts {
-            if let ExprKind::Var(v) = &x.kind {
-                out.push(Same::Var(*v));
-            } else if let ExprKind::Fresh(f) = &x.kind {
-                if (f.slot as usize) < st.primed.len() {
-                    out.push(Same::Apart(VarId::from_index(f.slot as usize), &f.sub, env));
-                } else {
-                    out.extend(self.unchanged_parts(&f.sub, &env, st)?.iter().cloned());
-                }
-            } else {
-                out.push(Same::Whole(x, env));
+        let mut host = UnchangedHost {
+            input: self.input,
+            frames: &mut self.frames,
+            init: st.mode == Mode::Init,
+            slots: st.primed.len(),
+        };
+        match alias::unchanged_parts(&mut host, x, env.clone(), order, &mut parts) {
+            Ok(()) => {}
+            Err(UnchangedError::Depth) => {
+                return unsupported("an UNCHANGED through a long chain of names");
             }
+            Err(UnchangedError::Host(never)) => match never {},
         }
+        let out: Vec<Same<'a>> = parts
+            .into_iter()
+            .map(|part| match part {
+                Part::Variable(v) => Same::Var(v),
+                Part::Apart(f, env) => Same::Apart(VarId::from_index(f.slot as usize), f.sub, env),
+                Part::Whole(expr, env) => Same::Whole(expr, env),
+            })
+            .collect();
         Ok(out.into())
     }
 

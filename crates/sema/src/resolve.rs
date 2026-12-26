@@ -12,13 +12,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use warpspec_syntax::lower::{
-    Ast, Bound, Def, InstanceRole, Name, PathEl as LPathEl, QualifiedName, SiteId,
+    Ast, Bound, Def, InstanceRole, Name, Origin, PathEl as LPathEl, QualifiedName, SiteId,
 };
 
 use crate::binding::{Meaning, TableId};
 use crate::hir::{
-    Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, FreshVar, JavaNative, Lambda, LetDef,
-    LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
+    Bind, BuiltinId, ConstId, Entry, Expr, ExprId, ExprKind, FreshVar, JavaNative, Lambda, LetDef,
+    LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Reference, Temporal, VarId,
 };
 use crate::order::Interner;
 use crate::overrides::{
@@ -95,9 +95,27 @@ impl SiteBinding {
     }
 }
 
+/// Single owner computing whether a reference crosses an `INSTANCE` `SubstInNode` boundary
+pub const fn entry_for(target_wrapped: bool, rebound: bool, origin: Origin) -> Entry {
+    if target_wrapped && (rebound || matches!(origin, Origin::Written)) {
+        Entry::Substituted
+    } else {
+        Entry::Direct
+    }
+}
+
+/// [`Reference`] metadata for a root-level (external, non-rebound, zero-synthetic-arg) reference
+/// to a global operator whose definition has `target_wrapped`
+pub const fn root_reference(target_wrapped: bool) -> Reference {
+    Reference {
+        entry: entry_for(target_wrapped, false, Origin::Written),
+        synthetic_args: 0,
+    }
+}
+
 /// What the binding pass recorded for one occurrence
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Reference {
+enum SiteRef {
     Bound(SiteBinding),
     LocalOnly(ReferenceError),
     Undefined,
@@ -160,7 +178,7 @@ impl std::fmt::Display for ReferenceError {
 /// lookup the resolver, the level walker and the property splitter read
 #[derive(Default)]
 pub struct References {
-    sites: HashMap<SiteId, Reference>,
+    sites: HashMap<SiteId, SiteRef>,
     /// The names, by their unqualified spelling, the cfg binds, so that every occurrence must
     /// be one the binding pass saw
     required: HashSet<String>,
@@ -186,7 +204,7 @@ impl References {
         self.required.insert(unqualified(name).to_owned());
         self.record(
             name,
-            Reference::LocalOnly(ReferenceError::LocalEscaped {
+            SiteRef::LocalOnly(ReferenceError::LocalEscaped {
                 name: name.to_string(),
                 module: module.to_owned(),
             }),
@@ -217,23 +235,23 @@ impl References {
 
     /// Record that the occurrence `name` reads a constant no cfg value reaches
     pub fn leave_undefined(&mut self, name: &Name) -> Result<(), ReferenceError> {
-        self.record(name, Reference::Undefined)
+        self.record(name, SiteRef::Undefined)
     }
 
     /// Record that the occurrence `name`, of a spelling another module leaves undefined, reads
     /// its declaration as written
     pub fn read_as_written(&mut self, name: &Name) -> Result<(), ReferenceError> {
-        self.record(name, Reference::Written)
+        self.record(name, SiteRef::Written)
     }
 
     /// Bind the occurrence `name`
     pub fn bind(&mut self, name: &Name, bound: SiteBinding) -> Result<(), ReferenceError> {
-        self.record(name, Reference::Bound(bound))
+        self.record(name, SiteRef::Bound(bound))
     }
 
     /// Records what the occurrence `name` reads, refusing a second record that differs: a
     /// clone of a tree keeps its occurrences, so both places must read them alike
-    fn record(&mut self, name: &Name, r: Reference) -> Result<(), ReferenceError> {
+    fn record(&mut self, name: &Name, r: SiteRef) -> Result<(), ReferenceError> {
         match self.sites.get(&name.site()) {
             Some(was) if *was != r => Err(ReferenceError::Conflicting {
                 name: name.to_string(),
@@ -262,10 +280,10 @@ impl References {
 
     fn find(&self, name: &str, site: Option<SiteId>) -> Result<Occurrence, ReferenceError> {
         let (local_only, seen) = match site.and_then(|s| self.sites.get(&s)) {
-            Some(Reference::Bound(b)) => return Ok(Occurrence::Bound(*b)),
-            Some(Reference::Undefined) => return Ok(Occurrence::Undefined),
-            Some(Reference::LocalOnly(why)) => (Some(why), true),
-            Some(Reference::Written) => (None, true),
+            Some(SiteRef::Bound(b)) => return Ok(Occurrence::Bound(*b)),
+            Some(SiteRef::Undefined) => return Ok(Occurrence::Undefined),
+            Some(SiteRef::LocalOnly(why)) => (Some(why), true),
+            Some(SiteRef::Written) => (None, true),
             None => (None, false),
         };
         if let Some(&i) = self.vars.get(name) {
@@ -291,7 +309,7 @@ impl References {
     pub fn reads(&self, source: crate::binding::Source) -> bool {
         self.sites
             .values()
-            .any(|r| matches!(r, Reference::Bound(b) if b.rebound && b.source == source))
+            .any(|r| matches!(r, SiteRef::Bound(b) if b.rebound && b.source == source))
     }
 
     /// Whether `name` has the bare spelling of a root state variable (`opName.getVarLoc() >= 0`)
@@ -315,6 +333,8 @@ pub struct Globals<'a> {
     pub ops: &'a HashMap<String, OpId>,
     /// Each operator's parameter arities, by its id's index
     pub op_params: &'a [Vec<u32>],
+    /// Whether each operator's body is wrapped in an `INSTANCE` `SubstInNode`, by its id's index
+    pub op_wrapped: &'a [bool],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
     /// Java methods keyed by the definition id selected by lexical lookup
@@ -440,13 +460,14 @@ impl FreshScopes {
 }
 
 #[derive(Clone)]
-enum Entry {
+enum LocalEntry {
     /// A value: a bound name, a value parameter or `@`
     Val,
     /// An operator parameter
     OpParam,
-    /// A LET definition with these parameter arities
-    LetDef(Rc<[u32]>),
+    /// A LET definition with its parameter arities and whether TLC wraps its body in a
+    /// `SubstInNode`
+    LetDef { arities: Rc<[u32]>, wrapped: bool },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
     /// [`Globals::natives`]
     LetNative {
@@ -461,7 +482,7 @@ enum Entry {
 
 /// One frame of names
 struct Frame {
-    names: Vec<(String, Entry)>,
+    names: Vec<(String, LocalEntry)>,
 }
 
 /// Resolves definitions and top-level expressions against one [`Globals`]
@@ -545,7 +566,12 @@ pub fn java_body(bi: BuiltinId, n: usize) -> Expr {
     mk(ExprKind::Builtin(
         bi,
         (0..n as u32)
-            .map(|idx| mk(ExprKind::Local(LocalSlot { depth: 0, idx })))
+            .map(|idx| {
+                Expr::with_reference(
+                    ExprKind::Local(LocalSlot { depth: 0, idx }),
+                    Reference::direct(),
+                )
+            })
             .collect(),
     ))
 }
@@ -690,7 +716,7 @@ impl<'a> Resolver<'a> {
         // the substitution is the instantiating module's, where no ENABLED primes apart; the
         // loader made its name
         let was = self.fresh.take();
-        let sub = self.ident_read(name, Some(name), |r| r.made(name));
+        let sub = self.ident_read(name, Some(name), Origin::Written, 0, |r| r.made(name));
         self.fresh = was;
         Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
     }
@@ -743,14 +769,18 @@ impl<'a> Resolver<'a> {
         e
     }
 
-    fn with_frame<T>(&mut self, names: Vec<(String, Entry)>, f: impl FnOnce(&mut Self) -> T) -> T {
+    fn with_frame<T>(
+        &mut self,
+        names: Vec<(String, LocalEntry)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         self.frames.push(Frame { names });
         let r = f(self);
         self.frames.pop();
         r
     }
 
-    fn lookup(&self, name: &str) -> Option<(LocalSlot, Entry)> {
+    fn lookup(&self, name: &str) -> Option<(LocalSlot, LocalEntry)> {
         for (depth, f) in self.frames.iter().rev().enumerate() {
             if let Some(idx) = f.names.iter().rposition(|(n, _)| n == name) {
                 return Some((
@@ -805,6 +835,10 @@ impl<'a> Resolver<'a> {
         &self.g.op_params[id.index()]
     }
 
+    fn op_wrapped(&self, id: OpId) -> bool {
+        self.g.op_wrapped[id.index()]
+    }
+
     /// The refusal of a name qualified by an instance that was not expanded
     fn skipped_instance(&self, name: &str) -> Option<Expr> {
         let inst = QualifiedName::parse(name).path().next()?;
@@ -816,7 +850,13 @@ impl<'a> Resolver<'a> {
     }
 
     fn ident(&mut self, name: &Name) -> Expr {
-        self.ident_read(name, name.written(), |r| r.occurrence(name))
+        self.ident_read(
+            name,
+            name.written(),
+            name.origin(),
+            name.synthetic_args(),
+            |r| r.occurrence(name),
+        )
     }
 
     /// The name `name`, whose original written spelling is `written` (none if synthesized) and
@@ -825,6 +865,8 @@ impl<'a> Resolver<'a> {
         &mut self,
         name: &str,
         written: Option<&str>,
+        origin: Origin,
+        synthetic_args: u32,
         read: impl FnOnce(&References) -> Result<Occurrence, ReferenceError>,
     ) -> Expr {
         let is_root_var = written.is_some_and(|w| self.g.references.is_root_var(w));
@@ -836,12 +878,26 @@ impl<'a> Resolver<'a> {
         };
         if let Some((slot, e)) = self.lookup(name) {
             return match e {
-                Entry::LetNative { refusal, .. } => mk(ExprKind::Unsupported(refusal)),
-                Entry::LetRefused(refusal) => mark_var(mk(ExprKind::Unsupported(refusal))),
+                LocalEntry::LetNative { refusal, .. } => mk(ExprKind::Unsupported(refusal)),
+                LocalEntry::LetRefused(refusal) => mark_var(mk(ExprKind::Unsupported(refusal))),
                 // an operator named without arguments is an OpArgNode, never an OpApplNode
-                Entry::OpParam => mk(ExprKind::Local(slot)),
-                Entry::LetDef(arities) if !arities.is_empty() => mk(ExprKind::Local(slot)),
-                Entry::Val | Entry::LetDef(_) => mark_var(mk(ExprKind::Local(slot))),
+                LocalEntry::OpParam => {
+                    Expr::with_reference(ExprKind::Local(slot), Reference::direct())
+                }
+                LocalEntry::LetDef { arities, .. } if !arities.is_empty() => {
+                    Expr::with_reference(ExprKind::Local(slot), Reference::direct())
+                }
+                LocalEntry::Val => mark_var(Expr::with_reference(
+                    ExprKind::Local(slot),
+                    Reference::direct(),
+                )),
+                LocalEntry::LetDef { wrapped, .. } => mark_var(Expr::with_reference(
+                    ExprKind::Local(slot),
+                    Reference {
+                        entry: entry_for(wrapped, false, origin),
+                        synthetic_args,
+                    },
+                )),
             };
         }
         if let Some(fresh) = self.fresh_var(name) {
@@ -880,7 +936,15 @@ impl<'a> Resolver<'a> {
                     Err(refused) => return refused,
                 };
                 return if self.params_of(id).is_empty() {
-                    mark_var(mk(ExprKind::Call(here, Vec::new())))
+                    let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
+                    let reference = Reference {
+                        entry: entry_for(self.op_wrapped(id), rebound, origin),
+                        synthetic_args,
+                    };
+                    mark_var(Expr::with_reference(
+                        ExprKind::Call(here, Vec::new()),
+                        reference,
+                    ))
                 } else {
                     mk(ExprKind::OpRef(here))
                 };
@@ -921,22 +985,27 @@ impl<'a> Resolver<'a> {
                         return undefined(n);
                     }
                     return match e {
-                        Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
+                        LocalEntry::LetNative { refusal, .. } | LocalEntry::LetRefused(refusal) => {
                             mk(ExprKind::Unsupported(refusal))
                         }
-                        _ => mk(ExprKind::Local(slot)),
+                        _ => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
                     };
                 }
-                let body = |kind| {
+                let body_expr = |body| {
                     mk(ExprKind::Lambda(Arc::new(Lambda {
                         params: arity,
                         literal_body: false,
-                        body: mk(kind),
+                        body,
                     })))
                 };
                 let args = || {
                     (0..arity)
-                        .map(|idx| mk(ExprKind::Local(LocalSlot { depth: 0, idx })))
+                        .map(|idx| {
+                            Expr::with_reference(
+                                ExprKind::Local(LocalSlot { depth: 0, idx }),
+                                Reference::direct(),
+                            )
+                        })
                         .collect()
                 };
                 let found = match self.found(n) {
@@ -959,20 +1028,27 @@ impl<'a> Resolver<'a> {
                         };
                         let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
                         if rebound && self.params_of(id).iter().all(|&a| a == 0) {
-                            return body(ExprKind::Call(here, args()));
+                            let call = Expr::with_reference(
+                                ExprKind::Call(here, args()),
+                                Reference {
+                                    entry: entry_for(self.op_wrapped(id), true, n.origin()),
+                                    synthetic_args: 0,
+                                },
+                            );
+                            return body_expr(call);
                         }
                         return mk(ExprKind::OpRef(here));
                     }
                     Ok(Some(Target::Native(bi, k))) if k == arity as usize => {
-                        return body(ExprKind::Builtin(bi, args()));
+                        return body_expr(mk(ExprKind::Builtin(bi, args())));
                     }
                     Ok(Some(Target::Table {
                         value, arity: k, ..
                     })) if k == arity as usize => {
-                        return body(ExprKind::App(
+                        return body_expr(mk(ExprKind::App(
                             Box::new(mk(ExprKind::Const(value))),
                             vec![mk(ExprKind::Tuple(args()))],
-                        ));
+                        )));
                     }
                     _ => {}
                 }
@@ -984,9 +1060,10 @@ impl<'a> Resolver<'a> {
 
     fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
         let literal_body = StartupLiteral::of(body).is_some();
-        let body = self.with_frame(ps.iter().map(|p| (p.clone(), Entry::Val)).collect(), |c| {
-            c.expr(body)
-        });
+        let body = self.with_frame(
+            ps.iter().map(|p| (p.clone(), LocalEntry::Val)).collect(),
+            |c| c.expr(body),
+        );
         mk(ExprKind::Lambda(Arc::new(Lambda {
             params: ps.len() as u32,
             literal_body,
@@ -1078,8 +1155,8 @@ impl<'a> Resolver<'a> {
 
     /// Whether the occurrence `name`, which finds the local `e`, only passes on a constant no
     /// cfg value reaches, as a LET INSTANCE's substitution does
-    fn passes_undefined(&self, name: &Name, e: &Entry) -> bool {
-        matches!(e, Entry::LetDef(_))
+    fn passes_undefined(&self, name: &Name, e: &LocalEntry) -> bool {
+        matches!(e, LocalEntry::LetDef { .. })
             && self.g.references.occurrence(name) == Ok(Occurrence::Undefined)
     }
 
@@ -1098,7 +1175,7 @@ impl<'a> Resolver<'a> {
                 return mark_var(undefined(name));
             }
             match e {
-                Entry::LetNative {
+                LocalEntry::LetNative {
                     bi,
                     arities,
                     refusal,
@@ -1108,19 +1185,35 @@ impl<'a> Resolver<'a> {
                     }
                     return mark_var(mk(ExprKind::Unsupported(refusal)));
                 }
-                Entry::LetRefused(refusal) => return mark_var(mk(ExprKind::Unsupported(refusal))),
-                Entry::LetDef(arities) => {
+                LocalEntry::LetRefused(refusal) => {
+                    return mark_var(mk(ExprKind::Unsupported(refusal)));
+                }
+                LocalEntry::LetDef { arities, wrapped } => {
                     let args = args
                         .iter()
                         .enumerate()
                         .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
                         .collect();
-                    return mark_var(mk(ExprKind::CallLocal(slot, args)));
+                    let reference = Reference {
+                        entry: entry_for(wrapped, false, name.origin()),
+                        synthetic_args: name.synthetic_args(),
+                    };
+                    return mark_var(Expr::with_reference(
+                        ExprKind::CallLocal(slot, args),
+                        reference,
+                    ));
                 }
                 _ => {
                     let args = args.iter().map(|a| self.arg_guess(a)).collect();
-                    let applied = mark_var(mk(ExprKind::CallLocal(slot, args)));
-                    if matches!(e, Entry::OpParam) {
+                    let reference = Reference {
+                        entry: Entry::Direct,
+                        synthetic_args: name.synthetic_args(),
+                    };
+                    let applied = mark_var(Expr::with_reference(
+                        ExprKind::CallLocal(slot, args),
+                        reference,
+                    ));
+                    if matches!(e, LocalEntry::OpParam) {
                         self.g
                             .applied
                             .0
@@ -1216,7 +1309,12 @@ impl<'a> Resolver<'a> {
                 .zip(arities)
                 .map(|(a, &k)| self.arg(a, k))
                 .collect();
-            return mark_var(mk(ExprKind::Call(here, args)));
+            let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
+            let reference = Reference {
+                entry: entry_for(self.op_wrapped(id), rebound, name.origin()),
+                synthetic_args: name.synthetic_args(),
+            };
+            return mark_var(Expr::with_reference(ExprKind::Call(here, args), reference));
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");
@@ -1239,11 +1337,16 @@ impl<'a> Resolver<'a> {
             Ast::Ident(n) => {
                 match self.lookup(n) {
                     Some((_, e)) if self.passes_undefined(n, &e) => return undefined(n),
-                    Some((slot, Entry::OpParam)) => return mk(ExprKind::Local(slot)),
-                    Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => {
-                        return mk(ExprKind::Local(slot));
+                    Some((slot, LocalEntry::OpParam)) => {
+                        return Expr::with_reference(ExprKind::Local(slot), Reference::direct());
                     }
-                    Some((_, Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal))) => {
+                    Some((slot, LocalEntry::LetDef { arities, .. })) if !arities.is_empty() => {
+                        return Expr::with_reference(ExprKind::Local(slot), Reference::direct());
+                    }
+                    Some((
+                        _,
+                        LocalEntry::LetNative { refusal, .. } | LocalEntry::LetRefused(refusal),
+                    )) => {
                         return mk(ExprKind::Unsupported(refusal));
                     }
                     _ => {}
@@ -1295,7 +1398,11 @@ impl<'a> Resolver<'a> {
         let n = self.frames.len();
         for b in bs {
             self.frames.push(Frame {
-                names: b.names.iter().map(|x| (x.clone(), Entry::Val)).collect(),
+                names: b
+                    .names
+                    .iter()
+                    .map(|x| (x.clone(), LocalEntry::Val))
+                    .collect(),
             });
         }
         let r = body(self);
@@ -1371,7 +1478,7 @@ impl<'a> Resolver<'a> {
             Ast::Intrinsic(..) => unsupported("generator-only intrinsic"),
             Ast::Apply(n, args) => self.apply(n, args),
             Ast::At => match self.lookup("@") {
-                Some((slot, _)) => mk(ExprKind::Local(slot)),
+                Some((slot, _)) => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
                 None => unsupported("@ outside an EXCEPT"),
             },
             Ast::Label(x) => mk(ExprKind::Label(self.b(x))),
@@ -1466,7 +1573,8 @@ impl<'a> Resolver<'a> {
                                 }
                             })
                             .collect();
-                        let e = self.with_frame(vec![("@".to_string(), Entry::Val)], |c| c.expr(e));
+                        let e = self
+                            .with_frame(vec![("@".to_string(), LocalEntry::Val)], |c| c.expr(e));
                         (path, e)
                     })
                     .collect();
@@ -1546,10 +1654,11 @@ impl<'a> Resolver<'a> {
     }
 
     fn let_in(&mut self, defs: &[Arc<Def>], body: &Ast) -> Expr {
-        let mut names: Vec<(String, Entry)> = Vec::with_capacity(defs.len());
+        let mut names: Vec<(String, LocalEntry)> = Vec::with_capacity(defs.len());
         let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
+            let wrapped = d.is_wrapped();
             let (entry, override_body) = match &d.origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
@@ -1562,7 +1671,7 @@ impl<'a> Resolver<'a> {
                         "{om}!{on} is overridden in the cfg, which the interpreter does not apply inside a LET INSTANCE"
                     ));
                     // refused only where referenced so unused LET INSTANCE bindings stay inert
-                    (Entry::LetRefused(why), Some(Expr::bool(false)))
+                    (LocalEntry::LetRefused(why), Some(Expr::bool(false)))
                 }
                 // TLC's `eval` binds 0-arity LET definitions to their pure TLA+ bodies while
                 // `getNextStates` skips that binding and dispatches through Java overrides;
@@ -1575,7 +1684,7 @@ impl<'a> Resolver<'a> {
                     let why: Arc<str> = Arc::from(format!(
                         "0-arity Java-overridden {om}!{on} inside a LET INSTANCE, where TLC's expression and action evaluators differ"
                     ));
-                    (Entry::LetRefused(why), Some(Expr::bool(false)))
+                    (LocalEntry::LetRefused(why), Some(Expr::bool(false)))
                 }
                 // parameterized LET INSTANCE definitions dispatch through TLC's Java override
                 // table
@@ -1590,25 +1699,25 @@ impl<'a> Resolver<'a> {
                                 && n == arities.len()
                             {
                                 (
-                                    Entry::LetNative {
+                                    LocalEntry::LetNative {
                                         bi: BuiltinId::Java(op),
                                         arities,
                                         refusal: why,
                                     },
-                                    // every reference is inlined or refused by Entry::LetNative
+                                    // every reference is inlined or refused by LocalEntry::LetNative
                                     Some(Expr::bool(false)),
                                 )
                             } else {
-                                // every reference is refused by Entry::LetRefused so unused
+                                // every reference is refused by LocalEntry::LetRefused so unused
                                 // LET INSTANCE bindings do not trip startup reachability
-                                (Entry::LetRefused(why), Some(Expr::bool(false)))
+                                (LocalEntry::LetRefused(why), Some(Expr::bool(false)))
                             }
                         }
-                        Some(body) => (Entry::LetDef(arities), Some(body)),
-                        None => (Entry::LetDef(arities), None),
+                        Some(body) => (LocalEntry::LetDef { arities, wrapped }, Some(body)),
+                        None => (LocalEntry::LetDef { arities, wrapped }, None),
                     }
                 }
-                _ => (Entry::LetDef(arities), None),
+                _ => (LocalEntry::LetDef { arities, wrapped }, None),
             };
             names.push((d.name.clone(), entry));
             overrides.push(override_body);
@@ -1680,11 +1789,11 @@ impl<'a> Resolver<'a> {
     }
 }
 
-fn param_entry(arity: usize) -> Entry {
+fn param_entry(arity: usize) -> LocalEntry {
     if arity == 0 {
-        Entry::Val
+        LocalEntry::Val
     } else {
-        Entry::OpParam
+        LocalEntry::OpParam
     }
 }
 
@@ -1979,6 +2088,7 @@ mod tests {
         cfg_overrides: HashSet<(Option<String>, String)>,
         ops: HashMap<String, OpId>,
         op_params: Vec<Vec<u32>>,
+        op_wrapped: Vec<bool>,
         ambiguous: HashMap<String, String>,
         natives: HashMap<OpId, crate::hir::BuiltinId>,
         skipped: HashSet<String>,
@@ -1997,6 +2107,7 @@ mod tests {
                 cfg_overrides: &self.cfg_overrides,
                 ops: &self.ops,
                 op_params: &self.op_params,
+                op_wrapped: &self.op_wrapped,
                 ambiguous: &self.ambiguous,
                 natives: &self.natives,
                 skipped: &self.skipped,
@@ -2031,6 +2142,7 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
                 ("G".to_string(), OpId::from_index(1)),
             ]),
             op_params: vec![vec![0], vec![]],
+            op_wrapped: vec![false, false],
             ..Namespace::default()
         };
         let g = ns.globals(&refs);
@@ -2130,6 +2242,7 @@ Uses == Written + N
                 ("Uses".to_string(), OpId::from_index(2)),
             ]),
             op_params: vec![vec![], vec![], vec![]],
+            op_wrapped: vec![false, false, false],
             ..Namespace::default()
         };
         let g = ns.globals(&refs);
@@ -2406,6 +2519,154 @@ Uses == N /\\ ENABLED (x' = N)
         assert_eq!(
             fresh.scope_at(&enabled(&original.body)),
             Some(&DefScope::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn resolved_references_record_entry_and_synthetic_args() {
+        use crate::hir::{Entry, Reference};
+        use warpspec_syntax::lower::{InstanceRole, Origin};
+
+        let mut refs = References::default();
+        let written_wrapped = Name::synthetic("Wrapped", Origin::Written);
+        let internal_wrapped = Name::synthetic("Wrapped", Origin::Internal);
+        let rebound_internal = Name::synthetic("Wrapped", Origin::Internal);
+        let synthetic_arg_name =
+            Name::synthetic("WrappedArg", Origin::Written).add_synthetic_args(1);
+        let written_plain = Name::synthetic("Plain", Origin::Written);
+        let let_written = Name::synthetic("LWrapped", Origin::Written);
+        let let_internal = Name::synthetic("LWrapped", Origin::Internal);
+        let let_plain = Name::synthetic("LPlain", Origin::Written);
+
+        refs.bind(
+            &rebound_internal,
+            SiteBinding {
+                meaning: Meaning::Absent,
+                source: crate::binding::Source::Nothing,
+                target: Target::Operator(OpId::from_index(0)),
+                rebound: true,
+            },
+        )
+        .expect("bind rebound_internal");
+
+        let let_defs = vec![
+            Arc::new(Def {
+                name: "LWrapped".to_string(),
+                params: Vec::new(),
+                op_arity: Vec::new(),
+                body: Ast::Num(1),
+                in_recursive: false,
+                origin: None,
+                instance: InstanceRole::SubstitutedCopy,
+            }),
+            Arc::new(Def {
+                name: "LPlain".to_string(),
+                params: Vec::new(),
+                op_arity: Vec::new(),
+                body: Ast::Num(2),
+                in_recursive: false,
+                origin: None,
+                instance: InstanceRole::Plain,
+            }),
+        ];
+        let body = Ast::Let(
+            let_defs,
+            Box::new(Ast::Tuple(vec![
+                Ast::Ident(written_wrapped),
+                Ast::Ident(internal_wrapped),
+                Ast::Ident(rebound_internal),
+                Ast::Apply(synthetic_arg_name, vec![Ast::Num(7)]),
+                Ast::Ident(written_plain),
+                Ast::Ident(let_written),
+                Ast::Ident(let_internal),
+                Ast::Ident(let_plain),
+            ])),
+        );
+        let def = Def {
+            name: "EntryCheck".to_string(),
+            params: Vec::new(),
+            op_arity: Vec::new(),
+            body,
+            in_recursive: false,
+            origin: None,
+            instance: InstanceRole::Plain,
+        };
+        let ns = Namespace {
+            ops: HashMap::from([
+                ("Wrapped".to_string(), OpId::from_index(0)),
+                ("Plain".to_string(), OpId::from_index(1)),
+                ("WrappedArg".to_string(), OpId::from_index(2)),
+                ("EntryCheck".to_string(), OpId::from_index(3)),
+            ]),
+            op_params: vec![vec![], vec![], vec![0], vec![]],
+            op_wrapped: vec![true, false, true, false],
+            ..Namespace::default()
+        };
+        let e = Resolver::new(&ns.globals(&refs))
+            .def(&def)
+            .expect("EntryCheck resolves");
+        let ExprKind::Let(_, inner) = &e.kind else {
+            panic!("expected LET: {e:?}");
+        };
+        let ExprKind::Tuple(items) = &inner.kind else {
+            panic!("expected tuple: {inner:?}");
+        };
+        assert_eq!(items.len(), 8);
+        assert_eq!(
+            items[0].reference(),
+            Some(Reference {
+                entry: Entry::Substituted,
+                synthetic_args: 0,
+            })
+        );
+        assert_eq!(
+            items[1].reference(),
+            Some(Reference {
+                entry: Entry::Direct,
+                synthetic_args: 0,
+            })
+        );
+        assert_eq!(
+            items[2].reference(),
+            Some(Reference {
+                entry: Entry::Substituted,
+                synthetic_args: 0,
+            })
+        );
+        assert_eq!(
+            items[3].reference(),
+            Some(Reference {
+                entry: Entry::Substituted,
+                synthetic_args: 1,
+            })
+        );
+        assert_eq!(
+            items[4].reference(),
+            Some(Reference {
+                entry: Entry::Direct,
+                synthetic_args: 0,
+            })
+        );
+        assert_eq!(
+            items[5].reference(),
+            Some(Reference {
+                entry: Entry::Substituted,
+                synthetic_args: 0,
+            })
+        );
+        assert_eq!(
+            items[6].reference(),
+            Some(Reference {
+                entry: Entry::Direct,
+                synthetic_args: 0,
+            })
+        );
+        assert_eq!(
+            items[7].reference(),
+            Some(Reference {
+                entry: Entry::Direct,
+                synthetic_args: 0,
+            })
         );
     }
 }

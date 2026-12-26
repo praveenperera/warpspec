@@ -134,6 +134,17 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
     }
 
+    fn local(&self, slot: LocalSlot) -> warpspec_sema::alias::Local<'a, Self> {
+        use warpspec_sema::alias::Local;
+        match lookup(self, slot) {
+            Some((Bound::Lazy(scoped), _)) => Local::Alias(scoped.expr, scoped.env),
+            Some((Bound::Let(def), at)) => Local::Let(def, at),
+            Some((Bound::Op(Callable::Global(op)), _)) => Local::Global(op),
+            Some((Bound::Op(Callable::Let(def, at)), _)) => Local::Let(def, at),
+            Some((Bound::Op(Callable::Lambda(..)) | Bound::Val(_), _)) | None => Local::Value,
+        }
+    }
+
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         if let Some((Bound::Val(v), _)) = lookup(self, slot)
             && !holds_set(&sorts::of(&v))

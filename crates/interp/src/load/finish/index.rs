@@ -38,6 +38,7 @@ pub(super) struct Indexed<'a> {
     pub(super) java_index: HashMap<String, OpId>,
     pub(super) java_clean_ids: HashSet<OpId>,
     pub(super) op_params: Vec<Vec<u32>>,
+    pub(super) op_wrapped: Vec<bool>,
     pub(super) natives: HashMap<OpId, BuiltinId>,
     pub(super) const_names: Vec<String>,
     pub(super) fresh_scopes: FreshScopes,
@@ -176,6 +177,7 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|d| d.op_arity.iter().map(|&a| a as u32).collect())
             .collect();
+        let op_wrapped: Vec<bool> = self.defs.iter().map(|d| d.is_wrapped()).collect();
         // TLC binds a Java override by the module and name of the definition, wherever the
         // module's source comes from, and a cfg replacement `Op <- R` calls R, as TLC does.
         // Each is inlined where applied, as TLC calls the method there rather than keep a
@@ -204,9 +206,9 @@ impl<'a> Loader<'a> {
         // those self-value occurrences to `Ast::Ident(f)` so they go through `f`'s cached
         // startup domain rather than re-evaluating `S` on every recursive step.
         {
-            fn replace_self_whole(a: &Ast, target: &Ast, name: &str) -> Ast {
+            fn replace_self_whole(a: &Ast, target: &Ast, name: &str, origin: lower::Origin) -> Ast {
                 if a == target {
-                    return Ast::Ident(lower::Name::new(name));
+                    return Ast::Ident(lower::Name::new(name).with_origin(origin));
                 }
                 let binds =
                     |bs: &[lower::Bound]| bs.iter().any(|b| b.names.iter().any(|n| n == name));
@@ -226,14 +228,17 @@ impl<'a> Loader<'a> {
                                         params: d.params.clone(),
                                         op_arity: d.op_arity.clone(),
                                         in_recursive: d.in_recursive,
-                                        body: replace_self_whole(&d.body, target, name),
+                                        body: replace_self_whole(&d.body, target, name, origin),
                                         instance: d.instance,
                                         origin: d.origin.clone(),
                                     })
                                 }
                             })
                             .collect();
-                        Ast::Let(new_defs, Box::new(replace_self_whole(body, target, name)))
+                        Ast::Let(
+                            new_defs,
+                            Box::new(replace_self_whole(body, target, name, origin)),
+                        )
                     }
                     Ast::Quant(k, bs, body) => {
                         let new_bs = bs
@@ -241,14 +246,14 @@ impl<'a> Loader<'a> {
                             .map(|b| lower::Bound {
                                 names: b.names.clone(),
                                 tuple: b.tuple,
-                                set: replace_self_whole(&b.set, target, name),
+                                set: replace_self_whole(&b.set, target, name, origin),
                                 shares_set: b.shares_set,
                             })
                             .collect();
                         let new_body = if binds(bs) {
                             (**body).clone()
                         } else {
-                            replace_self_whole(body, target, name)
+                            replace_self_whole(body, target, name, origin)
                         };
                         Ast::Quant(*k, new_bs, Box::new(new_body))
                     }
@@ -258,14 +263,14 @@ impl<'a> Loader<'a> {
                             .map(|b| lower::Bound {
                                 names: b.names.clone(),
                                 tuple: b.tuple,
-                                set: replace_self_whole(&b.set, target, name),
+                                set: replace_self_whole(&b.set, target, name, origin),
                                 shares_set: b.shares_set,
                             })
                             .collect();
                         let new_body = if binds(bs) {
                             (**body).clone()
                         } else {
-                            replace_self_whole(body, target, name)
+                            replace_self_whole(body, target, name, origin)
                         };
                         Ast::SetMap(Box::new(new_body), new_bs)
                     }
@@ -275,14 +280,14 @@ impl<'a> Loader<'a> {
                             .map(|b| lower::Bound {
                                 names: b.names.clone(),
                                 tuple: b.tuple,
-                                set: replace_self_whole(&b.set, target, name),
+                                set: replace_self_whole(&b.set, target, name, origin),
                                 shares_set: b.shares_set,
                             })
                             .collect();
                         let new_body = if binds(bs) {
                             (**body).clone()
                         } else {
-                            replace_self_whole(body, target, name)
+                            replace_self_whole(body, target, name, origin)
                         };
                         Ast::FuncCons(new_bs, Box::new(new_body))
                     }
@@ -290,13 +295,13 @@ impl<'a> Loader<'a> {
                         let new_b = lower::Bound {
                             names: b.names.clone(),
                             tuple: b.tuple,
-                            set: replace_self_whole(&b.set, target, name),
+                            set: replace_self_whole(&b.set, target, name, origin),
                             shares_set: b.shares_set,
                         };
                         let new_body = if b.names.iter().any(|n| n == name) {
                             (**body).clone()
                         } else {
-                            replace_self_whole(body, target, name)
+                            replace_self_whole(body, target, name, origin)
                         };
                         Ast::Choose(Box::new(new_b), Box::new(new_body))
                     }
@@ -304,13 +309,13 @@ impl<'a> Loader<'a> {
                         let new_b = lower::Bound {
                             names: b.names.clone(),
                             tuple: b.tuple,
-                            set: replace_self_whole(&b.set, target, name),
+                            set: replace_self_whole(&b.set, target, name, origin),
                             shares_set: b.shares_set,
                         };
                         let new_body = if b.names.iter().any(|n| n == name) {
                             (**body).clone()
                         } else {
-                            replace_self_whole(body, target, name)
+                            replace_self_whole(body, target, name, origin)
                         };
                         Ast::SetFilter(Box::new(new_b), Box::new(new_body))
                     }
@@ -320,11 +325,13 @@ impl<'a> Loader<'a> {
                         } else {
                             Ast::Lambda(
                                 ps.clone(),
-                                Box::new(replace_self_whole(body, target, name)),
+                                Box::new(replace_self_whole(body, target, name, origin)),
                             )
                         }
                     }
-                    _ => lower::map_children(a, &mut |c| replace_self_whole(c, target, name)),
+                    _ => {
+                        lower::map_children(a, &mut |c| replace_self_whole(c, target, name, origin))
+                    }
                 }
             }
             let rewrites: Vec<(usize, Arc<Def>)> = (0..self.defs.len())
@@ -345,7 +352,12 @@ impl<'a> Loader<'a> {
                     if app.params.len() != 1 {
                         return None;
                     }
-                    let new_body = replace_self_whole(&app.body, &owner.body, &owner.name);
+                    let origin = if owner.is_wrapped() {
+                        lower::Origin::Internal
+                    } else {
+                        lower::Origin::Written
+                    };
+                    let new_body = replace_self_whole(&app.body, &owner.body, &owner.name, origin);
                     (new_body != app.body).then(|| {
                         (
                             app_id.index(),
@@ -387,6 +399,7 @@ impl<'a> Loader<'a> {
             java_index,
             java_clean_ids,
             op_params,
+            op_wrapped,
             natives,
             const_names,
             fresh_scopes,

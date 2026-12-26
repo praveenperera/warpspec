@@ -26,14 +26,19 @@ pub(crate) struct Source {
     /// Pre-cfg standard/library Java operators with non-constant minLevel, by lowered name
     pub(crate) java_ops: HashMap<String, JavaOp>,
     pub(crate) declared: HashSet<String>,
-    pub(crate) substituted: HashSet<String>,
     pub(crate) origins: HashMap<String, String>,
     pub(crate) replacements: HashMap<String, String>,
 }
 
 impl Source {
+    pub(crate) fn is_wrapped(&self, n: &str) -> bool {
+        self.written_defs
+            .get(n)
+            .is_some_and(|id| self.defs[id.index()].is_wrapped())
+    }
+
     fn display(&self, n: &str) -> String {
-        let original = if self.substituted.contains(n) {
+        let original = if self.is_wrapped(n) {
             n
         } else {
             self.origins.get(n).map_or(n, String::as_str)
@@ -245,7 +250,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     written,
                     def: src.display(def),
                     params: &d.params,
-                    body: body(d, src.substituted.contains(def)),
+                    body: body(d, d.is_wrapped()),
                     env: SplitEnv::top(),
                 })
             }
@@ -267,10 +272,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     written: Written::Definition(name.clone()),
                     def: name,
                     params: &d.params,
-                    body: body(
-                        d,
-                        l.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
-                    ),
+                    body: body(d, l.instance.is_wrapped()),
                     env: callee_env,
                 })
             }
@@ -428,7 +430,7 @@ impl<'p> Machine<'p> {
             (None, ExprKind::Call(id, _)) => {
                 let d = &src.defs[id.index()];
                 let n = src.replacements.get(&d.name).unwrap_or(&d.name);
-                (body(d, src.substituted.contains(n)), Some(src.display(n)))
+                (body(d, d.is_wrapped()), Some(src.display(n)))
             }
             _ => return Ok(self.actions.get_or_init(Vec::new)),
         };

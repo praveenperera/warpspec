@@ -1038,11 +1038,11 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                     Ast::Tuple(
                         b.names
                             .iter()
-                            .map(|n| Ast::Ident(Name::synthetic(n.clone())))
+                            .map(|n| Ast::Ident(Name::synthetic(n.clone(), super::Origin::Written)))
                             .collect(),
                     )
                 } else {
-                    Ast::Ident(Name::synthetic(b.names[0].clone()))
+                    Ast::Ident(Name::synthetic(b.names[0].clone(), super::Origin::Written))
                 }
             })
             .collect();
@@ -1059,9 +1059,12 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             Box::new(Ast::Apply(callee, vec![arg_of(&bounds)])),
         )
     };
-    let whole = whole_with(Name::synthetic(app.clone()));
+    let whole = whole_with(Name::synthetic(app.clone(), super::Origin::Written));
     // the argument is destructured into the bound names
-    let arg = Ast::Ident(Name::synthetic(FUNCTION_ARG.to_owned()));
+    let arg = Ast::Ident(Name::synthetic(
+        FUNCTION_ARG.to_owned(),
+        super::Origin::Written,
+    ));
     let nth = |v: &Ast, i: usize| Ast::App(Box::new(v.clone()), vec![Ast::Num(i as i64 + 1)]);
     let part = |j: usize| {
         if bounds.len() == 1 {

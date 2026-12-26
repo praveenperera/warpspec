@@ -22,8 +22,10 @@
 //! - [`scoped`]: where a lowered definition was written, which a module-scoped cfg entry names.
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
+//! - [`alias`]: shared variable-alias and `UNCHANGED`/`ENABLED UNCHANGED` walker matching TLC.
 
 pub mod actions;
+pub mod alias;
 pub mod binding;
 pub mod cfg;
 pub mod evaluation;

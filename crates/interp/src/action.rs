@@ -21,8 +21,13 @@ use crate::eval::{
 };
 use crate::list::List;
 use crate::value::{self, Value};
+use warpspec_sema::alias::{
+    self, FreshRef, Host as AliasHostTrait, Local, Order, Part, Target, UnchangedError, Why,
+};
 use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
+use warpspec_sema::hir::{
+    BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops,
+};
 use warpspec_sema::messages::subscript_unassigned;
 
 /// TLC prints operator arguments as part of the call but they are not state values
@@ -101,12 +106,64 @@ impl Act {
     }
 }
 
-/// A part of an `UNCHANGED`: a variable, a variable an instance's ENABLED primes apart, with
-/// its substitution in its scope, or another expression in its scope
-enum Same<'p> {
-    Var(VarId),
-    Fresh(u32, &'p Expr, Env<'p>),
-    Expr(&'p Expr, Env<'p>),
+/// Adapter connecting [`Enum`] to [`warpspec_sema::alias`]
+struct AliasHost<'a, 'm, 'p, 's, 'k>(&'a Enum<'m, 'p, 's, 'k>);
+
+impl<'p> AliasHostTrait<'p> for AliasHost<'_, '_, 'p, '_, '_> {
+    type Frames = Env<'p>;
+    type Error = Fault;
+
+    fn ops(&self) -> &'p Ops {
+        &self.0.m.prog.hir.ops
+    }
+
+    fn max_depth(&self) -> u32 {
+        20_000
+    }
+
+    fn global(&self) -> Self::Frames {
+        None
+    }
+
+    fn let_group(
+        &mut self,
+        frames: &Self::Frames,
+        _site: ExprId,
+        group: &'p LetGroup,
+    ) -> Self::Frames {
+        let_frame(group, frames, self.0.let_from())
+    }
+
+    fn arguments(
+        &mut self,
+        callee: &Self::Frames,
+        _site: ExprId,
+        arities: &[u32],
+        args: &'p [Expr],
+        caller: &Self::Frames,
+    ) -> Result<Self::Frames, Self::Error> {
+        let slots = self.0.lazy_args(args, Some(arities), caller)?;
+        Ok(push(callee, slots))
+    }
+
+    fn local(&self, frames: &Self::Frames, slot: LocalSlot) -> Local<'p, Self::Frames> {
+        let (b, frame) = lookup(frames, slot);
+        match b {
+            Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => Local::Alias(x, tenv.clone()),
+            Binding::Let(d, ..) => Local::Let(d, Some(frame.clone())),
+            Binding::Op(Closure::Global(id)) => Local::Global(*id),
+            Binding::Op(Closure::Let(d, f)) => Local::Let(d, Some(f.clone())),
+            Binding::Val(_) | Binding::Op(Closure::Lambda(..) | Closure::Undefined) => Local::Value,
+        }
+    }
+
+    fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
+        self.0.m.kept(op)
+    }
+
+    fn is_apart(&self, fresh: &FreshVar) -> bool {
+        self.0.apart(fresh)
+    }
 }
 
 /// A successor as the enumeration holds it, every variable assigned in place: the search
@@ -744,91 +801,28 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> R<Option<u32>> {
-        let Some((i, primed)) = self.var_of(lhs, env, false)? else {
-            return Ok(None);
-        };
-        let i = match (primed, self.walk) {
-            (true, Walk::Next(_)) | (false, Walk::Init) => i,
-            _ => return Ok(None),
+        let init = self.walk == Walk::Init;
+        let mut host = AliasHost(self);
+        let i = match alias::target(&mut host, lhs, init, env.clone())? {
+            Target::Variable(v) => v.slot(),
+            Target::Apart(f, _) => f.slot,
+            Target::Argument | Target::NotAVariable => return Ok(None),
+            Target::Unresolved(Why::Depth) => {
+                return Err(Fault::unsupported(
+                    "evaluation exceeded the recursion depth limit",
+                ));
+            }
+            Target::Unresolved(Why::NestedPrime) => {
+                return Err(Fault::unsupported("a primed expression inside a prime"));
+            }
         };
         Ok(self.next[i as usize].is_none().then_some(i))
     }
 
-    /// Follows zero-argument definitions, local LET aliases, `LET ... IN` wrappers, and
-    /// operator arguments to the underlying expression in its own frame, stopping at the
-    /// evaluator's depth limit so a cycle or deep chain is refused rather than misreported as
-    /// a TLC evaluation error
-    fn resolve_alias(&self, e: &'p Expr, env: Env<'p>) -> R<(&'p Expr, Env<'p>)> {
-        let _g = self.m.enter()?;
-        match &e.kind {
-            ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.hir.ops[*id];
-                if op.params.is_empty() && !self.m.kept(*id)? {
-                    return self.resolve_alias(&op.body, None);
-                }
-            }
-            ExprKind::Local(s) => {
-                let (b, frame) = lookup(&env, *s);
-                match b {
-                    Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
-                        return self.resolve_alias(x, tenv.clone());
-                    }
-                    Binding::Let(d, ..) if d.params.is_empty() => {
-                        return self.resolve_alias(&d.body, Some(frame.clone()));
-                    }
-                    Binding::Op(Closure::Global(id)) => {
-                        let op = &self.m.prog.hir.ops[*id];
-                        if op.params.is_empty() && !self.m.kept(*id)? {
-                            return self.resolve_alias(&op.body, None);
-                        }
-                    }
-                    Binding::Op(Closure::Let(d, f)) if d.params.is_empty() => {
-                        return self.resolve_alias(&d.body, Some(f.clone()));
-                    }
-                    _ => {}
-                }
-            }
-            ExprKind::Label(x) => return self.resolve_alias(x, env),
-            ExprKind::Let(g, body) => {
-                let fenv = let_frame(g, &env, self.let_from());
-                return self.resolve_alias(body, fenv);
-            }
-            _ => {}
-        }
-        Ok((e, env))
-    }
-
     /// Whether `v` is a variable this walk primes apart: it searches an ENABLED's witness,
     /// which holds a slot for it
-    fn apart(&self, v: &warpspec_sema::hir::FreshVar) -> bool {
+    fn apart(&self, v: &FreshVar) -> bool {
         self.walk != Walk::Init && (v.slot as usize) < self.next.len()
-    }
-
-    /// The variable `e` names, and whether primed: through zero-argument definitions (such as
-    /// an INSTANCE substitution), local LET aliases in their own frames, and operator
-    /// arguments such as `Set(x')` passing `x'` for `p` to assign in `p = 1`. A variable an
-    /// instance's ENABLED primes apart is its own slot of the witness where primed, and
-    /// otherwise its substitution
-    fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool) -> R<Option<(u32, bool)>> {
-        let (e, env) = self.resolve_alias(e, env.clone())?;
-        match &e.kind {
-            ExprKind::Var(i) => Ok(Some((i.slot(), primed))),
-            ExprKind::Fresh(v) if primed && self.apart(v) => Ok(Some((v.slot, true))),
-            ExprKind::Fresh(v) => self.var_of(&v.sub, &env, primed),
-            ExprKind::Primed(i) => {
-                if primed {
-                    return Err(Fault::unsupported("a primed expression inside a prime"));
-                }
-                Ok(Some((i.slot(), true)))
-            }
-            ExprKind::Prime(x) => {
-                if primed {
-                    return Err(Fault::unsupported("a primed expression inside a prime"));
-                }
-                self.var_of(x, &env, true)
-            }
-            _ => Ok(None),
-        }
     }
 
     fn init_source(&self, e: &Expr) -> Option<&crate::load::InitSource> {
@@ -1359,8 +1353,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.guard(e, env, k, act)
             }
             ExprKind::Unchanged(x) => {
-                let mut parts = Vec::new();
-                self.flatten_unchanged(x, env, &mut parts)?;
+                let parts = self.unchanged_parts(x, env)?;
                 self.unchanged(&parts, k, act)
             }
             // TLC's split into actions stops at `[A]_v`, so both of its alternatives keep the
@@ -1369,8 +1362,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 if !self.go(a, env, k, act)? {
                     return Ok(false);
                 }
-                let mut parts = Vec::new();
-                self.flatten_unchanged(v, env, &mut parts)?;
+                let parts = self.unchanged_parts(v, env)?;
                 self.unchanged(&parts, k, act)
             }
             ExprKind::AngleAct(a, v) => {
@@ -1480,35 +1472,41 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         self.go(&op.body, &fenv, k, act)
     }
 
-    /// The parts of `UNCHANGED x` in order, through tuples and definitions: each variable,
-    /// and each other expression, which is compared as `e' = e`. A definition that reaches
-    /// itself, as `C <- Ref` with `Ref == C` does, stops at the evaluator's depth limit
-    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
-        let _g = self.m.enter()?;
-        let (e, eenv) = self.resolve_alias(x, env.clone())?;
-        match &e.kind {
-            ExprKind::Var(i) => out.push(Same::Var(*i)),
-            ExprKind::Fresh(v) if self.apart(v) => out.push(Same::Fresh(v.slot, &v.sub, eenv)),
-            ExprKind::Fresh(v) => self.flatten_unchanged(&v.sub, &eenv, out)?,
-            ExprKind::Tuple(xs) => {
-                for y in xs {
-                    self.flatten_unchanged(y, &eenv, out)?;
+    /// The parts of `UNCHANGED x` in TLC's order (`Order::Next` for actions, `Order::Enabled`
+    /// for `ENABLED` witnesses)
+    fn unchanged_parts(&self, x: &'p Expr, env: &Env<'p>) -> R<Vec<Part<'p, Env<'p>>>> {
+        let order = if self.sink.witness() {
+            Order::Enabled
+        } else {
+            Order::Next
+        };
+        let mut parts = Vec::new();
+        let mut host = AliasHost(self);
+        alias::unchanged_parts(&mut host, x, env.clone(), order, &mut parts).map_err(
+            |e| match e {
+                UnchangedError::Depth => {
+                    Fault::unsupported("evaluation exceeded the recursion depth limit")
                 }
-            }
-            _ => out.push(Same::Expr(x, env.clone())),
-        }
-        Ok(())
+                UnchangedError::Host(f) => f,
+            },
+        )?;
+        Ok(parts)
     }
 
     /// Takes each part of an `UNCHANGED` in order, as TLC does: an unassigned variable is
     /// assigned its value, an assigned one compared, and an expression compared with its
     /// primed value, which reads only the variables assigned before it
-    fn unchanged(&mut self, parts: &[Same<'p>], k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+    fn unchanged(
+        &mut self,
+        parts: &[Part<'p, Env<'p>>],
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
         let Some((part, more)) = parts.split_first() else {
             return self.proceed(k, act);
         };
         match part {
-            Same::Expr(x, env) => {
+            Part::Whole(x, env) => {
                 let same = {
                     let cx = self.cx();
                     let now = self.m.eval(x, env, &cx)?;
@@ -1523,12 +1521,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
             }
             // its value in the current state is its substitution's
-            Same::Fresh(i, sub, env) => {
+            Part::Apart(FreshRef { slot, sub }, env) => {
                 let now = {
                     let cx = self.cx();
                     self.m.eval(sub, env, &cx)?
                 };
-                let i = *i as usize;
+                let i = *slot as usize;
                 match &self.next[i] {
                     None => {
                         self.next[i] = Some(now);
@@ -1545,7 +1543,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                 }
             }
-            &Same::Var(i) => {
+            &Part::Variable(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
                 let now = self.m.var(self.s, i)?;

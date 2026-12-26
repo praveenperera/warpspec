@@ -43,6 +43,7 @@
 - Metal and CUDA check temporal `PROPERTIES` again. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and the liveness pass runs direct PTX kernels. Checks the GPU cannot order or hold go to the CPU, and `--gpu` stops with the reason.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
+- `UNCHANGED` across substitution boundaries (such as `I == INSTANCE L WITH v <- x` with `UNCHANGED I!vars`, `LET INSTANCE`, and module-scoped cfg overrides) now matches TLC's exit-75 boundary rule instead of flattening through the substitution, and `ENABLED (UNCHANGED <<...>>)` matches TLC's tuple evaluation order on both the interpreter and compiled backends.
 
 ## [0.5.0] - 2026-12-13
 

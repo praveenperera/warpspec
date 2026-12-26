@@ -207,6 +207,16 @@ enum Spelling {
     Synthetic,
 }
 
+/// Whether a [`Name`] occurrence was written outside an `INSTANCE` expansion or copied inside
+/// one to name a definition of the instantiated module
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Written outside an `INSTANCE` expansion, or targeting an already-wrapped definition
+    Written,
+    /// Copied inside an `INSTANCE` expansion naming an unwrapped definition of that module
+    Internal,
+}
+
 /// A name as one occurrence of the lowered trees writes it: its text, which equality,
 /// ordering and hashing read, and the [`SiteId`] of the occurrence, which they ignore
 #[derive(Clone)]
@@ -214,39 +224,83 @@ pub struct Name {
     text: String,
     site: SiteId,
     spelling: Spelling,
+    origin: Origin,
+    synthetic_args: u32,
 }
 
 impl Name {
-    /// A new occurrence of the name `text`
+    /// A new occurrence of the name `text`, written outside any `INSTANCE` expansion
     pub fn new(text: impl Into<String>) -> Self {
         Name {
             text: text.into(),
             site: SiteId::fresh(),
             spelling: Spelling::Own,
+            origin: Origin::Written,
+            synthetic_args: 0,
         }
     }
 
     /// A compiler-synthesized identifier with no original TLA+ source spelling
-    pub fn synthetic(text: impl Into<String>) -> Self {
+    pub fn synthetic(text: impl Into<String>, origin: Origin) -> Self {
         Name {
             text: text.into(),
             site: SiteId::fresh(),
             spelling: Spelling::Synthetic,
+            origin,
+            synthetic_args: 0,
         }
     }
 
-    /// This occurrence marked as compiler-synthesized while keeping its text and [`SiteId`]
+    /// This occurrence marked as compiler-synthesized while keeping its text, [`SiteId`],
+    /// [`Origin`], and synthetic argument count
     pub fn as_synthetic(&self) -> Self {
         Name {
             text: self.text.clone(),
             site: self.site,
             spelling: Spelling::Synthetic,
+            origin: self.origin,
+            synthetic_args: self.synthetic_args,
         }
     }
 
     /// Which occurrence this is
     pub fn site(&self) -> SiteId {
         self.site
+    }
+
+    /// Whether this occurrence was written outside or copied inside an `INSTANCE` expansion
+    pub fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// This occurrence with its [`Origin`] set to `origin`
+    pub fn with_origin(&self, origin: Origin) -> Self {
+        Name {
+            text: self.text.clone(),
+            site: self.site,
+            spelling: self.spelling.clone(),
+            origin,
+            synthetic_args: self.synthetic_args,
+        }
+    }
+
+    /// Number of leading compiler-added arguments (such as `$use` or instance parameters)
+    pub fn synthetic_args(&self) -> u32 {
+        self.synthetic_args
+    }
+
+    /// This occurrence with `count` additional leading synthetic arguments
+    pub fn add_synthetic_args(&self, count: u32) -> Self {
+        Name {
+            text: self.text.clone(),
+            site: self.site,
+            spelling: self.spelling.clone(),
+            origin: self.origin,
+            synthetic_args: self
+                .synthetic_args
+                .checked_add(count)
+                .expect("synthetic argument count overflow"),
+        }
     }
 
     /// The name's text
@@ -272,7 +326,8 @@ impl Name {
         }
     }
 
-    /// This occurrence rewritten to `text`, keeping its [`SiteId`] and original written spelling
+    /// This occurrence rewritten to `text`, keeping its [`SiteId`], original written spelling,
+    /// [`Origin`], and synthetic argument count
     pub fn renamed(&self, text: impl Into<String>) -> Self {
         let text = text.into();
         let spelling = self.rewritten_spelling(&text);
@@ -280,18 +335,27 @@ impl Name {
             text,
             site: self.site,
             spelling,
+            origin: self.origin,
+            synthetic_args: self.synthetic_args,
         }
     }
 
     /// A fresh occurrence copying this one with text `text`, preserving its original written
-    /// spelling
+    /// spelling, [`Origin`], and synthetic argument count
     pub fn copied_as(&self, text: impl Into<String>) -> Self {
+        self.copied_as_origin(text, self.origin)
+    }
+
+    /// A fresh occurrence copying this one with text `text` and [`Origin`] `origin`
+    pub(crate) fn copied_as_origin(&self, text: impl Into<String>, origin: Origin) -> Self {
         let text = text.into();
         let spelling = self.rewritten_spelling(&text);
         Name {
             text,
             site: SiteId::fresh(),
             spelling,
+            origin,
+            synthetic_args: self.synthetic_args,
         }
     }
 
@@ -308,6 +372,8 @@ impl Name {
             text,
             site: SiteId::fresh(),
             spelling,
+            origin: Origin::Written,
+            synthetic_args: 0,
         }
     }
 
@@ -568,6 +634,13 @@ pub enum InstanceRole {
     LetPrivateLevelOnly,
 }
 
+impl InstanceRole {
+    /// Whether TLC wraps this definition's body in a `SubstInNode`
+    pub fn is_wrapped(self) -> bool {
+        matches!(self, Self::SubstitutedCopy | Self::LetPrivateSubstituted)
+    }
+}
+
 /// An operator definition
 #[derive(Debug)]
 pub struct Def {
@@ -586,6 +659,13 @@ pub struct Def {
     pub origin: Option<(String, String)>,
     /// Instance provenance, retained when names or bodies are rewritten
     pub instance: InstanceRole,
+}
+
+impl Def {
+    /// Whether TLC wraps this definition's body in a `SubstInNode`
+    pub fn is_wrapped(&self) -> bool {
+        self.instance.is_wrapped()
+    }
 }
 
 // Compare definitions by signature and body, excluding `origin` provenance metadata so a module
