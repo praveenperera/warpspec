@@ -962,9 +962,11 @@ impl<'a> Spec<'a> {
         self.charge(st.primed.len())?;
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
-            return match st.mode {
-                Mode::Init => self.fail(
-                    FaultCause::EvalError,
+            let site = match st.mode {
+                // an incomplete row is an emission, not an error evaluating Init.
+                // the initial packer cannot encode its missing values for replay
+                Mode::Init => self.trap(
+                    TrapReason::Unsupported,
                     format!("The variable {name} was not initialized by the initial predicate"),
                     None,
                 ),
@@ -976,21 +978,19 @@ impl<'a> Spec<'a> {
                 | Mode::Primed
                 | Mode::Atom
                 | Mode::Edge
-                | Mode::Post => {
-                    let site = self.site(
-                        FaultCause::EvalError,
-                        format!(
-                            "Successor state is not completely specified by the next-state \
-                             action: {name} is unassigned"
-                        ),
-                        None,
-                    );
-                    Ok(Action::Generate(Generated::Incomplete {
-                        assigned: st.primed,
-                        site,
-                    }))
-                }
+                | Mode::Post => self.site(
+                    FaultCause::EvalError,
+                    format!(
+                        "Successor state is not completely specified by the next-state \
+                         action: {name} is unassigned"
+                    ),
+                    None,
+                ),
             };
+            return Ok(Action::Generate(Generated::Incomplete {
+                assigned: st.primed,
+                site,
+            }));
         }
         let state: Vec<CoreVal> = st.primed.into_iter().flatten().collect();
         self.open();

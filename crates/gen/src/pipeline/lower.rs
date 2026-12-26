@@ -956,7 +956,8 @@ fn initial_evidence(
             Some(InitStop::View)
         }
         init::InitEnd::Fault(f) => {
-            // a constraint fault needs the failed candidate and predicate index.
+            // raised() excludes traps such as an incomplete candidate, which
+            // needs a partial state. a constraint fault needs the predicate index.
             // the interpreter owns errors before the first emission, and devices
             // cannot replay a generation fault after a checked prefix
             let Some(raised) = f.fault.raised().filter(|&r| {

@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use warpspec_abi::{FaultCause, FaultKind, InitEffect};
+use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
 use warpspec_gen::pipeline::core_ir::{
     Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
 };
@@ -315,6 +315,29 @@ Next == UNCHANGED x",
     let fps = fingerprints(&pkg);
     assert_eq!(fps.len(), 2);
     assert_eq!(fps[0], fps[1]);
+}
+
+#[test]
+fn an_unassigned_initial_variable_is_not_a_raised_error() {
+    let case = Case {
+        name: "IncompleteInit",
+        body: "VARIABLE x\nInit == (x = 1) \\/ TRUE\nNext == x' = x",
+        cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE",
+    };
+    for target in TARGETS {
+        let init = evidence(&case, target).unwrap();
+        let InitEnd::Fault(fault) = init.end else {
+            panic!("expected an incomplete candidate after x = 1")
+        };
+        assert_eq!(fault.after, 1);
+        assert_eq!(fault.fault, FaultKind::Trap(TrapReason::Unsupported));
+        assert!(matches!(
+            package(&case, target),
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedFeature { .. }
+            ))
+        ));
+    }
 }
 
 #[test]

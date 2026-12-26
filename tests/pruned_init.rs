@@ -21,10 +21,16 @@ fn check(spec: &Path, cfg: &Path, cache: &Path, backend: &str, flags: &[&str]) -
     report
 }
 
+enum Key {
+    State,
+    View,
+}
+
 /// Cold and warm searches give the same answer and the same single-state witness as TLC
 fn compare(
     spec: &Path,
     cfg: &Path,
+    key: Key,
     exit: i32,
     counts: Option<(u64, u64, u64)>,
     witness: Option<i64>,
@@ -83,13 +89,24 @@ fn compare(
         }
     }
     for backend in ["jit", "rustc"] {
-        for flags in [
-            &["--compact", "16"][..],
-            &["--spill", spill.to_str().unwrap(), "--spill-ram", "0"][..],
-        ] {
-            let r = run(backend, flags);
-            assert_eq!(r["trace"], reference["trace"], "{r}");
+        let compact = &["--compact", "16"];
+        match key {
+            Key::State => {
+                let r = run(backend, compact);
+                assert_eq!(r["trace"], reference["trace"], "{r}");
+            }
+            Key::View => {
+                let r = check(spec, cfg, dir.path(), backend, compact);
+                assert_eq!(r["exit_code"], 1, "{r}");
+                assert_eq!(r["error"]["reason"], "unsupported", "{r}");
+                assert!(r["stats"].is_null() && r["trace"].is_null(), "{r}");
+            }
         }
+        let r = run(
+            backend,
+            &["--spill", spill.to_str().unwrap(), "--spill-ram", "0"],
+        );
+        assert_eq!(r["trace"], reference["trace"], "{r}");
     }
 }
 
@@ -116,7 +133,7 @@ Inv == x < 4
         "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
-    compare(&spec, &cfg, 0, Some((12, 5, 1)), None, &[]);
+    compare(&spec, &cfg, Key::State, 0, Some((12, 5, 1)), None, &[]);
     for backend in ["interp", "jit", "rustc", "auto"] {
         let cache = harness::cache_dir();
         for flags in [&["--dfid", "3"][..], &["--continue"], &["--no-deadlock"]] {
@@ -263,12 +280,94 @@ fn failures_on_pruned_rows_keep_their_property_and_fault_counts() {
         compare(
             Path::new(&format!("specs/regress/{spec}.tla")),
             Path::new(&format!("specs/regress/{cfg}.cfg")),
+            Key::State,
             exit,
             counts,
             Some(x),
             &[],
         );
     }
+}
+
+#[test]
+fn an_incomplete_initial_row_needs_a_partial_state_not_a_generation_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Missing.tla");
+    let cfg = spec.with_extension("cfg");
+    for (prefix, constraint) in [
+        ("x = 1", ""),
+        ("x = 1", "CONSTRAINT Keep"),
+        (
+            r"(x = 0) \/ (x = 1) \/ (x = 0) \/ (x = 2)",
+            "CONSTRAINT Keep",
+        ),
+    ] {
+        std::fs::write(
+            &spec,
+            format!(
+                r"---- MODULE Missing ----
+EXTENDS Naturals
+VARIABLE x
+Init == ({prefix}) \/ TRUE
+Next == x' = x
+Keep == x % 2 = 0
+Inv == x < 5
+====
+"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            format!("INIT Init\nNEXT Next\n{constraint}\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"),
+        )
+        .unwrap();
+        for flags in [&[][..], &["--continue"], &["--dfid", "3"]] {
+            for backend in ["interp", harness::AUTO_COLD, "auto", "jit", "rustc"] {
+                let r = check(&spec, &cfg, dir.path(), backend, flags);
+                for field in ["stats", "compiled_bfs", "stopped_bfs", "violation"] {
+                    assert!(r[field].is_null(), "{r}");
+                }
+                if matches!(backend, "jit" | "rustc") {
+                    assert_eq!(r["exit_code"], 1, "{r}");
+                    assert_eq!(r["error"]["reason"], "unsupported", "{r}");
+                    assert!(r["trace"].is_null(), "{r}");
+                } else {
+                    assert_eq!(r["exit_code"], 255, "{r}");
+                    assert_eq!(r["error"]["kind"], "init_evaluation", "{r}");
+                    assert_eq!(r["trace"].as_array().unwrap().len(), 1, "{r}");
+                    assert_eq!(r["trace"][0]["vars"], json!({"x": null}), "{r}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_view_fault_after_a_pruned_row_keeps_its_ordinal() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("ViewFault.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r"---- MODULE ViewFault ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in 0..3
+Next == x' = x
+Keep == x % 2 = 0
+Inv == x < 5
+V == 1 \div (2 - x)
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nVIEW V\n",
+    )
+    .unwrap();
+    compare(&spec, &cfg, Key::View, 75, Some((3, 1, 1)), None, &[]);
 }
 
 #[test]
@@ -293,6 +392,7 @@ fn empty_pruned_and_interrupted_prefixes_are_distinct() {
         compare(
             &spec,
             &cfg,
+            Key::State,
             exit,
             counts,
             x,

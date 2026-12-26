@@ -108,7 +108,7 @@ The automatic CPU backend tries the JIT and can use the interpreter when the mod
 
 The JIT and rustc count each initial state that `Init` generates, even when a constraint excludes it. They check invariants and initial properties on excluded states but do not add them to the search. If `Init` generates nothing, the depth is zero. If it generates states but all are excluded, the depth is one. In breadth-first search, an earlier violation takes precedence over a later error in `Init`.
 
-Use automatic selection if the initial states have no known storage layout, an initial constraint raises an error, or you need `--continue` with an empty `Init`. Compiled depth-first search needs a complete initial batch. If a constraint excludes every state and all initial checks pass, use automatic selection for depth-first search. Compiled simulation needs a nonempty batch with no excluded states.
+Use automatic selection if `Init` leaves a variable unassigned, the initial states have no known storage layout, an initial constraint raises an error, or you need `--continue` with an empty `Init`. Compiled depth-first search needs a complete initial batch. If a constraint excludes every state and all initial checks pass, use automatic selection for depth-first search. Compiled simulation needs a nonempty batch with no excluded states.
 
 A check with `--cpu-backend auto` (the default) also starts the interpreter as a probe in `warpspec`'s own process, beside the compiled pipeline. The interpreter checks in TLC's search order. The probe has no effects: a print, a register write (`TLCSet`), a read of the host, a random draw, a file write or a process gives up its answer, and the check then answers on its own, so each line prints once.
 
