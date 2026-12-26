@@ -131,7 +131,10 @@ impl<'a> Spec<'a> {
                 } else {
                     SetOp::Difference
                 };
-                let computed = args.iter().all(|a| self.computed(a, env));
+                let computed = args
+                    .iter()
+                    .zip(&vals)
+                    .all(|(a, v)| self.computed_val(a, env, v));
                 let reduces = [
                     self.form(&args[0], env).reduces() == Some(true),
                     self.form(&args[1], env).reduces() == Some(true),
@@ -143,7 +146,10 @@ impl<'a> Spec<'a> {
             B::Subseteq => {
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |s| {
-                    !args.iter().all(|a| s.computed(a, env))
+                    !args
+                        .iter()
+                        .zip(&vals)
+                        .all(|(a, v)| s.computed_val(a, env, v))
                 })?;
                 self.subseteq(arg(0), arg(1), id)
             }

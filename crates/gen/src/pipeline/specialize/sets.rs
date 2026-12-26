@@ -444,6 +444,15 @@ impl<'a> Spec<'a> {
         computed(self.input, &self.facts.forms, e, env)
     }
 
+    /// Whether TLC lists the evaluated value `v` of `e`, and every set inside it, canonically.
+    /// A static empty set whose expression is proven TLC-reducible (`SetEnumValue` or
+    /// `IntervalValue`) has zero members, so it is listed and contains no unlisted inner sets
+    pub(super) fn computed_val(&self, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
+        self.computed(e, env)
+            || (matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
+                && self.form(e, env).reduces() == Some(true))
+    }
+
     /// Runs `f`, which walks a set in canonical order. Where TLC is not `known` to walk it in
     /// that order, an error in the walk stops the run: TLC may meet another first, or none
     pub(super) fn order_free<T>(
@@ -1148,11 +1157,11 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let known = self.computed(left, env);
-        let left = self.value(left, env, st)?;
+        let left_val = self.value(left, env, st)?;
+        let known = self.computed_val(left, env, &left_val);
         let target = self.set_val(right, env, st)?;
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let r = self.order_free(known, id, |s| s.all_members(left, &target, st, id));
+        let r = self.order_free(known, id, |s| s.all_members(left_val, &target, st, id));
         self.unlisted = outer;
         r
     }
@@ -1532,8 +1541,8 @@ impl<'a> Spec<'a> {
         let id = Some(s.id());
         let shape = member_shape(self.input, s, env.clone());
         self.track_shape(&shape);
-        let known = !self.tests_subsets(&shape) || self.computed(x, env);
         let xv = self.value(x, env, st)?;
+        let known = !self.tests_subsets(&shape) || self.computed_val(x, env, &xv);
         let sv = match shape {
             MemberShape::Whole(..) => self.whole_val(s, env, st)?,
             shape @ (MemberShape::Records(_)
@@ -1768,9 +1777,11 @@ impl<'a> Spec<'a> {
             | ExprKind::Compose(..)
             | ExprKind::Enabled(_)
             | ExprKind::Temporal(..) => {
-                let set = SetVal::Value(self.value(e, env, st)?);
+                let val = self.value(e, env, st)?;
+                let known = self.computed_val(e, env, &val);
+                let set = SetVal::Value(val);
                 // a set TLC keeps tests a member by its parts, in an order its value loses
-                Ok(match self.computed(e, env) {
+                Ok(match known {
                     true => set,
                     false => SetVal::Doubtful(Box::new(set)),
                 })

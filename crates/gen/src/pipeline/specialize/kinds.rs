@@ -82,7 +82,7 @@ fn uniform(s: &Sort) -> bool {
 impl<'a> Spec<'a> {
     /// Whether TLC may hold a set it has not listed in the value `v` of `e`
     pub(super) fn may_be_unlisted(&self, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
-        holds_set(&sorts::of(v)) && !self.computed(e, env)
+        holds_set(&sorts::of(v)) && !self.computed_val(e, env, v)
     }
 
     /// Declines a comparison of values of `a` with values of `b` that TLC may end with an

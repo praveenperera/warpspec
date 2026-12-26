@@ -337,3 +337,75 @@ fn conditional_lazy_sets_with_matching_member_kind_compile() {
         ),
     ]);
 }
+
+/// A reducible-empty `\cap` or `\` against an unlisted/lazy set (`{} \cap B`, `B \cap {}`,
+/// `(1..0) \cap B`, `{} \ B`, `Blocked \cap Quorums(k)`) short-circuits to TLC's empty
+/// `SetEnumValue`, which is listed and has zero members: membership tests (`\in` / `\notin`)
+/// keep compiling and match TLC's exit 0 and counts on `jit`, `rustc`, `--compact`, `--spill`,
+/// `auto` cold, and `interp`
+#[test]
+fn proven_empty_cap_and_diff_membership_compiles() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "CapFilterSub",
+            "{q \\in SUBSET {1, 2} : q \\in ({} \\cap {y \\in SUBSET {1, 2} : x \\in y})} = {}",
+        ),
+        (
+            "DiffFilterSub",
+            "{x} \\notin ({} \\ {y \\in SUBSET {1, 2} : x \\in y})",
+        ),
+        (
+            "RangeCapFilterSub",
+            "{x} \\notin ((1..0) \\cap {y \\in SUBSET {1, 2} : x \\in y})",
+        ),
+        ("RecCapLazy", "[a |-> x] \\notin ({} \\cap [a : {x}])"),
+        (
+            "RevCapFilterSub",
+            "{x} \\notin ({y \\in SUBSET {1, 2} : x \\in y} \\cap {})",
+        ),
+        (
+            "LetCapFilterSub",
+            "LET s == {} \\cap {y \\in SUBSET {1, 2} : x \\in y} IN {x} \\notin s",
+        ),
+    ];
+    for (name, expr) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Integers, FiniteSets\n\
+             VARIABLE x\n\
+             Init == x = 1\n\
+             Next == (x = 1 /\\ ({expr}) /\\ x' = 2)\n\
+             ====\n"
+        );
+        check_every_mode(dir.path(), name, &tla, CFG, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+        });
+    }
+
+    let blocked_tla = "---- MODULE BlockedQuorums ----\n\
+                       EXTENDS Integers, FiniteSets\n\
+                       CONSTANT Blocked\n\
+                       Proc == {1, 2, 3}\n\
+                       Quorums(k) == {q \\in SUBSET Proc : Cardinality(q) > k}\n\
+                       VARIABLE n\n\
+                       Init == n = 0\n\
+                       Next == n < 2 /\\ n' = n + 1\n\
+                       Inv == {1, 2} \\notin (Blocked \\cap Quorums(n % 3))\n\
+                       ====\n";
+    let blocked_cfg =
+        "CONSTANT Blocked = {}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    check_every_mode(
+        dir.path(),
+        "BlockedQuorums",
+        blocked_tla,
+        blocked_cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (3, 3, 3), "{at}: {v}");
+        },
+    );
+}
