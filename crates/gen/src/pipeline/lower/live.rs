@@ -12,19 +12,20 @@
 //! stuttering step the liveness pass adds. The fault functions replay one atom and answer its
 //! fault code
 //!
-//! An atom several places test is a function of its own ([`Atoms::functions`]), as an
+//! An atom several places test is a function of its own ([`Atoms::build`]), as an
 //! `ENABLED` or a step of Next walks the whole of its action
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use warpspec_lir::build::{
-    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
+    BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
 use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
 
-use super::rep::may_stop;
 use super::stop::{LR, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
 use super::{U32, words_ty};
@@ -61,91 +62,127 @@ struct Atoms<'m> {
     live: &'m LiveProgram,
     /// The temporal checks' order, none where the PROPERTIES are all initial or action ones
     schedule: Option<&'m TemporalSchedule>,
-    /// Whether evaluating each state atom can stop
+    /// Whether evaluating each state atom emitted a stop
     stops: Vec<bool>,
+    /// Whether each state atom has a helper function defined in the module
+    is_fn: Vec<bool>,
+    /// Whether evaluating each step atom emitted a stop
+    step_stops: Vec<bool>,
+    /// Whether each step atom has a helper function defined in the module
+    step_is_fn: Vec<bool>,
+}
+
+/// Lowers `body` as a helper function `name` when lowering it emits at least one stop or when
+/// `keep_silent` is true. Returns `(defined, emitted_stop)`
+fn define_atom(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    name: String,
+    body: &Block,
+    edge: bool,
+    words: u64,
+    keep_silent: bool,
+) -> LR<(bool, bool)> {
+    let stopped = Rc::new(Cell::new(false));
+    let discarded = Cell::new(false);
+    let res = carry(|held| {
+        out.func(name, U32, false, |f| {
+            let pass = l.codecs.pass();
+            let s = f.param("s", words_ty(words), pass)?;
+            let t = match edge {
+                true => Some(f.param("t", words_ty(words), pass)?),
+                false => None,
+            };
+            let mut b = f.body();
+            let mut cx = Ctx::new(l, Role::LiveAtom(stopped.clone()), s, t, None);
+            held.hold(cx.truth(&mut b, body, &|b, x| {
+                let (no, yes) = (StagedVal::u32(DECIDED), StagedVal::u32(DECIDED | 1));
+                b.ret(StagedVal::select(x, yes, no)?)
+            }))?;
+            if !stopped.get() && !keep_silent {
+                discarded.set(true);
+                return Err(BuildError::UnsupportedExpression(
+                    "silent liveness atom inlined at its use".into(),
+                ));
+            }
+            Ok(())
+        })
+    });
+    match res {
+        Ok(()) => Ok((true, stopped.get())),
+        Err(_) if discarded.get() => Ok((false, false)),
+        Err(e) => Err(e),
+    }
 }
 
 impl<'m> Atoms<'m> {
-    fn new(
+    /// Defines the helper functions needed by `live` and records which atoms emitted a stop
+    fn build(
+        out: &mut ModuleBuilder,
         l: &'m Lowering<'m>,
         live: &'m LiveProgram,
         schedule: Option<&'m TemporalSchedule>,
-    ) -> Self {
-        let mut stops: Vec<bool> = Vec::with_capacity(live.state.len());
-        for atom in &live.state {
-            stops.push(match &atom.value {
-                StateValue::Eval(e) => may_stop(&e.body, l.u),
-                StateValue::Compound(c) => c.parts.iter().any(|p| stops[atom_of(*p)]),
-            });
+        words: u64,
+    ) -> LR<Self> {
+        let keep_all = l.codecs.pass() == Pass::Value;
+        let mut stops = Vec::with_capacity(live.state.len());
+        let mut is_fn = Vec::with_capacity(live.state.len());
+        for (k, atom) in live.state.iter().enumerate() {
+            match &atom.value {
+                StateValue::Eval(e) => {
+                    let guards = live.step.iter().any(|a| a.guard == Some(k));
+                    let (defined, stopped) = define_atom(
+                        out,
+                        l,
+                        state_atom(k),
+                        &e.body,
+                        false,
+                        words,
+                        guards || keep_all,
+                    )?;
+                    stops.push(stopped);
+                    is_fn.push(defined);
+                }
+                StateValue::Compound(c) => {
+                    stops.push(c.parts.iter().any(|p| stops[atom_of(*p)]));
+                    is_fn.push(false);
+                }
+            }
         }
-        Atoms {
+        let mut step_stops = Vec::with_capacity(live.step.len());
+        let mut step_is_fn = Vec::with_capacity(live.step.len());
+        for (k, atom) in live.step.iter().enumerate() {
+            let (defined, stopped) =
+                define_atom(out, l, step_atom(k), &atom.eval.body, true, words, keep_all)?;
+            step_stops.push(stopped);
+            step_is_fn.push(defined);
+        }
+        Ok(Atoms {
             l,
             live,
             schedule,
             stops,
-        }
-    }
-
-    /// Whether state atom `k` is a function: one that is evaluated and that several places test
-    fn is_function(&self, k: usize) -> bool {
-        let guards = || self.live.step.iter().any(|a| a.guard == Some(k));
-        matches!(self.live.state[k].value, StateValue::Eval(_)) && (self.stops[k] || guards())
-    }
-
-    /// Whether step atom `k` is a function: one several places test, or, in a program too large
-    /// to write in place, any
-    fn step_is_function(&self, k: usize) -> bool {
-        self.step_stops(k) || self.l.codecs.pass() == Pass::Value
-    }
-
-    /// Whether evaluating step atom `k` can stop, which several places then test
-    fn step_stops(&self, k: usize) -> bool {
-        may_stop(&self.live.step[k].eval.body, self.l.u)
-    }
-
-    /// Defines the functions of the atoms several places test
-    fn functions(&self, out: &mut ModuleBuilder, words: u64) -> LR<()> {
-        for (k, atom) in self.live.state.iter().enumerate() {
-            if let StateValue::Eval(e) = &atom.value
-                && self.is_function(k)
-            {
-                self.function(out, state_atom(k), &e.body, false, words)?;
-            }
-        }
-        for (k, atom) in self.live.step.iter().enumerate() {
-            if self.step_is_function(k) {
-                self.function(out, step_atom(k), &atom.eval.body, true, words)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Defines the function `name` answering what [`Self::called`] reads of an atom's `body` on
-    /// a state, or on an `edge`
-    fn function(
-        &self,
-        out: &mut ModuleBuilder,
-        name: String,
-        body: &Block,
-        edge: bool,
-        words: u64,
-    ) -> LR<()> {
-        carry(|held| {
-            out.func(name, U32, false, |f| {
-                let pass = self.l.codecs.pass();
-                let s = f.param("s", words_ty(words), pass)?;
-                let t = match edge {
-                    true => Some(f.param("t", words_ty(words), pass)?),
-                    false => None,
-                };
-                let mut b = f.body();
-                let mut cx = Ctx::new(self.l, Role::Fault, s, t, None);
-                held.hold(cx.truth(&mut b, body, &|b, x| {
-                    let (no, yes) = (StagedVal::u32(DECIDED), StagedVal::u32(DECIDED | 1));
-                    b.ret(StagedVal::select(x, yes, no)?)
-                }))
-            })
+            is_fn,
+            step_stops,
+            step_is_fn,
         })
+    }
+
+    /// Whether state atom `k` was kept as a helper function (emitted a stop, guards a step
+    /// atom, or runs under pass-by-value outlining)
+    fn is_function(&self, k: usize) -> bool {
+        self.is_fn[k]
+    }
+
+    /// Whether step atom `k` was kept as a helper function (emitted a stop or runs under
+    /// pass-by-value outlining)
+    fn step_is_function(&self, k: usize) -> bool {
+        self.step_is_fn[k]
+    }
+
+    /// Whether evaluating step atom `k` emitted a stop
+    fn step_stops(&self, k: usize) -> bool {
+        self.step_stops[k]
     }
 
     /// Calls the function of state atom `k` on `s`, handing its truth value to `then` and the
@@ -428,7 +465,7 @@ impl<'m> Atoms<'m> {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         s: &StagedLocal,
-        role: Role,
+        role: &Role,
         k: usize,
     ) -> LR<Option<StagedLocal>> {
         let Some(guard) = self.live.step[k].guard else {
@@ -449,7 +486,7 @@ impl<'m> Atoms<'m> {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         edge: &Edge,
-        role: Role,
+        role: &Role,
         k: usize,
         then: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
     ) -> LR<()> {
@@ -466,7 +503,7 @@ impl<'m> Atoms<'m> {
                 );
             }
             let t = Some(edge.t.clone());
-            let mut cx = Ctx::new(self.l, role, edge.s.clone(), t, None);
+            let mut cx = Ctx::new(self.l, role.clone(), edge.s.clone(), t, None);
             cx.truth(b, &self.live.step[k].eval.body, then)
         };
         let guard = self.guarded(b, &edge.s, role, k)?;
@@ -561,9 +598,9 @@ fn step_atom(k: usize) -> String {
 }
 
 /// What a walk in `role` answers where an atom's function stopped at `fault`
-fn stopped(role: Role, fault: StagedVal) -> StagedVal {
+fn stopped(role: &Role, fault: StagedVal) -> StagedVal {
     match role {
-        Role::Atom(code) => StagedVal::u32(code),
+        Role::Atom(code) => StagedVal::u32(*code),
         _ => fault,
     }
 }
@@ -613,8 +650,7 @@ pub fn build(
     schedule: Option<&TemporalSchedule>,
     words: u64,
 ) -> LR<()> {
-    let atoms = Atoms::new(l, live, schedule);
-    atoms.functions(out, words)?;
+    let atoms = Atoms::build(out, l, live, schedule, words)?;
     let (ns, ne) = (live.state.len(), live.step.len());
     let view = l.view.is_some();
     let bit_words = |n: usize| words_ty((n as u64).div_ceil(64).max(1));
@@ -655,7 +691,7 @@ pub fn build(
                 for k in atoms.step_order() {
                     let role = Role::Atom(held.hold(code(k))?);
                     let run = |b: &mut BlockBuilder<'_, '_>| {
-                        held.hold(atoms.step(b, &edge, role, k, &|b, x| set_bit(b, &bits, k, x)))
+                        held.hold(atoms.step(b, &edge, &role, k, &|b, x| set_bit(b, &bits, k, x)))
                     };
                     match k >= atoms.live.first_action {
                         true => b.if_then(real.get(), run)?,
@@ -671,7 +707,7 @@ pub fn build(
                 let edge = Edge { s, t };
                 for k in atoms.live.first_action..ne {
                     if atoms.step_stops(k) {
-                        held.hold(atoms.step(&mut b, &edge, Role::Fault, k, &|_, _| Ok(())))?;
+                        held.hold(atoms.step(&mut b, &edge, &Role::Fault, k, &|_, _| Ok(())))?;
                     }
                 }
                 b.ret(StagedVal::u32(0))
@@ -694,7 +730,7 @@ pub fn build(
                 }
                 for i in (0..ne).filter(|&i| atoms.step_stops(i)) {
                     b.if_then(k.get().eq(at(ns + i)?)?, |b| {
-                        held.hold(atoms.step(b, &edge, Role::Fault, i, &|_, _| Ok(())))
+                        held.hold(atoms.step(b, &edge, &Role::Fault, i, &|_, _| Ok(())))
                     })?;
                 }
                 b.ret(StagedVal::u32(0))

@@ -8,8 +8,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::ops::ControlFlow;
 
-use super::lower::LowerError;
-use super::types::DeclineReason;
+use super::types::{DeclineReason, LowerError};
 
 /// Why a compilation stopped before it finished
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

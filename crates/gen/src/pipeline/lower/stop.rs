@@ -7,12 +7,12 @@
 //! builder has unwound
 
 use std::cell::Cell;
-use std::fmt;
 
 use warpspec_lir::build::{BuildError, BuildResult};
 use warpspec_value::ResourceStop;
 
 use crate::pipeline::control::{ControlledError, Halt};
+pub use crate::pipeline::types::LowerError;
 use crate::pipeline::types::{Budget, DeclineReason, GenerationLimit};
 
 /// Refuse the artifact without turning a generation budget into a TLC fault
@@ -65,33 +65,6 @@ impl From<DeclineReason> for Stop {
 /// A defect in the lowering, which stops the check rather than choose another engine
 pub fn bug<T>(why: impl Into<String>) -> LR<T> {
     Err(Stop::Bug(why.into()))
-}
-
-/// Why [`lower`](super::lower) gave no module
-#[derive(Debug)]
-pub enum LowerError {
-    /// A capability the compiled path lacks or a layout limit: another engine checks the model
-    Declined(DeclineReason),
-    /// A defect in the compiler: a plan that breaks the layout contract, a broken lowering
-    /// invariant, or a module the LIR builder or verifier refuses
-    Internal(String),
-}
-
-impl fmt::Display for LowerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Declined(d) => write!(f, "{d}"),
-            Self::Internal(why) => write!(f, "internal compiler error: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for LowerError {}
-
-impl From<DeclineReason> for LowerError {
-    fn from(d: DeclineReason) -> Self {
-        LowerError::Declined(d)
-    }
 }
 
 impl From<Stop> for ControlledError {

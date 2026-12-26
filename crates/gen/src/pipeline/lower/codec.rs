@@ -84,7 +84,11 @@ impl Codecs {
                     }
                 }
             }
-            Seen::Let(..) | Seen::Producer(..) | Seen::Key(_) | Seen::Val(..) => {}
+            Seen::Let(..)
+            | Seen::Producer(..)
+            | Seen::Coerce(..)
+            | Seen::Key(_)
+            | Seen::Val(..) => {}
         });
         codecs
     }

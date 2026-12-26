@@ -23,7 +23,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -50,7 +50,7 @@ use super::compare::eq;
 use super::mask::{self, Bits, UniverseId};
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
-use super::rep::{Keys, Kind, Rep, SetRep, Universes, ints, meet_rep, rep_may_narrow};
+use super::rep::{Keys, Kind, Rep, SetRep, Universes, ints, meet_rep};
 use super::state::{Field, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use super::{symmetry, words_ty};
@@ -251,7 +251,7 @@ impl Lowering<'_> {
 }
 
 /// Which function a walk lowers into
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Role {
     /// `successors`: each event calls the sink, and every stop returns the count so far
     Search,
@@ -263,6 +263,9 @@ pub enum Role {
     BuildValue,
     /// A replay of one check, where a stop answers its fault code
     Fault,
+    /// A liveness atom helper, answering its fault code and recording whether lowering
+    /// emitted any stop
+    LiveAtom(Rc<Cell<bool>>),
     /// The projection check on a kept initial state, before the runner owns an arena
     InitialView,
     /// The check `code` stands for, an invariant or a PROPERTY of a pruned state: an error
@@ -273,8 +276,8 @@ pub enum Role {
     /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
     /// passed the VIEW's checks when it was generated, and each initial state when lowered
     Fingerprint,
-    /// A statement with a function of its own: a stop answers its fault code
-    Region,
+    /// A statement with a function of its own: a stop records its fault and answers its code
+    Region(Ending),
 }
 
 /// The cursor of a slot walk: the emission it returns at and the one it is at
@@ -386,8 +389,6 @@ pub struct Ctx<'m> {
     /// What the innermost region of witnesses being walked has found
     found: Option<Witnesses>,
     pub(super) temps: HashMap<TempId, Held>,
-    /// How a shared statement that may stop does
-    pub(super) ending: Option<Ending>,
     /// The function or sequence each unlisted domain is of, which its membership tests read
     /// instead of a list of its keys
     pub(super) domains: HashMap<TempId, CoreVal>,
@@ -400,7 +401,7 @@ pub(super) fn u64v(v: u64) -> StagedVal {
 }
 
 /// How the function of a shared statement ends without a value
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Ending {
     /// The faults it ends with
     pub raised: Rc<RefCell<Vec<FaultKind>>>,
@@ -426,7 +427,6 @@ impl<'m> Ctx<'m> {
             generated: false,
             found: None,
             temps: HashMap::new(),
-            ending: None,
             domains: HashMap::new(),
             listed: HashMap::new(),
         }
@@ -1025,7 +1025,7 @@ impl<'m> Ctx<'m> {
 
     /// Counts the successor as generated, where the search counts one
     fn count_generated(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        if self.role != Role::Search {
+        if !matches!(self.role, Role::Search) {
             return Ok(());
         }
         let Some(sink) = &self.sink else {
@@ -1099,11 +1099,12 @@ impl<'m> Ctx<'m> {
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
             Role::Fault
+            | Role::LiveAtom(_)
             | Role::InitialView
             | Role::Check(_)
             | Role::Atom(_)
             | Role::Fingerprint
-            | Role::Region => bug("a successor outside a slot walk"),
+            | Role::Region(_) => bug("a successor outside a slot walk"),
         }
     }
 
@@ -1119,8 +1120,9 @@ impl<'m> Ctx<'m> {
             }
             Role::Search
             | Role::Fault
+            | Role::LiveAtom(_)
             | Role::InitialView
-            | Role::Region
+            | Role::Region(_)
             | Role::Fingerprint
             | Role::Atom(_)
             | Role::Check(_) => bug("a build return outside a slot walk"),
@@ -1158,11 +1160,12 @@ impl<'m> Ctx<'m> {
                 self.ret_build(b, stopped(warpspec_abi::FAULT_OVERFLOW))
             }
             Role::Fault
+            | Role::LiveAtom(_)
             | Role::InitialView
             | Role::Check(_)
             | Role::Atom(_)
             | Role::Fingerprint
-            | Role::Region => bug("a successor outside a slot walk"),
+            | Role::Region(_) => bug("a successor outside a slot walk"),
         }
     }
 
@@ -1302,7 +1305,7 @@ impl<'m> Ctx<'m> {
         } else {
             0
         };
-        match self.role {
+        match &self.role {
             // a successor generated before the stop was counted where it was generated
             Role::Search => {
                 b.sink_overflow()?;
@@ -1322,9 +1325,15 @@ impl<'m> Ctx<'m> {
                 self.ret_build(b, stopped(kind.to_code()))
             }
             Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
-            Role::Region => self.leave_region(b, StagedVal::u32(kind.to_code()), &[kind]),
+            Role::LiveAtom(stopped) => {
+                stopped.set(true);
+                Ok(b.ret(StagedVal::u32(kind.to_code()))?)
+            }
+            Role::Region(ending) => {
+                self.leave_region(b, ending, StagedVal::u32(kind.to_code()), &[kind])
+            }
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
-            Role::Atom(code) => Ok(b.ret(StagedVal::u32(code))?),
+            Role::Atom(code) => Ok(b.ret(StagedVal::u32(*code))?),
             Role::Check(code) => {
                 let flag = match kind.cause() {
                     FaultCause::EncodingLimit => warpspec_abi::INV_OVERFLOW,
@@ -1335,7 +1344,7 @@ impl<'m> Ctx<'m> {
                     | FaultCause::UndefinedIdent
                     | FaultCause::UnknownError => warpspec_abi::INV_EVAL_ERROR,
                 };
-                Ok(b.ret(StagedVal::u32(code | flag))?)
+                Ok(b.ret(StagedVal::u32(*code | flag))?)
             }
         }
     }
@@ -1344,19 +1353,17 @@ impl<'m> Ctx<'m> {
     fn leave_region(
         &self,
         b: &mut BlockBuilder<'_, '_>,
+        ending: &Ending,
         code: StagedVal,
         kinds: &[FaultKind],
     ) -> LR<()> {
-        let Some(Ending { raised, none }) = &self.ending else {
-            return bug("a shared statement that cannot stop has a stop");
-        };
-        let mut raised = raised.borrow_mut();
+        let mut raised = ending.raised.borrow_mut();
         for kind in kinds {
             if !raised.contains(kind) {
                 raised.push(*kind);
             }
         }
-        Ok(b.ret(StagedVal::tuple(vec![code, none.get()]))?)
+        Ok(b.ret(StagedVal::tuple(vec![code, ending.none.get()]))?)
     }
 
     /// Stops the walk as the shared statement that answered `code` did, with one of `kinds`
@@ -1366,12 +1373,11 @@ impl<'m> Ctx<'m> {
         code: &StagedVal,
         kinds: &[FaultKind],
     ) -> LR<()> {
-        if self.role == Role::Region {
-            return self.leave_region(b, code.clone(), kinds);
+        if let Role::Region(ending) = &self.role {
+            return self.leave_region(b, ending, code.clone(), kinds);
         }
         let Some((last, others)) = kinds.split_last() else {
-            // it stops only where a check of its own fails, so the code is always 0
-            return self.fail(b, None);
+            return bug("a region with no emitted faults cannot fail");
         };
         // these answer alike whatever the fault is
         if !matches!(self.role, Role::Search | Role::Atom(_)) {
@@ -1445,7 +1451,6 @@ impl<'m> Ctx<'m> {
                 let src = b.share("set_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
                 if *fcap > *tcap {
-                    debug_assert!(rep_may_narrow(from));
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
                 let esort = if let Sort::Set(e) = sort {
@@ -1468,7 +1473,6 @@ impl<'m> Ctx<'m> {
                 let src = b.share("seq_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
                 if *fcap > *tcap {
-                    debug_assert!(rep_may_narrow(from));
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
                 let esort = if let Sort::Seq(e) = sort {
@@ -1488,7 +1492,6 @@ impl<'m> Ctx<'m> {
                 Ok(out.get())
             }
             (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
-                debug_assert!(rep_may_narrow(from));
                 let src = b.share("seq_src", val)?;
                 self.guard_fail(b, src.clone().field(0)?.eq(u64v(ts.len() as u64))?, None)?;
                 let esort = if let Sort::Seq(e) = sort {

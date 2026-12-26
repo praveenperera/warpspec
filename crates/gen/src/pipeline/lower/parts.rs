@@ -174,7 +174,7 @@ impl Parts {
                         None => [None, None],
                     }
                 }
-                Seen::Let(..) | Seen::Producer(..) | Seen::Key(_) => return,
+                Seen::Let(..) | Seen::Producer(..) | Seen::Coerce(..) | Seen::Key(_) => return,
             };
             for v in direct.into_iter().flatten() {
                 if let CoreVal::Dynamic(t, _) = v {

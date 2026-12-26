@@ -21,8 +21,6 @@ use warpspec_value::canon::Tree;
 use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::error::ResourceStop;
 
-use super::lower::LowerError;
-
 pub use warpspec_sema::startup::{
     CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform, StartupIdentity,
 };
@@ -257,6 +255,36 @@ impl fmt::Display for DeclineReason {
 
 impl std::error::Error for DeclineReason {}
 
+/// Why a pipeline pass gave no compiled model
+#[derive(Debug)]
+pub enum LowerError {
+    /// A capability the compiled path lacks or a layout limit: another engine checks the model
+    Declined(DeclineReason),
+    /// A defect in the compiler: a plan that breaks the layout contract, a broken lowering
+    /// invariant, or a module the LIR builder or verifier refuses
+    Internal(String),
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Declined(d) => write!(f, "{d}"),
+            Self::Internal(why) => write!(f, "internal compiler error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for LowerError {}
+
+impl From<DeclineReason> for LowerError {
+    fn from(d: DeclineReason) -> Self {
+        LowerError::Declined(d)
+    }
+}
+
+/// Most integers the sets of a model are held as bits over
+pub(crate) const INT_SET: usize = 256;
+
 /// Summary of Class D effects reachable from an expression or operator
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EffectSummary {
@@ -490,6 +518,86 @@ pub struct LayoutPlan {
     pub has_action_constraints: bool,
     pub has_pruned_checks: bool,
     pub has_liveness: bool,
+}
+
+impl LayoutPlan {
+    /// Calls `f` with the member sort and universe of every set stored as bits in the state or
+    /// view layout
+    pub(crate) fn for_each_stored_bitset(&self, f: &mut impl FnMut(&Sort, &[CanonValue])) {
+        for var in self
+            .schema
+            .vars
+            .iter()
+            .chain(self.view.iter().flat_map(|v| &v.vars))
+        {
+            stored_bits(&var.sort, &var.repr, f);
+        }
+    }
+
+    /// Whether this layout stores a `VarRepr::BitSet` whose element sort equals `elem`
+    pub(crate) fn has_bitset(&self, elem: &Sort) -> bool {
+        let mut found = false;
+        self.for_each_stored_bitset(&mut |e, _| {
+            if e == elem {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Whether this layout stores any set of integers as a `VarRepr::SparseSet`
+    pub(crate) fn lists_integers(&self) -> bool {
+        self.schema
+            .vars
+            .iter()
+            .any(|var| lists_integers(&var.sort, &var.repr))
+    }
+}
+
+/// Calls `f` with the member sort and universe of every set of sort `s` stored as `r` that
+/// the layout holds as bits
+fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) {
+    match (s, r) {
+        (Sort::Set(e), VarRepr::BitSet { universe, .. }) => f(e, universe),
+        (Sort::Set(e), VarRepr::SparseSet { elem, .. })
+        | (Sort::Seq(e), VarRepr::Seq { elem, .. })
+        | (
+            Sort::Function { range: e, .. },
+            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+        ) => stored_bits(e, elem, f),
+        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+            xs.iter().zip(rs).for_each(|(s, r)| stored_bits(s, r, f))
+        }
+        (Sort::Record(fs), VarRepr::Record(rs)) => {
+            for (n, r) in rs {
+                if let Some(s) = fs.get(n) {
+                    stored_bits(s, r, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the layout stores a set of integers inside `s` as a list
+fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
+    match (s, r) {
+        (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
+            **e == Sort::Int || lists_integers(e, elem)
+        }
+        (Sort::Seq(e), VarRepr::Seq { elem, .. })
+        | (
+            Sort::Function { range: e, .. },
+            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+        ) => lists_integers(e, elem),
+        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+            xs.iter().zip(rs).any(|(s, r)| lists_integers(s, r))
+        }
+        (Sort::Record(fs), VarRepr::Record(rs)) => {
+            (rs.iter()).any(|(n, r)| fs.get(n).is_some_and(|s| lists_integers(s, r)))
+        }
+        _ => false,
+    }
 }
 
 /// Identifier of an ANF temporary in a [`crate::pipeline::core_ir::CoreProgram`]

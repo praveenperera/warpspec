@@ -8,8 +8,7 @@ pub use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 use warpspec_sema::startup::CompilerInput;
 
 use super::control::{ControlledError, PollState, Polling, Unbounded};
-use super::lower::LowerError;
-use super::types::{CompileOptions, CompiledPackage, DeclineReason};
+use super::types::{CompileOptions, CompiledPackage, DeclineReason, LowerError};
 use super::{analysis, schema};
 
 /// One reason a GPU target refuses a check

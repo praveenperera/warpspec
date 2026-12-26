@@ -10,7 +10,7 @@ use warpspec_lir::ir::{ArenaFn, Int};
 
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
-use crate::pipeline::lower::rep::{Keys, Rep, index, rep_may_narrow};
+use crate::pipeline::lower::rep::{Keys, Rep, index};
 
 /// Where a conversion or an operation that fails stops: the site of the check it is, none for a
 /// value no form holds
@@ -41,10 +41,11 @@ impl Ctx<'_> {
             | Role::Build
             | Role::BuildValue
             | Role::Fault
+            | Role::LiveAtom(_)
             | Role::Check(_)
             | Role::Atom(_)
             | Role::Fingerprint
-            | Role::Region => Ok(()),
+            | Role::Region(_) => Ok(()),
         }
     }
 
@@ -158,7 +159,6 @@ impl Ctx<'_> {
             (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
                 let len = b.share("len", x.clone().field(0)?)?;
                 if *fcap > *tcap {
-                    debug_assert!(rep_may_narrow(from));
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
                 let out = b.let_val("set_dst", to.zero(self.u())?)?;
@@ -175,7 +175,6 @@ impl Ctx<'_> {
             (Rep::Seq(fe, fcap), Rep::Seq(te, tcap)) => {
                 let len = b.share("len", x.clone().field(0)?)?;
                 if *fcap > *tcap {
-                    debug_assert!(rep_may_narrow(from));
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
                 let out = b.let_val("seq_dst", to.zero(self.u())?)?;
@@ -190,7 +189,6 @@ impl Ctx<'_> {
                 Ok(out.get())
             }
             (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
-                debug_assert!(rep_may_narrow(from));
                 self.guard_fail(b, x.clone().field(0)?.eq(u64v(ts.len() as u64))?, site)?;
                 let mut parts = Vec::with_capacity(ts.len());
                 for (i, tr) in ts.iter().enumerate() {
