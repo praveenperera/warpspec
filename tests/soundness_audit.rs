@@ -425,3 +425,6 @@ mod liveness_schedule;
 
 #[path = "soundness_audit/op_error_class.rs"]
 mod op_error_class;
+
+#[path = "soundness_audit/lazy_set_ops.rs"]
+mod lazy_set_ops;

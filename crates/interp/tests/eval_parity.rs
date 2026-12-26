@@ -328,3 +328,327 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
     let_override("H!Op(0) = 1 /\\ H!Use(0) = 10").ends(End::Pass, 2, 1);
     let_override("H!Use(0) # 10").ends(End::Violated, 1, 1);
 }
+
+/// `SetCupValue.isEmpty()` opens both enumerators before short-circuiting on the left side,
+/// and `SetCapValue`/`SetDiffValue`/`UnionValue` check `elements().nextElement() == null`
+#[test]
+fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
+    let check_inv = |name: &str, ext: &str, inv: &str, end: End, generated: u64, distinct: u64| {
+        Model::new(
+            name,
+            ext,
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == {inv}"),
+            "INVARIANT Inv",
+        )
+        .ends(end, generated, distinct);
+    };
+
+    // opening both sides of `SetCupValue$Enumerator` forces `SUBSET {x, "a"}` to normalize
+    for (name, inv) in [
+        (
+            "cup_sub_prod",
+            r#"(((SUBSET {x, "a"}) \cup {{1}}) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_prod_rhs",
+            r#"(({{1}} \cup (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_recset",
+            r#"[a : ((SUBSET {x, "a"}) \cup {{1}}), b : {}] = {}"#,
+        ),
+        (
+            "cup_sub_funset",
+            r#"[((SUBSET {x, "a"}) \cup {{1}}) -> {}] = {}"#,
+        ),
+        (
+            "cup_sub_card",
+            r#"Cardinality((((SUBSET {x, "a"}) \cup {{1}}) \X {})) = 0"#,
+        ),
+        (
+            "cup_sub_subseteq",
+            r#"(((SUBSET {x, "a"}) \cup {{1}}) \X {}) \subseteq {}"#,
+        ),
+        ("cup_nat_prod", r#"(({{1}} \cup Nat) \X {}) = {}"#),
+        (
+            "cup_diff_lhs_fail",
+            r#"((((SUBSET {x}) \ (SUBSET {"a"})) \cup (SUBSET {1})) \X {}) = {}"#,
+        ),
+        (
+            "cap_bad_lhs",
+            r#"(((SUBSET {x, "a"}) \cap (SUBSET {})) \X {}) = {}"#,
+        ),
+        ("cap_nat_rhs", r#"(((SUBSET {0}) \cap Nat) \X {}) = {}"#),
+        ("diff_bad_lhs", r#"(((SUBSET {x, "a"}) \ {}) \X {}) = {}"#),
+        (
+            "diff_bad_rhs_nonempty",
+            r#"((({1}) \ (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+        (
+            "union_bad_member",
+            r#"((UNION {SUBSET {x, "a"}}) \X {}) = {}"#,
+        ),
+    ] {
+        check_inv(name, "Naturals, FiniteSets", inv, End::Eval, 1, 1);
+    }
+
+    // short-circuiting after both enumerators open: left side yields a member before the right
+    // diff advances; empty `[Nat -> {}]` returns `EMPTY_ENUMERATION` before touching `Nat`
+    for (name, inv) in [
+        (
+            "cup_diff_rhs_ok",
+            r#"(({{1}} \cup ((SUBSET {x}) \ (SUBSET {"a"}))) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_diff_rhs_ok",
+            r#"(((SUBSET {1}) \cup ((SUBSET {x}) \ (SUBSET {"a"}))) \X {}) = {}"#,
+        ),
+        (
+            "cup_sub_empty_simpl",
+            r#"(((SUBSET {x, "a"}) \cup {}) \X {}) = {}"#,
+        ),
+        (
+            "cup_empty_funset_ok",
+            r#"(([Nat -> {}] \cup {{1}}) \X {}) = {}"#,
+        ),
+        (
+            "cap_ok_lhs",
+            r#"(((SUBSET {}) \cap (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+        (
+            "diff_empty_lhs_ok",
+            r#"(({} \ (SUBSET {x, "a"})) \X {}) = {}"#,
+        ),
+    ] {
+        check_inv(name, "Naturals, FiniteSets", inv, End::Pass, 2, 1);
+    }
+}
+
+/// Held lazy sets whose raw enumeration differs from their normalized listing depend on TLC's
+/// in-place `convertAndCache()` history (29 vs 21 generated states depending on element order)
+/// and are refused cleanly, while direct and duplicate-free walks match TLC
+#[test]
+fn held_lazy_sets_with_conversion_dependent_repeats_refuse_cleanly() {
+    // both orders of `UNION {{y \in ...}, {{1}}}` (TLC generates 29 vs 21 depending on sort order)
+    for (name, next) in [
+        (
+            "held_pred_first",
+            r#"x' \in UNION {{y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}, {{1}}}"#,
+        ),
+        (
+            "held_pred_second",
+            r#"x' \in UNION {{{1}}, {y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}}"#,
+        ),
+        (
+            "held_prod_first",
+            r#"x' \in UNION {(((SUBSET {1}) \cup (SUBSET {1, 2})) \X {0}), {<<{1}, 0>>}}"#,
+        ),
+        (
+            "held_cap_first",
+            r#"x' \in UNION {(((SUBSET {1}) \cup (SUBSET {1, 2})) \cap (SUBSET {1, 2})), {{1}}}"#,
+        ),
+    ] {
+        Model::new(
+            name,
+            "Integers",
+            &format!("VARIABLE x\nInit == x = {{1}}\nNext == {next}"),
+            "",
+        )
+        .refuses();
+    }
+
+    // neighboring supported cases: direct `SetPred` over `SetCup` (25 gen, 4 dist) and held
+    // `SetPred` whose raw walk is already sorted and duplicate-free (7 gen, 2 dist)
+    Model::new(
+        "pred_over_cup_direct",
+        "Integers",
+        "VARIABLE x\nInit == x = {1}\nNext == x' \\in {y \\in ((SUBSET {1}) \\cup (SUBSET {1, 2})) : TRUE}",
+        "",
+    )
+    .ends(End::Pass, 25, 4);
+
+    Model::new(
+        "held_pred_unique_union",
+        "Integers",
+        "VARIABLE x\nInit == x = {1}\nNext == x' \\in UNION {{y \\in ((SUBSET {1}) \\cup (SUBSET {2})) : y # {}}, {{1}}}",
+        "",
+    )
+    .ends(End::Pass, 7, 2);
+}
+
+/// `SortSeq` and integer comparisons format invalid arguments before constructing module
+/// `EvalException`, so incomparable sets like `{1, TRUE}` raise exit 75 while printable
+/// non-integers like `"a"` or non-booleans like `1` raise exit 255
+#[test]
+fn sortseq_and_integer_comparison_exception_classes_match_tlc() {
+    for (name, next, end, generated, distinct) in [
+        (
+            "sortseq_incomp_cmp",
+            "x' = Len(SortSeq(<<1, {1, TRUE}>>, LAMBDA y, z : y < z))",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "sortseq_str_cmp",
+            "x' = Len(SortSeq(<<1, \"a\">>, LAMBDA y, z : y < z))",
+            End::Module,
+            1,
+            1,
+        ),
+        (
+            "sortseq_incomp_ret",
+            "x' = Len(SortSeq(<<1, 2>>, LAMBDA y, z : {1, TRUE}))",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "sortseq_int_ret",
+            "x' = Len(SortSeq(<<1, 2>>, LAMBDA y, z : 1))",
+            End::Module,
+            1,
+            1,
+        ),
+        (
+            "sortseq_assert_cmp",
+            "x' = Len(SortSeq(<<1, 2>>, LAMBDA y, z : Assert(FALSE, \"boom\")))",
+            End::Assert,
+            1,
+            1,
+        ),
+        (
+            "sortseq_nonseq_int",
+            "x' = Len(SortSeq(1, LAMBDA y, z : y < z))",
+            End::Module,
+            1,
+            1,
+        ),
+        (
+            "sortseq_nonseq_incomp",
+            "x' = Len(SortSeq({1, TRUE}, LAMBDA y, z : y < z))",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "sortseq_ok",
+            "x' = Head(SortSeq(<<3, 1, 2>>, LAMBDA y, z : y < z))",
+            End::Pass,
+            3,
+            2,
+        ),
+    ] {
+        Model::new(
+            name,
+            "Integers, Sequences, TLC",
+            &format!("VARIABLE x\nInit == x = 0\nNext == {next}"),
+            "",
+        )
+        .ends(end, generated, distinct);
+    }
+}
+
+/// `IsFiniteSet` applies TLC's `Value.isFinite()` recursively (accepting tuples, records, and
+/// materialized functions inside lazy sets) and `CHOOSE` runs `Value.normalize()` before
+/// enumerating its domain
+#[test]
+fn isfiniteset_and_choose_normalization_match_tlc() {
+    let check_inv = |name: &str, ext: &str, inv: &str, end: End, generated: u64, distinct: u64| {
+        Model::new(
+            name,
+            ext,
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == {inv}"),
+            "INVARIANT Inv",
+        )
+        .ends(end, generated, distinct);
+    };
+
+    for (name, inv) in [
+        ("fin_sub_tup", "IsFiniteSet(SUBSET <<1, 2>>)"),
+        ("fin_sub_rec", "IsFiniteSet(SUBSET [a |-> 1])"),
+        ("fin_sub_fcn", "IsFiniteSet(SUBSET [y \\in {1} |-> y])"),
+        ("fin_tup_cup_nat", "~IsFiniteSet(<<1, 2>> \\cup Nat)"),
+        ("fin_nat_cap_tup", "IsFiniteSet(Nat \\cap <<1, 2>>)"),
+        ("fin_tup_diff_nat", "IsFiniteSet(<<1, 2>> \\ Nat)"),
+        ("fin_nat_diff_tup", "~IsFiniteSet(Nat \\ <<1, 2>>)"),
+        ("fin_union_tup", "IsFiniteSet(UNION {<<1, 2>>})"),
+        ("fin_sub_mixed", r#"IsFiniteSet(SUBSET {x, "a"})"#),
+        (
+            "fin_cap_mixed",
+            r#"IsFiniteSet((SUBSET {0}) \cap (SUBSET {"a"}))"#,
+        ),
+        (
+            "choose_cap_ok",
+            "(CHOOSE y \\in ((SUBSET {1}) \\cap (SUBSET {1, 2})) : y # {}) = {1}",
+        ),
+        (
+            "choose_cap_nat_ok",
+            "(CHOOSE y \\in ({0, 1} \\cap Nat) : TRUE) = 0",
+        ),
+    ] {
+        check_inv(
+            name,
+            "Naturals, FiniteSets, Sequences",
+            inv,
+            End::Pass,
+            2,
+            1,
+        );
+    }
+
+    for (name, inv) in [
+        (
+            "fin_sub_lambda_err",
+            "IsFiniteSet(SUBSET [y \\in SUBSET {1} |-> y])",
+        ),
+        ("fin_tup_prod_err", "IsFiniteSet(<<1, 2>> \\X {})"),
+        ("fin_tup_funset_err", "IsFiniteSet([<<1, 2>> -> {}])"),
+        ("fin_seq_tup_err", "IsFiniteSet(Seq(<<1, 2>>))"),
+        (
+            "fin_cup_prod_err",
+            r#"IsFiniteSet(((SUBSET {x, "a"}) \cup {{1}}) \X {})"#,
+        ),
+        (
+            "choose_cap_norm",
+            r#"(CHOOSE y \in ((SUBSET {}) \cap (SUBSET {x, "a"})) : TRUE) = {}"#,
+        ),
+        (
+            "choose_diff_norm",
+            r#"(CHOOSE y \in ((SUBSET {}) \ (SUBSET {x, "a"})) : TRUE) = {}"#,
+        ),
+        (
+            "choose_prod_norm",
+            r#"(CHOOSE y \in ({} \X (SUBSET {x, "a"})) : TRUE) = {}"#,
+        ),
+        (
+            "choose_funset_norm",
+            r#"(CHOOSE y \in [{} -> (SUBSET {x, "a"})] : TRUE) = {}"#,
+        ),
+        (
+            "choose_recset_norm",
+            r#"(CHOOSE y \in [a : {}, b : (SUBSET {x, "a"})] : TRUE) = {}"#,
+        ),
+        (
+            "choose_pred_norm",
+            r#"(CHOOSE y \in {z \in ({} \X (SUBSET {x, "a"})) : TRUE} : TRUE) = {}"#,
+        ),
+        (
+            "choose_cup_incomp",
+            r#"(CHOOSE y \in ((SUBSET {1}) \cup (SUBSET {x, "a"})) : TRUE) = {}"#,
+        ),
+        (
+            "choose_cap_nat_err",
+            "(CHOOSE y \\in ((SUBSET {0}) \\cap Nat) : TRUE) = {}",
+        ),
+    ] {
+        check_inv(
+            name,
+            "Naturals, FiniteSets, Sequences",
+            inv,
+            End::Eval,
+            1,
+            1,
+        );
+    }
+}

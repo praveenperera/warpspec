@@ -247,6 +247,12 @@ impl<'p> Machine<'p> {
             ExprKind::Choose(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
+                // TLC's `OPCODE_bc` checks `Enumerable` and calls `v.normalize()` before
+                // `elements(Ordering.NORMALIZED)`
+                if warpspec_tlc_value::walkable(&set) {
+                    warpspec_tlc_value::tlc_normalize(&set, budget)
+                        .inspect_err(|f| self.raised_on(&set, f))?;
+                }
                 let members =
                     Members::normalized(&set, budget).inspect_err(|f| self.raised_on(&set, f))?;
                 for i in 0..members.len() {

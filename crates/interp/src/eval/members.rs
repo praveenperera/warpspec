@@ -92,14 +92,6 @@ fn value_is_empty(
                 }
                 return Ok(false);
             }
-            Lazy::Cup(..) => {
-                let m = Members::walk_in(v, budget, false, machine)?;
-                if m.len() == 0 {
-                    return Ok(true);
-                }
-                let _ = m.get(0, budget)?;
-                return Ok(false);
-            }
             Lazy::Filter(id) => {
                 if let Some(m) = machine {
                     let out = m.walk_filter(*id, true)?;
@@ -108,9 +100,6 @@ fn value_is_empty(
                     };
                     return Ok(xs.is_empty());
                 }
-                return Ok(v.members_for_enum(budget)?.is_empty());
-            }
-            Lazy::Cap(..) | Lazy::Diff(..) => {
                 return Ok(v.members_for_enum(budget)?.is_empty());
             }
             _ => {}
@@ -301,6 +290,98 @@ impl Members {
                                  in place"
                             ))
                             .into());
+                        }
+                    }
+                    Lazy::Unreduced(raw, value::Walk::Elements, origin)
+                        if !matches!(origin, value::Origin::Enum) =>
+                    {
+                        if let value::Origin::Filter(_, listed) = origin
+                            && listed.known()
+                        {
+                            return Ok(Self::Listed(xs.clone()));
+                        }
+                        if raw.iter().ne(xs.iter()) {
+                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                "the lazy set {set} kept inside a value or state, whose \
+                                 raw enumeration order or repeats differ from its normalized \
+                                 listing depending on TLC's in-place conversion history"
+                            ))));
+                        }
+                    }
+                    Lazy::Product(..) | Lazy::RecSet(..) | Lazy::FunSet(..) => {
+                        let raw = Self::walk_in(&Value::Lazy(hl.clone()), budget, false, machine)?;
+                        let mut same = raw.len() == xs.len() as u128;
+                        if same {
+                            for j in 0..raw.len() {
+                                if raw.get(j, budget)? != xs[j as usize] {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !same {
+                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                "the lazy set {set} kept inside a value or state, whose \
+                                 raw enumeration order or repeats differ from its normalized \
+                                 listing depending on TLC's in-place conversion history"
+                            ))));
+                        }
+                    }
+                    Lazy::Cap(a, b) => {
+                        let (walk, other) = if value::walkable(a) { (a, b) } else { (b, a) };
+                        let raw = Self::walk_in(walk, budget, false, machine)?;
+                        let mut idx = 0usize;
+                        let mut same = true;
+                        for j in 0..raw.len() {
+                            let x = raw.get(j, budget)?;
+                            if value::member(&x, other, budget).map_err(Fault::demote_module)? {
+                                if xs.get(idx) != Some(&x) {
+                                    same = false;
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                        }
+                        if !same || idx != xs.len() {
+                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                "the lazy set {set} kept inside a value or state, whose \
+                                 raw enumeration order or repeats differ from its normalized \
+                                 listing depending on TLC's in-place conversion history"
+                            ))));
+                        }
+                    }
+                    Lazy::Diff(a, b) => {
+                        let raw = Self::walk_in(a, budget, false, machine)?;
+                        let mut idx = 0usize;
+                        let mut same = true;
+                        for j in 0..raw.len() {
+                            let x = raw.get(j, budget)?;
+                            if !value::member(&x, b, budget).map_err(Fault::demote_module)? {
+                                if xs.get(idx) != Some(&x) {
+                                    same = false;
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                        }
+                        if !same || idx != xs.len() {
+                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                "the lazy set {set} kept inside a value or state, whose \
+                                 raw enumeration order or repeats differ from its normalized \
+                                 listing depending on TLC's in-place conversion history"
+                            ))));
+                        }
+                    }
+                    Lazy::Filter(id) => {
+                        if let Some(m) = machine {
+                            let raw = m.walk_filter(*id, true)?;
+                            if raw.iter().ne(xs.iter()) {
+                                return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                    "the lazy set {set} kept inside a value or state, whose \
+                                     raw enumeration order or repeats differ from its normalized \
+                                     listing depending on TLC's in-place conversion history"
+                                ))));
+                            }
                         }
                     }
                     _ => {}
