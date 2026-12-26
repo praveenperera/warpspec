@@ -1491,7 +1491,8 @@ Init == x = {start}
 Next == ({expr}) > 0 /\ UNCHANGED x"
         ),
         "",
-        true,
+        // otherwise TLC -continue reports a deadlock after the overflow instead of exit 255
+        false,
         feature,
     );
     spec.features
@@ -1627,18 +1628,32 @@ Next == Len({call}) > 0 /\ UNCHANGED x"
         ("lazy_product", r"(x..(x+1)) \X {x}"),
         ("built_pairs", "{<<x,x>>, <<x+1,x>>}"),
     ]);
-    let (feature, force) = rng.pick(&[
-        ("nested_filter", "Cardinality(Outer) > 0"),
-        ("filter_union", "Cardinality(UNION {Outer}) > 0"),
-        ("filter_cap", r"Cardinality(Outer \cap Pairs) > 0"),
-        ("filter_diff", r"Cardinality(Outer \ {<<x, x>>}) > 0"),
-        ("filter_select", "Len(SelectSeq(<<x,x+1>>, Test)) > 0"),
-        (
+    let (feature, force) = match rng.below(7) {
+        // TLC builds both filters over a listed set before it tests membership of 1
+        0 if rng.chance(1, 2) => {
+            return small_case(
+                "",
+                format!(
+                    r"Init == x = {n}
+S == {{1, x + 5}}
+Next == (1 \in {{p \in {{t \in S : t < 100}} : 1 \div (p - x - 5) < 9}}) /\ UNCHANGED x"
+                ),
+                "",
+                true,
+                "other_member_fault",
+            );
+        }
+        0 => ("nested_filter", "Cardinality(Outer) > 0"),
+        1 => ("filter_union", "Cardinality(UNION {Outer}) > 0"),
+        2 => ("filter_cap", r"Cardinality(Outer \cap Pairs) > 0"),
+        3 => ("filter_diff", r"Cardinality(Outer \ {<<x, x>>}) > 0"),
+        4 => ("filter_select", "Len(SelectSeq(<<x,x+1>>, Test)) > 0"),
+        5 => (
             "filter_sort",
             "Len(SortSeq(<<x+1,x>>, LAMBDA a,b : Test(a+b-x))) > 0",
         ),
-        ("filter_short_circuit", r"\E p \in Outer : p[1] = x"),
-    ]);
+        _ => ("filter_short_circuit", r"\E p \in Outer : p[1] = x"),
+    };
     let mut spec = small_case(
         ", FiniteSets, Sequences",
         format!(
@@ -5809,6 +5824,7 @@ mod tests {
                     "filter_select",
                     "filter_sort",
                     "nested_filter",
+                    "other_member_fault",
                     "filter_short_circuit",
                 ][..],
             ),

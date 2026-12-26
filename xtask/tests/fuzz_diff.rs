@@ -511,13 +511,18 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
             continue;
         }
-        let mut interpreted = Tally::default();
+        // native checks use wider integers, so compare boundary cases in TLC mode
+        let (primary, mode) = match t {
+            Template::QueryOverflow => (Check::ContinueTlc, TlcMode::ContinueDeadlock),
+            _ => (Check::Interp, TlcMode::Bfs),
+        };
+        let mut tally = Tally::default();
         for seed in 0..2 {
             let (case, _) = Case::generate(t, seed);
             let dir = scratch.path().join(format!("{}-{seed}", t.label()));
             case.write(&dir).unwrap();
             let mut s = Session::for_spec(&oracles, &dir, 3);
-            let reference = s.tlc(TlcMode::Bfs).unwrap();
+            let reference = s.tlc(mode).unwrap();
             expect(
                 &mut failures,
                 !matches!(
@@ -526,8 +531,30 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 ),
                 || format!("{t:?} {seed}: {reference:?}"),
             );
+            let error = match (t, seed) {
+                (Template::Bitwise | Template::PrunedAction, 0)
+                | (Template::BagQueries, _)
+                | (Template::FilterFault | Template::QueryOverflow, 1) => Some(255),
+                (Template::Bitwise, 1) | (Template::FilterFault, 0) | (Template::InitOrder, _) => {
+                    Some(75)
+                }
+                (Template::PrunedAction, 1) => Some(14),
+                _ => None,
+            };
+            if let Some(code) = error {
+                expect(
+                    &mut failures,
+                    reference.outcome == Outcome::EvalError(Some(code)),
+                    || {
+                        format!(
+                            "{t:?} {seed}: expected evaluation error {code}, TLC gave {reference:?}"
+                        )
+                    },
+                );
+            }
             let counts = match (t, seed) {
                 (Template::CommunityIo | Template::StatementCache, _)
+                | (Template::QueryOverflow, 0)
                 | (Template::SetQuantifier, 1) => Some((2, 1, 1)),
                 // the interpreter walks both occurrences of 1 in the mixed UNION
                 (Template::Multiplicity, 0) => Some((13, 3, 2)),
@@ -548,6 +575,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
             }
             let checks = match t {
                 Template::ContinuedDeadlock
+                | Template::QueryOverflow
                 | Template::StatementCache
                 | Template::CommunityIo
                 | Template::MixedFailures => t.default_checks(),
@@ -559,16 +587,23 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     (Check::ColdAuto, Template::MixedFailures, _) => {
                         declined_auto_agrees(&mut s, &result)
                     }
-                    (Check::Interp, Template::TlcgetKey, 0) => {
+                    (Check::Interp, Template::TlcgetKey, 0)
+                    | (Check::Spill, Template::InitOrder, 1)
+                    | (Check::Bfs | Check::Jit | Check::Spill, Template::FilterFault, _) => {
                         result.terminal() == Terminal::Unsupported
                     }
-                    (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) => {
+                    (Check::Interp, Template::FilterFault, 0)
+                    | (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) => {
                         result.terminal() == Terminal::Refused
                     }
                     (Check::Interp | Check::ContinueTlc, _, _)
                     | (
                         _,
                         Template::CommunityIo
+                        | Template::Bitwise
+                        | Template::BagQueries
+                        | Template::InitOrder
+                        | Template::PrunedAction
                         | Template::StatementCache
                         | Template::ContinuedDeadlock
                         | Template::HostileText
@@ -603,8 +638,8 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         format!("{t:?} {seed} {check:?}: expected its own empty stop: {run:?}")
                     });
                 }
-                if check == Check::Interp {
-                    interpreted.record(result.terminal());
+                if check == primary {
+                    tally.record(result.terminal());
                 }
             }
             // these runs reach a trap in a function entry or on an infinite set value
@@ -636,10 +671,19 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 format!("{t:?} {seed}: unexpected automatic answer {auto:?}")
             });
         }
-        let matched = if t == Template::TlcgetKey { 1 } else { 2 };
-        expect(&mut failures, interpreted.matched() == matched, || {
-            format!("{t:?}: the interpreter agrees on {interpreted:?}, not {matched}")
-        });
+        let matched = match t {
+            Template::TlcgetKey | Template::FilterFault => 1,
+            _ => 2,
+        };
+        expect(
+            &mut failures,
+            tally.attempted() == 2 && tally.matched() == matched,
+            || {
+                format!(
+                    "{t:?}: expected {matched} matches on {primary:?} for two inputs, got {tally:?}"
+                )
+            },
+        );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
