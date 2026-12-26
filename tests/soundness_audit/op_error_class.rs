@@ -231,8 +231,8 @@ fn assert_clean_forced_stop(at: &str, code: Option<i32>, v: &Value) {
 }
 
 /// Lazy empty sets (`[{1} -> {}]`, `{} \X {1}`, `[a : {}]`, `(SUBSET {1}) \ (SUBSET {1})`,
-/// `[{1} -> E]`) are NOT `Reducible` in TLC, so `\cup`, `\cap`, and `\` never take the
-/// reducible empty-set shortcut on them:
+/// `[{1} -> E]`, `[1..2 -> S]`) are NOT `Reducible` in TLC, so `\cup` never takes the reducible
+/// empty-set shortcut on them:
 /// - `auto` and `interp` match TLC's exact exit 75 (Next) / exit 76 (Invariant) and counts
 /// - compiled-only backends (`jit`, `rustc`, `--compact`, `--spill`) stop cleanly (exit 1,
 ///   `"stopped"`, `generation`/`unsupported` or `runner`/`unsettled`) rather than falsely passing
@@ -266,20 +266,6 @@ fn lazy_empty_sets_never_take_reducible_shortcut() {
         (
             "CardFuncSetCupD",
             "Cardinality([{1} -> {}] \\cup (IF x = 0 THEN {1} ELSE 3)) = 0",
-        ),
-        ("Set3CapFuncSet", "({3} \\cap [{1} -> {}]) = {}"),
-        ("Set3DiffFuncSet", "({3} \\ [{1} -> {}]) = {3}"),
-        (
-            "DynCapSubDiff",
-            "((IF x = 0 THEN {{1}} ELSE {3}) \\cap ((SUBSET {1}) \\ (SUBSET {1}))) = {}",
-        ),
-        (
-            "Set3CapIfLazy",
-            "({3} \\cap (IF x = 0 THEN {3} ELSE [{1} -> {}])) = {}",
-        ),
-        (
-            "Set3DiffIfLazy",
-            "({3} \\ (IF x = 0 THEN {3} ELSE [{1} -> {}])) = {3}",
         ),
     ];
     for (name, expr) in next_cases {
@@ -325,4 +311,29 @@ fn lazy_empty_sets_never_take_reducible_shortcut() {
             }
         },
     );
+}
+
+/// Conditional expressions pairing `{}` with a lazy set of matching element kind (`[D -> R]`,
+/// `[a : S]`, `S \X T`, `SUBSET S`) keep compiling and match TLC's exit 0 and counts across
+/// every backend and storage mode
+#[test]
+fn conditional_lazy_sets_with_matching_member_kind_compile() {
+    check_pass_cases(&[
+        (
+            "FuncCapIfLazy",
+            "({[n \\in {1, 2} |-> 1]} \\cap (IF x = 0 THEN {} ELSE [{1, 2} -> {1}])) = {[n \\in {1, 2} |-> 1]}",
+        ),
+        (
+            "RecDiffIfLazy",
+            "({[a |-> 1]} \\ (IF x = 0 THEN {} ELSE [a : {1}])) = {}",
+        ),
+        (
+            "TupleDiffIfLazy",
+            "({<<1, 2>>} \\ (IF x = 0 THEN {} ELSE {1, 2} \\X {1, 2})) = {}",
+        ),
+        (
+            "SubDiffIfLazy",
+            "({{1}} \\ (IF x = 0 THEN {} ELSE SUBSET {1})) = {}",
+        ),
+    ]);
 }

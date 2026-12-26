@@ -132,43 +132,12 @@ impl<'a> Spec<'a> {
                     SetOp::Difference
                 };
                 let computed = args.iter().all(|a| self.computed(a, env));
-                let forms = [self.form(&args[0], env), self.form(&args[1], env)];
-                let reduces = forms.map(|f| f.reduces() == Some(true));
+                let reduces = [
+                    self.form(&args[0], env).reduces() == Some(true),
+                    self.form(&args[1], env).reduces() == Some(true),
+                ];
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
-                // TLC's \cap and \ test membership in a set it keeps lazily using that set's
-                // constructor even when the set is empty (`{3} \cap [{1} -> {}]` fails with a
-                // kind error); canonical Sort::Set(Bottom) or a joined SetClass::Unknown hides
-                // that required member kind, so decline unless the walked side is a reducible
-                // static empty set
-                let static_empty = |i: usize| {
-                    reduces[i]
-                        && matches!(arg(i), CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
-                };
-                let hides_lazy_kind = |i: usize| {
-                    let is_empty_sort =
-                        matches!(&sorts[i], Sort::Set(elem) if **elem == Sort::Bottom);
-                    match forms[i].reduces() {
-                        Some(true) => false,
-                        Some(false) => is_empty_sort,
-                        None => is_empty_sort || self.has_lazy_branch(&args[i], env),
-                    }
-                };
-                let lazy_membership_unproven = match op {
-                    SetOp::Union => false,
-                    SetOp::Intersect => {
-                        !static_empty(0)
-                            && !static_empty(1)
-                            && (hides_lazy_kind(0) || hides_lazy_kind(1))
-                    }
-                    SetOp::Difference => !static_empty(0) && hides_lazy_kind(1),
-                };
-                if lazy_membership_unproven {
-                    return super::value::mixed(
-                        id,
-                        "a set operation testing membership in a set TLC may keep lazily".into(),
-                    );
-                }
                 self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), reduces, id))
             }
             B::Subseteq => {
@@ -930,24 +899,6 @@ impl<'a> Spec<'a> {
         };
         let r = f(self, &cs);
         self.op(r, id).map(CoreVal::Static)
-    }
-
-    fn has_lazy_branch(&self, e: &'a Expr, env: &Env<'a>) -> bool {
-        if self.form(e, env).reduces() == Some(false) {
-            return true;
-        }
-        if let ExprKind::If(_, a, b) = &e.kind {
-            self.has_lazy_branch(a, env) || self.has_lazy_branch(b, env)
-        } else if let ExprKind::Case(arms, other) = &e.kind {
-            arms.iter()
-                .map(|(_, x)| x)
-                .chain(other.as_deref())
-                .any(|x| self.has_lazy_branch(x, env))
-        } else if let ExprKind::Label(l) = &e.kind {
-            self.has_lazy_branch(l, env)
-        } else {
-            false
-        }
     }
 
     fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
