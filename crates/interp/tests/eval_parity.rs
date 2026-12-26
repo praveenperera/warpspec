@@ -662,6 +662,33 @@ fn cached_lazy_listings_and_untracked_repeat_carries_match_tlc() {
         )
     };
 
+    // the first product checks for repeats without listing U in place. Only an
+    // explicit size check drops the repeated entries before the next product
+    for (name, operand, cache, end) in [
+        ("ProbeUnion", "UNION SUBSET {x, x + 1}", "", End::Pass),
+        ("ProbeCup", r"(SUBSET {x}) \cup (SUBSET {x})", "", End::Pass),
+        (
+            "ProbeThenCache",
+            "UNION SUBSET {x, x + 1}",
+            r"/\ Cardinality(U) = 2",
+            End::Eval,
+        ),
+    ] {
+        check_model(
+            name,
+            &format!(
+                r#"Check(U) ==
+                    /\ IsFiniteSet(
+                         (({{0}} \X ({{0}} \X ((SUBSET {{}}) \cup (UNION SUBSET {{U}}))))
+                          \cup (SUBSET {{1}})) \X {{}})
+                    {cache}
+                    /\ x' \in ((({{2}} \X (F \X U)) \cup (SUBSET {{1}})) \X {{}})
+                   Next == Check({operand})"#
+            ),
+        )
+        .ends(end, 1, 1);
+    }
+
     // cached `UNION SUBSET {x, x + 1}` drops from 4 walked entries to 2 cached members -> carry
     check_model(
         "cached_union_carry",
@@ -765,4 +792,31 @@ fn cached_lazy_listings_and_untracked_repeat_carries_match_tlc() {
         )
         .refuses_maybe_eval();
     }
+}
+
+/// TLC never reaches the right operand in either model. A repeated walk needs a
+/// distinct count that cannot safely evaluate the opaque predicate to get it
+#[test]
+fn repeat_checks_do_not_run_lazy_filter_effects() {
+    let model = |name, product: &str| {
+        Model::new(
+            name,
+            "Integers, FiniteSets, TLC",
+            &format!(
+                r#"VARIABLE x
+                   Init == x = 0
+                   G == {{s \in SUBSET (x..63) : PrintT(s) /\ TLCSet(1, 42)}}
+                   Next ==
+                       /\ TLCSet(1, 7)
+                       /\ IsFiniteSet((({product} \cup (SUBSET {{1}})) \X {{}}))
+                       /\ TLCGet(1) = 7
+                       /\ x' = x"#
+            ),
+            "",
+        )
+    };
+    let product = r"({0} \X ((SUBSET {x, x + 1}) \cup G))";
+    model("repeat_effect", &format!(r"({{0}} \X {product})")).refuses_maybe_eval();
+    let report = model("single_effect", product).ends(End::Pass, 2, 1);
+    assert!(report.prints.is_empty());
 }

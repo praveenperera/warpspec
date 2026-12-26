@@ -308,22 +308,53 @@ fn cached_union_and_cup_listings_match_tlc_across_backends() {
                 }
                 let (code, v) = check(&tla, &cfg, backend, &mode);
                 let at = format!("{name} {backend} {mode:?}: {v}");
-                if want_code == 1 || (matches!(backend, "jit" | "rustc") && code == Some(1)) {
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_clean_refusal(code, &v, &at);
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    continue;
+                }
+                if want_code == 1 {
                     assert_clean_refusal(code, &v, &at);
                     continue;
                 }
                 assert_eq!(code, Some(want_code), "{at}");
+                assert_eq!(counts(&v), (1, 1, 1), "{at}");
                 if want_code == 0 {
                     assert_eq!(v["result"], "ok", "{at}");
-                    let (d, g, _) = counts(&v);
-                    assert_eq!((d, g), (1, 1), "{at}");
                 } else {
                     assert_eq!(v["result"], "error", "{at}");
+                    assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
                     assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
                 }
             }
         }
     };
+
+    for (name, operand, cache, code) in [
+        ("ProbeUnion", "UNION SUBSET {x, x + 1}", "", 0),
+        ("ProbeCup", r"(SUBSET {x}) \cup (SUBSET {x})", "", 0),
+        (
+            "ProbeThenCache",
+            "UNION SUBSET {x, x + 1}",
+            r"/\ Cardinality(U) = 2",
+            75,
+        ),
+    ] {
+        run(
+            name,
+            &format!(
+                r#"Check(U) ==
+                    /\ IsFiniteSet(
+                         (({{0}} \X ({{0}} \X ((SUBSET {{}}) \cup (UNION SUBSET {{U}}))))
+                          \cup (SUBSET {{1}})) \X {{}})
+                    {cache}
+                    /\ x' \in ((({{2}} \X (F \X U)) \cup (SUBSET {{1}})) \X {{}})
+                   Next == Check({operand})"#
+            ),
+            code,
+        );
+    }
 
     run(
         "CachedUnionCarry",
