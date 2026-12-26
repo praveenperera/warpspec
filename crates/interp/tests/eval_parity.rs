@@ -523,300 +523,97 @@ fn sortseq_and_integer_comparison_exception_classes_match_tlc() {
     }
 }
 
-/// `SetOfTuplesValue$Enumerator`, `SetOfRcdsValue$Enumerator`, and `SetOfFcnsValue$Enumerator`
-/// read ahead inside `nextElement()` before returning their first element, including odometer
-/// carries across single-element factors and nested enumerators; field-order-dependent multi-field
-/// record-set read-ahead refuses cleanly
+/// TLC can fault while advancing before returning the first tuple, record or function.
+/// A lazy component makes that step uncertain even when TLC happens to pass
 #[test]
-fn product_recset_and_funset_enumerator_readahead_matches_tlc() {
-    let model = |name: &str, expr: &str| {
-        Model::new(
-            name,
-            "Integers",
-            &format!(
-                "VARIABLE x\n\
-                 Init == x = 0\n\
-                 F == {{s \\in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
-                 F2 == {{s \\in SUBSET {{0, 1}} : IF s = {{}} \\/ s = {{0}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
-                 Next == x' \\in ({expr})"
-            ),
-            "",
-        )
-    };
-
-    // read-ahead hits `F`'s second element (or `F2`'s third element when nested) -> exit 75
-    for (name, expr) in [
-        ("prod_right_f", r#"(({0} \X F) \cup (SUBSET {1})) \X {}"#),
-        ("prod_left_f", r#"((F \X {0}) \cup (SUBSET {1})) \X {}"#),
-        (
-            "prod_middle_f",
-            r#"(({0} \X F \X {0}) \cup (SUBSET {1})) \X {}"#,
-        ),
-        ("rec_single_f", r#"(([a : F]) \cup (SUBSET {1})) \X {}"#),
-        (
-            "rec_two_left_f",
-            r#"(([a : F, b : {0}]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "rec_two_right_f",
-            r#"(([a : {0}, b : F]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        ("fun_single_f", r#"(([{0} -> F]) \cup (SUBSET {1})) \X {}"#),
-        ("fun_two_f", r#"(([{0, 1} -> F]) \cup (SUBSET {1})) \X {}"#),
-        (
-            "nested_prod_f2",
-            r#"(({0} \X ({1} \X F2)) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "nested_fun_f2",
-            r#"(([{0} -> ({1} \X F2)]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "cup_rhs_prod_f",
-            r#"((SUBSET {1}) \cup (({0} \X F) \X {1})) \X {}"#,
-        ),
-        (
-            "prod_cup_sub_f",
-            r#"(({0} \X (F \cup (SUBSET {1}))) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "prod_cap_f",
-            r#"(({0} \X (F \cap SUBSET {0})) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "prod_diff_f",
-            r#"(({0} \X (F \ {{1}})) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "prod_union_f",
-            r#"(({0} \X (UNION {F})) \cup (SUBSET {1})) \X {}"#,
-        ),
-    ] {
-        model(name, expr).ends(End::Eval, 1, 1);
-    }
-
-    // read-ahead stops on a multi-element factor, empty function domain, or `F2`'s 2nd element
-    for (name, expr) in [
-        (
-            "prod_left_f_two_right",
-            r#"((F \X {0, 1}) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "prod_middle_f_two_right",
-            r#"(({0} \X F \X {0, 1}) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "fun_empty_dom_f",
-            r#"(([{} -> F]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        ("prod_right_f2", r#"(({0} \X F2) \cup (SUBSET {1})) \X {}"#),
-        ("prod_left_f2", r#"((F2 \X {0}) \cup (SUBSET {1})) \X {}"#),
-        ("rec_single_f2", r#"(([a : F2]) \cup (SUBSET {1})) \X {}"#),
-        (
-            "fun_single_f2",
-            r#"(([{0} -> F2]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "fun_two_f2",
-            r#"(([{0, 1} -> F2]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "prod_cup_enum_f",
-            r#"(({0} \X (F \cup {1})) \cup (SUBSET {1})) \X {}"#,
-        ),
-    ] {
-        model(name, expr).ends(End::Pass, 1, 1);
-    }
-
-    // `[a : F, b : {0, 1}]` depends on which field TLC interned last, so refuse cleanly
-    for (name, expr) in [
-        (
-            "rec_order_left_f",
-            r#"(([a : F, b : {0, 1}]) \cup (SUBSET {1})) \X {}"#,
-        ),
-        (
-            "rec_order_right_f",
-            r#"(([a : {0, 1}, b : F]) \cup (SUBSET {1})) \X {}"#,
-        ),
-    ] {
-        model(name, expr).refuses_maybe_eval();
-    }
-}
-
-/// Caching a `UnionValue` or `SetCupValue` in place via `Cardinality` drops repeated entries
-/// during `elements()`, causing an enclosing product odometer to carry into a faulting factor;
-/// untracked lazy containers with repeats refuse cleanly instead of falsely passing
-#[test]
-fn cached_lazy_listings_and_untracked_repeat_carries_match_tlc() {
-    let check_model = |name: &str, defs: &str| {
+fn lazy_enumerator_read_ahead_stops_only_when_advanced() {
+    let model = |name, next: &str| {
         Model::new(
             name,
             "Integers, FiniteSets",
             &format!(
-                "VARIABLE x\n\
-                 Init == x = 0\n\
-                 F == {{s \\in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
-                 {defs}"
+                r#"VARIABLE x
+                   Init == x = 0
+                   F == {{s \in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \div 0 = 0}}
+                   {next}"#
             ),
             "",
         )
     };
-
-    // the first product checks for repeats without listing U in place. Only an
-    // explicit size check drops the repeated entries before the next product
-    for (name, operand, cache, end) in [
-        ("ProbeUnion", "UNION SUBSET {x, x + 1}", "", End::Pass),
-        ("ProbeCup", r"(SUBSET {x}) \cup (SUBSET {x})", "", End::Pass),
-        (
-            "ProbeThenCache",
-            "UNION SUBSET {x, x + 1}",
-            r"/\ Cardinality(U) = 2",
-            End::Eval,
-        ),
-    ] {
-        check_model(
+    let compound = |name, set: &str| {
+        model(
             name,
-            &format!(
-                r#"Check(U) ==
-                    /\ IsFiniteSet(
-                         (({{0}} \X ({{0}} \X ((SUBSET {{}}) \cup (UNION SUBSET {{U}}))))
-                          \cup (SUBSET {{1}})) \X {{}})
-                    {cache}
-                    /\ x' \in ((({{2}} \X (F \X U)) \cup (SUBSET {{1}})) \X {{}})
-                   Next == Check({operand})"#
-            ),
+            &format!(r"Next == x' \in ((({set}) \cup (SUBSET {{1}})) \X {{}})"),
         )
-        .ends(end, 1, 1);
+    };
+    for (name, set) in [
+        ("lazy_product", r"{0} \X F"),
+        ("lazy_record", "[a : F]"),
+        ("lazy_function", "[{0} -> F]"),
+        ("lazy_interval_function", "[1..1 -> F]"),
+        ("nested_product", r"{0} \X ({1} \X F)"),
+        ("union_product", r"UNION {({0} \X F)}"),
+        ("lazy_left", r"F \X {0, 1}"),
+        ("passing_filter", r"{0} \X {s \in SUBSET {x} : TRUE}"),
+    ] {
+        compound(name, set).refuses_maybe_eval();
     }
-
-    // cached `UNION SUBSET {x, x + 1}` drops from 4 walked entries to 2 cached members -> carry
-    check_model(
-        "cached_union_carry",
-        r#"Check(U) == /\ Cardinality(U) = 2
-                       /\ x' \in ((({2} \X (F \X U)) \cup (SUBSET {1})) \X {})
-           Next == Check(UNION SUBSET {x, x + 1})"#,
-    )
-    .ends(End::Eval, 1, 1);
-
-    // without `Cardinality(U)`, uncached `UNION SUBSET {x, x + 1}` walks 4 entries -> no carry
-    check_model(
-        "uncached_union_no_carry",
-        r#"Check(U) == x' \in ((({2} \X (F \X U)) \cup (SUBSET {1})) \X {})
-           Next == Check(UNION SUBSET {x, x + 1})"#,
-    )
-    .ends(End::Pass, 1, 1);
-
-    // `Held` wrapping cached vs uncached `UNION` preserves the same distinction
-    check_model(
-        "held_cached_union_carry",
-        r#"Check(U) == /\ Cardinality(U) = 2
-                       /\ x' \in ((({2} \X (F \X (<<U>>[1]))) \cup (SUBSET {1})) \X {})
-           Next == Check(UNION SUBSET {x, x + 1})"#,
-    )
-    .ends(End::Eval, 1, 1);
-
-    check_model(
-        "held_uncached_union_no_carry",
-        r#"Check(U) == x' \in ((({2} \X (F \X (<<U>>[1]))) \cup (SUBSET {1})) \X {})
-           Next == Check(UNION SUBSET {x, x + 1})"#,
+    for (name, set) in [
+        ("empty_domain", "[{} -> F]"),
+        ("empty_interval", "[1..0 -> F]"),
+        ("empty_product", r"F \X {}"),
+        ("simple_product", r"{0} \X (SUBSET {x})"),
+        ("simple_record", "[a : SUBSET (x..1)]"),
+        ("simple_function", "[1..2 -> {x}]"),
+    ] {
+        compound(name, set).ends(End::Pass, 1, 1);
+    }
+    compound("opening_error", r#"{0} \X (SUBSET {x, "a"})"#).ends(End::Eval, 1, 1);
+    model(
+        "unadvanced_right",
+        r"Next == x' \in (((SUBSET {1}) \cup ({0} \X F)) \X {})",
     )
     .ends(End::Pass, 1, 1);
 
-    // sizing through `<<U>>[1]` caches the held `UnionValue` too
-    check_model(
-        "held_sized_union_carry",
-        r#"Check(H) == /\ Cardinality(H) = 2
-                       /\ x' \in ((({2} \X (F \X H)) \cup (SUBSET {1})) \X {})
-           Next == Check(<<UNION SUBSET {x, x + 1}>>[1])"#,
-    )
-    .ends(End::Eval, 1, 1);
-
-    // cached `SetCupValue` drops repeats from 2 to 1 -> carry into `F`; uncached has no carry
-    check_model(
-        "cached_cup_carry",
-        r#"Check(U) == /\ Cardinality(U) = 1
-                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
-           Next == Check((SUBSET {}) \cup (SUBSET {}))"#,
-    )
-    .ends(End::Eval, 1, 1);
-
-    check_model(
-        "uncached_cup_no_carry",
-        r#"Check(U) == x' \in (((F \X U) \cup (SUBSET {1})) \X {})
-           Next == Check((SUBSET {}) \cup (SUBSET {}))"#,
-    )
-    .ends(End::Pass, 1, 1);
-
-    // `Cardinality` on `{0} \X ((SUBSET {}) \cup (SUBSET {}))` caches the inner `SetCupValue`,
-    // matching TLC's exit 75 directly; equality caches only `SetOfTuplesValue.tupleSet`, which
-    // refuses cleanly rather than risking a false pass
-    check_model(
-        "cached_prod_card_carry",
-        r#"Check(U) == /\ Cardinality(U) = 1
-                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
-           Next == Check({0} \X ((SUBSET {}) \cup (SUBSET {})))"#,
-    )
-    .ends(End::Eval, 1, 1);
-
-    check_model(
-        "cached_prod_eq_carry",
-        r#"Check(U) == /\ U = {<<0, {}>>}
-                       /\ x' \in (((F \X U) \cup (SUBSET {1})) \X {})
-           Next == Check({0} \X ((SUBSET {}) \cup (SUBSET {})))"#,
-    )
-    .refuses_maybe_eval();
-
-    // untracked `convertAndCache` on `Cap`/`Diff`/`Filter` with duplicates refuses cleanly
-    // rather than risking a false pass when TLC cached the listing
-    for (name, expr) in [
+    for (name, guard) in [
+        ("sized_union", "Cardinality(U) = 2"),
         (
-            "cached_cap_carry",
-            r#"((SUBSET {}) \cup (SUBSET {})) \cap (SUBSET {})"#,
+            "compared_union",
+            r"({{x, x + 1}} \X {x}) \subseteq {<<U, x>>}",
         ),
         (
-            "cached_diff_carry",
-            r#"((SUBSET {}) \cup (SUBSET {})) \ {}"#,
-        ),
-        (
-            "cached_filter_carry",
-            r#"{y \in ((SUBSET {}) \cup (SUBSET {})) : TRUE}"#,
+            "nested_union",
+            r"IsFiniteSet((({0} \X ({0} \X ((SUBSET {}) \cup (UNION SUBSET {U})))) \cup (SUBSET {1})) \X {})",
         ),
     ] {
-        check_model(
+        model(
             name,
             &format!(
-                r#"Check(U) == /\ Cardinality(U) = 1
-                               /\ x' \in (((F \X U) \cup (SUBSET {{1}})) \X {{}})
-                   Next == Check({expr})"#
+                r#"Check(U) == /\ {guard}
+                           /\ x' \in ((({{2}} \X (F \X U)) \cup (SUBSET {{1}})) \X {{}})
+               Next == Check(UNION SUBSET {{x, x + 1}})"#
             ),
         )
         .refuses_maybe_eval();
     }
 }
 
-/// TLC never reaches the right operand in either model. A repeated walk needs a
-/// distinct count that cannot safely evaluate the opaque predicate to get it
+/// Opening a product on the unused side of a union must leave the filter untouched
 #[test]
-fn repeat_checks_do_not_run_lazy_filter_effects() {
-    let model = |name, product: &str| {
-        Model::new(
-            name,
-            "Integers, FiniteSets, TLC",
-            &format!(
-                r#"VARIABLE x
-                   Init == x = 0
-                   G == {{s \in SUBSET (x..63) : PrintT(s) /\ TLCSet(1, 42)}}
-                   Next ==
-                       /\ TLCSet(1, 7)
-                       /\ IsFiniteSet((({product} \cup (SUBSET {{1}})) \X {{}}))
-                       /\ TLCGet(1) = 7
-                       /\ x' = x"#
-            ),
-            "",
-        )
-    };
-    let product = r"({0} \X ((SUBSET {x, x + 1}) \cup G))";
-    model("repeat_effect", &format!(r"({{0}} \X {product})")).refuses_maybe_eval();
-    let report = model("single_effect", product).ends(End::Pass, 2, 1);
+fn unadvanced_product_preserves_registers_and_prints_nothing() {
+    let report = Model::new(
+        "unadvanced_effect",
+        "Integers, FiniteSets, TLC",
+        r#"VARIABLE x
+           Init == x = 0
+           G == {s \in SUBSET (x..63) : PrintT(s) /\ TLCSet(1, 42)}
+           Next ==
+               /\ TLCSet(1, 7)
+               /\ IsFiniteSet((((SUBSET {1}) \cup ({0} \X ((SUBSET {x, x + 1}) \cup G))) \X {}))
+               /\ TLCGet(1) = 7
+               /\ x' = x"#,
+        "",
+    )
+    .ends(End::Pass, 2, 1);
     assert!(report.prints.is_empty());
 }
