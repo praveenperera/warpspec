@@ -318,6 +318,43 @@ Next == UNCHANGED x",
 }
 
 #[test]
+fn a_view_let_keeps_separate_fault_sites_inside_and_outside_tlc_eval() {
+    use FaultCause::{EvalError, ModuleError};
+
+    for (pair, expected) in [
+        ("a, TLCEval(a)", [ModuleError, EvalError]),
+        ("TLCEval(a), a", [EvalError, ModuleError]),
+    ] {
+        // TLC stops at the first division by zero in either order. inspect
+        // both checks so reusing the first evaluation cannot hide the second
+        let case = Case {
+            name: "CachedView",
+            body: &format!(
+                r"VARIABLE x
+Init == x \in 0..1
+Next == x' = x
+V == LET a == 12 \div x IN <<{pair}>>"
+            ),
+            cfg: "INIT Init\nNEXT Next\nVIEW V",
+        };
+        let snap = frozen(&case);
+        let input = snap
+            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
+            .unwrap();
+        let solved = analyze(&input, CompileOptions::default()).unwrap();
+        let spec = specialize(infer_schema(solved).unwrap()).unwrap();
+        let causes: Vec<_> = spec
+            .program()
+            .sites
+            .iter()
+            .map(|site| site.fault().cause())
+            .filter(|cause| !matches!(cause, FaultCause::Trap(_)))
+            .collect();
+        assert_eq!(causes, expected, "{pair}");
+    }
+}
+
+#[test]
 fn tlc_eval_does_not_expose_a_conditional_undefined_site() {
     let case = Case {
         name: "ConditionalRaise",

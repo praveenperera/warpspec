@@ -453,16 +453,30 @@ enum Raising {
     /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
     /// source to wrap with, so an error in an entry keeps its class
     Fingerprint,
+    /// TLCEval wraps errors in a VIEW but still forces entries while fingerprinting
+    FingerprintDemoted,
 }
 
 impl Raising {
+    /// Both VIEW contexts use the permuted state and have no runtime arena
+    fn is_fingerprint(self) -> bool {
+        matches!(self, Self::Fingerprint | Self::FingerprintDemoted)
+    }
+
+    /// TLCEval wraps even the errors a bare VIEW would leave unchanged
+    fn tlc_eval(self) -> Self {
+        match self {
+            Self::Own | Self::Demoted => Self::Demoted,
+            Self::Fingerprint | Self::FingerprintDemoted => Self::FingerprintDemoted,
+            Self::Entry | Self::Unordered => self,
+        }
+    }
+
     /// Inside a composite set expression or filter predicate whose errors wrap as core faults
     fn demoted(self) -> Self {
         match self {
             Self::Own | Self::Demoted => Self::Demoted,
-            Self::Entry => Self::Entry,
-            Self::Unordered => Self::Unordered,
-            Self::Fingerprint => Self::Fingerprint,
+            Self::Entry | Self::Unordered | Self::Fingerprint | Self::FingerprintDemoted => self,
         }
     }
 
@@ -470,30 +484,22 @@ impl Raising {
     fn entry(self) -> Self {
         match self {
             Self::Own | Self::Demoted | Self::Entry => Self::Entry,
-            Self::Unordered => Self::Unordered,
-            Self::Fingerprint => Self::Fingerprint,
+            Self::Unordered | Self::Fingerprint | Self::FingerprintDemoted => self,
         }
     }
 
     /// Whether a value already evaluated on a dominating path under `self` satisfies a later
     /// use under `needed`: exact raising modes match, and an outer evaluation that already
-    /// raised real faults (`Own`, `Demoted` or `Fingerprint`) satisfies inner weakened contexts
+    /// raised real faults satisfies inner weakened contexts
     /// (`Entry` or `Unordered`) without leaking weakened traps outward
     pub(super) fn satisfies(self, needed: Self) -> bool {
-        match (self, needed) {
-            (Self::Own, Self::Own | Self::Entry | Self::Unordered)
-            | (Self::Demoted, Self::Demoted | Self::Entry | Self::Unordered)
-            | (Self::Fingerprint, Self::Fingerprint | Self::Entry | Self::Unordered)
-            | (Self::Entry, Self::Entry)
-            | (Self::Unordered, Self::Unordered) => true,
-            (Self::Own, Self::Demoted | Self::Fingerprint)
-            | (Self::Demoted, Self::Own | Self::Fingerprint)
-            | (Self::Fingerprint, Self::Own | Self::Demoted)
-            | (Self::Entry, Self::Own | Self::Demoted | Self::Fingerprint | Self::Unordered)
-            | (Self::Unordered, Self::Own | Self::Demoted | Self::Fingerprint | Self::Entry) => {
-                false
+        self == needed
+            || match self {
+                Self::Own | Self::Demoted | Self::Fingerprint | Self::FingerprintDemoted => {
+                    matches!(needed, Self::Entry | Self::Unordered)
+                }
+                Self::Entry | Self::Unordered => false,
             }
-        }
     }
 }
 
@@ -562,8 +568,6 @@ pub(crate) struct Spec<'a> {
     stage: FaultStage,
     /// How TLC reports an error raised now
     raising: Raising,
-    /// TLCEval wraps faults even while a VIEW forces function entries
-    in_tlc_eval: bool,
     /// The phase of the effects written now
     phase: EffectPhase,
     /// How the walk of an action takes the conjuncts after the last assignment
@@ -656,7 +660,6 @@ impl<'a> Spec<'a> {
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
             raising: Raising::Own,
-            in_tlc_eval: false,
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
             searching: false,
@@ -693,7 +696,7 @@ impl<'a> Spec<'a> {
     /// `VIEW` under `SYMMETRY` where variables carry the permuted state rather than Init's literal
     pub(super) fn active_frozen(&self) -> Option<&FrozenVars<'a>> {
         (!self.fixed.is_empty()
-            && !(self.raising == Raising::Fingerprint && self.input.plan.symmetry.is_some()))
+            && !(self.raising.is_fingerprint() && self.input.plan.symmetry.is_some()))
         .then_some(&self.facts.frozen)
     }
 
@@ -1166,10 +1169,10 @@ impl<'a> Spec<'a> {
 
     /// Records a fault site of `cause` in the current stage
     fn site(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> FaultSiteId {
-        match (self.raising, self.in_tlc_eval) {
-            (Raising::Entry, _) => self.trap(TrapReason::Unsupported, label, expr),
-            (Raising::Unordered, _) => self.trap(TrapReason::SetOrder, label, expr),
-            (Raising::Demoted, _) | (Raising::Fingerprint, true) => {
+        match self.raising {
+            Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
+            Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
+            Raising::Demoted | Raising::FingerprintDemoted => {
                 let cause = match cause {
                     FaultCause::ModuleError | FaultCause::AssertFalse => FaultCause::EvalError,
                     other => other,
@@ -1177,7 +1180,7 @@ impl<'a> Spec<'a> {
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
             }
-            (Raising::Own, _) | (Raising::Fingerprint, false) => {
+            Raising::Own | Raising::Fingerprint => {
                 let fault = FaultKind::new(cause, self.stage);
                 self.b.site(SiteCause::Fault(fault), label, expr)
             }
@@ -1363,7 +1366,10 @@ impl Spec<'_> {
                      tell: {label}"
                 ),
             }),
-            Raising::Own | Raising::Demoted | Raising::Fingerprint => {
+            Raising::Own
+            | Raising::Demoted
+            | Raising::Fingerprint
+            | Raising::FingerprintDemoted => {
                 Halt::Fails(Fails::Raise(self.site(cause, label, expr)))
             }
         }

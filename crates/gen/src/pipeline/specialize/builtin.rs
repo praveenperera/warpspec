@@ -349,9 +349,7 @@ impl<'a> Spec<'a> {
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let outer = std::mem::replace(&mut self.in_tlc_eval, true);
-        let result = self.raising(self.raising.demoted(), |s| s.value(operand, env, st));
-        self.in_tlc_eval = outer;
+        let result = self.raising(self.raising.tlc_eval(), |s| s.value(operand, env, st));
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {

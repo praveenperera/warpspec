@@ -550,7 +550,8 @@ fn tlc_eval_wraps_runtime_checks_while_building_view_keys() {
     enum Outcome {
         Pass,
         InitError,
-        NextError,
+        NextCore,
+        NextModule,
     }
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("EvalView.tla");
@@ -559,16 +560,39 @@ fn tlc_eval_wraps_runtime_checks_while_building_view_keys() {
     let spill = dir.path().join("spill");
     let flags = ["--spill", spill.to_str().unwrap(), "--spill-ram", "0"];
     for (operand, outcome) in [
-        (r"12 \div x", Outcome::Pass),
-        (r"12 \div 0", Outcome::InitError),
-        (r"12 \div x", Outcome::NextError),
-        (r"[i \in 1..2 |-> 12 \div (x+i-1)]", Outcome::NextError),
-        (r"{12 \div (x+i-1) : i \in 1..2}", Outcome::NextError),
+        (r"TLCEval(12 \div x)", Outcome::Pass),
+        (r"TLCEval(12 \div 0)", Outcome::InitError),
+        (r"TLCEval(12 \div x)", Outcome::NextCore),
+        (
+            r"TLCEval([i \in 1..2 |-> 12 \div (x+i-1)])",
+            Outcome::NextCore,
+        ),
+        (
+            r"TLCEval({12 \div (x+i-1) : i \in 1..2})",
+            Outcome::NextCore,
+        ),
+        (
+            r"LET a == 12 \div x IN <<a, TLCEval(a)>>",
+            Outcome::NextModule,
+        ),
+        (
+            r"LET a == 12 \div x IN <<TLCEval(a), a>>",
+            Outcome::NextCore,
+        ),
+        (
+            r"LET a == 12 \div x IN <<IF x = 0 THEN 0 ELSE a, TLCEval(a)>>",
+            Outcome::NextCore,
+        ),
+        (
+            r"LET a == 12 \div x IN <<IF x = 0 THEN 0 ELSE TLCEval(a), a>>",
+            Outcome::NextModule,
+        ),
     ] {
-        let next = match outcome {
-            Outcome::Pass => "(x % 5) + 1",
-            Outcome::InitError => "x % 5",
-            Outcome::NextError => "(x + 1) % 5",
+        let (next, exit) = match outcome {
+            Outcome::Pass => ("(x % 5) + 1", 0),
+            Outcome::InitError => ("x % 5", 75),
+            Outcome::NextCore => ("(x + 1) % 5", 75),
+            Outcome::NextModule => ("(x + 1) % 5", 255),
         };
         std::fs::write(
             &spec,
@@ -579,7 +603,7 @@ VARIABLES x, y
 Init == x \in 1..3 /\ y = 0
 Next == x' = {next} /\ y' = (y + 1) % 4
 Inv == x < 9
-V == <<x, y, TLCEval({operand})>>
+V == <<x, y, {operand}>>
 ====
 "
             ),
@@ -587,19 +611,17 @@ V == <<x, y, TLCEval({operand})>>
         .unwrap();
         let cache = harness::cache_dir();
         let reference = check(&spec, &cfg, &cache, "interp", &[]);
+        assert_eq!(reference["exit_code"], exit, "{reference}");
         match outcome {
             Outcome::Pass => {
-                assert_eq!(reference["exit_code"], 0, "{reference}");
                 assert_eq!(harness::counts(&reference), (20, 23, 12));
             }
             Outcome::InitError => {
-                assert_eq!(reference["exit_code"], 75, "{reference}");
                 assert_eq!(reference["error"]["kind"], "init_evaluation");
                 assert_eq!(harness::counts(&reference), (0, 1, 1));
                 assert!(reference["trace"].is_null());
             }
-            Outcome::NextError => {
-                assert_eq!(reference["exit_code"], 75, "{reference}");
+            Outcome::NextCore | Outcome::NextModule => {
                 assert_eq!(reference["error"]["kind"], "next_evaluation");
                 assert_eq!(harness::counts(&reference), (8, 9, 3));
                 let trace = reference["trace"].as_array().unwrap();
