@@ -25,7 +25,9 @@
 //! TLC's worker computes Next one action at a time (`ITool.getNextStates(Action, TLCState)`)
 //! and checks an action's successors only once it has all of them, so an error computing a
 //! successor beats a failed check on an earlier successor of the same action, while this
-//! search checks the successors in the order Next emits them. Action IDs identify the last
+//! search checks the successors in the order Next emits them. If a constraint or VIEW stops
+//! the compiled walk, the unbuilt part of that action may still raise in Next. The search
+//! cannot report a failed check in that action. Action IDs identify the last
 //! slot TLC counts before a violation. Older models can only distinguish different names,
 //! so the search stops when two slots of the same name leave the order unknown.
 //! Where an invariant raised and a deeper level is left, TLC expands the state
@@ -45,7 +47,7 @@ use crate::check_order::{
     Beside, DfidInitStop, PrunedCheck, REPLAY_OVERFLOW, ReplayCheck, ReplaySeen, ViolatedCheck,
     check_pre_init_eval, deadlock_on_expansion, overflow_beats_invariant, walk_init_dfid,
 };
-use crate::generated::{Cause, Failed, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, parse_inv_failure, summary};
+use crate::generated::{Cause, Failed, Fault, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, counted_build, parse_inv_failure, summary};
 use crate::trace::{self, ExpansionSlots, FpMap, FpSet, Target};
 
 /// Map a fingerprint to its discovery number for the standalone driver
@@ -282,10 +284,18 @@ enum NextAfter {
     Nothing,
     /// The first left warpspec's encoding, which TLC computes, and none follows
     Limit,
-    /// Computing a successor failed in this slot, leaving its action incomplete
-    BlocksAction { slot: u32, trapped: bool },
+    /// The first slot that stopped the walk, and when it stopped
+    BlocksAction { slot: u32, failure: ActionFailure },
     /// It is unknown, for the reason given
     Unknown(&'static str),
+}
+
+/// What a stopped slot establishes about TLC's getNextStates
+enum ActionFailure {
+    /// Next itself stopped before the action's checks
+    Next(Fault),
+    /// A check on a generated state can hide an error building a later state
+    Incomplete,
 }
 
 /// Why the order is unknown where an error computing a successor follows a failed check in
@@ -302,8 +312,8 @@ const TIED: &str = "an error computing a successor and a failed check of a prune
 /// Why the order is unknown where more successors fail to compute past one left the encoding
 const PAST_LIMIT: &str = "a successor left warpspec's state encoding after a failed check, and another failed to compute after it, which TLC meets first where it is in the failed check's action";
 
-/// Why the order is unknown where more successors fail past a CONSTRAINT's error
-const PAST_CONSTRAINT: &str = "a CONSTRAINT failed on a successor after a failed check, and another successor failed after it, which TLC meets first where Next failed to compute it in the failed check's action";
+/// Why a check cannot stand when a later successor check cut the same action short
+const INCOMPLETE_ACTION: &str = "incomplete depth-first action vector";
 
 /// Why TLC's replay is unknown where the model writes TLC's registers
 const REGISTERS: &str = "the model writes TLC's registers, which TLC's replay of the step reads as the search left them";
@@ -352,10 +362,16 @@ impl<P: Spec> Expansion<'_, P> {
     /// The slot that built `met`'s successor, where a second expansion names the same one
     fn slot(&mut self, met: Met) -> Option<u32> {
         let (out, pruned) = (self.out, self.pruned);
+        let stopped_at_end = self.next_at == Some(out.len());
         let slots = self.slots()?;
         match met {
             Met::Kept(i) => {
-                let same = slots.kept.len() == out.len() && slots.kept.iter().zip(out).all(|((_, a), b)| a.as_ref() == b.as_ref());
+                // the trace can continue into later slots after the search stopped at the
+                // first overflow. Only the common prefix can name a state before that stop
+                if !stopped_at_end && slots.kept.len() != out.len() {
+                    return None;
+                }
+                let same = slots.kept.get(..out.len())?.iter().zip(out).all(|((_, a), b)| a.as_ref() == b.as_ref());
                 same.then(|| slots.kept[i].0)
             }
             Met::Pruned(m) => {
@@ -376,14 +392,6 @@ impl<P: Spec> Expansion<'_, P> {
             Some(a) if a == key.0 && key.1 == 0 => return NextAfter::Unknown(TIED),
             _ => None,
         };
-        // TLC evaluates a CONSTRAINT or ACTION_CONSTRAINT on each successor in turn, after it
-        // computed the whole action and checked the successors before it, so an error there
-        // comes after `met` (`DFIDWorker.doNext` calls isInModel past getNextStates)
-        let own = match own {
-            Some(_) if self.pruning_raised() && self.overflows > 1 => return NextAfter::Unknown(PAST_CONSTRAINT),
-            Some(_) if self.pruning_raised() => None,
-            own => own,
-        };
         let cut: Vec<(usize, u8, usize)> = (0..self.pruned.len())
             .filter(|&m| PrunedCheck::parse(self.pruned[m].1) == PrunedCheck::Truncated)
             .map(|m| self.key(Met::Pruned(m)))
@@ -401,21 +409,42 @@ impl<P: Spec> Expansion<'_, P> {
         if !own_first {
             return limit;
         }
-        match self.slots().map(|x| x.overflow) {
-            Some(Some(OverflowAction::Slot { slot, fault, .. })) => {
-                NextAfter::BlocksAction { slot, trapped: fault.is_non_tlc_stop() }
-            }
-            _ => NextAfter::Unknown(UNNAMED),
+        match self.action_failure() {
+            Some((slot, failure)) => NextAfter::BlocksAction { slot, failure },
+            None => NextAfter::Unknown(UNNAMED),
         }
     }
 
-    /// Whether the first error the expansion met is a CONSTRAINT's or an ACTION_CONSTRAINT's
-    /// on a successor Next built, rather than Next's computing one
-    fn pruning_raised(&mut self) -> bool {
-        matches!(
-            self.slots().map(|x| x.overflow),
-            Some(Some(OverflowAction::Slot { stage: Stage::Constraint | Stage::ActionConstraint, .. }))
-        )
+    /// DFIDModelChecker.doNext builds the whole action before checking each state, its
+    /// constraints and its fingerprint. The compiled walk stops even on the first such check
+    fn action_failure(&mut self) -> Option<(u32, ActionFailure)> {
+        let action = self.slots()?.overflow?;
+        let OverflowAction::Slot { slot, fault, stage, site } = action else { return None };
+        let failure = match stage {
+            Stage::Constraint | Stage::ActionConstraint => ActionFailure::Incomplete,
+            // VIEW errors use Next with a generated site. A trap has no site to distinguish
+            // a VIEW trap from a trap building the successor
+            Stage::Next if counted_build(Some(action))
+                || (P::meta().view && site.is_none() && fault.is_non_tlc_stop()) => ActionFailure::Incomplete,
+            Stage::Next => ActionFailure::Next(fault),
+        };
+        Some((slot, failure))
+    }
+
+    /// Older models name slots but cannot distinguish actions with the same name
+    fn same_action(&mut self, met: Met, slot: u32) -> Result<bool, &'static str> {
+        let first = self.slot(met).ok_or(UNNAMED)?;
+        if first == slot {
+            return Ok(true);
+        }
+        let meta = P::meta();
+        if !meta.tlc_action_ids.is_empty() {
+            return Ok(meta.action_key(first) == meta.action_key(slot));
+        }
+        match (meta.slot_names.get(first as usize), meta.slot_names.get(slot as usize)) {
+            (Some(a), Some(b)) if a != b => Ok(false),
+            _ => Err(SAME_NAME),
+        }
     }
 
     /// Where failed check `met` falls in TLC's order, where nothing before it failed to
@@ -424,21 +453,11 @@ impl<P: Spec> Expansion<'_, P> {
         match self.next_after(met) {
             NextAfter::Nothing | NextAfter::Limit => Order::Stands(None),
             NextAfter::Unknown(why) => Order::Unknown(why),
-            NextAfter::BlocksAction { slot: e, trapped } => match self.slot(met) {
-                None if trapped => Order::NextFirst,
-                None => Order::Unknown(UNNAMED),
-                Some(f) if f == e => Order::NextFirst,
-                Some(f) if !P::meta().tlc_action_ids.is_empty() => {
-                    if P::meta().action_key(f) == P::meta().action_key(e) { Order::NextFirst } else { Order::Stands(None) }
-                }
-                Some(f) => {
-                    let names = P::meta().slot_names;
-                    match (names.get(f as usize), names.get(e as usize)) {
-                        (Some(a), Some(b)) if a != b => Order::Stands(None),
-                        _ if trapped => Order::NextFirst,
-                        _ => Order::Unknown(SAME_NAME),
-                    }
-                }
+            NextAfter::BlocksAction { slot, failure } => match (self.same_action(met, slot), failure) {
+                (Ok(false), _) => Order::Stands(None),
+                (_, ActionFailure::Incomplete) => Order::Unknown(INCOMPLETE_ACTION),
+                (Err(why), ActionFailure::Next(fault)) if !fault.is_non_tlc_stop() => Order::Unknown(why),
+                (_, ActionFailure::Next(_)) => Order::NextFirst,
             },
         }
     }
@@ -457,13 +476,15 @@ impl<P: Spec> Expansion<'_, P> {
     /// TLC's replay meeting the error Next raised computing a successor, which it records as
     /// EC 1000, whatever its class
     fn next_raised(&mut self) -> ReplaySeen {
+        let fault = match self.action_failure() {
+            Some((_, ActionFailure::Next(fault))) => fault,
+            Some((_, ActionFailure::Incomplete)) => return ReplaySeen::Unknown(INCOMPLETE_ACTION),
+            None => return ReplaySeen::Unknown(UNNAMED),
+        };
         self.replay_end = Boundary::NextFailed;
-        match self.slots().map(|x| x.overflow) {
-            Some(Some(OverflowAction::Slot { fault, .. })) => match Raised::of(Some(fault)) {
-                Some(raised) => ReplaySeen::Raised { check: ReplayCheck::Next, kind: Some(raised.kind()), name: None, state: None },
-                None => replay_trap(fault.trap_reason()),
-            },
-            _ => ReplaySeen::Unknown(UNNAMED),
+        match Raised::of(Some(fault)) {
+            Some(raised) => ReplaySeen::Raised { check: ReplayCheck::Next, kind: Some(raised.kind()), name: None, state: None },
+            None => replay_trap(fault.trap_reason()),
         }
     }
 
@@ -1100,7 +1121,6 @@ mod tests {
 
     #[test]
     fn standalone_classifies_invariant_and_next_traps() {
-        use crate::generated::Fault;
         use warpspec_abi::{FaultCause, INV_OVERFLOW, StopReason};
 
         let _runtime = crate::rt::test_support::runtime_alone();
@@ -1160,12 +1180,27 @@ mod tests {
         }
     }
 
+    /// One kept successor from slot zero before the first failed build
+    fn interrupted<P: Spec>(slot: u32, stage: Stage, fault: Fault, site: Option<u64>, overflows: u32) -> Expansion<'static, P> {
+        let state = &P::init()[0];
+        Expansion {
+            s: state,
+            level: 1,
+            out: &P::init()[..1],
+            pruned: &[],
+            next_at: Some(1),
+            overflows,
+            slots: Some(Some(ExpansionSlots {
+                kept: vec![(0, *state)],
+                pruned: vec![],
+                overflow: Some(OverflowAction::Slot { slot, fault, site, stage }),
+            })),
+            replay_end: Boundary::Complete,
+        }
+    }
+
     #[test]
     fn a_later_trap_blocks_checks_in_its_own_action() {
-        use crate::generated::Fault;
-
-        type P = trace_diehard::Params;
-        let state = P::init()[0];
         for (slot, trap, blocks) in [
             (0, TrapReason::Unsupported, true),
             (0, TrapReason::SetCharge, true),
@@ -1173,25 +1208,64 @@ mod tests {
             (1, TrapReason::Capacity, false),
             (1, TrapReason::Unsupported, false),
         ] {
-            let mut expansion = Expansion::<P> {
-                s: &state,
-                level: 1,
-                out: &[state],
-                pruned: &[],
-                next_at: Some(1),
-                overflows: 1,
-                slots: Some(Some(ExpansionSlots {
-                    kept: vec![(0, state)],
-                    pruned: vec![],
-                    overflow: Some(OverflowAction::Slot { slot, fault: Fault::Trap(trap), site: None, stage: Stage::Next }),
-                })),
-                replay_end: Boundary::Complete,
-            };
+            let mut expansion = interrupted::<trace_diehard::Params>(slot, Stage::Next, Fault::Trap(trap), None, 1);
             assert!(match expansion.order(Met::Kept(0)) {
                 Order::NextFirst => blocks,
                 Order::Stands(_) => !blocks,
                 Order::Unknown(_) => false,
             }, "{slot}: {trap:?}");
+        }
+    }
+
+    #[test]
+    fn a_successor_check_can_hide_a_later_next_error_in_the_same_action() {
+        // slots zero and one belong to the same TLC action, slot two to the next
+        type P = trace_deadlock::Params;
+        let met = Met::Kept(0);
+        const VIOLATION: ReplaySeen = ReplaySeen::Violated(ViolatedCheck::Invariant);
+        for overflows in [1, 2] {
+            for stage in [Stage::Constraint, Stage::ActionConstraint] {
+                for fault in [Fault::Trap(TrapReason::SetOrder), Fault::Eval] {
+                    for slot in [0, 1] {
+                        let mut x = interrupted::<P>(slot, stage, fault, None, overflows);
+                        assert!(matches!(x.order(met), Order::Unknown(INCOMPLETE_ACTION)));
+                        assert_eq!(x.ended(met, VIOLATION), ReplaySeen::Unknown(INCOMPLETE_ACTION));
+                    }
+                    let mut later = interrupted::<P>(2, stage, fault, None, overflows);
+                    assert!(matches!(later.order(met), Order::Stands(None)));
+                    assert_eq!(later.ended(met, VIOLATION), VIOLATION);
+                }
+            }
+            let mut next = interrupted::<P>(1, Stage::Next, Fault::Assert, Some(0), overflows);
+            assert!(matches!(next.order(met), Order::NextFirst));
+            assert_eq!(next.ended(met, VIOLATION), ReplaySeen::Raised {
+                check: ReplayCheck::Next, kind: Some(warpspec_abi::RaisedKind::Assert), name: None, state: None,
+            });
+        }
+    }
+
+    #[test]
+    fn only_a_matching_prefix_proves_the_constraint_failed_in_a_later_action() {
+        type P = trace_deadlock::Params;
+        let mut x = interrupted::<P>(2, Stage::Constraint, Fault::Eval, None, 1);
+        // the trace visits slot three even though the search stopped in slot two
+        x.slots.as_mut().and_then(Option::as_mut).unwrap().kept.push((3, P::init()[0]));
+        assert!(matches!(x.order(Met::Kept(0)), Order::Stands(None)));
+        x.slots.as_mut().and_then(Option::as_mut).unwrap().kept.clear();
+        assert!(matches!(x.order(Met::Kept(0)), Order::Unknown(INCOMPLETE_ACTION)));
+    }
+
+    #[test]
+    fn view_failures_are_not_next_errors() {
+        use crate::generated::view_init_inv;
+
+        for (fault, site) in [
+            (Fault::Eval, Some(warpspec_abi::GENERATED_SITE)),
+            (Fault::Trap(TrapReason::SetOrder), None),
+        ] {
+            let mut x = interrupted::<view_init_inv::Params>(0, Stage::Next, fault, site, 1);
+            assert!(matches!(x.order(Met::Kept(0)), Order::Unknown(INCOMPLETE_ACTION)));
+            assert_eq!(x.next_raised(), ReplaySeen::Unknown(INCOMPLETE_ACTION));
         }
     }
 
