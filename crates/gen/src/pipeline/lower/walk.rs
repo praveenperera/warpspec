@@ -1338,6 +1338,10 @@ impl<'m> Ctx<'m> {
                 let flag = match kind.cause() {
                     FaultCause::EncodingLimit => warpspec_abi::INV_OVERFLOW,
                     FaultCause::Trap(reason) => warpspec_abi::INV_OVERFLOW | reason.to_inv_bits(),
+                    // both flags mean Assert for a property, but overflow for an invariant
+                    FaultCause::AssertFalse if code & warpspec_abi::PRUNED_PROPERTY != 0 => {
+                        warpspec_abi::INV_EVAL_ERROR | warpspec_abi::INV_OVERFLOW
+                    }
                     FaultCause::EvalError
                     | FaultCause::AssertFalse
                     | FaultCause::ModuleError

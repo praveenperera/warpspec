@@ -337,21 +337,21 @@ fn assert_inv_error_at_two(report: warpspec_interp::Report) {
     assert_eq!(rows[1]["vars"]["v"], 2);
 }
 
-/// The varying domain needs the CPU runner, while the fixed domain exposes the same
-/// invariant error through the GPU ABI
+/// Neither target can assume TLC normalized the lazy domain before the EXCEPT
 #[test]
-fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+fn normalized_fn_declines_on_both_targets() {
     use warpspec_interp::{Limits, Options, Stop, check};
-    use warpspec_lir::interp::{Interp, Value};
-    use warpspec_lir::ir::Int;
 
-    let decline = gpu_module("normalized_fn").expect_err("function with a varying domain");
-    assert_eq!(
-        decline,
-        DeclineReason::UnsupportedFeature {
-            why: "a GPU target: a function built a key at a time".into(),
-        }
-    );
+    assert!(matches!(
+        fixtures::try_module("normalized_fn"),
+        Err(LowerError::Declined(
+            DeclineReason::IdentitySensitive { .. }
+        ))
+    ));
+    assert!(matches!(
+        gpu_module("normalized_fn"),
+        Err(DeclineReason::IdentitySensitive { .. })
+    ));
 
     // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,
     // depth 2, v = 0 -> 1). The interpreter stops earlier at EXCEPT on M rather
@@ -372,7 +372,21 @@ fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
                 .into()
         )
     );
+}
 
+/// Only the fixed domain can report the invariant error through the GPU ABI
+#[test]
+fn varying_domain_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+    use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::Int;
+
+    let decline = gpu_module("varying_domain").expect_err("function with a varying domain");
+    assert_eq!(
+        decline,
+        DeclineReason::UnsupportedFeature {
+            why: "a GPU target: a function built a key at a time".into(),
+        }
+    );
     assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
 
     let m = gpu_module("packed_invariant_fault").unwrap();

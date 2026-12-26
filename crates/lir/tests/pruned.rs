@@ -5,6 +5,7 @@
 pub mod fixtures;
 
 use warpspec_abi::BuildOutcome;
+use warpspec_abi::check_order::{PrunedCheck, PrunedRaise};
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 
@@ -94,6 +95,24 @@ fn decode(name: &str, path: &[u32], k: u32, i: usize) -> Vec<VisitOp> {
         .call("pruned_var", &mut args, Some(&mut calls))
         .expect("decodes");
     calls.0
+}
+
+#[test]
+fn pruned_property_distinguishes_assert_from_evaluation_error() {
+    let m = model("pruned_checks_order");
+    let it = Interp::new(&m).unwrap();
+    // slot one generates x = 1 from x = 0, before the action constraint prunes it
+    let zero = Value::Array(vec![Value::int(Int::U64, 0)]);
+    let mut args = [zero.clone(), Value::int(Int::U32, 1), zero];
+    let code = it.call("pruned", &mut args, None).unwrap().bits().unwrap();
+    assert_eq!(
+        PrunedCheck::parse(u32::try_from(code).unwrap()),
+        PrunedCheck::Property {
+            index: 0,
+            error: Some(PrunedRaise::Assert),
+        }
+    );
+    assert_eq!(decode("pruned_checks_order", &[], 1, 0), [VisitOp::Int(1)]);
 }
 
 #[test]
